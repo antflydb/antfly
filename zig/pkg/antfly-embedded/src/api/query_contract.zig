@@ -3344,6 +3344,7 @@ fn parseQueryRequestWithDeadlineCore(
             req.expand_strategy = try parseExpandStrategy(expand_strategy);
         }
     }
+    try validateBoundedFusionKeys(request, req);
     try validateScoreSortHasScoreBearingSource(req);
 
     if (worker_projection_fields != null) try prepareSourceOnlyProjection(alloc, &req, &projection_owner, true);
@@ -3871,6 +3872,7 @@ fn buildPreflightSearchRequestAlloc(
             req.expand_strategy = try parseExpandStrategy(expand_strategy);
         }
     }
+    try validateBoundedFusionKeys(request, req);
     try validateScoreSortHasScoreBearingSource(req);
 
     return .{
@@ -7379,6 +7381,25 @@ fn buildGraphMetricProfiles(
     return profiles;
 }
 
+fn validateBoundedFusionKeys(request: anytype, req: db_mod.types.SearchRequest) !void {
+    if (request.index_distance_bounds) |bounds| {
+        for (bounds.map.keys()) |name| {
+            if (ambiguousDenseScoreKey(req, name))
+                return invalidQueryField("/index_distance_bounds", "A bounded index must have a distinct fusion key. Check text and graph list names.");
+        }
+    }
+}
+
+// Shards key raw scores by fusion name. A shared name would let a
+// different list appear to supply a vote for an empty dense index.
+fn ambiguousDenseScoreKey(req: db_mod.types.SearchRequest, name: []const u8) bool {
+    if (req.full_text != null and std.mem.eql(u8, name, "full_text")) return true;
+    for (req.full_text_queries) |text| {
+        if (std.mem.eql(u8, name, fusion_mod.weightName(text.name))) return true;
+    }
+    return false;
+}
+
 /// Page contributions are observable after coordinator fusion and reranking.
 /// They are not estimates of the number of vectors rejected by the index.
 fn denseIndexProfiles(
@@ -7391,6 +7412,9 @@ fn denseIndexProfiles(
     const single = req.dense_queries.len == 1 and req.full_text == null and req.full_text_queries.len == 0 and
         req.sparse == null and req.sparse_queries.len == 0 and req.graph_metric_queries.len == 0;
     for (req.dense_queries) |named| {
+        // Preserve legacy searches with ambiguous keys without assigning
+        // another list's raw scores to this index.
+        if (ambiguousDenseScoreKey(req, named.index_name)) continue;
         var obj = std.json.ObjectMap.empty;
         try obj.put(alloc, "k", .{ .integer = named.query.k });
         try obj.put(alloc, "page_hits", .{ .integer = 0 });
@@ -7398,6 +7422,7 @@ fn denseIndexProfiles(
         if (named.query.max_distance orelse req.distance_under) |v| try obj.put(alloc, "max_distance", .{ .float = v });
         try profiles.put(alloc, named.index_name, .{ .object = obj });
     }
+    if (profiles.count() == 0) return null;
     // Visit each returned score once. A hit with a vote from every
     // retriever should not require rescanning the page for every index.
     const last_position = try alloc.alloc(usize, profiles.count());
@@ -21477,4 +21502,26 @@ test "api query contract dense profile counts each page position once per index"
     const frames = profiles.get("frames").?.object;
     try std.testing.expectEqual(1, frames.get("page_hits").?.integer);
     try std.testing.expectEqual(2, frames.get("contributions").?.array.items.len);
+}
+
+test "api query contract prevents a text vote from impersonating a bounded vector score" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        \\{"full_text_search":{"query":"cat"},"embeddings":{"full_text":[1,0]},
+        \\ "index_distance_bounds":{"full_text":{"max_distance":0}}}
+        ,
+        \\{"full_text_index":"body","full_text_search":{"query":"cat"},"embeddings":{"full_text":[1,0]},
+        \\ "index_distance_bounds":{"full_text":{"max_distance":0}}}
+        ,
+    }) |body| try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(alloc, null, "docs", body));
+
+    var legacy = try parsePublicQueryRequest(alloc, null, "docs",
+        \\{"profile":true,"full_text_search":{"query":"cat"},"embeddings":{"full_text":[1,0],"passages":[0,1]}}
+    );
+    defer legacy.deinit(alloc);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const profiles = (try denseIndexProfiles(arena.allocator(), legacy.req, .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 })).?;
+    try std.testing.expect(!profiles.contains("full_text"));
+    try std.testing.expect(profiles.contains("passages"));
 }

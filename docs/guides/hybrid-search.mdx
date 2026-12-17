@@ -163,6 +163,11 @@ When using `embeddings` without `indexes`, the embedding keys select the
 indexes. For one cutoff across all lists, omit the map and use
 `distance_under` or `distance_over`. Combining these scopes is an error.
 
+Use distinct fusion keys. For example, a query with one text list already
+uses `full_text` for its scores. A bounded vector index cannot share that
+key. Older requests without per-index bounds still run, and the profile
+omits any dense index whose scores would be ambiguous.
+
 With profiling enabled, `profile.dense_indexes` reports the requested
 neighbor count (`k`), effective bounds and `page_hits` for each dense index.
 This last count includes hits on the returned page with a contribution from
