@@ -431,6 +431,24 @@ pub const Call = union(enum) {
     pub fn requireCommandFence(self: @This(), fence: ?*const @import("command_fence.zig").Fence) !@This() {
         return self.commandFence(fence, false);
     }
+    // Dispatch compares the immutable begin plan against the SQL executor.
+    // Skip owner proofs, large schemas and binary inputs. Metadata still
+    // validates the entire frame and checks the live owner at admission.
+    fn schemaValidationFence(bytes: []const u8) !@import("command_fence.zig").Fence {
+        const ledger = @import("../metadata/schema_validation/ledger.zig");
+        if (bytes.len > ledger.max_command_bytes or !ledger.requiresAdmissionAuthority(bytes)) return error.InvalidCatalogMutation;
+        const manifest = ledger.decoderJson(bytes) orelse return error.InvalidCatalogMutation;
+        const Projection = struct {
+            begin: struct {
+                plan: struct { schema_command_fence: @import("command_fence.zig").Fence },
+            },
+        };
+        var scratch: [4096]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+        const projected = std.json.parseFromSliceLeaky(Projection, fixed.allocator(), manifest, .{ .ignore_unknown_fields = true }) catch return error.InvalidCatalogMutation;
+        return projected.begin.plan.schema_command_fence;
+    }
+
     fn commandFence(self: @This(), fence: ?*const @import("command_fence.zig").Fence, comptime bind: bool) !@This() {
         // Observations retain the original statement identity. A later SQL
         // command may observe an earlier result; rebinding would corrupt its
@@ -462,6 +480,10 @@ pub const Call = union(enum) {
                 // dispatch would silently change their recovery identity.
                 const old = request.sql_catalog_admission.?.request.command_fence orelse return error.InvalidCatalogMutation;
                 if (!std.meta.eql(old, value)) return error.InvalidCatalogMutation;
+                return result;
+            },
+            .schema_validation_submit => |bytes| {
+                if (!std.meta.eql(try schemaValidationFence(bytes), value)) return error.InvalidCatalogMutation;
                 return result;
             },
             .fk_initial_create_begin => |*plan| {
@@ -1008,6 +1030,46 @@ test "table retirement manifest preparation is a body-bound administrative read 
     try std.testing.expect(call.requiresSettingAuthorityReadGrant());
     try std.testing.expect(!call.isMutation());
     try std.testing.expect(!call.isRelationalIndexOwnerCall());
+}
+
+test "schema validation command fence checks the begin plan without rebinding or copying owner inputs" {
+    const a = std.testing.allocator;
+    const Fence = @import("command_fence.zig").Fence;
+    const fence: Fence = .{ .backend = .{ .incarnation = @splat(1), .id = @splat(2), .fence = 1 }, .command = .{ .sequence = 1, .nonce = @splat(3), .executor = @splat(4) }, .principal = @splat(5), .database = 1, .standalone = false };
+    var other = fence;
+    other.command.executor = @splat(9);
+    const large = try a.alloc(u8, 64 * 1024);
+    defer a.free(large);
+    @memset(large, '"');
+    // A projection fixture alone cannot be applied. The dispatch check must
+    // only read begin.plan.schema_command_fence, never a nested lookalike.
+    for ([_]?Fence{ fence, null, other }) |bound| {
+        const manifest = try std.json.Stringify.valueAlloc(a, .{ .begin = .{
+            .plan = .{ .before = .{ .schema_json = large, .command_fence = fence }, .schema_command_fence = bound },
+            .preparations = .{.{ .schema_command_fence = fence }},
+        } }, .{});
+        defer a.free(manifest);
+        const bytes = try a.alloc(u8, manifest.len + 48);
+        defer a.free(bytes);
+        @memset(bytes, 0);
+        @memcpy(bytes[0..8], "SVBI\x01\x00\x00\x00");
+        std.mem.writeInt(u32, bytes[8..12], @intCast(manifest.len), .little);
+        @memcpy(bytes[16..][0..manifest.len], manifest);
+        const input: Call = .{ .schema_validation_submit = bytes };
+        if (std.meta.eql(bound, @as(?Fence, fence))) {
+            const checked = try input.requireCommandFence(&fence);
+            try std.testing.expect(checked.schema_validation_submit.ptr == bytes.ptr);
+            try std.testing.expectError(error.InvalidCatalogMutation, input.withCommandFence(&other));
+        } else {
+            try std.testing.expectError(error.InvalidCatalogMutation, input.requireCommandFence(&fence));
+            try std.testing.expectError(error.InvalidCatalogMutation, input.withCommandFence(&fence));
+        }
+    }
+    for ([_][]const u8{ "SVBI\x01\x00\x00\x00", "{\"ack\":{}}" }) |unbound| {
+        const input: Call = .{ .schema_validation_submit = unbound };
+        try std.testing.expectError(error.InvalidCatalogMutation, input.requireCommandFence(&fence));
+        _ = try input.requireCommandFence(null);
+    }
 }
 
 test "SQL command fence binds forwarded identities and rejects substitution and unjournaled mutations" {

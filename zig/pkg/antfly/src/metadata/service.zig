@@ -3987,7 +3987,11 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
 
 test "system catalog schema validation inspects framed manifests for decoder capabilities" {
     const protocol = metadata_topology_protocol;
+    try std.testing.expectEqual(protocol.schema_validation_pq_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .apply_schema_validation = "{\"ack\":{\"schema_validation_mldsa87\":\"sig\"}}" }));
     const fixtures = [_]struct { json: []const u8, version: u16 }{
+        .{ .json = "{\"begin\":{\"plan\":{\"schema_command_\\u0066ence\":{}},\"preparations\":[{\"schema_validation_mldsa87\":\"sig\"}]}}", .version = protocol.fenced_schema_validation_version },
+        .{ .json = "{\"begin\":{\"prepared\":[{\"schema_validation_mldsa8\\u0037\":null}]}}", .version = protocol.schema_validation_pq_version },
+        .{ .json = "{\"annotation\":\"schema_validation_mldsa87\"}", .version = protocol.schema_validation_publication_version },
         .{ .json = "{\"begin\":{\"plan\":{\"selection\":{\"not_null\":[\"score\"]}}}}", .version = protocol.schema_validation_publication_version },
         .{ .json = "{\"begin\":{\"plan\":{\"retirement_root\":{}}}}", .version = protocol.table_retirement_survivors_version },
         .{ .json = "{\"begin\":{\"plan\":{\"selection\":{\"partition_membership\":{}}}}}", .version = protocol.sql_partition_membership_version },

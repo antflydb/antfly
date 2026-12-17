@@ -559,7 +559,11 @@ pub const lost_initial_child_version: u16 = 347;
 pub const logical_collection_pq_version: u16 = 348;
 /// Publication installation and transaction capture share one owner roster.
 pub const logical_capture_pq_version: u16 = 349;
-pub const current_version: u16 = logical_capture_pq_version;
+/// Enrolled schema owners countersign validation and bootstrap evidence.
+pub const schema_validation_pq_version: u16 = 350;
+/// Schema admission checks the originating SQL statement before staging work.
+pub const fenced_schema_validation_version: u16 = 351;
+pub const current_version: u16 = fenced_schema_validation_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 
@@ -835,6 +839,12 @@ test "metadata table topology protocol preserves ML-DSA proof requirements acros
     value.version = logical_capture_pq_version;
     const capture = try std.json.Stringify.valueAlloc(a, value, .{});
     defer a.free(capture);
+    value.version = schema_validation_pq_version;
+    const schema = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(schema);
+    try requireRetainedProofActivation(a, capture, schema);
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, schema, capture));
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, schema, null));
     try requireRetainedProofActivation(a, collection, capture);
     try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, capture, collection));
     try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, capture, null));

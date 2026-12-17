@@ -55,8 +55,10 @@ pub fn requiresAdmissionAuthority(bytes: []const u8) bool {
 /// parseCommand still rejects them before any mutation is staged.
 pub fn requiredDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("../topology_protocol.zig");
+    const manifest = decoderJson(bytes) orelse return protocol.current_version;
+    if (@import("../schema_reader_wire.zig").requiresSchemaCommandFence(manifest)) return protocol.fenced_schema_validation_version;
+    if (@import("../schema_reader_wire.zig").requiresSchemaValidationMldsa87(manifest)) return @import("../hybrid_proof.zig").Policy.schema_validation.version();
     if (!requiresAdmissionAuthority(bytes)) return protocol.schema_validation_publication_version;
-    const manifest = decoderJson(bytes) orelse return protocol.sql_sequence_retirement_version;
     if (@import("../schema_reader_wire.zig").requiresPartitionMembership(manifest)) return protocol.sql_partition_membership_version;
     if (@import("../schema_reader_wire.zig").requiresRetirementCohort(manifest)) return protocol.table_retirement_survivors_version;
     if (@import("../schema_reader_wire.zig").requiresObjectRenames(manifest)) return protocol.sql_object_annotations_version;
@@ -1657,7 +1659,7 @@ pub fn requireCurrentStageAuthority(txn: anytype, head: barriers.Head, owner: ba
     if (!owner.has(stage) or !std.mem.eql(u8, &historic.root_commitment, &owner.proofs[i]) or
         !std.mem.eql(u8, &try historic.header.digest(), &owner.headers[i])) return error.InvalidCatalogRecord;
     if (owner.proof_epochs[i] == owner.root_epoch) {
-        if (!std.meta.eql(try context.verify(txn, owner.binding, signed, head.reader_requirements), historic)) return error.SchemaValidationJobChanged;
+        if (!std.meta.eql(try context.recheckStage(txn, owner.binding, signed, head.reader_requirements), historic)) return error.SchemaValidationJobChanged;
         return;
     }
     const epoch = try readRootEpoch(txn, head, owner, owner.root_epoch);
@@ -1671,7 +1673,7 @@ pub fn requireCurrentStageAuthority(txn: anytype, head: barriers.Head, owner: ba
     };
     try parent.requireHeaderLineage(historic.header, current.destination.value.rows.header);
     try parent.requireHeaderDecisions(head, current.destination.value.rows.header);
-    const checked = try context.verify(txn, owner.binding, current.signed, head.reader_requirements);
+    const checked = try context.recheckStage(txn, owner.binding, current.signed, head.reader_requirements);
     if (checked.physical_root_incarnation != owner.physical_root_incarnation or
         !std.mem.eql(u8, &try checked.header.digest(), &try current.destination.value.rows.header.digest())) return error.SchemaValidationJobChanged;
 }
@@ -1820,6 +1822,7 @@ pub fn verifyGroup(alloc: A, txn: anytype, group: u64, context: anytype) !void {
 
 const TestContext = struct {
     verifies: usize = 0,
+    stage_rechecks: usize = 0,
     parent_verifies: usize = 0,
     publishes: usize = 0,
     permission_reads: usize = 0,
@@ -1866,6 +1869,10 @@ const TestContext = struct {
             inline else => |value| value.rooted.observation.physical_root_incarnation,
         };
         return verified(signed, .{ .ordinal = 0, .binding = binding, .physical_root_incarnation = root });
+    }
+    pub fn recheckStage(self: *@This(), txn: anytype, binding: contract.Binding, signed: evidence.SignedObservation, required: ?local.common_schema_readers.ReaderRequirements) !evidence.VerifiedObservation {
+        self.stage_rechecks += 1;
+        return self.verify(txn, binding, signed, required);
     }
     pub fn authorize(self: *@This(), _: anytype, _: barriers.Head, _: barriers.Owner, _: contract.Action) !void {
         self.permission_reads += 1;
@@ -1944,6 +1951,8 @@ const TestContext = struct {
         requireCohort(txn, recovery.plan.value, published) catch return error.InvalidCatalogRecord;
     }
 };
+
+pub const testPreparation = if (@import("builtin").is_test) TestProofs.preparation else {};
 
 const TestProofs = struct {
     fn parentRequest(head: barriers.Head, owner: barriers.Owner, header: ?contract.Header) !parent.Request {
@@ -2759,7 +2768,9 @@ test "schema validation publication native root recovery keeps real namespace cl
     const receipt = try commandReceipt(.{ .adopt_root = request }, head);
     try std.testing.expect(try (try observeReceipt(&read, receipt)).isAcknowledged(receipt));
     context.reject = false;
+    const before = context.stage_rechecks;
     try requireCurrentStageAuthority(&read, head, owner, .ready, &context);
+    try std.testing.expectEqual(before + 1, context.stage_rechecks);
     try verifyGroup(a, &read, lookup.group, &context);
 }
 
@@ -3654,8 +3665,10 @@ test "schema validation publication durable ledger atomic ACKs decisions evidenc
         var read = try store.beginReadTxn();
         defer read.abort();
         var counted: FaultTxn = .{ .base = &read };
+        const prior_rechecks = context.stage_rechecks;
         var candidate = try checkPublication(a, &counted, lookup, head.revision, &context);
         defer candidate.deinit();
+        try std.testing.expectEqual(prior_rechecks + head.owner_count, context.stage_rechecks);
         try std.testing.expect(candidate.recovery != null);
         try std.testing.expectEqual(head.revision + 1, candidate.head.revision);
         try std.testing.expectEqual(@as(usize, 0), counted.writes);
@@ -3834,7 +3847,7 @@ test "schema validation publication admission frame retains raw deduplicated inp
     const frame = try encodeBegin(a, request);
     defer a.free(frame);
     try std.testing.expectEqual(@import("../topology_protocol.zig").schema_validation_publication_version, requiredDecoderVersion(frame));
-    try std.testing.expectEqual(@import("../topology_protocol.zig").sql_sequence_retirement_version, requiredDecoderVersion(frame[0..15]));
+    try std.testing.expectEqual(@import("../topology_protocol.zig").current_version, requiredDecoderVersion(frame[0..15]));
     var parsed = try parseCommand(a, frame);
     defer parsed.deinit();
     try std.testing.expectEqual(@as(usize, 1), parsed.value.begin.inputs.len);

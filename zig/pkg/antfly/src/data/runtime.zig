@@ -11903,6 +11903,7 @@ pub const DataServer = struct {
         defer session.deinit();
         var produced = try SourceOutbox.captureManagedParent(@TypeOf(session), &session, location, intent, root, source);
         defer produced.deinit(a);
+        try self.countersignSchemaReceipt(a, &produced.signed, context);
         return self.dispatchManagedSourceGrant(location, .{ .lookup = lookup, .ordinal = intent.ordinal, .root_epoch = intent.root_epoch, .revision = intent.revision, .owner_digest = intent.owner_digest, .signed = produced.signed, .source_header = produced.source_header });
     }
 
@@ -11996,7 +11997,7 @@ pub const DataServer = struct {
                 }
             }
         }
-        const request = adoption: {
+        var request = adoption: {
             if (job.pending_adoption) |pending| cached: {
                 if (!std.meta.eql(job.pending_state, @as(?antfly.public_api.ProvisionedKernelOwnerSource.RootedSchemaOwnerState, discovered))) break :cached;
                 if (native) {
@@ -12097,6 +12098,19 @@ pub const DataServer = struct {
                 break :adoption (try restored.prepareAdoptionOrReplay(audited.result.complete, observation)) orelse return false;
             break :adoption (try control.prepareAdoption(audited.result.complete, observation)) orelse return false;
         };
+        // Re-evaluate classical cached proposals on retry. The decoder
+        // may have activated since the previous submission. Already signed
+        // evidence stays byte-identical across an unknown outcome.
+        switch (request.proposal) {
+            inline .audited, .audited_native => |*value| {
+                if (value.observation.schema_validation_mldsa87 == null)
+                    try self.countersignSchemaReceipt(a, &value.observation, context);
+            },
+            inline .bootstrap, .native_bootstrap => |*value| {
+                if (value.schema_validation_mldsa87 == null)
+                    try self.countersignSchemaReceipt(a, value, context);
+            },
+        }
         job.pending_adoption = request;
         job.pending_state = discovered;
         try context.ensureActive();
@@ -12211,6 +12225,9 @@ pub const DataServer = struct {
                 // replacement-root producers separately require attestCompleted.
                 signed = .{ .raft = try session.attest(raft_scope.?, root) };
             }
+            switch (signed.?) {
+                inline else => |*value| try self.countersignSchemaReceipt(a, value, context),
+            }
             witness = .{ .observation = signed.? };
             switch (signed.?) {
                 inline else => |value| {
@@ -12227,7 +12244,8 @@ pub const DataServer = struct {
             if (work == .idle) return false;
             inputs = try call(self.status_source.ptr, a, context, .{ .schema_validation_owner_read = .{ .lookup = lookup, .ordinal = control.owner.ordinal, .projection = .replay_inputs, .source_owner = .fromBinding(binding) } });
             const signer: antfly.public_api.ProvisionedKernelOwnerSource.SchemaPreparationSigner = if (native) .{ .identity = native_scope.?.signing.identity, .reporter_incarnation = native_scope.?.signing.reporter_incarnation, .authority = .{ .native = native_scope.?.signing.binding_digest }, .native_pin = native_scope.?.signing.native_pin } else .{ .identity = raft_scope.?.identity, .reporter_incarnation = raft_scope.?.reporter_incarnation, .authority = .{ .raft = raft_scope.?.replica_id } };
-            const prepared = try source.attestSchemaPreparationAtRoot(job.group, job.table, .{ .purpose = binding.purpose, .id = binding.id, .provisional_plan = binding.plan_digest, .fence = binding.fence, .authority = binding.authority }, inputs.?, signer, root, context);
+            var prepared = try source.attestSchemaPreparationAtRoot(job.group, job.table, .{ .purpose = binding.purpose, .id = binding.id, .provisional_plan = binding.plan_digest, .fence = binding.fence, .authority = binding.authority }, inputs.?, signer, root, context);
+            try self.countersignSchemaReceipt(a, &prepared, context);
             try prepared.verifyFor(binding, discovered.state.physical_root_incarnation);
             if (prepared.proof.root_generation != discovered.root_generation) return error.SchemaValidationRuntimeRecoveryRequired;
             witness = .{ .preparation = prepared };
@@ -22071,6 +22089,7 @@ pub const DataServer = struct {
         defer prepared.deinit();
         if (prepared.signed.value.physical_root_incarnation != before.state.physical_root_incarnation or prepared.signed.proof.root_generation != before.root_generation) return error.SchemaValidationRuntimeRecoveryRequired;
         try context.ensureActive();
+        try self.countersignSchemaReceipt(owner_alloc, &prepared.signed, context);
         if (signer.authority == .native) try self.publishNativeOwnerGroup(group, table, context);
         return antfly.public_api.schema_validation_preparation.encode(a, prepared.signed, if (request.hasInput(prepared.signed.value.binding.inputs)) "" else prepared.inputs);
     }
@@ -34354,11 +34373,24 @@ pub const DataServer = struct {
         return receipt;
     }
 
+    fn countersignSchemaReceipt(self: *DataServer, a: std.mem.Allocator, receipt: anytype, context: antfly.public_api.operation.RequestContext) !void {
+        if (!context.schema_validation_authority) return error.Forbidden;
+        // Only look up the identity from our own locally issued attestation.
+        // Do not propagate catalog privileges to the caller or owner work.
+        var lookup = context;
+        lookup.setting_admin = true;
+        try self.countersignOwnerReceipt(a, receipt, lookup, true);
+    }
+
+    fn countersignPublicationReceipt(self: *DataServer, a: std.mem.Allocator, receipt: anytype, context: antfly.public_api.operation.RequestContext) !void {
+        try self.countersignOwnerReceipt(a, receipt, context, false);
+    }
+
     // Negotiate once per owner receipt, never per captured row. Remote
     // catalogs before activation may not recognize the lookup. A standalone
     // native owner uses the in-process catalog, which checks activation in
     // the same read as enrollment. Admission rechecks both at the CAS.
-    fn countersignPublicationReceipt(self: *DataServer, a: std.mem.Allocator, receipt: anytype, context: antfly.public_api.operation.RequestContext) !void {
+    fn countersignOwnerReceipt(self: *DataServer, a: std.mem.Allocator, receipt: anytype, context: antfly.public_api.operation.RequestContext, comptime schema: bool) !void {
         try context.ensureActive();
         const policy = @TypeOf(receipt.proof).hybrid_policy.?;
         if (self.remote_metadata) |remote| {
@@ -34374,7 +34406,9 @@ pub const DataServer = struct {
             return error.MissingMetadataApi;
         }
         const identity = receipt.proof.identity;
-        const payload = try self.status_source.systemCatalog(a, context, .{ .sql_publication_capture_work = if (comptime @TypeOf(receipt.*) == CaptureWorker.Proofs.CollectionReceipt)
+        const payload = try self.status_source.systemCatalog(a, context, .{ .sql_publication_capture_work = if (schema)
+            .{ .schema_signing = identity }
+        else if (comptime @TypeOf(receipt.*) == CaptureWorker.Proofs.CollectionReceipt)
             .{ .collection = .{ .signing = .{ .permission = receipt.permission, .identity = identity } } }
         else
             .{ .signing = identity } });
@@ -58341,6 +58375,55 @@ fn consumerTests() type {
             try std.testing.expect(localPlacementEligible(hidden, registration, cached_root));
             hidden.store_id = 20;
             try std.testing.expect(!localPlacementEligible(hidden, registration, cached_root));
+        }
+
+        test "data runtime schema countersigning requires schema authority and selects the local verifier" {
+            const a = std.testing.allocator;
+            const Provider = struct {
+                calls: usize = 0,
+                const identity: @import("../metadata/store_root_enrollment.zig").Identity = .{
+                    .metadata_incarnation = "61616161616161616161616161616161".*,
+                    .node_id = 1,
+                    .store_id = 2,
+                    .root_incarnation = 3,
+                    .public_key = @splat(4),
+                };
+
+                fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
+                    return error.UnexpectedStatusRead;
+                }
+
+                fn call(ptr: *anyopaque, alloc: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                    try std.testing.expect(context.setting_admin and context.schema_validation_authority);
+                    try std.testing.expect(input == .sql_publication_capture_work);
+                    const work = input.sql_publication_capture_work;
+                    try std.testing.expect(work.signing == null and work.schema_signing != null);
+                    try std.testing.expectEqualDeep(identity, work.schema_signing.?);
+                    return alloc.dupe(u8, "null");
+                }
+            };
+            var provider = Provider{};
+            const server = try a.create(DataServer);
+            defer a.destroy(server);
+            server.remote_metadata = null;
+            server.data_raft = null;
+            server.api_server_cfg = .{ .deployment_mode = .standalone };
+            server.status_source = .{ .ptr = &provider, .vtable = &.{ .status = Provider.status, .system_catalog = Provider.call } };
+            const evidence = @import("../metadata/schema_validation/attestation.zig");
+            inline for (.{ evidence.SignedPreparation, evidence.SignedNativeObservation, evidence.SignedRaftObservation, evidence.SignedSnapshotParent, @import("../metadata/schema_validation/bootstrap.zig").CertifiedPreparation }) |Receipt| {
+                // Cached adoptions survive the request arena, including both
+                // signatures of a bootstrap. Reject borrowed evidence here.
+                try std.testing.expect(@FieldType(Receipt, "schema_validation_mldsa87") == ?@import("../metadata/hybrid_proof.zig").detached.EncodedSignature);
+                var receipt: Receipt = undefined;
+                receipt.proof.identity = Provider.identity;
+                receipt.schema_validation_mldsa87 = null;
+                try std.testing.expectError(error.Forbidden, server.countersignSchemaReceipt(a, &receipt, .{ .setting_admin = true }));
+                try server.countersignSchemaReceipt(a, &receipt, .{ .schema_validation_authority = true });
+                try std.testing.expect(receipt.schema_validation_mldsa87 == null);
+            }
+            try std.testing.expectEqual(@as(usize, 5), provider.calls);
         }
 
         test "data runtime schema recovery discovers sparse work without opening ten thousand idle owners" {

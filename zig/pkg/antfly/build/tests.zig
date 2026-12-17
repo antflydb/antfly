@@ -885,6 +885,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "hosted initial FK retirement page signature",
             "retirement ACK validates exact canceled work",
             "detached proof families preserve wire domains",
+            "system catalog schema validation inspects framed manifests",
+            "schema validation attestation",
+            "schema validation command fence",
+            "schema validation publication binds the SQL command",
             "CDC initialization attestation",
             "initial child physical attestation",
             "native primary readiness commits exact enrolled voters",
@@ -1414,6 +1418,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         auth.addImport("antfly_platform", platform_mod);
         module.addImport("usermgr_storage", auth);
     }
+    const schema_signer_tests = b.addTest(.{
+        .root_module = data_consumer_module,
+        .filters = &.{"data runtime schema countersigning"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-schema-signer-test", "Verify schema owner countersigning authority and evidence ownership")
+        .dependOn(&addFilteredTestRunArtifact(b, schema_signer_tests).step);
     const mounted_batch_tests = @import("linked_tests.zig").add(b, .{
         .name = "raft-mounted-batch-writer",
         .root_module = data_consumer_module,

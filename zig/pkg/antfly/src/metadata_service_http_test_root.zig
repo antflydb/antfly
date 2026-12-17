@@ -25,6 +25,10 @@ const http_routes = @import("metadata/http_routes.zig");
 const http_server = @import("metadata/http_server.zig");
 
 test {
+    _ = @import("api/schema_validation/plan_builder.zig");
+    _ = @import("metadata/schema_validation/plan.zig");
+    _ = @import("metadata/schema_validation/attestation.zig");
+    _ = @import("metadata/schema_validation/bootstrap.zig");
     _ = @import("api/logical_replication_publisher_attestation.zig");
     _ = @import("system_catalog/replication/installation.zig");
     _ = @import("api/store_root_enrollment_http.zig");

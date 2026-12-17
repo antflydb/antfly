@@ -367,6 +367,30 @@ def dependency_report_operations(source):
 
 
 class HybridProofPolicy(unittest.TestCase):
+    def test_schema_admission_binds_command_before_owner_verification(self):
+        root = ROOT / "antfly/src/api"
+        # All schema producers finalize the immutable plan at one boundary.
+        # Keep the fence in the digest and verify every owner before encoding.
+        self.assertEqual(
+            [
+                (path.relative_to(root).as_posix(), owner)
+                for path in root.rglob("*.zig")
+                for owner, _ in operations(path.read_text(), {"encodeBegin"})
+            ],
+            [("schema_validation/plan_builder.zig", "finalizePlan")],
+        )
+        source = (root / "schema_validation/plan_builder.zig").read_text()
+        self.assertEqual(
+            [
+                name
+                for owner, name in operations(
+                    source, {"schema_command_fence", "init", "verifyFor", "encodeBegin"}
+                )
+                if owner == "finalizePlan"
+            ],
+            ["schema_command_fence", "init", "verifyFor", "encodeBegin"],
+        )
+
     def test_primitive_verifier_inventory(self):
         # A new proof should use a registered family. Reviewing raw verifiers
         # independently of PQ calls also catches new classical-only paths.
@@ -643,6 +667,7 @@ class HybridProofPolicy(unittest.TestCase):
                 "fk_generation_pq_version",
                 "native_initial_child_version",
                 "logical_collection_pq_version",
+                "schema_validation_pq_version",
                 "logical_capture_pq_version",
             }
             <= versions

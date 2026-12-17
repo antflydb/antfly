@@ -33,6 +33,7 @@ pub const Policy = enum {
     fk_generation,
     native_initial_child,
     logical_collection,
+    schema_validation,
     logical_capture,
 
     pub fn version(comptime self: Policy) u16 {
@@ -46,6 +47,7 @@ pub const Policy = enum {
             .fk_generation => protocol.fk_generation_pq_version,
             .native_initial_child => protocol.native_initial_child_version,
             .logical_collection => protocol.logical_collection_pq_version,
+            .schema_validation => protocol.schema_validation_pq_version,
             .logical_capture => protocol.logical_capture_pq_version,
         };
     }

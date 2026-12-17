@@ -6040,6 +6040,20 @@ test "CDC initialization metadata requires enrolled ML-DSA after the proof floor
         const verifier = try store.negotiatedRootVerifierTxn(&txn, group, identity, .logical_capture);
         try std.testing.expectEqualSlices(u8, &public, verifier.?);
     }
+    // Capture activation alone never selects a schema signing key.
+    const schema_query: ApplyStore.publication_installation.WorkRequest = .{ .schema_signing = identity };
+    try std.testing.expectError(error.Forbidden, source.sqlPublicationCaptureWork(a, group, schema_query, .{}));
+    try std.testing.expectError(error.InvalidLogicalCaptureControl, source.sqlPublicationCaptureWork(a, group, .{ .signing = identity, .schema_signing = identity }, .{ .setting_admin = true }));
+    try std.testing.expectEqualStrings("null", try source.sqlPublicationCaptureWork(a, group, schema_query, .{ .setting_admin = true }));
+    upgraded.version = ProofPolicy.schema_validation.version();
+    try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, upgraded, .{}) });
+    const after_schema_activation = try source.snapshotBuilder().buildSnapshot(a, group);
+    try std.testing.expect(try target.snapshotBuilder().installSnapshot(a, group, 8, after_schema_activation));
+    for ([_]*ApplyStore{ &source, &target }) |store| {
+        const encoded_id = try store.sqlPublicationCaptureWork(a, group, schema_query, .{ .setting_admin = true });
+        const actual_id = try std.json.parseFromSliceLeaky([32]u8, a, encoded_id, .{});
+        try std.testing.expectEqualSlices(u8, &pq.key_id, &actual_id);
+    }
 }
 
 test "managed checkpoint proof floor survives standby replay and seed recovery" {
@@ -7099,6 +7113,80 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 const retried = try schema_validation.acknowledge(&txn, .fromHead(canceling), accepted_owner.ordinal, canceling.revision, .{ .native = canceled }, writer_context);
                 try std.testing.expectEqualDeep(terminal, retried);
                 _ = try store.updateListingStoreTxn(&txn, group, current.store_id, current);
+            }
+            {
+                var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+                defer arena.deinit();
+                const a = arena.allocator();
+                const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
+                const pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
+                const http = @import("../../api/store_root_enrollment_http.zig");
+                const upgrade = try std.json.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, proof.identity, root, pq), .{});
+                var activation: topology_protocol.Activation = .{ .version = ProofPolicy.schema_validation.version() - 1, .incarnation = proof.identity.metadata_incarnation, .member_count = 3, .membership_fingerprint = @splat(7) };
+                const activation_key = try ApplyStore.topologyActivationKeyForGroup(&key_buf, group);
+                try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
+                try store.applyStoreRootEnrollmentTxn(&txn, group, try std.json.Stringify.valueAlloc(a, try upgrade.toDomain(), .{}));
+                var hybrid = retained;
+                try hybrid.countersign(a, &pq);
+                var fresh = authority;
+                fresh.witness = .{ .preparation = hybrid };
+                try std.testing.expectError(error.IndexOwnerReceiptChanged, fresh.authorize(&txn, head, permission_owner, .begin));
+                activation.version = ProofPolicy.schema_validation.version();
+                try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
+                // A retained classical preparation remains valid, but cannot
+                // be presented again as a fresh witness after activation.
+                try authority.authorize(&txn, head, permission_owner, .begin);
+                try fresh.authorize(&txn, head, permission_owner, .begin);
+                fresh.witness = .{ .preparation = retained };
+                try std.testing.expectError(error.IndexOwnerReceiptChanged, fresh.authorize(&txn, head, permission_owner, .begin));
+                try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationPreparationTxn(&txn, group, permission_binding, 17, retained, null));
+                try store.verifySchemaValidationPreparationTxn(&txn, group, permission_binding, 17, hybrid, null);
+                try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationObservationTxn(&txn, group, binding, signed, null));
+                var observation = signed;
+                switch (observation) {
+                    inline else => |*value| try value.countersign(a, &pq),
+                }
+                _ = try store.verifySchemaValidationObservationTxn(&txn, group, binding, observation, null);
+                const context: ApplyStore.SchemaValidationContext = .{ .store = store, .group = group };
+                _ = try context.recheckStage(&txn, binding, signed, null);
+                _ = try context.recheckStage(&txn, binding, observation, null);
+                switch (observation) {
+                    inline else => |*value| value.schema_validation_mldsa87.?[0] ^= 1,
+                }
+                try std.testing.expectError(error.IndexOwnerReceiptChanged, context.recheckStage(&txn, binding, observation, null));
+                if (parent) |source| {
+                    // Both the ready ACK and its replacement root predate
+                    // activation. The live reporter is still mandatory.
+                    const recorded = try schema_validation.readHead(&txn, .fromHead(head));
+                    const accepted = try schema_validation.readOwner(&txn, recorded, permission_owner.ordinal);
+                    try schema_validation.requireCurrentStageAuthority(&txn, recorded, accepted, .ready, context);
+                    var stale = current;
+                    stale.reporter_incarnation += 1;
+                    _ = try store.updateListingStoreTxn(&txn, group, current.store_id, stale);
+                    try std.testing.expectError(error.IndexOwnerReceiptChanged, schema_validation.requireCurrentStageAuthority(&txn, recorded, accepted, .ready, context));
+                    _ = try store.updateListingStoreTxn(&txn, group, current.store_id, current);
+                    try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationSnapshotParentTxn(&txn, group, binding, 17, source, null));
+                    var grant = source;
+                    try grant.countersign(a, &pq);
+                    try store.verifySchemaValidationSnapshotParentTxn(&txn, group, binding, 17, grant, null);
+                    const scope: attestation.RaftScope = .{
+                        .metadata_incarnation = head.metadata_incarnation,
+                        .binding_digest = try attestation.bindingDigest(permission_binding),
+                        .identity = proof.identity,
+                        .reporter_incarnation = proof.reporter_incarnation,
+                        .replica_id = proof.authority.raft,
+                        .group_id = owner.group_id,
+                        .root_generation = proof.root_generation,
+                        .physical_root_incarnation = 17,
+                        .reported_term = source.value.completed.term,
+                        .reported_applied_index = source.value.completed.applied_index,
+                    };
+                    var boot = try @import("../schema_validation/bootstrap.zig").CertifiedPreparation.sign(retained, source.value.completed, scope, root);
+                    try boot.countersign(a, &pq);
+                    try context.verifyBootstrap(&txn, head, permission_owner, boot);
+                    boot.preparation.schema_validation_mldsa87 = null;
+                    try std.testing.expectError(error.IndexOwnerReceiptChanged, context.verifyBootstrap(&txn, head, permission_owner, boot));
+                }
             }
             var foreign_head = head;
             foreign_head.metadata_incarnation[0] ^= 1;
@@ -9624,6 +9712,17 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
     };
 
     pub fn run(comptime Driver: type) !void {
+        // Keep the complete Raft and native receipt generations in this
+        // fixture off the process's small default Debug stack.
+        const Scenario = struct {
+            fn execute() !void {
+                return runScenarios(Driver);
+            }
+        };
+        return runLargeRecoveryFixture(Scenario.execute);
+    }
+
+    fn runScenarios(comptime Driver: type) !void {
         const a = std.testing.allocator;
         var claims = [_]?ClaimScenario{ null, null };
         defer for (&claims) |*slot| {
@@ -25545,6 +25644,19 @@ pub const ApplyStore = struct {
         return decision.verifier(try enrolledKeyRowTxn(txn, group, enrolled));
     }
 
+    // Fresh receipts must meet their proof family's negotiated policy
+    // in the same metadata cut that authenticated the physical owner.
+    fn requireRootCountersignatureTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, receipt: anytype) !void {
+        const public = self.negotiatedRootVerifierTxn(txn, group, receipt.proof.identity, @TypeOf(receipt.proof).hybrid_policy.?) catch |err| switch (err) {
+            error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged => return error.IndexOwnerReceiptChanged,
+            else => return err,
+        };
+        receipt.verifyCountersignature(a, public) catch |err| switch (err) {
+            error.Forbidden => return error.IndexOwnerReceiptChanged,
+            else => return err,
+        };
+    }
+
     /// Resolve both live physical roots from one local metadata cut. The
     /// caller supplies the identities from its authorized cohort and is
     /// responsible for obtaining a linearizable metadata read before use.
@@ -33855,6 +33967,7 @@ pub const ApplyStore = struct {
     /// mutation guard remain admission's additional obligations.
     pub fn verifySchemaValidationPreparationTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, binding: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Binding, physical_root: u128, signed: @import("../schema_validation/attestation.zig").SignedPreparation, requirements: ?@import("antfly_local_sources").common_schema_readers.ReaderRequirements) !void {
         try signed.verifyFor(binding, physical_root);
+        try self.requireRootCountersignatureTxn(self.alloc, txn, group_id, signed);
         try self.requireOwnerRootProofTxn(txn, group_id, .{
             .group_id = binding.fence.owner_group_id,
             .namespace = binding.fence.namespace,
@@ -33867,6 +33980,7 @@ pub const ApplyStore = struct {
     /// source remain live. This helper stages no grant or owner mutation.
     pub fn verifySchemaValidationSnapshotParentTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, binding: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Binding, physical_root: u128, signed: @import("../schema_validation/attestation.zig").SignedSnapshotParent, requirements: ?@import("antfly_local_sources").common_schema_readers.ReaderRequirements) !void {
         try signed.verifyFor(binding, physical_root);
+        try self.requireRootCountersignatureTxn(self.alloc, txn, group_id, signed);
         const cut: ?@import("antfly_local_sources").storage_db_receipt_position.Position = if (signed.value.origin.applied) |value| .{ .raft = .{ .term = value.term, .index = value.index } } else null;
         try self.requireOwnerRootProofTxn(txn, group_id, .{
             .group_id = binding.fence.owner_group_id,
@@ -33894,10 +34008,12 @@ pub const ApplyStore = struct {
     /// that accepts this result. This method itself stages no writes, grants
     /// no admission and cannot replace the all-owner publication barrier.
     pub fn verifySchemaValidationObservationTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, binding: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Binding, signed: @import("../schema_validation/attestation.zig").SignedObservation, requirements: ?@import("antfly_local_sources").common_schema_readers.ReaderRequirements) !@import("../schema_validation/attestation.zig").VerifiedObservation {
-        return self.verifySchemaValidationObservationTxnMode(txn, group_id, binding, signed, requirements, false);
+        return self.verifySchemaValidationObservationTxnMode(txn, group_id, binding, signed, requirements, .fresh);
     }
 
-    fn verifySchemaValidationObservationTxnMode(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, binding: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Binding, signed: @import("../schema_validation/attestation.zig").SignedObservation, requirements: ?@import("antfly_local_sources").common_schema_readers.ReaderRequirements, cancellation_cleanup: bool) !@import("../schema_validation/attestation.zig").VerifiedObservation {
+    const SchemaObservationMode = enum { fresh, cleanup, retained };
+
+    fn verifySchemaValidationObservationTxnMode(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, binding: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Binding, signed: @import("../schema_validation/attestation.zig").SignedObservation, requirements: ?@import("antfly_local_sources").common_schema_readers.ReaderRequirements, mode: SchemaObservationMode) !@import("../schema_validation/attestation.zig").VerifiedObservation {
         try binding.validate();
         switch (signed) {
             inline else => |evidence| {
@@ -33907,6 +34023,11 @@ pub const ApplyStore = struct {
                 if (evidence.rooted.root_generation == 0 or evidence.proof.root_generation != evidence.rooted.root_generation or
                     (binding.authority == .native) != (evidence.proof.authority == .native)) return error.SchemaValidationJobChanged;
                 try evidence.proof.verify(try evidence.evidenceDigest());
+                // Only the ledger can select a previously admitted stage.
+                // A later activation cannot invalidate its classical proof.
+                // Retained hybrid evidence must still authenticate in full.
+                if (mode != .retained or evidence.schema_validation_mldsa87 != null)
+                    try self.requireRootCountersignatureTxn(self.alloc, txn, group_id, evidence);
                 const cut: @import("antfly_local_sources").storage_db_receipt_position.Position = if (comptime @hasField(@TypeOf(observation), "sequence"))
                     .{ .native = .{ .namespace = binding.fence.namespace, .sequence = observation.sequence } }
                 else
@@ -33916,7 +34037,7 @@ pub const ApplyStore = struct {
                     .namespace = binding.fence.namespace,
                     .authority = binding.authority,
                 }, cut, evidence.proof, requirements, .{
-                    .cleanup = cancellation_cleanup,
+                    .cleanup = mode == .cleanup,
                     .require_source_authority = true,
                     .completed = if (comptime @hasField(@TypeOf(evidence.rooted), "completed")) evidence.rooted.completed else null,
                 });
@@ -34965,6 +35086,7 @@ pub const ApplyStore = struct {
                 switch (witness) {
                     .preparation => |fresh| {
                         try fresh.verifyFor(owner.binding, owner.physical_root_incarnation);
+                        try self.store.requireRootCountersignatureTxn(self.store.alloc, txn, self.group, fresh);
                         try self.store.requireOwnerRootProofTxn(txn, self.group, .{
                             .group_id = owner.binding.fence.owner_group_id,
                             .namespace = owner.binding.fence.namespace,
@@ -34975,6 +35097,7 @@ pub const ApplyStore = struct {
                         _ = try schema_validation.verified(fresh, owner);
                         switch (fresh) {
                             inline else => |signed| {
+                                try self.store.requireRootCountersignatureTxn(self.store.alloc, txn, self.group, signed);
                                 const observed = signed.rooted.observation;
                                 const cut: @import("antfly_local_sources").storage_db_receipt_position.Position = if (comptime @hasField(@TypeOf(observed), "sequence"))
                                     .{ .native = .{ .namespace = owner.binding.fence.namespace, .sequence = observed.sequence } }
@@ -34995,6 +35118,9 @@ pub const ApplyStore = struct {
                 }
                 return;
             }
+            // The ledger already admitted these records under the activation
+            // at the time of publication. Recheck live owner authority without
+            // imposing today's signature floor on retained history.
             if (owner.root_epoch != 0) {
                 const epoch = try schema_validation.readRootEpoch(txn, head, owner, owner.root_epoch);
                 if (epoch.request.proposal == .native_bootstrap) {
@@ -35421,6 +35547,7 @@ pub const ApplyStore = struct {
     const SchemaValidationContext = struct {
         store: *ApplyStore,
         group: u64,
+        committed_begin: bool = false,
         partition_writer: ?fk_generation_publication.Id = null,
 
         fn requireCut(self: @This(), txn: *docstore.DocStore.Txn, plan: @import("../schema_validation/plan.zig").Plan, published: bool) !void {
@@ -35641,6 +35768,16 @@ pub const ApplyStore = struct {
             }
         }
         pub fn admit(self: @This(), txn: *docstore.DocStore.Txn, plan: @import("../schema_validation/plan.zig").Plan, preparations: []const @import("../schema_validation/attestation.zig").SignedPreparation) !void {
+            // checkBegin resolves exact replay before admission. Only a
+            // new plan requires the initiating SQL command to remain live.
+            if (plan.schema_command_fence) |fence| {
+                _ = try self.store.requireTopologyActivationTxn(txn, self.group, topology_protocol.fenced_schema_validation_version);
+                const incarnation = try catalogIncarnationTxn(txn, self.group);
+                @import("../../system_catalog/command_fence.zig").check(self.store.alloc, txn, self.group, incarnation, fence) catch |err| switch (err) {
+                    error.CatalogGenerationChanged, error.CatalogPublicationProofPending => if (self.committed_begin) return error.StaleSchemaValidationBegin else return err,
+                    else => return err,
+                };
+            }
             try self.requireCut(txn, plan, false);
             if (plan.type_change) |change| {
                 var region = std.heap.ArenaAllocator.init(self.store.alloc);
@@ -35722,9 +35859,12 @@ pub const ApplyStore = struct {
                 // Rejoin THIS writer's durable decision; all enrollment, cut,
                 // placement and namespace checks remain current and mandatory.
                 const cleanup = (head.phase == .canceling or head.phase == .canceled) and head.install_revision == 0;
-                return self.store.verifySchemaValidationObservationTxnMode(txn, self.group, binding, signed, required, cleanup);
+                return self.store.verifySchemaValidationObservationTxnMode(txn, self.group, binding, signed, required, if (cleanup) .cleanup else .fresh);
             };
             return self.store.verifySchemaValidationObservationTxn(txn, self.group, binding, signed, required);
+        }
+        pub fn recheckStage(self: @This(), txn: *docstore.DocStore.Txn, binding: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Binding, signed: @import("../schema_validation/attestation.zig").SignedObservation, required: ?@import("antfly_local_sources").common_schema_readers.ReaderRequirements) !@import("../schema_validation/attestation.zig").VerifiedObservation {
+            return self.store.verifySchemaValidationObservationTxnMode(txn, self.group, binding, signed, required, .retained);
         }
         pub fn verifyAdoption(self: @This(), txn: *docstore.DocStore.Txn, head: @import("../schema_validation/publication.zig").Head, owner: @import("../schema_validation/publication.zig").Owner, signed: @import("../schema_validation/attestation.zig").SignedObservation) !@import("../schema_validation/attestation.zig").VerifiedObservation {
             // Only THIS writer's irreversible pre-install cancellation may
@@ -35732,13 +35872,14 @@ pub const ApplyStore = struct {
             // authority and all native/replay/epoch checks remain mandatory.
             if (head.metadata_group_id != self.group) return error.InvalidGenerationPublication;
             const cleanup = head.phase == .canceling and head.install_revision == 0;
-            return self.store.verifySchemaValidationObservationTxnMode(txn, self.group, owner.binding, signed, head.reader_requirements, cleanup);
+            return self.store.verifySchemaValidationObservationTxnMode(txn, self.group, owner.binding, signed, head.reader_requirements, if (cleanup) .cleanup else .fresh);
         }
         pub fn verifyBootstrap(self: @This(), txn: *docstore.DocStore.Txn, head: @import("../schema_validation/publication.zig").Head, owner: @import("../schema_validation/publication.zig").Owner, signed: @import("../schema_validation/bootstrap.zig").CertifiedPreparation) !void {
             if (head.metadata_group_id != self.group) return error.InvalidGenerationPublication;
             try owner.validate(head);
             for (std.meta.tags(@import("../schema_validation/publication.zig").Stage)) |stage| if (owner.has(stage)) return error.SchemaValidationRuntimeRecoveryRequired;
             _ = try signed.attestedScope(owner.binding, head.metadata_incarnation);
+            try self.store.requireRootCountersignatureTxn(self.store.alloc, txn, self.group, signed);
             try self.store.requireOwnerRootProofTxn(txn, self.group, .{
                 .group_id = owner.binding.fence.owner_group_id,
                 .namespace = owner.binding.fence.namespace,
@@ -35756,6 +35897,7 @@ pub const ApplyStore = struct {
             try owner.validate(head);
             for (std.meta.tags(@import("../schema_validation/publication.zig").Stage)) |stage| if (owner.has(stage)) return error.SchemaValidationRuntimeRecoveryRequired;
             try signed.verifyFor(owner.binding, signed.value.physical_root_incarnation);
+            try self.store.requireRootCountersignatureTxn(self.store.alloc, txn, self.group, signed);
             try self.store.requireOwnerRootProofTxn(txn, self.group, .{
                 .group_id = owner.binding.fence.owner_group_id,
                 .namespace = owner.binding.fence.namespace,
@@ -35893,7 +36035,7 @@ pub const ApplyStore = struct {
         if (try stagingGet(txn, metadata_hot_standby.outbox_key) != null) return error.MetadataReplicationPending;
         var parsed = try schema_validation.parseCommand(self.alloc, bytes);
         defer parsed.deinit();
-        const context: SchemaValidationContext = .{ .store = self, .group = group_id };
+        const context: SchemaValidationContext = .{ .store = self, .group = group_id, .committed_begin = parsed.value == .begin };
         const lookup: ?schema_validation.Lookup = switch (parsed.value) {
             .begin => null,
             .ack => |ack| ack.lookup,
@@ -35920,7 +36062,12 @@ pub const ApplyStore = struct {
                 var buf: [192]u8 = undefined;
                 const incarnation = (try decodeMetadataIncarnationRecord(try txn.get(try metadataIncarnationKeyForGroup(&buf, group_id)))).incarnation;
                 if (prepared.head.metadata_group_id != group_id or !std.mem.eql(u8, &incarnation, &prepared.head.metadata_incarnation)) return error.MetadataIncarnationMismatch;
-                try schema_validation.begin(self.alloc, txn, &prepared, request.preparations, request.inputs, context);
+                schema_validation.begin(self.alloc, txn, &prepared, request.preparations, request.inputs, context) catch |err| switch (err) {
+                    // Only the pre-write command guard emits this error.
+                    // A successor may have fenced this proposer after preflight.
+                    error.StaleSchemaValidationBegin => return,
+                    else => return err,
+                };
             },
             .ack => |request| _ = try schema_validation.acknowledge(txn, request.lookup, request.ordinal, request.revision, request.signed, context),
             .authorize_parent => |request| _ = try schema_validation.authorizeParent(txn, request, context),
@@ -38217,17 +38364,20 @@ pub const ApplyStore = struct {
         };
         var host: Host = .{ .store = self, .txn = &txn, .group = group, .backing = backing };
         const incarnation = std.fmt.bytesToHex(try catalogIncarnationTxn(&txn, group), .lower);
-        if (request.signing) |identity| {
-            inline for (@typeInfo(publication_installation.WorkRequest).@"struct".field_names) |field| {
-                if (comptime !std.mem.eql(u8, field, "signing")) {
-                    if (@field(request, field) != null) return error.InvalidLogicalCaptureControl;
+        inline for (.{ "signing", "schema_signing" }) |selector| {
+            if (@field(request, selector)) |identity| {
+                const schema = comptime std.mem.eql(u8, selector, "schema_signing");
+                inline for (@typeInfo(publication_installation.WorkRequest).@"struct".field_names) |field| {
+                    if (comptime !std.mem.eql(u8, field, selector)) {
+                        if (@field(request, field) != null) return error.InvalidLogicalCaptureControl;
+                    }
                 }
+                _ = try self.standbyRelationActivationTxn(&txn, group, if (schema) topology_protocol.schema_validation_publication_version else topology_protocol.sql_publication_capture_version);
+                if (!std.mem.eql(u8, &identity.metadata_incarnation, &incarnation)) return error.StoreRootEnrollmentChanged;
+                const public = try self.negotiatedRootVerifierTxn(&txn, group, identity, if (schema) .schema_validation else .logical_capture);
+                const id: ?[32]u8 = if (public) |key| StoreRootSigning.pqKeyId(key) else null;
+                return std.json.Stringify.valueAlloc(backing, id, .{});
             }
-            _ = try self.standbyRelationActivationTxn(&txn, group, topology_protocol.sql_publication_capture_version);
-            if (!std.mem.eql(u8, &identity.metadata_incarnation, &incarnation)) return error.StoreRootEnrollmentChanged;
-            const public = try self.negotiatedRootVerifierTxn(&txn, group, identity, .logical_capture);
-            const id: ?[32]u8 = if (public) |key| StoreRootSigning.pqKeyId(key) else null;
-            return std.json.Stringify.valueAlloc(backing, id, .{});
         }
         if (request.subscription) |query| {
             if (request.ddl != null or request.slot != null or request.feed_capture != null or request.collection != null or request.after != null or request.permission != null or request.demand != null or request.demand_routes != null)
@@ -38681,19 +38831,6 @@ pub const ApplyStore = struct {
         } };
     }
 
-    // Fresh installation and transaction receipts must meet the policy
-    // in the same metadata cut that authenticated the physical owner.
-    fn requireCaptureCountersignatureTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, receipt: anytype) !void {
-        const public = self.negotiatedRootVerifierTxn(txn, group, receipt.proof.identity, @TypeOf(receipt.proof).hybrid_policy.?) catch |err| switch (err) {
-            error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged => return error.IndexOwnerReceiptChanged,
-            else => return err,
-        };
-        receipt.verifyCountersignature(a, public) catch |err| switch (err) {
-            error.Forbidden => return error.IndexOwnerReceiptChanged,
-            else => return err,
-        };
-    }
-
     const PublicationVerifier = struct {
         store: *ApplyStore,
         a: std.mem.Allocator,
@@ -38711,14 +38848,14 @@ pub const ApplyStore = struct {
                 .allow_empty_data_cut = observed.value.position == null and observed.ownerScope().authority == .raft,
                 .completed = observed.completed,
             });
-            try self.store.requireCaptureCountersignatureTxn(self.a, txn, self.group, observed);
+            try self.store.requireRootCountersignatureTxn(self.a, txn, self.group, observed);
         }
 
         pub fn receipt(self: @This(), txn: *docstore.DocStore.Txn, member: publication_installation.Member, value: proofs.GuardReceipt) !void {
             const request = capture.ObservationRequest.fromBinding(member.binding);
             try self.requireCurrent(txn, request, value.value.action == .activate);
             try self.store.requireOwnerRootProofTxn(txn, self.group, value.ownerScope(), value.value.position, value.proof, null, .{ .require_source_authority = true, .cleanup = value.value.action == .cancel });
-            try self.store.requireCaptureCountersignatureTxn(self.a, txn, self.group, value);
+            try self.store.requireRootCountersignatureTxn(self.a, txn, self.group, value);
             if (value.value.action == .prepare) try self.requireDrained(txn, request.physical_table_id);
         }
 
@@ -57361,7 +57498,7 @@ pub const ApplyStore = struct {
                 .require_source_authority = true,
                 .completed = receipt.completed,
             });
-            try self.requireCaptureCountersignatureTxn(a, txn, group, receipt);
+            try self.requireRootCountersignatureTxn(a, txn, group, receipt);
         }
         if (action == .publication_terminal) {
             _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.sql_publication_terminal_version);
@@ -57372,7 +57509,7 @@ pub const ApplyStore = struct {
                 .require_source_authority = true,
                 .completed = receipt.completed,
             });
-            try self.requireCaptureCountersignatureTxn(a, txn, group, receipt);
+            try self.requireRootCountersignatureTxn(a, txn, group, receipt);
         }
         if (action == .publication_vote) {
             _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.sql_publication_capture_version);
@@ -57381,7 +57518,7 @@ pub const ApplyStore = struct {
             try record.requirePublicationCapture(a, receipt.reference);
             if (receipt.proof.native_pin != null) return error.InvalidLogicalCaptureControl;
             try self.requireOwnerRootProofTxn(txn, group, receipt.ownerScope(), receipt.reference.position, receipt.proof, null, .{ .require_source_authority = true });
-            try self.requireCaptureCountersignatureTxn(a, txn, group, receipt);
+            try self.requireRootCountersignatureTxn(a, txn, group, receipt);
         }
         if (action == .publication_capacity) {
             _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.sql_publication_capture_version);
@@ -57404,7 +57541,7 @@ pub const ApplyStore = struct {
                 .require_source_authority = true,
                 .completed = receipt.completed,
             });
-            try self.requireCaptureCountersignatureTxn(a, txn, group, receipt);
+            try self.requireRootCountersignatureTxn(a, txn, group, receipt);
         }
     }
 
@@ -72319,6 +72456,19 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
             const record = (try schema_validation.Key.parse(row.key)) orelse return error.InvalidMetadataSnapshot;
             if (record.group != group_id) return error.InvalidMetadataSnapshot;
             required_version = @max(required_version, if (record.kind == .object_rename_source or (record.kind == .plan and @import("../schema_reader_wire.zig").requiresObjectRenames(row.value))) topology_protocol.sql_object_annotations_version else topology_protocol.schema_validation_publication_version);
+            // Schema publication records frame canonical JSON with a
+            // 12-byte header and a 32-byte digest. Only proof-bearing
+            // records can raise the schema signature decoder requirement.
+            switch (record.kind) {
+                .preparation, .proof, .parent, .root_epoch, .proof_history => {
+                    if (row.value.len < 44) return error.InvalidMetadataSnapshot;
+                    if (@import("../schema_reader_wire.zig").requiresSchemaValidationMldsa87(row.value[12 .. row.value.len - 32]))
+                        required_version = @max(required_version, ProofPolicy.schema_validation.version());
+                },
+                else => {},
+            }
+            if (record.kind == .plan and @import("../schema_reader_wire.zig").requiresSchemaCommandFence(row.value))
+                required_version = @max(required_version, topology_protocol.fenced_schema_validation_version);
             if (record.kind == .plan and @import("../schema_reader_wire.zig").requiresPartitionMembership(row.value))
                 required_version = @max(required_version, topology_protocol.sql_partition_membership_version);
         } else if (std.mem.startsWith(u8, row.key, @import("../table_lifecycle_lock.zig").allGroupsPrefix()) and
@@ -79405,6 +79555,81 @@ test "managed table file journal fences metadata voters, encrypted placements, s
     try std.testing.expectError(error.Forbidden, restored.managedFileOfferAssignment(group, try read.sign(root, .offer_file)));
     try std.testing.expectError(error.Forbidden, restored.managedFileProvisionTicketJson(a, group, try read.sign(root, .provision)));
     try std.testing.expectError(error.Forbidden, restored.managedRaftBootstrapTicketJson(a, group, try read.sign(root, .bootstrap)));
+}
+
+test "schema validation publication fences new admission but preserves exact replay after SQL command expiry" {
+    const plan_mod = @import("../schema_validation/plan.zig");
+    const contract = @import("antfly_local_sources").storage_db_relational_schema_owner_contract;
+    const attestation = @import("../schema_validation/attestation.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try ApplyStore.init(std.testing.allocator, .{ .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/schema-fence", .{tmp.sub_path}) });
+    defer store.deinit();
+    var fixture = try plan_mod.test_support.PlanFixture.init(a);
+    defer fixture.deinit();
+    var plan = fixture.plan();
+    const group = plan.metadata_group_id;
+    const input = try contract.encodeInputs(a, .{ plan.before.schema_json, plan.after.schema_json, "fixture-catalog", "[\"id\"]" });
+    for (&fixture.intents) |*intent| {
+        intent.binding.inputs = contract.hash(input);
+        intent.binding.fence.catalog_digest = contract.hash("fixture-catalog");
+    }
+    var incarnation: [16]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&incarnation, &plan.metadata_incarnation);
+    plan.schema_command_fence = .{
+        .group = group,
+        .backend = .{ .incarnation = incarnation, .id = @splat(2), .fence = 1 },
+        .command = .{ .sequence = 1, .nonce = @splat(3), .executor = @splat(4) },
+        .database = 1,
+        .principal = @splat(5),
+        .standalone = false,
+    };
+    var prepared = try plan_mod.Prepared.init(a, plan);
+    defer prepared.deinit();
+    const lookup = schema_validation.Lookup.fromHead(prepared.head);
+    const proofs = [_]attestation.SignedPreparation{
+        try schema_validation.testPreparation(prepared.head, prepared.owners[0]),
+        try schema_validation.testPreparation(prepared.head, prepared.owners[1]),
+    };
+    var canonical = try plan_mod.parse(a, prepared.encoded);
+    defer canonical.deinit();
+    const bytes = try schema_validation.encodeBegin(a, .{ .plan = canonical.value, .preparations = &proofs, .inputs = &.{input} });
+    try std.testing.expectEqual(topology_protocol.fenced_schema_validation_version, schema_validation.requiredDecoderVersion(bytes));
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = plan.metadata_incarnation });
+    var activation: topology_protocol.Activation = .{ .version = topology_protocol.fenced_schema_validation_version - 1, .incarnation = plan.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, activation, .{}) });
+    try adoptRelationWriterForTest(&store, a, group);
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.schemaValidationPreflightJson(a, group, bytes));
+    activation.version = topology_protocol.fenced_schema_validation_version;
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, activation, .{}) });
+    // An expired registration must reject preflight but allow a committed
+    // proposal to advance the log without reserving the table or plan.
+    try std.testing.expectError(error.CatalogGenerationChanged, store.schemaValidationPreflightJson(a, group, bytes));
+    const malformed = try a.dupe(u8, bytes);
+    malformed[malformed.len - 1] ^= 1;
+    try std.testing.expectError(error.InvalidGenerationPublication, store.applyStandaloneCommand(group, .{ .apply_schema_validation = malformed }));
+    try store.applyStandaloneCommand(group, .{ .apply_schema_validation = bytes });
+    {
+        var txn = try store.store.beginWriteTxn();
+        errdefer txn.abort();
+        try std.testing.expectError(error.GenerationPublicationNotFound, schema_validation.readHead(&txn, lookup));
+        try std.testing.expect(try @import("../table_lifecycle_lock.zig").read(&txn, group, lookup.table) == null);
+        // Seed the exact ledger state left by an earlier accepted command.
+        // No live SQL registration remains when the caller retries.
+        const PriorAdmission = struct {
+            pub fn admit(_: @This(), _: anytype, _: plan_mod.Plan, _: []const attestation.SignedPreparation) !void {}
+        };
+        try schema_validation.begin(a, &txn, &prepared, &proofs, &.{input}, PriorAdmission{});
+        try txn.commit();
+    }
+    _ = try store.schemaValidationPreflightJson(a, group, bytes);
+    try store.applyStandaloneCommand(group, .{ .apply_schema_validation = bytes });
+    var read = try store.store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expectEqualDeep(prepared.head, try schema_validation.readHead(&read, lookup));
 }
 
 test "schema validation publication command codec and snapshot registry require durable activation" {
@@ -100176,10 +100401,14 @@ fn verifyManagedRangeStreamForTest(
 test "managed hidden table staging rolls back with live occupancy and rebuilds from its source" {
     // The three-voter Debug fixture retains over 8 MiB of locals and
     // temporaries before it enters the replay and rotation call chains.
-    if (builtin.mode != .debug) return runManagedHiddenTableRecovery();
+    return runLargeRecoveryFixture(runManagedHiddenTableRecovery);
+}
+
+fn runLargeRecoveryFixture(comptime scenario: anytype) !void {
+    if (builtin.mode != .debug) return scenario();
     const Worker = struct {
         fn run(result: *anyerror!void) void {
-            result.* = runManagedHiddenTableRecovery();
+            result.* = scenario();
         }
     };
     var result: anyerror!void = undefined;

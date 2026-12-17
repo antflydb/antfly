@@ -103,11 +103,11 @@ pub const Family = enum {
             .logical_collection => .{ .signature = "antfly/logical-collection/signature/v1\x00", .accepted = "antfly/logical-collection/accepted/v1\x00", .policy = .logical_collection },
             .managed_file => .{ .signature = "antfly/managed-table/store-install/v1", .accepted = "antfly/managed-table/accepted-install/v1", .policy = .managed_file },
             .native_restore => .{ .signature = "antfly/native-restore-acceptance/signature/v1", .accepted = "antfly/native-restore-acceptance/accepted/v1", .policy = .native_restore },
-            .schema_bootstrap => .{ .signature = "antfly/schema-validation-bootstrap-root/v1", .accepted = "antfly/schema-validation-bootstrap-accepted-root/v1", .policy = null },
-            .schema_native => .{ .signature = "antfly/schema-validation-native-observation/v1", .accepted = "antfly/schema-validation-native-accepted-root/v1", .policy = null },
-            .schema_preparation => .{ .signature = "antfly/schema-validation-preparation/v1", .accepted = "antfly/schema-validation-preparation-accepted-root/v1", .policy = null },
-            .schema_raft => .{ .signature = "antfly/schema-validation-raft-observation/v1", .accepted = "antfly/schema-validation-raft-accepted-root/v1", .policy = null },
-            .schema_snapshot_parent => .{ .signature = "antfly/schema-validation-snapshot-parent/v1", .accepted = "antfly/schema-validation-snapshot-parent-accepted-root/v1", .policy = null },
+            .schema_bootstrap => .{ .signature = "antfly/schema-validation-bootstrap-root/v1", .accepted = "antfly/schema-validation-bootstrap-accepted-root/v1", .policy = .schema_validation },
+            .schema_native => .{ .signature = "antfly/schema-validation-native-observation/v1", .accepted = "antfly/schema-validation-native-accepted-root/v1", .policy = .schema_validation },
+            .schema_preparation => .{ .signature = "antfly/schema-validation-preparation/v1", .accepted = "antfly/schema-validation-preparation-accepted-root/v1", .policy = .schema_validation },
+            .schema_raft => .{ .signature = "antfly/schema-validation-raft-observation/v1", .accepted = "antfly/schema-validation-raft-accepted-root/v1", .policy = .schema_validation },
+            .schema_snapshot_parent => .{ .signature = "antfly/schema-validation-snapshot-parent/v1", .accepted = "antfly/schema-validation-snapshot-parent-accepted-root/v1", .policy = .schema_validation },
             .source_apply => .{ .signature = "antfly/source-apply/signature/v1\x00", .accepted = "antfly/source-apply/accepted/v1\x00", .policy = null, .group_floor = .replication_receipts },
             .source_physical_ack => .{ .signature = "antfly/source-physical-ack/signature/v1\x00", .accepted = "antfly/source-physical-ack/accepted/v1\x00", .policy = null, .group_floor = .replication_receipts },
         };
@@ -121,18 +121,8 @@ comptime {
     var count: usize = 0;
     for (families) |family| {
         const pair = family.domains();
-        // Only existing, not-yet-migrated transcripts can lack a hybrid
-        // policy. Adding a family must select a coordinated decoder floor.
-        if (pair.policy != null and pair.group_floor != null) @compileError("ambiguous proof policy");
-        if (pair.policy == null and pair.group_floor == null) switch (family) {
-            .schema_bootstrap,
-            .schema_native,
-            .schema_preparation,
-            .schema_raft,
-            .schema_snapshot_parent,
-            => {},
-            else => @compileError("new store root proof must declare a hybrid policy"),
-        };
+        if ((pair.policy == null) == (pair.group_floor == null))
+            @compileError("store root proof must declare exactly one hybrid policy");
         for ([_][]const u8{ pair.signature, pair.accepted }) |domain| {
             if (domain.len == 0) @compileError("empty store root domain");
             for (seen[0..count]) |prior| {

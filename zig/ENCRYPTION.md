@@ -10667,9 +10667,41 @@ Compilation rejects duplicate domains and requires a hybrid policy for new
 families. The registry links index ownership, managed-file installation and
 native restore to their respective decoder policies. The subscription
 stage and physical acknowledgment receipts share a metadata-group
-minimum. Five registered families remain classical. They cover schema
-bootstrap, native observation, preparation, Raft observation and snapshot
-parent validation.
+minimum. Every registered store-root family now declares exactly one
+activation policy. Other signature protocols and historical key archives
+still require independent qualification.
+
+Decoder 351 binds schema validation initiated by a PostgreSQL command
+to that command's executor, principal, database and sequence. The
+[immutable plan](pkg/antfly/src/metadata/schema_validation/plan.zig)
+includes the fence in its digest. Dispatch compares the submitted
+identity with the caller's identity. Metadata checks the live owner before
+staging a new admission. An exact retry of accepted work can recover
+the recorded outcome after the command expires. Unfenced historical
+plans retain their original encoding and digest.
+
+Decoder 350 adds ML-DSA-87 to [schema validation receipts](pkg/antfly/src/metadata/schema_validation/attestation.zig).
+Upgrade data owners before activating the policy. Preparation, native
+observation, Raft observation, snapshot parent and bootstrap use separate
+signature contexts. Bootstrap authenticates the enclosed preparation and
+the outer certificate. Fresh evidence from a PQ-enrolled root requires
+both signatures. Rechecking an accepted classical observation at install
+or publish still checks live owner authority. A retained countersignature
+must verify if present. A snapshot carrying hybrid evidence requires
+decoder 350 or later, and a retained fenced plan requires 351. This does
+not provide an archive of retired verifier keys.
+
+The [PostgreSQL recovery tests](e2e/antfly/test_pgwire_replication.py)
+exercise a populated table through `ALTER COLUMN ... SET NOT NULL`.
+Both a classical and a hybrid native owner preserve the row and reject a
+null insert after a crash. Withholding the hybrid signing identity prevents
+admission and leaves the column nullable. The encrypted Raft case uses
+three enrolled data voters. It restarts all three metadata voters, waits
+for a stable leader and then stops all three data voters. It checks the
+stopped disks for the generated row marker, reopens the data voters, reads
+the row through each listener and checks SQLSTATE `23502`. Replacement
+of the schema owner during a pending
+validation and recovery under a retired verifier require separate drills.
 
 Decoder 349 extends hybrid verification to all six logical capture
 families. Upgrade data owners before activating the decoder. The

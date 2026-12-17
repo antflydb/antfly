@@ -869,6 +869,7 @@ pub const SubscriptionApplyWork = struct {
 
 pub const WorkRequest = struct {
     signing: ?@import("../../metadata/store_root_enrollment.zig").Identity = null,
+    schema_signing: ?@import("../../metadata/store_root_enrollment.zig").Identity = null,
     subscription: ?struct { after: ?u64 = null, recovery: ?struct { after: ?[16]u8 = null } = null } = null,
     ddl: ?DdlQuery = null,
     slot: ?SlotRead = null,
@@ -884,6 +885,7 @@ pub const WorkRequest = struct {
         inline for (@typeInfo(WorkRequest).@"struct".field_names) |field| {
             if ((!std.mem.eql(u8, field, "signing") or self.signing != null) and
                 (!std.mem.eql(u8, field, "collection") or self.collection != null) and
+                (!std.mem.eql(u8, field, "schema_signing") or self.schema_signing != null) and
                 (!std.mem.eql(u8, field, "feed_capture") or self.feed_capture != null) and
                 (!std.mem.eql(u8, field, "slot") or self.slot != null))
             {

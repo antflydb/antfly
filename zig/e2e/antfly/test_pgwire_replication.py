@@ -94,6 +94,75 @@ def _journal_client(server, psql, port):
     return sql, eventually
 
 
+def _enroll_native_owner(binary, server, hybrid):
+    status = requests.get(f"{server.metadata_admin_url}/metadata/v1/status", timeout=5)
+    status.raise_for_status()
+    for command in ["proof", "prepare-pq-enrollment"] if hybrid else ["proof"]:
+        proof = subprocess.check_output(
+            [
+                binary,
+                "internal",
+                "store-root",
+                command,
+                "--replica-root-dir",
+                str(server.replica_root),
+                "--metadata-incarnation",
+                status.json()["metadata_incarnation"],
+                "--node-id",
+                "2",
+                "--store-id",
+                "2",
+            ],
+            timeout=10,
+        )
+        _enroll_store_root_once(requests, server.api_url, json.loads(proof))
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("hybrid", [False, True], ids=["classical", "hybrid"])
+def test_schema_validation_enrolled_owner_recovery(hybrid):
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    psql = os.environ.get("ANTFLY_TEST_PSQL_BIN") or shutil.which("psql")
+    if not psql:
+        pytest.skip("requires psql")
+    port = find_free_port()
+    server = harness.StatefulAntflyServer(
+        binary,
+        "127.0.0.1",
+        0,
+        auth_enabled=True,
+        data_config={"pgwire": {"enabled": True, "bind_port": port}},
+    )
+    sql, eventually = _journal_client(server, psql, port)
+    try:
+        eventually("CREATE TABLE schema_probe (id BIGINT PRIMARY KEY, label TEXT)")
+        eventually("INSERT INTO schema_probe VALUES (1, 'preserved')")
+        _enroll_native_owner(binary, server, hybrid)
+        ddl = "ALTER TABLE schema_probe ALTER COLUMN label SET NOT NULL"
+        if hybrid:
+            with _withhold_publication_signer(server.replica_root):
+                rejected = sql(ddl)
+                assert rejected.returncode != 0, rejected.stdout
+            eventually("INSERT INTO schema_probe VALUES (2, NULL)")
+            eventually("UPDATE schema_probe SET label = 'fixed' WHERE id = 2")
+        eventually(ddl)
+        server.pause(crash=True)
+        server.resume()
+        expected = "preserved" + ("\nfixed" if hybrid else "")
+
+        def recovered():
+            rows = sql("SELECT label FROM schema_probe ORDER BY id")
+            return rows.returncode == 0 and rows.stdout.strip() == expected
+
+        assert wait_until(recovered, timeout_s=45), server.debug_logs()
+        violation = sql("INSERT INTO schema_probe VALUES (3, NULL)")
+        assert violation.returncode != 0 and "23502" in violation.stderr, violation
+    finally:
+        server.stop()
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("hybrid", [False, True], ids=["classical", "hybrid"])
 def test_journal_publication_requires_enrolled_root(hybrid):
@@ -122,29 +191,7 @@ def test_journal_publication_requires_enrolled_root(hybrid):
         assert "physical store root is not enrolled" in rejected.stderr
         eventually("INSERT INTO publication_probe VALUES (2)")
 
-        status = requests.get(
-            f"{server.metadata_admin_url}/metadata/v1/status", timeout=5
-        )
-        status.raise_for_status()
-        for command in ["proof", "prepare-pq-enrollment"] if hybrid else ["proof"]:
-            proof = subprocess.check_output(
-                [
-                    binary,
-                    "internal",
-                    "store-root",
-                    command,
-                    "--replica-root-dir",
-                    str(server.replica_root),
-                    "--metadata-incarnation",
-                    status.json()["metadata_incarnation"],
-                    "--node-id",
-                    "2",
-                    "--store-id",
-                    "2",
-                ],
-                timeout=10,
-            )
-            _enroll_store_root_once(requests, server.api_url, json.loads(proof))
+        _enroll_native_owner(binary, server, hybrid)
         if hybrid:
             # The catalog can create the draft without owner evidence. An
             # enrolled owner with no signing seed must leave it unbound.
@@ -279,8 +326,8 @@ def test_offline_session_encryption(monkeypatch, trusted):
             server.stop()
 
 
-@pytest.mark.e2e_resource("antfly_process")
-def test_encrypted_raft_journal_publication_recovery(monkeypatch):
+@contextmanager
+def _encrypted_raft_owner_cluster(monkeypatch, name):
     from encrypted_volumes import encrypted_image
 
     binary = harness.resolve_binary_path(
@@ -289,7 +336,7 @@ def test_encrypted_raft_journal_publication_recovery(monkeypatch):
     psql = os.environ.get("ANTFLY_TEST_PSQL_BIN") or shutil.which("psql")
     if not psql:
         pytest.skip("requires psql")
-    with encrypted_image("raft-journal") as work:
+    with encrypted_image(name) as work:
         monkeypatch.setenv("TMPDIR", str(work))
         monkeypatch.setenv(
             "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", harness.AUTH_BOOTSTRAP_PASSWORD
@@ -305,66 +352,112 @@ def test_encrypted_raft_journal_publication_recovery(monkeypatch):
         )
         try:
             server._enroll_store_roots(prepare_pq=True)
-            sql, eventually = _journal_client(server, psql, server.pgwire_ports[0])
-            eventually(
-                "CREATE TABLE publication_probe (id BIGINT PRIMARY KEY, secret TEXT)"
-            )
-            eventually("INSERT INTO publication_probe VALUES (1, 'seed')")
-            admitted = sql("CREATE PUBLICATION changes FOR TABLE publication_probe")
-            if admitted.returncode:
-                assert "ERROR:  40003:" in admitted.stderr, admitted.stderr
-            roots = [
-                volume / f"data-{node}-replicas"
-                for node, volume in zip(
-                    server.data_node_ids, server.data_volumes, strict=True
-                )
-            ]
-            leader = server.metadata_stable_leader_id(timeout_s=30)
-            assert leader is not None, server.debug_logs()
-            groups = server.metadata_snapshot(leader - 1)["ranges"]
-            assert len(groups) == 1, groups
-            status = server.wait_for_group_leader(int(groups[0]["group_id"]))
-            node = int(status["leader_store_id"])
-            sql, eventually = _journal_client(
-                server, psql, server.pgwire_ports[server.data_node_ids.index(node)]
-            )
-            aborted, committed = (os.urandom(24).hex() for _ in range(2))
-            capture = _check_collection_signer_recovery(
-                server,
-                sql,
-                server.metadata_admin_urls[leader - 1],
-                roots,
-                f"INSERT INTO publication_probe VALUES (73, '{aborted}')",
-            )
-            server.assert_processes_alive()
-            eventually(f"INSERT INTO publication_probe VALUES (74, '{committed}')")
-            server.restart_cold_majority(
-                metadata=False,
-                voters=(0, 1, 2),
-                inspect_stopped=lambda: _assert_table_protection(
-                    server,
-                    [int(capture["group_id"])],
-                    _retained_row_markers({"aborted": aborted, "committed": committed}),
-                ),
-            )
-            for port in server.pgwire_ports:
-                read, _ = _journal_client(server, psql, port)
-
-                def recovered():
-                    result = read(
-                        "SELECT id, secret FROM publication_probe ORDER BY id"
-                    )
-                    return (
-                        result.returncode == 0
-                        and result.stdout.strip() == f"1|seed\n74|{committed}"
-                    )
-
-                assert wait_until(recovered, timeout_s=45), server.debug_logs()
+            yield server, psql
         except Exception:
             print(server.debug_logs())
             raise
         finally:
             server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_encrypted_raft_schema_validation_recovery(monkeypatch):
+    with _encrypted_raft_owner_cluster(monkeypatch, "raft-schema") as (server, psql):
+        _, eventually = _journal_client(server, psql, server.pgwire_ports[0])
+        eventually("CREATE TABLE schema_probe (id BIGINT PRIMARY KEY, label TEXT)")
+        secret = os.urandom(24).hex()
+        eventually(f"INSERT INTO schema_probe VALUES (1, '{secret}')")
+        leader = server.metadata_stable_leader_id(timeout_s=30)
+        assert leader is not None, server.debug_logs()
+        groups = server.metadata_snapshot(leader - 1)["ranges"]
+        assert len(groups) == 1, groups
+        group = int(groups[0]["group_id"])
+        node = int(server.wait_for_group_leader(group)["leader_store_id"])
+        _, eventually = _journal_client(
+            server, psql, server.pgwire_ports[server.data_node_ids.index(node)]
+        )
+        eventually("ALTER TABLE schema_probe ALTER COLUMN label SET NOT NULL")
+        # Reopen the accepted schema plan and enrolled verifiers before
+        # restarting the data owners on their original encrypted replicas.
+        server.restart_cold_majority(metadata=True, voters=(0, 1, 2))
+        assert server.metadata_stable_leader_id(timeout_s=45) is not None, (
+            server.debug_logs()
+        )
+        server.restart_cold_majority(
+            metadata=False,
+            voters=(0, 1, 2),
+            inspect_stopped=lambda: _assert_table_protection(
+                server, [group], _retained_row_markers({"label": secret})
+            ),
+        )
+        for port in server.pgwire_ports:
+            read, _ = _journal_client(server, psql, port)
+
+            def recovered():
+                rows = read("SELECT label FROM schema_probe WHERE id = 1")
+                return rows.returncode == 0 and rows.stdout.strip() == secret
+
+            assert wait_until(recovered, timeout_s=45), server.debug_logs()
+            violation = read("INSERT INTO schema_probe VALUES (2, NULL)")
+            assert violation.returncode != 0 and "23502" in violation.stderr, violation
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_encrypted_raft_journal_publication_recovery(monkeypatch):
+    with _encrypted_raft_owner_cluster(monkeypatch, "raft-journal") as (server, psql):
+        sql, eventually = _journal_client(server, psql, server.pgwire_ports[0])
+        eventually(
+            "CREATE TABLE publication_probe (id BIGINT PRIMARY KEY, secret TEXT)"
+        )
+        eventually("INSERT INTO publication_probe VALUES (1, 'seed')")
+        admitted = sql("CREATE PUBLICATION changes FOR TABLE publication_probe")
+        if admitted.returncode:
+            assert "ERROR:  40003:" in admitted.stderr, admitted.stderr
+        roots = [
+            volume / f"data-{node}-replicas"
+            for node, volume in zip(
+                server.data_node_ids, server.data_volumes, strict=True
+            )
+        ]
+        leader = server.metadata_stable_leader_id(timeout_s=30)
+        assert leader is not None, server.debug_logs()
+        groups = server.metadata_snapshot(leader - 1)["ranges"]
+        assert len(groups) == 1, groups
+        status = server.wait_for_group_leader(int(groups[0]["group_id"]))
+        node = int(status["leader_store_id"])
+        sql, eventually = _journal_client(
+            server, psql, server.pgwire_ports[server.data_node_ids.index(node)]
+        )
+        aborted, committed = (os.urandom(24).hex() for _ in range(2))
+        capture = _check_collection_signer_recovery(
+            server,
+            sql,
+            server.metadata_admin_urls[leader - 1],
+            roots,
+            f"INSERT INTO publication_probe VALUES (73, '{aborted}')",
+        )
+        server.assert_processes_alive()
+        eventually(f"INSERT INTO publication_probe VALUES (74, '{committed}')")
+        server.restart_cold_majority(
+            metadata=False,
+            voters=(0, 1, 2),
+            inspect_stopped=lambda: _assert_table_protection(
+                server,
+                [int(capture["group_id"])],
+                _retained_row_markers({"aborted": aborted, "committed": committed}),
+            ),
+        )
+        for port in server.pgwire_ports:
+            read, _ = _journal_client(server, psql, port)
+
+            def recovered():
+                result = read("SELECT id, secret FROM publication_probe ORDER BY id")
+                return (
+                    result.returncode == 0
+                    and result.stdout.strip() == f"1|seed\n74|{committed}"
+                )
+
+            assert wait_until(recovered, timeout_s=45), server.debug_logs()
 
 
 def _publication_catalog_read(url, request):
