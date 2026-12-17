@@ -3470,7 +3470,7 @@ pub const ProvisionedTableReadSource = struct {
                 .local => self.source.groupLocalSourceWithFence(self.catalog_fence).tryStatementReadFenceGroupLocal(a, self.catalog_fence.route.group_id, self.table, opts, .stale),
                 .remote => |remote| Client.capture(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns),
             }) orelse return null;
-            return .{ .ptr = raw, .remote = self.route == .remote, .validate_fn = validate, .release_fn = release };
+            return .{ .ptr = raw, .remote = self.route == .remote, .cleanup_timeout_ms = if (self.route == .remote) Client.fenceCleanupTimeout(self.held.?) else null, .validate_fn = validate, .release_fn = release };
         }
         fn release(raw: *anyopaque) void {
             const self = get(raw);
@@ -3668,7 +3668,14 @@ pub const ProvisionedTableReadSource = struct {
         const groups = try a.alloc(RankedGroup, count);
         defer a.free(groups);
         var ready: usize = 0;
-        defer for (groups[0..ready]) |*group| group.deinit();
+        defer {
+            var cleanup = sc.Cleanup{};
+            for (groups[0..ready]) |*group| cleanup.remaining += @intFromBool(group.prepared_remote != null);
+            for (groups[0..ready]) |*group| {
+                if (group.prepared_remote) |*remote| remote.client.cleanup_timeout_ms = cleanup.next();
+                group.deinit();
+            }
+        }
         const participants = try a.alloc(sc.Participant(RoutedRankedPin), count);
         defer a.free(participants);
         for (prepared.group_ids, groups, participants, 0..) |group, *state, *participant, i| {
@@ -10498,6 +10505,10 @@ pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequ
 }
 
 const RoutedRankedPin = struct {
+    pub fn setCleanupTimeout(self: *@This(), ms: u32) void {
+        self.owner.remote.client.cleanup_timeout_ms = ms;
+    }
+
     const Native = @import("antfly_local_sources").storage_statement_read_fence.RankedRead;
     const Remote = @import("retained_read_client.zig").Client.Ranked;
     request: db_mod.types.SearchRequest,

@@ -502,6 +502,7 @@ pub const Proof = struct {
 /// Backing state belongs to the participant and must remain address-stable.
 /// Validation must reject expired, rerouted, or replaced owners.
 pub const Fence = struct {
+    cleanup_timeout_ms: ?*u32 = null,
     remote: bool = false,
     ptr: *anyopaque,
     validate_fn: *const fn (*anyopaque) anyerror!void,
@@ -618,15 +619,55 @@ pub fn Cohort(comptime Pin: type) type {
     };
 }
 
+/// Divide one transport allowance among the remaining remote closes.
+/// Reassign unused milliseconds on each turn. Even after a scheduler
+/// overrun, attempt each close with the minimum nonzero wire timeout:
+/// request expiry does not mean an owner's apply fence has expired.
+pub const Cleanup = struct {
+    remaining: usize = 0,
+    deadline_ns: ?u64 = null,
+
+    pub fn next(self: *@This()) u32 {
+        return self.at(time.monotonicNs());
+    }
+
+    fn at(self: *@This(), now: u64) u32 {
+        if (self.deadline_ns == null) self.deadline_ns = now +| 512 * std.time.ns_per_ms;
+        const available = (self.deadline_ns.? -| now) / std.time.ns_per_ms;
+        const share = available / self.remaining;
+        self.remaining -= 1;
+        return @intCast(std.math.clamp(share, 1, 100));
+    }
+};
+
+test "retained read client search cohort shares cleanup across unreachable owners" {
+    var budget = Cleanup{ .remaining = 128 };
+    var elapsed: u64 = 0;
+    while (budget.remaining != 0) {
+        const ms = budget.at(elapsed);
+        try std.testing.expect(ms >= 1 and ms <= 100);
+        elapsed += @as(u64, ms) * std.time.ns_per_ms;
+    }
+    try std.testing.expectEqual(512 * std.time.ns_per_ms, elapsed);
+    budget = .{ .remaining = 8 };
+    try std.testing.expectEqual(64, budget.at(0));
+    try std.testing.expectEqual(73, budget.at(std.time.ns_per_ms));
+    try std.testing.expectEqual(1, budget.at(std.time.ns_per_s));
+}
+
 fn releaseReaders(comptime Pin: type, readers: []Reader(Pin)) void {
     // Remote close may wait on transport. Retire local versions first,
     // including a partially pinned cohort on cancellation or proof failure.
     // Only the independent location flag survives deinit of the pin.
+    var budget = Cleanup{};
+    for (readers) |*entry| budget.remaining += @intFromBool(entry.remote);
     inline for (.{ false, true }) |remote| {
         var i = readers.len;
         while (i > 0) {
             i -= 1;
-            if (readers[i].remote == remote) readers[i].value.deinit();
+            if (readers[i].remote != remote) continue;
+            if (remote and @hasDecl(Pin, "setCleanupTimeout")) readers[i].value.setCleanupTimeout(budget.next());
+            readers[i].value.deinit();
         }
     }
 }
@@ -731,12 +772,19 @@ fn releaseFences(fences: []Fence, held: *usize) void {
     const count = held.*;
     held.* = 0;
     if (count == 0) return;
+    var budget = Cleanup{};
+    for (fences[0..count]) |fence| budget.remaining += @intFromBool(fence.remote);
     for ([_]bool{ false, true }) |remote| {
         var i = count;
         while (i != 0) {
             i -= 1;
             const fence = fences[i];
-            if (fence.remote == remote) fence.release_fn(fence.ptr);
+            if (fence.remote != remote) continue;
+            if (remote) {
+                const ms = budget.next();
+                if (fence.cleanup_timeout_ms) |slot| slot.* = ms;
+            }
+            fence.release_fn(fence.ptr);
         }
     }
 }
