@@ -70,6 +70,7 @@ from recovery.snapshots import (
     EBS,
     VAULTS,
     GCP_DISK,
+    SnapshotPaths,
     check_mounts,
     check_shared_contents,
     snapshot_identities,
@@ -509,7 +510,7 @@ class FleetEvidence:
         self.envelope_bindings = []
         self.directory_paths = {}
         self.restored_from = None
-        self.snapshot_paths = set()
+        self.snapshot_paths = SnapshotPaths()
 
     def components(self, dependencies, *, digest, **resource):
         row = self._observe(
@@ -1325,9 +1326,7 @@ def match_local_inventory(
             continue
         match_local_artifact(item, row)
         if snapshot_paths is not None:
-            snapshot_paths.add(inventory_dir / item["path"])
-            if item["format"].startswith("directory_") and "envelope" in item:
-                snapshot_paths.add(inventory_dir / item["envelope"])
+            snapshot_paths.register(inventory_dir, item, row)
         if "quepaxa_history" in item:
             # All voters sealed one ready cut for this catalog group and
             # epoch. Each manifest fixes the node and snapshot presence,
@@ -2000,6 +1999,7 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
     used = set()
     restored_copies = {}
     mounted_keys = {}
+    mounted_inventory = SnapshotPaths()
     envelope_count = 0
     for row in rows:
         entry, audit, _ = reports[row["scope_id"]]
@@ -2035,6 +2035,7 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
         ):
             raise ValueError("incomplete retained snapshot envelope coverage")
         if recovery.get("verify_mounted_files"):
+            mounted_inventory.include(scan.snapshot_paths)
             for ref, store in stores.items():
                 path = local_entry["inventory"].parent / scan.directory_paths[ref]
                 mounted_keys[path] = store["expected_sha256"]
@@ -2057,7 +2058,7 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
         check_shared_contents(mounts)
     owners = check_mounts(
         (
-            (scope, entry["scope"], scan.snapshot_paths)
+            (scope, entry["scope"], scan.snapshot_paths.paths)
             for scope, (entry, _, scan) in reports.items()
             if entry["audit"] == LOCAL
         ),
@@ -2069,7 +2070,9 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
         "envelope_count": envelope_count,
     }
     if recovery.get("verify_mounted_files"):
-        result["mounted_files"] = verify_mounted_files(owners, used, mounted_keys)
+        result["mounted_files"] = verify_mounted_files(
+            owners, used, mounted_keys, inventory=mounted_inventory
+        )
     return result
 
 

@@ -6712,6 +6712,77 @@ def test_verify_physical_snapshot_mounts(mounted_plan, tmp_path, fault):
         assert outcome["mounted_files"]["checked_entries"] == 20
 
 
+@pytest.mark.parametrize("provider", ["compute", "ebs", "vaults"])
+@pytest.mark.parametrize("fault", [None, "changed", "directory", "replaced_after_hash"])
+def test_snapshot_mount_rechecks_retained_payload(
+    mounted_plan, mixed_snapshots, tmp_path, monkeypatch, provider, fault
+):
+    plan, reports, receipts, reconcile = mixed_snapshots
+    row = next(r for r in receipts if r["scope_id"] == provider)
+    scope = row["local_scope_id"]
+    entry = next(s for s in plan["scopes"] if s["id"] == scope)
+    inventory = tmp_path / entry["inventory"]
+    doc = json.loads(inventory.read_bytes())
+    audit = reports[scope]
+    original = audit["copies"][0]
+    path = tmp_path / scope / "segment"
+    digest = hashlib.sha256(b"wal frames").hexdigest()
+    fields = dict(
+        format="directory_wal_segment",
+        ref="wal",
+        lane="main",
+        segment=9,
+        envelope_sha256=original["expected_sha256"],
+    )
+    doc["copies"].append(
+        dict(
+            **fields,
+            path=scope + "/segment",
+            envelope=scope + "/directory.key",
+            owner="voter",
+            sha256=digest,
+        )
+    )
+    audit["copies"].append(
+        dict(
+            **fields,
+            expected_sha256=digest,
+            object_id=original["object_id"],
+            wrapping_key_id="new",
+            wal_cipher_counts={"aes256-gcm": 1, "xchacha20-poly1305": 0},
+            status="verified_other_key",
+        )
+    )
+    raw = json.dumps(doc).encode()
+    inventory.write_bytes(raw)
+    pin = hashlib.sha256(raw).hexdigest()
+    entry["inventory_sha256"] = audit["inventory_sha256"] = row[
+        "local_inventory_sha256"
+    ] = pin
+    if fault == "directory":
+        path.mkdir()
+    else:
+        path.write_bytes(b"old frames" if fault == "changed" else b"wal frames")
+    if fault == "replaced_after_hash":
+        read = hashlib.file_digest
+
+        def replace(stream, algorithm):
+            result = read(stream, algorithm)
+            if result.hexdigest() == digest:
+                path.write_bytes(b"new frames")
+            return result
+
+        monkeypatch.setattr(hashlib, "file_digest", replace)
+    result = reconcile()
+    outcome = result["fleet"]["snapshot_recovery"]
+    if fault:
+        assert result["status"] == outcome["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+    else:
+        assert result["status"] == evidence.CLEAR, outcome
+        assert outcome["mounted_files"]["verified_payloads"] == 1
+
+
 @pytest.mark.parametrize("value", [False, 1, "true", None])
 def test_snapshot_mount_plan_requires_strict_opt_in(mounted_plan, value):
     plan, reconcile = mounted_plan
@@ -7409,3 +7480,43 @@ def test_archive_reconciliation_keeps_independent_evidence():
         "unexpected or duplicate fixture restore",
         "missing fixture restore",
     ]
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "blob", "manifest", "missing", "unlisted", "lock"]
+)
+def test_mounted_repository_rechecks_registered_objects(tmp_path, fault):
+    root = tmp_path.resolve() / "restore"
+    manifests = root / "manifests"
+    blobs = root / "blobs" / "sha256"
+    manifests.mkdir(parents=True)
+    blobs.mkdir(parents=True)
+    manifest = hashlib.sha256(b"manifest").hexdigest()
+    blob = hashlib.sha256(b"shard").hexdigest()
+    (manifests / manifest).write_bytes(b"manifest")
+    (blobs / blob).write_bytes(b"shard")
+    lock = blobs / (blob + ".publish.lock")
+    lock.touch()
+    pins = evidence.SnapshotPaths()
+    pins.register(
+        root.parent,
+        dict(format="native_repository", path=root.name, sha256=manifest),
+        dict(wrappers=[dict(content_sha256=blob)]),
+    )
+    if fault == "blob":
+        (blobs / blob).write_bytes(b"other")
+    elif fault == "manifest":
+        (manifests / manifest).write_bytes(b"mismatch")
+    elif fault == "missing":
+        (blobs / blob).unlink()
+    elif fault == "unlisted":
+        (blobs / ("a" * 64)).write_bytes(b"unlisted")
+    elif fault == "lock":
+        lock.write_bytes(b"other")
+    args = ({root: "restored"}, {"restored"}, {})
+    if fault:
+        with pytest.raises(ValueError):
+            evidence.verify_mounted_files(*args, inventory=pins)
+    else:
+        result = evidence.verify_mounted_files(*args, inventory=pins)
+        assert result["verified_payloads"] == 2

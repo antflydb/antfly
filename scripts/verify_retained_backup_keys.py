@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from recovery.archives import (
+    repository_member_digest,
     MANAGED_CIPHERS,
     PLAIN_AFE_PAYLOADS,
     PRIMARY_CIPHERS,
@@ -3021,16 +3022,11 @@ def native_repository_members(root):
         entries = set()
         for member in path.iterdir():
             info = member.lstat()
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError("unexpected repository member")
-            if info.st_size == 0 and re.fullmatch(
-                r"[0-9a-f]{64}\.publish\.lock", member.name
-            ):
+            digest = repository_member_digest(member, info)
+            if digest is None:
                 observed.append((member, file_generation(info)))
-                continue
-            if not re.fullmatch("[0-9a-f]{64}", member.name):
-                raise ValueError("unexpected repository member")
-            entries.add(member.name)
+            else:
+                entries.add(digest)
         return entries
 
     return digests(manifests), digests(blobs), observed

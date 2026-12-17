@@ -1138,11 +1138,14 @@ unaccounted hard links. Raft may retain multiple names for the same file
 inside one restore if the scan accounts for every link. The walk checks up
 to 2,097,152 files and directories in total. It rehashes each restored
 `directory.key`, requires an exact match to the audited envelope set and
-rechecks file generations before accepting the scan. Other payloads still
-require the independent local audit and recovery read.
+rehashes individually pinned payload files, including WAL and index files.
+For a native repository it checks the manifest and each referenced blob,
+rejecting unexpected members. File generations must still match at the end
+of the scan. Aggregate checkpoint and generation digests require their
+format-specific audit. Keep the independent recovery read in every drill.
 
-Check `fleet.snapshot_recovery.mounted_files` for `checked_entries` and
-`verified_envelopes`. A failed scan blocks retirement and withholds the
+Check `fleet.snapshot_recovery.mounted_files` for `checked_entries`,
+`verified_envelopes` and `verified_payloads`. A failed scan blocks retirement and withholds the
 dependency manifest. A successful scan establishes local filesystem
 identity only. The operator must still verify the provider volume,
 attachment and snapshot provenance, including any storage shared beneath

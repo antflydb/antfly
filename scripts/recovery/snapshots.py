@@ -23,6 +23,8 @@ from collections import Counter
 from itertools import chain
 from pathlib import Path
 
+from recovery.archives import repository_member_digest
+from recovery.key_dependency import DIRECTORY_REPORTS, NATIVE_PRIMARY_AFE_FORMAT
 from recovery.evidence import enrollment_envelopes, file_generation, string_set
 
 GCP_DISK = "gcp-disk-retirement"
@@ -128,6 +130,46 @@ def check_shared_contents(mounts):
         raise ValueError("conflicting envelope or payload coverage for one snapshot")
 
 
+# Only these digests cover an individual file. Checkpoints, repositories
+# and generation roots have aggregate digests and need their own verifiers.
+PAYLOAD_FILES = (
+    DIRECTORY_REPORTS
+    - {"directory_key", "directory_primary_checkpoint", "directory_index_checkpoint"}
+) | {"afe", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT, "aflite", "raft_snapshot"}
+
+
+class SnapshotPaths:
+    """Collect mount ownership and exact file pins from one validated inventory."""
+
+    def __init__(self):
+        self.paths = set()
+        self.payloads = {}
+        self.namespaces = set()
+
+    def include(self, inventory):
+        # check_mounts rejects shared paths before reading any mounted file.
+        self.payloads.update(inventory.payloads)
+        self.namespaces.update(inventory.namespaces)
+
+    def register(self, base, item, audit):
+        path = base / item["path"]
+        self.paths.add(path)
+        if item["format"] in DIRECTORY_REPORTS and "envelope" in item:
+            self.paths.add(base / item["envelope"])
+        if item["format"] == "native_repository":
+            manifests = path / "manifests"
+            blobs = path / "blobs" / "sha256"
+            self.namespaces.update((manifests, blobs))
+            self.payloads[manifests / item["sha256"]] = item["sha256"]
+            for wrapper in audit["wrappers"]:
+                digest = wrapper["content_sha256"]
+                self.payloads[blobs / digest] = digest
+        elif item["format"] in PAYLOAD_FILES:
+            digest = item["sha256"]
+            if self.payloads.setdefault(path, digest) != digest:
+                raise ValueError("conflicting snapshot payload digests")
+
+
 def check_mounts(local_scopes, restored):
     """Check lexical path ownership offline without touching the operator's mounts."""
     owners = {}
@@ -157,7 +199,9 @@ def check_mounts(local_scopes, restored):
     return owners
 
 
-def verify_mounted_files(owners, restored, envelopes, *, max_entries=2**21):
+def verify_mounted_files(
+    owners, restored, envelopes, *, inventory=None, max_entries=2**21
+):
     """Verify quiescent local copies on one host, including unlisted children."""
     pending = [
         (path, owner)
@@ -176,12 +220,17 @@ def verify_mounted_files(owners, restored, envelopes, *, max_entries=2**21):
     observed = {}
     identities = {}
     links = Counter()
-    checked = 0
+    inventory = inventory or SnapshotPaths()
+    payloads = inventory.payloads
+    checked = checked_payloads = 0
     while pending:
         path, scope = pending.pop()
         if len(observed) >= max_entries:
             raise ValueError("mounted snapshot scan limit exceeded")
         info = path.lstat()
+        if path.parent in inventory.namespaces:
+            if repository_member_digest(path, info) and path not in payloads:
+                raise ValueError("unlisted mounted repository member")
         directory = stat.S_ISDIR(info.st_mode)
         if not directory and not stat.S_ISREG(info.st_mode):
             raise ValueError("unexpected mounted snapshot member")
@@ -228,15 +277,22 @@ def verify_mounted_files(owners, restored, envelopes, *, max_entries=2**21):
         if path.name == "directory.key":
             if path not in envelopes:
                 raise ValueError("unlisted mounted directory key")
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as stream:
-                if (
-                    file_generation(os.fstat(fd)) != generation
-                    or hashlib.file_digest(stream, "sha256").hexdigest()
-                    != envelopes[path]
-                ):
-                    raise ValueError("mounted directory key differs from audit")
+            expected = envelopes[path]
             checked += 1
+        elif path in payloads:
+            expected = payloads[path]
+            checked_payloads += 1
+        else:
+            continue
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if (
+                file_generation(os.fstat(fd)) != generation
+                or hashlib.file_digest(stream, "sha256").hexdigest() != expected
+            ):
+                raise ValueError("mounted file differs from audit")
+    if checked_payloads != len(payloads) or not inventory.namespaces <= observed.keys():
+        raise ValueError("incomplete mounted payload coverage")
     if any(links.values()):
         raise ValueError("unaccounted hard link in mounted snapshot")
     if checked != len(envelopes) or not owners.keys() <= observed.keys():
@@ -244,4 +300,8 @@ def verify_mounted_files(owners, restored, envelopes, *, max_entries=2**21):
     for path, generation in observed.items():
         if file_generation(path.lstat()) != generation:
             raise ValueError("mounted snapshot changed during verification")
-    return {"checked_entries": len(observed), "verified_envelopes": checked}
+    return {
+        "checked_entries": len(observed),
+        "verified_envelopes": checked,
+        "verified_payloads": checked_payloads,
+    }

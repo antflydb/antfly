@@ -146,6 +146,17 @@ def require_continuation(previous, current, recovery):
         if digest(row) != digest(expected):
             raise ValueError("rolling checkpoint history changed")
 
+    # The trusted plan pins the exact voter report, which in turn fixes all
+    # receipts and final reads. Reusing either digest cannot advance a cut,
+    # even if the substituted checkpoint describes an otherwise valid prefix.
+    # Re-encoding a plan or report can change its digest without advancing.
+    same_plan = previous["plan_sha256"] == current["plan_sha256"]
+    same_report = previous["report_sha256"] == current["report_sha256"]
+    if same_plan and not same_report:
+        raise ValueError("rolling checkpoint report changed under the same plan")
+    if same_report and digest(previous["clusters"]) != digest(current["clusters"]):
+        raise ValueError("rolling checkpoint history changed under the same report")
+
 
 def voter_rows(rows, *, observed, rolling=False):
     """Index a trusted plan roster or the operator's cold recovery results."""

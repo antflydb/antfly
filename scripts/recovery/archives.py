@@ -16,6 +16,7 @@
 """Provider-independent retained archive and recovery evidence."""
 
 import re
+import stat
 
 from .key_dependency import (
     ARCHIVE_CIPHERS,
@@ -327,3 +328,14 @@ def reconcile_archive_restores(copies, pins, *, provider, identity, verify):
     if remaining:
         errors.append(f"missing {provider} restore")
     return verified, errors
+
+
+def repository_member_digest(path, info):
+    """Accept content-addressed members and empty publication locks only."""
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("unexpected repository member")
+    if info.st_size == 0 and re.fullmatch(r"[0-9a-f]{64}\.publish\.lock", path.name):
+        return None
+    if not re.fullmatch("[0-9a-f]{64}", path.name):
+        raise ValueError("unexpected repository member")
+    return path.name
