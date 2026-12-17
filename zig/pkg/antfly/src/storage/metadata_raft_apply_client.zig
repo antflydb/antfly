@@ -123,8 +123,14 @@ pub const RaftApplyStore = struct {
         self.* = undefined;
     }
 
+    fn bindMetadataAdmission(ptr: *anyopaque, group: u64) !@import("raft_engine").core.ProposalAdmission {
+        const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
+        return self.frontier_admission.bind(self, group);
+    }
+
     pub fn snapshotBuilder(self: *RaftApplyStore) raft_state_machine.SnapshotBuilder {
         return .{ .ptr = self, .vtable = &.{
+            .proposal_admission = bindMetadataAdmission,
             .build_snapshot = buildSnapshot,
             .prepare_snapshot = prepareSnapshot,
             .install_snapshot = installSnapshot,
