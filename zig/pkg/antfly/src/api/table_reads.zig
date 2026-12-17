@@ -3681,6 +3681,7 @@ pub const ProvisionedTableReadSource = struct {
                 .schema_version = native.schema_version,
                 .identity_generation = native.identity_generation,
                 .target_identity_generation = native.target_identity_generation,
+                .projection_ready = native.projection_ready,
                 .publication = native.publication,
                 .range_digest = native.range_digest,
             } };
@@ -3699,10 +3700,16 @@ pub const ProvisionedTableReadSource = struct {
         // Keep all attempts inside the physical owner and route lifetimes.
         prepared.replay_budget = budget;
         defer prepared.replay_budget = null;
+        // Reserve at least half the admission interval for execution.
+        // A single distributed capture can exceed a fixed local replay
+        // interval. Bound both elapsed time and reacquisition work.
+        const start = platform_time.monotonicNs();
+        const prefer_until = start +| (deadline -| start) / 2;
+        var projection_retries: u8 = 0;
         var delay: u64 = std.time.ns_per_ms;
         while (true) {
             try checkQueryDeadline(req);
-            return (if (local) self.acquireLocalRankedCohort(a, table, prepared, req) else self.acquireOwnerRankedCohort(a, table, prepared, req, consistency)) catch |err| {
+            var candidate = (if (local) self.acquireLocalRankedCohort(a, table, prepared, req) else self.acquireOwnerRankedCohort(a, table, prepared, req, consistency)) catch |err| {
                 if (err != error.Backpressured and err != error.IndexRebuilding) return err;
                 if (platform_time.monotonicNs() >= deadline) return err;
                 budget.sleepNs(delay) catch |wait_err| {
@@ -3712,6 +3719,17 @@ pub const ProvisionedTableReadSource = struct {
                 delay = @min(delay * 2, 25 * std.time.ns_per_ms);
                 continue;
             };
+            const cohort = if (local) &candidate.pins else &candidate;
+            const now = platform_time.monotonicNs();
+            if (now >= prefer_until or projection_retries >= 8 or !cohort.projectionPending()) return candidate;
+            projection_retries += 1;
+            // No projection has executed yet. Drop all readers and owners
+            // before waiting. A final admission may still use its own exact
+            // scan, without mixing partials or reopening after execution.
+            candidate.deinit();
+            prepared.releaseActivity();
+            try budget.sleepNs(@min(delay, prefer_until - now));
+            delay = @min(delay * 2, 25 * std.time.ns_per_ms);
         }
     }
 
@@ -11131,6 +11149,118 @@ fn reducePinnedTemporal(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
     return result;
 }
 
+/// Unclipped, gap-free date counts form an additive reduction. Each shard
+/// supplies an exact bounded page on its original transaction. Release that
+/// page before reading the next one. The coordinator retains only bin counts
+/// and duplicate-key guards, never a second copy of the whole corpus.
+fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, requested_limit: u32, reason: ?[]const u8, out: *query_api.QueryResponseMeta) !?db_mod.types.SearchResult {
+    const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
+    defer query_api.freeAggregationRequests(alloc, requests);
+    // temporalStatementConstraints has already ruled out nested, clipped
+    // and non-date requests. Gap filling requires the global extent.
+    for (requests) |h| if (h.min_doc_count != 1 or h.sort_order.len != 0) return null;
+    const Bucket = aggregation_contract.SearchAggregationBucket;
+    const Map = std.AutoHashMapUnmanaged(i128, Bucket);
+    const maps = try alloc.alloc(Map, requests.len);
+    @memset(maps, .empty);
+    defer {
+        for (maps) |*map| {
+            var values = map.valueIterator();
+            while (values.next()) |bucket| bucket.deinit(alloc);
+            map.deinit(alloc);
+        }
+        alloc.free(maps);
+    }
+    var owners: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
+    defer owners.deinit(alloc);
+    var meta = query_api.QueryResponseMeta{ .aggregation_execution = reason };
+    errdefer meta.deinit(alloc);
+    const observations = try alloc.alloc(query_api.QueryResponseMeta.ShardRead, ids.len);
+    meta.shard_reads = observations;
+    const identities = try alloc.alloc(?u64, ids.len);
+    defer alloc.free(identities);
+    var result = db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
+    errdefer result.deinit();
+    var cells = aggregation_contract.HistogramOutputBudget{};
+    for (readers, ids, 0..) |*entry, id, i| {
+        try checkQueryDeadline(req);
+        const pin = &entry.value;
+        var page = try pin.searchShard(alloc, &.{});
+        defer page.result.deinit();
+        const rows = page.result;
+        if (rows.read_revision != pin.revision() or rows.target_revision != entry.proof.target_revision)
+            return error.CatalogGenerationChanged;
+        try aggregation_plan.requireCompleteAggregationFullResult(page.request, rows, "pinned histogram shard");
+        if (rows.hits.len > page.request.limit or rows.hits.len != rows.total_hits or rows.total_hits_relation != .exact)
+            return error.InvalidRemoteResponse;
+        if (rows.hits.len > requested_limit - result.total_hits) return error.QueryCandidateBudgetExceeded;
+        result.total_hits += @intCast(rows.hits.len);
+        if (i == 0) {
+            if (rows.read_projection) |projection| result.read_projection = try alloc.dupe(u8, projection);
+        } else if (!std.mem.eql(u8, rows.read_projection orelse "", result.read_projection orelse "")) return error.CatalogGenerationChanged;
+        for (rows.hits) |hit| {
+            try checkQueryDeadline(req);
+            if (hit.stored_data == null) return error.InvalidRemoteResponse;
+            // A collision rejects the statement, never coalesces two keys.
+            var digest: [16]u8 = undefined;
+            std.crypto.hash.Blake3.hash(hit.id, &digest, .{});
+            if ((try owners.getOrPut(alloc, digest)).found_existing) return error.CatalogGenerationChanged;
+        }
+        identities[i] = pin.identity();
+        observations[i] = .{ .group_id = id, .read_revision = pin.revision(), .target_revision = entry.proof.target_revision };
+        var partial = query_api.QueryResponseMeta{};
+        defer partial.deinit(alloc);
+        try applyAggregationResults(alloc, req, rows, .{}, &partial);
+        if (partial.aggregation_results.len != maps.len) return error.InvalidRemoteResponse;
+        for (partial.aggregation_results, requests, maps) |*hist, requested, *map| {
+            if (!std.mem.eql(u8, hist.name, requested.name) or !std.mem.eql(u8, hist.type, requested.type) or
+                hist.value_json != null or hist.metadata_json != null) return error.InvalidRemoteResponse;
+            var mass: u64 = 0;
+            for (hist.buckets) |bucket| {
+                try checkQueryDeadline(req);
+                if (bucket.count < 0 or bucket.aggregations.len != 0) return error.InvalidRemoteResponse;
+                mass = try std.math.add(u64, mass, @intCast(bucket.count));
+                const instant = @import("antfly_local_sources").datetime.parseRfc3339ToSignedNs(std.mem.trim(u8, bucket.key_json, "\"")) orelse return error.InvalidRemoteResponse;
+                if (map.getPtr(instant)) |existing| {
+                    existing.count = try std.math.add(i64, existing.count, bucket.count);
+                } else {
+                    try cells.charge(1, 0);
+                    const key = try alloc.dupe(u8, bucket.key_json);
+                    errdefer alloc.free(key);
+                    try map.put(alloc, instant, .{ .key_json = key, .count = bucket.count });
+                }
+            }
+            if (mass != rows.hits.len) return error.InvalidRemoteResponse;
+        }
+        if (i == 0) {
+            meta.aggregation_results = partial.aggregation_results;
+            partial.aggregation_results = &.{};
+        }
+    }
+    for (maps, meta.aggregation_results) |*map, *hist| {
+        try checkQueryDeadline(req);
+        const instants = try alloc.alloc(i128, map.count());
+        defer alloc.free(instants);
+        var keys = map.keyIterator();
+        for (instants) |*instant| instant.* = keys.next().?.*;
+        std.mem.sort(i128, instants, {}, std.sort.asc(i128));
+        const buckets = try alloc.alloc(Bucket, instants.len);
+        for (instants, buckets) |instant, *bucket| bucket.* = map.get(instant).?;
+        map.clearRetainingCapacity();
+        for (hist.buckets) |*bucket| bucket.deinit(alloc);
+        alloc.free(hist.buckets);
+        hist.buckets = buckets;
+    }
+    try attachDistributedIdentityGenerations(alloc, &result, ids, identities);
+    for (readers) |*entry| try entry.value.validateCurrent();
+    try checkQueryDeadline(req);
+    out.shard_count = @intCast(ids.len);
+    out.shard_reads = meta.shard_reads;
+    out.aggregation_results = meta.aggregation_results;
+    out.aggregation_execution = reason;
+    return result;
+}
+
 /// A coordinator may admit fewer candidates than the combined shard
 /// windows. Charge every owner before merging or reducing any rows.
 pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, out: *query_api.QueryResponseMeta, requested_limit: u32) !db_mod.types.SearchResult {
@@ -11157,6 +11287,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
         }
         // Drop every partial before collecting complete rows from the same
         // readers. Never reopen the shard or mix scan and index domains.
+        if (try scanPinnedHistograms(alloc, req, group_ids, readers, requested_limit, meta.aggregation_execution, out)) |result| return result;
     }
     const routed_pins = @TypeOf(readers[0].value) == RoutedRankedPin;
     if (routed_pins and (req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit))

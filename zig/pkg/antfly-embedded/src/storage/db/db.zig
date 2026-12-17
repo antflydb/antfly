@@ -61533,6 +61533,16 @@ pub const DB = struct {
             return statement.reader.revision;
         }
 
+        /// null means no eligible accelerator. A pending publication
+        /// can be waited for only before the coordinator admits the cut.
+        pub fn projectionReady(statement: *const @This()) ?bool {
+            if (statement.temporal != null) return true;
+            return switch (statement.temporal_decline) {
+                .scan_stale_temporal_index, .scan_temporal_index_not_ready => false,
+                else => null,
+            };
+        }
+
         pub fn publicationId(statement: *const @This()) ?[16]u8 {
             return statement.reader.publication;
         }
@@ -62350,7 +62360,13 @@ pub const DB = struct {
             if (schema) |view| if (view.storageMode() != .document or view.tableSchema().external_base_source != null)
                 return error.UnsupportedQueryRequest;
             const request = try self.searchRequestAtCurrentIdentityGeneration(req);
-            const summary = self.core.identity_visibility.summary orelse return error.UnsupportedQueryRequest;
+            // An unwritten range may have no summary. The summary is
+            // only a fast path. Resolve visibility in the pinned primary
+            // transaction whenever it cannot prove every row visible.
+            const needs_visibility = if (self.core.identity_visibility.summary) |summary|
+                !doc_identity.allVisibleFromSummary(summary, request.identity_read_generation)
+            else
+                true;
             const seq = try self.statementFenceSequence(fence.?);
             const entry = if (constraints != null)
                 aggregations_mod.resolveTemporalAlgebraicIndex(self.core.index_manager, req.index_name)
@@ -62381,7 +62397,7 @@ pub const DB = struct {
                 .txn = txn,
                 .schema = schema,
                 .generation = request.identity_read_generation.?,
-                .needs_visibility = !doc_identity.allVisibleFromSummary(summary, request.identity_read_generation),
+                .needs_visibility = needs_visibility,
                 .revision = seq,
                 .target = seq,
                 .request = request,
