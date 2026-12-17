@@ -335,7 +335,39 @@ embedding when its effective input, producer configuration, resolved revision,
 and reprocess generation still match. This reuse also applies to synchronous
 `enrichments` and `full_index` writes.
 
-For an in-place producer upgrade, replace the producer with an immutable model
+### Changing a producer with active consumers
+
+If a recipe change returns HTTP 409 `artifact_producer_in_use`, retrying the same
+PUT cannot fix it. Give the replacement producer and its consumers fresh names.
+Use `If-None-Match: *` on the enrichment PUT to prevent replacing an existing
+declaration. A 412 means the producer already exists. Inspect it before continuing.
+Create a bounded job on the new extraction artifact with `selection: "incomplete"`
+and `advance: false`. Advance it explicitly and verify the actual page manifests.
+Attach replacement indexes after qualification. Keep the old indexes for rollback.
+
+To read exactly one pipeline through the existing table query endpoint, use
+a serving alias that points at a text index with one extraction ancestor.
+
+```json
+{
+  "hierarchy": {"children": {
+    "level": "unit",
+    "parent": {"level": "source", "id": "doc-1"},
+    "index_alias": "document_search"
+  }},
+  "fields": ["text", "provenance"],
+  "order_by": [{"field": "_hierarchy.position"}],
+  "limit": 25
+}
+```
+
+For a pinned comparison replace `"index_alias": "document_search"` with
+`"artifact": "document_units_v2"`. Omitting both can enumerate both versions.
+Restart pagination after a stale cursor response.
+
+### Reprocessing an unreferenced producer
+
+When in-place replacement is allowed, use an immutable model
 revision and explicitly request table-wide reprocessing with
 `POST /db/v1/tables/{table}/artifacts/{artifact}/reprocess`. Follow the returned
 continuations until `reprocess_status` is `complete`; inspect failures and the

@@ -27,9 +27,10 @@ import (
 // chunks remain explicitly selectable; overlap never duplicates default hits.
 func grepCmd(args []string) error {
 	f := flag.NewFlagSet("grep", flag.ContinueOnError)
+	suffix := f.String("pipeline", "", "Versioned artifacts and physical indexes")
 	state := f.String("state", "./grepstein-corpus", "Prepared/published state")
 	endpoint := f.String("url", DefaultAntflyURL, "Antfly API")
-	table := f.String("table", "grepstein_corpus", "Native artifact table")
+	table := f.String("table", "", "Required with --pipeline. Native artifact table")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -44,8 +45,15 @@ func grepCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	config := nativeGrepConfigForProfile(*endpoint, *table, profile)
+	pipeline, err := publicationPipeline(*endpoint, table, *suffix, *state)
+	if err != nil {
+		return err
+	}
+	config := nativePipelineGrepConfig(*endpoint, *table, profile, pipeline)
 	output := filepath.Join(*state, "grep.json")
+	if pipeline != originalPipeline {
+		output = filepath.Join(*state, "grep-"+*suffix+".json")
+	}
 	if err := atomicCorpusJSON(output, config); err != nil {
 		return err
 	}
@@ -57,6 +65,9 @@ func nativeGrepConfig(endpoint, table string) map[string]any {
 	return nativeGrepConfigForProfile(endpoint, table, profile)
 }
 func nativeGrepConfigForProfile(endpoint, table string, profile corpusProfile) map[string]any {
+	return nativePipelineGrepConfig(endpoint, table, profile, originalPipeline)
+}
+func nativePipelineGrepConfig(endpoint, table string, profile corpusProfile, pipeline corpusPipeline) map[string]any {
 	bindingName := "grepstein"
 	name := "extracted"
 	if profile.Name != "pdf" {
@@ -71,11 +82,11 @@ func nativeGrepConfigForProfile(endpoint, table string, profile corpusProfile) m
 		sources.SearchStream
 		LocationProjection []string `json:"location_projection,omitempty"`
 	}
-	units := grepStream{SearchStream: sources.SearchStream{Name: name, Artifact: corpusUnits, Index: corpusUnitsIndex, Field: "text", Purpose: profile.Purpose, Generated: profile.Name == "images", Default: true, Boundary: "unit", LocationField: "provenance"}}
+	units := grepStream{SearchStream: sources.SearchStream{Name: name, Artifact: pipeline.units, Index: pipeline.pages, Field: "text", Purpose: profile.Purpose, Generated: profile.Name == "images", Default: true, Boundary: "unit", LocationField: "provenance"}}
 	if profile.Name == "pdf" {
 		units.LocationProjection = []string{"page_number", "page_label", "page_bbox", "page_rotation", "char_start", "char_end"}
 	}
-	chunks := sources.SearchStream{Name: "chunks", Artifact: corpusChunks, Index: corpusTextIndex, Field: "text", Purpose: "semantic-chunks", Generated: profile.Name == "images", Boundary: "unit", LocationField: "provenance"}
+	chunks := sources.SearchStream{Name: "chunks", Artifact: pipeline.chunks, Index: pipeline.text, Field: "text", Purpose: "semantic-chunks", Generated: profile.Name == "images", Boundary: "unit", LocationField: "provenance"}
 	return map[string]any{
 		"version": 1, "endpoint": endpoint, "principals": []string{"user:self"},
 		"tables": []any{map[string]any{
