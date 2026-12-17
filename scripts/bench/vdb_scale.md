@@ -137,11 +137,85 @@ the initial capture. Report the initial build cost separately since
 this changes the starting representation. Both switches are test-only.
 The full and delta controls always start with classic leaves.
 
+### Gate search through consolidation
+
+From `zig/`, run the paired ReleaseFast test on the 16,384-row public
+prefix. Start from a clean environment without unrelated experiments.
+
+```sh
+ANTFLY_SEGMENT_FIXTURE="$PWD/v16384.bin" \
+ANTFLY_CHECKPOINT_PREFIX=13108 \
+ANTFLY_BENCH_SEARCH_LIFECYCLE=1 \
+ANTFLY_BENCH_ROW_BASE=1 \
+ANTFLY_EXPERIMENT_TRIM_ROW_WAL=1 \
+ANTFLY_EXPERIMENT_INGEST_ROW_REPACK=1 \
+zig build antfly-checkpoint-layout-test -Doptimize=ReleaseFast
+```
+
+The control uses the current PR's default posting representation and
+scheduler. The candidate enables native rows and trimmed row deltas.
+Repeat with ingestion repacking off to isolate that policy. Omit
+`ANTFLY_BENCH_ROW_BASE` to measure conversion from a classic base.
+Both arms use the same four-bit HBC settings, search effort 0.50 and
+external vector loader. Set `ANTFLY_BENCH_BATCH_RERANK=1` to also test
+the sorted metadata path with an in-memory batch payload loader. Keep
+the loader identical across arms. This isolates posting storage within HBC.
+It excludes HTTP, text indexing, tenant policy and production disk limits.
+
+* **Ingest** holds the previous prefix in a pinned reader during each of
+  four commits. Compare each ordered top 100 with its prefix oracle.
+  After each commit check the new searchable frontier and ranking.
+  Divide inserted rows by summed apply seconds for indexing throughput.
+  This excludes validation between commits.
+* **Published** measures the searchable suffix before the final drain.
+  Automatic checkpoints may already have run. The first wave follows
+  correctness probes and is not a cold-cache test.
+* **Building** counts the full latency of requests intersecting an admitted
+  worker's execution interval. Report the actual overlap separately. The
+  idle scheduler handles existing work first. If it leaves a WAL suffix
+  below threshold, `checkpoint_boundary` identifies the explicit flush
+  needed for a matched final sequence. Separate worker duration, handoff,
+  publication and deliberate quiet or age waits. A worker may have started
+  before drain, so these times need not sum to drain wall time.
+* **Drained** requires consolidation through the final sequence. Compare
+  first-wave latency and 64 warm searches separately. Reopen and compare
+  every ordered ID again, then report recall against exhaustive truth.
+
+Reject missing ingestion or build overlap, changed rankings, unfinished
+debt, a steady warm p95 increase of 5% or more, or an indexing throughput
+drop of 5% or more. Report the maximum and sample count when fewer than
+20 requests overlap a phase. Repeat passing pairs on an isolated host
+before promotion. A focused pass alone cannot qualify a shipping default.
+
+`checkpoint_fragmentation` counts leaves with live debt and their chunks
+and runs. `checkpoint_cost` reports cumulative suffix WAL plus published
+segment bytes and that sum divided by suffix WAL bytes in thousandths.
+Compare bytes per inserted row too, since the WAL representation changes.
+`checkpoint_io` samples OS-attributed process read and write bytes on
+Linux and macOS. Async writeback can cross phase boundaries. These are
+byte counts across all threads, not device operations. Missing counters
+require a separate storage measurement before qualification.
+
+For separate candidate-only experiments add one of the following settings.
+
+* `ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES=1` collects the minimum and
+  maximum metadata IDs, including tombstones, for each immutable delta.
+  This skips negative scalar and sorted lookups even on repack-only layers.
+* `ANTFLY_EXPERIMENT_BATCH_SCALAR_METADATA=1` gathers metadata for scalar
+  payload callbacks using the same sorted lookup as a batch callback.
+  Use the scalar fixture for this comparison. The optimization requires
+  an immutable read lease and decoded vector cache bypass.
+* `ANTFLY_EXPERIMENT_STAGE_HOT_ROWS=1` uses recent cache hits as hints
+  for the next WAL-free delta. The worker may begin up to 32 leaf decodes
+  within a four-millisecond slice, subject to memory and I/O pressure.
+  An individual read can overrun the slice. Check `checkpoint_idle_turn`
+  for the actual number warmed. Include all staging time in the comparison.
+
 ### Account for consolidation after the last insert
 
 Use `ANTFLY_BENCH_DRAIN_ROWS=1` with the layout test. After all four
-updates the rows arm waits one real debt-age interval and lets the idle
-worker publish until no leaf is due. It fails on stalled or unbounded
+updates the rows arm runs idle maintenance, waiting for quiet or age
+thresholds only when work is deferred. It fails on stalled or unbounded
 work and rechecks the searchable frontier and ordered rankings before
 close and on reopen. This opt-in adds about 30 seconds. Add
 `checkpoint_idle.written` and `work_ns` to suffix totals. The intentional
