@@ -1913,6 +1913,7 @@ pub const ApiHttpServerConfig = struct {
     sql_peer_transport_config: ?@import("../common/http/io_http_executor.zig").IoHttpExecutorConfig = null,
     session_store: ?*transactions_api.DurableSessionStore = null,
     session_store_path: ?[]const u8 = null,
+    session_directory_key: ?@import("antfly_local_sources").common_directory_key.Managed = null,
     /// Keep session persistence independent of workflow stores. Metadata nodes
     /// attach replicated restore persistence after constructing the API owner.
     session_store_path_only: bool = false,
@@ -5366,7 +5367,7 @@ pub const ApiHttpServer = struct {
             if (cfg.session_store != null) return error.InvalidApiServerConfig;
             const opened = try alloc.create(transactions_api.OpenedSessionStore);
             errdefer alloc.destroy(opened);
-            opened.* = try transactions_api.OpenedSessionStore.open(alloc, path);
+            opened.* = try transactions_api.OpenedSessionStore.openWithOptions(alloc, path, .{ .directory_key = supplied_cfg.session_directory_key });
             server.opened_session_store = opened;
             effective_cfg.session_store = opened.durableStore();
             server.cfg = effective_cfg;

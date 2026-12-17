@@ -34573,6 +34573,7 @@ pub const DataServer = struct {
         const signer = try self.publicationCaptureProof(CaptureWorker.Proofs.OutboxProof, a, demand.owner_group_id, reference.namespace, observed.root_generation, demand.reference.realm.incarnation, context);
         if (reference.position != .raft or signer.scope.completed_index < reference.position.raft.index or signer.scope.leader_term < reference.position.raft.term) return error.ReadUnavailable;
         try self.refreshPublicationReceiptStatus(a, demand.owner_group_id, table, context);
+        try self.awaitPublicationReport(signer.scope, context);
         return try (CaptureWorker.Proofs.OutboxReceipt{ .reference = reference, .proof = signer.proof }).sign(signer.root, a);
     }
 
@@ -34621,6 +34622,7 @@ pub const DataServer = struct {
         try operation.requirePublicationCapacity(a, observation.value);
         const signer = try self.publicationCaptureProof(CaptureWorker.Proofs.CapacityProof, a, demand.owner_group_id, observation.value.namespace, observation.root_generation, demand.reference.realm.incarnation, context);
         try self.refreshPublicationReceiptStatus(a, demand.owner_group_id, table, context);
+        try self.awaitPublicationReport(signer.scope, context);
         return (CaptureWorker.Proofs.CapacityReceipt{ .value = observation.value, .completed = signer.completed, .proof = signer.proof }).sign(signer.root, a);
     }
 
@@ -34699,6 +34701,35 @@ pub const DataServer = struct {
             .root_generation = actual.root_generation,
             .signature = @splat(0),
         } };
+    }
+
+    // PREPARE cannot replay the client's transaction on stale proof admission.
+    // Wait for the ordinary reporter to acknowledge the physical cut before
+    // returning the capacity or outbox vote. Metadata still verifies the
+    // complete receipt against its current placement and root in the CAS.
+    fn awaitPublicationReport(self: *DataServer, scope: @import("../metadata/store_root_attestation.zig").RaftLocalScope, context: antfly.public_api.operation.RequestContext) !void {
+        const remote = self.remote_metadata orelse return;
+        const selection = try @import("antfly_local_sources").storage_db_root_signing_identity.rootSelectionForAttestedGeneration(scope.root_generation);
+        var delay_ms: u32 = 1;
+        while (true) {
+            try context.ensureActive();
+            const covered = ready: {
+                if (!self.store_report_publish_mutex.tryLock()) break :ready false;
+                defer self.store_report_publish_mutex.unlock(remote.io);
+                const cursor = self.store_report_publisher.cursor orelse break :ready false;
+                if (cursor.reporter_incarnation != scope.reporter_incarnation) break :ready false;
+                const group = self.store_report_publisher.groups.get(scope.group_id) orelse break :ready false;
+                if (group.groups.len != 1 or group.runtimes.len != 1) break :ready false;
+                const status = group.groups[0];
+                const runtime = group.runtimes[0];
+                break :ready status.raft_applied_index >= scope.completed_index and status.raft_term >= scope.leader_term and
+                    runtime.table_id == scope.namespace.table_id and runtime.lsm_root_generation == selection and runtime.source_authority != null;
+            };
+            if (covered) return;
+            const remaining = (try context.remainingTimeoutMs()) orelse return error.ReadUnavailable;
+            try remote.io.sleep(.fromMilliseconds(@min(delay_ms, remaining)), .awake);
+            delay_ms = @min(25, delay_ms * 2);
+        }
     }
 
     fn refreshPublicationReceiptStatus(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, context: antfly.public_api.operation.RequestContext) !void {
@@ -50991,6 +51022,27 @@ pub fn runFromIterator(
     var sql_preparation_authority = try antfly.common.sql_preparation_authority_config.loadRuntime(alloc, setup_io.io(), if (secret_store_initialized) &secret_store else null, false);
     defer if (sql_preparation_authority) |*authority| authority.deinit(alloc);
 
+    // Both session layouts persist SQL intents, including row values. Bind
+    // them to this physical root before either API path opens its backend.
+    const SessionMount = @import("antfly_local_sources").common_directory_key_mount.Mount;
+    const session_mount: ?*SessionMount = mount: {
+        const settings = @import("../quepaxa/replica_wal.zig");
+        const raft_ring = try settings.keyringPath("ANTFLY_RAFT_PRIMARY_KEYRING");
+        const quepaxa_ring = try settings.keyringPath("ANTFLY_QUEPAXA_PRIMARY_KEYRING");
+        if (raft_ring != null and quepaxa_ring != null) return error.InvalidConfiguration;
+        const ring = raft_ring orelse quepaxa_ring orelse break :mount null;
+        const root = try @import("antfly_local_sources").storage_db_root_identity.loadOrCreate(alloc, setup_io.io(), resolved.replica_root_dir);
+        var scope: [16]u8 = undefined;
+        std.mem.writeInt(u128, &scope, root.incarnation, .little);
+        var owner: [80]u8 = undefined;
+        break :mount try SessionMount.init(alloc, .{
+            .keyring_path = ring,
+            .owner = try std.fmt.bufPrint(&owner, "antfly/data-sessions/v1/{x}", .{&scope}),
+        });
+    };
+    defer if (session_mount) |mount| mount.deinit();
+    const session_key = if (session_mount) |mount| mount.root() else null;
+
     // Trusted pgwire uses a durable completion outbox for SQL commands.
     // The issuing data node owns this registry and its recovery lifecycle.
     const pgwire_config = if (loaded_config) |*cfg| cfg.pgwire else null;
@@ -51003,7 +51055,7 @@ pub fn runFromIterator(
         null;
     defer if (session_root) |path| alloc.free(path);
     var session_backend: ?antfly.lsm_backend.BackendHandle =
-        if (session_root) |path| try antfly.lsm_backend.BackendHandle.open(alloc, path, .{}) else null;
+        if (session_root) |path| try antfly.lsm_backend.BackendHandle.open(alloc, path, .{ .directory_key = session_key }) else null;
     defer if (session_backend) |*backend| backend.close();
     var session_store = if (session_backend) |*backend|
         try backend.backend.runtimeStore(alloc, .{ .name = "system/api-transaction-sessions" })
@@ -51067,6 +51119,7 @@ pub fn runFromIterator(
             .auth_enabled = effective_auth_enabled,
             .experimental = cli.experimental,
             .mcp_max_tool_result_bytes = if (loaded_config) |*cfg| cfg.mcp.max_tool_result_bytes else antfly.common.config.default_mcp_max_tool_result_bytes,
+            .session_directory_key = session_key,
             .session_store = if (durable_sessions) |*store| store else null,
             .session_ttl_ns = if (session_config) |cfg| cfg.ttl_seconds * std.time.ns_per_s else null,
             .session_cleanup_interval_ns = if (session_config) |cfg| cfg.cleanup_interval_seconds * std.time.ns_per_s else null,

@@ -21,7 +21,7 @@ import os
 import shutil
 import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
@@ -41,23 +41,7 @@ from test_backup_restore import (
 from test_standalone_trusted_principal import _token
 
 
-@pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.parametrize("hybrid", [False, True], ids=["classical", "hybrid"])
-def test_journal_publication_requires_enrolled_root(hybrid):
-    binary = harness.resolve_binary_path(
-        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
-    )
-    psql = os.environ.get("ANTFLY_TEST_PSQL_BIN") or shutil.which("psql")
-    if not psql:
-        pytest.skip("requires psql")
-    port = find_free_port()
-    server = harness.StatefulAntflyServer(
-        binary,
-        "127.0.0.1",
-        0,
-        auth_enabled=True,
-        data_config={"pgwire": {"enabled": True, "bind_port": port}},
-    )
+def _journal_client(server, psql, port):
     env = {
         **os.environ,
         "PGPASSWORD": harness.AUTH_BOOTSTRAP_PASSWORD,
@@ -105,6 +89,27 @@ def test_journal_publication_requires_enrolled_root(hybrid):
 
         assert wait_until(ready, timeout_s=30), (last_error, server.debug_logs())
 
+    return sql, eventually
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("hybrid", [False, True], ids=["classical", "hybrid"])
+def test_journal_publication_requires_enrolled_root(hybrid):
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    psql = os.environ.get("ANTFLY_TEST_PSQL_BIN") or shutil.which("psql")
+    if not psql:
+        pytest.skip("requires psql")
+    port = find_free_port()
+    server = harness.StatefulAntflyServer(
+        binary,
+        "127.0.0.1",
+        0,
+        auth_enabled=True,
+        data_config={"pgwire": {"enabled": True, "bind_port": port}},
+    )
+    sql, eventually = _journal_client(server, psql, port)
     try:
         eventually("CREATE TABLE publication_probe (id BIGINT PRIMARY KEY)")
         eventually("INSERT INTO publication_probe VALUES (1)")
@@ -142,7 +147,19 @@ def test_journal_publication_requires_enrolled_root(hybrid):
         if admitted.returncode != 0:
             assert "ERROR:  40003:" in admitted.stderr, admitted.stderr
         if hybrid:
-            _check_collection_signer_recovery(server, sql)
+
+            def restart():
+                server.pause(crash=True)
+                server.resume()
+
+            _check_collection_signer_recovery(
+                server,
+                sql,
+                server.metadata_admin_url,
+                [server.replica_root],
+                "INSERT INTO publication_probe VALUES (73)",
+                restart,
+            )
         eventually("INSERT INTO publication_probe VALUES (3)")
         duplicate = sql(ddl)
         assert duplicate.returncode != 0 and "ERROR:  42710:" in duplicate.stderr
@@ -150,8 +167,108 @@ def test_journal_publication_requires_enrolled_root(hybrid):
         server.stop()
 
 
-def _check_collection_signer_recovery(server, sql):
-    url = server.metadata_admin_url
+@contextmanager
+def _withhold_collection_signer(root):
+    key = root / "root_signing_identity.v2.checkpoint"
+    saved = key.with_suffix(".withheld")
+    assert not saved.exists()
+    key.rename(saved)
+    try:
+        yield
+    finally:
+        assert not key.exists()
+        saved.rename(key)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_encrypted_raft_journal_publication_recovery(monkeypatch):
+    from encrypted_volumes import encrypted_image
+
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    psql = os.environ.get("ANTFLY_TEST_PSQL_BIN") or shutil.which("psql")
+    if not psql:
+        pytest.skip("requires psql")
+    with encrypted_image("raft-journal") as work:
+        monkeypatch.setenv("TMPDIR", str(work))
+        monkeypatch.setenv(
+            "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", harness.AUTH_BOOTSTRAP_PASSWORD
+        )
+        server = PgwireBackupCluster(
+            binary,
+            {},
+            backend="raft",
+            root_parent=work,
+            protect_primary=True,
+            protect_raft_transfer=True,
+            protect_raft_wal=True,
+        )
+        try:
+            server._enroll_store_roots(prepare_pq=True)
+            sql, eventually = _journal_client(server, psql, server.pgwire_ports[0])
+            eventually(
+                "CREATE TABLE publication_probe (id BIGINT PRIMARY KEY, secret TEXT)"
+            )
+            eventually("INSERT INTO publication_probe VALUES (1, 'seed')")
+            admitted = sql("CREATE PUBLICATION changes FOR TABLE publication_probe")
+            if admitted.returncode:
+                assert "ERROR:  40003:" in admitted.stderr, admitted.stderr
+            roots = [
+                volume / f"data-{node}-replicas"
+                for node, volume in zip(
+                    server.data_node_ids, server.data_volumes, strict=True
+                )
+            ]
+            leader = server.metadata_stable_leader_id(timeout_s=30)
+            assert leader is not None, server.debug_logs()
+            groups = server.metadata_snapshot(leader - 1)["ranges"]
+            assert len(groups) == 1, groups
+            status = server.wait_for_group_leader(int(groups[0]["group_id"]))
+            node = int(status["leader_store_id"])
+            sql, eventually = _journal_client(
+                server, psql, server.pgwire_ports[server.data_node_ids.index(node)]
+            )
+            aborted, committed = (os.urandom(24).hex() for _ in range(2))
+            capture = _check_collection_signer_recovery(
+                server,
+                sql,
+                server.metadata_admin_urls[leader - 1],
+                roots,
+                f"INSERT INTO publication_probe VALUES (73, '{aborted}')",
+            )
+            server.assert_processes_alive()
+            eventually(f"INSERT INTO publication_probe VALUES (74, '{committed}')")
+            server.restart_cold_majority(
+                metadata=False,
+                voters=(0, 1, 2),
+                inspect_stopped=lambda: _assert_table_protection(
+                    server,
+                    [int(capture["group_id"])],
+                    _retained_row_markers({"aborted": aborted, "committed": committed}),
+                ),
+            )
+            for port in server.pgwire_ports:
+                read, _ = _journal_client(server, psql, port)
+
+                def recovered():
+                    result = read(
+                        "SELECT id, secret FROM publication_probe ORDER BY id"
+                    )
+                    return (
+                        result.returncode == 0
+                        and result.stdout.strip() == f"1|seed\n74|{committed}"
+                    )
+
+                assert wait_until(recovered, timeout_s=45), server.debug_logs()
+        except Exception:
+            print(server.debug_logs())
+            raise
+        finally:
+            server.stop()
+
+
+def _check_collection_signer_recovery(server, sql, url, roots, insert, restart=None):
     ready = requests.post(
         url + "/internal/v1/catalog/store-root-readiness",
         headers=harness.internal_service_headers(),
@@ -194,17 +311,16 @@ def _check_collection_signer_recovery(server, sql):
     ), server.debug_logs()
     result = sql(
         "BEGIN",
-        "INSERT INTO publication_probe VALUES (73)",
+        insert,
         "PREPARE TRANSACTION 'collection_signer_recovery'",
     )
     assert result.returncode == 0, (result.stderr, server.debug_logs())
     prepared = record()
     assert prepared and prepared.get("publication_captures")
-    # Withhold only the disposable fixture's second signer. A classical
-    # receipt cannot discharge the debt once the enrolled floor is active.
-    key = server.replica_root / "root_signing_identity.v2.checkpoint"
-    saved = key.rename(key.with_suffix(".withheld"))
-    try:
+    # No owner may discharge the debt with only a classical receipt.
+    with ExitStack() as withheld:
+        for root in roots:
+            withheld.enter_context(_withhold_collection_signer(root))
         result = sql("ROLLBACK PREPARED 'collection_signer_recovery'")
         assert result.returncode == 0, result.stderr
         debt = wait_until(pending, timeout_s=20)
@@ -213,20 +329,18 @@ def _check_collection_signer_recovery(server, sql):
             debt["permission"]["debt"]["reference"]
             == prepared["publication_captures"][0]
         )
-        server.pause(crash=True)
-        server.resume()
+        if restart:
+            restart()
         assert pending() == debt
         until = time.monotonic() + 5
         while time.monotonic() < until:
             assert pending() == debt
             time.sleep(0.4)
-    finally:
-        assert not key.exists()
-        saved.rename(key)
     assert wait_until(lambda: pending() is None, timeout_s=60), (
         pending(),
         server.debug_logs(),
     )
+    return prepared["publication_captures"][0]
 
 
 def _write_spool_keyring(path, key_id):

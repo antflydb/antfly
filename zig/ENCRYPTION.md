@@ -8055,6 +8055,23 @@ as missing state after enrollment. Keep the enrollment marker, root
 identity, key envelopes, and retained wrapping keys together with the
 ciphertext. Existing plaintext stores require migration before enrollment.
 
+On distributed data nodes the Raft or QuePaxa primary keyring also
+protects the local `api-transaction-sessions` directory. Both the ordinary
+SQL session registry and trusted pgwire completion store can persist row
+values outside table data. The owner is `antfly/data-sessions/v1/<root>`,
+where `<root>` is the lowercase hex encoding of the 16 incarnation bytes
+in the root checkpoint. Each voter keeps its session store across table
+replacement. Include it once per voter in rotation and recovery checks.
+Drain or reconcile outstanding transactions before offline migration of
+a plaintext node. Restoring table data alone does not recover sessions.
+
+The local three-voter QuePaxa document and relational rotation drills
+rewrapped all nine primary-keyring stores, rejected the previous wrapping
+key and checked each voter's session store ID after table replacement.
+The replacement table and journal received fresh store IDs. Each drill
+also restored a retained native archive into a separate cluster and
+checked the remaining retirement dependencies.
+
 Use encrypted volumes for checkpoint and transfer staging, artifacts, and
 other local files outside the enrolled stores. Move tables between backends
 by exporting a portable backup and restoring it into fresh replica groups.
@@ -8072,7 +8089,7 @@ require an offline migration or replacement from a verified backup.
 
 | Setting | Purpose |
 |---|---|
-| `ANTFLY_RAFT_PRIMARY_KEYRING` | Wrap local table, frozen history and change-journal keys. Owners bind the replica root incarnation, group and store purpose. |
+| `ANTFLY_RAFT_PRIMARY_KEYRING` | Wrap local table, frozen history, change-journal and API session keys. Table owners also bind the group. |
 | `ANTFLY_RAFT_DATA_KEYRING` | Protect the data apply projection, including the root and per-group stores. |
 | `ANTFLY_RAFT_WAL_KEYRING` | Protect ordinary data-voter consensus logs and their local snapshot payloads. Requires primary, apply and transfer settings. |
 | `ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING` | Wrap native checkpoints during transfer between voters. |
@@ -10602,6 +10619,15 @@ are separate steps. A root without an enrolled verifier continues to
 use Ed25519. The QuePaxa catalog remains at decoder 347 and does not
 admit this command.
 
+Raft voters keep distinct physical root identities for the same capture.
+For cleanup, each voter checks the local header against the authorized
+capture, including the original Raft term and index. It hashes the header
+with the capture root from the cleanup request. The stored purge marker
+still names the physical voter that applied it. When clearing a marker,
+each voter compares the locally validated purge to the accepted purge,
+allowing only the reporting root to differ. The signed receipt retains
+the reporter's identity. Native captures still require the original root.
+
 The [packaged journal test](e2e/antfly/test_pgwire_replication.py) enrolled
 a classical root, added its ML-DSA-87 verifier and confirmed activation of
 decoder 348. It prepared a published insert, withheld the second signer
@@ -10609,7 +10635,18 @@ and rolled the transaction back. The pending purge referenced the prepared
 capture and survived a crash of both processes. Restoring the signer
 allowed the purge and marker clearance to finish. The test also required
 a subsequent insert to succeed. The classical case checked publication
-and inserts without a second signer. These checks use one Raft voter.
+and inserts without a second signer.
+
+A separate three-data-voter, three-metadata-voter run on encrypted APFS
+withheld all three secondary signers during rollback. The purge stayed
+pending until the keys returned. After the next committed insert, the
+test stopped all data voters, verified the primary, change journal,
+session, apply and WAL envelopes and scanned each replica for both row
+markers in raw and base64 forms. Each SQL endpoint returned the committed
+rows without the rolled-back row after cold restart. The preparation
+path waits for the reporting voter’s acknowledged Raft status to cover
+the receipt before returning a capacity or outbox vote. The catalog
+independently validates the current owner when accepting the vote.
 A mixed-version voter rollout still needs qualification.
 
 Store-root enrollment and the six relational index proof formats use
@@ -10968,6 +11005,10 @@ The stripped Debug Linux arm64 binary with SHA-256 prefix
 Kubernetes v1.37.0. The drill checked the binary digest against the build
 and verified the restored file and document after the replacement
 archive key was removed from the cluster.
+
+The data drill now requires 18 directory checks across three voters,
+including one session store per voter. The 15-store measurements below
+predate session encryption and do not qualify the expanded inventory.
 
 The first six-volume run timed out on table creation. The data and volume
 drills now wait for a linearizable catalog snapshot with live status reports

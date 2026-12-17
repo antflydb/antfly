@@ -13360,6 +13360,11 @@ test "native publication capture observes actual owner and binds ordered replay 
     try database.applyOrderedCommittedMutation(decoded_cleanup.req, purge_cut, false);
     const purged = (try database.observePublicationCollection(purge)).?;
     try purged.require(purge, a);
+    var sibling = page.header;
+    sibling.reference.physical_root_incarnation = if (page.header.reference.physical_root_incarnation == 1) 2 else 1;
+    try std.testing.expectEqual(purged.header_digest, try outbox.collectionHeaderDigest(a, sibling, purge.debt.reference));
+    sibling.reference.position.raft.index += 1;
+    try std.testing.expectError(error.InvalidLogicalOutbox, outbox.collectionHeaderDigest(a, sibling, purge.debt.reference));
     try std.testing.expect((try database.observePublicationOutbox(probes[1])) == null);
     database.close();
     live = false;
@@ -13370,9 +13375,18 @@ test "native publication capture observes actual owner and binds ordered replay 
 
     var clear = purge;
     clear.action = .clear_marker;
-    clear.purged = purged;
-    clear.purged_digest = try purged.digest(a);
+    // A different Raft voter reported the purge. A recomputed digest
+    // over a changed header must still leave this replica's marker intact.
+    var peer = purged;
+    peer.physical_root_incarnation = if (purged.physical_root_incarnation == 1) 2 else 1;
+    clear.purged = peer;
+    clear.purged_digest = try peer.digest(a);
     const clear_cut: db_mod.OrderedApplyReceipt = .{ .term = 7, .index = 31 };
+    var forged = clear;
+    forged.purged.?.header_digest[0] ^= 1;
+    forged.purged_digest = try forged.purged.?.digest(a);
+    try std.testing.expectError(error.InvalidLogicalOutbox, database.applyPublicationCollection(forged, clear_cut, .{}));
+    try std.testing.expectEqual(purged, (try database.observePublicationCollection(purge)).?);
     const cleared = (try database.applyPublicationCollection(clear, clear_cut, .{})).?;
     try cleared.require(clear, a);
     database.close();

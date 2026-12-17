@@ -578,6 +578,7 @@ pub const ByteRange = @import("byte_range.zig").ByteRange;
 // ============================================================================
 
 pub const DocStoreOptions = struct {
+    directory_key: ?lsm_backend.DirectoryKey = null,
     map_size: usize = 256 * 1024 * 1024,
     no_sync: bool = false,
     no_meta_sync: bool = false,
@@ -1957,6 +1958,7 @@ pub const DocStore = struct {
 
     pub fn open(alloc: Allocator, path: [*:0]const u8, opts: DocStoreOptions) !DocStore {
         var backend = try lsm_backend.BackendHandle.open(alloc, std.mem.span(path), .{
+            .directory_key = opts.directory_key,
             .backend = .{
                 .read_only = opts.read_only,
                 .create_if_missing = !opts.read_only,

@@ -159,6 +159,40 @@ def test_cold_launch_mounts_only_replacement_key(monkeypatch):
     assert cold["volumes"][0]["persistentVolumeClaim"]["claimName"] == "voter-4"
 
 
+def test_data_rotation_binds_session_store_to_each_replica(monkeypatch):
+    import base64
+
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.group = 12
+
+    def read(command):
+        if command[-1].endswith("root_identity.checkpoint"):
+            incarnation = (
+                bytes([int(command[command.index("exec") + 1].split("-")[-1])]) * 16
+            )
+            raw = b"AFROOTI1" + bytes(4) + incarnation + bytes(4)
+        else:
+            raw = (
+                b"QPC2"
+                + (12).to_bytes(8, "little")
+                + (7).to_bytes(8, "little")
+                + bytes(72)
+            )
+        return base64.b64encode(raw)
+
+    monkeypatch.setattr(data, "run", read)
+    for node in data.DATA:
+        stores = drill.stores(node)
+        assert len(stores) == 6
+        assert (
+            "primary",
+            "api-transaction-sessions",
+            "antfly/data-sessions/v1/" + bytes([node]).hex() * 16,
+        ) in stores
+
+
 def test_kind_data_waits_for_live_reports_before_create(monkeypatch):
     import kind_encrypted_data as data
 

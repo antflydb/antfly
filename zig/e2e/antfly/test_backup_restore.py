@@ -86,6 +86,14 @@ def _table_directory_stores(root, group, identity, backend="quepaxa"):
     )
 
 
+def _session_directory(replica, identity):
+    assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+    return (
+        replica / "api-transaction-sessions",
+        f"antfly/data-sessions/v1/{identity[12:28].hex()}",
+    )
+
+
 def _raft_apply_directories(replica, groups, identity):
     scope = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
     yield replica / "data-apply-store", f"{scope}/root"
@@ -107,11 +115,14 @@ def _raft_directory_inventory(replica, node, groups, identity):
     yield "WAL", _raft_wal_directories(replica, node, groups, identity)
     yield (
         "PRIMARY",
-        (
-            store
-            for group in groups
-            for store in _table_directory_stores(replica, group, identity, "raft")
-        ),
+        [
+            _session_directory(replica, identity),
+            *(
+                store
+                for group in groups
+                for store in _table_directory_stores(replica, group, identity, "raft")
+            ),
+        ],
     )
 
 
@@ -3590,6 +3601,13 @@ def _assert_table_protection(cluster, groups, markers, *, full_text=False):
         if ring:
             identity = (replica / "root_identity.checkpoint").read_bytes()
             assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+            path, owner = _session_directory(replica, identity)
+            report = _verify_directory_key(
+                cluster.cli_binary, path, owner, ring, "test"
+            )
+            assert owner not in observed
+            observed[owner] = report["store_id"]
+            _assert_markers_absent(path, markers)
         if wal_ring:
             for path, owner in _raft_wal_directories(replica, node, groups, identity):
                 report = _verify_directory_key(
@@ -3630,7 +3648,8 @@ def _assert_table_protection(cluster, groups, markers, *, full_text=False):
         == len(set(observed.values()))
         == len(cluster.data_node_ids)
         * (
-            2 * len(groups)
+            1
+            + 2 * len(groups)
             + (1 + len(groups) if projection_ring else 0)
             + (len(groups) if wal_ring else 0)
         )
@@ -3661,6 +3680,7 @@ def _assert_quepaxa_table_protection(cluster, groups, markers, *, full_text=Fals
         root = volume / f"data-{node}-replicas"
         identity = (root / "root_identity.checkpoint").read_bytes()
         assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+        verify_store(*_session_directory(root, identity), keyring, key_id)
         projection_owner = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
         verify_store(
             root / "data-apply-store",
@@ -4822,7 +4842,7 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
             markers = [v["body"].encode() for v in (initial | fresh | tail).values()]
             markers += [base64.b64encode(marker) for marker in markers]
             stores = set()
-            stores_per_node = 1 + 4 * shards
+            stores_per_node = 2 + 4 * shards
 
             inventory = {}
             original_keys = {}
@@ -6091,6 +6111,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
 
             primary_stores = []
             original_store_ids = set()
+            session_store_ids = {}
             for node in range(4, 7):
                 root = cluster.root / f"data-{node}-replicas"
                 journal = root / f"group-{group}" / f"node-{node}" / "wal"
@@ -6102,7 +6123,10 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 owner = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
                 verify_key(root / "data-apply-store", owner + "/root", data_ring)
                 verify_key(projection, f"{owner}/group-{group}", data_ring)
-                stores = _table_directory_stores(root, group, identity)
+                stores = (
+                    *_table_directory_stores(root, group, identity),
+                    _session_directory(root, identity),
+                )
                 primary = stores[0][0]
                 primary_stores.append(stores)
                 for path, directory_owner in stores:
@@ -6110,6 +6134,8 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         path, directory_owner, primary_ring, "table-original"
                     )
                     original_store_ids.add(receipt["store_id"])
+                    if path.name == "api-transaction-sessions":
+                        session_store_ids[node] = receipt["store_id"]
                 if storage_mode == "document":
                     _assert_protected_text_segments(primary)
                 for store in (journal, projection, primary):
@@ -6165,7 +6191,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             _assert_markers_absent(archived, markers)
             (archive_owner,) = [
                 owner
-                for (primary, owner), _ in primary_stores
+                for (primary, owner), _, _ in primary_stores
                 if (primary / "directory.key").read_bytes() == archived_envelope
             ]
             if replace_live:
@@ -6570,18 +6596,26 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             for node in range(4, 7):
                 root = cluster.root / f"data-{node}-replicas"
                 identity = (root / "root_identity.checkpoint").read_bytes()
-                stores = _table_directory_stores(root, restored_group, identity)
+                session_directory = _session_directory(root, identity)
+                stores = (
+                    session_directory,
+                    *_table_directory_stores(root, restored_group, identity),
+                )
                 # Check the whole stopped replica, including any predecessor
                 # groups, restore staging and change journals still on disk.
                 _assert_markers_absent(root, markers)
                 if storage_mode == "document":
-                    _assert_protected_text_segments(stores[0][0])
-                retirement_roots.append(stores[0][0].resolve())
+                    _assert_protected_text_segments(stores[1][0])
+                retirement_roots.extend(
+                    [session_directory[0].resolve(), stores[1][0].resolve()]
+                )
                 for path, directory_owner in stores:
                     receipt = verify_key(
                         path, directory_owner, next_primary_ring, "table-next"
                     )
                     verify_key(path, directory_owner, primary_ring, None)
+                    if path == session_directory[0]:
+                        assert receipt["store_id"] == session_store_ids[node]
                     replacement_store_ids.add(receipt["store_id"])
                     live_stores.setdefault(node, {})[f"voter-{node}-{path.name}"] = (
                         path,
@@ -6594,8 +6628,11 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         "successor",
                         receipt["sha256"],
                     )
-            assert len(original_store_ids) == len(replacement_store_ids) == 6
-            assert original_store_ids.isdisjoint(replacement_store_ids)
+            assert len(original_store_ids) == len(replacement_store_ids) == 9
+            # Sessions belong to the issuing node and survive table replacement.
+            assert original_store_ids & replacement_store_ids == set(
+                session_store_ids.values()
+            )
             if replace_live:
                 inventory = tmp_path / "directory-retention.json"
                 # Rotate only the outer wrapping key. Re-open and inspect
@@ -6720,7 +6757,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 assert [
                     (root["status"], root["envelope_count"])
                     for root in report["directory_envelope_coverage"]
-                ] == [("verified", 1), *[("verified", 2)] * 3]
+                ] == [("verified", 1), *[("verified", 1), ("verified", 2)] * 3]
                 report = audit(retirement_copies[1:], 2)
                 assert report["directory_envelope_coverage"][0][
                     "unlisted_envelopes"
@@ -6806,8 +6843,28 @@ def _recover_retained_native(
         assert digest == archived["sha256"]
         repository = target.root / "drill-repository"
         repository.mkdir()
+
+        # Assignment can precede the worker's ready generation. Probe the
+        # read-only route before submitting the restore exactly once.
+        def ready_owner():
+            index = target.quepaxa_metadata_work_owner_once()
+            if index is None:
+                return None
+            try:
+                response = requests.get(
+                    f"{target.metadata_admin_urls[index]}/db/v1/restore/jobs",
+                    auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                    timeout=2,
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                return None
+            if response.status_code == 503:
+                return None
+            assert response.status_code == 200, response.text
+            return index
+
         owner = wait_until(
-            target.quepaxa_metadata_work_owner_once,
+            ready_owner,
             ready_when=lambda i: i is not None,
             timeout_s=45,
         )
@@ -6893,7 +6950,11 @@ def _check_voter_retirement(
                 **member,
                 stores={
                     f"voter-{voter}-{name}": "table-next"
-                    for name in ("table-db", "change_journal")
+                    for name in (
+                        "table-db",
+                        "change_journal",
+                        "api-transaction-sessions",
+                    )
                 },
             )
         )
@@ -6968,7 +7029,7 @@ def _check_voter_retirement(
         assert result.returncode == expected_exit, (result.stdout, result.stderr)
         fleet = json.loads(result.stdout)["fleet"]
         assert fleet["voter_recovery"]["status"] == "verified", fleet
-        assert fleet["voter_recovery"]["store_count"] == 6
+        assert fleet["voter_recovery"]["store_count"] == 9
         assert fleet["voter_recovery"]["retained_directory_count"] == 1
         decisions = {item["key"]: item for item in fleet["keys"]}
         assert decisions["inspection"]["dependencies"] == []
@@ -8969,13 +9030,20 @@ def _cross_backend_table_recovery(
                 # Verify consensus WAL and apply keys as well as the table
                 # stores before trusting the recovered cluster.
                 stores = _assert_quepaxa_table_protection(target, topology[1], markers)
-                assert len(stores) == 3 * (1 + 4 * shard_count)
+                assert len(stores) == 3 * (2 + 4 * shard_count)
             store_ids = set()
             for node in range(4, 7):
                 replica = target.root / f"data-{node}-replicas"
                 if raft_recipient:
                     identity = (replica / "root_identity.checkpoint").read_bytes()
                     assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+                    receipt = _verify_directory_key(
+                        binary,
+                        *_session_directory(replica, identity),
+                        target_primary_keyring,
+                        "migration",
+                    )
+                    store_ids.add(receipt["store_id"])
                 if protect_raft_replica:
                     for role, directories in (
                         (
@@ -9021,7 +9089,7 @@ def _cross_backend_table_recovery(
                         if not protect_raft_replica:
                             _assert_markers_absent(primary, markers)
             if raft_recipient:
-                expected = 2 * 3 * shard_count
+                expected = 3 + 2 * 3 * shard_count
                 if protect_raft_replica:
                     expected += 3 * (1 + 2 * shard_count)
                 assert len(store_ids) == expected

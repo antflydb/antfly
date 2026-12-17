@@ -316,6 +316,7 @@ class DataDrill(Drill):
             ),
             ("data", "data-apply-store", owner + "/root"),
             ("data", f"data-apply-groups/group-{group}", owner + f"/group-{group}"),
+            ("primary", "api-transaction-sessions", f"antfly/data-sessions/v1/{local}"),
             ("primary", table, primary),
             ("primary", table + "/change_journal", journal),
         ]
@@ -403,7 +404,7 @@ class DataDrill(Drill):
         self.verify_fleet()
         for node in DATA:
             self.rotate(node)
-        if len(self.evidence) != len(DATA) * 5:
+        if len(self.evidence) != len(DATA) * 6:
             raise RuntimeError("incomplete data rotation")
         self.rotate_catalog(write_during_rotation=False)
         isolated = self.cold_reopen()
