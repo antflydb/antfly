@@ -18,6 +18,7 @@
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 
 from vdb_scale import (
@@ -107,6 +108,68 @@ def source_progress(path, preload):
     )
     out["final_text_applied"] = last["text"].get("replay_applied_sequence")
     return out
+
+
+def checkpoint_work(path):
+    """Summarize worker attempts independently of published byte totals."""
+    events = {
+        "worker": (
+            "queue",
+            "admission",
+            "build_wall",
+            "build_thread_cpu",
+            "build_pause",
+            "delta_open",
+            "delta_append",
+            "delta_finish",
+            "readers_stage",
+        ),
+        "delta scan": ("discovery", "source_begin", "rebuild"),
+        "completion blockers": (
+            "source_capture_overlap",
+            "maintenance_capture_overlap",
+            "rebase_stage",
+        ),
+        "handoff": ("completed_wait", "prepare", "install"),
+        "install": ("readers", "rebase", "durable", "swap", "cleanup"),
+    }
+    counts = {}
+    stages = {}
+    with path.open(errors="replace") as lines:
+        for line in lines:
+            _, marker, body = line.partition("dense checkpoint ")
+            if not marker:
+                continue
+            name = next((k for k in events if body.startswith(k + " ")), None)
+            if not name:
+                continue
+            fields = dict(re.findall(r"\b(\w+)=(\w+)", body))
+            if name == "worker":
+                name_key = ".".join(
+                    (
+                        name,
+                        fields.get("kind", "unknown"),
+                        fields.get("success", "unknown"),
+                    )
+                )
+            elif name == "install" and fields.get("sequence") == "0":
+                name_key = "install.sequence_zero"
+            else:
+                name_key = name
+            counts[name_key] = counts.get(name_key, 0) + 1
+            for stage in events[name]:
+                value = fields.get(stage + "_ns", "")
+                if value.isdecimal():
+                    stages.setdefault(name_key + "." + stage, []).append(
+                        int(value) / 1e6
+                    )
+    return {
+        "events": counts,
+        "stages_ms": {
+            k: dict(samples=len(v), total=sum(v), **summary(v))
+            for k, v in stages.items()
+        },
+    }
 
 
 def paired_effort(raw):
@@ -208,6 +271,7 @@ def read(root, device):
         "tail_rows_per_s": r.get("tail_rows_per_s"),
         "tail_rows": r.get("tail_rows"),
         "rows_per_s_through_catchup": rows / (r["ingestion_s"] + r["catchup_s"]),
+        "checkpoint_work": checkpoint_work(root / "server.log"),
         "checkpoint_bytes_per_row": checkpoints["written_bytes"] / rows,
         "guest_io": io[device],
         "peak_cgroup_bytes": r["before_restart"]["peak"],

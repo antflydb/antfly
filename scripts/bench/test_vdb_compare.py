@@ -18,7 +18,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from vdb_compare import ARMS, MATCH, compare, paired_effort, source_progress
+from vdb_compare import (
+    ARMS,
+    MATCH,
+    checkpoint_work,
+    compare,
+    paired_effort,
+    source_progress,
+)
 
 
 def fixture(arm):
@@ -64,6 +71,31 @@ class CompareTests(unittest.TestCase):
                 inputs["candidate"][0][k] = None
                 with self.assertRaisesRegex(ValueError, k):
                     compare(inputs)
+
+    def test_checkpoint_attempts_do_not_merge_failed_builds_or_missing_cpu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            log.write_text(
+                "dense checkpoint worker kind=delta queue_ns=2000000 build_thread_cpu_ns=null success=true\n"
+                "dense checkpoint worker kind=delta queue_ns=0 build_thread_cpu_ns=3000000 success=true\n"
+                "dense checkpoint worker kind=delta queue_ns=9000000 success=false\n"
+                "dense checkpoint completion blockers maintenance_capture_overlap_ns=7000000\n"
+                "dense checkpoint install sequence=0 readers_ns=9000000\n"
+                "dense checkpoint install sequence=32 readers_ns=4000000\n"
+                "dense checkpoint handoff install_ns=5000000\n"
+            )
+            result = checkpoint_work(log)
+        stages = result["stages_ms"]
+        self.assertEqual(result["events"]["worker.delta.true"], 2)
+        self.assertEqual(stages["worker.delta.true.queue"]["total"], 2)
+        self.assertEqual(stages["worker.delta.true.build_thread_cpu"]["samples"], 1)
+        self.assertEqual(stages["worker.delta.false.queue"]["max"], 9)
+        self.assertEqual(
+            stages["completion blockers.maintenance_capture_overlap"]["total"], 7
+        )
+        self.assertEqual(stages["install.sequence_zero.readers"]["max"], 9)
+        self.assertEqual(stages["install.readers"]["total"], 4)
+        self.assertEqual(stages["handoff.install"]["total"], 5)
 
     def test_resample_paired_questions(self):
         raw = {
