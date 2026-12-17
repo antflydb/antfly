@@ -104,6 +104,37 @@ release on cancellation, timeout or last reference. Sparse points alone
 may have empty intersection even on healthy shards. Before activation,
 prove overlapping retention under skew or provide exact reconstruction.
 
+## Range persistence and activation boundary
+
+The versioned storage path reserves global replay family 0x5d. It stores
+one checksummed head per physical range incarnation, one vote keyed by
+transaction ID and one ordered entry keyed by big-endian vote and ID.
+Only unresolved transactions occupy the two vote indexes. An owner reads
+the oldest reservation by seeking the ordered prefix in its native read
+transaction. It checks the reverse mapping before using the result.
+The range head binds the lineage, incarnation, last assignment, close,
+close position, local ordered receipt, outstanding count and oldest
+vote. Reject a mismatch between this minimum and the ordered index.
+The draft bounds unresolved votes at 65,536 per range. This provisional
+limit needs resource qualification before enabling the protocol. It supplies
+a visibility bound. Each physical reader separately proves the versions
+it can serve. Never infer those versions from the head.
+
+An opted-in first prepare persists its vote in the batch that installs intents. Resolution
+retires both keys in the batch that installs or aborts those intents.
+The decision may predate a subsequent close because its reservation
+continues to cap visibility. Replaying the same ordered receipt is a
+no-op at the dispatcher. A discontinuity with the previous timeline
+receipt invalidates the range until recovery. A dropped acknowledgment
+must never generate another decision time.
+
+Until the replicated command and decision formats are negotiated, keep
+the new entry points internal. Do not derive a vote from a recovery
+timestamp or silently bootstrap a range on a read. Enabling the protocol
+requires the prior baseline, all writer paths, range transfer, full
+replay coverage and a durable coordinator decision carrying the exact
+same instant to every participant.
+
 ## Migration and failure tests
 
 Version the Raft command, durable decision, replay record and storage

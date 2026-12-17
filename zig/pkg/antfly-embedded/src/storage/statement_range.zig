@@ -1,0 +1,285 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Per-range visibility state for the versioned apply protocol. The caller
+//! owns the primary write transaction, its ordered receipt and idempotence.
+//! A failed stage must abort that entire transaction. No background writes
+//! or independently retained views are needed to read this state.
+const std = @import("std");
+const keys = @import("internal_keys.zig");
+const timeline = @import("statement_timeline.zig");
+const Time = timeline.Time;
+
+const prefix = keys.globalReplayPrefix(.statement_timeline);
+const state_key = prefix ++ [_]u8{0};
+const intent_prefix = prefix ++ [_]u8{1};
+const debt_prefix = prefix ++ [_]u8{2};
+const Id = [16]u8;
+
+pub fn reserved(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, &prefix) or std.mem.eql(u8, key, &keys.ordered_document_applied_entry_key);
+}
+
+pub const Owner = struct {
+    lineage: Id,
+    incarnation: Id,
+
+    fn validate(owner: Owner) !void {
+        const zero: Id = @splat(0);
+        if (std.meta.eql(owner.lineage, zero) or std.meta.eql(owner.incarnation, zero))
+            return error.InvalidTimelineOwner;
+    }
+};
+
+pub const Entry = struct {
+    owner: Owner,
+    term: u64,
+    index: u64,
+    /// Previous ordered primary receipt in this range incarnation.
+    predecessor: u64,
+};
+
+pub const Assignment = struct {
+    physical: u64,
+    dependency: Time,
+    proposed: Time,
+};
+
+pub const Command = union(enum) {
+    /// Only after a drained, fenced baseline with no unresolved legacy work.
+    baseline: Time,
+    commit: Assignment,
+    prepare: struct { id: Id, vote: Assignment },
+    resolve: struct { id: Id, commit: ?Time },
+    close: Time,
+};
+
+const State = struct {
+    entry: Entry,
+    last: Time,
+    closed: Time,
+    close_position: u64,
+    debts: u64,
+
+    oldest: Time = Time.tick(0),
+
+    const size = 124;
+
+    fn encode(s: State) [size]u8 {
+        var b: [size]u8 = undefined;
+        @memcpy(b[0..4], "STL1");
+        @memcpy(b[4..20], &s.entry.owner.lineage);
+        @memcpy(b[20..36], &s.entry.owner.incarnation);
+        std.mem.writeInt(u64, b[36..44], s.entry.term, .big);
+        std.mem.writeInt(u64, b[44..52], s.entry.index, .big);
+        std.mem.writeInt(u128, b[52..68], @backingInt(s.last), .big);
+        std.mem.writeInt(u128, b[68..84], @backingInt(s.closed), .big);
+        std.mem.writeInt(u64, b[84..92], s.close_position, .big);
+        std.mem.writeInt(u64, b[92..100], s.debts, .big);
+        std.mem.writeInt(u128, b[100..116], @backingInt(s.oldest), .big);
+        std.mem.writeInt(u64, b[116..124], std.hash.XxHash64.hash(0, b[0..116]), .big);
+        return b;
+    }
+
+    fn decode(b: []const u8, owner: Owner) !State {
+        if (b.len != size or !std.mem.eql(u8, b[0..4], "STL1") or
+            std.mem.readInt(u64, b[116..124], .big) != std.hash.XxHash64.hash(0, b[0..116]))
+            return error.InvalidTimelineRecord;
+        if (!std.mem.eql(u8, b[4..20], &owner.lineage) or !std.mem.eql(u8, b[20..36], &owner.incarnation))
+            return error.IncompatibleTimeline;
+        const s = State{
+            .entry = .{
+                .owner = owner,
+                .term = std.mem.readInt(u64, b[36..44], .big),
+                .index = std.mem.readInt(u64, b[44..52], .big),
+                .predecessor = 0,
+            },
+            .last = try decodeTime(b[52..68]),
+            .closed = try decodeTime(b[68..84]),
+            .close_position = std.mem.readInt(u64, b[84..92], .big),
+            .debts = std.mem.readInt(u64, b[92..100], .big),
+            .oldest = try decodeTime(b[100..116]),
+        };
+        if ((s.debts == 0) != (@backingInt(s.oldest) == 0) or @backingInt(s.oldest) > @backingInt(s.last))
+            return error.InvalidTimelineRecord;
+        if (s.entry.term == 0 or s.close_position == 0 or s.close_position > s.entry.index)
+            return error.InvalidTimelineRecord;
+        return s;
+    }
+
+    fn assign(s: *State, a: Assignment) !void {
+        const floor = try timeline.earliest(a.physical, a.dependency, s.last, s.closed);
+        if (@backingInt(a.proposed) < @backingInt(floor) or !valid(a.proposed))
+            return error.StaleTimelineAssignment;
+        s.last = a.proposed;
+    }
+};
+
+fn valid(t: Time) bool {
+    return @backingInt(t) != std.math.maxInt(u128);
+}
+
+fn decodeTime(bytes: []const u8) !Time {
+    if (bytes.len != 16) return error.InvalidTimelineRecord;
+    const t: Time = @fromBackingInt(std.mem.readInt(u128, bytes[0..16], .big));
+    if (!valid(t)) return error.InvalidTimelineRecord;
+    return t;
+}
+
+fn raw(txn: anytype, key: []const u8) !?[]const u8 {
+    return txn.get(key) catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+}
+
+pub fn intentKey(id: Id) [intent_prefix.len + 16]u8 {
+    return intent_prefix ++ id;
+}
+
+pub fn requireUnreserved(txn: anytype, id: Id) !void {
+    // This guard runs for ordinary transactions too. Probe the batch overlay
+    // without materializing a bound LSM snapshot just to test membership.
+    var present: [1]bool = undefined;
+    try txn.containsManySorted(&.{&intentKey(id)}, &present);
+    if (present[0]) return error.TimelineDecisionRequired;
+}
+
+pub fn verifyHead(txn: anytype, owner: Owner, marker: @import("db/types.zig").OrderedApplyReceipt) !void {
+    try owner.validate();
+    const state = try State.decode((try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline, owner);
+    if (marker.term != state.entry.term or marker.index != state.entry.index) return error.InvalidTimelinePosition;
+}
+
+fn reservation(txn: anytype, id: Id) !Time {
+    const t = try decodeTime((try raw(txn, &(intent_prefix ++ id))) orelse return error.MissingTimelineVote);
+    if (@backingInt(t) == 0) return error.InvalidTimelineRecord;
+    return t;
+}
+
+fn orderedKey(t: Time, id: Id) [debt_prefix.len + 32]u8 {
+    var buf: [16]u8 = undefined;
+    std.mem.writeInt(u128, &buf, @backingInt(t), .big);
+    return debt_prefix ++ buf ++ id;
+}
+
+pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
+    try entry.owner.validate();
+    if (entry.term == 0 or entry.index <= entry.predecessor) return error.InvalidTimelinePosition;
+    const bytes = try raw(txn, &state_key);
+    var s = if (bytes) |prior| try State.decode(prior, entry.owner) else {
+        if (command != .baseline or entry.predecessor != 0 or !valid(command.baseline))
+            return error.MissingTimelineBaseline;
+        const initial = State{
+            .entry = entry,
+            .closed = command.baseline,
+            .last = command.baseline,
+            .close_position = entry.index,
+            .debts = 0,
+        };
+        try txn.put(&state_key, &initial.encode());
+        return;
+    };
+    if (s.entry.index != entry.predecessor or s.entry.term > entry.term) return error.InvalidTimelinePosition;
+    s.entry = entry;
+    switch (command) {
+        .baseline => return error.DuplicateTimelineBaseline,
+        .commit => |a| try s.assign(a),
+        .prepare => |p| {
+            // Backpressure must precede a positive prepare vote. Never
+            // evict an unresolved reservation to admit another transaction.
+            if (s.debts >= 65536) return error.TimelineCapacityExceeded;
+            try s.assign(p.vote);
+            const key = intent_prefix ++ p.id;
+            if (try raw(txn, &key) != null) return error.DuplicateTimelineVote;
+            const ordered = orderedKey(s.last, p.id);
+            if (s.debts == 0) s.oldest = s.last;
+            s.debts = try std.math.add(u64, s.debts, 1);
+            try txn.put(&key, ordered[debt_prefix.len..][0..16]);
+            try txn.put(&ordered, &p.id);
+        },
+        .resolve => |r| {
+            const t = try reservation(txn, r.id);
+            const key = orderedKey(t, r.id);
+            if (s.debts == 0 or !std.mem.eql(u8, (try raw(txn, &key)) orelse return error.MissingTimelineVote, &r.id))
+                return error.InvalidTimelineRecord;
+            if (r.commit) |commit| {
+                // A reserved commit may precede a later close. Its vote
+                // has prevented that close from exposing a partial batch.
+                if (@backingInt(commit) < @backingInt(t) or !valid(commit)) return error.InvalidTimelineDecision;
+                if (@backingInt(commit) > @backingInt(s.last)) s.last = commit;
+            }
+            if (@backingInt(t) < @backingInt(s.oldest)) return error.InvalidTimelineRecord;
+            if (t == s.oldest) {
+                // Check the immediate successor before deleting. A missing
+                // oldest entry must never make a later vote look safe.
+                var cursor = try txn.openCursor();
+                defer cursor.close();
+                const head = (try cursor.seekAtOrAfter(&debt_prefix)) orelse return error.MissingTimelineVote;
+                if (!std.mem.eql(u8, head.key, &key)) return error.InvalidTimelineRecord;
+                s.oldest = Time.tick(0);
+                if (try cursor.next()) |next| {
+                    if (std.mem.startsWith(u8, next.key, &debt_prefix)) {
+                        if (next.key.len != key.len) return error.InvalidTimelineRecord;
+                        s.oldest = try decodeTime(next.key[debt_prefix.len..][0..16]);
+                        if (@backingInt(s.oldest) <= @backingInt(t) or @backingInt(s.oldest) > @backingInt(s.last))
+                            return error.InvalidTimelineRecord;
+                    }
+                }
+                if ((s.debts == 1) != (@backingInt(s.oldest) == 0)) return error.InvalidTimelineRecord;
+            } else if (s.debts == 1) return error.InvalidTimelineRecord;
+            s.debts -= 1;
+            try txn.delete(&key);
+            try txn.delete(&(intent_prefix ++ r.id));
+        },
+        .close => |through| {
+            if (!valid(through) or @backingInt(through) < @backingInt(s.closed)) return error.StaleTimelineClose;
+            s.closed = through;
+            s.close_position = entry.index;
+        },
+    }
+    try txn.put(&state_key, &s.encode());
+}
+
+/// Read from the same pinned transaction as the primary and coverage
+/// evidence. A replaying replica may not serve a newer debt disposition.
+pub fn component(txn: anytype, owner: Owner, applied: @import("db/types.zig").OrderedApplyReceipt, history: []const timeline.Interval) !timeline.Component {
+    try owner.validate();
+    const s = try State.decode((try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline, owner);
+    if (applied.index != s.entry.index or applied.term != s.entry.term) return error.CloseNotApplied;
+    const stored = (try @import("db/apply_receipts.zig").readOrderedApplyReceiptTxn(txn)) orelse return error.CloseNotApplied;
+    if (!std.meta.eql(stored, applied)) return error.CloseNotApplied;
+    var first: ?Time = null;
+    if (s.debts != 0) {
+        const vote = blk: {
+            var cursor = try txn.openCursor();
+            defer cursor.close();
+            const row = (try cursor.seekAtOrAfter(&debt_prefix)) orelse return error.MissingTimelineVote;
+            if (row.key.len != debt_prefix.len + 32 or !std.mem.startsWith(u8, row.key, &debt_prefix) or
+                !std.mem.eql(u8, row.key[debt_prefix.len + 16 ..], row.value)) return error.InvalidTimelineRecord;
+            break :blk .{ .id = row.key[debt_prefix.len + 16 ..][0..16].*, .minimum = try decodeTime(row.key[debt_prefix.len..][0..16]) };
+        };
+        if (s.oldest != vote.minimum or try reservation(txn, vote.id) != vote.minimum) return error.InvalidTimelineRecord;
+        first = vote.minimum;
+    }
+    return .{
+        .lineage = owner.lineage,
+        .closed = s.closed,
+        .close_position = s.close_position,
+        .applied_position = applied.index,
+        .unresolved_min = first,
+        .history = history,
+    };
+}

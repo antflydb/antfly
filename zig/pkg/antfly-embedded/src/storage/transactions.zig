@@ -327,7 +327,25 @@ pub const TxnSummaryPage = struct {
     next_after: ?TxnId,
 };
 
+const visibility_receipts = @import("db/apply_receipts.zig");
+const range_visibility = visibility_receipts.visibility;
+const TimelineEffect = struct {
+    entry: range_visibility.Entry,
+    command: range_visibility.Command,
+
+    fn stage(self: TimelineEffect, batch: anytype, writes: []const docstore.KVPair, deletes: []const []const u8) !void {
+        // Never allow an independently supplied receipt to overwrite this
+        // decision. Duplicate entries are handled before entering phase two.
+        for (writes) |pair| if (range_visibility.reserved(pair.key)) return error.InvalidTimelineRecord;
+        for (deletes) |key| if (range_visibility.reserved(key)) return error.InvalidTimelineRecord;
+        if (try visibility_receipts.stageVisibility(batch, self.entry, self.command) != .apply)
+            return error.InvalidTimelinePosition;
+    }
+};
+
 pub const ResolutionExtraBatch = struct {
+    /// Only an authenticated durable phase-two decision may supply this.
+    timeline_decision: ?struct { entry: range_visibility.Entry, commit: ?@import("statement_timeline.zig").Time } = null,
     /// Borrowed through this resolution attempt. Terminal-decision retries do
     /// not attach it: they must never re-certify already applied row effects.
     commit_participant: ?@import("commit_participant.zig").Participant = null,
@@ -366,6 +384,7 @@ pub const ResolutionExtraBatch = struct {
 const prepared_enrichments_prefix = "\x00\x00__txn_prepared_enrichments__:";
 
 pub const MutationExtraBatch = struct {
+    timeline_vote: ?struct { entry: range_visibility.Entry, assignment: range_visibility.Assignment } = null,
     prepared_enrichments_json: ?[]const u8 = null,
     document_revisions: ?bool = null,
     writes: []const docstore.KVPair = &.{},
@@ -736,6 +755,12 @@ pub const TxnManager = struct {
         var record = try self.loadTransactionRecord(txn_id);
         if (record.status != .pending) return TxnError.DecisionConflict;
         const first_prepare = record.prepared_known and !record.prepared and record.intent_revision == 0;
+        if (!first_prepare and try self.keyExists(&range_visibility.intentKey(txn_id))) return error.TimelineDecisionRequired;
+        if (extra_batch.timeline_vote != null and (!first_prepare or intents.len == 0)) return error.InvalidTimelineVote;
+        const timeline_effect: ?TimelineEffect = if (extra_batch.timeline_vote) |vote|
+            .{ .entry = vote.entry, .command = .{ .prepare = .{ .id = txn_id, .vote = vote.assignment } } }
+        else
+            null;
         if (!first_prepare and extra_batch.prepared_enrichments_json == null) {
             if (try self.loadPreparedEnrichments(self.alloc, txn_id)) |packet| {
                 self.alloc.free(packet);
@@ -984,7 +1009,7 @@ pub const TxnManager = struct {
         }
         try writes.appendSlice(self.alloc, extra_batch.writes);
 
-        try self.applyBatchWithReservation(writes.items, extra_batch.deletes, null, .{ .previous = if (previous_admission) |old| old.reservation() else 0, .next = admission.reservation() });
+        try self.applyBatchWithReservation(writes.items, extra_batch.deletes, null, .{ .previous = if (previous_admission) |old| old.reservation() else 0, .next = admission.reservation(), .timeline = timeline_effect });
 
         self.traceWriteIntentSuccess(txn_id, intents, predicates);
     }
@@ -1044,6 +1069,11 @@ pub const TxnManager = struct {
             if (record.intent_revision != expected) return error.IntentSnapshotChanged;
         }
         const was_terminal = record.status != .pending;
+        const timeline_effect: ?TimelineEffect = if (extra_batch.timeline_decision) |decision| blk: {
+            if (status == .pending or (status == .committed) != (decision.commit != null) or
+                (was_terminal and record.intents_resolved_known and record.intents_resolved)) return error.InvalidTimelineDecision;
+            break :blk .{ .entry = decision.entry, .command = .{ .resolve = .{ .id = txn_id, .commit = decision.commit } } };
+        } else null;
         applyResolveDecision(&record, status, timestamp) catch |err| {
             if (err == TxnError.DecisionConflict) {
                 if (self.trace_writer) |tw| {
@@ -1126,7 +1156,7 @@ pub const TxnManager = struct {
             try completion_deletes.append(self.alloc, &prepared_key);
             try completion_deletes.appendSlice(self.alloc, extra_batch.completion_deletes);
             const admission = try self.loadIntentAdmission(self.alloc, txn_id);
-            try self.applyBatchWithReservation(completion_writes.items, completion_deletes.items, null, .{ .previous = if (admission) |value| value.reservation() else 0, .next = 0 });
+            try self.applyBatchWithReservation(completion_writes.items, completion_deletes.items, null, .{ .previous = if (admission) |value| value.reservation() else 0, .timeline_id = txn_id, .timeline = timeline_effect, .next = 0 });
             return .{
                 .applied = false,
                 .replay_sequence = record.replay_sequence,
@@ -1272,7 +1302,7 @@ pub const TxnManager = struct {
         try deletes.appendSlice(self.alloc, extra_batch.completion_deletes);
 
         const admission = try self.loadIntentAdmission(self.alloc, txn_id);
-        try self.applyBatchWithParticipant(writes.items, deletes.items, extra_batch.replay, .{ .previous = if (admission) |value| value.reservation() else 0, .next = 0 }, if (status == .committed) extra_batch.commit_participant else null);
+        try self.applyBatchWithParticipant(writes.items, deletes.items, extra_batch.replay, .{ .previous = if (admission) |value| value.reservation() else 0, .timeline_id = txn_id, .timeline = timeline_effect, .next = 0 }, if (status == .committed) extra_batch.commit_participant else null);
 
         if (self.trace_writer) |tw| {
             tw.traceEvent(&.{
@@ -2767,7 +2797,7 @@ pub const TxnManager = struct {
         return self.applyBatchWithReservation(writes, deletes, replay, null);
     }
 
-    const ReservationChange = struct { previous: u64, next: u64 };
+    const ReservationChange = struct { timeline_id: ?TxnId = null, timeline: ?TimelineEffect = null, previous: u64, next: u64 };
     fn applyBatchWithReservation(self: *TxnManager, writes: []const docstore.KVPair, deletes: []const []const u8, replay: ?ReplayAppend, reservation: ?ReservationChange) !void {
         return self.applyBatchWithParticipant(writes, deletes, replay, reservation, null);
     }
@@ -2776,6 +2806,10 @@ pub const TxnManager = struct {
         var batch = try self.store.beginBatch();
         errdefer batch.abort();
         if (participant) |observer| try batch.setCommitParticipant(observer);
+        if (reservation) |change| if (change.timeline == null) {
+            if (change.timeline_id) |id| try range_visibility.requireUnreserved(&batch, id);
+        };
+        if (reservation) |change| if (change.timeline) |effect| try effect.stage(&batch, writes, deletes);
         if (reservation) |change| try retained_effects.replaceReservation(&batch, change.previous, change.next);
         for (deletes) |key| {
             batch.delete(key) catch |err| switch (err) {
@@ -4535,13 +4569,17 @@ test "transaction point reads do not clone runtime lsm mutable state" {
     var intent_batch = try mgr.collectIntentBatch(alloc, txn_id);
     defer intent_batch.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), intent_batch.writes.len);
+    // The batch binds the header, membership and values to one immutable
+    // root. The backend counts that retain as a snapshot call even when it
+    // copies no entries. Point probes above must still take zero snapshots.
+    const reason = @backingInt(lsm_backend.MutableSnapshotReason.bound_read_txn);
+    const captured = backend.snapshotMaintenanceStats().mutable_snapshot_clone_by_reason[reason];
+    try std.testing.expectEqual(before.mutable_snapshot_clone_by_reason[reason].calls + 1, captured.calls);
     try mgr.resolveIntents(txn_id, .aborted, 2000);
     try std.testing.expect(!try mgr.hasIntents(txn_id));
     const after_lifecycle = backend.snapshotMaintenanceStats();
-    try std.testing.expectEqual(
-        before.mutable_snapshot_clone_by_reason[@backingInt(lsm_backend.MutableSnapshotReason.bound_read_txn)].calls,
-        after_lifecycle.mutable_snapshot_clone_by_reason[@backingInt(lsm_backend.MutableSnapshotReason.bound_read_txn)].calls,
-    );
+    try std.testing.expectEqual(captured.calls, after_lifecycle.mutable_snapshot_clone_by_reason[reason].calls);
+    try std.testing.expectEqual(before.mutable_snapshot_clone_by_reason[reason].bytes_total, after_lifecycle.mutable_snapshot_clone_by_reason[reason].bytes_total);
 }
 
 test "transaction intent manifest rolls forward legacy in-flight intents" {
@@ -4778,6 +4816,87 @@ test "recoverTransactions keeps recent pending transactions" {
     const intent_val = try store.get(alloc, intent_key);
     defer alloc.free(intent_val);
     try std.testing.expect(intent_val.len > 0);
+}
+
+test "docstore statement timeline reserves and resolves with real transaction intents" {
+    const a = std.testing.allocator;
+    const path = try tempTestPath(a, "ordered-visibility");
+    defer a.free(path);
+    cleanupTestDir(path);
+    defer cleanupTestDir(path);
+    const owner = range_visibility.Owner{ .lineage = @splat(21), .incarnation = @splat(22) };
+    const id: TxnId = @splat(7);
+    const T = @import("statement_timeline.zig").Time;
+    const entry = struct {
+        fn at(index: u64) range_visibility.Entry {
+            return .{ .owner = owner, .term = 5, .index = index, .predecessor = index - 1 };
+        }
+    }.at;
+    const key = "timeline:prepared";
+    const writes = [_]WriteIntent{.{ .key = key, .value = "installed" }};
+    {
+        var store = try DocStore.open(a, path, .{});
+        defer store.close();
+        {
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            _ = try visibility_receipts.stageVisibility(&txn, entry(1), .{ .baseline = T.tick(1) });
+            try txn.commit();
+        }
+        var mgr = try TxnManager.init(a, &store);
+        defer mgr.deinit();
+        try mgr.initTransaction(id, 100);
+        var prepare = MutationExtraBatch{ .timeline_vote = .{
+            .entry = entry(2),
+            .assignment = .{ .physical = 1, .dependency = T.tick(1), .proposed = T.tick(1) },
+        } };
+        try std.testing.expectError(error.StaleTimelineAssignment, mgr.writeIntentsExtraBatch(id, &writes, &.{}, prepare));
+        try std.testing.expect(!try mgr.hasIntents(id));
+        prepare.timeline_vote.?.assignment.proposed = T.tick(3);
+        try mgr.writeIntentsExtraBatch(id, &writes, &.{}, prepare);
+        try std.testing.expect(try mgr.hasIntents(id));
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        _ = try visibility_receipts.stageVisibility(&txn, entry(3), .{ .close = T.tick(9) });
+        try txn.commit();
+    }
+    {
+        var store = try DocStore.open(a, path, .{});
+        defer store.close();
+        var mgr = try TxnManager.init(a, &store);
+        defer mgr.deinit();
+        try std.testing.expectError(error.TimelineDecisionRequired, mgr.writeIntents(id, &writes, &.{}));
+        try std.testing.expectError(error.TimelineDecisionRequired, mgr.resolveIntents(id, .committed, 200));
+        try std.testing.expectError(error.TimelineDecisionRequired, mgr.resolveIntents(id, .aborted, 200));
+        try std.testing.expectError(error.InvalidTimelineDecision, mgr.resolveIntentsWithExtraBatch(id, .committed, 200, .{
+            .timeline_decision = .{ .entry = entry(4), .commit = T.tick(2) },
+        }));
+        try std.testing.expect(try mgr.hasIntents(id));
+        {
+            var read = try store.beginReadTxn();
+            defer read.abort();
+            const marker = (try visibility_receipts.readOrderedApplyReceiptTxn(&read)).?;
+            try std.testing.expectEqual(3, marker.index);
+            const observed = try range_visibility.component(&read, owner, marker, &.{});
+            try std.testing.expectEqual(@as(?T, T.tick(3)), observed.unresolved_min);
+        }
+        _ = try mgr.resolveIntentsWithExtraBatch(id, .committed, 200, .{
+            .timeline_decision = .{ .entry = entry(4), .commit = T.tick(5) },
+        });
+        try std.testing.expect(!try mgr.hasIntents(id));
+    }
+    var store = try DocStore.open(a, path, .{});
+    defer store.close();
+    const row = try getVisibleDoc(&store, a, key);
+    defer a.free(row);
+    try std.testing.expectEqualStrings("installed", row);
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    const marker = (try visibility_receipts.readOrderedApplyReceiptTxn(&read)).?;
+    try std.testing.expectEqual(4, marker.index);
+    const observed = try range_visibility.component(&read, owner, marker, &.{});
+    try std.testing.expectEqual(@as(?T, null), observed.unresolved_min);
+    try std.testing.expectEqual(T.tick(9), observed.closed);
 }
 
 test "recoverTransactions resolves committed orphaned intents and cleans old record" {

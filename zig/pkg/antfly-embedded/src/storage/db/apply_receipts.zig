@@ -67,6 +67,29 @@ fn decodeOrderedReceipt(raw: []const u8) !OrderedApplyReceipt {
     return identity;
 }
 
+pub const visibility = @import("../statement_range.zig");
+
+/// Call before staging user effects in the same primary transaction. A
+/// duplicate has no effects. Once activated, every ordered operation must
+/// participate, so a skipped legacy receipt cannot extend the timeline.
+pub fn stageVisibility(txn: anytype, entry: visibility.Entry, command: visibility.Command) !OrderedApplyDisposition {
+    const marker = OrderedApplyReceipt{ .term = entry.term, .index = entry.index };
+    const prior = try readOrderedApplyReceiptTxn(txn);
+    if (try orderedApplyDisposition(prior, marker) == .already_applied) {
+        try visibility.verifyHead(txn, entry.owner, prior.?);
+        return .already_applied;
+    }
+    if (prior) |last| {
+        if (entry.term < last.term or (command != .baseline and last.index != entry.predecessor))
+            return error.InvalidTimelinePosition;
+    } else if (command != .baseline) return error.MissingTimelineBaseline;
+    try visibility.stage(txn, entry, command);
+    var buf: [ordered_apply_receipt_value_len]u8 = undefined;
+    const write = orderedApplyReceiptWrite(marker, &buf);
+    try txn.put(write.key, write.value);
+    return .apply;
+}
+
 pub const OrderedApplyDisposition = enum { apply, already_applied };
 
 pub fn orderedApplyDisposition(
