@@ -191,7 +191,7 @@ pub fn verifyHead(txn: anytype, owner: Owner, marker: @import("db/types.zig").Or
     if (marker.term != state.entry.term or marker.index != state.entry.index) return error.InvalidTimelinePosition;
 }
 
-fn reservation(txn: anytype, id: Id) !Time {
+pub fn reservation(txn: anytype, id: Id) !Time {
     const t = try decodeTime((try raw(txn, &(intent_prefix ++ id))) orelse return error.MissingTimelineVote);
     if (@backingInt(t) == 0) return error.InvalidTimelineRecord;
     return t;
@@ -208,8 +208,17 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
     if (entry.term == 0 or entry.index <= entry.predecessor) return error.InvalidTimelinePosition;
     const bytes = try raw(txn, &state_key);
     var s = if (bytes) |prior| try State.decode(prior, entry.owner) else {
-        if (command != .baseline or entry.predecessor != 0 or !valid(command.baseline))
+        if (command != .baseline or !valid(command.baseline))
             return error.MissingTimelineBaseline;
+        // Missing state with surviving votes or outcomes indicates an
+        // incomplete restore. Never overwrite the gap with a clean floor.
+        {
+            var cursor = try txn.openCursor();
+            defer cursor.close();
+            if (try cursor.seekAtOrAfter(&prefix)) |row| {
+                if (std.mem.startsWith(u8, row.key, &prefix)) return error.InvalidTimelineRecord;
+            }
+        }
         const initial = State{
             .entry = entry,
             .closed = command.baseline,
@@ -294,6 +303,19 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
 /// Read from the same pinned transaction as the primary and coverage
 /// evidence. A replaying replica may not serve a newer debt disposition.
 pub fn component(txn: anytype, owner: Owner, applied: @import("db/types.zig").OrderedApplyReceipt, history: []const timeline.Interval) !timeline.Component {
+    return inspect(txn, owner, applied, history, null);
+}
+
+// A primary root contains every applied mutation up to its latest assignment.
+// That exact root is valid from the assignment through the durable close.
+// This conservative suffix can be empty while votes remain outstanding.
+// Storage with historical versions may supply additional proven spans.
+pub fn primary(txn: anytype, owner: Owner, span: *[1]timeline.Interval) !timeline.Component {
+    const applied = (try @import("db/apply_receipts.zig").readOrderedApplyReceiptTxn(txn)) orelse return error.CloseNotApplied;
+    return inspect(txn, owner, applied, &.{}, span);
+}
+
+fn inspect(txn: anytype, owner: Owner, applied: @import("db/types.zig").OrderedApplyReceipt, history: []const timeline.Interval, primary_span: ?*[1]timeline.Interval) !timeline.Component {
     try owner.validate();
     const s = try State.decode((try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline, owner);
     if (applied.index != s.entry.index or applied.term != s.entry.term) return error.CloseNotApplied;
@@ -312,12 +334,19 @@ pub fn component(txn: anytype, owner: Owner, applied: @import("db/types.zig").Or
         if (s.oldest != vote.minimum or try reservation(txn, vote.id) != vote.minimum) return error.InvalidTimelineRecord;
         first = vote.minimum;
     }
+    var spans = history;
+    if (primary_span) |span| {
+        if (@backingInt(s.last) <= @backingInt(s.closed) and first == null) {
+            span[0] = .{ .since = s.last, .upper = (try timeline.Interval.point(s.closed)).upper };
+            spans = span[0..];
+        }
+    }
     return .{
         .lineage = owner.lineage,
         .closed = s.closed,
         .close_position = s.close_position,
         .applied_position = applied.index,
         .unresolved_min = first,
-        .history = history,
+        .history = spans,
     };
 }
