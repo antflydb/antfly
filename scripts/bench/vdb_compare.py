@@ -54,9 +54,65 @@ def check(ok, message):
         raise ValueError(message)
 
 
+def driver_timing(records, ingestion_s, writes):
+    """Partition elapsed ingestion time without changing the throughput denominator."""
+    check(math.isfinite(ingestion_s) and ingestion_s > 0, "invalid ingestion time")
+    check(all(math.isfinite(w) and w >= 0 for w in writes), "invalid write duration")
+    write_s = math.fsum(writes) / 1000
+    remaining = ingestion_s - write_s
+    check(remaining >= -1e-6, "writes exceed elapsed time")
+    result = {
+        "write_requests_s": write_s,
+        "outside_writes_s": max(0, remaining),
+        "diagnostics_s": None,
+        "by_operation_s": None,
+        "other_driver_s": None,
+    }
+    if not records or any("observation_s" not in rec for rec in records):
+        return result
+    totals = {}
+    prior = 0.0
+    for rec in records:
+        bounds = rec["observation_s"]
+        expected = {"dense", "text", "serving", "system"}
+        if "probe" in rec:
+            expected.update(("vector_probe", "text_probe"))
+            if rec["probe"].get("rank") == 1:
+                expected.add("verify")
+        check(set(bounds) == expected, "incomplete observations")
+        check(prior <= rec["elapsed"], "overlapping samples")
+        prior = rec["elapsed"]
+        for name, (begin, end) in sorted(bounds.items(), key=lambda pair: pair[1]):
+            check(
+                prior <= begin <= end and math.isfinite(end),
+                "invalid observation window",
+            )
+            prior = end
+            # The final progress sample runs after the last acknowledgement.
+            if begin < ingestion_s:
+                check(end <= ingestion_s, "observation overlaps final write")
+                totals[name] = totals.get(name, 0.0) + end - begin
+    diagnostics = math.fsum(totals.values())
+    check(diagnostics <= remaining + 1e-6, "observations exceed driver time")
+    result.update(
+        diagnostics_s=diagnostics,
+        by_operation_s=totals,
+        other_driver_s=max(0, remaining - diagnostics),
+    )
+    return result
+
+
 def indexing_intervals(records, kind):
     """Summarize contiguous sampled intervals, excluding gaps and resets."""
     seconds = flat = longest = 0.0
+    flat_start = lower_bound = None
+    flat_with_progress = 0
+
+    def frontier(r):
+        if kind == "dense":
+            return (r[kind].get("dense_posting_frontier") or {}).get("searchable")
+        return r[kind].get("replay_applied_sequence")
+
     rows = indexed = advancing = skips = intervals = invalid = 0
     for before, after in zip(records, records[1:]):
         start, end = before.get("elapsed"), after.get("elapsed")
@@ -70,6 +126,7 @@ def indexing_intervals(records, kind):
             or not x <= y <= b
         ):
             invalid += 1
+            flat_start = None
             flat = 0.0
             continue
         intervals += 1
@@ -80,6 +137,26 @@ def indexing_intervals(records, kind):
         skips += after["serving_completed"]["skips"]
         flat = flat + end - start if x == y and x < a else 0.0
         longest = max(longest, flat)
+        if flat and frontier(before) is not None and frontier(after) is not None:
+            flat_with_progress += frontier(after) > frontier(before)
+        left, right = (r.get("observation_s", {}).get(kind) for r in (before, after))
+        if (
+            not left
+            or not right
+            or not (
+                start <= left[0] <= left[1] <= end <= right[0] <= right[1]
+                and math.isfinite(right[1])
+            )
+        ):
+            flat_start = None
+            continue
+        if flat:
+            if flat_start is None:
+                flat_start = left[1]
+            lower_bound = max(lower_bound or 0, right[0] - flat_start)
+        else:
+            flat_start = None
+            lower_bound = lower_bound or 0.0
 
     def backlog(r):
         a, x = r.get("rows"), r[kind].get("total_indexed")
@@ -95,11 +172,15 @@ def indexing_intervals(records, kind):
         "initial_backlog": backlog(records[0]) if records else None,
         "final_backlog": backlog(records[-1]) if records else None,
         "longest_flat_with_backlog_s": longest if intervals else None,
+        "longest_flat_lower_bound_s": lower_bound,
+        "flat_intervals_with_frontier_progress": flat_with_progress,
         "skips": skips,
     }
 
 
-def source_progress(path, preload, expected_rows=None):
+def source_progress(
+    path, preload, expected_rows=None, *, ingestion_s=None, writes=None
+):
     """The primary replay target can lead even a fully synced posting WAL."""
     out = {
         "unknown_source_gap": 0,
@@ -158,6 +239,8 @@ def source_progress(path, preload, expected_rows=None):
                         out["frontier_regressions"] += 1
                     previous[name] = value
     check(last is not None and last.get("phase") == "drain", "missing drain sample")
+    if ingestion_s is not None:
+        out["driver_timing"] = driver_timing(loading, ingestion_s, writes)
     # Include the final acknowledgement as the baseline for drain.
     phases = {"ingestion": loading, "drain": loading[-1:] + draining}
     if expected_rows is not None and expected_rows > 250_000:
@@ -587,7 +670,13 @@ def read(root, device):
         "missing or inconsistent guest I/O",
     )
     metrics = {
-        "source_progress": source_progress(root / "progress.jsonl", r["preload"], rows),
+        "source_progress": source_progress(
+            root / "progress.jsonl",
+            r["preload"],
+            rows,
+            ingestion_s=r["ingestion_s"],
+            writes=writes,
+        ),
         "rows_per_s": rows / r["ingestion_s"],
         "tail_rows_per_s": r.get("tail_rows_per_s"),
         "tail_rows": r.get("tail_rows"),

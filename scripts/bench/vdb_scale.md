@@ -494,3 +494,20 @@ require investigation even if average recall agrees. The report includes
 only the number of changed queries. A change across restart within one
 arm is a separate failure. Check the absolute 50 ms warm p95 threshold
 at both one and eight callers alongside the relative regression checks.
+
+### Driver delays and sampled progress
+
+The driver records monotonic start and end offsets for synchronous status,
+system and witness calls. The comparator splits time through the last
+acknowledgement into batch requests, timed diagnostics and other driver
+work. Final post-acknowledgement probes are excluded. Reported throughput
+still includes all driver time. Older receipts identify only time inside
+and outside batch requests.
+
+For repeated indexed counts with a backlog, `longest_flat_lower_bound_s`
+measures the separation between the first request's end and the last
+request's start for a contiguous series of timed samples. Missing timing
+breaks the series. This bounds the separation of equal observations and
+cannot establish a stopped worker. `flat_intervals_with_frontier_progress`
+counts intervals where the dense searchable or text applied sequence
+advanced despite a flat count.
