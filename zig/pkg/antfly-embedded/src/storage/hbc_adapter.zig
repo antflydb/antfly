@@ -4340,6 +4340,15 @@ const RowCheckpointSchedule = struct {
         self.last_commit.store(at, .release);
     }
 
+    // Voluntary pauses already protected foreground readers. Feeding those
+    // pauses back into the next burst estimate multiplies the throttle by
+    // four (eight at maximum depth). Keep real I/O, queuing, handoff and
+    // publication delays, and always measure quiet time from installation.
+    fn recordPublication(self: *@This(), queued: u64, installed: u64, yielded: u64) void {
+        self.last_build_ns.store(installed -| queued -| yielded, .release);
+        self.last_checkpoint_activity.store(installed, .release);
+    }
+
     // An idle poll may follow a short append burst well before quiet_ns.
     // Require four commits after the last checkpoint and four missed
     // intervals at the slowest recent cadence. Charge the previous build
@@ -4425,6 +4434,19 @@ test "native posting row debt is revision scoped across adaptive idle bursts" {
     try std.testing.expect(!schedule.burstDrained(240 * ms, cap, cap + 1, managedPostingMaxDeltaSegments));
     try std.testing.expect(!schedule.burstDrained(240 * ms, cap, cap, managedPostingMaxDeltaSegments + 1));
     try std.testing.expect(!schedule.burstDrained(140 * ms, retained * 2, managedPostingIdleCheckpointWalBytes + 1, 0));
+    // Same wall interval. Only a voluntary sleep may be discounted.
+    for ([_]u64{ 0, 150 * ms }) |pause| {
+        var paced: RowCheckpointSchedule = .{};
+        paced.recordPublication(10 * ms, 210 * ms, pause);
+        try std.testing.expectEqual(@as(u64, 210 * ms), paced.last_checkpoint_activity.load(.acquire));
+        for (1..4) |i| paced.recordCommit((210 + i * 10) * ms, true);
+        try std.testing.expect(!paced.burstDrained(1200 * ms, wal, retained, 0));
+        paced.recordCommit(250 * ms, true);
+        const threshold = 250 * ms + 4 * (200 * ms - pause);
+        try std.testing.expect(!paced.burstDrained(threshold - 1, wal, retained, 0));
+        try std.testing.expect(paced.burstDrained(threshold, wal, retained, 0));
+        try std.testing.expect(!paced.burstDrained(threshold, wal - 1, retained, 0));
+    }
     schedule.last_build_ns.store(500 * ms, .release);
     try std.testing.expect(!schedule.burstDrained(2000 * ms, wal, retained, 1));
     schedule.last_build_ns.store(0, .release);
@@ -12274,8 +12296,7 @@ pub const HBCIndex = struct {
         // A slow build may itself exceed the entire age interval. Do not
         // start another optional repack immediately after installing it.
         const installed_ns = nowNs();
-        self.row_checkpoint_schedule.last_build_ns.store(installed_ns -| build.queued_ns, .release);
-        self.row_checkpoint_schedule.last_checkpoint_activity.store(installed_ns, .release);
+        self.row_checkpoint_schedule.recordPublication(build.queued_ns, installed_ns, build.pacing.waited_ns);
         std.log.info("dense checkpoint handoff generation={} sequence={} kind={s} completed_wait_ns={} prepare_ns={} install_ns={} written_bytes={} retained_bytes={} attempt={}_{}", .{
             build.segment_generation,                 build.covered_source_sequence,                     @tagName(build.kind),
             prepare_started_ns -| build.completed_ns, install_started_ns -| prepare_started_ns,          nowNs() -| install_started_ns,

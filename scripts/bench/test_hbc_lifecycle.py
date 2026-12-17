@@ -15,7 +15,13 @@
 
 import unittest
 
-from hbc_lifecycle import check_lifecycle, check_orders, summarize
+from hbc_lifecycle import (
+    check_foreground,
+    check_lifecycle,
+    check_orders,
+    lifecycle_costs,
+    summarize,
+)
 
 
 def receipt(arms=("defaults", "rows")):
@@ -525,6 +531,20 @@ class Lifecycle(unittest.TestCase):
         )
         result = summarize(log)
         self.assertEqual(result["configuration"]["request"]["foreground"], "true")
+        check_foreground(result)
+        with self.assertRaisesRegex(ValueError, "foreground sessions required"):
+            check_foreground(dict(result, configuration={}))
+        with self.assertRaisesRegex(ValueError, "pacing not exercised"):
+            check_foreground(
+                dict(
+                    result,
+                    rows=dict(result["rows"], pacing_wait_s=0, admission_pause_s=0),
+                )
+            )
+        result["worker_cycle"] = {"defaults": {"p95_ms": 1}, "rows": {"p95_ms": 2}}
+        costs = lifecycle_costs(result)
+        self.assertAlmostEqual(costs["worst_p95_change_pct"]["steady"], 4)
+        self.assertEqual(costs["worst_p95_change_pct"]["worker_paired"], 100)
         self.assertEqual(result["rows"]["pacing_wait_s"], 1e-7)
         self.assertEqual(result["rows"]["admission_pause_s"], 5e-7)
         with self.assertRaisesRegex(ValueError, "missing admission counters"):

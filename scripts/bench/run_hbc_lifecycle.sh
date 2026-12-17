@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Run the synthetic Linux checkpoint fixture in four fresh anonymous volumes.
+set -euo pipefail
+if [[ $# != 4 || $1 != /* || ! -x $1 || $2 != /dev/* || ! $3 =~ ^[0-9]+:[0-9]+$ ]]; then
+    echo "usage: $0 /absolute/path/to/checkpoint-layout-bench /dev/DEVICE MAJOR:MINOR NEW_OUTPUT_DIR" >&2
+    exit 2
+fi
+fixture=$1
+device=$2
+number=$3
+out=$4
+mkdir -- "$out"
+shasum -a 256 "$fixture" >"$out/sha256"
+cat >"$out/profile.env" <<'EOF'
+ANTFLY_BENCH_FOREGROUND_QUERY=1
+ANTFLY_BENCH_SEARCH_LIFECYCLE=1
+ANTFLY_BENCH_ROW_BASE=1
+ANTFLY_BENCH_DB_POLICY=1
+ANTFLY_BENCH_BATCH_RERANK=1
+ANTFLY_BENCH_REQUIRE_POOLED_P95=1
+ANTFLY_BENCH_DISTANCE_RERANK=1
+ANTFLY_EXPERIMENT_TRIM_ROW_WAL=1
+ANTFLY_EXPERIMENT_PACK_ROW_WAL=1
+ANTFLY_EXPERIMENT_INGEST_ROW_REPACK=1
+ANTFLY_EXPERIMENT_BATCH_ROW_REPACK=1
+ANTFLY_EXPERIMENT_DEFER_AGE_REPACK=1
+ANTFLY_EXPERIMENT_SCAN_EDGES=1
+ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES=1
+ANTFLY_EXPERIMENT_REPACK_CACHE=1
+ANTFLY_EXPERIMENT_DIRECTORY_CACHE=1
+ANTFLY_EXPERIMENT_COUNT_RERANK_BOUNDS=1
+ANTFLY_EXPERIMENT_SKIP_STABLE_OVERFLOW=1
+ANTFLY_EXPERIMENT_COMPACT_RERANK_SORT=1
+ANTFLY_EXPERIMENT_ADAPTIVE_ROW_IDLE=1
+ANTFLY_EXPERIMENT_INHERIT_DELTA_SCANS=1
+ANTFLY_EXPERIMENT_CACHE_WAL_NODES=1
+ANTFLY_BENCH_SYNTHETIC_ROWS=22528
+ANTFLY_BENCH_WINDOWS=9
+ANTFLY_CHECKPOINT_PREFIX=4096
+ANTFLY_BENCH_RESTART_PATH=fixture
+EOF
+failed=0
+for arm in 10 11 00 01; do
+    log=$out/$arm.log
+    echo "Running sustained=${arm:0:1} rows_first=${arm:1:1}" >&2
+    # A failed latency gate still produces a valid receipt. Collect all
+    # orders, but never treat a failed container as a successful trial.
+    # The container expands its own device variable.
+    # shellcheck disable=SC2016
+    docker run --rm --network=none --cpus=4 --memory=8g --memory-swap=8g \
+        --device-read-iops "$device:300" -v /work -w /work -v "$fixture:/fixture:ro" \
+        --env-file "$out/profile.env" -e "ANTFLY_BENCH_DENSE_IO_DEVICE=$number" \
+        -e "ANTFLY_BENCH_ROWS_FIRST=${arm:1:1}" -e "ANTFLY_BENCH_SUSTAINED_DRAIN=${arm:0:1}" \
+        alpine:3.22 sh -ec '
+            grep -Eq "^${ANTFLY_BENCH_DENSE_IO_DEVICE} .*riops=300( |$)" /sys/fs/cgroup/io.max
+            exec /fixture --suite-filter "segmented HBC compares checkpoint layouts"
+        ' >"$log" 2>&1 || {
+            grep -q '^checkpoint_gate .*ordered=true' "$log" || { tail -10 "$log" >&2; exit 1; }
+            failed=1
+        }
+done
+python3 "$(dirname "$0")/hbc_lifecycle.py" --require-foreground "$out/10.log" \
+    --opposite-order "$out/11.log" --other-load "$out/00.log" "$out/01.log" >"$out/report.json"
+exit "${failed:-0}"

@@ -2906,3 +2906,43 @@ Earlier overlapping samples still count in the pooled distribution.
 Admission pauses precede worker execution. Subsequent pauses count
 toward worker elapsed time. Both are already charged to wall time. The comparison rejects mismatched
 request profiles and incomplete pacing counters.
+
+#### Reproducing the foreground lifecycle gate
+
+Build the focused Linux binary for the guest architecture. On a Docker
+host with an arm64 guest, for example, run the following from the repo
+root. Use the data device and matching major and minor numbers for Docker
+volumes. The example uses the local guest's virtio disk.
+
+```sh
+(cd zig && zig build install-checkpoint-layout-bench -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast -Dstrip=true)
+scripts/bench/run_hbc_lifecycle.sh "$PWD/zig/zig-out/bin/checkpoint-layout-bench" /dev/vda 254:0 lifecycle-results
+```
+
+The runner requires cgroup v2 and a new output directory. It writes a
+binary digest, environment profile, four logs and a JSON report. Each
+run uses a fresh anonymous volume. The first digit of each log name
+selects continuous (1) or intermittent (0) traffic during eligibility
+waits. The second selects rows first (1) or defaults first (0).
+The release comparison uses `--require-foreground` with both orders
+and both loads. Either arm missing measurable worker yields invalidates
+the comparison. Check the exit status even when the report exists.
+
+The report's `costs` array shows the worst per-window p95 change while
+inserting, before consolidation and after consolidation. The steady
+maximum includes the paired live and reopened searches. Worker p95
+uses two views of the same run. The pool includes all searches that
+overlapped an admitted build, including cooperative pauses. The paired
+view uses only corresponding query positions from the first aligned
+cycle in each window. The two distributions can differ substantially
+when one worker finishes sooner.
+
+On `50eb39ff48` with foreground sessions enabled, all four orders and
+loads failed the throughput gate after charging eligibility waits.
+The incremental arm processed 1,511–1,595 rows/s versus 2,197–2,250
+for defaults. Its eligibility waits totaled 9.09–9.62 seconds. One of
+36 steady windows also failed. At 16,384 rows, intermittent traffic
+with defaults first gave 1.531 ms versus 1.424 ms (+7.5%). The sample
+responsible for the candidate p95 spent 0.953 ms in scoring, recorded
+no major faults and used 1.533 ms of thread CPU. Keep this regression
+in the control record.
