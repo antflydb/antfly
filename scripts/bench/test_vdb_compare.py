@@ -31,8 +31,16 @@ from vdb_compare import (
 def fixture(arm):
     r = dict.fromkeys(MATCH, "matched")
     r.update(rows=2000000, batch=128, arm=arm, complete=True)
+    r["_ranking_proof"] = {"before": ["a", "b"], "after": ["a", "b"]}
     m = {
         "source_progress": {
+            "final_text_target": 129,
+            "final_dense_ready": True,
+            "final_rows": r["rows"],
+            "final_text_count": r["rows"],
+            "final_probe_row": r["rows"],
+            "final_probe_rank": 1,
+            "final_probe_lexical": True,
             "probe_errors": 0,
             "active_unready_samples": 0,
             "frontier_regressions": 0,
@@ -131,6 +139,42 @@ class CompareTests(unittest.TestCase):
         self.assertIn("missing_restart_rankings", arms["candidate"]["review"])
         self.assertIn(
             "replacement_restart_ranking_changed", arms["incremental"]["review"]
+        )
+
+    def test_same_recall_and_restart_can_hide_cross_arm_ranking_change(self):
+        self.inputs["candidate"][0]["_ranking_proof"] = {
+            "before": ["c", "b"],
+            "after": ["c", "b"],
+        }
+        result = compare(self.inputs)["arms"]["candidate"]
+        self.assertEqual(result["review"], ["replacement_order_vs_shipping"])
+        self.assertEqual(
+            result["replacement_changes_vs_shipping"], {"before": 1, "after": 1}
+        )
+        self.assertNotIn("_ranking_proof", json.dumps(result))
+
+    def test_final_drain_requires_each_index_and_last_witness(self):
+        for field, value, reason in (
+            ("final_text_target", 130, "missing_text_coverage"),
+            ("final_text_target", None, "missing_text_coverage"),
+            ("final_text_count", 1999999, "incomplete_final_index"),
+            ("final_dense_ready", False, "incomplete_final_index"),
+            ("final_probe_rank", 2, "missing_final_rank_one_or_text"),
+            ("final_probe_row", 1999999, "missing_final_rank_one_or_text"),
+            ("final_probe_lexical", False, "missing_final_rank_one_or_text"),
+        ):
+            with self.subTest(field=field):
+                self.inputs["candidate"] = fixture("candidate")
+                self.inputs["candidate"][1]["source_progress"][field] = value
+                self.assertEqual(
+                    compare(self.inputs)["arms"]["candidate"]["review"], [reason]
+                )
+
+    def test_absolute_warm_gate_applies_under_concurrency(self):
+        for _, m in self.inputs.values():
+            m["warm_after"]["8"]["ms"]["p95"] = 50
+        self.assertEqual(
+            compare(self.inputs)["arms"]["shipping"]["review"], ["warm_latency_8"]
         )
 
     def test_threshold(self):

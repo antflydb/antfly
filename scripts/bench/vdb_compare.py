@@ -52,7 +52,7 @@ def check(ok, message):
         raise ValueError(message)
 
 
-def source_progress(path, preload):
+def source_progress(path, preload, expected_rows=None):
     """The primary replay target can lead even a fully synced posting WAL."""
     out = {
         "unknown_source_gap": 0,
@@ -107,6 +107,16 @@ def source_progress(path, preload):
         "searchable"
     )
     out["final_text_applied"] = last["text"].get("replay_applied_sequence")
+    if expected_rows is not None:
+        text = last["text"]
+        probe = last.get("probe", {})
+        out["final_text_target"] = text.get("replay_target_sequence")
+        out["final_dense_ready"] = dense_ready(last["dense"], expected_rows)
+        out["final_text_count"] = text.get("total_indexed")
+        out["final_probe_row"] = probe.get("row")
+        out["final_probe_rank"] = probe.get("rank")
+        out["final_probe_lexical"] = probe.get("term") is True
+        out["final_rows"] = last.get("rows")
     return out
 
 
@@ -266,7 +276,7 @@ def read(root, device):
         "missing or inconsistent guest I/O",
     )
     metrics = {
-        "source_progress": source_progress(root / "progress.jsonl", r["preload"]),
+        "source_progress": source_progress(root / "progress.jsonl", r["preload"], rows),
         "rows_per_s": rows / r["ingestion_s"],
         "tail_rows_per_s": r.get("tail_rows_per_s"),
         "tail_rows": r.get("tail_rows"),
@@ -307,9 +317,12 @@ def read(root, device):
         check(metrics["effort_sweep"] == r["effort_sweep"], "effort mismatch")
         metrics["paired_effort"] = paired_effort(raw)
     if "replacement_rankings" in r:
-        ranking = restart_rankings(**load("restart-rankings.json"), count=1000)
+        per_query = load("restart-rankings.json")
+        ranking = restart_rankings(**per_query, count=1000)
         check(ranking == r["replacement_rankings"], "replacement rankings mismatch")
         metrics["replacement_rankings"] = ranking
+        # Keep ordered digests local to the comparison. Only emit counts.
+        r["_ranking_proof"] = per_query
     return r, metrics
 
 
@@ -333,7 +346,24 @@ def compare(receipts):
             ("effort_sweep" in m) == ("effort_sweep" in control),
             "unmatched effort sweep",
         )
-        result[arm] = review(r, m, control)
+        report = review(r, m, control)
+        if "_ranking_proof" in base and "_ranking_proof" in r:
+            report["replacement_changes_vs_shipping"] = {
+                phase: sum(
+                    a != b
+                    for a, b in zip(
+                        base["_ranking_proof"][phase],
+                        r["_ranking_proof"][phase],
+                        strict=True,
+                    )
+                )
+                for phase in ("before", "after")
+            }
+            if any(report["replacement_changes_vs_shipping"].values()):
+                report["review"].append("replacement_order_vs_shipping")
+        elif arm != "shipping" and "_ranking_proof" in r:
+            report["review"].append("missing_shipping_rankings")
+        result[arm] = report
     return {"matched": {k: base[k] for k in MATCH}, "arms": result}
 
 
@@ -370,6 +400,7 @@ def review(r, m, control):
         "ranking_changed": m["ordered_sha256"] != control["ordered_sha256"],
         "lower_recall": m["recall_at_100"] < control["recall_at_100"],
         "warm_latency": m["warm_after"]["1"]["ms"]["p95"] >= 50,
+        "warm_latency_8": m["warm_after"]["8"]["ms"]["p95"] >= 50,
         "write_latency": m["writes_ms"]["p95"] >= 500,
         "restart_latency": m["document_s"] >= 2,
         "no_precheckpoint_witness": not m["progress"][
@@ -394,6 +425,21 @@ def review(r, m, control):
             flags.append(field)
     if not progress["samples_with_serving_and_searchable_progress"]:
         flags.append("no_concurrent_progress_sample")
+    if (
+        progress["final_rows"] != r["rows"]
+        or not progress["final_dense_ready"]
+        or progress["final_text_count"] != r["rows"]
+    ):
+        flags.append("incomplete_final_index")
+    if (
+        progress["final_probe_row"] != r["rows"]
+        or progress["final_probe_rank"] != 1
+        or not progress["final_probe_lexical"]
+    ):
+        flags.append("missing_final_rank_one_or_text")
+    text_target = progress["final_text_target"]
+    if not text_target or (progress["final_text_applied"] or 0) < text_target:
+        flags.append("missing_text_coverage")
     target = progress["final_target"]
     if not target or any(
         (progress[k] is None or progress[k] < target)
