@@ -219,17 +219,16 @@ pub const Recovery = struct {
 /// Supplied by the route owner from one metadata read before fencing.
 /// No revision, placement or identity may come from the route cache.
 pub const Issuance = struct {
-    pub const Range = struct {
-        group: u64,
-        shard: u64,
-        range: u64,
-        bounds: [32]u8,
-    };
+    pub const Range = durable.Base.Range;
 
     generation: u64,
     definition: [32]u8,
     predecessor: ?[32]u8,
     ranges: []const Range,
+
+    pub fn fromBase(base: durable.Base) Issuance {
+        return .{ .generation = base.generation, .definition = base.definition, .predecessor = base.predecessor, .ranges = base.ranges };
+    }
 
     // This runs after releasing the fences, before any replay repin.
     // A declined participant discards the entire candidate. Only return

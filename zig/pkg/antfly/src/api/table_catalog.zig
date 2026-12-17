@@ -60,9 +60,26 @@ fn cloneGroupIdsUntil(
     return ids;
 }
 
+// A request projection owns routes but never owns metadata read barriers.
+fn decisionCatalog(catalog: CatalogSource) CatalogSource {
+    if (catalog.vtable == &RoutingSession.vtable) return decisionCatalog(RoutingSession.cast(catalog.ptr).base);
+    return catalog;
+}
+
 pub const CatalogSource = struct {
+    const Issuance = @import("search_cohort.zig").Issuance;
+
+    /// Only a trusted metadata owner can prepare a durable candidate.
+    /// The caller retains the range scratch through fence acquisition.
+    pub fn statementIssuance(self: CatalogSource, group: u64, incarnation: [32]u8, table: u64, ids: []const u64, ranges: []Issuance.Range, request_budget: RoutingBudget) !?Issuance {
+        const owner = decisionCatalog(self);
+        const prepare = owner.vtable.statement_base orelse return null;
+        return prepare(owner.ptr, group, incarnation, table, ids, ranges, request_budget);
+    }
+
     pub fn statementRecovery(self: CatalogSource) ?@import("search_cohort.zig").Recovery {
-        return .{ .ptr = self.ptr, .lookup = self.vtable.statement_frontier orelse return null };
+        const owner = decisionCatalog(self);
+        return .{ .ptr = owner.ptr, .lookup = owner.vtable.statement_frontier orelse return null };
     }
 
     ptr: *anyopaque,
@@ -119,6 +136,7 @@ pub const CatalogSource = struct {
         linearizable_routing_snapshot: ?*const fn (ptr: *anyopaque, deadline_ns: ?u64) anyerror!metadata_api.CatalogRoutingSnapshot = null,
         linearizable_table_routing_snapshot: ?*const fn (ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) anyerror!metadata_api.CatalogRoutingSnapshot = null,
         /// Fresh metadata barrier with a fixed-size result, independent of jobs.
+        statement_base: ?*const fn (*anyopaque, u64, [32]u8, u64, []const u64, []Issuance.Range, RoutingBudget) anyerror!?Issuance = null,
         statement_frontier: ?*const fn (*anyopaque, std.mem.Allocator, u64, u64, RoutingBudget) anyerror!?[]u8 = null,
         owner_readiness: ?*const fn (*anyopaque, metadata_api.OwnerReadinessRequest, RoutingBudget) anyerror!metadata_api.OwnerReadiness = null,
         privacy_policy_binding: ?*const fn (*anyopaque, []const u8, ?u64) anyerror!metadata_api.PrivacyPolicyBinding = null,
@@ -234,6 +252,7 @@ pub const CatalogSource = struct {
                 .linearizable_table_routing_snapshot = metadataServiceLinearizableTableRoutingSnapshot,
                 .owner_readiness = metadataServiceOwnerReadiness,
                 .statement_frontier = readStatementFrontier(metadata_service.MetadataService).lookup,
+                .statement_base = readStatementFrontier(metadata_service.MetadataService).prepare,
                 .privacy_policy_binding = metadataServicePrivacyPolicyBinding,
                 .free_routing_snapshot = metadataServiceFreeRoutingSnapshot,
                 .wait_for_routing_change = metadataServiceWaitForRoutingChange,
@@ -259,6 +278,7 @@ pub const CatalogSource = struct {
                 .linearizable_table_routing_snapshot = metadataHttpServiceLinearizableTableRoutingSnapshot,
                 .owner_readiness = metadataHttpServiceOwnerReadiness,
                 .statement_frontier = readStatementFrontier(metadata_service.MetadataHttpService).lookup,
+                .statement_base = readStatementFrontier(metadata_service.MetadataHttpService).prepare,
                 .privacy_policy_binding = metadataHttpServicePrivacyPolicyBinding,
                 .free_routing_snapshot = metadataHttpServiceFreeRoutingSnapshot,
                 .wait_for_routing_change = metadataHttpServiceWaitForRoutingChange,
@@ -429,6 +449,41 @@ pub fn repairFenceDigest(topology_epoch: u64, table_id: u64) std.hash.Wyhash {
     var digest = std.hash.Wyhash.init(topology_epoch);
     digest.update(std.mem.asBytes(&table_id));
     return digest;
+}
+
+test "retained read client search cohort reaches metadata owner through nested routing sessions" {
+    const Fixture = struct {
+        calls: usize = 0,
+        fn snapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
+            return error.UnexpectedSnapshot;
+        }
+        fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {
+            unreachable;
+        }
+        fn read(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: u64, _: RoutingBudget) !?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return null;
+        }
+        fn prepare(raw: *anyopaque, _: u64, _: [32]u8, _: u64, _: []const u64, _: []CatalogSource.Issuance.Range, _: RoutingBudget) !?CatalogSource.Issuance {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return null;
+        }
+    };
+    var fixture = Fixture{};
+    var first: RoutingSession = undefined;
+    first.base = .{ .ptr = &fixture, .vtable = &.{ .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.free, .statement_frontier = Fixture.read, .statement_base = Fixture.prepare } };
+    var second: RoutingSession = undefined;
+    second.base = first.catalog();
+    const projected = second.catalog();
+    const recovery = projected.statementRecovery() orelse return error.MissingStatementFrontier;
+    try std.testing.expect(recovery.ptr == @as(*anyopaque, &fixture));
+    try std.testing.expect(try recovery.lookup(recovery.ptr, std.testing.allocator, 1, 2, .{}) == null);
+    try std.testing.expect(try projected.statementIssuance(1, @splat(1), 2, &.{}, &.{}, .{}) == null);
+    try std.testing.expectEqual(2, fixture.calls);
+    first.base.vtable = &.{ .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.free };
+    try std.testing.expect(projected.statementRecovery() == null);
 }
 
 /// Immutable request-scoped catalog capability. A session captures one
@@ -3096,6 +3151,17 @@ fn metadataServiceLinearizableTableRoutingSnapshot(ptr: *anyopaque, table_name: 
 
 fn readStatementFrontier(comptime Service: type) type {
     return struct {
+        fn prepare(ptr: *anyopaque, group: u64, incarnation: [32]u8, table: u64, ids: []const u64, ranges: []CatalogSource.Issuance.Range, budget: RoutingBudget) !?CatalogSource.Issuance {
+            const svc: *Service = @ptrCast(@alignCast(ptr));
+            if (svc.metadata_group_id != group) return error.CatalogGenerationChanged;
+            try budget.checkpoint();
+            try svc.ensureLinearizableReadWithContext(.{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = budget.cancellation });
+            try budget.checkpoint();
+            const store = svc.projectedStore() orelse return null;
+            const base = try store.statementBase(group, incarnation, table, ids, ranges, budget) orelse return null;
+            return CatalogSource.Issuance.fromBase(base);
+        }
+
         fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: u64, budget: RoutingBudget) !?[]u8 {
             const svc: *Service = @ptrCast(@alignCast(ptr));
             if (svc.metadata_group_id != group) return error.CatalogGenerationChanged;
