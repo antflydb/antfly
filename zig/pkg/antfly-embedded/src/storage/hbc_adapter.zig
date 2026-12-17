@@ -6512,6 +6512,7 @@ const ExperimentalPostingCheckpointBuild = struct {
                 self.projection_source,
                 &self.staging_store,
                 self.segment_generation,
+                if (self.idle_repack and !self.scan_only) self.flattened_wal_bytes else 0,
                 null,
                 null,
             ),
@@ -11501,7 +11502,7 @@ pub const HBCIndex = struct {
             .covered_source_sequence = source_sequence,
             .flattened_wal_bytes = source_wal_bytes,
             .scan_only = scan_only,
-            .idle_repack = kind == .delta and (trigger == .idle_wal or trigger == .row_idle),
+            .idle_repack = kind != .compact_deltas and (trigger == .idle_wal or trigger == .row_idle),
             .ingest_repack = kind == .delta and (trigger == .wal or trigger == .row_ingest) and
                 self.resource_manager != null and self.resource_manager.?.dense_ingest_row_repack,
             .wal_generation = posting_store.wal_generation,
@@ -13345,6 +13346,27 @@ pub const HBCIndex = struct {
         return true;
     }
 
+    // An idle flatten already has each chunk decoded for copying. Bound
+    // optional repacking by the captured input, and stop admitting extra
+    // work immediately if a reader queues or a writer forces publication.
+    const IdleFlatten = struct {
+        remaining: u64,
+        leaves: usize = 0,
+        repacked: usize = 0,
+
+        fn init(wal_bytes: u64) @This() {
+            return .{ .remaining = @min(1024 * 1024, wal_bytes / 2) };
+        }
+
+        fn charge(self: *@This(), bytes: u64, pressure: bool) bool {
+            if (pressure) self.remaining = 0;
+            if (bytes == 0 or bytes > self.remaining or self.leaves >= 128) return false;
+            self.remaining -= bytes;
+            self.leaves += 1;
+            return true;
+        }
+    };
+
     /// Preserve captured row identities with small durable redirects, not a
     /// duplicate scoring plane. Newer WAL manifests resolve onto the compact
     /// rows; old query leases retain their original immutable backing.
@@ -13358,6 +13380,9 @@ pub const HBCIndex = struct {
         encoded: []const u8,
         emitted: *std.AutoHashMapUnmanaged(u64, void),
         segment_generation: ?u64,
+        idle: *IdleFlatten,
+        manager: ?*resource_manager_mod.ResourceManager,
+        pacing: ?*PostingCheckpointPacing,
         reclaimer: ?*ExperimentalPostingSequentialReclaimer,
     ) !void {
         var resolver = NativePostingRowResolver{ .alloc = alloc, .generation = generation };
@@ -13378,7 +13403,12 @@ pub const HBCIndex = struct {
         }
         if (segment_generation) |serial_namespace| {
             const age_ns = if (generation.rowDebt(posting_id)) |debt| nowNs() -| debt.observed_ns else 0;
-            if (try appendRowRepack(alloc, writer, sink, &snapshot, sequence, serial_namespace, age_ns, false, emitted)) {
+            const absorb = idle.remaining != 0 and snapshot.chunk_count > 1 and
+                !(posting_rows.Policy{}).needsRepack(&snapshot, age_ns) and
+                idle.charge(snapshot.physical_bytes, manager == null or pacing == null or
+                    pacing.?.forced.load(.acquire) or manager.?.storage_io.readPressure());
+            if (try appendRowRepack(alloc, writer, sink, &snapshot, sequence, serial_namespace, age_ns, absorb, emitted)) {
+                idle.repacked += 1;
                 for (snapshot.runs) |run| if (reclaimer) |pages| pages.observe(run.chunk.bytes);
                 return;
             }
@@ -13403,6 +13433,7 @@ pub const HBCIndex = struct {
         projection_source: ?vectorindex_hbc_runtime.NativeProjectionBuildSource,
         posting_store: *posting_segment_store_mod.Store,
         segment_generation: u64,
+        idle_wal_bytes: u64,
         check: ?*const fn (*anyopaque) anyerror!void,
         context: ?*anyopaque,
     ) !StagedExperimentalPostingCheckpoint {
@@ -13461,6 +13492,8 @@ pub const HBCIndex = struct {
         const writer = &output.writer;
         defer writer.deinit();
 
+        var idle = IdleFlatten.init(if (foreground_manager != null and foreground_manager.?.dense_pack_row_wal and
+            foreground_manager.?.dense_batch_row_repack) idle_wal_bytes else 0);
         var row_chunks = std.AutoHashMapUnmanaged(u64, void).empty;
         defer row_chunks.deinit(alloc);
         var row_leaves = std.AutoHashMapUnmanaged(u64, void).empty;
@@ -13544,7 +13577,7 @@ pub const HBCIndex = struct {
                     defer quantized_value.deinit(alloc);
                     const quantized = quantized_value.bytes;
                     if (posting_rows.isManifest(quantized)) {
-                        try appendRowCheckpoint(alloc, &output, null, generation, node_id, covered_source_sequence, quantized, &row_chunks, segment_generation, &base_reclaimer);
+                        try appendRowCheckpoint(alloc, &output, null, generation, node_id, covered_source_sequence, quantized, &row_chunks, segment_generation, &idle, foreground_manager, pacing, &base_reclaimer);
                         try row_leaves.put(alloc, node_id, {});
                     } else if (node_id == metadata.root_node) {
                         try writer.appendValueAt(sink, node_id, .quantized_checkpoint, covered_source_sequence, quantized);
@@ -13888,6 +13921,7 @@ pub const HBCIndex = struct {
             .result = .{
                 .segment_len = staged.bytes,
                 .posting_count = posting_count,
+                .repacked_leaves = idle.repacked,
                 .patch_stats = .{ .edge_hint_bytes = hint_bytes, .compact_hint_bytes = output.compact_hints, .directory_hint_bytes = directory_sink.advised },
             },
             .staged = staged,
@@ -14807,6 +14841,7 @@ pub const HBCIndex = struct {
                 null,
             &posting_store,
             generation,
+            0,
             check,
             context,
         );
@@ -35723,6 +35758,18 @@ test "native posting row debt is revision scoped oldest first and bounded" {
     funded.ingest = false;
     residual.finishWithWal(&funded, 1394406);
     try std.testing.expectEqual(164, funded.len);
+
+    var idle = HBCIndex.IdleFlatten.init(8192);
+    try std.testing.expect(!idle.charge(4097, false));
+    try std.testing.expect(idle.charge(4096, false));
+    try std.testing.expect(!idle.charge(1, false));
+    idle = HBCIndex.IdleFlatten.init(std.math.maxInt(u64));
+    try std.testing.expectEqual(1024 * 1024, idle.remaining);
+    try std.testing.expect(!idle.charge(1, true));
+    try std.testing.expect(!idle.charge(1, false));
+    idle = HBCIndex.IdleFlatten.init(1000);
+    for (0..128) |_| try std.testing.expect(idle.charge(1, false));
+    try std.testing.expect(!idle.charge(1, false));
 
     // A 206-leaf idle checkpoint used to leave 44 younger fragments
     // for another age interval despite a sufficient captured WAL.

@@ -56,6 +56,39 @@ def summarize(log):
         )
         return result
 
+    # Turn records precede the owning idle summary, even in reverse order.
+    # Check totals so partial traces cannot establish full-rewrite coverage.
+    drains = {"defaults": [], "rows": []}
+    pending = []
+    owner = None
+    if any(k == "idle_turn" for k, _ in records):
+        for kind, row in records:
+            if kind == "idle_turn":
+                require(
+                    owner is not None
+                    and row["kind"] in ("full", "delta", "compact_deltas")
+                    and int(row["written"]) > 0,
+                    "invalid checkpoint turn",
+                )
+                pending.append(row)
+            elif kind == "idle":
+                require(owner == row["arm"], "wrong drain owner")
+                owner = None
+                require(
+                    len(pending) == int(row["turns"])
+                    and sum(int(t["written"]) for t in pending) == int(row["written"]),
+                    "incomplete turn accounting",
+                )
+                drains[row["arm"]].append([t["kind"] for t in pending])
+                pending.clear()
+            elif kind == "window":
+                require(owner is None and not pending, "unassigned turns")
+                owner = row["arm"]
+                require(
+                    owner in drains and int(row["window"]) == len(drains[owner]) + 1,
+                    "wrong turn window",
+                )
+        require(owner is None and not pending, "unassigned turns")
     gate = get("gate")[0]
     require(gate["ordered"] == "true", "ranking mismatch")
     n = sum(k == "window_gate" for k, _ in records)
@@ -161,6 +194,15 @@ def summarize(log):
             all(int(r["work_ns"]) >= 0 and int(r["wait_ns"]) >= 0 for r in idle),
             "negative drain duration",
         )
+
+        def mean_ms(sample):
+            probes = int(sample["probes"])
+            require(probes >= 20, "insufficient stage timing samples")
+            return {
+                k.removesuffix("_ns"): int(sample[k]) / probes / 1e6
+                for k in ("lookup_ns", "score_ns", "rerank_ns", "vector_load_ns")
+            }
+
         result[arm] = {
             "apply_and_work_rows_s": inserted * 1e9 / (apply_ns + work_ns),
             "apply_and_drain_rows_s": inserted * 1e9 / (apply_ns + work_ns + wait_ns),
@@ -178,12 +220,8 @@ def summarize(log):
                 ),
                 default=None,
             ),
-            "worker_mean_ms": {
-                stage.removesuffix("_ns"): int(worker[stage])
-                / int(worker["probes"])
-                / 1e6
-                for stage in ("lookup_ns", "score_ns", "rerank_ns", "vector_load_ns")
-            },
+            "reopened_mean_ms": mean_ms(get("search", arm, "interleaved")[0]),
+            "worker_mean_ms": mean_ms(worker),
             "worker_max_ms": int(worker["max_ns"]) / 1e6,
             "publish_s": total(idle, "publish_ns") / 1e9,
             "handoff_wait_s": total(idle, "handoff_wait_ns") / 1e9,
@@ -211,6 +249,10 @@ def summarize(log):
             },
             "debt_leaves": [int(r["debt_leaves"]) for r in loaded],
             "chunks": [int(r["chunks"]) for r in loaded],
+            "turn_kinds": drains[arm],
+            "full_windows": [
+                i for i, kinds in enumerate(drains[arm], start=1) if "full" in kinds
+            ],
             "work_s": total(idle, "work_ns") / 1e9,
             "age_wait_s": total(idle, "wait_ns") / 1e9,
             "turns": total(idle, "turns"),
@@ -342,6 +384,21 @@ def summarize(log):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
-    report = summarize(parser.parse_args().log.read_text())
+    parser.add_argument(
+        "--require-full",
+        action="store_true",
+        help="Require an idle full rewrite in both arms",
+    )
+    args = parser.parse_args()
+    report = summarize(args.log.read_text())
+    report["full_coverage"] = all(
+        report[arm]["full_windows"] for arm in ("defaults", "rows")
+    )
     print(json.dumps(report, indent=2))
-    raise SystemExit(0 if report["steady_ok"] and report["throughput_ok"] else 1)
+    raise SystemExit(
+        0
+        if report["steady_ok"]
+        and report["throughput_ok"]
+        and (not args.require_full or report["full_coverage"])
+        else 1
+    )

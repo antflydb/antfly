@@ -29,7 +29,7 @@ def receipt():
         for t in (10, 12, 14, 16, 20):
             lines.append(f"checkpoint_apply arm={arm} through={t} searchable={t}")
         lines += [
-            f"checkpoint_window arm={arm} through=20",
+            f"checkpoint_window arm={arm} window=1 through=20",
             f"checkpoint_cumulative arm={arm} window=1 inserts=10 logical_bytes=200 apply_ns=10000000",
             f"checkpoint_recovery arm={arm} ordered=true inserted=10 recall_hits=7 recall_total=10",
             f"checkpoint_fragmentation arm={arm} phase=loaded debt_leaves=5 chunks=12",
@@ -74,6 +74,7 @@ class Lifecycle(unittest.TestCase):
             summarize(receipt())["steady_p95_regression_pct"]["windows"][0], 4
         )
 
+        self.assertEqual(rows["reopened_mean_ms"]["score"], 0)
         self.assertEqual(rows["work_s"], 1)
         self.assertEqual(rows["age_wait_s"], 2)
 
@@ -130,6 +131,21 @@ class Lifecycle(unittest.TestCase):
             )
         )
         self.assertFalse(summarize(log)["steady_ok"])
+
+    def test_full_rewrite_coverage(self):
+        log = receipt().replace(
+            "checkpoint_idle turns=1",
+            "checkpoint_idle_turn kind=full written=70\ncheckpoint_idle_turn kind=delta written=10\ncheckpoint_idle turns=2 written=80",
+        )
+        report = summarize(log)
+        self.assertEqual(report["rows"]["full_windows"], [1])
+        self.assertEqual(report["defaults"]["turn_kinds"], [["full", "delta"]])
+        with self.assertRaisesRegex(ValueError, "wrong drain owner"):
+            summarize(log.replace("arm=defaults work_ns", "arm=rows work_ns", 1))
+        with self.assertRaisesRegex(ValueError, "invalid checkpoint turn"):
+            summarize(log.replace("kind=full", "kind=other", 1))
+        with self.assertRaisesRegex(ValueError, "incomplete turn"):
+            summarize(log.replace("written=70", "written=69", 1))
 
     def test_boundary(self):
         failed = (

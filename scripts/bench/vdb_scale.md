@@ -538,6 +538,102 @@ Both arms retained identical order and recall. All 16,384 inserts were
 searchable at the checked boundaries. A higher apply rate alone cannot
 establish a sustained throughput gain when consolidation falls behind.
 
+### Require a full rewrite before promoting a policy
+
+The eight-window benchmark can finish exactly at the chain limit.
+Use the following extension for release decisions. Run it twice on
+fresh volumes with opposite arm orders. Preserve the production
+checkpoint triggers and the original four 512-row batches per window.
+
+```sh
+export ANTFLY_BENCH_WINDOWS=9 ANTFLY_BENCH_SYNTHETIC_ROWS=22528
+export ANTFLY_BENCH_SUSTAINED_DRAIN=1 ANTFLY_BENCH_DISTANCE_RERANK=1
+export ANTFLY_EXPERIMENT_REPACK_CACHE=1 ANTFLY_EXPERIMENT_DIRECTORY_CACHE=1
+# Run the fixture with the other settings above, saving each log.
+python3 scripts/bench/hbc_lifecycle.py --require-full forward.log
+python3 scripts/bench/hbc_lifecycle.py --require-full reverse.log
+```
+
+Check `turn_kinds` for a second delta immediately after a full rewrite.
+The parser reconciles the number of turns and bytes against the idle
+summary. Both arms must execute a full rewrite. Ordered results must
+match throughout and after restart. Each post-drain p95 and the paired
+live and reopened p95s must rise by less than 5% against PR defaults.
+Keep apply throughput above 95% of the control and report all waiting
+time. Repeat with sparse traffic before enabling any policy by default.
+
+During an idle full rewrite, packed batching can consolidate fragmented
+leaves it has already decoded. Extra work is capped at 128 leaves and
+the smaller of 1 MiB and half the sealed WAL bytes. A forced publication
+or foreground read pressure ends further optional work. Explicit flushes
+and ingestion checkpoints retain the ordinary repack criteria.
+
+The one-third delta budget took 47 young leaves (360,064 bytes) in
+window seven and 57 (433,600 bytes) in window eight. The earlier
+quarter-WAL cap allowed only 356,350 and 378,377 bytes respectively.
+Both orders passed at eight windows with 240 guest reads, 16.01–16.02 s
+waiting and 0.18–0.19 s active drain. Neither exercised a full rewrite.
+
+Extending that candidate to nine windows exposed 228 fragmented leaves
+and 990 chunks. The full checkpoint wrote 2,792,146 bytes, followed by
+a second 733,222-byte delta. The final drain spent 30.04 s waiting and
+the reopened p95 rose from 1.24 to 1.62 ms. The idle full-rewrite policy
+above targets this specific failure. The nine-window fixture generates
+queries after a larger prefix of synthetic vectors. Compare recall and
+rankings only within each matched fixture size.
+
+Absorbing already-decoded fragments into the idle full rewrite produced
+one 2,805,099-byte checkpoint in window nine. Eligibility waits across
+the nine windows fell to 18.02 s under continuous traffic, including the
+two-second quiet period per window. The reverse-order run still regressed
+on reopen. Mean leaf scoring took 0.769 ms versus 0.568 ms for defaults,
+while reranking took 0.503 ms versus 0.501 ms. The intermittent run also
+failed on reopen. The report exposes these components in
+`reopened_mean_ms`. Vector loading is part of reranking.
+
+### Nine-window results with contiguous scoring
+
+A leaf with one live run can use the ordinary native scorer directly.
+Multiple runs still share a prepared query and a single admission buffer
+in the unfiltered approximate path. Both continuous-search runs preserved
+ordered top-100 IDs through all 36 batches and reopen. Each arm matched
+549/800 exhaustive neighbors. Both orders passed all steady gates. The
+largest paired p95 increase was 4.13% while live and 0.81% after reopen.
+
+| Metric | PR defaults | Candidate |
+|---|---:|---:|
+| Final window ingestion search p95 | 3.25–3.32 ms | 1.66–1.70 ms |
+| Final window before consolidation p95 | 1.76–1.84 ms | 1.36–1.53 ms |
+| Pooled worker overlap p95 | 1.58–1.64 ms | 1.44–1.49 ms |
+| Worker probes | 2,745–2,836 | 104–108 |
+| Final window after consolidation p95 | 1.29–1.55 ms | 1.31–1.47 ms |
+| Interleaved reopened p95 | 1.31–1.34 ms | 1.32–1.35 ms |
+| Peak fragmented leaves / chunks | 0 / 0 | 228 / 990 |
+| Guest reads / writes | 3,289 / 104–110 | 269–270 / 104–116 |
+| Guest write bytes per insert | 1,460 | 1,470 |
+| Logical bytes per WAL byte | 2.645 | 2.281 |
+| Apply rows/s | 6,495–6,669 | 28,536–29,487 |
+| Active drain | 3.68–3.71 s | 0.22–0.23 s |
+| Eligibility waits | 0 s | 18.02 s |
+| Rows/s charging all nine drains | 2,828–2,849 | 976 |
+
+All nine candidate windows drained in one turn. The quiet period still
+cost two seconds per forced drain. No evidence here establishes a gain
+for applications that require consolidation after each batch.
+
+With intermittent traffic the reverse order passed. The forward order
+failed window four (1.260 ms versus 1.169 ms, +7.75%). The defaults
+against defaults calibration also failed windows one, two and four
+while passing both interleaved checks. Retain the failed run. Variance
+between separate timed windows does not establish a pass.
+
+Intermittent worker overlap p95 rose from 1.53–1.58 ms to 2.65–2.80 ms
+in both orders. The slowest candidate probes spent 3.47 and 3.68 ms on
+CPU with zero major faults. This comparison samples the candidate's
+shorter build interval. It cannot isolate processor frequency, scheduling
+or additional work per candidate. Do not enable this policy by default
+based on the continuous runs alone.
+
 Linux builds also print `checkpoint_slowest` for the slowest probe in
 each measured phase. These thread counters cover CPU time, major faults
 and voluntary and involuntary context switches. The report associates
