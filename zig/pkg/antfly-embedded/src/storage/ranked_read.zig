@@ -78,6 +78,7 @@ pub const Read = struct {
         search: *const fn (*anyopaque, Allocator, []const Stats) anyerror!types.SearchResult,
         temporal: *const fn (*anyopaque, Allocator, ?[]const u8) anyerror![]u8,
         release: *const fn (*anyopaque) void,
+        background: ?*const fn (*anyopaque, Allocator, ?[]const u8) anyerror![]u8 = null,
     };
     const Abi = callbacks.Boundary(VTable);
 
@@ -100,6 +101,10 @@ pub const Read = struct {
     }
     pub fn componentStats(self: Read, a: Allocator, i: usize) !Stats {
         return Abi.call("stats", self.boundary_dispatch, self.vtable.stats, .{ self.ptr, a, i });
+    }
+    pub fn backgroundCounts(self: Read, a: Allocator, candidates: ?[]const u8) ![]u8 {
+        const fold = self.vtable.background orelse return error.UnsupportedQueryRequest;
+        return Abi.call("background", self.boundary_dispatch, fold, .{ self.ptr, a, candidates });
     }
     pub fn temporalReduce(self: Read, a: Allocator, shards: ?[]const u8) ![]u8 {
         return Abi.call("temporal", self.boundary_dispatch, self.vtable.temporal, .{ self.ptr, a, shards });
@@ -142,6 +147,9 @@ pub const Read = struct {
                 const page = try from(raw).pin.searchShard(alloc, lists);
                 return page.result;
             }
+            fn background(raw: *anyopaque, alloc: Allocator, candidates: ?[]const u8) ![]u8 {
+                return from(raw).pin.backgroundCounts(alloc, candidates);
+            }
             fn temporal(raw: *anyopaque, alloc: Allocator, shards: ?[]const u8) ![]u8 {
                 return from(raw).pin.temporalReduce(alloc, shards);
             }
@@ -167,7 +175,7 @@ pub const Read = struct {
         return .{
             .ptr = owner,
             .reserved = if (@hasDecl(DB.RankedStatement, "canAlign")) owner.pin.canAlign() else false,
-            .vtable = &.{ .align_reserved = Owner.advance, .validate = Owner.check, .field = Owner.field, .stats = Owner.stats, .search = Owner.rank, .temporal = Owner.temporal, .release = Owner.release },
+            .vtable = &.{ .align_reserved = Owner.advance, .validate = Owner.check, .field = Owner.field, .stats = Owner.stats, .search = Owner.rank, .temporal = Owner.temporal, .background = Owner.background, .release = Owner.release },
             .read_revision = owner.pin.revision(),
             .target_revision = target,
             .schema_version = schema,

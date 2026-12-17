@@ -10230,12 +10230,107 @@ fn temporalReduction(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !boo
 
 const statement_fusion = @import("statement_fusion.zig");
 
+/// One entry per significant-terms request, including empty foregrounds.
+/// All inputs, including the analyzer, come from the original ranked pins.
+fn collectPinnedBackground(
+    a: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    readers: anytype,
+    shapes: []const aggregation_contract.SearchAggregationRequest,
+    hits: []const db_mod.types.SearchHit,
+    analysis: *const introducer_mod.TextAnalysisConfig,
+    out: *std.ArrayListUnmanaged(aggregation_contract.DistributedBackgroundTextStats),
+) anyerror!void {
+    for (shapes) |shape| {
+        try checkQueryDeadline(req);
+        if (std.mem.eql(u8, shape.type, "significant_terms")) {
+            // The transport union spans all parent buckets. Reduction enforces
+            // the smaller per-bucket limit on each foreground independently.
+            _ = try db_mod.aggregations.significantTermsCandidateLimit(@intCast(if (shape.size > 0) shape.size else 10));
+            const limit = aggregation_contract.max_significant_terms_candidates;
+            const analyzer = try tableAggregationAnalyzerForField(analysis, shape.field);
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            defer {
+                var it = seen.keyIterator();
+                while (it.next()) |key| scratch.free(key.*);
+                seen.deinit(scratch);
+            }
+            for (hits) |hit| {
+                try checkQueryDeadline(req);
+                try collectSignificantTermsFromStoredAlloc(scratch, hit.stored_data orelse return error.InvalidRemoteResponse, shape.field, analyzer, limit, &seen);
+            }
+            const terms = try a.alloc([]const u8, seen.count());
+            var keys = seen.keyIterator();
+            for (terms) |*term| term.* = try a.dupe(u8, keys.next().?.*);
+            std.mem.sort([]const u8, terms, {}, struct {
+                fn less(_: void, l: []const u8, r: []const u8) bool {
+                    return std.mem.order(u8, l, r) == .lt;
+                }
+            }.less);
+            const request = aggregation_contract.BackgroundCandidates{
+                .field = shape.field,
+                .query = shape.background_query orelse .{ .match_all = {} },
+                .terms = terms,
+            };
+            try request.validate();
+            const payload = try std.json.Stringify.valueAlloc(a, request, .{});
+            if (payload.len > 1024 * 1024) return error.QueryCandidateBudgetExceeded;
+            const frequencies = try a.alloc(distributed_stats_mod.TermDocFreq, terms.len);
+            for (frequencies, terms) |*f, term| f.* = .{ .term = term };
+            var docs: u32 = 0;
+            for (readers) |*entry| {
+                try checkQueryDeadline(req);
+                const bytes = try entry.value.backgroundCounts(scratch, payload);
+                defer scratch.free(bytes);
+                var parsed = try std.json.parseFromSlice(aggregation_contract.BackgroundCounts, scratch, bytes, .{});
+                defer parsed.deinit();
+                const counts = parsed.value;
+                if (counts.frequencies.len != terms.len) return error.InvalidRemoteResponse;
+                docs = std.math.add(u32, docs, counts.documents) catch return error.QueryCandidateBudgetExceeded;
+                for (frequencies, counts.frequencies) |*f, count| {
+                    if (count > counts.documents) return error.InvalidRemoteResponse;
+                    f.doc_freq = std.math.add(u32, f.doc_freq, count) catch return error.QueryCandidateBudgetExceeded;
+                }
+            }
+            try out.append(a, .{ .aggregation_name = shape.name, .field = shape.field, .background_doc_count = docs, .term_doc_freqs = frequencies });
+        }
+        try collectPinnedBackground(a, scratch, req, readers, shape.aggregations, hits, analysis, out);
+    }
+}
+
+fn reducePinnedBackground(
+    alloc: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    readers: anytype,
+    shapes: []const aggregation_contract.SearchAggregationRequest,
+    domain: db_mod.types.SearchResult,
+    meta: *query_api.QueryResponseMeta,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var recipe: ?[]const u8 = null;
+    for (readers) |*entry| {
+        try checkQueryDeadline(req);
+        const bytes = try entry.value.backgroundCounts(alloc, null);
+        defer alloc.free(bytes);
+        if (recipe) |expected| {
+            if (!std.mem.eql(u8, expected, bytes)) return error.CatalogGenerationChanged;
+        } else recipe = try a.dupe(u8, bytes);
+    }
+    const analysis = try std.json.parseFromSliceLeaky(introducer_mod.TextAnalysisConfig, a, recipe orelse return error.InvalidRemoteResponse, .{});
+    var all: std.ArrayListUnmanaged(aggregation_contract.DistributedBackgroundTextStats) = .empty;
+    try collectPinnedBackground(a, alloc, req, readers, shapes, domain.hits, &analysis, &all);
+    try applyAggregationResults(alloc, req, domain, .{ .text_analysis = &analysis, .statement_background = true, .distributed_background_text_stats = all.items }, meta);
+}
+
 fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
     if (req.dense_queries.len != 0) return rankedShardRequest(a, req);
     if (req.aggregations_json.len == 0 or primaryReduction(req) or try temporalReduction(a, req)) return rankedShardRequest(a, req);
     const requests = try query_api.parseAggregationRequestsJson(a, req.aggregations_json);
     defer query_api.freeAggregationRequests(a, requests);
-    if (!aggregation_contract.supportsStatementRows(requests) or
+    if (!aggregation_contract.supportsStatementDomain(requests, queryNeedsDistributedTextStats(req)) or
         (req.fields.len != 0 and !db_mod.document_query.spanProjectionSupported(req.fields))) return null;
     var collection = req;
     collection.aggregations_json = "";
@@ -10403,6 +10498,12 @@ const RoutedRankedPin = struct {
     }
 
     const Page = struct { request: db_mod.types.SearchRequest, result: db_mod.types.SearchResult };
+    fn backgroundCounts(self: *@This(), a: std.mem.Allocator, candidates: ?[]const u8) ![]u8 {
+        return switch (self.owner) {
+            .local => |read| read.backgroundCounts(a, candidates),
+            .remote => |*read| read.backgroundCounts(a, candidates),
+        };
+    }
     fn temporalReduce(self: *@This(), a: std.mem.Allocator, shards: ?[]const u8) ![]u8 {
         return switch (self.owner) {
             .local => |read| read.temporalReduce(a, shards),
@@ -10730,7 +10831,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     errdefer merged.deinit();
     if (routed_pins or (aggregate and fuse_lists)) {
         if (aggregate) {
-            if (!aggregation_contract.supportsStatementRows(requests)) return error.UnsupportedQueryRequest;
+            if (!aggregation_contract.supportsStatementDomain(requests, routed_pins and queryNeedsDistributedTextStats(req))) return error.UnsupportedQueryRequest;
             if (!fuse_lists and (merged.total_hits_relation != .exact or merged.hits.len != total or merged.total_hits != total))
                 return error.QueryCandidateBudgetExceeded;
             const domain = if (fuse_lists)
@@ -10739,7 +10840,9 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
                 merged;
             for (domain.hits) |hit| if (hit.stored_data == null) return error.InvalidRemoteResponse;
             if (aggregation_contract.containsDateHistogram(requests) and meta.aggregation_execution == null) meta.aggregation_execution = "scan";
-            try applyAggregationResults(alloc, req, domain, .{}, &meta);
+            if (routed_pins and !aggregation_contract.supportsStatementRows(requests)) {
+                try reducePinnedBackground(alloc, req, readers, requests, domain, &meta);
+            } else try applyAggregationResults(alloc, req, domain, .{}, &meta);
             if (!fuse_lists) try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, req.offset, if (req.count_only) 0 else req.limit);
             var projection: ?db_mod.document_query.SpanProjectionPlan = if (req.include_stored and !req.include_all_fields)
                 (try db_mod.document_query.SpanProjectionPlan.init(alloc, .{ .fields = req.fields, .include_all_fields = false })) orelse return error.UnsupportedQueryRequest
@@ -14946,6 +15049,7 @@ fn computeAggregationResultsThroughKernel(
     const context_json = try std.json.Stringify.valueAlloc(alloc, aggregation_contract.ComputeContextWire{
         .text_analysis = if (ctx.text_analysis) |value| value.* else null,
         .distributed_text_stats = ctx.distributed_text_stats,
+        .statement_background = ctx.statement_background,
         .distributed_background_text_stats = ctx.distributed_background_text_stats,
     }, .{});
     defer alloc.free(context_json);
@@ -17280,9 +17384,13 @@ fn collectSignificantTermsFromStoredAlloc(
     candidate_limit: usize,
     seen_terms: *std.StringHashMapUnmanaged(void),
 ) !void {
-    var parsed = (try parseJsonPathValueAlloc(alloc, stored, field)) orelse return;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, stored, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
     defer parsed.deinit();
-    try collectSignificantTermsFromValue(alloc, parsed.value, analyzer, candidate_limit, seen_terms);
+    const value = aggregation_contract.extractValueAtPath(parsed.value, field) orelse return;
+    try collectSignificantTermsFromValue(alloc, value, analyzer, candidate_limit, seen_terms);
 }
 
 fn collectSignificantTermsFromValue(
@@ -17298,11 +17406,11 @@ fn collectSignificantTermsFromValue(
             const tokens = try analyzer.analyze(alloc, value.string);
             defer @import("antfly_local_sources").search_analysis.Analyzer.freeTokens(alloc, tokens);
             for (tokens) |tok| {
-                if (!seen_terms.contains(tok.term) and seen_terms.count() >= candidate_limit)
-                    return error.QueryCandidateBudgetExceeded;
-                const entry = try seen_terms.getOrPut(alloc, tok.term);
-                if (entry.found_existing) continue;
-                entry.key_ptr.* = try alloc.dupe(u8, tok.term);
+                if (seen_terms.contains(tok.term)) continue;
+                if (seen_terms.count() >= candidate_limit) return error.QueryCandidateBudgetExceeded;
+                const owned = try alloc.dupe(u8, tok.term);
+                errdefer alloc.free(owned);
+                try seen_terms.putNoClobber(alloc, owned, {});
             }
         },
         else => {},
@@ -33181,6 +33289,24 @@ fn implementationTests() type {
                 }
             };
             try @import("local_search_cohort_test.zig").rankedAggregation(Owner);
+        }
+
+        test "aggregation completeness over pinned ranked rows owns candidate keys through allocation failure" {
+            const Case = struct {
+                fn run(alloc: std.mem.Allocator) !void {
+                    var seen = std.StringHashMapUnmanaged(void).empty;
+                    defer {
+                        var it = seen.keyIterator();
+                        while (it.next()) |term| alloc.free(term.*);
+                        seen.deinit(alloc);
+                    }
+                    const analyzer = &@import("antfly_local_sources").search_analysis.default_analyzer;
+                    try collectSignificantTermsFromStoredAlloc(alloc, "{\"attrs.name\":\"wrong\",\"attrs\":{\"name\":\"alpha\"}}", "attrs.name", analyzer, 2, &seen);
+                    try collectSignificantTermsFromStoredAlloc(alloc, "[\"beta\",\"alpha\"]", "body", analyzer, 2, &seen);
+                    try std.testing.expect(seen.contains("alpha") and seen.contains("beta") and !seen.contains("wrong"));
+                }
+            };
+            try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
         }
 
         test "aggregation completeness over pinned ranked rows releases partial and malformed remote folds" {

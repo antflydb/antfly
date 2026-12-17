@@ -556,6 +556,47 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
             try std.testing.expectEqual(3, doc.value.object.get("n").?.integer);
         }
     }
+    // The remote owner has published newer rows since this cut. The
+    // background must still see x at the original revision and exclude y.
+    {
+        var scoped_bg = shard;
+        scoped_bg.aggregations_json =
+            \\{"all":{"type":"significant_terms","field":"body"},"matching":{"type":"significant_terms","field":"body","background_filter":{"match":{"body":"archive"}}}}
+        ;
+        var stats_meta = query_api.QueryResponseMeta{};
+        defer stats_meta.deinit(alloc);
+        var with_stats = try routes.executeRankedCohortBounded(alloc, &ids, scoped_bg, &mixed, &stats_meta, 2);
+        defer with_stats.deinit();
+        try std.testing.expectEqual(2, stats_meta.aggregation_results.len);
+        for (stats_meta.aggregation_results) |metric| {
+            const metadata = try std.json.parseFromSlice(std.json.Value, alloc, metric.metadata_json.?, .{});
+            defer metadata.deinit();
+            const all_docs = std.mem.eql(u8, metric.name, "all");
+            try std.testing.expectEqual(@as(i64, if (all_docs) 4 else 2), metadata.value.object.get("bg_doc_count").?.integer);
+            try std.testing.expectEqual(1, metric.buckets.len);
+            try std.testing.expectEqual(@as(?i64, 2), metric.buckets[0].bg_count);
+        }
+    }
+    {
+        var nested_request = shard;
+        nested_request.aggregations_json =
+            \\{"first":{"type":"terms","field":"body","sub_aggregations":{"sig":{"type":"significant_terms","field":"body"}}},"second":{"type":"terms","field":"body","sub_aggregations":{"sig":{"type":"significant_terms","field":"body","background_filter":{"match":{"body":"archive"}}}}}}
+        ;
+        var nested_meta = query_api.QueryResponseMeta{};
+        defer nested_meta.deinit(alloc);
+        var nested_result = try routes.executeRankedCohortBounded(alloc, &ids, nested_request, &mixed, &nested_meta, 2);
+        defer nested_result.deinit();
+        try std.testing.expectEqual(2, nested_meta.aggregation_results.len);
+        for (nested_meta.aggregation_results) |parent| {
+            try std.testing.expectEqual(1, parent.buckets.len);
+            try std.testing.expectEqual(1, parent.buckets[0].aggregations.len);
+            const child = parent.buckets[0].aggregations[0];
+            try std.testing.expectEqualStrings("sig", child.name);
+            const parsed_bg = try std.json.parseFromSlice(std.json.Value, alloc, child.metadata_json.?, .{});
+            defer parsed_bg.deinit();
+            try std.testing.expectEqual(@as(i64, if (std.mem.eql(u8, parent.name, "first")) 4 else 2), parsed_bg.value.object.get("bg_doc_count").?.integer);
+        }
+    }
     const held_stats = try retained.componentStats(alloc, 0);
     defer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(alloc, held_stats);
     try std.testing.expectEqual(1, held_stats.len);

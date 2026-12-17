@@ -769,6 +769,32 @@ def test_distributed_minimum_revisions(stateful_api, shards):
         == len(_TEXT_IDS) + 3
     )
 
+    # Two identically named children operate on the exact same foreground.
+    # The second background is restricted to matching documents. Superseded
+    # versions of rows 0..2 no longer contribute to either count.
+    def nested(background):
+        child = {"type": "significant_terms", "field": "body"}
+        if background:
+            child["background_filter"] = {"match": {"body": "needle"}}
+        return {
+            "type": "terms",
+            "field": "status",
+            "sub_aggregations": {"sig": child},
+        }
+
+    grouped = dict(
+        aggregate, aggregations={"all": nested(False), "subset": nested(True)}
+    )
+    status, counts = read(grouped, future)
+    assert status == 200 and revisions(counts, "at_least") == observed, counts
+    for key, expected in (("all", _DOMAIN_DOCS - 3), ("subset", len(_TEXT_IDS))):
+        parents = counts["aggregations"][key]["buckets"]
+        assert len(parents) == 2, counts
+        for parent in parents:
+            buckets = parent["sub_aggregations"]["sig"]["buckets"]
+            frequencies = {item["key"]: item["bg_count"] for item in buckets}
+            assert frequencies["filler"] == expected, counts
+
     # Equal names, cardinalities and revision counters must not make an old
     # floor usable after a new physical incarnation replaces the table.
     if api.supports_restart:

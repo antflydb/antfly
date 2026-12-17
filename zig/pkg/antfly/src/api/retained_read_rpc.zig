@@ -79,7 +79,7 @@ pub const Request = struct {
         try writer.endObject();
     }
 
-    operation: enum { admit, capture, validate, snapshot, open, open_snapshot, next, normalize, range_proofs, close, cancel, graph_snapshot, graph_invoke, admit_graph, graph_open, ranked_prepare, ranked_pin, ranked_stats, ranked_search, ranked_temporal, ranked_validate, ranked_align, ranked_placement },
+    operation: enum { admit, capture, validate, snapshot, open, open_snapshot, next, normalize, range_proofs, close, cancel, graph_snapshot, graph_invoke, admit_graph, graph_open, ranked_prepare, ranked_pin, ranked_stats, ranked_search, ranked_temporal, ranked_validate, ranked_align, ranked_placement, ranked_background },
     ranked_body: ?[]const u8 = null,
     ranked_capture: ?registry.Token = null,
     ranked_component: ?usize = null,
@@ -126,6 +126,7 @@ const native_page = @import("retained_read_page.zig");
 // reply. Legacy owners send zero. Never probe an unadvertised operation
 // on a retained token, since a protocol error invalidates that pin.
 pub const ranked_placement_capability: u64 = 1;
+pub const ranked_background_capability: u64 = 2;
 
 pub const Response = struct {
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
@@ -161,7 +162,9 @@ pub fn executeWithPageFormat(alloc: std.mem.Allocator, owner: owner_mod.Owner, s
 }
 pub fn executeWithCodec(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry.Scope, table: []const u8, input: Request, format: native_page.Format) ![]u8 {
     if (input.operation != .ranked_temporal and input.temporal_shards != null) return error.InvalidRetainedReadQuery;
-    if ((input.operation == .ranked_prepare) != (input.ranked_body != null) or
+    // Reuse the existing body slot to preserve the strict legacy wire shape.
+    // A null background body requests the pinned analyzer recipe.
+    if ((input.operation != .ranked_background and (input.operation == .ranked_prepare) != (input.ranked_body != null)) or
         (input.operation == .ranked_pin) != (input.ranked_capture != null) or
         (input.operation == .ranked_stats) != (input.ranked_component != null) or
         (input.operation == .ranked_search) != (input.ranked_lists != null)) return error.InvalidRetainedReadQuery;
@@ -216,16 +219,22 @@ pub fn executeWithCodec(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope:
         .ranked_prepare => {
             const token = try owner.prepareRanked(scope, input.connection, table, input.ranked_body.?, deadline);
             errdefer owner.registry.close(token, scope) catch {};
-            return encode(alloc, .{ .token = token, .sequence = ranked_placement_capability });
+            return encode(alloc, .{ .token = token, .sequence = ranked_placement_capability | ranked_background_capability });
         },
         .ranked_pin => {
             const revision = try owner.pinRanked(scope, input.token orelse return error.InvalidRetainedReadToken, input.ranked_capture.?);
             return encode(alloc, .{ .ranked_revision = revision });
         },
-        .ranked_stats, .ranked_search, .ranked_temporal => {
+        .ranked_stats, .ranked_search, .ranked_temporal, .ranked_background => {
             const token = input.token orelse return error.InvalidRetainedReadToken;
             var budget: @import("antfly_local_sources").sql_memory_budget = .{ .backing = alloc, .limit = max_response_bytes };
-            return (if (input.operation == .ranked_temporal) owner.rankedTemporal(scope, token, budget.allocator(), input.temporal_shards) else if (input.ranked_component) |i| owner.rankedStats(scope, token, budget.allocator(), i) else owner.rankedSearch(scope, token, budget.allocator(), input.ranked_lists.?)) catch |err| {
+            return (switch (input.operation) {
+                .ranked_temporal => owner.rankedTemporal(scope, token, budget.allocator(), input.temporal_shards),
+                .ranked_background => owner.rankedBackground(scope, token, budget.allocator(), input.ranked_body),
+                .ranked_stats => owner.rankedStats(scope, token, budget.allocator(), input.ranked_component.?),
+                .ranked_search => owner.rankedSearch(scope, token, budget.allocator(), input.ranked_lists.?),
+                else => unreachable,
+            }) catch |err| {
                 if (budget.exhausted) return error.RetainedReadPageTooLarge;
                 return err;
             };

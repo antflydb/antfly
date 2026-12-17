@@ -86,6 +86,53 @@ pub const StatementText = struct {
     snapshot: *const @import("../../index.zig").IndexSnapshot,
     scope: ?*const doc_set.ResolvedDocFilter = null,
     analysis: ?*const introducer_mod.TextAnalysisConfig = null,
+
+    const Control = @import("../../search/query.zig").ExecutionControl;
+    fn backgroundBitmap(domain: StatementText, alloc: Allocator, background_query: BackgroundQuery, background_analyzer: ?*const analysis_mod.Analyzer, control: Control) !roaring.RoaringBitmap {
+        try control.check();
+        const snap = domain.snapshot;
+        var background_docs = try executeBackgroundQueryBitmap(
+            alloc,
+            snap,
+            background_query,
+            background_analyzer,
+        );
+        errdefer background_docs.deinit();
+        if (domain.scope) |scope| {
+            if (scope.hasLegacy() or scope.include == .doc_keys or scope.exclude == .doc_keys)
+                return error.UnsupportedAggregation;
+            const Membership = struct {
+                filter: *const doc_set.ResolvedDocFilter,
+                pub fn contains(self: @This(), ordinal: u32) bool {
+                    return self.filter.include.containsOrdinal(ordinal) and !self.filter.exclude.containsOrdinal(ordinal);
+                }
+            };
+            var visible = try snap.tryDocNumBitmapForOrdinalMembershipWithCoverageAlloc(alloc, Membership{ .filter = scope }, control, true) orelse return error.UnsupportedAggregation;
+            defer visible.deinit();
+            background_docs.andWith(&visible);
+        }
+        return background_docs;
+    }
+
+    /// Only counts leave this owner. Use the same visibility bitmap
+    /// as the in-process significant terms reduction.
+    pub fn countBackground(domain: StatementText, alloc: Allocator, request: contract.BackgroundCandidates, control: Control) !contract.BackgroundCounts {
+        try request.validate();
+        const analyzer = switch (request.query) {
+            .match => |match| try analyzerForConfig(domain.analysis, match.field),
+            else => null,
+        };
+        var visible = try domain.backgroundBitmap(alloc, request.query, analyzer, control);
+        defer visible.deinit();
+        const counts = try alloc.alloc(u32, request.terms.len);
+        errdefer alloc.free(counts);
+        for (request.terms, counts) |term, *count| {
+            try control.check();
+            count.* = std.math.cast(u32, try domain.snapshot.countFilterIntersection(alloc, .{ .term = .{ .field = request.field, .term = term } }, &visible)) orelse return error.QueryCandidateBudgetExceeded;
+        }
+        try control.check();
+        return .{ .documents = std.math.cast(u32, visible.cardinality()) orelse return error.QueryCandidateBudgetExceeded, .frequencies = counts };
+    }
 };
 
 pub const Context = struct {
@@ -112,6 +159,7 @@ pub const Context = struct {
     /// index manager from which to acquire a generation-pinned text lease.
     text_analysis: ?*const introducer_mod.TextAnalysisConfig = null,
     distributed_text_stats: []const distributed_stats_mod.TextFieldStats = &.{},
+    statement_background: bool = false,
     distributed_background_text_stats: []const DistributedBackgroundTextStats = &.{},
 };
 
@@ -196,6 +244,26 @@ pub fn reduceStatementRows(alloc: Allocator, requests: []const SearchAggregation
     return results;
 }
 
+/// Assign slots once in the same preorder used for collecting candidates.
+/// Bucket expansion and pipeline splitting copy requests and retain the slot.
+fn bindStatementBackground(a: Allocator, requests: []const SearchAggregationRequest, ctx: Context, cursor: *usize) ![]const SearchAggregationRequest {
+    if (requests.len == 0) return &.{};
+    const bound = try a.dupe(SearchAggregationRequest, requests);
+    for (bound) |*node| {
+        try ctx.control.check();
+        if (std.mem.eql(u8, node.type, "significant_terms")) {
+            if (cursor.* >= ctx.distributed_background_text_stats.len) return error.InvalidAggregation;
+            const stats = ctx.distributed_background_text_stats[cursor.*];
+            if (!std.mem.eql(u8, stats.aggregation_name, node.name) or !std.mem.eql(u8, stats.field, node.field))
+                return error.InvalidAggregation;
+            node.statement_background_slot = cursor.*;
+            cursor.* += 1;
+        }
+        node.aggregations = try bindStatementBackground(a, node.aggregations, ctx, cursor);
+    }
+    return bound;
+}
+
 pub fn computeSearchAggregations(
     alloc: Allocator,
     requests: []const SearchAggregationRequest,
@@ -208,6 +276,14 @@ pub fn computeSearchAggregations(
     var budget = contract.HistogramOutputBudget{};
     var controlled = ctx;
     if (controlled.histogram_output_budget == null) controlled.histogram_output_budget = &budget;
+    if (ctx.statement_background) {
+        var plan = std.heap.ArenaAllocator.init(alloc);
+        defer plan.deinit();
+        var cursor: usize = 0;
+        const bound = try bindStatementBackground(plan.allocator(), requests, controlled, &cursor);
+        if (cursor != ctx.distributed_background_text_stats.len) return error.InvalidAggregation;
+        return try computeSearchAggregationsAtDepth(alloc, bound, result, controlled, true);
+    }
     return try computeSearchAggregationsAtDepth(alloc, requests, result, controlled, true);
 }
 
@@ -7431,7 +7507,7 @@ fn computeSignificantTermsAggregation(
     if (ctx.statement_texts.len != 0 and (manager != null or ctx.distributed_text_stats.len != 0 or ctx.distributed_background_text_stats.len != 0))
         return error.UnsupportedAggregation;
     // Even an implicit whole-index background must obey statement visibility.
-    const background: ?BackgroundQuery = if ((ctx.statement_texts.len > 1 or (ctx.statement_texts.len == 1 and ctx.statement_texts[0].scope != null)) and request.background_query == null)
+    const background: ?BackgroundQuery = if ((ctx.statement_background or ctx.statement_texts.len > 1 or (ctx.statement_texts.len == 1 and ctx.statement_texts[0].scope != null)) and request.background_query == null)
         .{ .match_all = {} }
     else
         request.background_query;
@@ -7456,7 +7532,11 @@ fn computeSignificantTermsAggregation(
     else
         try aggregationAnalyzerForField(ctx, request.field);
     const distributed_stats = findDistributedTextStats(ctx.distributed_text_stats, request.field);
-    const distributed_background_stats = findDistributedBackgroundTextStats(ctx.distributed_background_text_stats, request.name, request.field);
+    const distributed_background_stats: ?DistributedBackgroundTextStats = if (ctx.statement_background) blk: {
+        const slot = request.statement_background_slot orelse return error.InvalidAggregation;
+        if (slot >= ctx.distributed_background_text_stats.len) return error.InvalidAggregation;
+        break :blk ctx.distributed_background_text_stats[slot];
+    } else findDistributedBackgroundTextStats(ctx.distributed_background_text_stats, request.name, request.field);
     if (snapshot == null and distributed_stats == null and distributed_background_stats == null) return error.UnsupportedAggregation;
 
     var foreground = std.StringHashMap(i64).init(alloc);
@@ -7484,7 +7564,7 @@ fn computeSignificantTermsAggregation(
         if (distributed_background_stats) |stats| {
             background_doc_count = @intCast(stats.background_doc_count);
             for (stats.term_doc_freqs) |term| {
-                if (!background_counts.contains(term.term) and background_counts.count() >= candidate_limit)
+                if (!background_counts.contains(term.term) and background_counts.count() >= (if (ctx.statement_background) contract.max_significant_terms_candidates else candidate_limit))
                     return error.QueryCandidateBudgetExceeded;
                 const slot = try insertOwnedTerm(i64, alloc, &background_counts, term.term, 0);
                 slot.* = @intCast(term.doc_freq);
@@ -7496,7 +7576,10 @@ fn computeSignificantTermsAggregation(
     for (hits) |hit| {
         try ctx.control.check();
         const stored = hit.stored_data orelse continue;
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, stored, .{}) catch continue;
+        var parsed = std.json.parseFromSlice(std.json.Value, alloc, stored, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
         defer parsed.deinit();
         const value = extractValueAtPath(parsed.value, request.field) orelse continue;
 
@@ -7548,26 +7631,8 @@ fn computeSignificantTermsAggregation(
             for (domains) |domain| {
                 try ctx.control.check();
                 const snap = domain.snapshot;
-                var background_docs = try executeBackgroundQueryBitmap(
-                    alloc,
-                    snap,
-                    background_query,
-                    background_analyzer,
-                );
+                var background_docs = try domain.backgroundBitmap(alloc, background_query, background_analyzer, ctx.control);
                 defer background_docs.deinit();
-                if (domain.scope) |scope| {
-                    if (scope.hasLegacy() or scope.include == .doc_keys or scope.exclude == .doc_keys)
-                        return error.UnsupportedAggregation;
-                    const Membership = struct {
-                        filter: *const doc_set.ResolvedDocFilter,
-                        pub fn contains(self: @This(), ordinal: u32) bool {
-                            return self.filter.include.containsOrdinal(ordinal) and !self.filter.exclude.containsOrdinal(ordinal);
-                        }
-                    };
-                    var visible = try snap.tryDocNumBitmapForOrdinalMembershipWithCoverageAlloc(alloc, Membership{ .filter = scope }, ctx.control, true) orelse return error.UnsupportedAggregation;
-                    defer visible.deinit();
-                    background_docs.andWith(&visible);
-                }
                 background_doc_count += @intCast(background_docs.cardinality());
 
                 var foreground_it = foreground.keyIterator();
@@ -7603,7 +7668,7 @@ fn computeSignificantTermsAggregation(
         if (fg_count < min_doc_count) continue;
 
         const bg_count: i64 = if (background != null)
-            background_counts.get(term) orelse 0
+            background_counts.get(term) orelse (if (ctx.statement_background) return error.InvalidAggregation else 0)
         else blk: {
             var whole_bg_count: i64 = if (distributed_stats) |stats|
                 @intCast(stats.termDocFreq(term) orelse 0)
@@ -16411,18 +16476,7 @@ fn civilFromDays(days: i64) CivilDate {
     return .{ .year = y, .month = m, .day = d };
 }
 
-fn extractValueAtPath(root: std.json.Value, field_path: []const u8) ?std.json.Value {
-    if (root != .object and std.mem.eql(u8, field_path, "body")) return root;
-    var current = root;
-    var parts = std.mem.splitScalar(u8, field_path, '.');
-    while (parts.next()) |part| {
-        switch (current) {
-            .object => |obj| current = obj.get(part) orelse return null,
-            else => return null,
-        }
-    }
-    return current;
-}
+const extractValueAtPath = contract.extractValueAtPath;
 
 test "time series fixed buckets preserve offsets origin empty metrics and bounds" {
     const alloc = std.testing.allocator;

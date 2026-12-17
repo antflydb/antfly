@@ -51334,6 +51334,24 @@ pub const DB = struct {
 
         scope: ?doc_set.ResolvedDocFilter = null,
 
+        /// The returned bytes never borrow a pin or a per-call bitmap.
+        pub fn backgroundCounts(statement: *@This(), a: Allocator, candidates: ?[]const u8) ![]u8 {
+            try statement.validateCurrent();
+            const domain = try statement.backgroundDomain();
+            const req = statement.reader.request;
+            const encoded = if (candidates) |raw| blk: {
+                if (raw.len > 1024 * 1024) return error.QueryCandidateBudgetExceeded;
+                var inputs = try std.json.parseFromSlice(aggregations_mod.contract.BackgroundCandidates, a, raw, .{});
+                defer inputs.deinit();
+                const result = try domain.countBackground(a, inputs.value, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns });
+                defer a.free(result.frequencies);
+                break :blk try std.json.Stringify.valueAlloc(a, result, .{});
+            } else try std.json.Stringify.valueAlloc(a, domain.analysis orelse &introducer_mod.TextAnalysisConfig{}, .{});
+            errdefer a.free(encoded);
+            try statement.validateCurrent();
+            return encoded;
+        }
+
         pub fn temporalReduce(statement: *@This(), a: Allocator, shards: ?[]const u8) ![]u8 {
             statement.discardReservations();
             try statement.validateCurrent();
@@ -126557,6 +126575,35 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
         ;
         for ([_][]const u8{ "left", "right" }) |name| {
             significant.primary_text_index_name = name;
+            // Receive candidates after the foreground cut has been pinned.
+            var retained = blk: {
+                var owner_request = significant;
+                owner_request.aggregations_json = "";
+                var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+                defer fence.release();
+                break :blk try db.captureRankedStatementAtFence(a, owner_request, &fence);
+            };
+            defer retained.deinit();
+            const recipe = try retained.backgroundCounts(a, null);
+            defer a.free(recipe);
+            const parsed_recipe = try std.json.parseFromSlice(introducer_mod.TextAnalysisConfig, a, recipe, .{});
+            defer parsed_recipe.deinit();
+            const encoded_counts = try retained.backgroundCounts(a,
+                \\{"field":"body","query":{"match_all":{}},"terms":["manual","nonexistent"]}
+            );
+            defer a.free(encoded_counts);
+            const decoded_counts = try std.json.parseFromSlice(aggregations_mod.contract.BackgroundCounts, a, encoded_counts, .{});
+            defer decoded_counts.deinit();
+            try std.testing.expectEqualSlices(u32, &.{ 1, 0 }, decoded_counts.value.frequencies);
+            const bg_domain = try retained.backgroundDomain();
+            const all_counts = try bg_domain.countBackground(a, .{ .field = "body", .query = .{ .match_all = {} }, .terms = &.{ "manual", "nonexistent" } }, .{});
+            defer a.free(all_counts.frequencies);
+            try std.testing.expectEqual(3, all_counts.documents);
+            try std.testing.expectEqualSlices(u32, &.{ 1, 0 }, all_counts.frequencies);
+            const filtered_counts = try bg_domain.countBackground(a, .{ .field = "body", .query = .{ .match = .{ .field = "body", .text = "manual" } }, .terms = &.{} }, .{});
+            defer a.free(filtered_counts.frequencies);
+            try std.testing.expectEqual(1, filtered_counts.documents);
+            try std.testing.expectError(error.InvalidAggregation, bg_domain.countBackground(a, .{ .field = "body", .query = .{ .match_all = {} }, .terms = &.{ "manual", "manual" } }, .{}));
             var scoped = try db.search(a, significant);
             defer scoped.deinit();
             try std.testing.expectEqual(@as(?u64, 1), scoped.read_revision);
