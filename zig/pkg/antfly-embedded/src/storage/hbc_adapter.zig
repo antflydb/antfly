@@ -3557,11 +3557,18 @@ const ExperimentalPostingReadState = struct {
     // A patch is relative to the last immutable value, never to the
     // materialized WAL overlay. Compaction drops all intermediate deltas,
     // so it must bypass even a verified cache hit on the same root.
-    fn checkpointPatchBase(self: *ExperimentalPostingReadState, alloc: Allocator, id: u64, kind: vectorindex_posting_wal.RecordKind, compact: bool) !?CheckpointPatchBase {
-        if (!compact and self.patch_cache_bytes.load(.acquire) != 0) {
+    fn cachedCheckpointBase(self: *ExperimentalPostingReadState, id: u64, kind: vectorindex_posting_wal.RecordKind) ?CheckpointPatchBase {
+        if (self.patch_cache_bytes.load(.acquire) != 0) {
             if (self.acquireCachedPatch(experimentalPostingValueKey(id, kind), false)) |entry| {
                 return .{ .value = .{ .bytes = entry.bytes }, .pin = entry };
             }
+        }
+        return null;
+    }
+
+    fn checkpointPatchBase(self: *ExperimentalPostingReadState, alloc: Allocator, id: u64, kind: vectorindex_posting_wal.RecordKind, compact: bool) !?CheckpointPatchBase {
+        if (!compact) {
+            if (self.cachedCheckpointBase(id, kind)) |cached| return cached;
         }
         const resolved = self.resolveSegmentValueAlloc(alloc, if (compact) 1 else self.segments.len, id, kind) catch |err| switch (err) {
             error.NotFound => null,
@@ -5055,6 +5062,33 @@ const DeltaRowReferences = struct {
             !self.bits.isSet(@intCast(serial - self.first));
     }
 
+    // A single replay window may rewrite a leaf several times. Only the
+    // last manifest can become visible. Mark direct runs AND shared origins
+    // from the final encoded records before constructing either WAL or view.
+    fn planCapture(alloc: Allocator, first: posting_rows.Allocation, values: *const ExperimentalPostingCapturedValues) !?@This() {
+        const cursor_blob = (values.get(experimentalPostingValueKey(0, .row_chunk)) orelse return null) orelse return null;
+        const cursor = try posting_rows.Allocation.decode(cursor_blob.bytes());
+        if (cursor.incarnation != first.incarnation or first.serial == 0 or first.serial > cursor.serial) return null;
+        var refs = init(alloc, cursor.incarnation, first.serial - 1, cursor.serial) orelse return null;
+        errdefer refs.bits.deinit(alloc);
+        var it = values.iterator();
+        while (it.next()) |entry| {
+            const blob = entry.value_ptr.* orelse continue;
+            const bytes = blob.bytes();
+            switch (try experimentalPostingValueKeyKind(entry.key_ptr.*)) {
+                .quantized_checkpoint => if (posting_rows.isManifest(bytes)) {
+                    try posting_rows.ManifestStats.visitReferences(bytes, &refs);
+                },
+                .row_chunk => if (posting_rows.Redirect.isRedirect(bytes)) {
+                    refs.bits.deinit(alloc);
+                    return null;
+                },
+                else => {},
+            }
+        }
+        return refs;
+    }
+
     fn plan(alloc: Allocator, root: *ExperimentalPostingReadState, latest: *const ExperimentalPostingLatestValues, scan: *PostingCheckpointScan) !?@This() {
         const cursor_key = experimentalPostingValueKey(0, .row_chunk);
         const encoded = (latest.get(cursor_key) orelse return null) orelse return null;
@@ -6355,6 +6389,9 @@ pub const HBCIndex = struct {
     // owns for the checkpoint step.
     experimental_posting_maintenance_capture_active: bool = false,
     experimental_posting_captured_values: ExperimentalPostingCapturedValues = .empty,
+    // First private allocation in this capture. No earlier published
+    // manifest can refer to a serial allocated at or after this boundary.
+    first_captured_row: ?posting_rows.Allocation = null,
     experimental_posting_captured_rows: std.AutoHashMapUnmanaged(u64, *NativePostingRows) = .empty,
     experimental_posting_commit_workspace: PostingCommitWorkspace = .{},
     experimental_exact_vector_capture_enabled: bool = false,
@@ -10454,6 +10491,7 @@ pub const HBCIndex = struct {
         var values = self.experimental_posting_captured_values.valueIterator();
         while (values.next()) |value| if (value.*) |blob| blob.release();
         self.experimental_posting_captured_values.clearRetainingCapacity();
+        self.first_captured_row = null;
     }
 
     fn clearExperimentalExactVectorMutations(self: *HBCIndex) void {
@@ -12221,6 +12259,13 @@ pub const HBCIndex = struct {
         try commit_workspace.owned_patches.ensureTotalCapacity(self.alloc, touched_keys.len);
         self.observeApplyWorkspaceBytes();
 
+        var skipped_row_payload: u64 = 0;
+        var private_refs = if (self.first_captured_row != null and
+            self.resource_manager != null and self.resource_manager.?.dense_trim_row_wal)
+            try DeltaRowReferences.planCapture(self.alloc, self.first_captured_row.?, &self.experimental_posting_captured_values)
+        else
+            null;
+        defer if (private_refs) |*plan| plan.bits.deinit(self.alloc);
         var changed_count: usize = 0;
         for (touched_keys) |key| {
             const posting_id = experimentalPostingValueKeyId(key);
@@ -12229,6 +12274,19 @@ pub const HBCIndex = struct {
                 return error.MissingExperimentalPostingCaptureValue;
             if (current) |blob| {
                 const value = blob.bytes();
+                // Never prune the cursor, a previous generation's chunks,
+                // or unrecognized frames. The omitted keys are also absent
+                // from the overlay published after the durable append.
+                if (kind == .row_chunk) if (private_refs) |*plan| {
+                    if (plan.unused(posting_id)) {
+                        if (try posting_rows.dataOwner(value, plan.incarnation, posting_id)) |leaf| {
+                            if (self.experimental_posting_captured_values.contains(experimentalPostingValueKey(leaf, .quantized_checkpoint))) {
+                                skipped_row_payload += value.len;
+                                continue;
+                            }
+                        }
+                    }
+                };
                 var emitted_patch = false;
                 if (experimentalPostingKindBenefitsFromPatch(kind) and !posting_rows.isManifest(value)) {
                     var previous = try if (delta_base_generation) |generation|
@@ -12338,6 +12396,9 @@ pub const HBCIndex = struct {
         if (source_commit and touched_keys.len != 0)
             self.row_checkpoint_schedule.last_commit.store(nowNs(), .release);
         if (trace_capture) publication_finished = nowNs();
+        if (skipped_row_payload > 0) {
+            std.log.info("dense posting WAL omitted superseded rows sequence={} payload_bytes={}", .{ covered_source_sequence, skipped_row_payload });
+        }
         const posting_store = &self.experimental_posting_write_store.?;
         const append_stats: PostingWalAppendStats = .{
             .batch_id = batch_id,
@@ -13351,6 +13412,12 @@ pub const HBCIndex = struct {
     ) !ExperimentalPostingCheckpointBuildResult {
         var scan: PostingCheckpointScan = .{ .manager = foreground_manager, .pacing = pacing };
         const filter_anchors = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CHECKPOINT_ANCHOR_FILTER");
+        // Isolate the disk cost of computing optional byte patches. A WAL
+        // replacement is already complete. On a miss the ordinary full-value
+        // writer below can emit it without decoding older segments. Compaction
+        // must resolve inherited patch chains against the retained base.
+        const resident_only = builtin.is_test and !compact_deltas and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_RESIDENT_PATCH");
         var latest: ExperimentalPostingLatestValues = .empty;
         defer latest.deinit(alloc);
         var deferred_patches: ExperimentalPostingDeferredPatches = .empty;
@@ -13495,7 +13562,10 @@ pub const HBCIndex = struct {
                 var emitted_patch = false;
                 if (if (posting_rows.isManifest(value_bytes)) null else experimentalPostingSegmentPatchKind(record_kind)) |patch_kind| {
                     const lookup_start = nowNs();
-                    var base_value = try root.checkpointPatchBase(alloc, id, record_kind, compact_deltas);
+                    var base_value = if (resident_only)
+                        root.cachedCheckpointBase(id, record_kind)
+                    else
+                        try root.checkpointPatchBase(alloc, id, record_kind, compact_deltas);
                     patch_stats.attempts += 1;
                     if (record_kind == .base) {
                         patch_stats.node_lookup_ns +|= elapsedSince(lookup_start);
@@ -19072,6 +19142,7 @@ pub const HBCIndex = struct {
         if (cursor.serial >= std.math.maxInt(u63)) return error.PostingRowIdentityExhausted;
         cursor.serial += 1;
         try self.captureNativeRowValue(0, .row_chunk, &cursor.encode());
+        if (self.first_captured_row == null) self.first_captured_row = cursor;
         return cursor;
     }
 
@@ -27830,6 +27901,7 @@ test "checkpoint patch base pins only immutable values and bypasses newer deltas
             try std.testing.expectEqualSlices(u8, &updated, cached.value.bytes);
         }
         try std.testing.expectEqual(@as(u64, 0), state.patch_cache_accounting.current());
+        try std.testing.expect(state.cachedCheckpointBase(41, kind) == null);
         var fallback = (try state.checkpointPatchBase(alloc, 41, kind, false)).?;
         defer fallback.deinit(alloc);
         try std.testing.expectEqualSlices(u8, &updated, fallback.value.bytes);
@@ -34672,6 +34744,10 @@ test "native posting row debt is revision scoped oldest first and bounded" {
 }
 
 test "native posting row integration survives mutation checkpoint and reopen" {
+    for ([_]bool{ false, true }) |trim| try exerciseNativePostingRowLifecycle(trim);
+}
+
+fn exerciseNativePostingRowLifecycle(trim: bool) !void {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
     const alloc = allocator_state.allocator();
@@ -34681,6 +34757,7 @@ test "native posting row integration survives mutation checkpoint and reopen" {
     defer manager.deinit(alloc);
     manager.dense_inherit_delta_scans = true;
     manager.dense_trim_row_delta = true;
+    manager.dense_trim_row_wal = trim;
     manager.dense_idle_row_gc = true;
     manager.dense_posting_row_deltas = true;
     const Fixture = struct {
@@ -34881,8 +34958,15 @@ test "native posting row integration survives mutation checkpoint and reopen" {
                 const smaller = try candidate.build();
                 defer alloc.free(smaller);
                 try std.testing.expectEqual(0, before.trimmed_row_bytes);
-                try std.testing.expect(after.trimmed_row_bytes > 0);
-                try std.testing.expect(smaller.len + after.trimmed_row_bytes < original.len);
+                if (trim) {
+                    // The same obsolete frames were discarded in the private
+                    // capture, so even the untrimmed segment omits them.
+                    try std.testing.expectEqual(0, after.trimmed_row_bytes);
+                    try std.testing.expectEqualSlices(u8, original, smaller);
+                } else {
+                    try std.testing.expect(after.trimmed_row_bytes > 0);
+                    try std.testing.expect(smaller.len + after.trimmed_row_bytes < original.len);
+                }
                 try std.testing.expectEqual(before.source_value_count, after.source_value_count);
                 if (platform.env.getenvBool("ANTFLY_BENCH_BATCH_PROFILE"))
                     std.debug.print("row_delta_trim metric={s} original={} encoded={} removed_payload={}\n", .{ @tagName(metric), original.len, smaller.len, after.trimmed_row_bytes });
@@ -39731,9 +39815,9 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             const gen = idx.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoGeneration;
             defer gen.release();
             const patches = result.patch_stats;
-            std.debug.print("checkpoint_layout layout={s} through={} broad={} wal={} written={} build_ns={} publish_ns={} readers_ns={} append_ns={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} scan_ns={} manifests={}\n", .{
-                @tagName(layout),       through,                     broad,             wal,                          result.segment_len,               prepared - started, installed - prepared, readers, append,
-                patches.node_lookup_ns, patches.quantized_lookup_ns, patches.encode_ns, result.scan_build.rebuild_ns, gen.root.?.row_manifests.count(),
+            std.debug.print("checkpoint_layout layout={s} through={} broad={} wal={} written={} build_ns={} publish_ns={} readers_ns={} append_ns={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} scan_ns={} manifests={} patch_attempts={} patch_hits={} patches={} patch_savings={}\n", .{
+                @tagName(layout),       through,                     broad,             wal,                          result.segment_len,               prepared - started, installed - prepared, readers,            append,
+                patches.node_lookup_ns, patches.quantized_lookup_ns, patches.encode_ns, result.scan_build.rebuild_ns, gen.root.?.row_manifests.count(), patches.attempts,   patches.hits,         result.patch_count, result.patched_value_bytes - result.encoded_patch_bytes,
             });
         }
     };

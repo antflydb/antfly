@@ -291,7 +291,11 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const data = if (platform.env.getenv("ANTFLY_SEGMENT_FIXTURE")) |path| try Data.load(alloc, path) else try Data.synthetic(alloc);
     defer data.deinit(alloc);
     const rows = data.rows;
-    if (rows % 8 != 0) return error.UnequalCheckpoints;
+    // The default keeps historical runs comparable. A larger common
+    // prefix models a small suffix against a mature index.
+    const base = if (platform.env.getenv("ANTFLY_CHECKPOINT_PREFIX")) |value| try std.fmt.parseInt(usize, value, 10) else rows / 2;
+    if (base < k or base >= rows or (rows - base) % 4 != 0) return error.UnequalCheckpoints;
+    const step = (rows - base) / 4;
     const items = try alloc.alloc(hbc.BatchInsertItem, rows);
     defer alloc.free(items);
     for (items, 0..) |*item, i| {
@@ -308,6 +312,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         defer resources.deinit(alloc);
         resources.dense_posting_row_deltas = false;
         resources.dense_trim_row_delta = false;
+        resources.dense_trim_row_wal = false;
         var dir = try Directory.init("checkpoint-layout");
         defer dir.cleanup();
         var source = Source{ .items = items[0..0], .first_id = 1 };
@@ -326,8 +331,11 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                 if (round == 1 and layout == .rows) {
                     resources.dense_posting_row_deltas = true;
                     resources.dense_trim_row_delta = true;
+                    resources.dense_trim_row_wal = platform.env.getenvBool("ANTFLY_EXPERIMENT_TRIM_ROW_WAL");
                 }
-                const through = rows / 2 + round * (rows / 8);
+                const prior = offset;
+                const through = base + round * step;
+                const before = source.lookups.load(.monotonic);
                 const start = now();
                 try idx.beginExperimentalPostingMutationCapture();
                 while (offset < through) {
@@ -337,15 +345,20 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                     offset = end;
                 }
                 try idx.persistExperimentalPostingSidecarAtAppliedSequence(through, .{});
-                std.debug.print("checkpoint_apply arm={s} through={} ns={}\n", .{ @tagName(layout), through, now() - start });
+                const elapsed = now() - start;
+                const lookups = source.lookups.load(.monotonic) - before;
+                const frontier = idx.postingFrontier() orelse return error.NoFrontier;
+                if (frontier.durable < through or frontier.applied != through or frontier.searchable != through) return error.UnsearchableSuffix;
+                if (round > 0 and frontier.consolidated != prior) return error.UnexpectedConsolidation;
+                std.debug.print("checkpoint_apply arm={s} through={} ns={} inserted={} external_fetches={} searchable={?} consolidated={?}\n", .{ @tagName(layout), through, elapsed, through - prior, lookups, frontier.searchable, frontier.consolidated });
                 if (idx.stats().active_count != through) return error.IncompleteSegment;
                 for (0..count) |q| {
-                    const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(&idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5);
+                    const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(&idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5, k);
                     if (arm == 0) reference[round][q] = hits else try std.testing.expectEqualSlices(u64, &reference[round][q], &hits);
                 }
                 try Driver.publish(&idx, if (round == 0) .full else layout, through);
                 for (0..count) |q| {
-                    const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(&idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5);
+                    const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(&idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5, k);
                     try std.testing.expectEqualSlices(u64, &reference[round][q], &hits);
                 }
             }
@@ -359,7 +372,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         try reopened.activateExperimentalPostingReads(rows);
         if (reopened.stats().active_count != rows) return error.IncompleteReopen;
         for (0..count) |q| {
-            const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(&reopened)), data.queries[q * data.dims ..][0..data.dims], rows, 0.5);
+            const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(&reopened)), data.queries[q * data.dims ..][0..data.dims], rows, 0.5, k);
             try std.testing.expectEqualSlices(u64, &reference[4][q], &hits);
         }
     }
