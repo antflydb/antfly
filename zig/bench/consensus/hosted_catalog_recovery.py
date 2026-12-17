@@ -4472,9 +4472,14 @@ def exhaust_scratch_volume(home, *, reserve=0):
 def restore_scratch_volume_space(filler):
     # A filesystem observer may hold the file open after unlink. Truncate it
     # first so live WAL recovery can see the freed space immediately.
-    with filler.open("r+b") as out:
-        out.truncate()
-        os.fsync(out.fileno())
+    try:
+        with filler.open("r+b") as out:
+            out.truncate()
+            os.fsync(out.fileno())
+    except OSError as err:
+        # APFS can need a free metadata block even to shrink a file.
+        if err.errno != errno.ENOSPC:
+            raise
     filler.unlink()
 
 
@@ -4695,22 +4700,31 @@ def assert_initial_placement(
         assert [json.loads(line) for line in body.splitlines()] == [
             {"_id": "first", "count": count}
         ], body
+        # The workload acknowledges the row at write durability. The
+        # restarted query owner can still be catching up its full-text index.
         deadline = time.monotonic() + 8
         while True:
-            status, body = json_request(query_node + query_path, "POST", query)
-            if not (
-                status == 503
-                and b'"code":"storage_read_temporarily_unavailable"' in body
-                and time.monotonic() < deadline
-            ):
-                break
-            time.sleep(0.1)
-        assert status == 200, (status, body)
-        result = json.loads(body)["responses"][0]
-        assert result["status"] == 200, result
-        hits = result["hits"]["hits"]
-        assert [hit["_id"] for hit in hits] == ["first"], result
-        assert hits[0]["_source"]["count"] == count, result
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, (status, body[:500])
+            status, body = json_request(
+                query_node + query_path, "POST", query, timeout=remaining
+            )
+            if status == 200:
+                result = json.loads(body)["responses"][0]
+                assert result["status"] == 200, result
+                hits = result["hits"]["hits"]
+                if hits:
+                    assert [hit["_id"] for hit in hits] == ["first"], result
+                    observed = hits[0]["_source"]["count"]
+                    assert observed <= count, result
+                    if observed == count:
+                        return
+            else:
+                assert (
+                    status == 503
+                    and b'"code":"storage_read_temporarily_unavailable"' in body
+                ), (status, body)
+            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
 
     def assert_public_schema_update(api_url):
         status, body = request(cluster, node, "POST", admin_route, {})
