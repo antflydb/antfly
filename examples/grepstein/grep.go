@@ -30,7 +30,7 @@ func grepCmd(args []string) error {
 	suffix := f.String("pipeline", "", "Versioned artifacts and physical indexes")
 	state := f.String("state", "./grepstein-corpus", "Prepared/published state")
 	endpoint := f.String("url", DefaultAntflyURL, "Antfly API")
-	table := f.String("table", "grepstein_corpus", "Native artifact table")
+	table := f.String("table", "", "Required with --pipeline. Native artifact table")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -45,7 +45,7 @@ func grepCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	pipeline, err := selectPipeline(*suffix)
+	pipeline, err := pipelineForTable(*endpoint, table, *suffix)
 	if err != nil {
 		return err
 	}

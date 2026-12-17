@@ -22,12 +22,10 @@ import (
 	"flag"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"time"
 )
 
@@ -51,7 +49,7 @@ func selectPipeline(suffix string) (corpusPipeline, error) {
 func migrateCmd(args []string) error {
 	f := flag.NewFlagSet("migrate", flag.ContinueOnError)
 	endpoint := f.String("url", DefaultAntflyURL, "Antfly API root")
-	table := f.String("table", "grepstein_corpus", "Existing corpus table")
+	table := f.String("table", "", "Required PDF table from the serving collection")
 	suffix := f.String("pipeline", "", "Required physical pipeline suffix")
 	action := f.String("action", "plan", "plan, stage, start, advance, status, cancel, attach, promote or restore")
 	state := f.String("state", "./grepstein-corpus", "Sealed publication for coverage checks")
@@ -73,6 +71,19 @@ func migrateCmd(args []string) error {
 	if f.NArg() != 0 || *suffix == "" || *table == "" {
 		return fmt.Errorf("provide --pipeline and --table without positional arguments")
 	}
+	target, err := pipelineTarget(*endpoint, *table)
+	if err != nil {
+		return err
+	}
+	if !validExplorerIndex(*alias) || *alias == corpusTextIndex {
+		return fmt.Errorf("invalid serving alias")
+	}
+	if target.TextIndex != "" && target.TextIndex != corpusTextIndex && target.TextIndex != *alias {
+		return fmt.Errorf("configured PDF text index %q differs from alias %q", target.TextIndex, *alias)
+	}
+	if *action == "promote" && os.Getenv("GREPSTEIN_COLLECTIONS") != "" && target.TextIndex != *alias {
+		return fmt.Errorf("configure PDF text_index %q before promoting", *alias)
+	}
 	p, err := selectPipeline(*suffix)
 	if err != nil {
 		return err
@@ -86,7 +97,7 @@ func migrateCmd(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	client := &http.Client{Timeout: 5 * time.Minute}
-	base := strings.TrimRight(*endpoint, "/") + "/tables/" + url.PathEscape(*table)
+	base := target.tableURL
 	request := func(method, path string, body any) (json.RawMessage, error) {
 		return corpusRequestWithContext(ctx, client, method, base+path, body)
 	}
@@ -160,7 +171,7 @@ func migrateCmd(args []string) error {
 		if restore && p != originalPipeline {
 			return fmt.Errorf("restore is reserved for the original v1 index")
 		}
-		if *action != "attach" && (*key == "" || len(*key) > 256 || !regexp.MustCompile(`^[a-zA-Z0-9_-]+$`).MatchString(*alias)) {
+		if *action != "attach" && (*key == "" || len(*key) > 256) {
 			return fmt.Errorf("alias change needs --alias and --idempotency-key")
 		}
 		var q extractionQualification
@@ -277,4 +288,34 @@ func migrateCmd(args []string) error {
 type pipelineArtifact struct {
 	Name, Kind string
 	Source     string `json:"source_artifact_name"`
+}
+
+// Versioned PDF workflows must never fall back to a historical table name.
+func pipelineTarget(endpoint, table string) (explorerCollection, error) {
+	cs, err := parseExplorerCollections(endpoint, table, os.Getenv("GREPSTEIN_COLLECTIONS"))
+	if err != nil {
+		return explorerCollection{}, err
+	}
+	for _, c := range cs {
+		if c.Table == table && c.Profile == "pdf" {
+			return c, nil
+		}
+	}
+	return explorerCollection{}, fmt.Errorf("table %q is not a configured PDF collection", table)
+}
+
+func pipelineForTable(endpoint string, table *string, suffix string) (corpusPipeline, error) {
+	if suffix == "" {
+		if *table == "" {
+			*table = "grepstein_corpus"
+		}
+	} else {
+		if *table == "" {
+			return corpusPipeline{}, fmt.Errorf("--pipeline requires an explicit --table")
+		}
+		if _, err := pipelineTarget(endpoint, *table); err != nil {
+			return corpusPipeline{}, err
+		}
+	}
+	return selectPipeline(suffix)
 }

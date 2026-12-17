@@ -27,6 +27,7 @@ import (
 )
 
 func TestMigrationStagingAndAdmission(t *testing.T) {
+	t.Setenv("GREPSTEIN_COLLECTIONS", "")
 	state := t.TempDir()
 	reader := filepath.Join(state, "reader.json")
 	rev := "@" + strings.Repeat("a", 40)
@@ -81,7 +82,7 @@ func TestMigrationStagingAndAdmission(t *testing.T) {
 	}))
 	defer server.Close()
 	run := func(a ...string) error {
-		return migrateCmd(append([]string{"--url", server.URL, "--pipeline", "v2"}, a...))
+		return migrateCmd(append([]string{"--url", server.URL, "--table", "grepstein_corpus", "--pipeline", "v2"}, a...))
 	}
 	if err := run(); err != nil {
 		t.Fatal(err)
@@ -108,6 +109,7 @@ func TestMigrationStagingAndAdmission(t *testing.T) {
 }
 
 func TestMigrationCutover(t *testing.T) {
+	t.Setenv("GREPSTEIN_COLLECTIONS", "")
 	state := t.TempDir()
 	hash := strings.Repeat("a", 64)
 	doc := map[string]any{"url": "gs://originals/objects/sha256/" + hash + ".pdf?generation=123", "version": hash + ":123", "metadata": map[string]any{"page_start": 1, "page_end": 1}}
@@ -187,7 +189,7 @@ func TestMigrationCutover(t *testing.T) {
 			if problem == "attach" {
 				action = "attach"
 			}
-			err := migrateCmd([]string{"--url", server.URL, "--state", state, "--pipeline", pipeline, "--action", action, "--expected-index", expected, "--idempotency-key", "request"})
+			err := migrateCmd([]string{"--url", server.URL, "--table", "grepstein_corpus", "--state", state, "--pipeline", pipeline, "--action", action, "--expected-index", expected, "--idempotency-key", "request"})
 			if (err == nil) != (problem == "ok" || problem == "attach" || problem == "restore") {
 				t.Fatal(problem, err)
 			}
@@ -198,5 +200,38 @@ func TestMigrationCutover(t *testing.T) {
 	}
 	if writes.Load() != 2 {
 		t.Fatal(writes.Load())
+	}
+}
+
+func TestMigrationRequiresExplicitPDFBinding(t *testing.T) {
+	t.Setenv("GREPSTEIN_COLLECTIONS", strings.Replace(testExplorerCollections, `"profile":"pdf"`, `"profile":"pdf","text_index":"document_search"`, 1))
+	for _, args := range [][]string{nil, {"--table", "grepstein_corpus"}, {"--table", "audio_table"}, {"--table", "pdf_table", "--alias", "another"}} {
+		if migrateCmd(append([]string{"--pipeline", "v2"}, args...)) == nil {
+			t.Errorf("accepted %v", args)
+		}
+	}
+	if err := migrateCmd([]string{"--pipeline", "v2", "--table", "pdf_table"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVersionedTableSelection(t *testing.T) {
+	t.Setenv("GREPSTEIN_COLLECTIONS", testExplorerCollections)
+	var table string
+	if _, err := pipelineForTable(DefaultAntflyURL, &table, "v2"); err == nil {
+		t.Fatal("implicit migration table")
+	}
+	if _, err := pipelineForTable(DefaultAntflyURL, &table, ""); err != nil || table != "grepstein_corpus" {
+		t.Fatal("legacy default", table, err)
+	}
+	if _, err := pipelineForTable(DefaultAntflyURL, &table, "v2"); err == nil {
+		t.Fatal("unconfigured table")
+	}
+	table = "pdf_table"
+	if _, err := pipelineForTable(DefaultAntflyURL, &table, "v2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateCmd([]string{"--action", "promote", "--pipeline", "v2", "--table", table, "--idempotency-key", "switch"}); err == nil || !strings.Contains(err.Error(), "configure PDF text_index") {
+		t.Fatal("promoted unused alias", err)
 	}
 }

@@ -80,9 +80,10 @@ func explorerHandler(tableURL string, client *http.Client) http.Handler {
 	return explorerHandlerWithStorage(tableURL, client, os.Getenv("GREPSTEIN_BUCKET"), gcsReadClient)
 }
 func explorerHandlerWithStorage(tableURL string, client *http.Client, bucket string, storageClient func(context.Context) (*http.Client, error)) http.Handler {
-	return boundExplorerRequests(explorerCollectionHandler(tableURL, "pdf", client, bucket, storageClient), 4)
+	return boundExplorerRequests(explorerCollection{tableURL: tableURL, Profile: "pdf"}.handler(client, bucket, storageClient), 4)
 }
-func explorerCollectionHandler(tableURL, profile string, client *http.Client, bucket string, storageClient func(context.Context) (*http.Client, error)) http.Handler {
+func (c explorerCollection) handler(client *http.Client, bucket string, storageClient func(context.Context) (*http.Client, error)) http.Handler {
+	tableURL, profile := c.tableURL, c.Profile
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
@@ -106,7 +107,7 @@ func explorerCollectionHandler(tableURL, profile string, client *http.Client, bu
 			http.Error(w, "Enter a query of at most 2048 bytes", 400)
 			return
 		}
-		payload, err := explorerProfileQuery(q, mode, profile)
+		payload, err := c.query(q, mode)
 		if err != nil {
 			http.Error(w, err.Error(), 400)
 			return
@@ -261,13 +262,18 @@ func writeExplorerSearchError(w http.ResponseWriter, err error) {
 }
 
 func explorerQuery(q, mode string) (map[string]any, error) {
-	return explorerProfileQuery(q, mode, "pdf")
+	return explorerCollection{Profile: "pdf"}.query(q, mode)
 }
-func explorerProfileQuery(q, mode, profile string) (map[string]any, error) {
+func (c explorerCollection) query(q, mode string) (map[string]any, error) {
+	profile := c.Profile
 	payload := map[string]any{"limit": 20, "fields": []string{"title", "original_url", "metadata"}}
 	switch mode {
 	case "", "text":
-		payload["full_text_index"] = envDefault("GREPSTEIN_TEXT_INDEX", corpusTextIndex)
+		index := c.TextIndex
+		if index == "" {
+			index = corpusTextIndex
+		}
+		payload["full_text_index"] = index
 		payload["full_text_search"] = map[string]any{"match": q, "field": "text"}
 	case "semantic":
 		payload["semantic_search"] = q

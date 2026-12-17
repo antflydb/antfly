@@ -59,11 +59,11 @@ func corpusGraphCmd(args []string) error {
 	suffix := flags.String("pipeline", "", "Versioned extraction producer for graph materialization")
 	state := flags.String("state", "./grepstein-corpus", "Prepared corpus state directory")
 	endpoint := flags.String("url", DefaultAntflyURL, "Antfly API URL")
-	table := flags.String("table", "grepstein_corpus", "Corpus table created with corpus load --graph")
+	table := flags.String("table", "", "Required with --pipeline. Corpus table created with corpus load --graph")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	pipeline, err := selectPipeline(*suffix)
+	pipeline, err := pipelineForTable(*endpoint, table, *suffix)
 	if err != nil {
 		return err
 	}

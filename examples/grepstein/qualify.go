@@ -119,7 +119,7 @@ func qualifyCmd(args []string) error {
 	f := flag.NewFlagSet("qualify", flag.ContinueOnError)
 	state := f.String("state", "./grepstein-corpus", "Published corpus state")
 	endpoint := f.String("url", DefaultAntflyURL, "Antfly API")
-	table := f.String("table", "grepstein_corpus", "Corpus table")
+	table := f.String("table", "", "Required with --pipeline. Corpus table")
 	suffix := f.String("pipeline", "", "Candidate suffix, e.g. v2 (empty selects the original pipeline)")
 	output := f.String("output", "", "Save the extraction qualification receipt, including failures")
 	concurrency := f.Int("concurrency", 4, "Maximum concurrent document verification requests (1-32)")
@@ -136,7 +136,7 @@ func qualifyCmd(args []string) error {
 		return err
 	}
 	defer unlock()
-	pipeline, err := selectPipeline(*suffix)
+	pipeline, err := pipelineForTable(*endpoint, table, *suffix)
 	if err != nil {
 		return err
 	}
