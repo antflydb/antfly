@@ -94,12 +94,12 @@ pub const Family = enum {
         return switch (self) {
             .fk_generation => .{ .signature = "antfly/fk-generation-native-receipt/signature/v1", .accepted = "antfly/fk-generation-native-receipt/accepted/v1", .policy = .fk_generation },
             .index_owner => .{ .signature = "antfly/index-build-owner-receipt/v2", .accepted = "antfly/index-owner-accepted-root/v1", .policy = .index_publication },
-            .logical_capture_abort_fence => .{ .signature = "antfly/logical-capture-abort-fence/signature/v1\x00", .accepted = "antfly/logical-capture-abort-fence/accepted/v1\x00", .policy = null },
-            .logical_capture_capacity => .{ .signature = "antfly/logical-capture-capacity/signature/v1\x00", .accepted = "antfly/logical-capture-capacity/accepted/v1\x00", .policy = null },
-            .logical_capture_observation => .{ .signature = "antfly/logical-capture-observation/signature/v1\x00", .accepted = "antfly/logical-capture-observation/accepted/v1\x00", .policy = null },
-            .logical_capture_outbox => .{ .signature = "antfly/logical-capture-outbox/signature/v1\x00", .accepted = "antfly/logical-capture-outbox/accepted/v1\x00", .policy = null },
-            .logical_capture_owner => .{ .signature = "antfly/logical-capture-owner/signature/v1\x00", .accepted = "antfly/logical-capture-owner/accepted/v1\x00", .policy = null },
-            .logical_capture_terminal => .{ .signature = "antfly/logical-capture-terminal/signature/v1\x00", .accepted = "antfly/logical-capture-terminal/accepted/v1\x00", .policy = null },
+            .logical_capture_abort_fence => .{ .signature = "antfly/logical-capture-abort-fence/signature/v1\x00", .accepted = "antfly/logical-capture-abort-fence/accepted/v1\x00", .policy = .logical_capture },
+            .logical_capture_capacity => .{ .signature = "antfly/logical-capture-capacity/signature/v1\x00", .accepted = "antfly/logical-capture-capacity/accepted/v1\x00", .policy = .logical_capture },
+            .logical_capture_observation => .{ .signature = "antfly/logical-capture-observation/signature/v1\x00", .accepted = "antfly/logical-capture-observation/accepted/v1\x00", .policy = .logical_capture },
+            .logical_capture_outbox => .{ .signature = "antfly/logical-capture-outbox/signature/v1\x00", .accepted = "antfly/logical-capture-outbox/accepted/v1\x00", .policy = .logical_capture },
+            .logical_capture_owner => .{ .signature = "antfly/logical-capture-owner/signature/v1\x00", .accepted = "antfly/logical-capture-owner/accepted/v1\x00", .policy = .logical_capture },
+            .logical_capture_terminal => .{ .signature = "antfly/logical-capture-terminal/signature/v1\x00", .accepted = "antfly/logical-capture-terminal/accepted/v1\x00", .policy = .logical_capture },
             .logical_collection => .{ .signature = "antfly/logical-collection/signature/v1\x00", .accepted = "antfly/logical-collection/accepted/v1\x00", .policy = .logical_collection },
             .managed_file => .{ .signature = "antfly/managed-table/store-install/v1", .accepted = "antfly/managed-table/accepted-install/v1", .policy = .managed_file },
             .native_restore => .{ .signature = "antfly/native-restore-acceptance/signature/v1", .accepted = "antfly/native-restore-acceptance/accepted/v1", .policy = .native_restore },
@@ -125,12 +125,6 @@ comptime {
         // policy. Adding a family must select a coordinated decoder floor.
         if (pair.policy != null and pair.group_floor != null) @compileError("ambiguous proof policy");
         if (pair.policy == null and pair.group_floor == null) switch (family) {
-            .logical_capture_abort_fence,
-            .logical_capture_capacity,
-            .logical_capture_observation,
-            .logical_capture_outbox,
-            .logical_capture_owner,
-            .logical_capture_terminal,
             .schema_bootstrap,
             .schema_native,
             .schema_preparation,

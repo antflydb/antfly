@@ -3868,7 +3868,14 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         @import("hybrid_proof.zig").Policy.logical_collection.version()
     else
         0;
-    const envelope_version = @max(index_proof_version, audience_version, receipt_version, fk_proof_version, native_child_version, collection_version);
+    const capture_version: u16 = switch (command) {
+        .apply_system_catalog, .apply_sql_prepared_transaction => |bytes| if (wire.requiresLogicalCaptureMldsa87(bytes))
+            @import("hybrid_proof.zig").Policy.logical_capture.version()
+        else
+            0,
+        else => 0,
+    };
+    const envelope_version = @max(index_proof_version, audience_version, receipt_version, fk_proof_version, native_child_version, collection_version, capture_version);
     if (command == .apply_restore_staging and wire.requiresRestoreReservationOutcome(command.apply_restore_staging)) {
         // Marker detection is conservative on malformed JSON. Do not treat a
         // parse failure as a valid reservation-only capability floor.
@@ -4950,6 +4957,19 @@ test "logical collection admission preserves the historical decoder and gates co
     }) |encoded| {
         try std.testing.expectEqual(metadata_topology_protocol.logical_collection_pq_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog = encoded }));
     }
+    const classical =
+        \\{"sql_publication_advance":{"note":"logical_capture_mldsa87"}}
+    ;
+    try std.testing.expectEqual(metadata_topology_protocol.sql_publication_capture_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog = classical }));
+    const capture_floor = @import("hybrid_proof.zig").Policy.logical_capture.version();
+    const observation =
+        \\{"sql_publication_advance":{"action":{"bind":[{"logical_capture_mldsa87":"proof"}]}}}
+    ;
+    const prepared =
+        \\{"operation":{"advance":{"action":{"publication_vote":{"logical_capture_mldsa\u00387":null}}}}}
+    ;
+    try std.testing.expectEqual(capture_floor, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog = observation }));
+    try std.testing.expectEqual(capture_floor, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_sql_prepared_transaction = prepared }));
 }
 
 test "source receipt admission preserves the historical prepared decoder and gates escaped evidence" {
@@ -6291,7 +6311,7 @@ pub fn ensureSqlCatalogCapabilityWithContext(service: anytype, context: api_oper
 pub fn ensureSqlPreparedPublicationCapabilityWithContext(service: anytype, context: api_operation.RequestContext, request: @import("../system_catalog/prepared_transactions.zig").Mutation) !u16 {
     const minimum = metadata_topology_protocol.sql_prepared_lock_handoff_version;
     const publisher = metadata_topology_protocol.sql_publication_slot_version;
-    const required = switch (request.operation) {
+    const operation_floor = switch (request.operation) {
         .replication_admit => |command| if (@import("replication_initialization_attestation.zig").hasHybridProof(command))
             GroupFloor.replication_bootstrap.version()
         else
@@ -6315,6 +6335,11 @@ pub fn ensureSqlPreparedPublicationCapabilityWithContext(service: anytype, conte
         },
         else => minimum,
     };
+    // Capture votes also travel inside replication advances.
+    const required = if (@import("../system_catalog/prepared_transactions.zig").hasHybridCaptureReceipt(request))
+        @max(operation_floor, @import("hybrid_proof.zig").Policy.logical_capture.version())
+    else
+        operation_floor;
     try ensureDurableDecoderActivation(service, context, required);
     return required;
 }

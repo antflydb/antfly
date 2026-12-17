@@ -557,7 +557,9 @@ pub const native_initial_child_version: u16 = 346;
 pub const lost_initial_child_version: u16 = 347;
 /// Enrolled Raft owners countersign logical publication collection receipts.
 pub const logical_collection_pq_version: u16 = 348;
-pub const current_version: u16 = logical_collection_pq_version;
+/// Publication installation and transaction capture share one owner roster.
+pub const logical_capture_pq_version: u16 = 349;
+pub const current_version: u16 = logical_capture_pq_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 
@@ -830,6 +832,12 @@ test "metadata table topology protocol preserves ML-DSA proof requirements acros
     value.version = logical_collection_pq_version;
     const collection = try std.json.Stringify.valueAlloc(a, value, .{});
     defer a.free(collection);
+    value.version = logical_capture_pq_version;
+    const capture = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(capture);
+    try requireRetainedProofActivation(a, collection, capture);
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, capture, collection));
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, capture, null));
     try requireRetainedProofActivation(a, before_collection, collection);
     try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, collection, before_collection));
     try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, collection, null));

@@ -1010,6 +1010,7 @@ test "store root enrollment activates the newest supported proof policy" {
         }
     };
     const versions = [_]u16{
+        protocol.logical_capture_pq_version,
         protocol.logical_collection_pq_version,
         protocol.native_initial_child_version,
         protocol.fk_generation_pq_version,
@@ -3931,7 +3932,9 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             try request.validate();
             const service = @import("../metadata/service.zig");
             try service.ensureSqlPublicationCaptureCapabilityWithContext(svc, context);
-            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_publication_capture_version);
+            const minimum = if (request.hasHybridReceipt()) ProofPolicy.logical_capture.version() else protocol.sql_publication_capture_version;
+            if (request.hasHybridReceipt()) try service.ensureDurableDecoderActivation(svc, context, minimum);
+            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, minimum);
             const command = @import("catalog_mutations.zig").publicationAdvanceCommand(request);
             const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
             defer alloc.free(bytes);

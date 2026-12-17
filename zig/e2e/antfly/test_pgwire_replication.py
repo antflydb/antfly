@@ -145,9 +145,22 @@ def test_journal_publication_requires_enrolled_root(hybrid):
                 timeout=10,
             )
             _enroll_store_root_once(requests, server.api_url, json.loads(proof))
-        admitted = sql(ddl)
-        if admitted.returncode != 0:
-            assert "ERROR:  40003:" in admitted.stderr, admitted.stderr
+        if hybrid:
+            # The catalog can create the draft without owner evidence. An
+            # enrolled owner with no signing seed must leave it unbound.
+            with _withhold_publication_signer(server.replica_root):
+                admitted = sql(ddl)
+                assert admitted.returncode != 0, admitted.stdout
+                assert "ERROR:  40003:" in admitted.stderr, admitted.stderr
+                draft = _publication_catalog_read(
+                    server.metadata_admin_url,
+                    {"sql_publication_capture_work": {"after": None}},
+                )
+                assert draft["revision"] == 0 and draft["action"]["observe"], draft
+        else:
+            admitted = sql(ddl)
+            if admitted.returncode != 0:
+                assert "ERROR:  40003:" in admitted.stderr, admitted.stderr
         if hybrid:
 
             def restart():
@@ -170,7 +183,7 @@ def test_journal_publication_requires_enrolled_root(hybrid):
 
 
 @contextmanager
-def _withhold_collection_signer(root):
+def _withhold_publication_signer(root):
     key = root / "root_signing_identity.v2.checkpoint"
     saved = key.with_suffix(".withheld")
     assert not saved.exists()
@@ -354,6 +367,25 @@ def test_encrypted_raft_journal_publication_recovery(monkeypatch):
             server.stop()
 
 
+def _publication_catalog_read(url, request):
+    body = json.dumps(request).encode()
+    response = requests.post(
+        url + "/internal/v1/system-catalog",
+        data=body,
+        headers={
+            **harness.internal_service_headers(),
+            **harness.setting_authority_header(body, "admin"),
+            "Content-Type": "application/json",
+            "X-Antfly-Raft-Mutation-Remaining-Ms": "3000",
+            "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+            "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+        },
+        timeout=5,
+    )
+    assert response.ok, response.text
+    return response.json()
+
+
 def _check_collection_signer_recovery(server, sql, url, roots, insert, restart=None):
     ready = requests.post(
         url + "/internal/v1/catalog/store-root-readiness",
@@ -361,25 +393,10 @@ def _check_collection_signer_recovery(server, sql, url, roots, insert, restart=N
         timeout=5,
     )
     ready.raise_for_status()
-    assert ready.json()["activated_version"] >= 348
+    assert ready.json()["activated_version"] >= 349
 
     def read(request):
-        body = json.dumps(request).encode()
-        response = requests.post(
-            url + "/internal/v1/system-catalog",
-            data=body,
-            headers={
-                **harness.internal_service_headers(),
-                **harness.setting_authority_header(body, "admin"),
-                "Content-Type": "application/json",
-                "X-Antfly-Raft-Mutation-Remaining-Ms": "3000",
-                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
-                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
-            },
-            timeout=5,
-        )
-        assert response.ok, response.text
-        return response.json()
+        return _publication_catalog_read(url, request)
 
     def pending():
         return read({"sql_publication_capture_work": {"collection": {"next": None}}})
@@ -406,23 +423,31 @@ def _check_collection_signer_recovery(server, sql, url, roots, insert, restart=N
     # No owner may discharge the debt with only a classical receipt.
     with ExitStack() as withheld:
         for root in roots:
-            withheld.enter_context(_withhold_collection_signer(root))
+            withheld.enter_context(_withhold_publication_signer(root))
         result = sql("ROLLBACK PREPARED 'collection_signer_recovery'")
-        assert result.returncode == 0, result.stderr
-        debt = wait_until(pending, timeout_s=20)
-        assert debt and debt["permission"]["action"] == "purge", debt
-        assert (
-            debt["permission"]["debt"]["reference"]
-            == prepared["publication_captures"][0]
-        )
+        # The abort decision is durable, but decoder 349 requires the
+        # terminal proof before metadata can hand off to collection. Never
+        # replay ROLLBACK on the indeterminate pgwire result.
+        assert result.returncode != 0 and "ERROR:  40003:" in result.stderr, result
+
+        def blocked():
+            current = record()
+            assert current and current["decision"]["status"] == "aborted", current
+            assert current["publication_captures"] == prepared["publication_captures"]
+            assert not current.get("publication_terminals")
+            assert not current.get("publication_abort_fences")
+            assert pending() is None
+            return current["phase"] == "resolved"
+
+        assert wait_until(blocked, timeout_s=20), server.debug_logs()
         if restart:
             restart()
-        assert pending() == debt
         until = time.monotonic() + 5
         while time.monotonic() < until:
-            assert pending() == debt
+            assert blocked()
             time.sleep(0.4)
-    assert wait_until(lambda: pending() is None, timeout_s=60), (
+    assert wait_until(lambda: record() is None and pending() is None, timeout_s=60), (
+        record(),
         pending(),
         server.debug_logs(),
     )

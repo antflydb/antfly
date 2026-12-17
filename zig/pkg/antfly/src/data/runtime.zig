@@ -34350,39 +34350,48 @@ pub const DataServer = struct {
         defer std.crypto.secureZero(u8, &signer.root.seed);
         try self.refreshPublicationReceiptStatus(a, group, table, context);
         var receipt = try (CaptureWorker.Proofs.CollectionReceipt{ .permission = permission, .value = value, .completed = signer.completed, .proof = signer.proof }).sign(signer.root, a);
-        // Older catalogs do not understand the signing lookup. Only send it
-        // after activation. Metadata independently enforces the minimum on
-        // every ACK, including one that crossed an activation boundary.
-        const remote = self.remote_metadata orelse return error.MissingMetadataApi;
-        const policy = CaptureWorker.Proofs.CollectionProof.hybrid_policy.?;
-        var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(context.cancellation);
-        const version = try remote.storeRootActivatedVersionWithBudget(.{
-            .deadline_ns = try RemoteMetadataSource.requestDeadlineOnClock(context, remote.awakeNs(), 5 * std.time.ns_per_s),
-            .io = remote.io,
-            .cancellation = &cancellation,
-        });
-        if (policy.active(version)) {
-            try context.ensureActive();
-            const payload = try self.status_source.systemCatalog(a, context, .{ .sql_publication_capture_work = .{ .collection = .{ .signing = .{
-                .permission = permission,
-                .identity = signer.proof.identity,
-            } } } });
-            defer a.free(payload);
-            const parsed = try std.json.parseFromSlice(?[32]u8, a, payload, .{});
-            defer parsed.deinit();
-            if (parsed.value) |expected| {
-                const runtime = try self.ensureBackendRuntime();
-                const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-                const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
-                var pq = (try signing.loadPqIdentity(a, io, self.write_source.replica_root_dir, signer.root.root_incarnation)) orelse
-                    return error.StoreRootEnrollmentChanged;
-                defer std.crypto.secureZero(u8, &pq.seed);
-                if (!std.crypto.timing_safe.eql([32]u8, expected, pq.key_id)) return error.StoreRootEnrollmentChanged;
-                try receipt.countersign(a, &pq);
-            }
-        }
-        try context.ensureActive();
+        try self.countersignPublicationReceipt(a, &receipt, context);
         return receipt;
+    }
+
+    // Negotiate once per owner receipt, never per captured row. Remote
+    // catalogs before activation may not recognize the lookup. A standalone
+    // native owner uses the in-process catalog, which checks activation in
+    // the same read as enrollment. Admission rechecks both at the CAS.
+    fn countersignPublicationReceipt(self: *DataServer, a: std.mem.Allocator, receipt: anytype, context: antfly.public_api.operation.RequestContext) !void {
+        try context.ensureActive();
+        const policy = @TypeOf(receipt.proof).hybrid_policy.?;
+        if (self.remote_metadata) |remote| {
+            var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(context.cancellation);
+            const version = try remote.storeRootActivatedVersionWithBudget(.{
+                .deadline_ns = try RemoteMetadataSource.requestDeadlineOnClock(context, remote.awakeNs(), 5 * std.time.ns_per_s),
+                .io = remote.io,
+                .cancellation = &cancellation,
+            });
+            try context.ensureActive();
+            if (!policy.active(version)) return;
+        } else if (self.data_raft != null or self.api_server_cfg.deployment_mode != .standalone) {
+            return error.MissingMetadataApi;
+        }
+        const identity = receipt.proof.identity;
+        const payload = try self.status_source.systemCatalog(a, context, .{ .sql_publication_capture_work = if (comptime @TypeOf(receipt.*) == CaptureWorker.Proofs.CollectionReceipt)
+            .{ .collection = .{ .signing = .{ .permission = receipt.permission, .identity = identity } } }
+        else
+            .{ .signing = identity } });
+        defer a.free(payload);
+        const parsed = try std.json.parseFromSlice(?[32]u8, a, payload, .{});
+        defer parsed.deinit();
+        try context.ensureActive();
+        const expected = parsed.value orelse return;
+        const runtime = try self.ensureBackendRuntime();
+        const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
+        const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+        var pq = (try signing.loadPqIdentity(a, io, self.write_source.replica_root_dir, identity.root_incarnation)) orelse
+            return error.StoreRootEnrollmentChanged;
+        defer std.crypto.secureZero(u8, &pq.seed);
+        if (!std.crypto.timing_safe.eql([32]u8, expected, pq.key_id)) return error.StoreRootEnrollmentChanged;
+        try receipt.countersign(a, &pq);
+        try context.ensureActive();
     }
 
     fn requirePublicationCollectionPermission(self: *DataServer, a: std.mem.Allocator, permission: PublicationPublisher.GcPermission, context: antfly.public_api.operation.RequestContext) !void {
@@ -34418,16 +34427,22 @@ pub const DataServer = struct {
             .observe => |input| {
                 const observation = try source.observeNativePublicationCaptureOwnerAtRoot(a, input.owner_group_id, table, input, context);
                 try self.publishNativeOwnerGroup(input.owner_group_id, table, context);
-                const signer = try self.publicationNativeCaptureProof(CaptureWorker.Proofs.ObservationProof, a, observation.root_generation, input.scope.realm.incarnation, context);
-                return .{ .observation = try (CaptureWorker.Proofs.ObservationReceipt{ .value = observation.value, .proof = signer.proof }).sign(signer.root, a) };
+                var signer = try self.publicationNativeCaptureProof(CaptureWorker.Proofs.ObservationProof, a, observation.root_generation, input.scope.realm.incarnation, context);
+                defer std.crypto.secureZero(u8, &signer.root.seed);
+                var signed = try (CaptureWorker.Proofs.ObservationReceipt{ .value = observation.value, .proof = signer.proof }).sign(signer.root, a);
+                try self.countersignPublicationReceipt(a, &signed, context);
+                return .{ .observation = signed };
             },
             .apply => |input| {
                 const owner = input.binding.owner_group_id;
                 const result = try source.applyNativePublicationCaptureControlAtRoot(a, owner, table, input, context);
                 const receipt = result.value orelse return error.LogicalCaptureReceiptPending;
                 try self.publishNativeOwnerGroup(owner, table, context);
-                const signer = try self.publicationNativeCaptureProof(CaptureWorker.Proofs.GuardProof, a, result.root_generation, input.binding.scope.realm.incarnation, context);
-                return .{ .guard = try (CaptureWorker.Proofs.GuardReceipt{ .value = receipt, .proof = signer.proof }).sign(signer.root, a) };
+                var signer = try self.publicationNativeCaptureProof(CaptureWorker.Proofs.GuardProof, a, result.root_generation, input.binding.scope.realm.incarnation, context);
+                defer std.crypto.secureZero(u8, &signer.root.seed);
+                var signed = try (CaptureWorker.Proofs.GuardReceipt{ .value = receipt, .proof = signer.proof }).sign(signer.root, a);
+                try self.countersignPublicationReceipt(a, &signed, context);
+                return .{ .guard = signed };
             },
         }
     }
@@ -34571,11 +34586,14 @@ pub const DataServer = struct {
         const observed = try source.observePublicationOutboxAtRoot(a, demand.owner_group_id, table, demand, context);
         const reference = observed.value orelse return null;
         try operation.requirePublicationCapture(a, reference);
-        const signer = try self.publicationCaptureProof(CaptureWorker.Proofs.OutboxProof, a, demand.owner_group_id, reference.namespace, observed.root_generation, demand.reference.realm.incarnation, context);
+        var signer = try self.publicationCaptureProof(CaptureWorker.Proofs.OutboxProof, a, demand.owner_group_id, reference.namespace, observed.root_generation, demand.reference.realm.incarnation, context);
+        defer std.crypto.secureZero(u8, &signer.root.seed);
         if (reference.position != .raft or signer.scope.completed_index < reference.position.raft.index or signer.scope.leader_term < reference.position.raft.term) return error.ReadUnavailable;
         try self.refreshPublicationReceiptStatus(a, demand.owner_group_id, table, context);
         try self.awaitPublicationReport(signer.scope, context);
-        return try (CaptureWorker.Proofs.OutboxReceipt{ .reference = reference, .proof = signer.proof }).sign(signer.root, a);
+        var signed = try (CaptureWorker.Proofs.OutboxReceipt{ .reference = reference, .proof = signer.proof }).sign(signer.root, a);
+        try self.countersignPublicationReceipt(a, &signed, context);
+        return signed;
     }
 
     fn signedPublicationTerminal(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, demand: CaptureWorker.Capacity.Observation, context: antfly.public_api.operation.RequestContext) !?CaptureWorker.Proofs.TerminalResult {
@@ -34594,15 +34612,21 @@ pub const DataServer = struct {
         switch (terminal) {
             .captured => |value| {
                 try operation.requirePublicationTerminal(a, value);
-                const signer = try self.publicationCaptureProof(CaptureWorker.Proofs.TerminalProof, a, demand.owner_group_id, demand.namespace, observed.root_generation, demand.reference.realm.incarnation, context);
+                var signer = try self.publicationCaptureProof(CaptureWorker.Proofs.TerminalProof, a, demand.owner_group_id, demand.namespace, observed.root_generation, demand.reference.realm.incarnation, context);
+                defer std.crypto.secureZero(u8, &signer.root.seed);
                 try self.refreshPublicationReceiptStatus(a, demand.owner_group_id, table, context);
-                return .{ .captured = try (CaptureWorker.Proofs.TerminalReceipt{ .value = value, .completed = signer.completed, .proof = signer.proof }).sign(signer.root, a) };
+                var signed = try (CaptureWorker.Proofs.TerminalReceipt{ .value = value, .completed = signer.completed, .proof = signer.proof }).sign(signer.root, a);
+                try self.countersignPublicationReceipt(a, &signed, context);
+                return .{ .captured = signed };
             },
             .absent => |value| {
                 try operation.requirePublicationAbortFence(a, value);
-                const signer = try self.publicationCaptureProof(CaptureWorker.Proofs.AbortFenceProof, a, demand.owner_group_id, demand.namespace, observed.root_generation, demand.reference.realm.incarnation, context);
+                var signer = try self.publicationCaptureProof(CaptureWorker.Proofs.AbortFenceProof, a, demand.owner_group_id, demand.namespace, observed.root_generation, demand.reference.realm.incarnation, context);
+                defer std.crypto.secureZero(u8, &signer.root.seed);
                 try self.refreshPublicationReceiptStatus(a, demand.owner_group_id, table, context);
-                return .{ .absent = try (CaptureWorker.Proofs.AbortFenceReceipt{ .value = value, .completed = signer.completed, .proof = signer.proof }).sign(signer.root, a) };
+                var signed = try (CaptureWorker.Proofs.AbortFenceReceipt{ .value = value, .completed = signer.completed, .proof = signer.proof }).sign(signer.root, a);
+                try self.countersignPublicationReceipt(a, &signed, context);
+                return .{ .absent = signed };
             },
         }
     }
@@ -34621,10 +34645,13 @@ pub const DataServer = struct {
         const source = try self.ensureKernelOwnerSource();
         const observation = try source.observePublicationCapacityAtRoot(a, demand.owner_group_id, table, request, context);
         try operation.requirePublicationCapacity(a, observation.value);
-        const signer = try self.publicationCaptureProof(CaptureWorker.Proofs.CapacityProof, a, demand.owner_group_id, observation.value.namespace, observation.root_generation, demand.reference.realm.incarnation, context);
+        var signer = try self.publicationCaptureProof(CaptureWorker.Proofs.CapacityProof, a, demand.owner_group_id, observation.value.namespace, observation.root_generation, demand.reference.realm.incarnation, context);
+        defer std.crypto.secureZero(u8, &signer.root.seed);
         try self.refreshPublicationReceiptStatus(a, demand.owner_group_id, table, context);
         try self.awaitPublicationReport(signer.scope, context);
-        return (CaptureWorker.Proofs.CapacityReceipt{ .value = observation.value, .completed = signer.completed, .proof = signer.proof }).sign(signer.root, a);
+        var signed = try (CaptureWorker.Proofs.CapacityReceipt{ .value = observation.value, .completed = signer.completed, .proof = signer.proof }).sign(signer.root, a);
+        try self.countersignPublicationReceipt(a, &signed, context);
+        return signed;
     }
 
     fn signedRaftPublicationCapture(self: *DataServer, a: std.mem.Allocator, table: []const u8, request: CaptureWorker.Capture.Request, context: antfly.public_api.operation.RequestContext) !CaptureWorker.Receipt {
@@ -34634,10 +34661,12 @@ pub const DataServer = struct {
                 try self.requirePublicationCapturePermission(a, request, context);
                 const group = input.owner_group_id;
                 const observed = try source.observePublicationCaptureOwnerAtRoot(a, group, table, input, context);
-                const signer = try self.publicationCaptureProof(CaptureWorker.Proofs.ObservationProof, a, group, input.namespace, observed.root_generation, input.scope.realm.incarnation, context);
+                var signer = try self.publicationCaptureProof(CaptureWorker.Proofs.ObservationProof, a, group, input.namespace, observed.root_generation, input.scope.realm.incarnation, context);
+                defer std.crypto.secureZero(u8, &signer.root.seed);
                 try self.refreshPublicationReceiptStatus(a, group, table, context);
-                const receipt = try (CaptureWorker.Proofs.ObservationReceipt{ .value = observed.value, .proof = signer.proof, .completed = signer.completed }).sign(signer.root, a);
+                var receipt = try (CaptureWorker.Proofs.ObservationReceipt{ .value = observed.value, .proof = signer.proof, .completed = signer.completed }).sign(signer.root, a);
                 try receipt.validate(input, a);
+                try self.countersignPublicationReceipt(a, &receipt, context);
                 return .{ .observation = receipt };
             },
             .apply => |control| {
@@ -34645,7 +34674,8 @@ pub const DataServer = struct {
                 const target = CaptureWorker.Capture.ObservationRequest.fromBinding(control.binding);
                 const group = target.owner_group_id;
                 const observed = try source.observePublicationCaptureOwnerAtRoot(a, group, table, target, context);
-                const before = try self.publicationCaptureProof(CaptureWorker.Proofs.GuardProof, a, group, target.namespace, observed.root_generation, target.scope.realm.incarnation, context);
+                var before = try self.publicationCaptureProof(CaptureWorker.Proofs.GuardProof, a, group, target.namespace, observed.root_generation, target.scope.realm.incarnation, context);
+                defer std.crypto.secureZero(u8, &before.root.seed);
                 const normalized = try context.platformDeadline();
                 const now = platform_time.monotonicNs();
                 const remaining = (normalized.deadline_ns orelse (now +| 5 * std.time.ns_per_s)) -| now;
@@ -34662,11 +34692,13 @@ pub const DataServer = struct {
                 const applied = try source.observePublicationCaptureControlAtRoot(a, group, table, control, context);
                 const value = applied.value orelse return error.LogicalCaptureReceiptPending;
                 if (applied.root_generation != observed.root_generation) return error.LogicalCaptureControlChanged;
-                const signer = try self.publicationCaptureProof(CaptureWorker.Proofs.GuardProof, a, group, target.namespace, applied.root_generation, target.scope.realm.incarnation, context);
+                var signer = try self.publicationCaptureProof(CaptureWorker.Proofs.GuardProof, a, group, target.namespace, applied.root_generation, target.scope.realm.incarnation, context);
+                defer std.crypto.secureZero(u8, &signer.root.seed);
                 if (value.position != .raft or signer.scope.completed_index < value.position.raft.index or signer.scope.leader_term < value.position.raft.term) return error.ReadUnavailable;
                 try self.refreshPublicationReceiptStatus(a, group, table, context);
-                const receipt = try (CaptureWorker.Proofs.GuardReceipt{ .value = value, .proof = signer.proof }).sign(signer.root, a);
+                var receipt = try (CaptureWorker.Proofs.GuardReceipt{ .value = value, .proof = signer.proof }).sign(signer.root, a);
                 try receipt.validate(control, a);
+                try self.countersignPublicationReceipt(a, &receipt, context);
                 return .{ .guard = receipt };
             },
         }
@@ -34785,7 +34817,8 @@ pub const DataServer = struct {
         const reporter = try self.reporterIncarnation();
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.FileSystemIoUnavailable;
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         const binding: @import("../metadata/standalone_native_owner.zig").Binding = .{ .metadata_incarnation = incarnation, .node_id = registration.node_id, .store_id = registration.store_id, .root_incarnation = root.root_incarnation };
         // This signs actual local custody only. The accepting metadata writer
         // independently rejoins current native registration/enrollment/report.

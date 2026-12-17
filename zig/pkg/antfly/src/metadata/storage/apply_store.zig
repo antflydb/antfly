@@ -6021,6 +6021,24 @@ test "CDC initialization metadata requires enrolled ML-DSA after the proof floor
         defer txn.abort();
         const verifier = try store.publicationCollectionVerifierTxn(&txn, group, identity);
         try std.testing.expectEqualSlices(u8, &public, verifier.?);
+        try std.testing.expect(try store.negotiatedRootVerifierTxn(&txn, group, identity, .logical_capture) == null);
+    }
+    const signing_query: ApplyStore.publication_installation.WorkRequest = .{ .signing = identity };
+    try std.testing.expectError(error.Forbidden, source.sqlPublicationCaptureWork(a, group, signing_query, .{}));
+    try std.testing.expectEqualStrings("null", try source.sqlPublicationCaptureWork(a, group, signing_query, .{ .setting_admin = true }));
+    try std.testing.expectError(error.InvalidLogicalCaptureControl, source.sqlPublicationCaptureWork(a, group, .{ .signing = identity, .subscription = .{} }, .{ .setting_admin = true }));
+    upgraded.version = ProofPolicy.logical_capture.version();
+    try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, upgraded, .{}) });
+    const after_capture_activation = try source.snapshotBuilder().buildSnapshot(a, group);
+    try std.testing.expect(try target.snapshotBuilder().installSnapshot(a, group, 7, after_capture_activation));
+    for ([_]*ApplyStore{ &source, &target }) |store| {
+        const encoded_id = try store.sqlPublicationCaptureWork(a, group, signing_query, .{ .setting_admin = true });
+        const actual_id = try std.json.parseFromSliceLeaky([32]u8, a, encoded_id, .{});
+        try std.testing.expectEqualSlices(u8, &pq.key_id, &actual_id);
+        var txn = try store.store.beginReadTxn();
+        defer txn.abort();
+        const verifier = try store.negotiatedRootVerifierTxn(&txn, group, identity, .logical_capture);
+        try std.testing.expectEqualSlices(u8, &public, verifier.?);
     }
 }
 
@@ -38199,6 +38217,18 @@ pub const ApplyStore = struct {
         };
         var host: Host = .{ .store = self, .txn = &txn, .group = group, .backing = backing };
         const incarnation = std.fmt.bytesToHex(try catalogIncarnationTxn(&txn, group), .lower);
+        if (request.signing) |identity| {
+            inline for (@typeInfo(publication_installation.WorkRequest).@"struct".field_names) |field| {
+                if (comptime !std.mem.eql(u8, field, "signing")) {
+                    if (@field(request, field) != null) return error.InvalidLogicalCaptureControl;
+                }
+            }
+            _ = try self.standbyRelationActivationTxn(&txn, group, topology_protocol.sql_publication_capture_version);
+            if (!std.mem.eql(u8, &identity.metadata_incarnation, &incarnation)) return error.StoreRootEnrollmentChanged;
+            const public = try self.negotiatedRootVerifierTxn(&txn, group, identity, .logical_capture);
+            const id: ?[32]u8 = if (public) |key| StoreRootSigning.pqKeyId(key) else null;
+            return std.json.Stringify.valueAlloc(backing, id, .{});
+        }
         if (request.subscription) |query| {
             if (request.ddl != null or request.slot != null or request.feed_capture != null or request.collection != null or request.after != null or request.permission != null or request.demand != null or request.demand_routes != null)
                 return error.InvalidLogicalCaptureControl;
@@ -38651,6 +38681,19 @@ pub const ApplyStore = struct {
         } };
     }
 
+    // Fresh installation and transaction receipts must meet the policy
+    // in the same metadata cut that authenticated the physical owner.
+    fn requireCaptureCountersignatureTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, receipt: anytype) !void {
+        const public = self.negotiatedRootVerifierTxn(txn, group, receipt.proof.identity, @TypeOf(receipt.proof).hybrid_policy.?) catch |err| switch (err) {
+            error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged => return error.IndexOwnerReceiptChanged,
+            else => return err,
+        };
+        receipt.verifyCountersignature(a, public) catch |err| switch (err) {
+            error.Forbidden => return error.IndexOwnerReceiptChanged,
+            else => return err,
+        };
+    }
+
     const PublicationVerifier = struct {
         store: *ApplyStore,
         a: std.mem.Allocator,
@@ -38668,12 +38711,14 @@ pub const ApplyStore = struct {
                 .allow_empty_data_cut = observed.value.position == null and observed.ownerScope().authority == .raft,
                 .completed = observed.completed,
             });
+            try self.store.requireCaptureCountersignatureTxn(self.a, txn, self.group, observed);
         }
 
         pub fn receipt(self: @This(), txn: *docstore.DocStore.Txn, member: publication_installation.Member, value: proofs.GuardReceipt) !void {
             const request = capture.ObservationRequest.fromBinding(member.binding);
             try self.requireCurrent(txn, request, value.value.action == .activate);
             try self.store.requireOwnerRootProofTxn(txn, self.group, value.ownerScope(), value.value.position, value.proof, null, .{ .require_source_authority = true, .cleanup = value.value.action == .cancel });
+            try self.store.requireCaptureCountersignatureTxn(self.a, txn, self.group, value);
             if (value.value.action == .prepare) try self.requireDrained(txn, request.physical_table_id);
         }
 
@@ -57127,7 +57172,8 @@ pub const ApplyStore = struct {
                 break :blk receipt.minimumDecoderVersion();
             },
         };
-        const required = if (request.notification_control != null) @max(minimum_decoder, topology_protocol.sql_notifications_version) else minimum_decoder;
+        const operation_floor = if (PreparedTransactions.hasHybridCaptureReceipt(request)) @max(minimum_decoder, ProofPolicy.logical_capture.version()) else minimum_decoder;
+        const required = if (request.notification_control != null) @max(operation_floor, topology_protocol.sql_notifications_version) else operation_floor;
         if (required > topology_protocol.sql_prepared_transactions_version) _ = try self.standbyRelationActivationTxn(txn, group, required);
     }
 
@@ -57315,6 +57361,7 @@ pub const ApplyStore = struct {
                 .require_source_authority = true,
                 .completed = receipt.completed,
             });
+            try self.requireCaptureCountersignatureTxn(a, txn, group, receipt);
         }
         if (action == .publication_terminal) {
             _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.sql_publication_terminal_version);
@@ -57325,6 +57372,7 @@ pub const ApplyStore = struct {
                 .require_source_authority = true,
                 .completed = receipt.completed,
             });
+            try self.requireCaptureCountersignatureTxn(a, txn, group, receipt);
         }
         if (action == .publication_vote) {
             _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.sql_publication_capture_version);
@@ -57333,6 +57381,7 @@ pub const ApplyStore = struct {
             try record.requirePublicationCapture(a, receipt.reference);
             if (receipt.proof.native_pin != null) return error.InvalidLogicalCaptureControl;
             try self.requireOwnerRootProofTxn(txn, group, receipt.ownerScope(), receipt.reference.position, receipt.proof, null, .{ .require_source_authority = true });
+            try self.requireCaptureCountersignatureTxn(a, txn, group, receipt);
         }
         if (action == .publication_capacity) {
             _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.sql_publication_capture_version);
@@ -57355,6 +57404,7 @@ pub const ApplyStore = struct {
                 .require_source_authority = true,
                 .completed = receipt.completed,
             });
+            try self.requireCaptureCountersignatureTxn(a, txn, group, receipt);
         }
     }
 
@@ -57539,7 +57589,12 @@ pub const ApplyStore = struct {
                 if (record.identity.notification_plan != null and request.notification_control == null) return error.InvalidCatalogMutation;
                 if (record.publicationCaptureMask() != 0 and (change.action == .commit or change.action == .handoff))
                     _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.sql_publication_slot_version);
-                try self.requirePreparedPublicationActionTxn(a, txn, group, view, record, change.action);
+                self.requirePreparedPublicationActionTxn(a, txn, group, view, record, change.action) catch |err| switch (err) {
+                    // A stale capture proof must be a journaled rejection,
+                    // never an unreplayable error in the committed log.
+                    error.IndexOwnerReceiptChanged, error.InvalidControlReceiptPosition => return error.ExternalTransactionDecisionChanged,
+                    else => return err,
+                };
                 if (record.hasPreparedLocks()) {
                     if (change.action == .handoff and !record.locks_released) return error.CatalogPublicationProofPending;
                     if ((change.action == .prepare and record.phase == .locking) or change.action == .lock_released) {

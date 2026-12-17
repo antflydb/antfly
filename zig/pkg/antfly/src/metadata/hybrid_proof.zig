@@ -33,6 +33,7 @@ pub const Policy = enum {
     fk_generation,
     native_initial_child,
     logical_collection,
+    logical_capture,
 
     pub fn version(comptime self: Policy) u16 {
         const protocol = @import("topology_protocol.zig");
@@ -45,6 +46,7 @@ pub const Policy = enum {
             .fk_generation => protocol.fk_generation_pq_version,
             .native_initial_child => protocol.native_initial_child_version,
             .logical_collection => protocol.logical_collection_pq_version,
+            .logical_capture => protocol.logical_capture_pq_version,
         };
     }
 

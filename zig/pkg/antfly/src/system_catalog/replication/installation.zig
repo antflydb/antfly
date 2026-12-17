@@ -58,6 +58,7 @@ pub const Member = struct {
     previous: ?Reference = null,
     pub fn validate(self: @This(), a: A) !void {
         try self.binding.validate();
+        if (self.observed.logical_capture_mldsa87 != null) return error.InvalidLogicalCaptureControl;
         try self.observed.validate(self.observed.value.request, a);
         if (!(try self.observed.value.binding()).eql(self.binding)) return error.LogicalCaptureControlChanged;
         if (self.previous) |prior| try prior.validate();
@@ -138,7 +139,11 @@ pub const Draft = struct {
         const members = try a.alloc(Member, self.members.len);
         for (self.members, members, observations) |draft_member, *member, observed| {
             try observed.validate(draft_member.request, a);
-            member.* = .{ .binding = try observed.value.binding(), .observed = observed, .roster = draft_member.roster, .previous = draft_member.previous };
+            // The accepting transaction verifies detached admission evidence.
+            // Keep the plan digest stable across key rotation and retries.
+            var retained = observed;
+            retained.logical_capture_mldsa87 = null;
+            member.* = .{ .binding = try observed.value.binding(), .observed = retained, .roster = draft_member.roster, .previous = draft_member.previous };
         }
         const plan: Plan = .{ .scope = self.scope, .previous = self.previous, .desired = self.desired, .members = members };
         try plan.validate(a);
@@ -253,6 +258,7 @@ pub const Record = struct {
         if (receipts.len > self.plan.members.len) return error.InvalidLogicalCaptureControl;
         var previous: ?capture.Binding = null;
         for (receipts) |receipt| {
+            if (receipt.logical_capture_mldsa87 != null) return error.InvalidLogicalCaptureControl;
             const binding = receipt.value.binding;
             if (previous) |prior| if (order(prior, binding) != .lt) return error.InvalidLogicalCaptureControl;
             const index = try self.memberIndex(binding);
@@ -306,6 +312,7 @@ pub const Record = struct {
         const next_values = try a.alloc(proofs.GuardReceipt, values.len + 1);
         @memcpy(next_values[0..insertion], values[0..insertion]);
         next_values[insertion] = receipt;
+        next_values[insertion].logical_capture_mldsa87 = null;
         @memcpy(next_values[insertion + 1 ..], values[insertion..]);
         var next = self;
         next.revision = std.math.add(u64, self.revision, 1) catch return error.InvalidLogicalCaptureControl;
@@ -432,6 +439,17 @@ pub const Command = struct {
     incarnation: [16]u8,
     expected_revision: u64,
     action: Advance,
+
+    pub fn hasHybridReceipt(self: Command) bool {
+        switch (self.action) {
+            .bind => |receipts| for (receipts) |receipt| {
+                if (receipt.logical_capture_mldsa87 != null) return true;
+            },
+            .receipt => |receipt| return receipt.logical_capture_mldsa87 != null,
+            else => {},
+        }
+        return false;
+    }
 
     pub fn validate(self: Command) !void {
         try self.address.owner.validate();
@@ -850,6 +868,7 @@ pub const SubscriptionApplyWork = struct {
 };
 
 pub const WorkRequest = struct {
+    signing: ?@import("../../metadata/store_root_enrollment.zig").Identity = null,
     subscription: ?struct { after: ?u64 = null, recovery: ?struct { after: ?[16]u8 = null } = null } = null,
     ddl: ?DdlQuery = null,
     slot: ?SlotRead = null,
@@ -863,7 +882,8 @@ pub const WorkRequest = struct {
     pub fn jsonStringify(self: WorkRequest, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(WorkRequest).@"struct".field_names) |field| {
-            if ((!std.mem.eql(u8, field, "collection") or self.collection != null) and
+            if ((!std.mem.eql(u8, field, "signing") or self.signing != null) and
+                (!std.mem.eql(u8, field, "collection") or self.collection != null) and
                 (!std.mem.eql(u8, field, "feed_capture") or self.feed_capture != null) and
                 (!std.mem.eql(u8, field, "slot") or self.slot != null))
             {
@@ -1199,6 +1219,17 @@ test "SQL logical replication installation waits for every prepared owner and fe
         .desired = .{ .id = 5, .generation = 2, .database_id = 1, .name = "active_pub", .owner = .auth_disabled, .all_tables = false, .tables = &.{.{ .id = 20, .namespace_id = 2, .definition_digest = @splat(14) }}, .parameters = .{} },
     };
     var record = try Record.init(a, try draft.bind(a, &observations));
+    // Detached evidence is verified at admission. Its randomized bytes
+    // cannot become part of a replayable plan or the guard identity.
+    var hybrid_observations = observations;
+    hybrid_observations[0].logical_capture_mldsa87 = "detached";
+    const bound = try draft.bind(a, &hybrid_observations);
+    try std.testing.expectEqualSlices(u8, &record.plan_digest, &try bound.digest(a));
+    try std.testing.expect(bound.members[0].observed.logical_capture_mldsa87 == null);
+    var hybrid_guard = prepared[1];
+    hybrid_guard.logical_capture_mldsa87 = "detached";
+    const kept = try record.accept(a, hybrid_guard);
+    try std.testing.expect(kept.prepared[0].logical_capture_mldsa87 == null);
     try std.testing.expectError(error.LogicalCaptureControlChanged, record.published(a));
     record = try record.accept(a, prepared[1]);
     try std.testing.expectEqual(Phase.preparing, record.phase);

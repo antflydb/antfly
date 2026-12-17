@@ -238,6 +238,10 @@ pub fn requiresSqlSubscriptionApplyDdl(bytes: []const u8) bool {
     return requiresSqlSubscriptionDdl(bytes) and requiresMarker(bytes, "subscription_apply");
 }
 
+pub fn requiresLogicalCaptureMldsa87(bytes: []const u8) bool {
+    return requiresMarker(bytes, "logical_capture_mldsa87");
+}
+
 pub fn requiresLogicalCollectionMldsa87(bytes: []const u8) bool {
     return requiresMarker(bytes, "logical_collection_mldsa87");
 }
@@ -567,7 +571,7 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
                             return .none;
                         }
                         if (!std.mem.eql(u8, name, marker_name)) return .none;
-                        return if (comptime std.mem.eql(u8, marker_name, "sql_binding_mldsa87") or std.mem.eql(u8, marker_name, "boot_mldsa87") or std.mem.eql(u8, marker_name, "logical_collection_mldsa87")) .present else .non_null;
+                        return if (comptime std.mem.eql(u8, marker_name, "sql_binding_mldsa87") or std.mem.eql(u8, marker_name, "boot_mldsa87") or std.mem.eql(u8, marker_name, "logical_collection_mldsa87") or std.mem.eql(u8, marker_name, "logical_capture_mldsa87")) .present else .non_null;
                     }
                 };
                 const marker = switch (key) {

@@ -5214,9 +5214,11 @@ pub const ApiHttpClient = struct {
             else => return error.UnexpectedHttpStatus,
         }
         if (Result == []u8) return self.alloc.dupe(u8, response.body);
-        // Both receipts can carry detached signature slices. Copy them into
+        // Signed control receipts can carry detached signature slices. Copy them into
         // the caller's request arena before releasing the HTTP response.
-        if (Result == wire.Proofs.CollectionReceipt or Result == ?@import("replication_source_apply_attestation.zig").Observation)
+        if (Result == wire.Receipt or Result == wire.Proofs.CapacityReceipt or
+            Result == ?wire.Proofs.OutboxReceipt or Result == ?wire.Proofs.TerminalResult or
+            Result == wire.Proofs.CollectionReceipt or Result == ?@import("replication_source_apply_attestation.zig").Observation)
             return std.json.parseFromSliceLeaky(Result, self.alloc, response.body, .{ .allocate = .alloc_always });
         const parsed = try std.json.parseFromSlice(Result, self.alloc, response.body, .{});
         defer parsed.deinit();

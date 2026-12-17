@@ -1772,6 +1772,9 @@ pub const Mutation = struct {
     pub fn validate(self: Mutation) !void {
         if (self.notification_control) |active| if (!active) return error.InvalidCatalogMutation;
         _ = try validatedHybridReceiptCount(self);
+        if (captureSignature(self)) |signature| {
+            if (signature.len != @sizeOf(detached.EncodedSignature)) return error.InvalidCatalogMutation;
+        }
         try self.admission.validate();
         try self.actor.validate();
         if (self.native_admin and self.actor.current_role != null) return error.InvalidCatalogMutation;
@@ -1885,8 +1888,30 @@ pub fn hybridReceiptCount(request: Mutation) usize {
     return validatedHybridReceiptCount(request) catch 0;
 }
 
+fn captureSignature(request: Mutation) ?[]const u8 {
+    return switch (request.operation) {
+        .advance => |command| switch (command.action) {
+            inline .publication_capacity, .publication_vote, .publication_terminal, .publication_abort_fence => |receipt| receipt.logical_capture_mldsa87,
+            else => null,
+        },
+        .replication_advance => |command| switch (command.operation) {
+            .vote => |vote| if (vote.publication) |receipt| receipt.logical_capture_mldsa87 else null,
+            inline .publication_capacity, .publication_terminal, .publication_abort_fence => |receipt| receipt.logical_capture_mldsa87,
+            else => null,
+        },
+        else => null,
+    };
+}
+
+pub fn hasHybridCaptureReceipt(request: Mutation) bool {
+    return captureSignature(request) != null;
+}
+
 pub fn mutationByteLimit(request: Mutation) usize {
-    return max_bytes + hybridReceiptCount(request) * receipt_signature_bytes;
+    const limit = max_bytes + hybridReceiptCount(request) * receipt_signature_bytes;
+    const signature = captureSignature(request) orelse return limit;
+    if (signature.len != @sizeOf(detached.EncodedSignature)) return limit;
+    return limit + signature.len + ",\"logical_capture_mldsa87\":\"\"".len;
 }
 
 fn validateAdmission(self: Mutation, request: AdmissionInput, actor: Actor) !void {
@@ -3436,6 +3461,17 @@ test "subscription native transaction admission rejoins exact participant permit
         request.operation = .{ .replication_advance = .{ .owner = owner, .reference = source, .expected_revision = 1, .operation = .{ .vote = .{ .receipt = hybrid } } } };
         try request.validate();
         try std.testing.expectEqual(@as(usize, 1), hybridReceiptCount(request));
+        const vote_limit = mutationByteLimit(request);
+        try std.testing.expect(!hasHybridCaptureReceipt(request));
+        // Only the transport fields are examined before owner validation.
+        var outbox: CaptureProofs.OutboxReceipt = undefined;
+        outbox.logical_capture_mldsa87 = &signature;
+        request.operation.replication_advance.operation.vote.publication = outbox;
+        try std.testing.expect(hasHybridCaptureReceipt(request));
+        try std.testing.expectEqual(vote_limit + signature.len + ",\"logical_capture_mldsa87\":\"\"".len, mutationByteLimit(request));
+        request.operation.replication_advance.operation.vote.publication.?.logical_capture_mldsa87 = signature[1..];
+        try std.testing.expectError(error.InvalidCatalogMutation, request.validate());
+        try std.testing.expectEqual(vote_limit, mutationByteLimit(request));
         hybrid.source_receipt_mldsa87 = signature[1..];
         request.operation.replication_advance.operation = .{ .resolve = hybrid };
         try std.testing.expectError(error.InvalidCatalogMutation, request.validate());

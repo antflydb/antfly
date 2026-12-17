@@ -10667,8 +10667,36 @@ Compilation rejects duplicate domains and requires a hybrid policy for new
 families. The registry links index ownership, managed-file installation and
 native restore to their respective decoder policies. The subscription
 stage and physical acknowledgment receipts share a metadata-group
-minimum. Eleven registered families remain classical. They cover schema
-validation and logical replication capture.
+minimum. Five registered families remain classical. They cover schema
+bootstrap, native observation, preparation, Raft observation and snapshot
+parent validation.
+
+Decoder 349 extends hybrid verification to all six logical capture
+families. Upgrade data owners before activating the decoder. The
+[receipt types](pkg/antfly/src/api/logical_replication_publisher_attestation.zig)
+use distinct ML-DSA-87 contexts for the observation, owner guard,
+capacity, outbox, terminal and abort fence. Each countersignature binds
+the specific Ed25519 proof and its logical evidence. The issuer reads
+the enrolled fingerprint at the activated catalog version and checks
+its local signing identity. Admission checks placement and the enrolled
+verifier in the same transaction. An enrolled root cannot fall back to
+a classical proof after activation. A root without PQ enrollment still
+uses the historical wire shape.
+
+Both publication installation and prepared transaction commands carry
+the detached signature during admission. A replication vote may carry
+both a source receipt and a capture receipt. The prepared mutation budget
+accounts for their framing separately. The aggregate catalog command
+size limit still applies to a batch of observations. A large publication
+may require smaller membership changes to fit this limit.
+
+The installation journal retains the verified observation and guard
+with their original Ed25519 proofs. It excludes the detached admission
+signatures so re-signing leaves the plan digest unchanged. Replay of
+an accepted plan does not require the current key to attest an old
+operation. A new receipt for a pending step uses the active policy.
+The metadata snapshot check rejects a restore that drops decoder 349
+after activation.
 
 Decoder 348 adds ML-DSA-87 to [logical publication cleanup
 receipts](pkg/antfly/src/api/logical_replication_publisher_attestation.zig).
@@ -10697,7 +10725,18 @@ each voter compares the locally validated purge to the accepted purge,
 allowing only the reporting root to differ. The signed receipt retains
 the reporter's identity. Native captures still require the original root.
 
-The [packaged journal test](e2e/antfly/test_pgwire_replication.py) enrolled
+At decoder 349 the [packaged journal test](e2e/antfly/test_pgwire_replication.py)
+checked that withholding the enrolled signer left the publication draft
+unbound. Withholding it during rollback stopped the terminal receipt
+before cleanup. PostgreSQL returned SQLSTATE 40003. The test read the
+durable abort decision and confirmed that the original capture remained
+unresolved by a terminal proof. It restored the signer without replaying
+the statement. The standalone test included a crash while the key was
+absent. The encrypted Raft test withheld all three data signers and checked
+the recovered rows on each voter. After a standalone read-index timeout,
+the isolated case and the complete three-case rerun passed.
+
+At decoder 348 the packaged journal test enrolled
 a classical root, added its ML-DSA-87 verifier and confirmed activation of
 decoder 348. It prepared a published insert, withheld the second signer
 and rolled the transaction back. The pending purge referenced the prepared

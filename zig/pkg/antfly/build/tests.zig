@@ -864,6 +864,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "relational index publication admission requires its own coordinated decoder floor",
             "source receipt admission preserves",
             "logical collection admission preserves",
+            "SQL logical replication capture receipts",
+            "SQL logical replication installation waits",
             "relational index publication and other enrolled proof policies",
             "FK generation proof decoder",
             "native FK layout retirement",
