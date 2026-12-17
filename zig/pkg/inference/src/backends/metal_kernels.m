@@ -2536,7 +2536,7 @@ typedef struct antfly_metal_decode_runtime {
     size_t moe_routes_saved_capacities[2];
     bool moe_routes_bound;
     bool dense_gemv_initialization_attempted;
-    id<MTLComputePipelineState> dense_gemv_pipelines[3];
+    id<MTLComputePipelineState> dense_gemv_pipelines[6];
     bool decode_wide_initialization_attempted;
     id<MTLComputePipelineState> decode_wide_pipelines[4];
     bool shared_decode_initialization_attempted;
@@ -13727,6 +13727,32 @@ static NSString *antfly_metal_shader_source(void) {
            "        if (lane == 0u && row < out_dim) y[row] = total + bias[row];\n"
            "    }\n"
            "}\n"
+           "// Split-K form for few outputs over long rows: Splits SIMD groups share\n"
+           "// the four outputs, group s taking every Splits-th 128-wide input chunk\n"
+           "// from chunk s; the groups' sums join in group order. In widths a\n"
+           "// multiple of four.\n"
+           "template<typename W, uint Rows, uint Splits> __attribute__((always_inline)) inline void antfly_dense_gemv_split(device const float *x, device const W *w, device const float *bias, device float *y, uint in_dim, uint out_dim, uint group, uint lane, uint split, threadgroup float *partials) {\n"
+           "    float4 acc[Rows];\n"
+           "    for (uint r = 0u; r < Rows; ++r) acc[r] = float4(0.0f);\n"
+           "    const uint first = group * Rows;\n"
+           "    for (uint i = (split * 32u + lane) * 4u; i < in_dim; i += 128u * Splits) {\n"
+           "        const float4 v = float4(*reinterpret_cast<device const packed_float4 *>(x + i));\n"
+           "        for (uint r = 0u; r < Rows; ++r) {\n"
+           "            const uint row = min(first + r, out_dim - 1u);\n"
+           "            acc[r] += v * antfly_dense_weight4(w + row * in_dim + i);\n"
+           "        }\n"
+           "    }\n"
+           "    for (uint r = 0u; r < Rows; ++r) {\n"
+           "        const float total = simd_sum(dot(acc[r], float4(1.0f)));\n"
+           "        if (lane == 0u) partials[split * Rows + r] = total;\n"
+           "    }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    if (split == 0u && lane < Rows && first + lane < out_dim) {\n"
+           "        float total = 0.0f;\n"
+           "        for (uint s = 0u; s < Splits; ++s) total += partials[s * Rows + lane];\n"
+           "        y[first + lane] = total + bias[first + lane];\n"
+           "    }\n"
+           "}\n"
            "kernel void antfly_apply_linear_gemv_rows4(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_linear_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
            "    antfly_dense_gemv<float, 4u>(input, weight, bias, output, p.in_dim, p.out_dim, group, uint(lane));\n"
            "}\n"
@@ -13735,6 +13761,18 @@ static NSString *antfly_metal_shader_source(void) {
            "}\n"
            "kernel void antfly_apply_linear_bf16_gemv_rows4(device const float *input [[buffer(0)]], device const ushort *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_linear_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
            "    antfly_dense_gemv<ushort, 4u>(input, weight, bias, output, p.in_dim, p.out_dim, group, uint(lane));\n"
+           "}\n"
+           "kernel void antfly_apply_linear_gemv_rows4_split8(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_linear_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], ushort split [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
+           "    threadgroup float partials[32];\n"
+           "    antfly_dense_gemv_split<float, 4u, 8u>(input, weight, bias, output, p.in_dim, p.out_dim, group, uint(lane), uint(split), partials);\n"
+           "}\n"
+           "kernel void antfly_apply_linear_f16_gemv_rows4_split8(device const float *input [[buffer(0)]], device const half *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_linear_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], ushort split [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
+           "    threadgroup float partials[32];\n"
+           "    antfly_dense_gemv_split<half, 4u, 8u>(input, weight, bias, output, p.in_dim, p.out_dim, group, uint(lane), uint(split), partials);\n"
+           "}\n"
+           "kernel void antfly_apply_linear_bf16_gemv_rows4_split8(device const float *input [[buffer(0)]], device const ushort *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_linear_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], ushort split [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
+           "    threadgroup float partials[32];\n"
+           "    antfly_dense_gemv_split<ushort, 4u, 8u>(input, weight, bias, output, p.in_dim, p.out_dim, group, uint(lane), uint(split), partials);\n"
            "}\n"
            // tile-codegen:end quant_metal.dense_gemv family
            "template<uint Columns,uint Planes,bool Separate=false> __attribute__((always_inline)) inline void antfly_bf16_gemv_vec4(\n"
@@ -41315,7 +41353,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->attention_paged_prefill_sg_pipeline = nil;
     runtime->prefill_ordered_query_pair_pipeline = nil;
     runtime->resident_packed_norm_pipeline = nil;
-    for (size_t index = 0; index < 3u; ++index) runtime->dense_gemv_pipelines[index] = nil;
+    for (size_t index = 0; index < 6u; ++index) runtime->dense_gemv_pipelines[index] = nil;
     for (size_t index = 0; index < 4u; ++index) runtime->decode_wide_pipelines[index] = nil;
     for (size_t index = 0; index < 4u; ++index) runtime->quant_row_gemv_pipelines[index] = nil;
     antfly_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_attention_paged_1x_pipeline, antfly_metal_clear_index_attention_paged_1x_pipeline - antfly_metal_clear_index_attention_paged_1x_pipeline + 1u);
@@ -58224,24 +58262,39 @@ static int antfly_metal_decode_runtime_apply_quantized_q_kv_pair_linear_qkv_slot
 
 // Four output rows per SIMD group, for frames that opted into parallel row
 // kernels. Nil keeps the caller on the ordered row kernels.
-static id<MTLComputePipelineState> antfly_metal_dense_gemv_pipeline(antfly_metal_decode_runtime *runtime, uint32_t dtype, size_t out_dim) {
+// Few outputs over long rows (at most 1024 outputs of 4096 or more inputs)
+// take the split-K form: eight SIMD groups share four outputs, where one
+// group per four outputs leaves most of the GPU idle (the 8192-to-260
+// hyper-connection projections of Qwen4). ANTFLY_METAL_DISABLE_DENSE_GEMV_SPLIT=1
+// keeps one group.
+static bool antfly_metal_dense_gemv_split(size_t in_dim, size_t out_dim) {
+    static int disabled = -1;
+    if (disabled < 0) disabled = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_DENSE_GEMV_SPLIT")) ? 1 : 0;
+    return !disabled && in_dim >= 4096u && in_dim % 4u == 0u && out_dim <= 1024u;
+}
+
+static id<MTLComputePipelineState> antfly_metal_dense_gemv_pipeline(antfly_metal_decode_runtime *runtime, uint32_t dtype, size_t in_dim, size_t out_dim) {
     if (!antfly_metal_parallel_row_kernels(runtime) || out_dim < 4u) return nil;
     if (!runtime->dense_gemv_initialization_attempted) {
         runtime->dense_gemv_initialization_attempted = true;
-        NSString *const names[3] = {
+        NSString *const names[6] = {
             @"antfly_apply_linear_gemv_rows4",
             @"antfly_apply_linear_f16_gemv_rows4",
             @"antfly_apply_linear_bf16_gemv_rows4",
+            @"antfly_apply_linear_gemv_rows4_split8",
+            @"antfly_apply_linear_f16_gemv_rows4_split8",
+            @"antfly_apply_linear_bf16_gemv_rows4_split8",
         };
-        for (size_t index = 0; index < 3u; ++index) {
+        for (size_t index = 0; index < 6u; ++index) {
             id<MTLComputePipelineState> pipeline = antfly_metal_make_pipeline(runtime->device, runtime->library, names[index]);
-            if (pipeline != nil && pipeline.threadExecutionWidth == 32u && pipeline.maxTotalThreadsPerThreadgroup >= 32u)
+            if (pipeline != nil && pipeline.threadExecutionWidth == 32u && pipeline.maxTotalThreadsPerThreadgroup >= (index < 3u ? 32u : 256u))
                 runtime->dense_gemv_pipelines[index] = pipeline;
         }
     }
-    if (dtype == ANTFLY_METAL_DENSE_LINEAR_DTYPE_F32) return runtime->dense_gemv_pipelines[0];
-    if (dtype == ANTFLY_METAL_DENSE_LINEAR_DTYPE_F16) return runtime->dense_gemv_pipelines[1];
-    if (dtype == ANTFLY_METAL_DENSE_LINEAR_DTYPE_BF16) return runtime->dense_gemv_pipelines[2];
+    const size_t base = antfly_metal_dense_gemv_split(in_dim, out_dim) ? 3u : 0u;
+    if (dtype == ANTFLY_METAL_DENSE_LINEAR_DTYPE_F32) return runtime->dense_gemv_pipelines[base + 0u];
+    if (dtype == ANTFLY_METAL_DENSE_LINEAR_DTYPE_F16) return runtime->dense_gemv_pipelines[base + 1u];
+    if (dtype == ANTFLY_METAL_DENSE_LINEAR_DTYPE_BF16) return runtime->dense_gemv_pipelines[base + 2u];
     return nil;
 }
 
@@ -58300,14 +58353,15 @@ static int antfly_metal_encode_dense_linear_on_encoder(
         ? antfly_metal_lightonocr3_gemv_pipeline(runtime, input_offset, in_dim, out_dim, &lighton_rows) : nil;
     if (lighton_pipeline != nil) pipeline = lighton_pipeline;
     id<MTLComputePipelineState> gemv_pipeline = lighton_pipeline == nil
-        ? antfly_metal_dense_gemv_pipeline(runtime, runtime->linear_weight_dtypes[slot], out_dim) : nil;
+        ? antfly_metal_dense_gemv_pipeline(runtime, runtime->linear_weight_dtypes[slot], in_dim, out_dim) : nil;
+    const bool gemv_split = gemv_pipeline != nil && antfly_metal_dense_gemv_split(in_dim, out_dim);
     if (gemv_pipeline != nil) pipeline = gemv_pipeline;
     antfly_metal_set_compute_pipeline(encoder, (pipeline));
     antfly_metal_bind_four_buffers(encoder, input_buffer, input_offset, runtime->linear_weight_buffers[slot], 0, runtime->linear_bias_buffers[slot], 0, output_buffer, output_offset, &params, sizeof(params));
     if (lighton_pipeline != nil) {
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((out_dim + lighton_rows - 1) / lighton_rows, 1, 1), MTLSizeMake(32, 1, 1));
     } else if (gemv_pipeline != nil) {
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((out_dim + 3u) / 4u, 1, 1), MTLSizeMake(32, 1, 1));
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((out_dim + 3u) / 4u, 1, 1), MTLSizeMake(gemv_split ? 256u : 32u, 1, 1));
     } else if (use_reduce) {
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(out_dim * 32u, 1, 1), MTLSizeMake(32, 1, 1));
     } else {
