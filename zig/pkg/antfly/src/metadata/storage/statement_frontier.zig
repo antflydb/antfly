@@ -39,6 +39,23 @@ pub const Participant = struct {
     }
 };
 
+/// Captured before data fences, from one linearizable metadata view.
+/// The caller owns the range slice. An absent predecessor requires a
+/// second route check under the apply transaction before replacing a head.
+pub const Base = struct {
+    pub const Range = struct {
+        group: u64,
+        shard: u64,
+        range: u64,
+        bounds: [32]u8,
+    };
+
+    generation: u64,
+    definition: [32]u8,
+    predecessor: ?[32]u8,
+    ranges: []const Range,
+};
+
 pub const Head = struct {
     predecessor: ?[32]u8 = null,
     incarnation: [32]u8,

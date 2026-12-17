@@ -15650,6 +15650,17 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
     const recovered = (try reopened.getStatementFrontier(a, group, 9)) orelse return error.MissingStatementFrontier;
     defer a.free(recovered);
     try std.testing.expectEqualSlices(u8, first, recovered);
+    var ranges: [2]statement_frontier.Base.Range = undefined;
+    const base = try reopened.statementBase(group, incarnation, 9, &.{ 301, 302 }, &ranges, .{}) orelse return error.MissingStatementFrontier;
+    try std.testing.expectEqual(head.generation, base.generation);
+    try std.testing.expectEqual(head.definition, base.definition);
+    try std.testing.expectEqual(statement_frontier.digest(first), base.predecessor.?);
+    try std.testing.expectEqual(rows[0].shard, ranges[0].shard);
+    try std.testing.expectEqual(rows[0].range, ranges[0].range);
+    try std.testing.expectEqual(rows[1].bounds, ranges[1].bounds);
+    try std.testing.expect(try reopened.statementBase(group, incarnation, 9, &.{ 302, 301 }, &ranges, .{}) == null);
+    try std.testing.expect(try reopened.statementBase(group, incarnation, 9, &.{301}, ranges[0..1], .{}) == null);
+    try std.testing.expect(try reopened.statementBase(group, @splat(1), 9, &.{ 301, 302 }, &ranges, .{}) == null);
     head.predecessor = statement_frontier.digest(first);
     rows[0].revision += 1;
     for (0..7) |fault| {
@@ -15714,6 +15725,8 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
         try txn.commit();
     }
     try std.testing.expect(try replica.getStatementFrontier(a, group, 9) == null);
+    const reset = try replica.statementBase(group, incarnation, 9, &.{ 301, 302 }, &ranges, .{}) orelse return error.MissingStatementFrontier;
+    try std.testing.expect(reset.predecessor == null);
     try replica.applyStandaloneCommand(group, .{ .publish_statement_frontier = first });
     try std.testing.expect(try replica.getStatementFrontier(a, group, 9) == null);
     {
@@ -34502,40 +34515,81 @@ pub const RaftApplyStore = struct {
         };
     }
 
-    fn statementRouteMatches(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, head: statement_frontier.Head) !bool {
-        if (head.metadata_group != group or !try metadataIncarnationMatchesTxn(txn, group, head.incarnation)) return false;
-        const fence = try self.loadTableTransitionFenceTxn(txn, group, head.table);
-        if (fence.active() or fence.generation != head.generation) return false;
+    const StatementBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
+
+    /// Both the pre-fence read and the final CAS use exactly the same
+    /// membership and gap checks. Only apply requires owner attestations.
+    fn statementRouteTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, incarnation: [32]u8, table_id: u64, items: anytype, ranges: []statement_frontier.Base.Range, budget: StatementBudget) !?statement_frontier.Base {
+        try budget.checkpoint();
+        if (!try metadataIncarnationMatchesTxn(txn, group, incarnation)) return null;
+        const fence = try self.loadTableTransitionFenceTxn(txn, group, table_id);
+        if (fence.active()) return null;
         var membership: topology_protocol.RangeMembershipAccumulator = .{};
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         var table_buf: [192]u8 = undefined;
-        const raw_table = txn.get(try tableKeyForGroup(&table_buf, group, head.table)) catch |err| switch (err) {
-            error.NotFound => return false,
-            else => return err,
-        };
+        const raw_table = try stagingGet(txn, try tableKeyForGroup(&table_buf, group, table_id)) orelse return null;
         const table = try decodeTableRecord(arena.allocator(), raw_table);
-        if (table.table_id != head.table or !std.mem.eql(u8, &head.definition, &metadata_table_manager.tableDefinitionFingerprint(table))) return false;
+        if (table.table_id != table_id) return null;
+        const definition = metadata_table_manager.tableDefinitionFingerprint(table);
+        const capture = comptime @TypeOf(items[0]) == u64;
         var lower: ?[]const u8 = "";
-        for (head.participants) |item| {
-            if (!try self.statementPlacementMatches(txn, head, item)) return false;
+        for (items, 0..) |item, i| {
+            try budget.checkpoint();
+            const id = if (capture) item else item.group;
             var buf: [192]u8 = undefined;
-            const encoded = txn.get(try rangeKeyForGroup(&buf, group, item.group)) catch |err| switch (err) {
-                error.NotFound => return false,
-                else => return err,
-            };
+            const encoded = try stagingGet(txn, try rangeKeyForGroup(&buf, group, id)) orelse return null;
             const range = try decodeRangeRecord(arena.allocator(), encoded);
-            if (range.table_id != head.table or range.group_id != item.group or
-                metadata_table_manager.rangeDocIdentityShardId(range) != item.shard or
-                metadata_table_manager.rangeDocIdentityRangeId(range) != item.range or
-                !std.mem.eql(u8, lower orelse return false, range.start_key)) return false;
-            if (range.end_key) |end| if (std.mem.order(u8, range.start_key, end) != .lt) return false;
-            const digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest(range.start_key, range.end_key orelse "");
-            if (!std.mem.eql(u8, &digest, &item.bounds)) return false;
-            try membership.add(item.group);
+            if (range.table_id != table_id or range.group_id != id or
+                !std.mem.eql(u8, lower orelse return null, range.start_key)) return null;
+            if (range.end_key) |end| if (std.mem.order(u8, range.start_key, end) != .lt) return null;
+            const actual = statement_frontier.Base.Range{
+                .group = id,
+                .shard = metadata_table_manager.rangeDocIdentityShardId(range),
+                .range = metadata_table_manager.rangeDocIdentityRangeId(range),
+                .bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest(range.start_key, range.end_key orelse ""),
+            };
+            if (capture) {
+                ranges[i] = actual;
+            } else if (item.shard != actual.shard or item.range != actual.range or !std.mem.eql(u8, &item.bounds, &actual.bounds)) return null;
+            try membership.add(id);
             lower = range.end_key;
         }
-        return lower == null and membership.finish(head.table).eql(fence.membership(head.table));
+        if (lower != null or !membership.finish(table_id).eql(fence.membership(table_id))) return null;
+        return .{ .generation = fence.generation, .definition = definition, .ranges = ranges, .predecessor = null };
+    }
+
+    fn statementRouteMatches(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, head: statement_frontier.Head) !bool {
+        return self.statementRouteMatchesBudget(txn, group, head, .{});
+    }
+
+    fn statementRouteMatchesBudget(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, head: statement_frontier.Head, budget: StatementBudget) !bool {
+        if (head.metadata_group != group) return false;
+        const base = try self.statementRouteTxn(txn, group, head.incarnation, head.table, head.participants, &.{}, budget) orelse return false;
+        if (base.generation != head.generation or !std.mem.eql(u8, &base.definition, &head.definition)) return false;
+        for (head.participants) |item| {
+            try budget.checkpoint();
+            if (!try self.statementPlacementMatches(txn, head, item)) return false;
+        }
+        return true;
+    }
+
+    pub fn statementBase(self: *RaftApplyStore, group: u64, incarnation: [32]u8, table_id: u64, ids: []const u64, ranges: []statement_frontier.Base.Range, budget: StatementBudget) !?statement_frontier.Base {
+        if (ids.len == 0 or ids.len > 4096 or ids.len != ranges.len) return null;
+        try budget.checkpoint();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var base = try self.statementRouteTxn(&txn, group, incarnation, table_id, ids, ranges, budget) orelse return null;
+        var buf: [192]u8 = undefined;
+        if (try stagingGet(&txn, try statementFrontierKey(&buf, group, table_id))) |bytes| {
+            const digest = statement_frontier.digest(bytes);
+            var prior = try statement_frontier.decode(self.alloc, bytes);
+            defer prior.deinit();
+            if (prior.value.table != table_id) return error.InvalidTableTransitionFence;
+            if (try self.statementRouteMatchesBudget(&txn, group, prior.value, budget)) base.predecessor = digest;
+        }
+        try budget.checkpoint();
+        return base;
     }
 
     fn publishStatementFrontierTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8) !void {
