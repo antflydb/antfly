@@ -50,6 +50,7 @@ pub const Client = struct {
     // cleanup RPCs must never inherit the originating request's signal.
     fence_cancellation: @import("antfly_cancellation").CancellationToken = .none,
     poisoned: bool = false,
+    cleanup_timeout_ms: u32 = 100,
     native_descriptor: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = null,
     owner_minter: ?@import("antfly_local_sources").common_relation_owner_authority.Minter = null,
     table_id: u64 = 0,
@@ -292,6 +293,12 @@ pub const Client = struct {
         }
     };
 
+    pub fn fenceCleanupTimeout(fence: reads.StatementReadFence) *u32 {
+        std.debug.assert(fence.vtable.validate == &Client.validate);
+        const client: *Client = @ptrCast(@alignCast(fence.ptr));
+        return &client.cleanup_timeout_ms;
+    }
+
     pub fn captureSearchFence(storage: *reads.StatementReadFence, alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !?@import("search_cohort.zig").Fence {
         storage.* = (try capture(alloc, executor, base_uri, table, route, schema_version, deadline_ns)) orelse return null;
         const Adapter = struct {
@@ -306,7 +313,7 @@ pub const Client = struct {
                 fence.* = undefined;
             }
         };
-        return .{ .ptr = storage, .remote = true, .validate_fn = Adapter.check, .release_fn = Adapter.release };
+        return .{ .ptr = storage, .remote = true, .cleanup_timeout_ms = fenceCleanupTimeout(storage.*), .validate_fn = Adapter.check, .release_fn = Adapter.release };
     }
 
     pub fn capture(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !?reads.StatementReadFence {
@@ -355,7 +362,7 @@ pub const Client = struct {
         const now = time.monotonicNs();
         const deadline = self.rpcDeadline(request);
         if (now >= deadline and !cleanup) return error.DeadlineExceeded;
-        const timeout: u32 = if (cleanup) 100 else @intCast(@max(1, @min(5000, (deadline -| now) / std.time.ns_per_ms)));
+        const timeout: u32 = if (cleanup) self.cleanup_timeout_ms else @intCast(@max(1, @min(5000, (deadline -| now) / std.time.ns_per_ms)));
         const body = try std.json.Stringify.valueAlloc(a, request, .{});
         defer a.free(body);
         if (body.len > rpc.max_request_bytes) return error.InvalidRetainedReadQuery;
