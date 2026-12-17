@@ -26,6 +26,7 @@ from vdb_scale import (
     POLICY_FLAGS,
     N,
     arm_args,
+    backlog,
     checkpoint_key,
     checkpoint_summary,
     dense_ready,
@@ -686,28 +687,31 @@ def ingestion_windows(path, device, baseline, samples):
     return result
 
 
-def read(root, device):
+def _schedule(root, r):
     def load(name):
         return json.loads((root / name).read_text())
 
-    r = load("summary.json")
     rows = r["rows"]
     check(r["flags"] == arm_args(r["arm"]), "unexpected flags")
-    check(
-        r["acknowledged"] == rows
-        and r["verified"] == r["complete"]
-        and len(r["shutdown"]) == 2
-        and all(s["code"] == "0" for s in r["shutdown"])
-        and r["recovered_witnesses"] > 0,
-        "unfinished lifecycle",
-    )
-    check(0 <= r["recall_at_100"] <= 1 and r["catchup_s"] >= 0, "invalid measurements")
     samples = load("reads.json")
     writes = load("writes_ms.json")
     check(
+        math.isfinite(r["scheduled_seconds"])
+        and r["scheduled_seconds"] >= r["ingestion_s"] > 0
+        and r["acknowledged"] == rows
+        and rows > 0
+        and r["batch"] > 0,
+        "unfinished ingestion",
+    )
+    check(
         len(writes) == math.ceil(rows / r["batch"])
+        and all(math.isfinite(x) and x >= 0 for x in writes)
         and summary(writes) == r["writes_ms"],
         "write schedule mismatch",
+    )
+    check(
+        all(math.isfinite(x["ms"]) and x["ms"] >= 0 for x in samples if "ms" in x),
+        "invalid search latency",
     )
     counts = serving_counts(samples, r["scheduled_seconds"])
     check(
@@ -720,6 +724,79 @@ def read(root, device):
     )
     checkpoints = checkpoint_summary(root / "server.log")
     check(checkpoints == r["checkpoints"], "checkpoint counters mismatch")
+    return samples, writes, checkpoints
+
+
+def diagnose(root, device):
+    """Report observed work after ingestion without inferring convergence."""
+    r = json.loads((root / "summary.json").read_text())
+    samples, writes, checkpoints = _schedule(root, r)
+    path = root / "progress.jsonl"
+    progress = source_progress(
+        path, r["preload"], r["rows"], ingestion_s=r["ingestion_s"], writes=writes
+    )
+    last = None
+    with path.open() as stream:
+        for rec in map(json.loads, stream):
+            if rec["table"] == "replacement":
+                last = rec
+    check(
+        last is not None
+        and last.get("phase") == "drain"
+        and last["rows"] == r["rows"]
+        and r["ingestion_s"] <= last["elapsed"] <= r["scheduled_seconds"],
+        "invalid drain observation",
+    )
+    io = device_difference(r["baseline"], last["system"])
+    check(device in io, "missing guest device")
+    dense = last["dense"]
+    frontier = dense.get("dense_posting_frontier") or {}
+    return {
+        "diagnostic_only": True,
+        "drain_outcome": r.get("drain_outcome"),
+        "drain_budget_s": r.get("drain_budget_s"),
+        "arm": r["arm"],
+        "binary_sha256": r["binary_sha256"],
+        "acknowledged": r["acknowledged"],
+        "ingestion_s": r["ingestion_s"],
+        "rows_per_s": r["rows"] / r["ingestion_s"],
+        "scheduled_seconds": r["scheduled_seconds"],
+        "observed_drain_s": last["elapsed"] - r["ingestion_s"],
+        "recorded_catchup_s": r.get("catchup_s"),
+        "writes_ms": summary(writes),
+        "serving_phases": serving_phases(samples, r["ingestion_s"]),
+        "tail_window": tail_window(r, samples, writes),
+        "last_dense_rows": dense.get("total_indexed"),
+        "last_backlog_rows": backlog(last),
+        "last_dense_applied": frontier.get("applied"),
+        "last_dense_consolidated": frontier.get("consolidated"),
+        "last_dense_projection_pending": dense.get("dense_vector_projection_pending"),
+        "source_progress": progress,
+        "io_through_last_sample": io[device],
+        "ingestion_windows": ingestion_windows(path, device, r["baseline"], samples),
+        "checkpoints": checkpoints,
+        "checkpoint_work": checkpoint_work(root / "server.log"),
+    }
+
+
+def read(root, device):
+    def load(name):
+        return json.loads((root / name).read_text())
+
+    r = load("summary.json")
+    rows = r["rows"]
+    check(
+        r["acknowledged"] == rows
+        and r.get("drain_outcome", "ready") == "ready"
+        and "verified" in r
+        and r["verified"] == r["complete"]
+        and len(r["shutdown"]) == 2
+        and all(s["code"] == "0" for s in r["shutdown"])
+        and r["recovered_witnesses"] > 0,
+        "unfinished lifecycle",
+    )
+    check(0 <= r["recall_at_100"] <= 1 and r["catchup_s"] >= 0, "invalid measurements")
+    samples, writes, checkpoints = _schedule(root, r)
     io = device_difference(r["baseline"], r["before_restart"])
     check(
         io == r["load_and_drain_io"] and device in io,
@@ -989,8 +1066,20 @@ if __name__ == "__main__":
         action="store_true",
         help="Compare shipping, headroom and broad, in that order",
     )
+    mode.add_argument(
+        "--diagnostic",
+        action="store_true",
+        help="Summarize one finalized load and drain, even if the lifecycle failed",
+    )
     parser.add_argument("trials", type=Path, nargs="+")
     args = parser.parse_args()
+    if args.diagnostic:
+        if len(args.trials) != 1:
+            parser.error("diagnostics require one trial")
+        print(
+            json.dumps(diagnose(args.trials[0], args.device), indent=2, allow_nan=False)
+        )
+        parser.exit()
     arms = comparison_arms(args.checkpoint_policies, args.policy)
     if len(args.trials) != len(arms):
         parser.error("expected trials in order: " + ", ".join(arms))

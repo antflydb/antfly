@@ -126,6 +126,21 @@ def run_cmd(*cmd):
     return subprocess.check_output(["docker", *cmd], text=True, timeout=180).strip()
 
 
+class ReadinessDeadline(TimeoutError):
+    """The readiness polling budget expired."""
+
+
+def wait_for_drain(receipt, check, seconds=7200):
+    receipt["drain_budget_s"] = seconds
+    receipt["drain_outcome"] = "interrupted"
+    try:
+        wait(check, seconds)
+    except ReadinessDeadline:
+        receipt["drain_outcome"] = "deadline"
+        raise
+    receipt["drain_outcome"] = "ready"
+
+
 def wait(check, seconds):
     import httpx
 
@@ -141,7 +156,7 @@ def wait(check, seconds):
             ):
                 raise
         if clock() - start >= seconds:
-            raise TimeoutError("readiness deadline")
+            raise ReadinessDeadline("readiness deadline")
         time.sleep(0.1)
 
 
@@ -1024,7 +1039,7 @@ def run(a):
                     time.sleep(0.9)
                 return done
 
-            wait(caught_up, 7200)
+            wait_for_drain(receipt, caught_up)
         finally:
             ended = clock()
             stop_read.set()
