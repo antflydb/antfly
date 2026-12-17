@@ -3034,6 +3034,25 @@ probe also checks the lexical index.
 
 ### Driver delays and sampled progress
 
+Use `--async-witness` on **every** arm of a sustained ingestion comparison.
+The original synchronous mode remains available for reproducing prior runs.
+In one shipping control, just one replacement-vector request occupied
+180 seconds of a 227.62-second gap between progress samples. Its lexical
+check took another 3.14 seconds. Attributing that interval to a write would
+overstate write latency.
+
+The independent mode allows a single replacement check in flight. A busy
+lane records a missed diagnostic opportunity without queueing requests.
+The serving schedule, skip accounting, readiness checks and write
+acknowledgement contract stay the same. The driver records the selected
+witness at dispatch and joins its result to that sample after timing ends.
+Use the actual `witness_s` intervals for overlap. Completion can be later
+than the originating sample. `witness_join_s` includes final receipt assembly.
+Device totals through validation include outstanding work. A failed probe
+still fails review. Compare `independent_operations_s` separately because
+it overlaps ingestion, and preserve the measured wall-clock throughput.
+The comparator rejects mixing witness modes.
+
 The driver records monotonic start and end offsets for synchronous status,
 system and witness calls. The comparator splits time through the last
 acknowledgement into batch requests, timed diagnostics and other driver

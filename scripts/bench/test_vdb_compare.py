@@ -514,6 +514,41 @@ class CompareTests(unittest.TestCase):
                 checkpoint_work(path)["longest_builds_ns"]["delta.true"],
             )
 
+    def test_background_probes_can_overlap_writes_but_not_each_other(self):
+        from vdb_compare import driver_timing
+
+        def record(t):
+            return {
+                "elapsed": t,
+                "observation_s": {
+                    k: [t, t] for k in ("dense", "text", "serving", "system")
+                },
+            }
+
+        a, b = record(1), record(4)
+        a.update(
+            witness_scheduled=True,
+            probe={"rank": 1},
+            witness_s={"vector_probe": [1, 6], "text_probe": [6, 7], "verify": [7, 8]},
+        )
+        timing = driver_timing([a, b], 5, [5000])
+        self.assertEqual(timing["independent_operations_s"], {"vector_probe": 4})
+        self.assertEqual(timing["diagnostics_s"], 0)
+        b.update(
+            witness_scheduled=True,
+            probe={"rank": None},
+            witness_s={"vector_probe": [4, 5], "text_probe": [5, 6]},
+        )
+        with self.assertRaisesRegex(ValueError, "overlapping witnesses"):
+            driver_timing([a, b], 5, [5000])
+        del b["probe"]
+        with self.assertRaisesRegex(ValueError, "missing independent witness"):
+            driver_timing([a, b], 5, [5000])
+        trials = {name: fixture(name) for name in ("shipping", "capture")}
+        trials["capture"][0]["async_witness"] = True
+        with self.assertRaisesRegex(ValueError, "unmatched witness scheduling"):
+            compare(trials, policy="capture")
+
     def test_driver_observations_exclude_post_ack_and_keep_legacy_unknown(self):
         from vdb_compare import driver_timing
 
