@@ -19,7 +19,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from passage_frozen import FrozenReads, fixed_schedule
+from passage_frozen import FrozenReads, fixed_schedule, restart_window
 from passage_lifecycle import LifecycleProbes
 
 
@@ -179,6 +179,84 @@ class FrozenTest(unittest.TestCase):
             first.assert_called_once_with()
             self.assertEqual(result["successful"], 1)
             self.assertEqual(result["completion_s"], result["max_s"])
+
+    def test_restart_retains_post_success_failures(self):
+        rows = [
+            dict(id="private-id-a", tenant="private-a", page=1),
+            dict(id="private-id-b", tenant="private-b", page=2),
+        ]
+        for fault in (
+            "none",
+            "503",
+            "leak",
+            "missing",
+            "wrong",
+            "late",
+            "body",
+            "invalid",
+        ):
+            now = [0.0]
+
+            def sleep(s):
+                now[0] += s
+
+            def read(i, mode, key, timeout):
+                if now[0] < 0.5:
+                    raise ConnectionRefusedError("private-message")
+                if 3 < now[0] < 4 and mode == "stale" and i == 1:
+                    if fault == "body" and key == rows[0]["id"]:
+                        return 404, rows[0]
+                    if fault == "invalid":
+                        raise ValueError("private")
+                    if fault == "503":
+                        return 503, {}
+                    if fault == "leak" and key == rows[0]["id"]:
+                        return 200, rows[0]
+                    if fault == "missing" and key == "absent":
+                        return 200, rows[0]
+                    if fault == "wrong" and key == rows[1]["id"]:
+                        return 200, dict(rows[1], page=9)
+                    if fault == "late":
+                        sleep(20)
+                return (200, rows[i]) if key == rows[i]["id"] else (404, {})
+
+            with self.subTest(fault=fault):
+                report = restart_window(
+                    read,
+                    rows,
+                    "absent",
+                    0,
+                    timeout=10,
+                    clock=lambda: now[0],
+                    sleep=sleep,
+                )
+                self.assertTrue(report["startup"])
+                self.assertEqual(report["passed"], fault == "none")
+                self.assertEqual(report["complete"], fault != "late")
+                self.assertEqual(bool(report["failures"]), fault != "none")
+                if report["complete"]:
+                    self.assertGreaterEqual(report["observed_after_first_s"], 6)
+                self.assertNotIn("private", json.dumps(report))
+
+    def test_first_document_does_not_hide_late_second_tenant(self):
+        rows = [dict(id=str(i), tenant=str(i), page=i) for i in range(2)]
+        now = [0.0]
+
+        def sleep(s):
+            now[0] += s
+
+        def read(i, mode, key, timeout):
+            if now[0] == 0 and mode == "default" and i == 1:
+                sleep(2)
+            return (200, rows[i]) if key == rows[i]["id"] else (404, {})
+
+        result = restart_window(
+            read, rows, "absent", 0, timeout=10, clock=lambda: now[0], sleep=sleep
+        )
+        self.assertEqual(result["first_document_ms"], 0)
+        self.assertEqual(result["default_both_ms"], 2000)
+        self.assertTrue(result["complete"])
+        self.assertFalse(result["passed"])
 
     def test_preflight(self):
         with self.assertRaises(ValueError):
