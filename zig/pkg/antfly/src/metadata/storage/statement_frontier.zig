@@ -71,100 +71,11 @@ pub const Head = struct {
     schema_version: ?u32,
     participants: []const Participant,
 
-    // null is the original head-only protocol. V2 proposals request
-    // preservation with an empty string. Only replicated apply can fill it.
-    // The archive is part of the CAS value and travels with that one key
-    // through snapshots, retirement and recovery. It never pins row data.
-    history: ?[]const u8 = null,
-
-    const record_bytes = 64;
-    const max_history_bytes = 1024 * 1024;
-    pub const max_bytes = 2 * 1024 * 1024;
-
-    const VectorHash = struct {
-        hash: std.crypto.hash.Blake3 = .init(.{}),
-
-        fn number(self: *@This(), n: u128) void {
-            var buf: [16]u8 = undefined;
-            std.mem.writeInt(u128, &buf, n, .big);
-            self.hash.update(&buf);
-        }
-
-        fn start(head: Head) @This() {
-            var out = @This(){};
-            out.hash.update("antfly.statement.durable.v2");
-            out.hash.update(&head.incarnation);
-            out.number(head.metadata_group);
-            out.number(head.table);
-            out.number(head.generation);
-            out.hash.update(&head.definition);
-            out.number(if (head.schema_version) |v| v else std.math.maxInt(u64));
-            out.number(head.participants.len);
-            return out;
-        }
-
-        fn append(self: *@This(), p: Participant, revision: u64, identity: u64) void {
-            self.number(p.group);
-            self.number(p.shard);
-            self.number(p.range);
-            self.hash.update(&p.bounds);
-            self.hash.update(&p.domain);
-            self.number(p.placement.node);
-            self.number(p.placement.store);
-            self.number(p.placement.replica);
-            self.number(p.placement.version);
-            self.number(p.placement.root);
-            self.number(revision);
-            self.number(identity);
-        }
-
-        fn finish(self: *@This()) [record_bytes]u8 {
-            var result: [32]u8 = undefined;
-            self.hash.final(&result);
-            return std.fmt.bytesToHex(result, .lower);
-        }
-    };
-
-    pub fn vectorDigest(self: Head) [record_bytes]u8 {
-        var h = VectorHash.start(self);
-        for (self.participants) |p| h.append(p, p.revision, p.identity);
-        return h.finish();
-    }
-
-    // Called only after predecessor CAS and strict componentwise advance.
-    // The recoverable window contains at most N * max_lag advances. A
-    // separate byte ceiling bounds large tables. On eviction acquisition
-    // must align the exact cut again, never approximate a vector.
-    pub fn archive(self: Head, a: std.mem.Allocator, prior: Head, proposal: []const u8) !?[]u8 {
-        if (self.history == null or self.predecessor == null or
-            self.generation != prior.generation or !self.advances(prior)) return null;
-        // Protocol constants, independent of local admission policy. Splice
-        // hexadecimal records into the committed bytes. Re-serializing a
-        // parsed head would make the next CAS depend on the local encoder.
-        const marker = "\"history\":\"\"";
-        const at = (std.mem.indexOf(u8, proposal, marker) orelse return null) + marker.len - 1;
-        const limit = @min(max_history_bytes, max_bytes -| proposal.len, self.participants.len * 1024 * record_bytes);
-        if (limit < record_bytes) return null;
-        const prev: []const u8 = prior.history orelse "";
-        const keep = @min(prev.len, (limit / record_bytes - 1) * record_bytes);
-        const result = try a.alloc(u8, proposal.len + record_bytes + keep);
-        @memcpy(result[0..at], proposal[0..at]);
-        result[at..][0..record_bytes].* = prior.vectorDigest();
-        @memcpy(result[at + record_bytes ..][0..keep], prev[0..keep]);
-        @memcpy(result[at + record_bytes + keep ..], proposal[at..]);
-        return result;
-    }
-
     pub fn validate(self: Head, a: std.mem.Allocator) !void {
         if (self.metadata_group == 0 or self.table == 0 or self.generation == 0 or
             self.participants.len == 0 or self.participants.len > 4096 or
             std.mem.allEqual(u8, &self.incarnation, '0')) return error.InvalidTableTransitionFence;
         for (self.incarnation) |c| if (!std.ascii.isHex(c)) return error.InvalidTableTransitionFence;
-        if (self.history) |records| {
-            if (records.len > max_history_bytes or records.len % record_bytes != 0 or
-                (records.len != 0 and self.predecessor == null)) return error.InvalidTableTransitionFence;
-            for (records) |c| if (!std.ascii.isHex(c)) return error.InvalidTableTransitionFence;
-        }
         var groups: std.AutoHashMapUnmanaged(u64, void) = .empty;
         defer groups.deinit(a);
         for (self.participants) |p| {
@@ -213,24 +124,14 @@ pub const Head = struct {
 
     pub fn matchesReaders(self: Head, readers: anytype) bool {
         if (self.participants.len != readers.len) return false;
-        var exact = true;
         for (self.participants, readers) |p, reader| {
             const proof = reader.proof;
             if (proof.table_id != self.table or proof.group_id != p.group or proof.schema_version != self.schema_version or
-                proof.read_revision > p.revision or (proof.read_revision == p.revision and proof.identity_generation != p.identity) or
+                proof.read_revision != p.revision or proof.identity_generation != p.identity or
                 !std.meta.eql(proof.range_digest, @as(?[32]u8, p.bounds)) or
                 !std.meta.eql(proof.sequence_domain, @as(?[16]u8, p.domain))) return false;
-            exact = exact and proof.read_revision == p.revision;
         }
-        if (exact) return true;
-        const records = self.history orelse return false;
-        var h = VectorHash.start(self);
-        for (self.participants, readers) |p, reader| h.append(p, reader.proof.read_revision, reader.proof.identity_generation);
-        const wanted = h.finish();
-        var pos: usize = 0;
-        while (pos + record_bytes <= records.len) : (pos += record_bytes)
-            if (std.mem.eql(u8, records[pos..][0..record_bytes], &wanted)) return true;
-        return false;
+        return true;
     }
 };
 
@@ -241,7 +142,7 @@ pub fn digest(bytes: []const u8) [32]u8 {
 }
 
 pub fn decode(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Head) {
-    if (bytes.len == 0 or bytes.len > Head.max_bytes) return error.InvalidTableTransitionFence;
+    if (bytes.len == 0 or bytes.len > 2 * 1024 * 1024) return error.InvalidTableTransitionFence;
     var parsed = std.json.parseFromSlice(Head, a, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidTableTransitionFence,
@@ -249,45 +150,6 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Head) {
     errdefer parsed.deinit();
     try parsed.value.validate(a);
     return parsed;
-}
-
-test "retained read client search cohort durable archive keeps exact ordered proofs within protocol limits" {
-    const a = std.testing.allocator;
-    var rows = [_]Participant{.{
-        .group = 1,
-        .shard = 10,
-        .range = 20,
-        .domain = @splat(1),
-        .bounds = @splat(2),
-        .placement = .{ .node = 1, .store = 2, .replica = 3, .version = 4, .root = 5 },
-        .revision = 1025,
-        .identity = 5,
-    }};
-    const records = try a.alloc(u8, 1024 * 64);
-    defer a.free(records);
-    @memset(records, 'a');
-    @memset(records[records.len - 64 ..], 'b');
-    const prior = Head{ .incarnation = @splat('a'), .metadata_group = 10, .table = 11, .generation = 2, .definition = @splat(8), .schema_version = null, .participants = &rows, .history = records, .predecessor = @splat(7) };
-    var later = rows;
-    later[0].revision += 1;
-    var next = prior;
-    next.participants = &later;
-    next.history = "";
-    const proposal = try std.json.Stringify.valueAlloc(a, next, .{});
-    defer a.free(proposal);
-    const stored = (try next.archive(a, prior, proposal)).?;
-    defer a.free(stored);
-    var restored = try decode(a, stored);
-    defer restored.deinit();
-    const proof = restored.value.history.?;
-    try std.testing.expectEqual(records.len, proof.len);
-    try std.testing.expectEqualSlices(u8, &prior.vectorDigest(), proof[0..64]);
-    try std.testing.expect(std.mem.allEqual(u8, proof[64..], 'a'));
-    try std.testing.expectEqualSlices(u8, proposal[0 .. proposal.len - 2], stored[0 .. proposal.len - 2]);
-    next.generation += 1;
-    try std.testing.expect(try next.archive(a, prior, proposal) == null);
-    next.history = "123";
-    try std.testing.expectError(error.InvalidTableTransitionFence, next.validate(a));
 }
 
 /// Lossy scheduling only. The CAS in metadata apply remains the authority.
