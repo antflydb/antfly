@@ -88,7 +88,8 @@ const Data = struct {
         alloc.free(self.train);
     }
     fn synthetic(alloc: std.mem.Allocator) !Data {
-        const data = try init(alloc, 1024, 64, 16);
+        const rows = if (platform.env.getenv("ANTFLY_BENCH_SYNTHETIC_ROWS")) |value| try std.fmt.parseInt(usize, value, 10) else 1024;
+        const data = try init(alloc, rows, 64, 16);
         errdefer data.deinit(alloc);
         var rand = std.Random.DefaultPrng.init(42);
         for ([_][]f32{ data.train, data.queries }) |values| {
@@ -551,10 +552,12 @@ fn pairedSearch(slots: []CheckpointArm, data: *const Data, expected: []const Top
 pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     var state: @import("test_allocator.zig").TestAllocator = .{};
     defer state.deinit();
-    const alloc = state.allocator();
+    const smp = platform.env.getenvBool("ANTFLY_BENCH_SMP_ALLOCATOR");
+    const alloc = if (smp) std.heap.smp_allocator else state.allocator();
     const data = if (platform.env.getenv("ANTFLY_SEGMENT_FIXTURE")) |path| try Data.load(alloc, path) else try Data.synthetic(alloc);
     defer data.deinit(alloc);
     const rows = data.rows;
+    std.debug.print("checkpoint_fixture rows={} dims={} smp_allocator={}\n", .{ rows, data.dims, smp });
     // The default keeps historical runs comparable. A larger common
     // prefix models a small suffix against a mature index.
     const base = if (platform.env.getenv("ANTFLY_CHECKPOINT_PREFIX")) |value| try std.fmt.parseInt(usize, value, 10) else rows / 2;
