@@ -2484,6 +2484,7 @@ pub const BoundTableReadSource = struct {
 
     pub fn source(self: *BoundTableReadSource) TableReadSource {
         return .{
+            .supports_credential_filtered_lookup = true,
             .ptr = self,
             .vtable = &.{
                 .open_relational_read = if (control_only_storage_sources) null else openRelationalRead,
@@ -3846,6 +3847,7 @@ pub const ProvisionedTableReadSource = struct {
 
     fn physicalSource(self: *ProvisionedTableReadSource) TableReadSource {
         return .{
+            .supports_credential_filtered_lookup = true,
             .ptr = self,
             .strict_read_index_absence = true,
             .vtable = &.{
@@ -4650,6 +4652,7 @@ pub const ProvisionedTableReadSource = struct {
 
     pub fn source(self: *ProvisionedTableReadSource) TableReadSource {
         return .{
+            .supports_credential_filtered_lookup = true,
             .ptr = self,
             .opening_observer = if (self.local_read_source) |local| local.opening_observer else null,
             .strict_read_index_absence = if (self.local_read_source) |local| local.strict_read_index_absence else !control_only_storage_sources,
@@ -7402,6 +7405,7 @@ pub const HostedProvisionedTableReadSource = struct {
 
     fn physicalSource(self: *HostedProvisionedTableReadSource) TableReadSource {
         return .{
+            .supports_credential_filtered_lookup = true,
             .ptr = self,
             .vtable = &.{
                 .lookup = unsupportedPhysicalTopLevelLookup,
@@ -7719,6 +7723,7 @@ pub const HostedProvisionedTableReadSource = struct {
 
     pub fn source(self: *HostedProvisionedTableReadSource) TableReadSource {
         return .{
+            .supports_credential_filtered_lookup = true,
             .ptr = self,
             .opening_observer = if (self.local_read_source) |local| local.opening_observer else null,
             .supports_sql_range_guards = true,
@@ -17656,6 +17661,7 @@ fn lookupRemoteWithFence(
             .sql_lock_query_json = opts.sql_lock_query_json,
             .restore_staging_scope = opts.restore_staging_scope,
             .restore_staging_plan_id = opts.restore_staging_plan_id,
+            .credential_filter_json = opts.credential_filter_json,
             .include_primary_digest = opts.include_primary_digest,
             .include_json_null_fields = opts.include_json_null_fields,
             .row_policy_principal_proof = opts.row_policy_principal_proof,
