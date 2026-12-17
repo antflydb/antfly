@@ -355,6 +355,30 @@ class ScaleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             exact(questions, [([1], [[0, 0]])], 1)
 
+    def test_segment_fixture_uses_stream_order_and_exhaustive_cosine(self):
+        import importlib.util
+        import struct
+
+        if not importlib.util.find_spec("numpy"):
+            self.skipTest("requires benchmark dependencies")
+        from vdb_prefix import segment_fixture
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "segments.bin"
+            blocks = [(range(200, 400), [[1, 0]] * 200), (range(200), [[0, 1]] * 200)]
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                segment_fixture(output, 400, [[0, 1]], blocks[:1])
+            self.assertFalse(output.exists())
+            segment_fixture(output, 400, [[0, 1]], blocks)
+            payload = output.read_bytes()
+            self.assertEqual(
+                struct.unpack("<4sIII", payload[:16]), (b"HBC1", 400, 2, 1)
+            )
+            self.assertEqual(len(payload), 16 + 401 * 8 + 800)
+            self.assertEqual(
+                struct.unpack("<100Q", payload[-800:]), tuple(range(201, 301))
+            )
+
     def test_mixed_document(self):
         r = row(987, "abc")
         self.assertEqual(r["_embeddings"], {"vec": "abc"})

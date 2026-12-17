@@ -69,6 +69,52 @@ document IDs across the load, final vector and lexical visibility, and the
 original ordered serving results. They complement crash tests. The restart
 timer includes Docker startup. Keep matched OfficeQA qualification separate.
 
+### Isolate the cost of HBC construction
+
+Run `zig build antfly-segmented-hbc-test` from `zig/` for a deterministic
+1,024-row, 64-dimensional smoke test. For a public VectorDBBench prefix,
+start in the repository root and choose a new fixture filename.
+
+```sh
+export ANTFLY_SEGMENT_FIXTURE="$OUT/segment-16384.bin"
+python scripts/bench/vdb_prefix.py "$DATA" 16384 "$ANTFLY_SEGMENT_FIXTURE" --segment-queries 100
+cd zig
+for mode in incremental bulk segmented
+do
+    ANTFLY_SEGMENT_MODE="$mode" zig build antfly-segmented-hbc-test -Doptimize=ReleaseFast
+done
+```
+
+Use absolute paths on a filesystem supporting hard links. The driver verifies
+the public inputs, preserves file order, maps rows to one-based IDs and
+computes exhaustive cosine top-100 neighbors on the same float32 vectors.
+The fixture stores the training and query matrices and the exact neighbor
+IDs. Size the prefix to fit memory. All three modes load the complete input
+before timing, which costs 6,144 bytes per training row for the public data
+in addition to HBC, its build scratch and the backing store.
+
+Compare three constructions of the same four-bit cosine index at effort 0.50.
+
+* `incremental` commits consecutive batches of 128 to one tree.
+* `bulk` builds one tree from the entire input.
+* `segmented` builds four trees in order on disjoint, contiguous quarters.
+  Each tree remains unchanged after its build. Each query requests 100 hits
+  per tree serially, orders the union by distance and row ID and takes 100.
+
+`first_batch_ns` measures time to finish the first construction unit, whose
+size differs by mode. `build_ns` covers temporary directory creation, index
+open and all insertion or bulk calls. Query p50 and p95 include fan-out and
+merging. Divide recall hits by total neighbors and check that every ordered
+ranking survives closing and reopening. Run modes separately in rotated
+order for timing. Always report the query count, segment size and total
+candidate budget. Four segments can return four times as many candidates.
+
+This isolates construction and fan-out. It omits concurrent ingestion, full
+text, replay, cross-segment updates, policy filtering and consolidation.
+The elapsed build time cannot establish end-to-end catch-up or durability
+for the mixed benchmark. Compare it separately from the published WAL
+and checkpoint measurements below.
+
 ### Reproduce checkpoint contention during index close
 
 Run `zig build antfly-cold-split-test` from `zig/`. The native suffix test
