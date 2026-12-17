@@ -1,0 +1,805 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Qwen4 (`qwen4exp`) single-token decode on `ComputeBackend` ops, so the
+//! native and Metal backends run the model the CUDA graph in
+//! `qwen4_graph.zig` runs. Each step follows that graph's stages:
+//!
+//! - The residual is four 2048-wide streams. A hyper-connection `mix`
+//!   normalizes each stream, projects all four down to 260 values (256
+//!   SiLU-activated, 4 stream inject gates), back up to a per-stream gate,
+//!   and averages the gated streams into one 2048-wide input. `add` puts a
+//!   layer's output back into every stream, scaled by `2 * sigmoid(inject)`.
+//! - Layer 1 adds the n-gram per-layer embedding (PLE): a hashed table row
+//!   per head, a key/query gate per stream and a dilated depthwise conv over
+//!   the last ten positions.
+//! - Every fourth layer is gated full attention (16 query heads, 2 KV heads,
+//!   width 256, partial NeoX RoPE on 64 dims); the rest are Gated DeltaNet
+//!   layers through `gatedDeltaStep` (value head `h` reads key head
+//!   `h % 16`, sigmoid output gate).
+//! - Each layer's FFN routes to the top 8 of 256 SwiGLU experts plus a
+//!   sigmoid-gated shared expert.
+//!
+//! Routing reads the 256 router logits back to the host, and the PLE gate
+//! reads its four stream scores; the planned step replaces both.
+
+const std = @import("std");
+const ops = @import("../ops/ops.zig");
+const ComputeBackend = ops.ComputeBackend;
+const CT = ops.CT;
+
+pub const layers = 40;
+pub const hidden = 2048;
+pub const streams = 4;
+pub const residual_width = streams * hidden;
+pub const vocab = 248320;
+pub const experts = 256;
+pub const top_k = 8;
+pub const expert_width = 512;
+const attention_heads = 16;
+const kv_heads = 2;
+const attention_head_dim = 256;
+const rope_dim = 64;
+const rope_theta: f32 = 1.0e7;
+const key_heads = 16;
+const value_heads = 32;
+const head_dim = 128;
+const conv_channels = (2 * key_heads + value_heads) * head_dim;
+const ple_window = 10;
+const eps: f32 = 1e-6;
+const end_of_text: i64 = 248044;
+
+pub fn isAttentionLayer(layer: usize) bool {
+    return layer % 4 == 3;
+}
+
+fn attentionIndex(layer: usize) usize {
+    return layer / 4;
+}
+
+fn recurrentIndex(layer: usize) usize {
+    return layer - layer / 4;
+}
+
+/// One 128-wide Q5_0 row: four 22-byte blocks of an F16 scale, 32 high
+/// bits and 16 bytes of low nibbles; `q = (nibble | high << 4) - 16`.
+fn dequantizeQ5_0Row(table: []const u8, row: usize, out: *[128]f32) !void {
+    const row_bytes = 4 * 22;
+    const start = std.math.mul(usize, row, row_bytes) catch return error.InvalidTensorShape;
+    if (start + row_bytes > table.len) return error.InvalidTensorShape;
+    for (0..4) |b| {
+        const block = table[start + b * 22 ..][0..22];
+        const d: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little))));
+        const high = std.mem.readInt(u32, block[2..6], .little);
+        for (0..32) |z| {
+            const nibble = (block[6 + z % 16] >> @intCast(4 * (z / 16))) & 15;
+            const q: i32 = @as(i32, nibble) | (@as(i32, @intCast((high >> @intCast(z)) & 1)) << 4);
+            out[b * 32 + z] = d * @as(f32, @floatFromInt(q - 16));
+        }
+    }
+}
+
+/// Small per-layer vectors the step reads every token, held as F32 device
+/// tensors: GGUF stores several as BF16 or in forms the step rewrites
+/// (`ssm_a` is `-exp(A_log)`; the PLE conv is `[channel][tap]`).
+pub const Constants = struct {
+    /// `[1, 8192]` stream-norm weights for `hc_attn`, `hc_ffn` (per layer)
+    /// and `output_hc`.
+    hc_attn_norm: [layers]CT,
+    hc_ffn_norm: [layers]CT,
+    output_norm: CT,
+    /// The shared expert's gate vector `[1, 2048]` (GGUF stores it rank 1).
+    shared_gate: [layers]CT,
+    /// Gated DeltaNet `log(-ssm_a)`, per recurrent layer.
+    a_log: [layers]?CT,
+    /// PLE conv taps `[t-9, t-6, t-3, t]` as four `[1, 8192]` columns.
+    ple_conv: [4]CT,
+    ple_norm_key: CT,
+    ple_norm_query: CT,
+    ple_norm_conv: CT,
+    /// `[8192, 4]` one-hot: a `[1, 4]` stream scale times it gives each
+    /// stream's 2048 columns that stream's scale.
+    stream_expand: CT,
+    /// `[1, 2048]` ones, the bare RMS norm's weight, and the same as a
+    /// `[2048, 1]` weight that broadcasts a scalar across a row.
+    ones: CT,
+    ones_column: CT,
+    ple_cfg: [35]u64,
+    /// `per_layer_token_embd` as mapped Q5_0 bytes (88 per 128-wide row,
+    /// about 14 GB): the step reads its 16 rows on the host, since a device
+    /// gather over a table this size overflows 32-bit offsets.
+    ple_table: []const u8,
+
+    pub fn deinit(self: *Constants, cb: *const ComputeBackend) void {
+        for (self.hc_attn_norm ++ self.hc_ffn_norm ++ self.shared_gate) |tensor| cb.free(tensor);
+        for (self.a_log) |tensor| if (tensor) |value| cb.free(value);
+        for (self.ple_conv) |tensor| cb.free(tensor);
+        for ([_]CT{ self.output_norm, self.ple_norm_key, self.ple_norm_query, self.ple_norm_conv, self.stream_expand, self.ones, self.ones_column }) |tensor| cb.free(tensor);
+    }
+};
+
+fn hostF32(cb: *const ComputeBackend, allocator: std.mem.Allocator, name: []const u8) ![]f32 {
+    const weight = try cb.getWeight(name);
+    defer cb.free(weight);
+    return cb.toFloat32(weight, allocator);
+}
+
+/// Device resident from the start: state and cache writes are device row
+/// copies, which a backend declines for a host destination.
+fn deviceF32(cb: *const ComputeBackend, values: []const f32, rows: usize, cols: usize) !CT {
+    return cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(values, &.{ @intCast(rows), @intCast(cols) }));
+}
+
+fn rowVector(cb: *const ComputeBackend, allocator: std.mem.Allocator, name: []const u8, width: usize) !CT {
+    const values = try hostF32(cb, allocator, name);
+    defer allocator.free(values);
+    if (values.len != width) return error.InvalidTensorShape;
+    return deviceF32(cb, values, 1, width);
+}
+
+/// `ple_cfg` is the 35 `qwen4exp.ple.*` integers the n-gram hash reads:
+/// 3 layer multipliers, then 16 head offsets and 16 head vocabulary sizes.
+pub fn loadConstants(cb: *const ComputeBackend, allocator: std.mem.Allocator, ple_cfg: [35]u64, ple_table: []const u8) !Constants {
+    var self: Constants = undefined;
+    self.ple_cfg = ple_cfg;
+    self.ple_table = ple_table;
+    var name_buf: [128]u8 = undefined;
+    for (0..layers) |layer| {
+        self.hc_attn_norm[layer] = try rowVector(cb, allocator, try std.fmt.bufPrint(&name_buf, "blk.{d}.hc_attn_norm.weight", .{layer}), residual_width);
+        self.hc_ffn_norm[layer] = try rowVector(cb, allocator, try std.fmt.bufPrint(&name_buf, "blk.{d}.hc_ffn_norm.weight", .{layer}), residual_width);
+        self.shared_gate[layer] = try rowVector(cb, allocator, try std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_gate_inp_shexp.weight", .{layer}), hidden);
+        self.a_log[layer] = null;
+        if (isAttentionLayer(layer)) continue;
+        const ssm_a = try hostF32(cb, allocator, try std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_a", .{layer}));
+        defer allocator.free(ssm_a);
+        if (ssm_a.len != value_heads) return error.InvalidTensorShape;
+        for (ssm_a) |*value| value.* = @log(-value.*);
+        self.a_log[layer] = try deviceF32(cb, ssm_a, 1, value_heads);
+    }
+    self.output_norm = try rowVector(cb, allocator, "output_hc_norm.weight", residual_width);
+    self.ple_norm_key = try rowVector(cb, allocator, "blk.1.ple_norm_key.weight", residual_width);
+    self.ple_norm_query = try rowVector(cb, allocator, "blk.1.ple_norm_query.weight", residual_width);
+    self.ple_norm_conv = try rowVector(cb, allocator, "blk.1.ple_norm_conv.weight", residual_width);
+    const conv = try hostF32(cb, allocator, "blk.1.ple_conv1d.weight");
+    defer allocator.free(conv);
+    if (conv.len != residual_width * 4) return error.InvalidTensorShape;
+    const column = try allocator.alloc(f32, residual_width);
+    defer allocator.free(column);
+    for (&self.ple_conv, 0..) |*tap, j| {
+        for (column, 0..) |*value, i| value.* = conv[i * 4 + j];
+        tap.* = try deviceF32(cb, column, 1, residual_width);
+    }
+    const expand = try allocator.alloc(f32, residual_width * streams);
+    defer allocator.free(expand);
+    @memset(expand, 0);
+    for (0..residual_width) |i| expand[i * streams + i / hidden] = 1;
+    self.stream_expand = try deviceF32(cb, expand, residual_width, streams);
+    const ones = try allocator.alloc(f32, hidden);
+    defer allocator.free(ones);
+    @memset(ones, 1);
+    self.ones = try deviceF32(cb, ones, 1, hidden);
+    self.ones_column = try deviceF32(cb, ones, hidden, 1);
+    return self;
+}
+
+/// One sequence's state. Recurrent layers keep two slots, read and written
+/// by position parity, so a step run again reads the same input.
+pub const Sequence = struct {
+    allocator: std.mem.Allocator,
+    capacity: usize,
+    k_cache: [layers / 4]CT,
+    v_cache: [layers / 4]CT,
+    conv: [layers - layers / 4][2]CT,
+    recurrent: [layers - layers / 4][2]CT,
+    /// The PLE conv input of the last ten positions, row `p % 10`.
+    ple_ring: CT,
+    tokens: std.ArrayList(i64) = .empty,
+
+    pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, capacity: usize) !Sequence {
+        var self: Sequence = .{ .allocator = allocator, .capacity = capacity, .k_cache = undefined, .v_cache = undefined, .conv = undefined, .recurrent = undefined, .ple_ring = undefined };
+        const kv = try allocator.alloc(f32, capacity * kv_heads * attention_head_dim);
+        defer allocator.free(kv);
+        @memset(kv, 0);
+        for (&self.k_cache, &self.v_cache) |*k, *v| {
+            k.* = try deviceF32(cb, kv, capacity, kv_heads * attention_head_dim);
+            v.* = try deviceF32(cb, kv, capacity, kv_heads * attention_head_dim);
+        }
+        const recurrent = try allocator.alloc(f32, value_heads * head_dim * head_dim);
+        defer allocator.free(recurrent);
+        @memset(recurrent, 0);
+        const conv = try allocator.alloc(f32, conv_channels * 4);
+        defer allocator.free(conv);
+        @memset(conv, 0);
+        for (&self.conv, &self.recurrent) |*conv_slots, *recurrent_slots| {
+            for (conv_slots) |*slot| slot.* = try deviceF32(cb, conv, conv_channels, 4);
+            for (recurrent_slots) |*slot| slot.* = try deviceF32(cb, recurrent, value_heads, head_dim * head_dim);
+        }
+        const ring = try allocator.alloc(f32, ple_window * residual_width);
+        defer allocator.free(ring);
+        @memset(ring, 0);
+        self.ple_ring = try deviceF32(cb, ring, ple_window, residual_width);
+        return self;
+    }
+
+    pub fn position(self: *const Sequence) usize {
+        return self.tokens.items.len;
+    }
+
+    pub fn deinit(self: *Sequence, cb: *const ComputeBackend) void {
+        for (self.k_cache ++ self.v_cache) |tensor| cb.free(tensor);
+        for (self.conv ++ self.recurrent) |slots| for (slots) |tensor| cb.free(tensor);
+        cb.free(self.ple_ring);
+        self.tokens.deinit(self.allocator);
+    }
+};
+
+/// `ANTFLY_QWEN4_OPS_TRACE=1`: print each stage's tensor statistics at
+/// position 0, to find where two backends part.
+fn trace(cb: *const ComputeBackend, allocator: std.mem.Allocator, pos: usize, label: []const u8, layer: ?usize, tensor: CT) void {
+    const env = @import("antfly_platform").env;
+    if (!env.getenvBool("ANTFLY_QWEN4_OPS_TRACE") or pos != (env.getenvUsize("ANTFLY_QWEN4_OPS_TRACE_POS") orelse 0)) return;
+    const values = cb.toFloat32(tensor, allocator) catch return;
+    defer allocator.free(values);
+    var sum: f64 = 0;
+    var squares: f64 = 0;
+    var nan: usize = 0;
+    for (values) |v| {
+        if (std.math.isNan(v) or std.math.isInf(v)) {
+            nan += 1;
+            continue;
+        }
+        sum += v;
+        squares += @as(f64, v) * v;
+    }
+    std.debug.print("qwen4 trace: layer={d} {s} n={d} sum={e:.6} l2={e:.6} nonfinite={d} first={any}\n", .{ layer orelse 99, label, values.len, sum, @sqrt(squares), nan, values[0..@min(4, values.len)] });
+}
+
+const Step = struct {
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    constants: *const Constants,
+    seq: *Sequence,
+    pos: usize,
+    /// Whether the backend's `mulMatId` takes the packed expert tensors.
+    packed_experts: bool = true,
+    name_buf: [128]u8 = undefined,
+
+    fn weight(self: *Step, layer: ?usize, name: []const u8) !CT {
+        const key = if (layer) |l| try std.fmt.bufPrint(&self.name_buf, "blk.{d}.{s}", .{ l, name }) else name;
+        return self.cb.getWeight(key);
+    }
+
+    fn project(self: *Step, input: CT, layer: ?usize, name: []const u8, in_dim: usize, out_dim: usize) !CT {
+        const w = try self.weight(layer, name);
+        defer self.cb.free(w);
+        return self.cb.linearNoBias(input, w, 1, in_dim, out_dim);
+    }
+
+    /// `input * value` for a `[1, width]` row; a backend without a scalar
+    /// multiply for it multiplies by a row of `value`.
+    fn scale(self: *Step, input: CT, value: f32, width: usize) !CT {
+        if (try self.cb.multiplyScalar(input, value)) |scaled| return scaled;
+        var values: [residual_width]f32 = undefined;
+        if (width > values.len) return error.InvalidTensorShape;
+        @memset(values[0..width], value);
+        const row = try deviceF32(self.cb, values[0..width], 1, width);
+        defer self.cb.free(row);
+        return self.cb.multiply(input, row);
+    }
+
+    /// Normalize each stream of a `[1, 8192]` row by itself, times the
+    /// per-stream weight `[1, 8192]`.
+    fn streamNorm(self: *Step, input: CT, stream_weight: CT) !CT {
+        const rows = (try self.cb.reshape2d(input, streams, hidden)) orelse return error.UnsupportedOperation;
+        defer self.cb.free(rows);
+        const normed = try self.cb.rmsNorm(rows, self.constants.ones, hidden, eps);
+        defer self.cb.free(normed);
+        const flat = (try self.cb.reshape2d(normed, 1, residual_width)) orelse return error.UnsupportedOperation;
+        defer self.cb.free(flat);
+        return self.cb.multiply(flat, stream_weight);
+    }
+
+    /// A 2048-wide row repeated into every stream.
+    fn broadcastStreams(self: *Step, row: CT) !CT {
+        const pair = try self.cb.concat(row, row, 1, hidden, hidden);
+        defer self.cb.free(pair);
+        return self.cb.concat(pair, pair, 1, 2 * hidden, 2 * hidden);
+    }
+
+    const Mix = struct { mixed: CT, inject: ?CT };
+
+    /// The hyper-connection read: one 2048-wide input from the four streams.
+    fn mix(self: *Step, layer: ?usize, comptime which: []const u8, res: CT, stream_weight: CT) !Mix {
+        errdefer std.log.err("qwen4 ops: {s} mix failed", .{which});
+        const head = comptime std.mem.eql(u8, which, "output_hc");
+        const low_width: usize = if (head) 256 else 260;
+        const normed = try self.streamNorm(res, stream_weight);
+        defer self.cb.free(normed);
+        const raw_low = try self.project(normed, layer, which ++ (if (head) "_down.weight" else "_down_inject.weight"), residual_width, low_width);
+        defer self.cb.free(raw_low);
+        const low = try self.scale(raw_low, 0.25, low_width);
+        defer self.cb.free(low);
+        const gate_input = if (head) try self.cb.silu(low) else blk: {
+            const front = try self.cb.sliceLastDim(low, 0, 256);
+            defer self.cb.free(front);
+            break :blk try self.cb.silu(front);
+        };
+        defer self.cb.free(gate_input);
+        const gate = try self.project(gate_input, layer, which ++ "_up.weight", 256, residual_width);
+        defer self.cb.free(gate);
+        const gate_sigmoid = try self.cb.sigmoid(gate);
+        defer self.cb.free(gate_sigmoid);
+        const gated = try self.cb.multiply(normed, gate_sigmoid);
+        defer self.cb.free(gated);
+        var sum = try self.cb.sliceLastDim(gated, 0, hidden);
+        errdefer self.cb.free(sum);
+        for (1..streams) |s| {
+            const part = try self.cb.sliceLastDim(gated, s * hidden, (s + 1) * hidden);
+            defer self.cb.free(part);
+            const next = try self.cb.add(sum, part);
+            self.cb.free(sum);
+            sum = next;
+        }
+        const mixed = try self.scale(sum, 1.0 / @as(f32, streams), hidden);
+        self.cb.free(sum);
+        return .{ .mixed = mixed, .inject = if (head) null else try self.cb.sliceLastDim(low, 256, 260) };
+    }
+
+    /// `res[s] += update * 2 * sigmoid(inject[s])`.
+    fn addStreams(self: *Step, res: CT, update: CT, inject: CT) !CT {
+        const gate = try self.cb.sigmoid(inject);
+        defer self.cb.free(gate);
+        const doubled = try self.scale(gate, 2.0, streams);
+        defer self.cb.free(doubled);
+        const expanded = try self.cb.linearNoBias(doubled, self.constants.stream_expand, 1, streams, residual_width);
+        defer self.cb.free(expanded);
+        const repeated = try self.broadcastStreams(update);
+        defer self.cb.free(repeated);
+        const scaled = try self.cb.multiply(repeated, expanded);
+        defer self.cb.free(scaled);
+        return self.cb.add(res, scaled);
+    }
+
+    /// The hashed table row each of the 16 PLE heads reads at this position.
+    fn pleRows(self: *Step) [16]i64 {
+        const ids = self.seq.tokens.items;
+        const cfg = &self.constants.ple_cfg;
+        const at = ids.len - 1;
+        const p: i64 = if (at > 0) ids[at - 1] else end_of_text;
+        const pp: i64 = if (at > 1 and p != end_of_text) ids[at - 2] else end_of_text;
+        var rows: [16]i64 = undefined;
+        for (&rows, 0..) |*row, h| {
+            var mixed = @as(u64, @bitCast(ids[at])) *% cfg[0] ^ (@as(u64, @bitCast(p)) *% cfg[1]);
+            if (h >= 8) mixed ^= @as(u64, @bitCast(pp)) *% cfg[2];
+            row.* = @intCast(mixed % cfg[19 + h] + cfg[3 + h]);
+        }
+        return rows;
+    }
+
+    fn ple(self: *Step, res: CT) !CT {
+        errdefer std.log.err("qwen4 ops: PLE failed", .{});
+        const rows = self.pleRows();
+        var values: [hidden]f32 = undefined;
+        for (rows, 0..) |row, h| try dequantizeQ5_0Row(self.constants.ple_table, @intCast(row), values[h * 128 ..][0..128]);
+        const embedded = try deviceF32(self.cb, &values, 1, hidden);
+        defer self.cb.free(embedded);
+        trace(self.cb, self.allocator, self.pos, "ple_rows", 1, embedded);
+        const raw_key = try self.project(embedded, 1, "ple_key.weight", hidden, residual_width);
+        defer self.cb.free(raw_key);
+        const value = try self.project(embedded, 1, "ple_value.weight", hidden, hidden);
+        defer self.cb.free(value);
+        trace(self.cb, self.allocator, self.pos, "ple_key_raw", 1, raw_key);
+        trace(self.cb, self.allocator, self.pos, "ple_value", 1, value);
+        const key = try self.streamNorm(raw_key, self.constants.ple_norm_key);
+        defer self.cb.free(key);
+        const query = try self.streamNorm(res, self.constants.ple_norm_query);
+        defer self.cb.free(query);
+        const product = try self.cb.multiply(key, query);
+        defer self.cb.free(product);
+        const host = try self.cb.toFloat32(product, self.allocator);
+        defer self.allocator.free(host);
+        var gates: [streams]f32 = undefined;
+        for (&gates, 0..) |*gate, s| {
+            var dot: f32 = 0;
+            for (host[s * hidden ..][0..hidden]) |v| dot += v;
+            const score = dot / @sqrt(@as(f32, hidden));
+            const root = std.math.copysign(@sqrt(@max(@abs(score), 1e-6)), score);
+            gate.* = 1.0 / (1.0 + @exp(-root));
+        }
+        const gate_row = try deviceF32(self.cb, &gates, 1, streams);
+        defer self.cb.free(gate_row);
+        const expanded = try self.cb.linearNoBias(gate_row, self.constants.stream_expand, 1, streams, residual_width);
+        defer self.cb.free(expanded);
+        const repeated = try self.broadcastStreams(value);
+        defer self.cb.free(repeated);
+        const gated = try self.cb.multiply(repeated, expanded);
+        defer self.cb.free(gated);
+        trace(self.cb, self.allocator, self.pos, "ple_gated", 1, gated);
+        const conv_input = try self.streamNorm(gated, self.constants.ple_norm_conv);
+        defer self.cb.free(conv_input);
+        trace(self.cb, self.allocator, self.pos, "ple_conv_input", 1, conv_input);
+        if (!try self.cb.copyRows2D(self.allocator, self.seq.ple_ring, self.pos % ple_window, conv_input, 0, 1, residual_width)) return error.UnsupportedOperation;
+        // Taps t-9, t-6, t-3 and t over the ring of the last ten inputs.
+        var conv: ?CT = null;
+        defer if (conv) |tensor| self.cb.free(tensor);
+        for (self.constants.ple_conv, 0..) |tap, j| {
+            const back = 3 * (3 - j);
+            if (self.pos < back) continue;
+            const past = try self.cb.sliceRows2D(self.allocator, self.seq.ple_ring, (self.pos - back) % ple_window, 1, residual_width);
+            defer self.cb.free(past);
+            const term = try self.cb.multiply(past, tap);
+            if (conv) |prior| {
+                defer self.cb.free(term);
+                conv = try self.cb.add(prior, term);
+                self.cb.free(prior);
+            } else conv = term;
+        }
+        trace(self.cb, self.allocator, self.pos, "ple_conv", 1, conv.?);
+        const activated = try self.cb.silu(conv.?);
+        defer self.cb.free(activated);
+        const update = try self.cb.add(gated, activated);
+        defer self.cb.free(update);
+        return self.cb.add(res, update);
+    }
+
+    fn attention(self: *Step, layer: usize, mixed: CT) !CT {
+        errdefer std.log.err("qwen4 ops: attention failed", .{});
+        const q_full = try self.project(mixed, layer, "attn_q.weight", hidden, attention_heads * attention_head_dim * 2);
+        defer self.cb.free(q_full);
+        const split = try self.cb.splitPerHeadGate(q_full, 1, attention_heads, attention_head_dim);
+        defer self.cb.free(split.query);
+        defer self.cb.free(split.gate);
+        const raw_k = try self.project(mixed, layer, "attn_k.weight", hidden, kv_heads * attention_head_dim);
+        defer self.cb.free(raw_k);
+        const v = try self.project(mixed, layer, "attn_v.weight", hidden, kv_heads * attention_head_dim);
+        defer self.cb.free(v);
+        const q_rows = (try self.cb.reshape2d(split.query, attention_heads, attention_head_dim)) orelse return error.UnsupportedOperation;
+        defer self.cb.free(q_rows);
+        const k_rows = (try self.cb.reshape2d(raw_k, kv_heads, attention_head_dim)) orelse return error.UnsupportedOperation;
+        defer self.cb.free(k_rows);
+        const q_norm_w = try self.weight(layer, "attn_q_norm.weight");
+        defer self.cb.free(q_norm_w);
+        const k_norm_w = try self.weight(layer, "attn_k_norm.weight");
+        defer self.cb.free(k_norm_w);
+        const q_normed = try self.cb.rmsNorm(q_rows, q_norm_w, attention_head_dim, eps);
+        defer self.cb.free(q_normed);
+        const k_normed = try self.cb.rmsNorm(k_rows, k_norm_w, attention_head_dim, eps);
+        defer self.cb.free(k_normed);
+        const q_flat = (try self.cb.reshape2d(q_normed, 1, attention_heads * attention_head_dim)) orelse return error.UnsupportedOperation;
+        defer self.cb.free(q_flat);
+        const k_flat = (try self.cb.reshape2d(k_normed, 1, kv_heads * attention_head_dim)) orelse return error.UnsupportedOperation;
+        defer self.cb.free(k_flat);
+        const q = try self.cb.rope(q_flat, 1, attention_head_dim, rope_dim, rope_theta, 1.0, self.pos, false);
+        defer self.cb.free(q);
+        const k = try self.cb.rope(k_flat, 1, attention_head_dim, rope_dim, rope_theta, 1.0, self.pos, false);
+        defer self.cb.free(k);
+        const index = attentionIndex(layer);
+        const attended = try self.cb.cacheAppendAttention(self.allocator, q, k, v, self.seq.k_cache[index], self.seq.v_cache[index], self.pos, 1, attention_heads, kv_heads, attention_head_dim, 0);
+        defer self.cb.free(attended);
+        const gate = try self.cb.sigmoid(split.gate);
+        defer self.cb.free(gate);
+        const gated = try self.cb.multiply(attended, gate);
+        defer self.cb.free(gated);
+        return self.project(gated, layer, "attn_output.weight", attention_heads * attention_head_dim, hidden);
+    }
+
+    fn recurrent(self: *Step, layer: usize, mixed: CT) !CT {
+        errdefer std.log.err("qwen4 ops: gated delta failed", .{});
+        const qkvz = try self.project(mixed, layer, "attn_qkv_gate.weight", hidden, conv_channels + value_heads * head_dim);
+        defer self.cb.free(qkvz);
+        const ba = try self.project(mixed, layer, "ssm_beta_alpha.weight", hidden, 2 * value_heads);
+        defer self.cb.free(ba);
+        const qkv = try self.cb.sliceLastDim(qkvz, 0, conv_channels);
+        defer self.cb.free(qkv);
+        const z = try self.cb.sliceLastDim(qkvz, conv_channels, conv_channels + value_heads * head_dim);
+        defer self.cb.free(z);
+        const beta = try self.cb.sliceLastDim(ba, 0, value_heads);
+        defer self.cb.free(beta);
+        const alpha = try self.cb.sliceLastDim(ba, value_heads, 2 * value_heads);
+        defer self.cb.free(alpha);
+        const conv_w = try self.weight(layer, "ssm_conv1d.weight");
+        defer self.cb.free(conv_w);
+        const dt_bias = try self.weight(layer, "ssm_dt.bias");
+        defer self.cb.free(dt_bias);
+        const norm_w = try self.weight(layer, "ssm_norm.weight");
+        defer self.cb.free(norm_w);
+        const index = recurrentIndex(layer);
+        const parity = self.pos % 2;
+        const request: ops.GatedDeltaStepRequest = .{
+            .mixed = qkv,
+            .z = z,
+            .beta = beta,
+            .a = alpha,
+            .conv_weight = conv_w,
+            .a_log = self.constants.a_log[layer].?,
+            .dt_bias = dt_bias,
+            .norm_weight = norm_w,
+            .conv_in = self.seq.conv[index][parity],
+            .conv_out = self.seq.conv[index][1 - parity],
+            .recurrent_in = self.seq.recurrent[index][parity],
+            .recurrent_out = self.seq.recurrent[index][1 - parity],
+            .rows = 1,
+            .key_heads = key_heads,
+            .value_heads = value_heads,
+            .key_head_dim = head_dim,
+            .value_head_dim = head_dim,
+            .kernel = 4,
+            .eps = eps,
+            .head_map = .tiled,
+            .gate = .sigmoid,
+        };
+        const core = (try self.cb.gatedDeltaStep(&request)) orelse try self.hostGatedDelta(&request);
+        defer self.cb.free(core);
+        return self.project(core, layer, "ssm_out.weight", value_heads * head_dim, hidden);
+    }
+
+    /// `gatedDeltaStep` on the host, for a backend whose kernels lack the
+    /// tiled head map or sigmoid gate: read the inputs and the state slot,
+    /// step, and write the next slot.
+    fn hostGatedDelta(self: *Step, request: *const ops.GatedDeltaStepRequest) !CT {
+        const a = self.allocator;
+        const read = struct {
+            fn f(cb: *const ComputeBackend, allocator: std.mem.Allocator, tensor: CT) ![]f32 {
+                return cb.toFloat32(tensor, allocator);
+            }
+        }.f;
+        const mixed = try read(self.cb, a, request.mixed);
+        defer a.free(mixed);
+        const z = try read(self.cb, a, request.z);
+        defer a.free(z);
+        const beta = try read(self.cb, a, request.beta);
+        defer a.free(beta);
+        const alpha = try read(self.cb, a, request.a);
+        defer a.free(alpha);
+        const conv_weight = try read(self.cb, a, request.conv_weight);
+        defer a.free(conv_weight);
+        const a_log = try read(self.cb, a, request.a_log);
+        defer a.free(a_log);
+        const dt_bias = try read(self.cb, a, request.dt_bias);
+        defer a.free(dt_bias);
+        const norm_weight = try read(self.cb, a, request.norm_weight);
+        defer a.free(norm_weight);
+        const conv = try read(self.cb, a, request.conv_in);
+        defer a.free(conv);
+        const matrix = try read(self.cb, a, request.recurrent_in);
+        defer a.free(matrix);
+        const output = try a.alloc(f32, request.rows * request.value_heads * request.value_head_dim);
+        defer a.free(output);
+        try @import("gpt.zig").gatedDeltaStepHost(mixed, z, beta, alpha, conv_weight, a_log, dt_bias, norm_weight, conv, matrix, output, request.rows, request.key_heads, request.value_heads, request.key_head_dim, request.value_head_dim, request.kernel, request.eps, request.head_map, request.gate);
+        for ([_]struct { CT, []const f32, usize }{ .{ request.conv_out, conv, request.kernel }, .{ request.recurrent_out, matrix, request.key_head_dim * request.value_head_dim } }) |entry| {
+            const rows = entry[1].len / entry[2];
+            const fresh = try deviceF32(self.cb, entry[1], rows, entry[2]);
+            defer self.cb.free(fresh);
+            if (!try self.cb.copyRows2D(a, entry[0], 0, fresh, 0, rows, entry[2])) return error.UnsupportedOperation;
+        }
+        return deviceF32(self.cb, output, request.rows, request.value_heads * request.value_head_dim);
+    }
+
+    /// Top 8 of 256 experts by router logit, weighted by a softmax over
+    /// the eight, plus the shared expert scaled by `sigmoid(shared_gate)`.
+    fn moe(self: *Step, layer: usize, mixed: CT) !CT {
+        errdefer std.log.err("qwen4 ops: MoE failed", .{});
+        const router = try self.project(mixed, layer, "ffn_gate_inp.weight", hidden, experts);
+        defer self.cb.free(router);
+        const logits = try self.cb.toFloat32(router, self.allocator);
+        defer self.allocator.free(logits);
+        var ids: [top_k]u32 = undefined;
+        var chosen: [top_k]f32 = undefined;
+        var taken: [experts]bool = @splat(false);
+        for (&ids, &chosen) |*id, *value| {
+            var best: usize = 0;
+            var best_value = -std.math.inf(f32);
+            for (logits, 0..) |logit, e| if (!taken[e] and logit > best_value) {
+                best = e;
+                best_value = logit;
+            };
+            taken[best] = true;
+            id.* = @intCast(best);
+            value.* = best_value;
+        }
+        var weights: [top_k]f32 = undefined;
+        var total: f32 = 0;
+        for (&weights, chosen) |*w, value| {
+            w.* = @exp(value - chosen[0]);
+            total += w.*;
+        }
+        for (&weights) |*w| w.* /= total;
+
+        if (!self.packed_experts) return self.moePerExpert(layer, mixed, &ids, &weights);
+        const repeated = blk: {
+            var rows = try self.cb.concat(mixed, mixed, 1, hidden, hidden);
+            errdefer self.cb.free(rows);
+            var width: usize = 2;
+            while (width < top_k) : (width *= 2) {
+                const next = try self.cb.concat(rows, rows, 1, width * hidden, width * hidden);
+                self.cb.free(rows);
+                rows = next;
+            }
+            const shaped = (try self.cb.reshape2d(rows, top_k, hidden)) orelse return error.UnsupportedOperation;
+            self.cb.free(rows);
+            break :blk shaped;
+        };
+        defer self.cb.free(repeated);
+        const gate_w = try self.weight(layer, "ffn_gate_exps.weight");
+        defer self.cb.free(gate_w);
+        const up_w = try self.weight(layer, "ffn_up_exps.weight");
+        defer self.cb.free(up_w);
+        const down_w = try self.weight(layer, "ffn_down_exps.weight");
+        defer self.cb.free(down_w);
+        const gate = (try self.cb.mulMatId(&.{ .input = repeated, .expert_ids = &ids, .weight = gate_w, .rows = top_k, .in_dim = hidden, .out_dim = expert_width })) orelse {
+            self.packed_experts = false;
+            return self.moePerExpert(layer, mixed, &ids, &weights);
+        };
+        defer self.cb.free(gate);
+        const up = (try self.cb.mulMatId(&.{ .input = repeated, .expert_ids = &ids, .weight = up_w, .rows = top_k, .in_dim = hidden, .out_dim = expert_width })) orelse return error.UnsupportedOperation;
+        defer self.cb.free(up);
+        const activated = try self.swiglu(gate, up);
+        defer self.cb.free(activated);
+        const down = (try self.cb.mulMatId(&.{ .input = activated, .expert_ids = &ids, .weight = down_w, .rows = top_k, .in_dim = expert_width, .out_dim = hidden })) orelse return error.UnsupportedOperation;
+        defer self.cb.free(down);
+        // The route-weighted sum of the eight expert rows.
+        var routed: ?CT = null;
+        errdefer if (routed) |tensor| self.cb.free(tensor);
+        for (weights, 0..) |route_weight, j| {
+            const row = try self.cb.sliceRows2D(self.allocator, down, j, 1, hidden);
+            defer self.cb.free(row);
+            const term = try self.scale(row, route_weight, hidden);
+            if (routed) |prior| {
+                defer self.cb.free(term);
+                routed = try self.cb.add(prior, term);
+                self.cb.free(prior);
+            } else routed = term;
+        }
+
+        defer self.cb.free(routed.?);
+        return self.addShared(layer, mixed, routed.?);
+    }
+
+    /// Each selected expert as its own linear over a per-expert view of the
+    /// packed tensor (`blk.L.ffn_*_exps.weight#e`), for a backend whose
+    /// `mulMatId` does not take the packed quantization.
+    fn moePerExpert(self: *Step, layer: usize, mixed: CT, ids: *const [top_k]u32, weights: *const [top_k]f32) !CT {
+        var routed: ?CT = null;
+        defer if (routed) |tensor| self.cb.free(tensor);
+        var key_buf: [128]u8 = undefined;
+        for (ids, weights) |id, route_weight| {
+            const gate = try self.project(mixed, layer, try std.fmt.bufPrint(&key_buf, "ffn_gate_exps.weight#{d}", .{id}), hidden, expert_width);
+            defer self.cb.free(gate);
+            const up = try self.project(mixed, layer, try std.fmt.bufPrint(&key_buf, "ffn_up_exps.weight#{d}", .{id}), hidden, expert_width);
+            defer self.cb.free(up);
+            const activated = try self.swiglu(gate, up);
+            defer self.cb.free(activated);
+            const down = try self.project(activated, layer, try std.fmt.bufPrint(&key_buf, "ffn_down_exps.weight#{d}", .{id}), expert_width, hidden);
+            defer self.cb.free(down);
+            const term = try self.scale(down, route_weight, hidden);
+            if (routed) |prior| {
+                defer self.cb.free(term);
+                routed = try self.cb.add(prior, term);
+                self.cb.free(prior);
+            } else routed = term;
+        }
+        return self.addShared(layer, mixed, routed.?);
+    }
+
+    /// `routed + shared_expert(mixed) * sigmoid(shared_gate(mixed))`.
+    fn addShared(self: *Step, layer: usize, mixed: CT, routed: CT) !CT {
+        const shared_gate_proj = try self.project(mixed, layer, "ffn_gate_shexp.weight", hidden, expert_width);
+        defer self.cb.free(shared_gate_proj);
+        const shared_up = try self.project(mixed, layer, "ffn_up_shexp.weight", hidden, expert_width);
+        defer self.cb.free(shared_up);
+        const shared_activated = try self.swiglu(shared_gate_proj, shared_up);
+        defer self.cb.free(shared_activated);
+        const shared = try self.project(shared_activated, layer, "ffn_down_shexp.weight", expert_width, hidden);
+        defer self.cb.free(shared);
+        const shared_logit = try self.cb.linearNoBias(mixed, self.constants.shared_gate[layer], 1, hidden, 1);
+        defer self.cb.free(shared_logit);
+        const shared_scale = try self.cb.sigmoid(shared_logit);
+        defer self.cb.free(shared_scale);
+        const scale_row = try self.cb.linearNoBias(shared_scale, self.constants.ones_column, 1, 1, hidden);
+        defer self.cb.free(scale_row);
+        const shared_scaled = try self.cb.multiply(shared, scale_row);
+        defer self.cb.free(shared_scaled);
+        return self.cb.add(shared_scaled, routed);
+    }
+
+    /// `g * sigmoid(g) * u`.
+    fn swiglu(self: *Step, gate: CT, up: CT) !CT {
+        const activated = try self.cb.silu(gate);
+        defer self.cb.free(activated);
+        return self.cb.multiply(activated, up);
+    }
+
+    fn run(self: *Step) !CT {
+        errdefer std.log.err("qwen4 ops: step at {d} failed", .{self.pos});
+        const token = self.seq.tokens.items[self.pos];
+        const table = try self.weight(null, "token_embd.weight");
+        defer self.cb.free(table);
+        const embedded = self.cb.embeddingLookup(table, &.{token}, 1, hidden) catch |err| {
+            std.log.err("qwen4 ops: token embedding failed: {s}", .{@errorName(err)});
+            return err;
+        };
+        defer self.cb.free(embedded);
+        var res = try self.broadcastStreams(embedded);
+        defer self.cb.free(res);
+        trace(self.cb, self.allocator, self.pos, "embed", null, embedded);
+        for (0..layers) |layer| {
+            errdefer std.log.err("qwen4 ops: in layer {d}", .{layer});
+            if (layer == 1) {
+                const next = try self.ple(res);
+                self.cb.free(res);
+                res = next;
+            }
+            trace(self.cb, self.allocator, self.pos, "res", layer, res);
+            const attn = try self.mix(layer, "hc_attn", res, self.constants.hc_attn_norm[layer]);
+            trace(self.cb, self.allocator, self.pos, "attn_mixed", layer, attn.mixed);
+            defer self.cb.free(attn.mixed);
+            defer self.cb.free(attn.inject.?);
+            const update = if (isAttentionLayer(layer)) try self.attention(layer, attn.mixed) else try self.recurrent(layer, attn.mixed);
+            defer self.cb.free(update);
+            trace(self.cb, self.allocator, self.pos, "mixer_out", layer, update);
+            const after_attn = try self.addStreams(res, update, attn.inject.?);
+            self.cb.free(res);
+            res = after_attn;
+            const ffn = try self.mix(layer, "hc_ffn", res, self.constants.hc_ffn_norm[layer]);
+            defer self.cb.free(ffn.mixed);
+            defer self.cb.free(ffn.inject.?);
+            trace(self.cb, self.allocator, self.pos, "ffn_mixed", layer, ffn.mixed);
+            const moe_out = try self.moe(layer, ffn.mixed);
+            defer self.cb.free(moe_out);
+            trace(self.cb, self.allocator, self.pos, "moe_out", layer, moe_out);
+            const after_ffn = try self.addStreams(res, moe_out, ffn.inject.?);
+            self.cb.free(res);
+            res = after_ffn;
+        }
+        const head = try self.mix(null, "output_hc", res, self.constants.output_norm);
+        defer self.cb.free(head.mixed);
+        return self.project(head.mixed, null, "output.weight", hidden, vocab);
+    }
+};
+
+/// Append `token` and run its step: the logits for the next token, `[1, vocab]`.
+pub fn step(cb: *const ComputeBackend, allocator: std.mem.Allocator, constants: *const Constants, seq: *Sequence, token: i64) !CT {
+    if (seq.position() >= seq.capacity) return error.SequenceTooLong;
+    try seq.tokens.append(seq.allocator, token);
+    errdefer _ = seq.tokens.pop();
+    // Routed experts go through per-expert views: no backend's mulMatId
+    // takes the packed 3D Q4_K/Q6_K tensors, and touching one on a GPU
+    // backend would make all 256 experts of that projection resident.
+    var state: Step = .{ .cb = cb, .allocator = allocator, .constants = constants, .seq = seq, .pos = seq.position() - 1, .packed_experts = false };
+    return state.run();
+}
+
+/// The greedy next token after `logits`.
+pub fn greedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, logits: CT) !u32 {
+    if (try cb.argmaxRowsSuppress(logits, 0, 1, vocab, &.{}, allocator)) |picked| {
+        defer allocator.free(picked);
+        return picked[0];
+    }
+    const values = try cb.toFloat32(logits, allocator);
+    defer allocator.free(values);
+    return @intCast(std.mem.indexOfMax(f32, values));
+}
+
+test "Qwen4 layer kinds and state indices" {
+    var attention: usize = 0;
+    for (0..layers) |layer| {
+        if (isAttentionLayer(layer)) {
+            try std.testing.expectEqual(attention, attentionIndex(layer));
+            attention += 1;
+        } else try std.testing.expect(recurrentIndex(layer) < layers - layers / 4);
+    }
+    try std.testing.expectEqual(@as(usize, 10), attention);
+    try std.testing.expectEqual(@as(usize, 8192), conv_channels);
+}

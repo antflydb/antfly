@@ -350,6 +350,8 @@ pub fn runFromArgs(
         try inference.native_run_artifact.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "transcribe")) {
         try inference.native_transcribe.main(allocator, init.io, command_args);
+    } else if (std.mem.eql(u8, command, "qwen4-ops")) {
+        try inference.native_qwen4_ops.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "diarize")) {
         try inference.native_nemotron3_diarization.diarizeMain(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "shots")) {

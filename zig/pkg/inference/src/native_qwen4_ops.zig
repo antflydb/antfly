@@ -1,0 +1,240 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `qwen4-ops <model dir> <prompt> [--backend native|metal] [--max-tokens N]`:
+//! greedy Qwen4 decode through `architectures/qwen4_ops.zig`, one token per
+//! step (the prompt too). It prints the generated ids and text, so a run can
+//! be checked token for token against the CUDA session's `chat`.
+
+const std = @import("std");
+const build_options = @import("build_options");
+const ops = @import("ops/ops.zig");
+const compute_factory = @import("backends/compute_factory.zig");
+const native = @import("ops/native_compute.zig");
+const tensor_store_mod = @import("models/tensor_store.zig");
+const qwen4 = @import("architectures/qwen4_ops.zig");
+const qwen4_session = @import("architectures/qwen4_session.zig");
+const generation = @import("pipelines/generation.zig");
+const gguf_meta = @import("gguf/root.zig").metadata;
+const MetalWeights = if (build_options.enable_metal) @import("ops/gpu_hosted_store.zig").WeightStore else void;
+
+const Backend = enum { native, metal };
+
+const Opened = struct {
+    cb: ops.ComputeBackend,
+    native_store: ?*native.WeightStore = null,
+    metal_store: if (build_options.enable_metal) ?*MetalWeights else void = if (build_options.enable_metal) null else {},
+
+    fn close(self: *Opened, allocator: std.mem.Allocator) void {
+        self.cb.deinit();
+        if (self.native_store) |store| {
+            store.deinitOwned();
+            allocator.destroy(store);
+        }
+        if (comptime build_options.enable_metal) if (self.metal_store) |store| compute_factory.closeMetalWeights(allocator, store);
+    }
+};
+
+/// Every GGUF tensor as a lazy weight under its own name, and each routed
+/// expert as `<name>#<expert>`: linears read the mapped quantized rows, so
+/// nothing is copied up front.
+fn open(allocator: std.mem.Allocator, io: std.Io, gguf_path: []const u8, backend: Backend) !Opened {
+    const gguf_store = try tensor_store_mod.GgufStore.initAbsolute(allocator, gguf_path);
+    var tensor_store: ?tensor_store_mod.TensorStore = gguf_store.tensorStore();
+    errdefer if (tensor_store) |store| store.deinit();
+    const parsed = gguf_store.parsed;
+    switch (backend) {
+        .native => {
+            const store = try allocator.create(native.WeightStore);
+            errdefer allocator.destroy(store);
+            store.* = .{ .allocator = allocator, .resident_weights = .empty, .lazy_weights = .empty };
+            store.tensor_store = tensor_store;
+            tensor_store = null;
+            errdefer store.deinitOwned();
+            for (parsed.tensors) |t| try registerTensor(allocator, &store.lazy_weights, store.tensor_store.?, t.name);
+            const cb = try compute_factory.createNative(allocator, store, null, io, .{ .prepare_native_weight_matrices = false });
+            return .{ .cb = cb, .native_store = store };
+        },
+        .metal => {
+            if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
+            const store = try allocator.create(MetalWeights);
+            errdefer allocator.destroy(store);
+            store.* = .{ .allocator = allocator, .prefix = "", .lazy_weights = .empty, .tensor_store = tensor_store.?, .f32_weight_borrow = .canonical_mapped };
+            const source = tensor_store.?;
+            tensor_store = null;
+            errdefer compute_factory.closeMetalWeights(allocator, store);
+            for (parsed.tensors) |t| try registerTensor(allocator, &store.lazy_weights, source, t.name);
+            try compute_factory.initializeMetalWeightPrefetch(allocator, store, false);
+            const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{});
+            return .{ .cb = cb, .metal_store = store };
+        },
+    }
+}
+
+fn registerTensor(allocator: std.mem.Allocator, lazy_weights: anytype, source: tensor_store_mod.TensorStore, name: []const u8) !void {
+    var ref = try source.describeTensor(allocator, name);
+    errdefer ref.deinit(allocator);
+    const key = try allocator.dupe(u8, name);
+    errdefer allocator.free(key);
+    if (std.mem.endsWith(u8, name, "_exps.weight")) {
+        for (0..qwen4.experts) |expert| {
+            const expert_key = try std.fmt.allocPrint(allocator, "{s}#{d}", .{ name, expert });
+            errdefer allocator.free(expert_key);
+            try lazy_weights.put(allocator, expert_key, .{ .tensor_ref = .{
+                .name = try allocator.dupe(u8, expert_key),
+                .source_name = try allocator.dupe(u8, ref.name),
+                .byte_len = ref.byte_len / qwen4.experts,
+                .quantized = ref.quantized,
+                .packed_expert_index = @intCast(expert),
+                .packed_expert_count = qwen4.experts,
+                .expert_slice = true,
+            } });
+        }
+    }
+    try lazy_weights.put(allocator, key, .{ .tensor_ref = ref });
+}
+
+fn pleConfig(gguf_path: []const u8, allocator: std.mem.Allocator) ![35]u64 {
+    const gguf_store = try tensor_store_mod.GgufStore.initAbsolute(allocator, gguf_path);
+    defer gguf_store.tensorStore().deinit();
+    const view = gguf_meta.View.init(&gguf_store.parsed);
+    var cfg: [35]u64 = undefined;
+    var index: usize = 0;
+    for ([_][]const u8{ "qwen4exp.ple.layer_multipliers", "qwen4exp.ple.head_offsets", "qwen4exp.ple.head_vocab_sizes" }, [_]usize{ 3, 16, 16 }) |key, count| {
+        const field = view.find(key) orelse return error.InvalidMetadata;
+        if (field.value != .array or field.value.array.values.len != count) return error.InvalidMetadata;
+        for (field.value.array.values) |item| {
+            cfg[index] = switch (item) {
+                .u64 => |value| value,
+                .u32 => |value| value,
+                else => return error.InvalidMetadata,
+            };
+            index += 1;
+        }
+    }
+    return cfg;
+}
+
+/// The mapped bytes of the PLE table, kept by the store they come from.
+fn pleTable(allocator: std.mem.Allocator, gguf_path: []const u8) !struct { store: *tensor_store_mod.GgufStore, bytes: []const u8 } {
+    const store = try tensor_store_mod.GgufStore.initAbsolute(allocator, gguf_path);
+    errdefer store.tensorStore().deinit();
+    for (store.parsed.tensors) |t| if (std.mem.eql(u8, t.name, "per_layer_token_embd.weight")) {
+        const len = @import("gguf/root.zig").tensor_types.byteLen(t.tensor_type, t.dimensions) orelse return error.UnsupportedTensorType;
+        const offset: usize = @intCast(t.data_offset);
+        return .{ .store = store, .bytes = store.rawData()[offset..][0..@intCast(len)] };
+    };
+    return error.TensorNotFound;
+}
+
+fn findGguf(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]u8 {
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".gguf"))
+            return std.fs.path.join(allocator, &.{ dir_path, entry.name });
+    }
+    return error.FileNotFound;
+}
+
+pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    if (args.len < 2) {
+        std.debug.print("usage: qwen4-ops <model dir> <prompt> [--backend native|metal] [--max-tokens N]\n", .{});
+        return error.InvalidArguments;
+    }
+    const dir = args[0];
+    const prompt_text = args[1];
+    var backend: Backend = .native;
+    var max_tokens: usize = 32;
+    // `--one-step N`: run only the first N prompt tokens (with
+    // ANTFLY_QWEN4_OPS_TRACE=1, to compare backends stage by stage).
+    var one_step: usize = 0;
+    var i: usize = 2;
+    while (i + 1 < args.len) : (i += 2) {
+        if (std.mem.eql(u8, args[i], "--backend")) {
+            backend = std.meta.stringToEnum(Backend, args[i + 1]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, args[i], "--one-step")) {
+            one_step = try std.fmt.parseInt(usize, args[i + 1], 10);
+        } else if (std.mem.eql(u8, args[i], "--max-tokens")) {
+            max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10);
+        } else return error.InvalidArguments;
+    }
+    const gguf_path = try findGguf(allocator, io, dir);
+    defer allocator.free(gguf_path);
+    const tokenizer_path = try std.fs.path.join(allocator, &.{ dir, "tokenizer.json" });
+    defer allocator.free(tokenizer_path);
+    const tokenizer_bytes = try std.Io.Dir.cwd().readFileAlloc(io, tokenizer_path, allocator, .unlimited);
+    defer allocator.free(tokenizer_bytes);
+    const hf = try @import("inference_hf_tokenizer").HfTokenizer.loadFromBytes(allocator, tokenizer_bytes);
+    defer hf.deinitSelf();
+    const tokenizer = hf.tokenizer();
+    const messages = [_]generation.Message{.{ .role = "user", .content = prompt_text }};
+    const prompt_ids = try qwen4_session.prompt(allocator, tokenizer, &messages, .off, 2048);
+    defer allocator.free(prompt_ids);
+
+    const cfg = try pleConfig(gguf_path, allocator);
+    var opened = try open(allocator, io, gguf_path, backend);
+    defer opened.close(allocator);
+    const cb = &opened.cb;
+    const ple_table = try pleTable(allocator, gguf_path);
+    defer ple_table.store.tensorStore().deinit();
+    var constants = qwen4.loadConstants(cb, allocator, cfg, ple_table.bytes) catch |err| {
+        std.log.err("qwen4 ops: loading constants failed: {s}", .{@errorName(err)});
+        return err;
+    };
+    defer constants.deinit(cb);
+    var seq = qwen4.Sequence.init(cb, allocator, @min(2048, prompt_ids.len + max_tokens + 1)) catch |err| {
+        std.log.err("qwen4 ops: sequence state failed: {s}", .{@errorName(err)});
+        return err;
+    };
+    defer seq.deinit(cb);
+
+    const now = @import("antfly_platform").time.monotonicNs;
+    const started = now();
+    var next: u32 = 0;
+    for (prompt_ids[0..if (one_step != 0) @min(one_step, prompt_ids.len) else prompt_ids.len]) |id| {
+        const logits = try qwen4.step(cb, allocator, &constants, &seq, id);
+        defer cb.free(logits);
+        next = try qwen4.greedy(cb, allocator, logits);
+    }
+    if (one_step != 0) return;
+    const prefilled = now();
+    const prefill_ns = prefilled - started;
+    var out: std.ArrayList(u32) = .empty;
+    defer out.deinit(allocator);
+    while (out.items.len < max_tokens) {
+        try out.append(allocator, next);
+        if (next == qwen4.vocab or next == 248044 or next == 248046) break;
+        const logits = try qwen4.step(cb, allocator, &constants, &seq, next);
+        defer cb.free(logits);
+        next = try qwen4.greedy(cb, allocator, logits);
+    }
+    const decode_ns = now() - prefilled;
+    std.debug.print("qwen4-ops: backend={s} prompt_tokens={d} prefill_s={d:.2} decode_tok_per_s={d:.3}\nids:", .{
+        @tagName(backend),
+        prompt_ids.len,
+        @as(f64, @floatFromInt(prefill_ns)) / 1e9,
+        @as(f64, @floatFromInt(out.items.len)) / (@as(f64, @floatFromInt(decode_ns)) / 1e9),
+    });
+    for (out.items) |id| std.debug.print(" {d}", .{id});
+    std.debug.print("\ntext: ", .{});
+    for (out.items, 0..) |id, index| {
+        const piece = try tokenizer.decodeToken(allocator, @intCast(id), index == 0);
+        defer allocator.free(piece);
+        std.debug.print("{s}", .{piece});
+    }
+    std.debug.print("\n", .{});
+}

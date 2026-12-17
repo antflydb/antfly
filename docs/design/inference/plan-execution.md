@@ -1204,6 +1204,33 @@ the table can stay on the device. The step's side weights (conv kernel,
 `A_log`, `dt_bias`, norm) are cached by the model value's identity; read
 back on every step, they would also stall a pipelined frame.
 
+## Qwen4 on ComputeBackend ops
+
+`architectures/qwen4_ops.zig` writes Qwen4's decode step (the CUDA graph
+in `qwen4_graph.zig`) against backend-neutral ops, so native and Metal run
+the model:
+
+- The four-stream hyper-connection residual: per-stream RMS norm, a
+  8192-to-260 projection (256 SiLU-activated, 4 inject gates), a projection
+  back up to a per-stream gate, and the mean of the gated streams; a layer's
+  output returns to every stream scaled by `2 * sigmoid(inject)`.
+- Layer 1's n-gram per-layer embedding: hashed rows of a 160M-row Q5_0
+  table, a key/query gate per stream and a dilated depthwise conv over the
+  last ten positions.
+- Gated DeltaNet layers through `gatedDeltaStep` with the tiled head map
+  and sigmoid gate (two-slot state, as for Qwen 3.5), and every fourth
+  layer gated attention through `cacheAppendAttention`.
+- Top 8 of 256 SwiGLU experts plus a sigmoid-gated shared expert. Each
+  routed expert is its own lazy weight (`blk.L.ffn_*_exps.weight#e`, a view
+  of the packed tensor), so a GPU backend loads only the experts a token
+  selects; no backend's `mulMatId` takes the packed 3D Q4_K/Q6_K tensors.
+
+Routing and the PLE stream gates read back to the host for now, and on
+Metal the Gated DeltaNet step falls back to the host (the qualified Metal
+kernels group heads and gate with SiLU). `antfly-inference-dev qwen4-ops
+<model dir> <prompt> --backend native|metal` decodes greedily and prints
+the ids and text for comparison with the CUDA session's `chat`.
+
 ## Not done
 
 - **Decoders beyond the plain step.** A planned decode step serves the
