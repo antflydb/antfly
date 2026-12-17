@@ -89,6 +89,8 @@ def rotation_evidence(log, node, targets):
                 row["format"] != "directory_key"
                 or dependency.key_reference != f"{node}-{role}-{generation}"
                 or not re.fullmatch("[0-9a-f]{32}", row["store_id"])
+                or not isinstance(row.get("sha256"), str)
+                or not re.fullmatch("[0-9a-f]{64}", row["sha256"])
             ):
                 raise ValueError("invalid directory rotation receipt")
         if old["sha256"] == new["sha256"] or any(
@@ -101,6 +103,7 @@ def rotation_evidence(log, node, targets):
                 voter=node,
                 store=path,
                 store_id=new["store_id"],
+                envelope_sha256=new["sha256"],
                 wrapping_key_id=new["wrapping_key_id"],
                 old_key_rejected=True,
                 key_dependency=new["key_dependency"],

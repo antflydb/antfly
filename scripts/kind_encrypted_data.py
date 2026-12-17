@@ -371,6 +371,7 @@ class DataDrill(Drill):
             self.connect(node)
             if self.pvc_uid(node) != self.claims[node]:
                 raise RuntimeError("data PVC replaced")
+            self.verify_envelopes(node, self.stores(node))
             self.check_rows(node, local=True)
             verified.append(
                 dict(voter=node, pvc_uid=self.claims[node], local_rows=len(self.docs))

@@ -239,8 +239,10 @@ class VolumeDrill(DataDrill):
             volumes = self.replace_volumes(Path(directory))
         for node in NODES:
             self.launch(node, 2)
+        verified = 0
         for node in NODES:
             self.connect(node)
+            verified += self.verify_envelopes(node, self.catalog_stores(node))
         self.check()
         if self.placement() != self.group:
             raise RuntimeError("restored catalog placement mismatch")
@@ -248,6 +250,7 @@ class VolumeDrill(DataDrill):
             self.launch(node, 2)
         for node in DATA:
             self.connect(node)
+            verified += self.verify_envelopes(node, self.stores(node))
             self.check_rows(node, local=True)
         self.write(DATA[0])
         for node in DATA:
@@ -257,6 +260,7 @@ class VolumeDrill(DataDrill):
         report.update(
             audit="kind-volume-recovery",
             volumes=volumes,
+            restored_envelopes=verified,
             post_restore_writes=1,
             writes=len(self.docs),
         )

@@ -379,6 +379,22 @@ class Drill:
             claims[node] = uid
         return dict(pvc_uids=claims, tables=len(self.receipts))
 
+    def verify_envelopes(self, node, targets):
+        expected = {f"/disk/replicas/{path}/directory.key" for _, path, _ in targets}
+        rows = [row for row in self.evidence if row["voter"] == node]
+        digests = {
+            "/disk/replicas/" + row["store"] + "/directory.key": row["envelope_sha256"]
+            for row in rows
+        }
+        if not expected or len(rows) != len(targets) or digests.keys() != expected:
+            raise RuntimeError("incomplete envelope inventory")
+        output = run(
+            self.kube + ["exec", f"voter-{node}", "--", "sha256sum", *sorted(expected)]
+        )
+        if output.splitlines() != [f"{digests[p]}  {p}" for p in sorted(expected)]:
+            raise RuntimeError(f"reopened envelope mismatch on voter {node}")
+        return len(rows)
+
     def complete_rotation(self, node, receipts):
         stores = [item["store_id"] for item in [*self.evidence, *receipts]]
         if len(stores) != len(set(stores)):
@@ -432,6 +448,7 @@ class Drill:
             self.connect(node)
             if self.pvc_uid(node) != claims[node]:
                 raise RuntimeError("catalog PVC replaced")
+            self.verify_envelopes(node, self.catalog_stores(node))
         self.check()
         return {"pvc_uids": [claims[n] for n in NODES], "tables": len(self.receipts)}
 

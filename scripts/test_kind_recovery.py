@@ -81,6 +81,8 @@ def test_rotation_matches_owner_and_store():
         ("index_format", "primary"),
         ("required_wal_cipher", None),
         ("sha256", "1" * 64),
+        ("sha256", None),
+        ("sha256", "z" * 64),
         ("wrapping_key_id", "3-wal-1"),
         ("format", "root"),
     ],
@@ -278,6 +280,7 @@ def test_cold_catalog_requires_outage_and_same_catalog(monkeypatch, fault):
 
     drill = voters.Drill("unused", "fixture", "fixture")
     claims = {n: f"claim-{n}" for n in voters.NODES}
+    monkeypatch.setattr(drill, "verify_envelopes", lambda node, targets: len(targets))
     drill.receipts = {"docs": 41}
     drill.forwards.update(dict.fromkeys(voters.NODES))
     events = []
@@ -389,3 +392,21 @@ def test_rolling_check_requires_whole_fleet(monkeypatch, rotated, fault):
             )
         ]
         assert drill.evidence[-1] == receipts[0]
+
+
+def test_reopened_envelopes_match_rotation_inventory(monkeypatch):
+    import kind_encrypted_voters as voters
+
+    drill = voters.Drill("unused", "fixture", "fixture")
+    drill.evidence = check(report(1), report(2))
+    targets = [("wal", "wal", "journal")]
+    path = "/disk/replicas/wal/directory.key"
+    digest = "2" * 64
+    monkeypatch.setattr(voters, "run", lambda cmd: f"{digest}  {path}\n")
+    assert drill.verify_envelopes(3, targets) == 1
+    with pytest.raises(RuntimeError, match="inventory"):
+        drill.verify_envelopes(3, targets + [("data", "other", "apply")])
+    for output in [f"{'1' * 64}  {path}", f"{digest}  {path}.old", ""]:
+        monkeypatch.setattr(voters, "run", lambda cmd: output)
+        with pytest.raises(RuntimeError, match="mismatch"):
+            drill.verify_envelopes(3, targets)
