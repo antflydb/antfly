@@ -343,6 +343,62 @@ run. Three of four runs failed this additional check. Keep the setting
 experimental. These small burst results do not establish a gain on
 large replacement indexes.
 
+### Small full rewrites after an append burst
+
+Use the adaptive idle schedule above. At the eight-delta limit an
+optional full rewrite now requires eight missed intervals, twice the
+delta delay. Including the base, all nine segments must total at most
+64 MiB and the pending WAL must cover at least their mean size. This
+rule only advances due soft work under the experimental adaptive policy.
+The original idle deadline and required checkpoint paths still apply.
+
+Linux ReleaseFast fixture
+`315f2c3dc2b103780e26c6fc2d4e7b1affbd73ef01f4b067c6f64457ab5d65b3`
+used 4 CPUs, 8 GiB and 300 read IOPS. Starting with 4,096 synthetic
+vectors it added 18,432 in nine windows. Both trial orders under both
+reader loads passed the full gate. All 37 ordered boundaries matched
+the previous experiment. Reopening recovered 549/800 recall hits.
+The candidate accumulated up to 990 chunks across 228 leaves and
+cleared all due debt. Search figures below use final-window p95 for
+ingestion, pre-drain and steady state, and pooled overlapping requests
+across the nine windows for background work. Ranges cover trial orders.
+
+| Measurement | PR defaults | Adaptive candidate |
+|---|---:|---:|
+| Ingestion | 3.09–6.22 ms | 1.32–1.40 ms |
+| Published before drain | 1.76–1.92 ms | 1.12–1.21 ms |
+| Worker, continuous | 1.54–1.59 ms | 1.09–1.10 ms |
+| Worker, intermittent | 1.49–1.53 ms | 1.81–2.08 ms |
+| Drained warm | 1.24–1.39 ms | 0.96–1.08 ms |
+| Guest reads / writes | 3,289–3,290 / 104–120 | 270 / 103–115 |
+| Logical bytes per WAL byte | 2.64 | 2.28 |
+| Device write bytes per insert | 1,460 | 1,470 |
+| Active consolidation work | 3.51–3.84 s | 0.21–0.26 s |
+| Eligibility waits | 0 s | 4.50–4.56 s |
+| Apply rows/s | 6,557–7,080 | 27,910–28,765 |
+| Rows/s including consolidation and waits | 2,776–3,013 | 3,368–3,439 |
+
+The slowest relative drained window still improved p95 by 15.8%.
+Intermittent worker overlap regressed even for the 72 same-position
+queries in each order. The candidate waited before launching work while
+the control began immediately. Those paired samples recorded no major
+faults. The scheduling change reduced the last eligibility wait from
+four polls to one. It did not reduce physical bytes written per insert.
+These measurements cover the combined experimental settings and
+cannot attribute all differences to the scheduling change.
+
+As a diagnostic, the same binary repeated both orders with
+`ANTFLY_BENCH_MATCH_IDLE=1`. With equal two-second pauses, 72 queries
+per order overlapped both workers at matching positions. Worker p95
+was 3.21 vs 2.46 ms with defaults first and 3.13 vs 2.28 ms with rows
+first (defaults vs candidate). Neither burst incurred major faults.
+The candidate's additional worker penalty relative to its no-worker
+burst, minus the equivalent control penalty, averaged −0.15 and −0.09 ms.
+Its p95 was +0.88 and +0.91 ms. This points to differing idle history
+as a contributor to the intermittent result. Individual queries can
+still slow down. These diagnostics change the schedule and do not
+replace the original measurements. Keep the policy experimental.
+
 ### Isolate cold checkpoint reads
 
 Build just the checkpoint test with `zig build install-checkpoint-layout-bench`
