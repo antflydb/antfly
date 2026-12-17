@@ -125,6 +125,30 @@ class ScaleTests(unittest.TestCase):
         self.assertIsNone(paired["latency_ms"]["p95"])
         self.assertEqual(paired["scan_ms"]["hbc_scan_bandwidth_queue_ns"]["mean"], 3)
         self.assertEqual(report["overlap"]["paired_all"]["matched"], 32)
+        # The faster probe ends before slot two, but must be scored against
+        # the same two positions as the shipping arm, even out of order.
+        probe.update(
+            probe_end_s=0.75,
+            probe_ms=500,
+            scheduled_during_probe=1,
+            requests_overlapping_probe=1,
+        )
+        probe["requests"].reverse()
+        fixed = scan_comparison(trials, "8:0")["common_slots"]["shipping_exposure"]
+        self.assertTrue(fixed["complete"])
+        self.assertEqual(fixed["matched"], 2)
+        self.assertEqual(fixed["arms"]["timed_rotation"]["latency_ms"]["mean"], 3.5)
+        self.assertEqual(fixed["arms"]["shipping"]["latency_ms"]["mean"], 0)
+        probe["requests"].reverse()
+        lost = deepcopy(trials)
+        flank = lost[1]["scan_waves"]["after"]
+        flank["requests"][1] = {"i": 1, "error": "timeout"}
+        flank.update(completed=31, errors=1)
+        fixed = scan_comparison(lost, "8:0")["common_slots"]["shipping_exposure"]
+        self.assertFalse(fixed["complete"])
+        self.assertEqual((fixed["positions"], fixed["matched"]), (2, 1))
+        self.assertTrue(all(a["matched"] == 1 for a in fixed["arms"].values()))
+        self.assertEqual(fixed["arms"]["timed_rotation"]["latency_ms"]["mean"], 0)
         for key, value in (
             ("ordered_sha256", "6" * 64),
             ("read_cap", {"initial": cap}),
