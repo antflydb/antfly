@@ -130,9 +130,11 @@ pub const ranked_background_capability: u64 = 2;
 pub const ranked_window_capability: u64 = 4;
 
 fn rankedReply(alloc: std.mem.Allocator, revision: owner_mod.Owner.RankedRevision, capabilities: u64) ![]u8 {
-    var reply = revision;
-    if (capabilities & ranked_window_capability == 0) reply.visibility_window = null;
-    return encode(alloc, .{ .ranked_revision = reply });
+    // A migrated owner cannot let an older coordinator certify this pin
+    // using only its physical revision, even when every replica is current.
+    if (revision.visibility_window != null and capabilities & ranked_window_capability == 0)
+        return error.RetainedReadScopeChanged;
+    return encode(alloc, .{ .ranked_revision = revision });
 }
 
 test "retained read client search cohort negotiates logical intervals with strict legacy peers" {
@@ -147,7 +149,14 @@ test "retained read client search cohort negotiates logical intervals with stric
         .sequence_domain = @splat(2),
         .visibility_window = clock.Window.init(@splat(1), @splat(2), try clock.Interval.point(try clock.Time.tick(100).next()), 2, 3),
     };
-    const legacy = try rankedReply(a, rev, 0);
+    try std.testing.expectError(error.RetainedReadScopeChanged, rankedReply(a, rev, 0));
+    var empty = rev;
+    empty.visibility_window.?.since = @splat(0);
+    empty.visibility_window.?.upper = @splat(0);
+    try std.testing.expectError(error.RetainedReadScopeChanged, rankedReply(a, empty, ranked_placement_capability));
+    var old = rev;
+    old.visibility_window = null;
+    const legacy = try rankedReply(a, old, 0);
     defer a.free(legacy);
     try std.testing.expect(std.mem.indexOf(u8, legacy, "visibility_window") == null);
     const modern = try rankedReply(a, rev, ranked_window_capability);
@@ -251,7 +260,9 @@ pub fn executeWithCodec(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope:
             return encode(alloc, .{ .token = token, .sequence = ranked_placement_capability | ranked_background_capability | ranked_window_capability });
         },
         .ranked_pin => {
-            const revision = try owner.pinRanked(scope, input.token orelse return error.InvalidRetainedReadToken, input.ranked_capture.?);
+            const token = input.token orelse return error.InvalidRetainedReadToken;
+            const revision = try owner.pinRanked(scope, token, input.ranked_capture.?);
+            errdefer owner.registry.close(token, scope) catch {};
             return rankedReply(alloc, revision, input.sequence);
         },
         .ranked_stats, .ranked_search, .ranked_temporal, .ranked_background => {

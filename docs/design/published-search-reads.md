@@ -70,6 +70,19 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
 
 ## Commit-time visibility checkpoint
 
+- [x] Reject disjoint windows at equal physical targets before reducing
+  a sum. Reject an empty window on either side, mixed legacy evidence
+  and invalid lineage after an empty window. Reacquire after the idle
+  close. Both branches passed the 38 cohort tests.
+- [x] A migrated owner declines a peer without window negotiation.
+  A minimum from an earlier cohort waits for its requested revision
+  and cannot hide a lineage mismatch. The combined
+  `zig build antfly-api-ranked-cohort-test statement-admission-test antfly-api-owner-authorization-test -Dstrip=true -j1`
+  passed 52 on main and 51 on v0.3.x with zero skips or leaks.
+- [ ] Prevent a complete route from silently reverting to legacy after
+  migration. Bind activation to durable topology and test replacement
+  of every owner with a peer lacking interval support.
+
 - [x] **Ordinary ordered apply.** Exercise the actual ordered batch
   entry point on a migrated root. Require gaps in log positions,
   a regressing proposal clock, an increment replayed exactly once,
@@ -94,7 +107,7 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
 - [x] Cold selection from two supplied owner windows succeeds without
   a history cache or replay budget. Reject owner replacement, mismatched
   lineage, unapplied closes and disjoint intervals. Negotiate the RPC
-  field and omit it for legacy peers. `zig build antfly-api-ranked-cohort-test
+  field. Only unmigrated owners may omit it for legacy peers. `zig build antfly-api-ranked-cohort-test
   statement-admission-test -Dstrip=true -j1` passed 47 tests on main and
   46 on v0.3.x, zero skips or leaks. Includes native assignment recovery,
   idempotent replay, cross-incarnation rejection and a pending close.
@@ -104,6 +117,12 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
   their fences before returning. The ranked cohort target passed 38 tests
   per branch, including this case. This exercises offline baseline and
   close records, without a live Raft rollout.
+- [x] Follow ordered updates on one owner and idle closes on another.
+  Advance both after pinning tick 12. The sum stays 17, then a fresh
+  cohort at tick 21 returns 38. Each reduction returns one match and
+  zero hits. The local two-owner test ran in
+  `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1` on
+  both branches with 38 passes each, no skips or leaks.
 - [x] At main `aad5c5de94` all 18 selected HTTP cases passed, including
   distributed minimum revisions. The 120,000-row case ran 60 writes and
   28 reads with p99 of 296 ms and 3,015 ms respectively. The 11 selected
@@ -133,7 +152,25 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
 - [ ] Release an unsuccessful first page before a different revision
   needs the same retained slot. On both branches a forced reranker 500
   produced a 503 and left one binding. With capacity one the next query
-  returned 422. Verify cleanup preserves delivered and borrowed cursors.
+  returned 422. The strict reproduction requires the second request to
+  succeed without waiting for expiry. It then checks that a third revision
+  cannot displace the delivered token and the token still resumes.
+  From `zig/` run `uv run --project e2e/antfly pytest -q e2e/antfly/repro_native_rerank_budget.py`.
+  This explicit regression still fails on both earlier local server builds
+  at the second request. Promote it to default discovery with the fix.
+  The ordinary statement reader and the durable cursor slot have separate
+  lifetimes. Release the provisional physical generation only after
+  excluding delayed publication, active readers and aliases. Retain any
+  cursor with uncertain delivery through expiry.
+
+## Connector qualification
+
+Colony `441b74e3c` with Antfly `9dca2cb321` passed the Sources package,
+Slack provider tests, 16 PostgreSQL permission tests and 47 dashboard
+job-status tests. Missing catalog entries remain due and recover after
+convergence. Overlong citations reject a complete Slack page and increment
+a bounded counter. Neither regression identifies the cause of AJ’s live
+failures. Recheck provider outcomes and publication state after rollout.
 
 ## Sorted cursor windows
 
@@ -1365,7 +1402,7 @@ each of the two alternating write sizes on both branches.
 
 ### Cross-shard experiment history
 
-- [ ] Qualify cold acquisition under load. After admission, the coordinator
+- [ ] Qualify legacy cold acquisition under load. After admission, the coordinator
   freezes the vector from the overlapping validated primary fences. It
   releases all fences before waiting. A lagging component can be exchanged
   for a native reader at exactly its original target after a fresh, short
@@ -1373,7 +1410,8 @@ each of the two alternating write sizes on both branches.
   readers, with at most one extra pin during replacement. Overtaking the
   target invalidates the whole attempt. A witnessed older vector can still
   avoid this wait. Execution itself is never retried.
-- [x] With empty history, align [103, 206, 305] to [105, 207, 309].
+- [x] With empty legacy witness history, align [103, 206, 305] to [105, 207, 309].
+  This rule never applies to empty logical visibility intervals.
   Release all pins on timeout, cancellation, overtake or owner loss.
   Test a paused remote worker on an actual storage pair. Bind the selected
   identity to the **primary at the fence**. Hashing or comparing the old

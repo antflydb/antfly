@@ -51468,6 +51468,10 @@ pub const DB = struct {
                 const reader = if (i == 0) root else &root.peers[i - 1];
                 txn.* = try reader.reservation.?.fork();
                 staged += 1;
+                // Physical fence alignment belongs only to legacy cohorts.
+                // Refuse a newly migrated target before replacing any pin.
+                if (try apply_receipts.visibility.pinnedWindow(txn, statement.sequenceDomain()) != null)
+                    return error.CatalogGenerationChanged;
             }
             try statement.validateCurrent();
             for (forks, 0..) |txn, i| {
@@ -51512,8 +51516,7 @@ pub const DB = struct {
         }
 
         pub fn visibilityWindow(statement: *@This()) !?@import("../statement_timeline.zig").Window {
-            const domain = statement.sequenceDomain() orelse return null;
-            return apply_receipts.visibility.pinnedWindow(&statement.reader.txn, domain);
+            return apply_receipts.visibility.pinnedWindow(&statement.reader.txn, statement.sequenceDomain());
         }
 
         pub fn publicationId(statement: *const @This()) ?[16]u8 {
@@ -167813,6 +167816,7 @@ test "storage.db snapshot admission orders row changes with closes without movin
         try std.testing.expect(fresh.idleClose(3) == null);
         try std.testing.expectEqual(try tl.Time.tick(3).next(), (try fresh.propose(0, tl.Time.tick(0))).proposed);
         try std.testing.expectEqual(try tl.Time.tick(7).next(), (try fresh.propose(1, tl.Time.tick(7))).proposed);
+        try std.testing.expectError(error.IncompatibleTimeline, vis.pinnedWindow(&old, null));
         const window = (try vis.pinnedWindow(&old, owner.incarnation)).?;
         try std.testing.expectEqual(view.history[0], (try window.interval(owner.incarnation)).?);
         try std.testing.expectEqual(tl.Time.tick(2), view.history[0].since);

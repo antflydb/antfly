@@ -511,10 +511,10 @@ pub fn component(txn: anytype, owner: Owner, applied: @import("db/types.zig").Or
 // That exact root is valid from the assignment through the durable close.
 // This conservative suffix can be empty while votes remain outstanding.
 // Storage with historical versions may supply additional proven spans.
-pub fn pinnedWindow(txn: anytype, incarnation: Id) !?timeline.Window {
+pub fn pinnedWindow(txn: anytype, incarnation: ?Id) !?timeline.Window {
     const bytes = (try raw(txn, &state_key)) orelse return null;
     if (bytes.len != State.size) return error.InvalidTimelineRecord;
-    const owner = Owner{ .lineage = bytes[4..20].*, .incarnation = incarnation };
+    const owner = Owner{ .lineage = bytes[4..20].*, .incarnation = incarnation orelse return error.IncompatibleTimeline };
     var spans: [1]timeline.Interval = undefined;
     const evidence = try primary(txn, owner, &spans);
     // Distinguish a migrated owner with no closed suffix from a legacy owner.
