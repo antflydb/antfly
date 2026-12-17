@@ -7760,6 +7760,11 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
     try std.testing.expectEqual(head.generation, base.generation);
     try std.testing.expectEqual(head.definition, base.definition);
     try std.testing.expectEqual(statement_frontier.digest(first), base.predecessor.?);
+    for (base.ranges, rows) |range, row| {
+        try std.testing.expectEqual(row.revision, range.previous.?.revision);
+        try std.testing.expectEqual(row.domain, range.previous.?.domain);
+        try std.testing.expectEqual(row.identity, range.previous.?.identity);
+    }
     try std.testing.expectEqual(rows[0].shard, ranges[0].shard);
     try std.testing.expectEqual(rows[0].range, ranges[0].range);
     try std.testing.expectEqual(rows[1].bounds, ranges[1].bounds);
@@ -7871,6 +7876,7 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
     try std.testing.expectEqual(@as(?u64, 1), (try replica.statementProtocol(group, .{})).checkpoint);
     const reset = try replica.statementBase(group, incarnation, 9, &.{ 301, 302 }, &ranges, .{}) orelse return error.MissingStatementFrontier;
     try std.testing.expect(reset.predecessor == null);
+    for (reset.ranges) |range| try std.testing.expect(range.previous == null);
     try replica.applyStandaloneCommand(group, .{ .publish_statement_frontier = first });
     try std.testing.expect(try replica.getStatementFrontier(a, group, 9) == null);
     {
@@ -16216,7 +16222,15 @@ pub const RaftApplyStore = struct {
             var prior = try statement_frontier.decode(self.alloc, bytes);
             defer prior.deinit();
             if (prior.value.table != table_id) return error.InvalidTableTransitionFence;
-            if (try self.statementRouteMatchesBudget(&txn, group, prior.value, budget)) base.predecessor = digest;
+            if (try self.statementRouteMatchesBudget(&txn, group, prior.value, budget)) {
+                if (prior.value.participants.len != ranges.len) return error.InvalidTableTransitionFence;
+                for (ranges, prior.value.participants) |*route, old| {
+                    try budget.checkpoint();
+                    if (route.group != old.group) return error.InvalidTableTransitionFence;
+                    route.previous = .{ .domain = old.domain, .revision = old.revision, .identity = old.identity };
+                }
+                base.predecessor = digest;
+            }
         }
         try budget.checkpoint();
         return base;

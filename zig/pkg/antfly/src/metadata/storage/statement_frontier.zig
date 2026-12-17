@@ -44,6 +44,9 @@ pub const Participant = struct {
 /// second route check under the apply transaction before replacing a head.
 pub const Base = struct {
     pub const Range = struct {
+        /// Copied from the matching head under the same storage read
+        /// as predecessor. Never compare sequence numbers across domains.
+        previous: ?struct { domain: [16]u8, revision: u64, identity: u64 } = null,
         group: u64,
         shard: u64,
         range: u64,
