@@ -5735,6 +5735,46 @@ fn orderedPostingKeys(comptime Key: type, alloc: Allocator, map: anytype, scan: 
     return keys;
 }
 
+// A row-enabled writer may be publishing a legacy WAL or a partially
+// migrated tree. Estimate scan directory demand from distinct changed
+// postings, without decoding payloads or probing the old files. Unknown
+// leaves conservatively count towards this advisory budget only.
+fn classicScanDemand(generation: anytype, keys: []const u128, scan: *PostingCheckpointScan, limit: usize) !usize {
+    var prior: ?u64 = null;
+    var count: usize = 0;
+    for (keys) |key| {
+        if (count == limit) break;
+        try scan.visit();
+        const id = experimentalPostingValueKeyId(key);
+        if (id == 0 or prior == id or !experimentalPostingKindAffectsLeafScan(try experimentalPostingValueKeyKind(key))) continue;
+        prior = id;
+        if (generation.rowManifestKnown(id) != true) count += 1;
+    }
+    return count;
+}
+
+test "checkpoint patch window counts mixed scan debt once per changed classic leaf" {
+    const Generation = struct {
+        fn rowManifestKnown(_: @This(), id: u64) ?bool {
+            return switch (id) {
+                1, 4 => true,
+                2 => false,
+                else => null,
+            };
+        }
+    };
+    const key = experimentalPostingValueKey;
+    const keys = [_]u128{
+        key(0, .row_chunk),   key(1, .base),                 key(1, .quantized_checkpoint),
+        key(2, .base),        key(2, .posting_state),        key(2, .quantized_checkpoint),
+        key(3, .vector_leaf), key(4, .quantized_checkpoint), key(5, .posting_state),
+    };
+    var scan: PostingCheckpointScan = .{};
+    try std.testing.expectEqual(2, try classicScanDemand(Generation{}, &keys, &scan, 10));
+    try std.testing.expectEqual(0, try classicScanDemand(Generation{}, keys[0..3], &scan, 10));
+    try std.testing.expectEqual(1, try classicScanDemand(Generation{}, &keys, &scan, 1));
+}
+
 const ExperimentalPostingLatestValues = std.AutoHashMapUnmanaged(u128, ?[]const u8);
 const ExperimentalPostingDeferredPatches = std.AutoHashMapUnmanaged(u128, void);
 const ExperimentalPostingCapturedValues = std.AutoHashMapUnmanaged(u128, ?*ExperimentalPostingValueBlob);
@@ -15189,12 +15229,18 @@ pub const HBCIndex = struct {
         // Classic deltas emit nodes before the singleton directories that
         // staging opens immediately. Bound the estimate by the actual suffix
         // so a small write to a large index can still retain node metadata.
-        // Native rows need those nodes and manifests for their own admission.
+        // Known native leaves need node and manifest hints instead of directory hints.
         const streaming = @TypeOf(writer) == *StreamingPostingWriter;
         if (streaming and writer.retain_edges and !compact_deltas and metadata != null and
-            foreground_manager != null and !foreground_manager.?.dense_posting_row_deltas and
-            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES"))
-            writer.sink.reserveStreamEdges(@min(metadata.?.node_count, keys.len));
+            foreground_manager != null and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES"))
+        {
+            const limit: usize = @intCast(@min(metadata.?.node_count, keys.len));
+            const demand = if (foreground_manager.?.dense_posting_row_deltas)
+                try classicScanDemand(generation, keys, &scan, limit)
+            else
+                limit;
+            writer.sink.reserveStreamEdges(demand);
+        }
         const direct_nodes = if (foreground_manager) |rm| rm.dense_node_patch_budget else @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_NODE_PATCH_BUDGET");
         var node_budget = NodePatchBudget.init(if (direct_nodes and pacing != null and row_repack != null) row_repack.?.wal_bytes else 0, compact_deltas);
         var window: ?PatchReadWindow = null;
@@ -43691,7 +43737,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             const transition = layout == .rows and platform.env.getenvBool("ANTFLY_BENCH_ROW_TRANSITION") and idx.experimental_posting_write_store.?.deltaSegmentCount() == 3;
             const initial = if (cold_chain or transition)
                 try coldBase(idx, through, true)
-            else if (layout == .delta and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE"))
+            else if ((layout == .delta or (layout == .rows and idx.test_row_promotion_limit != null)) and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE"))
                 try coldBase(idx, through, false)
             else if (layout == .rows and platform.env.getenvBool("ANTFLY_BENCH_COLD_ROW_CHAIN"))
                 try coldBase(idx, through, true)

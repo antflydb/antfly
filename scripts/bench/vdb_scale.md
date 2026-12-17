@@ -1417,6 +1417,46 @@ Both wrote 32,266,555 segment bytes for 8,123,200 WAL bytes and had
 still requires ordered-result verification and concurrent lifecycle
 measurements with the normal allowance.
 
+#### Checkpointing across an incremental migration
+
+Enabling native rows does not convert a classic generation on reopen.
+To test this boundary, run the same cold patch fixture twice with
+`ANTFLY_BENCH_ROW_PROMOTIONS=4`. Set
+`ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES=1` only in the second run. Reverse
+the order on fresh volumes. Each run measures the classic delta arm first.
+For the mixed comparison use the four `checkpoint_cold` records that
+follow `checkpoint_rows`. Verify each base eviction and require both
+nonzero `manifests` and `quantized_directory` entries. Compare total
+reads, bytes, elapsed time, `checkpoint_reader.blocks_ns` and
+`checkpoint_layout.scan_edge_bytes` at equal WAL and segment lengths.
+Require identical `checkpoint_order` digests and recovery recall.
+
+With row mode enabled, the reservation counts each distinct changed
+posting with scan-affecting keys once unless the pinned generation
+already proves a native manifest. Unknown postings count toward the
+estimate. The writer spends the same bounded allowance and releases
+the reservation before serializing the scan directories.
+
+The local Linux ReleaseFast fixture (`8c029ce8fd12`, 4 CPUs, 8 GiB,
+300 read IOPS) produced 153 classic directories across four checkpoints
+and ended with 33 manifests. Each checkpoint started with all 1,296
+base pages evicted. Totals with a 384 KiB budget in both orders follow.
+
+| Measurement | First come | Reserved |
+|---|---:|---:|
+| Device reads | 1,086–1,087 | 940 |
+| Device bytes read | 18,145,280 | 18,341,888 |
+| Reader block setup ms | 314–323 | 0.56–0.57 |
+| Checkpoint seconds | 2.97–3.21 | 2.75–2.79 |
+
+The change traded 1.1% more bytes for 13.4–13.5% fewer reads under
+pressure. Timing is indicative because other compilers were active on
+the host. With the ordinary 32 MiB budget, one comparison measured 907
+reads and 17,018,880 bytes both ways. All six runs wrote 29,724,672
+device bytes and matched ordered results across five boundaries and
+503/800 exhaustive neighbors. Keep the reservation opt-in pending a
+large mixed checkpoint with the ordinary budget.
+
 Use `--policy metadata_pages` to compare shipping against only
 `ANTFLY_EXPERIMENT_DELTA_METADATA_PAGES=1` on Linux. The worker can hint
 the final index entry and the next directory header when their mapped
