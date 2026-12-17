@@ -15557,6 +15557,8 @@ test "metadata raft apply store statement frontier decoder floor is strict and i
     try std.testing.expectError(error.InvalidMetadataIncarnation, decodeMetadataIncarnationRecord(&fixture));
     fixture[fixture.len - 1] = 1;
     fixture[37] = 6;
+    try std.testing.expect((try decodeMetadataIncarnationRecord(&fixture)).statement_history);
+    fixture[37] = 7;
     try std.testing.expectError(error.InvalidMetadataIncarnation, decodeMetadataIncarnationRecord(&fixture));
     fixture[37] = 3;
     try std.testing.expect(!(try decodeMetadataIncarnationRecord(fixture[0..45])).statement_frontier);
@@ -15669,9 +15671,12 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
     try std.testing.expect(try reopened.statementBase(group, incarnation, 9, &.{ 302, 301 }, &ranges, .{}) == null);
     try std.testing.expect(try reopened.statementBase(group, incarnation, 9, &.{301}, ranges[0..1], .{}) == null);
     try std.testing.expect(try reopened.statementBase(group, @splat(1), 9, &.{ 301, 302 }, &ranges, .{}) == null);
+    try std.testing.expect(!(try reopened.statementProtocol(group, .{})).history_activated);
+    const previous_digest = head.vectorDigest();
     head.predecessor = statement_frontier.digest(first);
+    head.history = "";
     rows[0].revision += 1;
-    for (0..7) |fault| {
+    for (0..8) |fault| {
         var candidate = head;
         var vector = rows;
         candidate.participants = &vector;
@@ -15683,6 +15688,7 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
             4 => candidate.generation += 1,
             5 => candidate.incarnation = @splat('a'),
             6 => candidate.definition = @splat(1),
+            7 => candidate.history = &previous_digest,
             else => unreachable,
         }
         const stale = try std.json.Stringify.valueAlloc(a, candidate, .{});
@@ -15697,7 +15703,13 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
     try reopened.applyStandaloneCommand(group, .{ .publish_statement_frontier = next });
     const current = (try reopened.getStatementFrontier(a, group, 9)).?;
     defer a.free(current);
-    try std.testing.expectEqualSlices(u8, next, current);
+    var saved_head = try statement_frontier.decode(a, current);
+    defer saved_head.deinit();
+    try std.testing.expectEqualSlices(u8, &previous_digest, saved_head.value.history.?);
+    try std.testing.expectEqual(head.vectorDigest(), saved_head.value.vectorDigest());
+    const updated = (try reopened.statementBase(group, incarnation, 9, &.{ 301, 302 }, &ranges, .{})).?;
+    try std.testing.expectEqual(statement_frontier.digest(current), updated.predecessor.?);
+    try std.testing.expectEqual(rows[0].revision, updated.ranges[0].previous.?.revision);
 
     // Replacement installs must also remove keys absent from a newer cut.
     const other = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/replacement", .{tmp.sub_path});
@@ -15717,6 +15729,11 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
             if (!std.mem.eql(u8, row.key, id_key)) continue;
             const original = row.value;
             defer row.value = original;
+            const downgraded = try a.dupe(u8, original);
+            defer a.free(downgraded);
+            downgraded[37] = 5;
+            row.value = downgraded;
+            try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRowsCancelable(a, group, stripped, null));
             row.value = original[0..incarnation.len];
             try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, stripped));
             break;
@@ -15761,7 +15778,8 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
     }
     const installed = (try replica.getStatementFrontier(a, group, 9)) orelse return error.MissingStatementFrontier;
     defer a.free(installed);
-    try std.testing.expectEqualSlices(u8, next, installed);
+    try std.testing.expectEqualSlices(u8, current, installed);
+    try std.testing.expect((try replica.statementProtocol(group, .{})).history_activated);
     // The same range and even the same replica IDs cannot resurrect an
     // older capture after a placement has been removed and reinstalled.
     {
@@ -34648,6 +34666,7 @@ pub const RaftApplyStore = struct {
             .checkpoint = checkpoint,
             .incarnation = if (identity) |id| id.incarnation else null,
             .activated = if (identity) |id| id.statement_frontier else false,
+            .history_activated = if (identity) |id| id.statement_history else false,
         };
         if (identity == null and checkpoint == null) {
             if (requireEmptyProjectionTxn(&txn, group)) |_| {
@@ -34703,6 +34722,19 @@ pub const RaftApplyStore = struct {
         };
         defer decoded.deinit();
         const head = decoded.value;
+        // No proposal, including a replay of a stored value, supplies
+        // historical evidence. Derive it only from the transactional head.
+        if (head.history) |records| {
+            if (records.len != 0) return;
+            // An explicit V2 proposal establishes the upgraded decoder
+            // floor even on a lost CAS. A V1 activation alone never does.
+            if (!record.statement_history) {
+                record.statement_history = true;
+                try writeMetadataIncarnationRecordTxn(txn, group, record);
+            }
+        }
+        var archived: ?[]u8 = null;
+        defer if (archived) |value| self.alloc.free(value);
         var buf: [192]u8 = undefined;
         const key = try statementFrontierKey(&buf, group, head.table);
         const current = txn.get(key) catch |err| switch (err) {
@@ -34714,6 +34746,7 @@ pub const RaftApplyStore = struct {
             defer before.deinit();
             if (head.predecessor) |expected| {
                 if (!std.mem.eql(u8, &statement_frontier.digest(old), &expected) or !head.advances(before.value)) return;
+                archived = try head.archive(self.alloc, before.value, bytes);
             } else if (try self.statementRouteMatches(txn, group, before.value)) return;
             // Even a route reset must not rewind surviving groups. The
             // previous route check can reuse the borrowed txn.get buffer,
@@ -34721,7 +34754,7 @@ pub const RaftApplyStore = struct {
             if (!try head.preservesHistories(self.alloc, before.value)) return;
         } else if (head.predecessor != null) return;
         if (!try self.statementRouteMatches(txn, group, head)) return;
-        try txn.put(key, bytes);
+        try txn.put(key, archived orelse bytes);
     }
 
     pub fn hasStatementFrontier(self: *RaftApplyStore, group: u64, table: u64) !bool {
@@ -57595,8 +57628,10 @@ const reallocation_request_extension_version: u16 = 1;
 // words (reserved and zero on 0.3) even when no schema floor is active.
 // The version itself records decoder admission independently of any table.
 const metadata_incarnation_extension_frontier_version: u16 = 5;
+const metadata_incarnation_extension_history_version: u16 = 6;
 const MetadataIncarnationRecord = struct {
     statement_frontier: bool = false,
+    statement_history: bool = false,
     incarnation: metadata_incarnation.MetadataClusterIncarnation,
     runtime_status_record_version: u16 = 0,
     dense_native_storage_protocol_activated_version: u16 = 0,
@@ -57899,7 +57934,8 @@ fn decodeMetadataIncarnationRecord(encoded: []const u8) !MetadataIncarnationReco
     var pos: usize = incarnation_len + metadata_incarnation_extension_magic.len;
     const extension_version = std.mem.readInt(u16, encoded[pos..][0..@sizeOf(u16)], .little);
     pos += @sizeOf(u16);
-    const frontier = extension_version == metadata_incarnation_extension_frontier_version;
+    const history = extension_version == metadata_incarnation_extension_history_version;
+    const frontier = history or extension_version == metadata_incarnation_extension_frontier_version;
     if (!frontier and extension_version != metadata_incarnation_extension_runtime_status_version and
         extension_version != metadata_incarnation_extension_version and
         extension_version != metadata_incarnation_extension_relational_topology_version and
@@ -57945,6 +57981,7 @@ fn decodeMetadataIncarnationRecord(encoded: []const u8) !MetadataIncarnationReco
     return .{
         .incarnation = incarnation,
         .statement_frontier = frontier,
+        .statement_history = history,
         .runtime_status_record_version = runtime_status_record_version,
         .dense_native_storage_protocol_activated_version = dense_native_storage_protocol_activated_version,
         .relational_topology_protocol_activated_version = relational_topology_protocol_activated_version,
@@ -57970,7 +58007,7 @@ fn writeMetadataIncarnationRecordTxn(
     pos += metadata_incarnation_extension_magic.len;
     const has_topology_floor = record.relational_topology_protocol_activated_version != 0;
     const has_reader_floor = record.statement_frontier or record.schema_reader_floor.active();
-    std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], if (record.statement_frontier) metadata_incarnation_extension_frontier_version else if (has_reader_floor) metadata_incarnation_extension_schema_reader_version else if (has_topology_floor) metadata_incarnation_extension_relational_topology_version else metadata_incarnation_extension_version, .little);
+    std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], if (record.statement_history) metadata_incarnation_extension_history_version else if (record.statement_frontier) metadata_incarnation_extension_frontier_version else if (has_reader_floor) metadata_incarnation_extension_schema_reader_version else if (has_topology_floor) metadata_incarnation_extension_relational_topology_version else metadata_incarnation_extension_version, .little);
     pos += @sizeOf(u16);
     std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], record.runtime_status_record_version, .little);
     pos += @sizeOf(u16);
@@ -63951,6 +63988,21 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
         const bytes = seen.get(try metadataIncarnationKeyForGroup(&floor_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
         const floor = decodeMetadataIncarnationRecord(bytes) catch return error.InvalidMetadataSnapshot;
         if (!floor.statement_frontier) return error.InvalidMetadataSnapshot;
+        for (rows) |row| {
+            if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
+            if (!std.mem.startsWith(u8, row.key, frontier_prefix)) continue;
+            var parsed = statement_frontier.decode(alloc, row.value) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidMetadataSnapshot,
+            };
+            defer parsed.deinit();
+            const head = parsed.value;
+            var key_buf: [192]u8 = undefined;
+            if ((head.history != null and !floor.statement_history) or head.metadata_group != group_id or
+                !std.mem.eql(u8, &head.incarnation, &floor.incarnation) or
+                !std.mem.eql(u8, row.key, try statementFrontierKey(&key_buf, group_id, head.table)))
+                return error.InvalidMetadataSnapshot;
+        }
     }
     try validateQuePaxaPlacementSnapshot(alloc, group_id, rows, &seen, cancelled);
     validateSchemaReaderSnapshotCut(alloc, group_id, rows, &seen, cancelled) catch |err| switch (err) {
