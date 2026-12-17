@@ -83,6 +83,7 @@ const Data = struct {
     train: []f32,
     queries: []f32,
     truth: []Top,
+    synthetic_query_offset: ?usize = null,
 
     fn init(alloc: std.mem.Allocator, rows: usize, dims: usize, count: usize) !Data {
         if (rows < 4 * k or rows > 5_000_000 or dims < 2 or dims > 1536 or count == 0 or count > 1000) return error.BadShape;
@@ -99,12 +100,18 @@ const Data = struct {
     }
     fn synthetic(alloc: std.mem.Allocator) !Data {
         const rows = if (platform.env.getenv("ANTFLY_BENCH_SYNTHETIC_ROWS")) |value| try std.fmt.parseInt(usize, value, 10) else 1024;
-        const data = try init(alloc, rows, 64, 16);
+        const offset = if (platform.env.getenv("ANTFLY_BENCH_SYNTHETIC_QUERY_OFFSET")) |value| try std.fmt.parseInt(usize, value, 10) else rows;
+        if (offset < rows or offset > 5_000_000) return error.BadShape;
+        var data = try init(alloc, rows, 64, 16);
         errdefer data.deinit(alloc);
+        data.synthetic_query_offset = offset;
+        // A short reproducer must use the same queries as the longer run.
+        // Advance through the omitted suffix without allocating it. Ground
+        // truth below still covers only the rows inserted in this run.
         var rand = std.Random.DefaultPrng.init(42);
-        for ([_][]f32{ data.train, data.queries }) |values| {
-            for (values) |*v| v.* = rand.random().float(f32) * 2 - 1;
-        }
+        for (data.train) |*v| v.* = rand.random().float(f32) * 2 - 1;
+        for (0..(offset - rows) * data.dims) |_| _ = rand.random().float(f32);
+        for (data.queries) |*v| v.* = rand.random().float(f32) * 2 - 1;
         const hits = try alloc.alloc(Hit, data.rows);
         defer alloc.free(hits);
         for (data.truth, 0..) |*truth, q| {
@@ -701,7 +708,8 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const data = if (platform.env.getenv("ANTFLY_SEGMENT_FIXTURE")) |path| try Data.load(alloc, path) else try Data.synthetic(alloc);
     defer data.deinit(alloc);
     const rows = data.rows;
-    std.debug.print("checkpoint_fixture rows={} dims={} smp_allocator={} db_policy={}\n", .{ rows, data.dims, smp, platform.env.getenvBool("ANTFLY_BENCH_DB_POLICY") });
+    const query_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(data.queries));
+    std.debug.print("checkpoint_fixture rows={} dims={} smp_allocator={} db_policy={} query_offset={?} query_hash={x}\n", .{ rows, data.dims, smp, platform.env.getenvBool("ANTFLY_BENCH_DB_POLICY"), data.synthetic_query_offset, query_hash });
     // The default keeps historical runs comparable. A larger common
     // prefix models a small suffix against a mature index.
     const base = if (platform.env.getenv("ANTFLY_CHECKPOINT_PREFIX")) |value| try std.fmt.parseInt(usize, value, 10) else rows / 2;

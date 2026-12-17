@@ -26,7 +26,7 @@ def require(ok, reason):
 
 
 def worker_cycle(records, windows):
-    """Compare the same queries during first-turn overlap without changing dispatch."""
+    """Pair first-turn probes by query and window, excluding non-overlaps."""
     if not any(k in ("cycle", "cycle_sample") for k, _ in records):
         return None
     samples = {"defaults": {}, "rows": {}}
@@ -80,6 +80,19 @@ def worker_cycle(records, windows):
             samples["defaults"][k]["pos"] == samples["rows"][k]["pos"] for k in pairs
         ),
     }
+    # Compare paired differences directly. Differences between two p95s
+    # otherwise mix the tail of one query with that of another.
+    changes = sorted(
+        int(samples["rows"][k]["ns"]) - int(samples["defaults"][k]["ns"]) for k in pairs
+    )
+    result["paired_change_ms"] = {
+        "mean": sum(changes) / len(changes) / 1e6 if changes else None,
+        "p95": changes[(95 * len(changes) - 1) // 100] / 1e6
+        if len(changes) >= 20
+        else None,
+        "slower": sum(d > 0 for d in changes),
+    }
+    result["matched_windows"] = len({w for w, _ in pairs})
     for arm, data in samples.items():
         times = sorted(int(data[k]["ns"]) for k in pairs)
         result[arm] = {
@@ -88,6 +101,13 @@ def worker_cycle(records, windows):
             if len(times) >= 20
             else None,
         }
+        positions = {}
+        for k in pairs:
+            positions.setdefault(int(data[k]["pos"]), []).append(int(data[k]["ns"]))
+        result[arm]["by_position"] = [
+            {"pos": pos, "n": len(values), "mean_ms": sum(values) / len(values) / 1e6}
+            for pos, values in sorted(positions.items())
+        ]
         for field in ("ns", "score_ns", "rerank_ns", "cpu_ns", "major"):
             values = [data[k][field] for k in pairs]
             total = sum(map(int, values)) if values and "null" not in values else None
@@ -785,11 +805,24 @@ def check_orders(a, b):
     return all(r["steady_ok"] and r["throughput_ok"] for r in (a, b))
 
 
+def check_cycle_coverage(run):
+    cycle = run.get("worker_cycle")
+    if cycle is not None:
+        require(cycle["matched"] == cycle["same_position"], "shifted worker queries")
+        require(
+            cycle["matched"] >= 20
+            and cycle["matched_windows"] == len(run["defaults"]["window_boundaries"]),
+            "insufficient paired worker coverage",
+        )
+
+
 def check_lifecycle(a, b, c, d):
     """Require opposite orders under both loads, including full compaction."""
     first = check_orders(a, b)
     second = check_orders(c, d)
     require(a["sustained_drain"] != c["sustained_drain"], "missing load profile")
+    for run in (a, b, c, d):
+        check_cycle_coverage(run)
     require(
         a["configuration"] == c["configuration"] and a["fixture"] == c["fixture"],
         "different lifecycle configuration",
@@ -844,9 +877,13 @@ if __name__ == "__main__":
             raise SystemExit(0 if passed else 1)
         passed = check_orders(report, other)
         if args.require_full:
+            check_cycle_coverage(report)
+            check_cycle_coverage(other)
             passed = passed and report["full_coverage"] and other["full_coverage"]
         print(json.dumps({"both_orders_ok": passed, "runs": [report, other]}, indent=2))
         raise SystemExit(0 if passed else 1)
+    if args.require_full:
+        check_cycle_coverage(report)
     if args.require_full and (
         report.get("configuration", {}).get("calibration") != "false"
         or report.get("configuration", {}).get("paired_windows") == "true"
