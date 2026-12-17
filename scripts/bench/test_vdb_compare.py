@@ -73,6 +73,51 @@ def fixture(arm):
 
 
 class CompareTests(unittest.TestCase):
+    def test_checkpoint_attempts_disambiguate_retries_and_restarts(self):
+        from vdb_scale import checkpoint_summary
+
+        key = "generation=3 sequence=9 kind=delta"
+        start = f"dense posting checkpoint build started {key} wal_prefix_bytes=40"
+        worker = f"dense checkpoint worker {key} success=true build_wall_ns=12"
+        handoff = f"dense checkpoint handoff {key} completed_wait_ns=1 install_ns=2 written_bytes=80"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            # Interleave workers with matching generation, sequence and kind.
+            # One retry is abandoned. A restarted server reuses ordinal 1.
+            path.write_text(
+                "\n".join(
+                    [
+                        start + " attempt=100_1",
+                        start + " attempt=100_2",
+                        worker + " attempt=100_2",
+                        worker + " attempt=100_1",
+                        handoff + " attempt=100_2",
+                        worker + " attempt=201_1",
+                        start + " attempt=201_1",
+                        handoff + " attempt=201_1",
+                        start + " attempt=301_1",
+                        worker + " attempt=301_2",
+                        handoff + " attempt=301_3",
+                    ]
+                )
+            )
+            ratio = checkpoint_summary(path)["wal_comparison"]
+            self.assertEqual(ratio["pairs"], 2)
+            self.assertEqual(ratio["excluded_handoffs"], 1)
+            self.assertEqual(ratio["segment_per_wal_byte"], 2)
+            layout = checkpoint_work(path)["matched_layouts"]["delta"]
+            self.assertEqual(layout["count"], 2)
+            self.assertEqual(layout["build_ns"], 24)
+            self.assertEqual(layout["written_per_prefix_byte"], 2)
+            for suffix in ("", " attempt=0_0", " attempt=invalid"):
+                path.write_text(
+                    "\n".join(
+                        [start + " attempt=5_1", worker + suffix, handoff + suffix]
+                    )
+                )
+                self.assertEqual(checkpoint_work(path)["matched_layouts"], {})
+                self.assertEqual(checkpoint_summary(path)["wal_comparison"]["pairs"], 0)
+
     def test_driver_observations_exclude_post_ack_and_keep_legacy_unknown(self):
         from vdb_compare import driver_timing
 

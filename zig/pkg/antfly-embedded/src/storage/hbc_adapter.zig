@@ -5612,6 +5612,8 @@ const StreamingPostingDeltaWriter = struct {
 /// replay. Publication later carries forward the exact durable WAL suffix
 /// appended after `flattened_wal_bytes`.
 const ExperimentalPostingCheckpointBuild = struct {
+    var next_attempt: AtomicU64 = .init(1);
+
     owner_alloc: Allocator,
     source_generation: *ExperimentalPostingReadGeneration,
     metadata: IndexMetadata,
@@ -5640,6 +5642,9 @@ const ExperimentalPostingCheckpointBuild = struct {
     replay_deferred: bool = false,
     future: ?std.Io.Future(void) = null,
     completed: std.atomic.Value(bool) = .init(false),
+    // Distinguish retries and different indexes at the same source sequence.
+    // Pair the process ordinal with queue time in logs spanning a restart.
+    attempt: u64 = 0,
     queued_ns: u64 = 0,
     completed_ns: u64 = 0, // published by completed's release store
     build_error: ?anyerror = null,
@@ -5682,12 +5687,13 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.completed_ns = nowNs();
             const cpu_end = platform.time.threadCpuNs();
             const cpu_ns: ?u64 = if (cpu_start != null and cpu_end != null and cpu_end.? >= cpu_start.?) cpu_end.? - cpu_start.? else null;
-            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={}", .{
+            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{}", .{
                 self.segment_generation,      self.covered_source_sequence,                @tagName(self.kind),
                 started_ns -| self.queued_ns, admitted_ns -| started_ns,                   self.completed_ns -| admitted_ns,
                 cpu_ns,                       self.readers_stage_ns,                       self.build_error == null,
                 self.staged_readers != null,  self.pacing.waited_ns -| admission_pause_ns, self.delta_open_ns,
-                self.delta_append_ns,         self.delta_finish_ns,
+                self.delta_append_ns,         self.delta_finish_ns,                        self.queued_ns,
+                self.attempt,
             });
             self.completed.store(true, .release);
             if (self.resource_manager) |manager| manager.dense_checkpoint_ready.notify();
@@ -10818,6 +10824,7 @@ pub const HBCIndex = struct {
                     source_wal_bytes >= managedPostingIdleCheckpointWalBytes and
                     !postingCheckpointRunsInline(posting_store.storage)),
             },
+            .attempt = ExperimentalPostingCheckpointBuild.next_attempt.fetchAdd(1, .monotonic),
             .queued_ns = nowNs(),
             .source_generation = source_generation,
             .metadata = source_metadata,
@@ -10874,7 +10881,7 @@ pub const HBCIndex = struct {
         // successful publication should restart the row quiet period.
         if (!scan_only) self.row_checkpoint_schedule.last_checkpoint_activity.store(nowNs(), .release);
         build.lock_deferrals_at_start = self.posting_publication_lock_deferrals.load(.monotonic);
-        std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s} broad_rewrite={} broad_eligible={} changed_scan_keys={} node_count={}", .{
+        std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s} broad_rewrite={} broad_eligible={} changed_scan_keys={} node_count={} attempt={}_{}", .{
             build.segment_generation,
             build.covered_source_sequence,
             build.flattened_wal_bytes,
@@ -10886,6 +10893,8 @@ pub const HBCIndex = struct {
             broad_eligible,
             source_generation.changed_scan_keys,
             source_generation.search_view.node_count,
+            build.queued_ns,
+            build.attempt,
         });
         return true;
     }
@@ -10999,14 +11008,16 @@ pub const HBCIndex = struct {
         // A slow build may itself exceed the entire age interval. Do not
         // start another optional repack immediately after installing it.
         self.row_checkpoint_schedule.last_checkpoint_activity.store(nowNs(), .release);
-        std.log.info("dense checkpoint handoff generation={} sequence={} kind={s} completed_wait_ns={} prepare_ns={} install_ns={} written_bytes={} retained_bytes={}", .{
+        std.log.info("dense checkpoint handoff generation={} sequence={} kind={s} completed_wait_ns={} prepare_ns={} install_ns={} written_bytes={} retained_bytes={} attempt={}_{}", .{
             build.segment_generation,                 build.covered_source_sequence,                     @tagName(build.kind),
             prepare_started_ns -| build.completed_ns, install_started_ns -| prepare_started_ns,          nowNs() -| install_started_ns,
-            result.segment_len,                       posting_store.segment_bytes -| result.segment_len,
+            result.segment_len,                       posting_store.segment_bytes -| result.segment_len, build.queued_ns,
+            build.attempt,
         });
-        std.log.info("dense checkpoint completion blockers generation={} source_capture_overlap_ns={} maintenance_capture_overlap_ns={} rebase_stage_ns={} lock_deferrals={} during_source_capture={}", .{
+        std.log.info("dense checkpoint completion blockers generation={} source_capture_overlap_ns={} maintenance_capture_overlap_ns={} rebase_stage_ns={} lock_deferrals={} during_source_capture={} attempt={}_{}", .{
             build.segment_generation, build.source_capture_overlap_ns,                                                           build.maintenance_capture_overlap_ns,
             build.rebase_stage_ns,    self.posting_publication_lock_deferrals.load(.monotonic) -| build.lock_deferrals_at_start, @intFromBool(during_source_capture),
+            build.queued_ns,          build.attempt,
         });
         self.native_acceleration_retry = .{};
         self.row_repack_retry = .{};
@@ -11014,7 +11025,7 @@ pub const HBCIndex = struct {
         // installed prefix independently of any rebased WAL tail. An
         // unstaged publication has unknown coverage, not zero manifests.
         const staged_root = if (build.staged_readers) |readers| experimentalPostingRootState(readers) else null;
-        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} row_manifests={?} row_debts={?} wal_prefix_bytes={}", .{
+        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{}", .{
             build.segment_generation,
             build.covered_source_sequence,
             result.segment_len,
@@ -11028,6 +11039,8 @@ pub const HBCIndex = struct {
             if (staged_root) |r| r.row_manifests.count() else null,
             if (staged_root) |r| r.row_debts.count() else null,
             build.flattened_wal_bytes,
+            build.queued_ns,
+            build.attempt,
         });
         if (build.kind == .delta) std.log.info("dense posting delta acceleration source_values={} changed_leaves={} scan_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={}", .{
             result.source_value_count,
