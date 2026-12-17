@@ -143,21 +143,31 @@ def wait_for_drain(receipt, check, seconds=7200):
     receipt["drain_outcome"] = "ready"
 
 
-def wait(check, seconds):
+def wait(check, seconds, *, observations=None):
     import httpx
 
     start = clock()
     while True:
+        began = clock()
         try:
-            if check():
-                return clock() - start
-        except (httpx.TransportError, httpx.HTTPStatusError) as e:
-            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code not in (
-                404,
-                503,
-            ):
+            outcome = "ready" if check() else "pending"
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code not in (404, 503):
                 raise
-        if clock() - start >= seconds:
+            outcome = str(e.response.status_code)
+        except httpx.TransportError:
+            outcome = "transport"
+        end = clock()
+        if observations is not None:
+            group = observations.setdefault(
+                outcome, {"count": 0, "seconds": 0, "max_s": 0}
+            )
+            group["count"] += 1
+            group["seconds"] += end - began
+            group["max_s"] = max(group["max_s"], end - began)
+        if outcome == "ready":
+            return end - start
+        if end - start >= seconds:
             raise ReadinessDeadline("readiness deadline")
         time.sleep(0.1)
 
@@ -513,6 +523,17 @@ def available_loopback_port():
 EFFORTS = (0.50, 0.55, 0.60)
 
 
+def replacement_boundary(s, rows):
+    if not dense_ready(s, rows):
+        raise ValueError("replacement became unavailable")
+    frontier = s.get("dense_posting_frontier") or {}
+    return {
+        "target": s["dense_replay_target_sequence"],
+        "searchable": frontier.get("searchable"),
+        "consolidated": frontier.get("consolidated"),
+    }
+
+
 def replacement_warm(questions, expected, search, status, rows, timer=clock):
     """Repeat a fixed workload after the sweep, bracketing its WAL coverage."""
     if len(questions) < 32 or len(expected) != len(questions):
@@ -520,14 +541,7 @@ def replacement_warm(questions, expected, search, status, rows, timer=clock):
 
     def boundary():
         s = status("replacement")
-        if not dense_ready(s, rows):
-            raise ValueError("replacement became unavailable")
-        frontier = s.get("dense_posting_frontier") or {}
-        return {
-            "target": s["dense_replay_target_sequence"],
-            "searchable": frontier.get("searchable"),
-            "consolidated": frontier.get("consolidated"),
-        }
+        return replacement_boundary(s, rows)
 
     samples = []
     for turn in range(5):
@@ -1219,20 +1233,28 @@ def run(a):
         stop()
         t = clock()
         start()
+        restart = receipt["restart_observations"] = {
+            "client_ready_s": clock() - t,
+            "document": {},
+            "index": {},
+        }
         wait(
             lambda: (
                 call(f"replacement/documents/key:{last}?fields=id").get("id") == last
             ),
             120,
+            observations=restart["document"],
         )
         receipt["document_s"] = clock() - t
-        wait(lambda: ready("replacement", a.rows), 1800)
+        wait(lambda: ready("replacement", a.rows), 1800, observations=restart["index"])
         receipt["recovered_ready_s"] = clock() - t
         if not lexical("replacement", last) or last not in search(
             "replacement", packed
         ):
             raise ValueError("lost replacement")
         receipt["recovered_query_s"] = clock() - t
+        restart["after_witness"] = replacement_boundary(status("replacement"), a.rows)
+        restart["after_witness_s"] = clock() - t
         receipt["recovered_witnesses"] = 0
         for key, _ in witnesses.values():
             if call(f"replacement/documents/key:{key}?fields=id").get("id") != key:
@@ -1255,6 +1277,13 @@ def run(a):
             )
             if not ready("replacement", a.rows):
                 raise ValueError("index became unavailable during effort sweep")
+            # A WAL tail can remain searchable through shutdown. Measure
+            # again after recovery without replacing the original evidence.
+            restart["before_repeat_s"] = clock() - t
+            receipt["reopened_warm"] = replacement_warm(
+                q, recovered, search, status, a.rows
+            )
+            restart["after_repeat_s"] = clock() - t
         stop()
         receipt["verified"] = (
             not receipt["errors"]
