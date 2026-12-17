@@ -6362,8 +6362,8 @@ pub const AntflyApiHandler = struct {
         switch (err) {
             error.Forbidden, error.Unauthorized, error.UserNotFound, error.ApiKeyExpired, error.ApiKeyNotFound => return jsonErrorResponse(ctx, 403, "changefeed access denied"),
             error.InvalidChangefeed => return jsonErrorResponse(ctx, 400, "invalid changefeed request"),
-            error.ChangefeedResynchronizationRequired, error.ChangefeedCursorExpired, error.ChangefeedLeaseExpired, error.HistoryResynchronizationRequired, error.TopologyChanged, error.WalSnapshotExpired, error.WalRetentionRetired, error.LakeSnapshotRetired, error.LakeWalCoverageGap, error.LakeOverlayCoverageUnavailable => return jsonErrorResponse(ctx, 409, "changefeed_resynchronization_required"),
-            error.ChangefeedConflict, error.MetadataMutationOutcomeUnknown, error.WalRetentionPositionRegressed => return jsonErrorResponse(ctx, 409, "changefeed_retry_required"),
+            error.ChangefeedResynchronizationRequired, error.ChangefeedCursorExpired, error.ChangefeedLeaseExpired, error.HistoryResynchronizationRequired, error.WalSnapshotExpired, error.WalRetentionRetired, error.LakeSnapshotRetired, error.LakeWalCoverageGap, error.LakeOverlayCoverageUnavailable => return jsonErrorResponse(ctx, 409, "changefeed_resynchronization_required"),
+            error.ChangefeedConflict, error.TopologyChanged, error.MetadataMutationOutcomeUnknown, error.WalRetentionPositionRegressed => return jsonErrorResponse(ctx, 409, "changefeed_retry_required"),
             error.ChangefeedEventTooLarge => return jsonErrorResponse(ctx, 409, "changefeed_event_too_large"),
             error.ChangefeedBootstrapTooLarge => return jsonErrorResponse(ctx, 409, "changefeed_bootstrap_too_large"),
             error.ChangefeedBackpressure, error.HistoryTooLarge, error.WalRetentionQuota => return jsonErrorResponse(ctx, 429, "changefeed_backpressure"),

@@ -765,8 +765,8 @@ fn finishAcknowledgedBootstrap(client: *config.Client, a: A, confirmed: control.
 
 pub fn stageVisibleSplits(client: *config.Client, a: A, source: source_api.Source, routes: *const source_api.Captured, parsed: *control.Parsed, cursor: control.Digest, request: Context) !void {
     if (routes.validateInstalledRoutes(parsed.value)) |_| return else |err| {
-        if (err != error.ChangefeedResynchronizationRequired or parsed.value.phase != .streaming or source.split_cut == null)
-            return err;
+        if ((err != error.ChangefeedResynchronizationRequired and err != error.TopologyChanged) or
+            parsed.value.phase != .streaming or source.split_cut == null) return err;
     }
     _ = try parsed.value.contextAt(cursor);
     const now = clock.realtimeNs() / std.time.ns_per_s;

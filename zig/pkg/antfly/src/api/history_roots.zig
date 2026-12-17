@@ -159,7 +159,10 @@ pub const Captured = struct {
                 covered_routes += 1;
             }
         }
-        if (covered_routes != self.roots.len) return error.ChangefeedResynchronizationRequired;
+        // A newer feed revision can already have pruned a released donor
+        // that is still present in this request's captured routing view.
+        if (covered_routes < self.roots.len) return error.TopologyChanged;
+        if (covered_routes > self.roots.len) return error.ChangefeedResynchronizationRequired;
     }
 
     /// Initial ownership only. A replacement root needs a verified handoff
@@ -674,7 +677,12 @@ pub const Source = struct {
             try self.capturePhysical(a, state.definition.?, context);
         defer current.deinit();
         const root = try current.findInstalled(item);
-        if (!std.mem.eql(u8, root.table_name, table_name) or !std.meta.eql(root.fence.route, frozen.route) or root.fence.table_id != frozen.table_id or root.fence.metadata_group_id != frozen.metadata_group_id or !std.meta.eql(root.fence.metadata_incarnation, frozen.metadata_incarnation) or root.fence.topology_epoch != frozen.topology_epoch) return error.ChangefeedResynchronizationRequired;
+        if (!std.mem.eql(u8, root.table_name, table_name) or !std.meta.eql(root.fence.route, frozen.route) or
+            root.fence.table_id != frozen.table_id or root.fence.metadata_group_id != frozen.metadata_group_id or
+            !std.meta.eql(root.fence.metadata_incarnation, frozen.metadata_incarnation)) return error.ChangefeedResynchronizationRequired;
+        // Another range can finish a split or merge while this root is being
+        // read. Discard the old route proof and retry from the same cursor.
+        if (root.fence.topology_epoch != frozen.topology_epoch) return error.TopologyChanged;
     }
 };
 
@@ -1056,7 +1064,7 @@ pub const test_support = if (@import("builtin").is_test) struct {
             .{ .namespace = captured.roots[2].namespace, .ownership_epoch = 1, .grant_sequence = 2 },
         };
         const installed_state: control.State = .{ .definition = definition, .roots = &installed };
-        try std.testing.expectError(error.ChangefeedResynchronizationRequired, physical.validateInstalledRoutes(installed_state));
+        try std.testing.expectError(error.TopologyChanged, physical.validateInstalledRoutes(installed_state));
         installed[0].split_handoff = .{
             .predecessor = parent.physicalIdentity().?,
             .successor = child.physicalIdentity().?,
@@ -1107,8 +1115,20 @@ pub const test_support = if (@import("builtin").is_test) struct {
         try std.testing.expectEqual(selected[0].table_id, (try adapter.validateScope(state)).table_id);
         var relational = try Routed.initForRoot(allocation_fixture.source(), &captured, captured.roots[2].namespace);
         try std.testing.expectEqual(selected[1].table_id, (try relational.validateScope(state)).table_id);
+        // A pull can discover the revision after donor pruning after it
+        // has already captured routes that include the donor.
+        var pruned = state;
+        pruned.roots = state.roots[1..];
+        try std.testing.expectError(error.TopologyChanged, captured.validateInstalledRoutes(pruned));
+        var refreshed = captured;
+        refreshed.roots = captured.roots[1..];
+        try refreshed.validateInstalledRoutes(pruned);
+
         const root = captured.roots[0];
         try allocation_fixture.source().validate(a, state, root.namespace, root.fence, root.table_name, .{});
+        var stale_fence = root.fence;
+        stale_fence.topology_epoch += 1;
+        try std.testing.expectError(error.TopologyChanged, allocation_fixture.source().validate(a, state, root.namespace, stale_fence, root.table_name, .{}));
         var wrong_fence = root.fence;
         wrong_fence.metadata_incarnation = @splat(9);
         try std.testing.expectError(error.ChangefeedResynchronizationRequired, allocation_fixture.source().validate(a, state, root.namespace, wrong_fence, root.table_name, .{}));
