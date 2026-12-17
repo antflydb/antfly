@@ -25,6 +25,82 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
+def worker_cycle(records, windows):
+    """Compare the same queries during first-turn overlap without changing dispatch."""
+    if not any(k in ("cycle", "cycle_sample") for k, _ in records):
+        return None
+    samples = {"defaults": {}, "rows": {}}
+    seen = set()
+    count = None
+    owner = None
+    for kind, r in records:
+        if kind == "window":
+            owner = (r["arm"], int(r["window"]))
+        elif kind == "idle":
+            owner = None
+        elif kind in ("cycle", "cycle_sample"):
+            arm = r["arm"]
+            require(owner and owner[0] == arm and arm in samples, "invalid cycle owner")
+            if kind == "cycle":
+                size = int(r["queries"])
+                require(
+                    owner not in seen and size > 0 and count in (None, size),
+                    "invalid cycle",
+                )
+                count = size
+                seen.add(owner)
+                offset = None
+                last = -1
+                continue
+            require(owner in seen, "missing cycle")
+            query, pos = int(r["query"]), int(r["pos"])
+            key = (owner[1], query)
+            require(
+                0 <= query < count and last < pos < count and key not in samples[arm],
+                "invalid cycle position",
+            )
+            require(offset in (None, (query - pos) % count), "invalid cycle sequence")
+            offset = (query - pos) % count
+            last = pos
+            require(
+                int(r["ns"]) > 0
+                and min(int(r[f]) for f in ("score_ns", "rerank_ns")) >= 0,
+                "invalid cycle duration",
+            )
+            samples[arm][key] = r
+    require(
+        seen == {(a, w) for a in samples for w in range(1, windows + 1)},
+        "incomplete cycles",
+    )
+    pairs = sorted(samples["defaults"].keys() & samples["rows"].keys())
+    result = {
+        "matched": len(pairs),
+        "possible": windows * count,
+        "same_position": sum(
+            samples["defaults"][k]["pos"] == samples["rows"][k]["pos"] for k in pairs
+        ),
+    }
+    for arm, data in samples.items():
+        times = sorted(int(data[k]["ns"]) for k in pairs)
+        result[arm] = {
+            "observed": len(data),
+            "p95_ms": times[(95 * len(times) - 1) // 100] / 1e6
+            if len(times) >= 20
+            else None,
+        }
+        for field in ("ns", "score_ns", "rerank_ns", "cpu_ns", "major"):
+            values = [data[k][field] for k in pairs]
+            total = sum(map(int, values)) if values and "null" not in values else None
+            if field == "major":
+                result[arm]["major_faults"] = total
+            else:
+                name = "latency" if field == "ns" else field.removesuffix("_ns")
+                result[arm][name + "_mean_ms"] = (
+                    total / len(values) / 1e6 if total is not None else None
+                )
+    return result
+
+
 def matched_idle(records, windows):
     """Pair only positions that overlapped a worker in both layouts."""
     if not any(k in ("pause", "burst") for k, _ in records):
@@ -257,6 +333,13 @@ def summarize(log):
         "inconsistent drain load",
     )
     result["sustained_drain"] = bool(sustained)
+    result["worker_cycle"] = worker_cycle(records, n)
+    if result["worker_cycle"] is not None and "configuration" in result:
+        # An older dispatch schedule can still be inspected independently.
+        # Never pair it with a cursor-aligned run.
+        result["configuration"]["worker_cycle_queries"] = (
+            result["worker_cycle"]["possible"] // n
+        )
     result["matched_idle"] = matched_idle(records, n)
     require(not sustained or result["matched_idle"] is None, "mixed traffic modes")
     for arm in ("defaults", "rows"):
@@ -682,6 +765,11 @@ def check_orders(a, b):
     )
     require(a.get("fixture") and a["fixture"] == b.get("fixture"), "unmatched fixtures")
     for run in (a, b):
+        cycle = run.get("worker_cycle")
+        if cycle is not None:
+            require(
+                cycle["matched"] == cycle["same_position"], "shifted worker queries"
+            )
         require(
             all(n > 0 for n in run["rows"]["debt_leaves"])
             and all(n > 0 for n in run["rows"]["chunks"]),

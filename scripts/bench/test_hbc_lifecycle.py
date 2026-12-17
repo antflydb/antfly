@@ -64,6 +64,32 @@ def receipt(arms=("defaults", "rows")):
 
 
 class Lifecycle(unittest.TestCase):
+    def test_worker_cycle_intersection(self):
+        log = receipt()
+        self.assertIsNone(summarize(log)["worker_cycle"])
+        for arm, queries in (("defaults", [0, 1, 2]), ("rows", [2, 0])):
+            marker = f"checkpoint_window arm={arm} window=1 through=20"
+            cycle = [marker, f"checkpoint_cycle arm={arm} queries=3"]
+            for pos, query in enumerate(queries):
+                cycle.append(
+                    f"checkpoint_cycle_sample arm={arm} pos={pos} query={query} ns={(query + 1) * 1000000} score_ns=500 rerank_ns=200 cpu_ns=null major=0"
+                )
+            log = log.replace(marker, "\n".join(cycle))
+        result = summarize(log)["worker_cycle"]
+        self.assertEqual(result["matched"], 2)
+        self.assertEqual(result["same_position"], 0)
+        self.assertIsNone(result["defaults"]["p95_ms"])
+        self.assertEqual(result["defaults"]["latency_mean_ms"], 2)
+        self.assertEqual(result["rows"]["major_faults"], 0)
+        with self.assertRaisesRegex(ValueError, "invalid cycle"):
+            summarize(log.replace("pos=1 query=0", "pos=1 query=2"))
+        with self.assertRaisesRegex(ValueError, "incomplete cycles"):
+            summarize(
+                log.replace("checkpoint_cycle arm=rows", "ignored arm=rows").replace(
+                    "checkpoint_cycle_sample arm=rows", "ignored arm=rows"
+                )
+            )
+
     def test_opposite_orders(self):
         headers = "1/1 test...checkpoint_fixture dims=64\ncheckpoint_loader mode=distance\ncheckpoint_lifecycle rows_first=false calibration=false\n"
 
@@ -85,6 +111,8 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unmatched fixtures"):
             check_orders(a, dict(b, fixture={"dims": "768"}))
         self.assertTrue(check_orders(a, b))
+        with self.assertRaisesRegex(ValueError, "shifted worker queries"):
+            check_orders(a, dict(b, worker_cycle={"matched": 4, "same_position": 3}))
         self.assertFalse(check_orders(a, dict(b, steady_ok=False)))
         self.assertFalse(check_orders(a, dict(b, throughput_ok=False)))
         with self.assertRaisesRegex(ValueError, "missing load profile"):
