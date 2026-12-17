@@ -153,6 +153,8 @@ class CompareTests(unittest.TestCase):
                 "dense posting checkpoint build started broad_rewrite=true\n"
                 "dense posting checkpoint build started broad_rewrite=false\n"
                 "dense checkpoint replay headroom sequence=40\n"
+                "dense checkpoint replay headroom sequence=45 rejected=true completed=false\n"
+                "dense checkpoint replay headroom sequence=55 rejected=false completed=true\n"
                 "dense posting WAL publication failed before applied watermark err=PostingWalTooLarge\n"
                 "dense posting WAL publication failed before applied watermark err=Other\n"
                 "worker err=PostingWalTooLarge\n"
@@ -161,10 +163,28 @@ class CompareTests(unittest.TestCase):
                 checkpoint_work(log)["events"],
                 {
                     "broad_rewrite_started": 1,
-                    "headroom_blocked_builds": 1,
+                    "headroom_blocked_builds": 3,
+                    "headroom_rejected": 1,
+                    "headroom_completed": 1,
                     "wal_capacity_rejection": 1,
                 },
             )
+
+    def test_handoff_by_layout_does_not_join_other_indexes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            log.write_text(
+                "dense checkpoint handoff generation=1 kind=delta completed_wait_ns=3000000 written_bytes=13 retained_bytes=400\n"
+                "dense checkpoint handoff generation=1 kind=full completed_wait_ns=7000000 written_bytes=500 retained_bytes=0\n"
+                "dense checkpoint handoff generation=2 completed_wait_ns=1000000\n"
+            )
+            result = checkpoint_work(log)
+        stages = result["stages_ms"]
+        self.assertEqual(stages["handoff.completed_wait"]["total"], 11)
+        self.assertEqual(stages["handoff.full.completed_wait"]["total"], 7)
+        self.assertEqual(stages["handoff.delta.completed_wait"]["total"], 3)
+        self.assertEqual(result["work"]["handoff.delta.written_bytes"]["total"], 13)
+        self.assertEqual(result["work"]["handoff.full.retained_bytes"]["max"], 0)
 
     def test_checkpoint_attempts_do_not_merge_failed_builds_or_missing_cpu(self):
         with tempfile.TemporaryDirectory() as tmp:

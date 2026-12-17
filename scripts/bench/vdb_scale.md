@@ -225,8 +225,9 @@ Each experimental arm changes one setting from shipping.
 * **headroom** enables `ANTFLY_EXPERIMENT_REPLAY_HEADROOM`. Before a fresh
   replay window, defer to an in-flight checkpoint of the same WAL when
   less than twice the last committed state batch remains free. The reserve
-  is capped at 64 MiB. The estimate resets on open. After a deferral, publish the
-  completed checkpoint before starting another replay window. If a backup
+  is capped at 64 MiB. The estimate resets on open. A hard WAL rejection
+  also defers replay even if there is no estimate. After a deferral, publish
+  the completed checkpoint before another replay window. If a backup
   owns the publication fence, retry without opening a mutation capture.
   The 512 MiB append limit remains authoritative.
 * **broad** enables `ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE`. Compare a
@@ -236,11 +237,17 @@ Each experimental arm changes one setting from shipping.
   directory qualify. Incremental row mode retains its existing policy.
 
 Inspect `checkpoint_work.events` for `headroom_blocked_builds` (once per
-deferred builder), `broad_rewrite_started` and `wal_capacity_rejection`
+deferred builder), `headroom_rejected` (a hard rejection preceded that
+deferral), `headroom_completed` (the worker was already done when replay
+first deferred), `broad_rewrite_started` and `wal_capacity_rejection`
 (publication failures only). A trial without its intended trigger is
 inconclusive. Compare committed bytes per row, worker time, scheduled
 reads, write p95, catch-up, restart, and ranking against shipping. A
 larger full checkpoint may save random reads at the cost of more writes.
+Use `handoff.full`, `handoff.delta` and `handoff.compact_deltas` to compare
+wait, preparation, installation, and retained and written bytes separately.
+These break down the same publications counted in the aggregate metrics.
+Do not add them to those totals or interpret retained bytes as new writes.
 
 To isolate publication during a source mutation capture, run the same
 driver with `--arm capture` and compare with a matched shipping run using
