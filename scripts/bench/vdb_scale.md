@@ -3032,6 +3032,20 @@ times include HTTP calls and exclude the retry sleeps. Use these to
 separate slow responses from repeated failures. A successful index
 probe also checks the lexical index.
 
+### Synthetic witness scheduling regression
+
+Run `python scripts/bench/vdb_witness_smoke.py --binary /path/to/antfly --output /new/output`
+with a Linux binary for the local Docker architecture, NumPy, HTTPX
+and the driver image available. The synchronous control detects a
+replacement vector probe on the write thread. The independent arm holds
+the first probe response until a later batch commits and a subsequent
+sampling opportunity records the busy lane. It requires 4,096 acknowledged
+inserts, rank-one visibility, uninterrupted scheduled reads, two clean
+shutdowns and successful document and ranking recovery. The fixture
+removes its stopped disposable containers and leaves the receipts.
+This uses synthetic vectors and an accelerated sampling cadence. Exclude
+these runs from performance comparisons.
+
 ### Driver delays and sampled progress
 
 Use `--async-witness` on **every** arm of a sustained ingestion comparison.
