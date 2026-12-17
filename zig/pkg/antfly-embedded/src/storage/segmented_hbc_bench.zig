@@ -340,7 +340,12 @@ pub const ServingProbe = struct {
         return .{ .start = start, .end = end, .lookup = answer.profile.native_leaf_lookup_ns, .score = answer.profile.leaf_score_ns, .rerank = answer.profile.rerank_ns, .candidates = answer.profile.rerank_candidate_count, .metadata = answer.profile.rerank_metadata_lookup_ns, .vector_load = answer.profile.rerank_vector_load_ns, .scans = answer.profile.native_row_scans };
     }
 
+    // Preallocate outside the measured interval. A full buffer invalidates
+    // the run rather than silently stopping load partway through a phase.
+    pub const limit = 65536;
     pub const Summary = struct {
+        extended: ?[]u64 = null,
+
         times: [256]u64 = undefined,
         n: usize = 0,
         lookup: u64 = 0,
@@ -352,8 +357,22 @@ pub const ServingProbe = struct {
         scans: u64 = 0,
         overlap_ns: u64 = 0,
 
+        fn storage(self: *@This()) []u64 {
+            return self.extended orelse &self.times;
+        }
+
+        pub fn remaining(self: *@This()) []u64 {
+            return self.storage()[self.n..];
+        }
+
+        pub fn recordOverlap(self: *@This(), sample: Sample, start: u64, end: u64) !void {
+            if (@min(sample.end, end) <= @max(sample.start, start)) return;
+            if (self.remaining().len == 0) return error.IncompletePhaseSampling;
+            self.intersect(sample, start, end);
+        }
+
         pub fn add(self: *@This(), sample: Sample) void {
-            self.times[self.n] = sample.end - sample.start;
+            self.storage()[self.n] = sample.end - sample.start;
             self.n += 1;
             self.lookup += sample.lookup;
             self.score += sample.score;
@@ -372,7 +391,7 @@ pub const ServingProbe = struct {
         }
 
         pub fn report(self: *@This(), arm: []const u8, phase: []const u8) void {
-            const values = self.times[0..self.n];
+            const values = self.storage()[0..self.n];
             std.mem.sort(u64, values, {}, std.sort.asc(u64));
             const p95 = if (self.n >= 20) values[(values.len * 95 - 1) / 100] else null;
             const max = if (self.n > 0) values[values.len - 1] else null;
@@ -397,14 +416,15 @@ const IngestReader = struct {
     probe: ServingProbe,
     stop: std.atomic.Value(bool) = .init(false),
     started: std.atomic.Value(bool) = .init(false),
-    samples: [64]ServingProbe.Sample = undefined,
+    samples: []ServingProbe.Sample,
     n: usize = 0,
 
     fn read(self: *@This()) anyerror!void {
         self.snapshot.activate();
         defer self.snapshot.deactivate();
         self.started.store(true, .release);
-        while (self.n < self.samples.len and !self.stop.load(.acquire)) {
+        while (!self.stop.load(.acquire)) {
+            if (self.n == self.samples.len) return error.IncompletePhaseSampling;
             self.samples[self.n] = try self.probe.run(self.snapshot.index);
             self.n += 1;
         }
@@ -443,6 +463,18 @@ pub fn checkLifecycleGate() !void {
     try std.testing.expectEqual(1, stats.n);
     try std.testing.expectEqual(5, stats.overlap_ns);
     try std.testing.expectEqual(10, stats.times[0]);
+    var buf: [512]ServingProbe.Sample = undefined;
+    var durations: [512]u64 = undefined;
+    var long = ServingProbe.Summary{ .extended = &durations };
+    for (&buf, 0..) |*slot, i| {
+        slot.* = sample;
+        if (i >= 400) slot.end = 100;
+        try long.recordOverlap(slot.*, 0, 200);
+    }
+    try std.testing.expectEqual(512, long.n);
+    try std.testing.expectEqual(90, durations[511]);
+    try long.recordOverlap(sample, 20, 30);
+    try std.testing.expectError(error.IncompletePhaseSampling, long.recordOverlap(sample, 10, 20));
 }
 
 const CheckpointArm = struct {
@@ -533,6 +565,10 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const batch = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_BATCH_RERANK");
     if (lifecycle) std.debug.print("checkpoint_lifecycle batch_rerank={} native_base={} calibration={} rows_first={}\n", .{ batch, native_base, calibration, reverse });
     const measure_idle = lifecycle or platform.env.getenvBool("ANTFLY_BENCH_DRAIN_ROWS");
+    const samples = try alloc.alloc(ServingProbe.Sample, if (lifecycle) ServingProbe.limit else 0);
+    defer alloc.free(samples);
+    const times = try alloc.alloc(u64, samples.len);
+    defer alloc.free(times);
     var reference: [5][8]Top = undefined;
     var steady: [2]u64 = .{ 0, 0 };
     // Loader and manager pointers must stay stable across both live arms.
@@ -564,7 +600,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         resources.dense_ingest_row_repack = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_INGEST_ROW_REPACK");
         slot.source = .{ .items = items, .first_id = 1, .visible = .init(0) };
         const source = &slot.source;
-        var ingest = ServingProbe.Summary{};
+        var ingest = ServingProbe.Summary{ .extended = times };
         var suffix: CheckpointCost = .{};
         var apply_ns: u64 = 0;
         var probe_ns: [4 * 8]u64 = undefined;
@@ -590,6 +626,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                 var task: ?std.Io.Future(anyerror!void) = null;
                 if (concurrent) {
                     reader = .{
+                        .samples = samples,
                         .snapshot = idx.captureQuerySnapshot() orelse return error.NoGeneration,
                         .probe = .{ .data = &data, .expected = reference[round - 1][0..count] },
                     };
@@ -623,7 +660,9 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                     const outcome = pending.await(runtime.io());
                     task = null;
                     try outcome;
-                    for (reader.samples[0..reader.n]) |sample| ingest.intersect(sample, start, end_apply);
+                    const previous = ingest.n;
+                    for (reader.samples[0..reader.n]) |sample| try ingest.recordOverlap(sample, start, end_apply);
+                    if (ingest.n == previous) return error.NoIngestionOverlap;
                 }
                 const lookups = source.lookups.load(.monotonic) - before;
                 const frontier = idx.postingFrontier() orelse return error.NoFrontier;

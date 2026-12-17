@@ -237,6 +237,16 @@ It excludes HTTP, text indexing, tenant policy and production disk limits.
   Both paired p95 measurements must independently meet the 5% limit.
   The original post-drain gate still applies.
 
+Keep the ingestion reader issuing queries through each commit and the
+drain probe issuing queries through the final worker turn. Each commit
+must overlap at least one search. A worker already finished when the
+drain starts can report zero overlap, but the whole drain must have
+measured overlap. The fixture reserves space for 65,536 samples per
+insert round and 65,536 aggregate timings in each active phase. Treat
+`IncompletePhaseSampling` as an invalid run. Never compute p95 from
+a truncated prefix. The filtered scalar and batch loaders both resolve
+verified metadata or deletion records before consulting older layers.
+
 Reject missing ingestion or build overlap, changed rankings, unfinished
 debt, a steady warm p95 increase of 5% or more, or an indexing throughput
 drop of 5% or more. Report the maximum and sample count when fewer than
@@ -257,8 +267,8 @@ Test idle batching with `ANTFLY_EXPERIMENT_BATCH_ROW_REPACK=1` and
 during ingestion. An idle delta can consider up to 256 due leaves under
 the same 64 MiB limit, falling back to the 64-entry plan if the workspace
 is unavailable or readers are queued. If the entire young remainder
-fits within 16 leaves, one eighth of due leaves and one eighth of due
-bytes, the idle batch can absorb it under the same aggregate cap.
+fits within 16 leaves, one eighth of due leaves rounded up to a whole
+leaf and one eighth of due bytes rounded down, the idle batch can absorb it under the same aggregate cap.
 Young fragments alone never trigger this optimization. The `planned` count in the idle
 probe is a sample capped at 64 before each request. Compare actual
 publication counts and residual debt to measure progress.
