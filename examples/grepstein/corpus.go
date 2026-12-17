@@ -546,7 +546,7 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 		ocr = map[string]any{"mode": "auto", "render": map[string]any{"dpi": 150, "resolution": "model_input"}, "reader": reader}
 		if options.RecoveryModel != "" {
 			primary, _ := reader["model"].(string)
-			if profile.Name != "pdf" || reader["provider"] != "antfly" || !pinnedReader.MatchString(primary) || !pinnedReader.MatchString(options.RecoveryModel) {
+			if profile.Name != "pdf" || reader["provider"] != "antfly" || !pinnedReader(primary) || !pinnedReader(options.RecoveryModel) {
 				return nil, fmt.Errorf("PDF recovery requires pinned Antfly primary and recovery readers")
 			}
 			ocr["recovery_model"] = options.RecoveryModel
@@ -690,6 +690,10 @@ func corpusRawRequestWithHeaders(client *http.Client, method, endpoint string, b
 }
 
 func corpusRawRequestContext(ctx context.Context, client *http.Client, method, endpoint string, body any, headers *http.Header) ([]byte, error) {
+	return corpusRequestHeaders(ctx, client, method, endpoint, body, nil, headers)
+}
+
+func corpusRequestHeaders(ctx context.Context, client *http.Client, method, endpoint string, body any, requestHeaders http.Header, headers *http.Header) ([]byte, error) {
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -703,6 +707,11 @@ func corpusRawRequestContext(ctx context.Context, client *http.Client, method, e
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	for name, values := range requestHeaders {
+		for _, value := range values {
+			req.Header.Add(name, value)
+		}
+	}
 	req.Header.Set("User-Agent", "antfly-grepstein/1")
 	if token := os.Getenv("ANTFLY_API_KEY"); token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)

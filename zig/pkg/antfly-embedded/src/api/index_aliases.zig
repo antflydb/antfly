@@ -780,6 +780,26 @@ fn resolveUnitInput(a: A, recipes: ArtifactRecipes, input: []const u8) ![]const 
     }
 }
 
+test "index alias unit traversal rejects cyclic, missing and ambiguous sources" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try std.json.parseFromSliceLeaky(V, a,
+        \\{"enrichments":[{"name":"a","source_artifact_name":"b"},{"name":"b","source_artifact_name":"a"},{"name":"p1","producer":{"type":"document_extraction"}},{"name":"p2","producer":{"type":"document_extraction"}}]}
+    , .{});
+    for ([_][]const u8{
+        \\{"artifact_name":"a"}
+        ,
+        \\{"artifact_name":"gone"}
+        ,
+        \\{"sources":[{"artifact":"p1"},{"artifact":"p2"}]}
+        ,
+    }) |raw| {
+        const index = try std.json.parseFromSliceLeaky(V, a, raw, .{});
+        try std.testing.expectError(error.InvalidQueryRequest, unitProducer(a, root, index));
+    }
+}
+
 test "index alias unit traversal selects one upstream producer and fences it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

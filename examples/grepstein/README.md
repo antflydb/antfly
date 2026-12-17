@@ -1364,7 +1364,11 @@ pilot can be reused. Job success alone does not prove coverage.
 Freeze source writes and catalog changes for the final inventory and cutover.
 Attach discovers the single versioned document index (for example,
 `full_text_index_v1`) and verifies its count and the sealed records before
-creating physical indexes. Missing or ambiguous source indexes block cutover. If an index is pending, wait for publication. A partial stage requires
+creating physical indexes. Versioned PDF qualification and graph reconciliation
+check the producer, generation, source URL, PDF digest and page inventory.
+Duplicate key checks for large publications use temporary disk space of up to
+64 bytes per record for sorted digests. Missing or ambiguous source indexes
+block cutover. If an index is pending, wait for publication. A partial stage requires
 manual inspection. An interrupted attach can be rerun.
 
 ```bash

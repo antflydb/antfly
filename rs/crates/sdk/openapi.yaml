@@ -35492,11 +35492,6 @@ components:
           minLength: 1
           description: Producer name. Required for members. For units, select one extraction producer
             before paging.
-        index_alias:
-          type: string
-          minLength: 1
-          description: For unit traversal, follow the unique extraction producer of this index alias.
-            Mutually exclusive with artifact.
         literal_hint:
           type: object
           additionalProperties: false
@@ -35520,6 +35515,11 @@ components:
               type: string
               minLength: 3
               maxLength: 4096
+        index_alias:
+          type: string
+          minLength: 1
+          description: For unit traversal, follow the unique extraction producer of this index alias.
+            Mutually exclusive with artifact.
     HierarchyChildrenOrderBy:
       type: array
       minItems: 1

@@ -373,6 +373,7 @@ pub const TableApi = struct {
     pub const ExecuteIndexMaintenanceError = error{ Canceled, DeadlineExceeded, NotLeader, Conflict, Backpressured, InvalidIndexMaintenance, NotFound, MethodNotAllowed, Unavailable, InternalFailure };
 
     pub const ExecutePutArtifactEnrichmentError = error{
+        ArtifactAlreadyExists,
         DependencyConflict,
         Canceled,
         DeadlineExceeded,
@@ -2694,6 +2695,11 @@ pub fn handlePutArtifactEnrichment(
         error.Canceled, error.DeadlineExceeded => return err,
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "not found") },
+        error.ArtifactAlreadyExists => return .{ .status = 412, .body = try std.json.Stringify.valueAlloc(alloc, .{
+            .@"error" = "artifact_already_exists",
+            .artifact = artifact_name,
+            .retryable = false,
+        }, .{}), .json = true },
         error.DependencyConflict => return .{ .status = 409, .body = try std.json.Stringify.valueAlloc(alloc, .{
             .@"error" = "artifact_producer_in_use",
             .artifact = artifact_name,

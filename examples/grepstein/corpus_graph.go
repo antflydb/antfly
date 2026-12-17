@@ -198,12 +198,21 @@ func corpusGraphRetryableError(err error) bool {
 
 func readCorpusGraphManifest(client *http.Client, tableURL string, record corpusRecord) (corpusGraphManifest, error) {
 	var manifest corpusGraphManifest
-	raw, err := corpusRequest(client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"/artifacts/"+record.unitProducer(), nil)
+	endpoint := tableURL + "/documents/" + url.PathEscape(record.ID) + "/artifacts/" + record.unitProducer()
+	if record.unitProducer() != corpusUnits {
+		endpoint += "?detail=raw"
+	}
+	raw, err := corpusRequest(client, "GET", endpoint, nil)
 	if err != nil {
 		return manifest, fmt.Errorf("not ready; retry after enrichment: %w", err)
 	}
 	if err = json.Unmarshal(raw, &manifest); err != nil {
 		return manifest, err
+	}
+	if record.unitProducer() != corpusUnits {
+		if err = validateCandidatePDF(raw, record); err != nil {
+			return manifest, err
+		}
 	}
 	if manifest.Units < 1 || manifest.Generation == 0 || manifest.Fingerprint == "" {
 		return manifest, fmt.Errorf("missing extracted units or artifact revision")
@@ -225,13 +234,34 @@ func corpusGraphRevision(record corpusRecord, manifest corpusGraphManifest) stri
 }
 
 func reconcileCorpusGraphSource(client *http.Client, tableURL string, record corpusRecord) (submitted, deleted int, unchanged bool, err error) {
-	source, sourceVersion, err := lookupCorpusGraphVersion(client, tableURL, record.ID, "title,mime_type,original_url,metadata")
+	fields := "title,mime_type,original_url,metadata"
+	if record.unitProducer() != corpusUnits {
+		fields += ",url,version"
+	}
+	source, sourceVersion, err := lookupCorpusGraphVersion(client, tableURL, record.ID, fields)
 	if err != nil {
 		return 0, 0, false, err
 	}
+	sealed := record.Document
 	record.Document = nil
 	if err = json.Unmarshal(source, &record.Document); err != nil {
 		return 0, 0, false, err
+	}
+	if record.unitProducer() != corpusUnits {
+		for _, field := range []string{"url", "version"} {
+			value, ok := sealed[field].(string)
+			if !ok || value == "" || record.Document[field] != value {
+				return 0, 0, false, fmt.Errorf("source differs from sealed publication")
+			}
+		}
+		for _, field := range []string{"page_start", "page_end"} {
+			publication, _ := sealed["metadata"].(map[string]any)
+			current, _ := record.Document["metadata"].(map[string]any)
+			expected, ok := corpusMetadataNumber(publication[field])
+			if !ok || current[field] != expected {
+				return 0, 0, false, fmt.Errorf("page inventory differs from sealed publication")
+			}
+		}
 	}
 	manifest, err := readCorpusGraphManifest(client, tableURL, record)
 	if err != nil {

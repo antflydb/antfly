@@ -188,9 +188,22 @@ def test_page_unit_cursor_survives_reopen_and_fences_source_changes(
             assert page(scoped("document_units_v1"))[0]["_id"] == first[0]["_id"]
             assert page(scoped("unpublished")) == []
             if storage_engine == "local":
-                checked(
-                    "PUT", "/tables/docs/artifacts/document_units_v2/enrichment", recipe
+                candidate = (
+                    server.api_url
+                    + "/tables/docs/artifacts/document_units_v2/enrichment"
                 )
+                created = session.put(
+                    candidate, headers={"If-None-Match": "*"}, json=recipe, timeout=30
+                )
+                assert created.status_code == 201, created.text
+                duplicate = session.put(
+                    candidate,
+                    headers={"If-None-Match": "*"},
+                    json={**recipe, "field": "wrong"},
+                    timeout=30,
+                )
+                assert duplicate.status_code == 412, duplicate.text
+                assert duplicate.json()["error"] == "artifact_already_exists"
                 jobs = "/tables/docs/artifacts/document_units_v2/reprocess-jobs"
                 job = checked(
                     "POST",
