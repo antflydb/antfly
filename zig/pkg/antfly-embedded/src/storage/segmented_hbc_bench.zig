@@ -1193,19 +1193,30 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             completed.opened = false;
             if (platform.env.getenvBool("ANTFLY_BENCH_OPEN_TIMING"))
                 std.debug.print("checkpoint_open arm={s}\n", .{if (lifecycle) @tagName(layouts[which]) else label});
+            const recovery_arm = if (lifecycle) (if (calibration and which == 1) "defaults_repeat" else @tagName(layouts[which])) else label;
+            const track_reopen = lifecycle or (platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE") and std.mem.eql(u8, label, "rows"));
+            const reopen_io = if (track_reopen) try IoStart.capture() else null;
             const open_start = now();
             const reopened = try completed.open(alloc, config, runtime.io(), batch);
             try reopened.activateExperimentalPostingReads(rows);
             const opened = now();
+            if (reopen_io) |start| try reportIo(recovery_arm, "reopen", start);
             if (reopened.stats().active_count != rows) return error.IncompleteReopen;
+            const probe_io = if (track_reopen) try IoStart.capture() else null;
+            const probe_start = if (track_reopen) now() else 0;
             var correct: usize = 0;
             for (0..count) |q| {
                 const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(reopened)), data.queries[q * data.dims ..][0..data.dims], rows, 0.5, k);
                 try std.testing.expectEqualSlices(u64, &reference[rounds][q], &hits);
                 for (hits) |id| correct += @intFromBool(std.mem.indexOfScalar(u64, &data.truth[q], id) != null);
             }
+            if (probe_io) |start| {
+                const ns = now() - probe_start;
+                try reportIo(recovery_arm, "reopened_search", start);
+                std.debug.print("checkpoint_reopened_search arm={s} probes={} ns={} staged={}\n", .{ recovery_arm, count, ns, platform.env.getenvBool("ANTFLY_EXPERIMENT_CLASSIC_DEBT_PROOF") });
+            }
             if (lifecycle) {
-                std.debug.print("checkpoint_recovery arm={s} inserted={} close_ns={} reopen_ns={} recall_hits={} recall_total={} ordered=true\n", .{ if (calibration and which == 1) "defaults_repeat" else @tagName(layouts[which]), rows - base, open_start - close_start, opened - open_start, correct, count * k });
+                std.debug.print("checkpoint_recovery arm={s} inserted={} close_ns={} reopen_ns={} recall_hits={} recall_total={} ordered=true\n", .{ recovery_arm, rows - base, open_start - close_start, opened - open_start, correct, count * k });
                 continue;
             }
             const probes = probe_ns[0 .. count * 4];

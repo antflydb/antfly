@@ -1456,6 +1456,37 @@ stages. The write volume did not change. Keep the switch off pending
 a broader recovery comparison. The earlier prototype verified a patch
 target against the writer overlay and still needed 940 checkpoint reads.
 
+#### Charging the first ordered wave after reopen
+
+The mixed fixture now reports device operations for reopen and for the
+first eight ordered searches. `through_first_wave` sums these two phases.
+`combined` also charges all four checkpoints. These are measured intervals
+only. Neither includes the intervening inserts, close or time spent
+sampling counters. Search time includes comparison with the reference
+and exhaustive recall accounting. The nested debt scan is diagnostic
+and is never added to the whole reopen counter.
+
+An experiment classified a classic patch on reopen using its matching
+scan directory and publication sequence. We removed this shortcut.
+On the same local 300-IOPS fixture, both orders of binary
+`43d55e1668e6` produced the following counts. Reopen alone understated
+the work. Every variant matched the same ordered digest and scored
+503/800 on reopen.
+
+| Device reads | Baseline | Staged only | Staged plus reopen shortcut |
+|---|---:|---:|---:|
+| Four cold checkpoints | 939–940 | 786 | 786 |
+| Reopen | 1 | 36 | 8 |
+| First eight searches | 18 | 18 | 52 |
+| Reopen through first wave | 19 | 54 | 60 |
+| Total over measured intervals | 958–959 | 840 | 846 |
+
+The shortcut reduced bytes through the first wave from 901,120 to
+774,144 relative to staging alone. It increased operations and elapsed
+time in both orders. All configurations wrote 29,724,672 bytes. This
+fixture evicts the original base before each checkpoint. Reopen uses
+the resulting cache state and is not a cold machine restart.
+
 #### Checkpointing across an incremental migration
 
 Enabling native rows does not convert a classic generation on reopen.
@@ -3980,6 +4011,46 @@ can overlap. Compare bytes per insert as well as write amplification
 because a larger WAL changes the denominator. The diagnostic paired
 windows also enforce the strict 5% steady threshold when compared
 directly. Qualification still requires independent runs in both orders.
+
+#### Measuring the first searches on reopened lifecycle arms
+
+The lifecycle fixture also emits `checkpoint_device` records for
+`reopen` and `reopened_search` per arm. The latter includes the first
+ordered queries after reopen, before the warm interleaved test.
+`recovery_io.through_first_wave` charges both intervals. Check
+`reopen_through_first_wave_change` for the candidate minus defaults
+in a run, or new minus old for the same arm across binaries.
+Comparisons with older receipts leave this change unreported when
+either revision lacks measurements. The four profiles of one matrix
+must agree on instrumentation coverage.
+
+Local Linux ReleaseFast binary `223bf926a11c` ran the 22,528-vector
+fixture in both orders under both loads. Other local Zig compilers
+were active. Ordered results matched across 37 boundaries and eight
+queries. Both throughput checks passed on each run. Four of 36
+consolidated warm windows failed the strict 5% p95 check. This matrix
+failed qualification.
+
+| Metric | PR defaults | Incremental |
+|---|---:|---:|
+| Last ingestion window p95 ms | 3.57–7.69 | 1.72–2.42 |
+| Last pre-consolidation p95 ms | 1.97–2.82 | 1.47–1.69 |
+| Matched worker p95 ms | 1.74–3.36 | 1.23–1.51 |
+| Last consolidated warm p95 ms | 1.42–1.74 | 1.17–1.78 |
+| Active consolidation seconds | 5.90–7.30 | 2.09–2.41 |
+| Apply and drain rows/s | 1,791–2,080 | 2,365–2,503 |
+| Bytes written per insert | 1,460 | 1,470 |
+| Reopen reads | 0 | 0 |
+| First eight searches after reopen, reads | 63 | 0 |
+| Reopen through first eight searches, ms | 220–233 | 14.7–20.7 |
+
+All four failed candidate p95 samples recorded zero major faults
+and thread CPU time within 1% of elapsed time. A separate defaults
+versus defaults calibration missed one of nine windows (1.420 ms
+to 1.516 ms). This establishes variability on this host. It does
+not excuse a failed gate or establish the cause of each regression.
+The first-wave saving applies to the cache state left by this specific
+workload. The exact-vector source was in memory.
 
 #### Separating source lookups during ingestion
 
