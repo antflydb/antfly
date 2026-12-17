@@ -1291,7 +1291,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             extracted: []const mapper.ExtractedWrite,
             precompute_mode: GeneratedPrecomputeMode,
             force_generated_artifact_names: []const []const u8,
-            only_incomplete_assets: bool,
+            selection: execution_resources.ExtractionSelection,
             preplanned: ?*const GeneratedBatchWritePlan,
             generated_memo: ?*GeneratedEmbeddingMemo,
         ) !PrecomputedGeneratedBatch {
@@ -1612,7 +1612,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     const precompute = try shouldPrecomputeGeneratedRequest(self, precompute_mode, request);
                     var reprocess_snapshot: @import("enrichment/document_extraction_completion.zig").Snapshot = .{};
                     var force_extraction = false;
-                    if (force_asset and (only_incomplete_assets or !precompute)) {
+                    const only_incomplete_assets = selection == .incomplete;
+                    if (force_asset and (selection != .all or !precompute)) {
                         // Generic asset bodies are not document manifests.
                         // Classify first, so forcing them never reads a second
                         // potentially large output merely to inspect coverage.
@@ -1682,8 +1683,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             continue;
                         }
                     }
-                    if (seed == null and !precompute) {
-                        if (force_extraction) try appendExtractionReprocessIntent(alloc, request, reprocess_snapshot.generation, only_incomplete_assets, &artifact_writes);
+                    // Page reuse runs in replay. Even synchronous repair must
+                    // use that path when a full rerun could lose successful OCR.
+                    const preserve_pages = force_extraction and selection != .all and (reprocess_snapshot.retained_ocr orelse 1) != 0;
+                    if (seed == null and (!precompute or preserve_pages)) {
+                        if (preserve_pages and S.ownerField(self, "enrichment_runtime").* == null) return error.OcrResumeRequiresFullReprocess;
+                        if (force_extraction) try appendExtractionReprocessIntent(alloc, request, reprocess_snapshot.generation, selection != .all, &artifact_writes);
                         try appendGeneratedEnrichmentRef(alloc, &planned, request);
                         continue;
                     }

@@ -22904,7 +22904,7 @@ fn processDocumentExtractionAsset(
         if (!try extraction_completion.repairStateMatches(collection_alloc, existing_state, source_fingerprint, pages)) return error.InvalidDocumentExtractionState;
     }
     const repair_publication: ?RepairPublication = if (repair_retained) .{ .generation = from_generation, .source_fingerprint = source_fingerprint } else null;
-    const retained_route: ?[]const u8 = if (repair_retained) "pdf" else if (same_pdf and request.execution_json.len == 0) try @import("document_extraction_completion.zig").retainedOcrRoute(collection_alloc, existing_state, existing_manifest, source_fingerprint) else null;
+    const retained_route: ?[]const u8 = if (repair_retained) "pdf" else if (!force_reprocess and same_pdf and request.execution_json.len == 0) try @import("document_extraction_completion.zig").retainedOcrRoute(collection_alloc, existing_state, existing_manifest, source_fingerprint) else null;
     // Any remote asset producer (PDF/image OCR, audio transcription, or a
     // future document transform) can exceed the ordinary lease TTL. Keep the
     // current tenure alive through materialization and publication;
@@ -23050,8 +23050,7 @@ fn processDocumentExtractionAsset(
     var previous_state = RuntimeDocumentExtractionPreviousState{};
     defer previous_state.deinit(runtime.alloc);
     const resume_pdf = reprocess.only_incomplete and source_is_pdf and same_pdf and !repair_retained and existing_state != null and existing_manifest != null and
-        documentExtractionStateFingerprintMatches(runtime.alloc, existing_state.?, source_fingerprint) and
-        documentExtractionStateHasChunkUnitFingerprints(runtime.alloc, existing_state.?) and
+        try resumablePdfState(collection_alloc, existing_state.?, source_fingerprint) and
         try @import("document_extraction_completion.zig").canResumePdf(collection_alloc, existing_manifest.?, source_fingerprint);
     if (resume_pdf) previous_state = try loadRuntimeDocumentExtractionPreviousState(runtime, request.doc_key, artifact_name, existing_state.?);
     if (protect_ocr and (!resume_pdf or previous_state.recovered_from_store_scan or published.retained_ocr == null or previous_state.unit_descriptors.len == 0))
@@ -42467,6 +42466,35 @@ fn documentExtractionStateValueAlloc(
         .navigation_block_size = hierarchy_navigation.block_size,
         .chunk_unit_fingerprint_version = if (chunk_unit_fingerprints) document_unit_fingerprint.current_state_version else @as(u8, 0),
     }, .{});
+}
+
+// Resume verifies each descriptor against its payload and regenerates the
+// current state. A v0.3.x descriptor is valid input here, but cannot serve
+// as a current-version skip witness for ordinary extraction.
+fn resumablePdfState(alloc: Allocator, state: []const u8, fingerprint: []const u8) !bool {
+    const Header = struct {
+        fingerprint: []const u8 = "",
+        children_pending: bool = false,
+        chunk_unit_fingerprint_version: u32 = 0,
+    };
+    const parsed = std.json.parseFromSlice(Header, alloc, state, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer parsed.deinit();
+    const h = parsed.value;
+    return !h.children_pending and std.mem.eql(u8, h.fingerprint, fingerprint) and
+        (h.chunk_unit_fingerprint_version == 6 or h.chunk_unit_fingerprint_version == document_unit_fingerprint.current_state_version);
+}
+
+test "OCR resume accepts v6 descriptors without authorizing ordinary state reuse" {
+    const a = std.testing.allocator;
+    const prefix = "{\"fingerprint\":\"source\",\"chunk_unit_fingerprint_version\":";
+    try std.testing.expect(try resumablePdfState(a, prefix ++ "6}", "source"));
+    try std.testing.expect(!documentExtractionStateHasChunkUnitFingerprints(a, prefix ++ "6}"));
+    try std.testing.expect(!try resumablePdfState(a, prefix ++ "6}", "changed"));
+    try std.testing.expect(!try resumablePdfState(a, prefix ++ "6,\"children_pending\":true}", "source"));
+    try std.testing.expect(!try resumablePdfState(a, prefix ++ "99}", "source"));
 }
 
 fn documentExtractionStateHasChunkUnitFingerprints(alloc: Allocator, state: []const u8) bool {

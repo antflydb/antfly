@@ -48,6 +48,9 @@ func (r *extractionRefresh) check(id string, generation uint64) error {
 	if r == nil {
 		return nil
 	}
+	if r.Status == "unverified" {
+		return fmt.Errorf("%s: cannot verify extraction refresh (status=%q, requested generation=%d, current generation=%d). Save the raw baseline and verify a fresh publication before cutover", id, r.Status, r.Requested, generation)
+	}
 	if r.Status != "published" || r.Requested == 0 || generation < r.Requested {
 		return fmt.Errorf("%s: cannot verify extraction refresh (status=%q, requested generation=%d, current generation=%d)", id, r.Status, r.Requested, generation)
 	}
@@ -73,11 +76,24 @@ func (f ocrFailure) guidance() string {
 		}
 	}
 	var advice string
+	// Decode only known outcomes. Provider messages can contain private data.
+	_, suffix, _ := strings.Cut(f.Message, "; region_recovery=")
+	outcome, _, _ := strings.Cut(suffix, ";")
 	switch code {
 	case "DocumentUnresolved":
 		advice = "Inspect the source page and reader result before retrying. A larger token budget alone may leave this page unresolved"
 	case "ReadOutputTruncated":
 		advice = "Check execution.max_output_tokens_per_item against the reader limit. At the ceiling, inspect the page for repetition or try reviewed crops"
+		switch outcome {
+		case "missing_reference", "insufficient_band_reference", "reference_mismatch", "partial":
+			advice = "Recovery could not verify the whole page against the retained text. Review the original and crop transcripts before replacing text"
+		case "no_supported_layout", "unsupported_geometry":
+			advice = "Inspect the page rotation and layout and select crops manually"
+		case "output_limit":
+			advice = "A recovery crop reached the output limit. Inspect for repetition and review smaller crops"
+		case "unpinned_reader":
+			advice = "Pin the OCR reader revision before enabling region recovery"
+		}
 	case "RenderWorkerMemoryLimitExceeded", "RenderBatchAdmissionExceeded":
 		advice = "Check render memory and batch size. Test a smaller pixel bound on a sample"
 	case "RenderedPageOutputTooLarge":
