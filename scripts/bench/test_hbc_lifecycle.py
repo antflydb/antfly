@@ -103,6 +103,26 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(mixed_checkpoint(log)["device"]["reads"], 8)
         self.assertEqual(mixed_checkpoint(log)["reopen_debt"]["reads"], 3)
         self.assertEqual(mixed_checkpoint(log)["reader"]["debt_ns"], 12)
+        self.assertIsNone(mixed_checkpoint(log)["recovery"])
+        captured = log.replace(
+            "checkpoint_suffix",
+            "checkpoint_device arm=rows phase=reopen reads=5 writes=0 read_bytes=128 write_bytes=0\n"
+            "checkpoint_device arm=rows phase=reopened_search reads=7 writes=0 read_bytes=256 write_bytes=0\n"
+            "checkpoint_reopened_search probes=1 ns=15 proof=true staged=true\ncheckpoint_suffix",
+        )
+        recovery = mixed_checkpoint(captured)["recovery"]
+        self.assertEqual(recovery["combined"]["reads"], 20)
+        self.assertEqual(recovery["combined"]["wall_ns"], 42)
+        for bad in ("probes=0", "proof=missing", "phase=missing", "reads=-1"):
+            key = bad.split("=")[0]
+            target = {
+                "probes": "1",
+                "proof": "true",
+                "phase": "reopened_search",
+                "reads": "7",
+            }[key]
+            with self.assertRaises(ValueError):
+                mixed_checkpoint(captured.replace(f"{key}={target}", bad))
         for before, after in (
             ("pages=1", "pages=0"),
             ("segment=0", "segment=1"),
@@ -697,6 +717,36 @@ class Lifecycle(unittest.TestCase):
                     "recall_hits=7 recall_total=10", "recall_hits=14 recall_total=20", 1
                 )
             )
+
+    def test_reopen_io_includes_first_search_and_requires_both_arms(self):
+        log = (
+            receipt()
+            .replace(
+                "ordered=true inserted=10",
+                "ordered=true inserted=10 close_ns=1 reopen_ns=2",
+            )
+            .replace("recall_total=10", "recall_total=100")
+        )
+        for arm in ("defaults", "rows"):
+            log += f"\ncheckpoint_reopened_search arm={arm} probes=1 ns=5 staged=false"
+            for phase in ("reopen", "reopened_search"):
+                log += f"\ncheckpoint_device arm={arm} phase={phase} reads=3 writes=0 read_bytes=4096 write_bytes=0"
+        report = summarize(log)
+        report["worker_cycle"] = {"defaults": {"p95_ms": 1}, "rows": {"p95_ms": 2}}
+        report["first_arm"] = "defaults"
+        report["defaults"]["recovery_io"]["through_first_wave"]["reads"] += 5
+        self.assertEqual(
+            lifecycle_costs(report)["reopen_through_first_wave_change"]["reads"], -5
+        )
+        measured = report["rows"]["recovery_io"]["through_first_wave"]
+        self.assertEqual((measured["reads"], measured["wall_ns"]), (6, 7))
+        for bad in (
+            log.rsplit("\n", 1)[0],
+            log.replace("probes=1 ns=5", "probes=2 ns=5"),
+            log.replace("reads=3 writes=0", "reads=-3 writes=0"),
+        ):
+            with self.assertRaises(ValueError):
+                summarize(bad)
 
     def test_warm_tail_alignment(self):
         log = receipt()

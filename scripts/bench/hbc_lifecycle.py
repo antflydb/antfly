@@ -344,6 +344,31 @@ def checkpoint_records(log):
     return records
 
 
+def reopen_cost(probe, phases, probes, reopen_ns):
+    """Keep deferred first-search work visible without double charging nested spans."""
+    require(
+        int(probe["probes"]) == probes
+        and 0 < probes <= 8
+        and int(probe["ns"]) > 0
+        and reopen_ns > 0
+        and probe["staged"] in ("true", "false")
+        and probe.get("proof", "false") in ("true", "false"),
+        "invalid reopened probe",
+    )
+    result = {"probe": probe}
+    counters = ("reads", "writes", "read_bytes", "write_bytes")
+    for phase, sample in phases.items():
+        require(
+            all(sample.get(k, "").isdecimal() for k in counters), "invalid reopen I/O"
+        )
+        result[phase] = {k: int(sample[k]) for k in counters}
+    result["through_first_wave"] = {
+        k: sum(result[phase][k] for phase in phases) for k in counters
+    }
+    result["through_first_wave"]["wall_ns"] = reopen_ns + int(probe["ns"])
+    return result
+
+
 def mixed_checkpoint(log):
     """Isolate the rows arm after the independent cold delta control."""
     require(
@@ -402,7 +427,25 @@ def mixed_checkpoint(log):
         for line in restart_log.splitlines()
         if line.startswith("passage_restart_stage phase=dense_row_debt ")
     ]
+    recovery = None
+    if (
+        get("reopened_search")
+        or get("device", arm="rows", phase="reopen")
+        or get("device", arm="rows", phase="reopened_search")
+    ):
+        (probe,) = get("reopened_search")
+        phases = {}
+        for phase in ("reopen", "reopened_search"):
+            (phases[phase],) = get("device", arm="rows", phase=phase)
+        recovery = reopen_cost(
+            probe, phases, int(order["queries"]), int(suffix["reopen_ns"])
+        )
+        recovery["combined"] = {
+            k: sum(int(r[k]) for r in cold) + value
+            for k, value in recovery["through_first_wave"].items()
+        }
     return {
+        "recovery": recovery,
         "reopen_debt": {
             key: int(debt[key]) for key in ("elapsed_ns", "reads", "bytes")
         },
@@ -715,6 +758,11 @@ def summarize(log, *, payload_only=False):
 
     # Turn records precede the owning idle summary, even in reverse order.
     # Check totals so partial traces cannot establish full-rewrite coverage.
+    measure_reopen = any(
+        kind == "reopened_search"
+        or (kind == "device" and row.get("phase") in ("reopen", "reopened_search"))
+        for kind, row in records
+    )
     drains = {"defaults": [], "rows": []}
     reader_costs = {arm: [] for arm in drains}
     counters = ("captured_costs", "resolved_costs", "reader_scan_ns")
@@ -1203,6 +1251,18 @@ def summarize(log, *, payload_only=False):
             )
             result[arm]["close_ms"] = int(recovery["close_ns"]) / 1e6
             result[arm]["reopen_ms"] = int(recovery["reopen_ns"]) / 1e6
+        if measure_reopen:
+            probes, remainder = divmod(result[arm]["recall_total"], 100)
+            require(remainder == 0, "incomplete reopened corpus")
+            result[arm]["recovery_io"] = reopen_cost(
+                get("reopened_search", arm)[0],
+                {
+                    phase: get("device", arm, phase)[0]
+                    for phase in ("reopen", "reopened_search")
+                },
+                probes,
+                int(recovery.get("reopen_ns", 0)),
+            )
         for phase, trace in (
             ("published_warm", "published_tail"),
             ("drained_warm", "steady_tail"),
@@ -1596,7 +1656,15 @@ def lifecycle_costs(run):
 
     steady = run["steady_p95_regression_pct"]
     p95 = run["phase_p95_regression_pct"]
+    recovery = None
+    if all("recovery_io" in run[name] for name in ("defaults", "rows")):
+        before, after = (
+            run[name]["recovery_io"]["through_first_wave"]
+            for name in ("defaults", "rows")
+        )
+        recovery = {key: after[key] - before[key] for key in before}
     return {
+        "reopen_through_first_wave_change": recovery,
         "first_arm": run["first_arm"],
         "sustained": run["sustained_drain"],
         "failed_checks": lifecycle_failures(run),
@@ -1648,6 +1716,10 @@ def compare_revision(before, after, arm):
         "full_windows",
     ):
         require(old[key] == new[key], "different revision " + key)
+    recovery_change = None
+    if "recovery_io" in old and "recovery_io" in new:
+        a, b = (layout["recovery_io"]["through_first_wave"] for layout in (old, new))
+        recovery_change = {k: b[k] - a[k] for k in a}
     changes = {}
     passed = True
     # Interleaved windows exercise both live layouts on a common cache.
@@ -1706,6 +1778,7 @@ def compare_revision(before, after, arm):
         * (new["apply_rows_s"] / old["apply_rows_s"] - 1),
         "throughput_change_pct": 100
         * (new["apply_and_drain_rows_s"] / old["apply_and_drain_rows_s"] - 1),
+        "reopen_through_first_wave_change": recovery_change,
         "consolidation_change_s": {
             key: new[key] - old[key]
             for key in ("work_s", "age_wait_s", "publish_s", "handoff_wait_s")
@@ -1737,6 +1810,17 @@ def check_lifecycle(a, b, c, d):
     check_orders(a, b)
     check_orders(c, d)
     require(a["sustained_drain"] != c["sustained_drain"], "missing load profile")
+    require(
+        len(
+            {
+                "recovery_io" in run[name]
+                for run in (a, b, c, d)
+                for name in ("defaults", "rows")
+            }
+        )
+        == 1,
+        "different lifecycle reopen coverage",
+    )
     for run in (a, b, c, d):
         check_cycle_coverage(run)
     require(
@@ -1818,6 +1902,10 @@ if __name__ == "__main__":
             for path in (args.log, args.mixed_checkpoint)
         )
         require(a["identity"] == b["identity"], "unmatched mixed trials")
+        require(
+            (a["recovery"] is None) == (b["recovery"] is None),
+            "different reopen coverage",
+        )
         print(json.dumps({"control": a, "candidate": b}, indent=2))
         raise SystemExit(0)
     if args.baseline_dir and not (args.other_load and args.require_foreground):
