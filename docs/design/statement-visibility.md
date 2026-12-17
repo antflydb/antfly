@@ -193,16 +193,35 @@ native readers through execution.
 
 ### Admission from a pinned range
 
-A single-range ordered row batch carries the same assignment bounds as a
-prepare. The owner writes the head and ordered receipt in the row batch.
-A replacement proposer reads the assignment and closed-through floor
-from one primary root and verifies its term and index against the local
-receipt. Derive the next assignment from that state, the caller's causal
-dependency and the physical sample. A repeated idle heartbeat needs no
-log entry when neither the last assignment nor the clock exceeds the
-closed-through floor. Only applying a replicated close advances the
-floor. An idle close can advance visibility without moving an existing reader.
-A close after pinning cannot widen that reader's proof retrospectively.
+Use the durable head at the previous **applied primary receipt**. Raft
+can skip positions that have no primary effect. A voter derives a row
+instant from the replicated physical sample, prior assignment and closed
+floor. The ordinary row path currently has no imported dependency. Before
+activation the command must also carry any caller dependency and the
+authenticated range identity. In particular, `materializeRaftBatchTimestamp`
+preserves nonzero document timestamps and old protocols can omit the
+field entirely. The storage test uses the replicated sample on a drained
+root. A production proposer must bind the clock sample independently
+of client-supplied document times and preserve the original TTL inputs.
+A prepared transaction instead takes its
+instant from the shared decision. Never substitute the local clock at
+replay, or use a document version as a transaction timestamp.
+
+Commit the new head, ordered receipt and row effects together. A repeated
+increment cannot execute twice. The fast duplicate check validates the
+same incarnation and receipt in one probe. A metadata acknowledgment
+moves the receipt without inventing a row instant. A single-range commit
+can close through its own assignment since all future local assignments
+must exceed it. Outstanding reservations still limit readable coverage.
+
+For idle ranges a leader samples the clock and proposes a close through
+the greater of that sample and the last assignment only when it advances
+the floor. An ordinary heartbeat carries no ordered position. An ordered
+close overtaken by a newer floor consumes its receipt without weakening
+the floor. A close after pinning cannot widen a reader's proof. The
+storage apply operation alone does not schedule a proposal. Leader
+scheduling, capability negotiation and fencing during topology changes
+remain activation prerequisites.
 
 For readers already bound to the exact primary revision by native
 statement admission, carry the owner's closed suffix in the internal

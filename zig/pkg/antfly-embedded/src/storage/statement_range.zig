@@ -188,6 +188,61 @@ pub fn requireUnreserved(txn: anytype, id: Id) !void {
 // Prepared while the storage owner holds ordered apply admission. Only
 // metadata transitions may advance the position without assigning time.
 // Both returned writes must join the same commit as the ACK or cleanup.
+/// Shared with the read path. Verify the physical history at replay, even
+/// if a newer receipt would otherwise make the operation a no-op.
+pub const Binding = struct {
+    root: u128,
+    namespace: @import("db/doc_identity.zig").Namespace,
+
+    pub fn domain(binding: Binding) ?Id {
+        const root = rootDomain(binding.root) orelse return null;
+        var namespace: [24]u8 = undefined;
+        @import("db/doc_identity.zig").encodeNamespace(&namespace, binding.namespace);
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly.statement.owner.v1");
+        hash.update(&root);
+        hash.update(&namespace);
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        return digest[0..16].*;
+    }
+};
+
+pub fn rootDomain(root: u128) ?Id {
+    if (root == 0) return null;
+    var input: [16]u8 = undefined;
+    std.mem.writeInt(u128, &input, root, .big);
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly/local-statement-root/v1");
+    hash.update(&input);
+    var digest: [32]u8 = undefined;
+    hash.final(&digest);
+    return digest[0..16].*;
+}
+
+const ReceiptPosition = @import("db/types.zig").OrderedApplyReceipt;
+
+fn appliedHead(txn: anytype, prior: ?ReceiptPosition, binding: ?Binding) !?State {
+    const bytes = (try raw(txn, &state_key)) orelse return null;
+    if (bytes.len != State.size) return error.InvalidTimelineRecord;
+    const owner = Owner{ .lineage = bytes[4..20].*, .incarnation = if (binding) |b| b.domain() orelse return error.InvalidTimelineOwner else bytes[20..36].* };
+    try owner.validate();
+    const head = try State.decode(bytes, owner);
+    const marker = prior orelse return error.InvalidTimelinePosition;
+    if (head.entry.term != marker.term or head.entry.index != marker.index) return error.InvalidTimelinePosition;
+    return head;
+}
+
+pub fn alreadyApplied(store: *@import("docstore.zig").DocStore, binding: Binding, incoming: ReceiptPosition) !bool {
+    const receipts = @import("db/apply_receipts.zig");
+    var read = try store.beginProbeTxn();
+    defer read.abort();
+    const prior = try receipts.readOrderedApplyReceiptTxn(&read);
+    if (try receipts.orderedApplyDisposition(prior, incoming) != .already_applied) return false;
+    _ = try appliedHead(&read, prior, binding);
+    return true;
+}
+
 pub const AssignmentAt = struct {
     entry: Entry,
     assignment: Assignment,
@@ -199,31 +254,98 @@ pub const MetadataReceipt = struct {
     writes: [2]@import("docstore.zig").KVPair = undefined,
 
     pub fn prepare(self: *MetadataReceipt, store: *@import("docstore.zig").DocStore, incoming: @import("db/types.zig").OrderedApplyReceipt) !?[]const @import("docstore.zig").KVPair {
-        return self.prepareAt(store, incoming, null);
+        return self.prepareAt(store, incoming, .metadata, null);
     }
 
-    pub fn prepareAt(self: *MetadataReceipt, store: *@import("docstore.zig").DocStore, incoming: @import("db/types.zig").OrderedApplyReceipt, assigned: ?AssignmentAt) !?[]const @import("docstore.zig").KVPair {
+    // Only classify commands on activated roots. New controls must
+    // participate explicitly before they can advance a visibility floor.
+    fn requireRowEffect(batch: *const @import("db/types.zig").BatchRequest) !void {
+        if (batch.writes.len == 0 and batch.deletes.len == 0 and batch.transforms.len == 0) return error.UnsupportedTimelineEffect;
+        if (batch.timestamp_ns == 0) return error.MissingTimelineClock;
+        @setEvalBranchQuota(10000);
+        inline for (@typeInfo(@TypeOf(batch.*)).@"struct".field_names) |name| {
+            if (comptime allowedField(name)) continue;
+            const value = @field(batch.*, name);
+            switch (@typeInfo(@TypeOf(value))) {
+                .optional => if (value != null) return error.UnsupportedTimelineEffect,
+                .pointer => |info| {
+                    if (comptime info.size != .slice) @compileError("classify timeline field " ++ name);
+                    if (value.len != 0) return error.UnsupportedTimelineEffect;
+                },
+                .bool => if (value) return error.UnsupportedTimelineEffect,
+                .int => if (value != 0) return error.UnsupportedTimelineEffect,
+                else => @compileError("classify timeline field " ++ name),
+            }
+        }
+    }
+
+    fn allowedField(comptime name: []const u8) bool {
+        for ([_][]const u8{ "writes", "deletes", "transforms", "timestamp_ns", "document_version_scheme", "sync_level", "predicates", "schema_version", "source_producer", "row_policy_principal_proof", "row_policy_database", "row_policy_admitted_at_seconds", "reject_graph_transform_projections" }) |field| {
+            if (std.mem.eql(u8, name, field)) return true;
+        }
+        return false;
+    }
+
+    pub const Effect = union(enum) {
+        metadata,
+        explicit: AssignmentAt,
+        // Physical input carried by an already-ordered Raft command.
+        rows: *const @import("db/types.zig").BatchRequest,
+        close: struct { owner: Owner, through: Time },
+        // Legacy resolutions cannot infer the timestamp of a 2PC decision.
+        legacy_resolution,
+    };
+
+    pub fn prepareAt(self: *MetadataReceipt, store: *@import("docstore.zig").DocStore, incoming: @import("db/types.zig").OrderedApplyReceipt, effect: Effect, binding: ?Binding) !?[]const @import("docstore.zig").KVPair {
         const receipts = @import("db/apply_receipts.zig");
         var read = try store.beginProbeTxn();
         defer read.abort();
         const prior = try receipts.readOrderedApplyReceiptTxn(&read);
-        if (try receipts.orderedApplyDisposition(prior, incoming) == .already_applied) return null;
+        const disposition = try receipts.orderedApplyDisposition(prior, incoming);
+        const current = try appliedHead(&read, prior, binding);
+        if (effect == .explicit) {
+            const migrated = current orelse return error.MissingTimelineBaseline;
+            if (!std.meta.eql(migrated.entry.owner, effect.explicit.entry.owner)) return error.IncompatibleTimeline;
+        }
+        if (effect == .close) {
+            const migrated = current orelse return error.MissingTimelineBaseline;
+            if (!std.meta.eql(migrated.entry.owner, effect.close.owner)) return error.IncompatibleTimeline;
+            if (!valid(effect.close.through)) return error.StaleTimelineClose;
+        }
+        if (disposition == .already_applied) return null;
         self.writes[0] = receipts.orderedApplyReceiptWrite(incoming, &self.receipt);
-        const bytes = (try raw(&read, &state_key)) orelse {
-            if (assigned != null) return error.MissingTimelineBaseline;
-            return self.writes[0..1];
-        };
-        if (bytes.len != State.size) return error.InvalidTimelineRecord;
-        const owner = Owner{ .lineage = bytes[4..20].*, .incarnation = bytes[20..36].* };
-        try owner.validate();
-        var head = try State.decode(bytes, owner);
-        const last = prior orelse return error.InvalidTimelinePosition;
-        if (head.entry.term != last.term or head.entry.index != last.index or incoming.term < last.term)
-            return error.InvalidTimelinePosition;
-        head.entry = .{ .owner = owner, .term = incoming.term, .index = incoming.index, .predecessor = last.index };
-        if (assigned) |at| {
-            if (!std.meta.eql(at.entry, head.entry)) return error.InvalidTimelinePosition;
-            try head.assign(at.assignment);
+        var head = current orelse return self.writes[0..1];
+        if (incoming.term < head.entry.term) return error.InvalidTimelinePosition;
+        head.entry = .{ .owner = head.entry.owner, .term = incoming.term, .index = incoming.index, .predecessor = prior.?.index };
+        switch (effect) {
+            .metadata => {},
+            .legacy_resolution => return error.TimelineDecisionRequired,
+            .explicit => |at| {
+                if (!std.meta.eql(at.entry, head.entry)) return error.InvalidTimelinePosition;
+                try head.assign(at.assignment);
+            },
+            .close => |proposal| {
+                // Rows can overtake a queued idle close. Consume the position
+                // once, preserving a stronger floor and its actual proof.
+                if (@backingInt(proposal.through) > @backingInt(head.closed)) {
+                    head.closed = proposal.through;
+                    head.close_position = incoming.index;
+                }
+            },
+            .rows => |batch| {
+                try requireRowEffect(batch);
+                const physical = batch.timestamp_ns;
+                // Apply is serialized. Every replica derives exactly the same
+                // instant, even for a regressing proposal clock. Never
+                // use a local clock, a document version or the Raft index.
+                const assigned = try timeline.earliest(physical, Time.tick(0), head.last, head.closed);
+                if (!valid(assigned)) return error.ClockExhausted;
+                head.last = assigned;
+                // Future assignments must exceed last. Existing prepares
+                // still cap visibility until their decisions are applied.
+                head.closed = head.last;
+                head.close_position = incoming.index;
+            },
         }
         self.state = head.encode();
         self.writes[1] = .{ .key = &state_key, .value = &self.state };

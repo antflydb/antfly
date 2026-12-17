@@ -1071,22 +1071,26 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
             }
 
+            const Receipt = @import("../statement_range.zig").MetadataReceipt;
+            var timeline_receipt: Receipt = .{};
+            var ordered_writes: []const docstore_mod.KVPair = &.{};
+            if (opts.timeline_assignment != null and (opts.ordered_apply_receipt == null or opts.transaction_resolution != null)) return error.InvalidTimelinePosition;
             if (opts.ordered_apply_receipt) |identity| {
-                switch (try orderedApplyDisposition(
-                    try readOrderedApplyReceipt(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store),
-                    identity,
-                )) {
-                    .apply => {},
-                    .already_applied => {
-                        if (opts.timeline_assignment) |at| {
-                            var applied_root = try S.ownerField(self, "core").*.store.beginProbeTxn();
-                            defer applied_root.abort();
-                            _ = try @import("../statement_range.zig").Progress.load(&applied_root, at.entry.owner);
-                        }
-                        unlockProfiledApply(self, profile, &apply_mutex_held, apply_lock_acquired_ns);
-                        return;
-                    },
-                }
+                // Use the original replicated input, never preparation_timestamp_ns
+                // which can include a local fallback on legacy commands.
+                const effect: Receipt.Effect = if (opts.timeline_assignment) |at|
+                    .{ .explicit = at }
+                else if (opts.transaction_resolution != null)
+                    .legacy_resolution
+                else
+                    .{ .rows = &incoming_req };
+                ordered_writes = (try timeline_receipt.prepareAt(S.ownerField(self, "core").*.store, identity, effect, .{
+                    .root = S.ownerField(self, "root_incarnation").*,
+                    .namespace = S.ownerField(self, "core").*.identity_namespace,
+                })) orelse {
+                    unlockProfiledApply(self, profile, &apply_mutex_held, apply_lock_acquired_ns);
+                    return;
+                };
             }
 
             var merge_page_value: ?[]u8 = null;
@@ -2962,24 +2966,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, replicationAppliedSequenceWrite(lsn, &replication_applied_lsn_value_buf));
                 }
             }
-            var ordered_apply_receipt_value_buf: [ordered_apply_receipt_value_len]u8 = undefined;
-            const ordered_apply_receipt_write: ?docstore_mod.KVPair = if (opts.ordered_apply_receipt) |identity|
-                orderedApplyReceiptWrite(identity, &ordered_apply_receipt_value_buf)
-            else
-                null;
-            // A transaction resolution owns a second idempotency boundary: normal
-            // document writes must not be replayed once its decision is terminal,
-            // while the command receipt and participant acknowledgement still
-            // must be completed. Keep those completion writes separate.
-            var timeline_receipt: @import("../statement_range.zig").MetadataReceipt = .{};
-            if (opts.timeline_assignment) |at| {
-                if (opts.transaction_resolution != null) return error.InvalidTimelinePosition;
-                const marker = opts.ordered_apply_receipt orelse return error.InvalidTimelinePosition;
-                const pair = (try timeline_receipt.prepareAt(S.ownerField(self, "core").*.store, marker, at)) orelse return error.InvalidTimelinePosition;
-                try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, pair);
-            } else if (ordered_apply_receipt_write) |write| {
-                if (opts.transaction_resolution == null) try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, write);
-            }
+            // Transaction completion owns its own idempotency boundary.
+            // Ordinary mutations include the range head in the row commit.
+            const ordered_apply_receipt_write: ?docstore_mod.KVPair = if (ordered_writes.len != 0) ordered_writes[0] else null;
+            if (opts.transaction_resolution == null and ordered_writes.len != 0)
+                try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, ordered_writes);
             var split_range_value: ?[]u8 = null;
             defer if (split_range_value) |value| S.ownerField(self, "alloc").*.free(value);
             var integrity_coverage_value: ?[]u8 = null;
