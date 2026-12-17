@@ -5174,13 +5174,25 @@ fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []c
         required_version = @max(required_version, (try transitionRequiredCoordinatedDecoderVersion(service.alloc, command)));
         if (metadata_storage.raft_apply_store.apply_contract.transitionMutatesRelationSource(command)) required_version = @max(required_version, source_floor);
     }
-    if (required_version == 0) return .{ .source_mutation = has_source };
+    const frontier = for (commands) |command| {
+        if (command == .publish_statement_frontier) break true;
+    } else false;
+    if (!frontier and required_version == 0) return .{ .source_mutation = has_source };
     if (comptime !@hasDecl(@TypeOf(service.*), "cachedCoordinatedDecoderReadiness"))
         return error.TableTopologyProtocolUpgradeRequired;
-    const readiness = if (comptime @TypeOf(service.*) == MetadataHttpService)
+    // An ordinary readiness token only covers numeric formats. Preserve
+    // the original mixed batch admission, then re-probe the exact same
+    // membership before allowing any frontier bytes into the log.
+    const numeric: ?TableTopologyProtocolReadiness = if (required_version == 0) null else if (comptime @TypeOf(service.*) == MetadataHttpService)
         try service.ensureTableTopologyProtocolReadyMode(request, required_version, true, true)
     else
         try service.cachedCoordinatedDecoderReadiness(required_version);
+    const readiness = if (frontier) blk: {
+        if (comptime @TypeOf(service.*) != MetadataHttpService) return error.TableTopologyProtocolUpgradeRequired;
+        const fresh = try service.probeTopologyDecoders(request, @max(1, required_version), false, false, true);
+        if (numeric) |prior| if (!tableTopologyReadinessEqual(prior, fresh)) return error.TableTopologyProtocolUpgradeRequired;
+        break :blk fresh;
+    } else numeric.?;
     for (commands) |command| if (command == .apply_relation_reconciliation) {
         const intent = try @import("relation_reconciliation_command.zig").Command.decode(command.apply_relation_reconciliation);
         try validateRelationCapabilityProof(intent, readiness);
@@ -10318,6 +10330,9 @@ pub const MetadataHttpService = struct {
     // avoiding a per-waiter Raft round and false lifecycle epoch changes.
     proposal_progress_driver: MetadataProposalProgressDriver = .{},
     table_topology_protocol_probe: TableTopologyProtocolProbeCoordinator = .{},
+    // Feature probes always require fresh responses. They may neither
+    // invalidate a cached numeric admission nor block its fast path.
+    statement_frontier_probe: TableTopologyProtocolProbeCoordinator = .{},
     lifecycle_signal: LifecycleSignal,
     lifecycle_reconcile_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     lifecycle_reconcile_hook: ?LifecycleReconcileHook = null,
@@ -13249,6 +13264,10 @@ pub const MetadataHttpService = struct {
     // Proposal-time admission must not instantiate the network/activation path:
     // activation itself proposes a command, and callers may hold mutation locks.
     fn ensureTableTopologyProtocolReadyMode(self: *MetadataHttpService, request: api_operation.RequestContext, minimum_version: u16, comptime cached_only: bool, comptime commit_activation: bool) !TableTopologyProtocolReadiness {
+        return self.probeTopologyDecoders(request, minimum_version, cached_only, commit_activation, false);
+    }
+
+    fn probeTopologyDecoders(self: *MetadataHttpService, request: api_operation.RequestContext, minimum_version: u16, comptime cached_only: bool, comptime commit_activation: bool, frontier: bool) !TableTopologyProtocolReadiness {
         var zig017_return_error: ?anyerror = null;
         (request.ensureActive() catch |zig017_err| {
             zig017_return_error = zig017_err;
@@ -13333,7 +13352,7 @@ pub const MetadataHttpService = struct {
                 zig017_return_error = zig017_err;
                 return zig017_err;
             })) |activation| {
-                if (activation.satisfies(required_activation)) return expected_readiness;
+                if (!frontier and activation.satisfies(required_activation)) return expected_readiness;
             }
         }
 
@@ -13341,26 +13360,27 @@ pub const MetadataHttpService = struct {
         // do not advance it, so every caller queued behind the actual network
         // probe can share its outcome even after scheduler delays.
         diagnostic_stage = .cached;
+        const coordinator = if (frontier) &self.statement_frontier_probe else &self.table_topology_protocol_probe;
         var joined_completion_epoch: ?u32 = null;
         var probe_lease = while (true) {
             (request.ensureActive() catch |zig017_err| {
                 zig017_return_error = zig017_err;
                 return zig017_err;
             });
-            const observed_epoch = self.table_topology_protocol_probe.currentEpoch();
-            if (self.table_topology_protocol_probe.tryAcquire()) |lease| break lease;
+            const observed_epoch = coordinator.currentEpoch();
+            if (coordinator.tryAcquire()) |lease| break lease;
             if (cached_only) return zig017_failure: {
                 zig017_return_error = error.TableTopologyProtocolUpgradeRequired;
                 break :zig017_failure error.TableTopologyProtocolUpgradeRequired;
             };
             if (joined_completion_epoch == null) joined_completion_epoch = observed_epoch +% 1;
-            self.table_topology_protocol_probe.waitForHandoff(
+            coordinator.waitForHandoff(
                 observed_epoch,
                 table_topology_protocol_probe_wait_ns,
             );
         };
         defer probe_lease.deinit();
-        if (self.table_topology_protocol_probe.reusableOutcome(
+        if (if (frontier) null else coordinator.reusableOutcome(
             expected_readiness,
             platform_time.monotonicNs(),
             joined_completion_epoch,
@@ -13380,11 +13400,11 @@ pub const MetadataHttpService = struct {
         probe_lease.publishCompletion();
         // Clear a stale identity before the fresh fanout so failures cannot be
         // consumed by concurrent waiters as success.
-        self.table_topology_protocol_probe.cached = null;
+        coordinator.cached = null;
         const completion_epoch = probe_lease.completionEpoch();
-        errdefer if (zig017_return_error) |err| if (err == error.TableTopologyProtocolUpgradeRequired) {
+        errdefer if (zig017_return_error) |err| if (!frontier and err == error.TableTopologyProtocolUpgradeRequired) {
             const failed_at_ns = platform_time.monotonicNs();
-            self.table_topology_protocol_probe.cached = .{
+            coordinator.cached = .{
                 .completion_epoch = completion_epoch,
                 .readiness = expected_readiness,
                 .outcome = .upgrade_required,
@@ -13439,6 +13459,7 @@ pub const MetadataHttpService = struct {
             slot.node_id = node_id;
             if (node_id == local_node_id) {
                 slot.status = .{
+                    .statement_frontier_decoder = true,
                     .metadata_group_id = self.metadata_group_id,
                     .table_topology_protocol_version = metadata_topology_protocol.current_version,
                     .metadata_incarnation = incarnation,
@@ -13510,7 +13531,7 @@ pub const MetadataHttpService = struct {
                     break :zig017_failure error.TableTopologyProtocolUpgradeRequired;
                 };
             }
-            if (!tableTopologyProtocolCompatible(
+            if ((frontier and !slot.status.statement_frontier_decoder) or !tableTopologyProtocolCompatible(
                 slot.status,
                 self.metadata_group_id,
                 slot.node_id,
@@ -13565,7 +13586,7 @@ pub const MetadataHttpService = struct {
                 return zig017_err;
             });
         }
-        self.table_topology_protocol_probe.cached = .{
+        coordinator.cached = .{
             .completion_epoch = completion_epoch,
             .readiness = expected_readiness,
         };

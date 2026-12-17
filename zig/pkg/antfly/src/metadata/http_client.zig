@@ -2544,6 +2544,11 @@ pub const MetadataHttpClient = struct {
         // Value-returning endpoints must not borrow response or parser memory.
         // Status has one string field; canonicalize it before either owner is
         // released, including parser-owned storage for escaped JSON strings.
+        if (T == metadata_api.TableTopologyProtocolStatus) {
+            var status = parsed.value;
+            status.statement_frontier_decoder = metadata_api.observedFrontierDecoder(resp.headers);
+            return status;
+        }
         if (T == metadata_api.MetadataStatus)
             return metadata_api.stabilizeMetadataStatus(parsed.value);
         if (T == metadata_api.MetadataRuntimeTopology)

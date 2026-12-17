@@ -37,10 +37,32 @@ pub const MetadataRaftVoterSetFingerprint = [table_manager.voter_set_fingerprint
 /// replaced metadata group from superseding current control-plane work.
 pub const CatalogMutationStamp = @import("antfly_local_sources").metadata_catalog_mutation_stamp.CatalogMutationStamp;
 
+test "metadata table topology protocol requires exact independent frontier decoder proof" {
+    const H = struct { name: []const u8 = frontier_decoder_header, value: []const u8 = "1" };
+    try std.testing.expect(!observedFrontierDecoder(&[_]H{}));
+    try std.testing.expect(observedFrontierDecoder(&[_]H{.{ .name = "x-antfly-statement-frontier-decoder" }}));
+    try std.testing.expect(!observedFrontierDecoder(&[_]H{.{ .value = "10" }}));
+    try std.testing.expect(!observedFrontierDecoder(&[_]H{ .{}, .{} }));
+}
+
+pub const frontier_decoder_header = "X-Antfly-Statement-Frontier-Decoder";
+
+pub fn observedFrontierDecoder(headers: anytype) bool {
+    var seen = false;
+    for (headers) |header| {
+        if (!std.ascii.eqlIgnoreCase(header.name, frontier_decoder_header)) continue;
+        if (seen or !std.mem.eql(u8, header.value, "1")) return false;
+        seen = true;
+    }
+    return seen;
+}
+
 /// Allocation-free subset of `/status` used by rolling-upgrade admission
 /// probes. Keeping this separate from MetadataStatus avoids parsing and
 /// retaining unrelated status strings on every table DDL operation.
 pub const TableTopologyProtocolStatus = struct {
+    statement_frontier_decoder: bool = false,
+
     metadata_group_id: u64,
     table_topology_protocol_version: u16 = 0,
     metadata_incarnation: ?MetadataClusterIncarnation = null,
