@@ -22,6 +22,27 @@ from vdb_scale import checkpoint_summary, dense_ready, progress_summary, row
 
 
 class ScaleTests(unittest.TestCase):
+    def test_drain_outcome(self):
+        from unittest.mock import patch
+
+        from vdb_scale import ReadinessDeadline, wait_for_drain
+
+        for error, expected in (
+            (ReadinessDeadline(), "deadline"),
+            (TimeoutError(), "interrupted"),
+            (OSError(), "interrupted"),
+            (None, "ready"),
+        ):
+            receipt = {}
+            with patch("vdb_scale.wait", side_effect=error):
+                if error:
+                    with self.assertRaises(type(error)):
+                        wait_for_drain(receipt, lambda: False)
+                else:
+                    wait_for_drain(receipt, lambda: True)
+            self.assertEqual(receipt["drain_outcome"], expected)
+            self.assertEqual(receipt["drain_budget_s"], 7200)
+
     def test_observe_brackets_failure_without_swallowing_it(self):
         from vdb_scale import observe
 

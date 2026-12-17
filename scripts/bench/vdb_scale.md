@@ -640,3 +640,13 @@ breaks the series. This bounds the separation of equal observations and
 cannot establish a stopped worker. `flat_intervals_with_frontier_progress`
 counts intervals where the dense searchable or text applied sequence
 advanced despite a flat count.
+
+### Inspecting an incomplete drain
+
+Once the driver has stopped and saved the final logs, run
+`python3 scripts/bench/vdb_compare.py --diagnostic --device 253:16 two-shipping`
+with the trial's guest device. This checks the completed write and read
+schedules and reconciles progress and checkpoint summaries. It separates
+ingestion from drain and measures device traffic through the last sample.
+A missing catch-up time or searchable sequence remains unknown. A diagnostic
+cannot qualify a configuration or replace the restart and recall checks.

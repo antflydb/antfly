@@ -25,11 +25,131 @@ from vdb_compare import (
     arm_args,
     checkpoint_work,
     compare,
+    diagnose,
     ingestion_windows,
     paired_effort,
+    read,
     source_progress,
     tail_window,
 )
+from vdb_scale import (
+    checkpoint_summary,
+    progress_summary,
+    serving_counts,
+    serving_phases,
+    summary,
+)
+
+
+class DiagnosticTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.samples = [
+            {"i": 0, "ms": 10},
+            {"i": 1, "skip": True, "reason": "client_limit"},
+            {"i": 2, "error": "timeout"},
+            {"i": 3, "ms": 12},
+        ]
+
+        def system(value):
+            return {
+                "devices": {
+                    "253:16": dict.fromkeys(("rbytes", "wbytes", "rios", "wios"), value)
+                }
+            }
+
+        load = {
+            "table": "replacement",
+            "rows": 128,
+            "elapsed": 1.0,
+            "serving": {},
+            "dense": {
+                "total_indexed": 64,
+                "dense_replay_target_sequence": 10,
+                "dense_posting_frontier": {
+                    "durable": 4,
+                    "applied": 4,
+                    "searchable": None,
+                    "consolidated": 2,
+                },
+                "dense_vector_projection_pending": True,
+            },
+            "text": {"total_indexed": 128},
+            "system": system(2),
+            "serving_completed": {"slots": 2, "errors": 0, "skips": 1},
+        }
+        self.records = [
+            load,
+            dict(
+                load,
+                phase="drain",
+                elapsed=1.8,
+                system=system(4),
+                serving_completed={"slots": 2, "errors": 1, "skips": 0},
+            ),
+        ]
+        (self.root / "server.log").touch()
+        self.receipt = dict(
+            arm="shipping",
+            flags=[],
+            complete=False,
+            rows=128,
+            acknowledged=128,
+            preload=100,
+            batch=128,
+            binary_sha256="a" * 64,
+            baseline=system(1),
+            ingestion_s=1,
+            scheduled_seconds=2,
+            writes_ms=summary([100]),
+            **serving_counts(self.samples, 2),
+            serving_phases=serving_phases(self.samples, 1),
+            checkpoints=checkpoint_summary(self.root / "server.log"),
+        )
+        self.save()
+
+    def save(self):
+        progress = self.root / "progress.jsonl"
+        progress.write_text("".join(json.dumps(r) + "\n" for r in self.records))
+        self.receipt["progress"] = progress_summary(progress)
+        for name, obj in (
+            ("reads", self.samples),
+            ("writes_ms", [100]),
+            ("summary", self.receipt),
+        ):
+            (self.root / (name + ".json")).write_text(json.dumps(obj))
+
+    def test_timeout_is_diagnostic_only(self):
+        report = diagnose(self.root, "253:16")
+        self.assertTrue(report["diagnostic_only"])
+        self.assertIsNone(report["recorded_catchup_s"])
+        self.assertIsNone(report["source_progress"]["final_searchable"])
+        self.assertEqual(report["last_dense_rows"], 64)
+        self.assertEqual(report["io_through_last_sample"]["rios"], 3)
+        self.assertEqual(report["serving_phases"]["ingestion"]["skips"], 1)
+        self.assertEqual(report["serving_phases"]["drain"]["errors"], 1)
+        with self.assertRaisesRegex(ValueError, "unfinished lifecycle"):
+            read(self.root, "253:16")
+
+    def test_truncated_schedule(self):
+        self.samples.pop()
+        self.save()
+        with self.assertRaisesRegex(ValueError, "serving stopped"):
+            diagnose(self.root, "253:16")
+
+    def test_wrong_skip_count(self):
+        self.receipt["skips"] = 0
+        self.save()
+        with self.assertRaisesRegex(ValueError, "schedule mismatch"):
+            diagnose(self.root, "253:16")
+
+    def test_unscheduled_drain(self):
+        self.records[-1]["elapsed"] = 3
+        self.save()
+        with self.assertRaisesRegex(ValueError, "invalid drain observation"):
+            diagnose(self.root, "253:16")
 
 
 def fixture(arm):
