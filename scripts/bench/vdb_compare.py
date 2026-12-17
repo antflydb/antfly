@@ -54,6 +54,51 @@ def check(ok, message):
         raise ValueError(message)
 
 
+def indexing_intervals(records, kind):
+    """Summarize contiguous sampled intervals, excluding gaps and resets."""
+    seconds = flat = longest = 0.0
+    rows = indexed = advancing = skips = intervals = invalid = 0
+    for before, after in zip(records, records[1:]):
+        start, end = before.get("elapsed"), after.get("elapsed")
+        a, b = before.get("rows"), after.get("rows")
+        x, y = (r[kind].get("total_indexed") for r in (before, after))
+        if (
+            None in (start, end, a, b, x, y)
+            or end <= start
+            or b < a
+            or not 0 <= x <= a
+            or not x <= y <= b
+        ):
+            invalid += 1
+            flat = 0.0
+            continue
+        intervals += 1
+        seconds += end - start
+        rows += b - a
+        indexed += y - x
+        advancing += y > x
+        skips += after["serving_completed"]["skips"]
+        flat = flat + end - start if x == y and x < a else 0.0
+        longest = max(longest, flat)
+
+    def backlog(r):
+        a, x = r.get("rows"), r[kind].get("total_indexed")
+        return a - x if a is not None and x is not None and 0 <= x <= a else None
+
+    return {
+        "intervals": intervals,
+        "invalid_intervals": invalid,
+        "advancing_intervals": advancing,
+        "sampled_s": seconds,
+        "acknowledged_rows_per_s": rows / seconds if seconds else None,
+        "indexed_rows_per_s": indexed / seconds if seconds else None,
+        "initial_backlog": backlog(records[0]) if records else None,
+        "final_backlog": backlog(records[-1]) if records else None,
+        "longest_flat_with_backlog_s": longest if intervals else None,
+        "skips": skips,
+    }
+
+
 def source_progress(path, preload, expected_rows=None):
     """The primary replay target can lead even a fully synced posting WAL."""
     out = {
@@ -66,11 +111,15 @@ def source_progress(path, preload, expected_rows=None):
     }
     previous = {}
     previous_searchable = None
+    loading, draining = [], []
     last = None
     with path.open() as stream:
         for rec in map(json.loads, stream):
             if rec["table"] != "replacement":
                 continue
+            drain = rec.get("phase") == "drain"
+            check(drain or not draining, "ingestion resumed after drain")
+            (draining if drain else loading).append(rec)
             last = rec
             if not dense_ready(rec["serving"], preload):
                 out["active_unready_samples"] += 1
@@ -91,7 +140,12 @@ def source_progress(path, preload, expected_rows=None):
                 )
             window = rec["serving_completed"]
             if (
-                searchable is not None
+                not drain
+                and len(loading) >= 2
+                and loading[-2].get("rows") is not None
+                and rec.get("rows") is not None
+                and rec["rows"] > loading[-2]["rows"]
+                and searchable is not None
                 and previous_searchable is not None
                 and searchable > previous_searchable
                 and window["slots"] > window["errors"] + window["skips"]
@@ -104,6 +158,16 @@ def source_progress(path, preload, expected_rows=None):
                         out["frontier_regressions"] += 1
                     previous[name] = value
     check(last is not None and last.get("phase") == "drain", "missing drain sample")
+    # Include the final acknowledgement as the baseline for drain.
+    phases = {"ingestion": loading, "drain": loading[-1:] + draining}
+    if expected_rows is not None and expected_rows > 250_000:
+        phases["tail"] = [
+            r for r in loading if r.get("rows", 0) >= expected_rows - 250_000
+        ]
+    out["indexing"] = {
+        phase: {k: indexing_intervals(samples, k) for k in ("dense", "text")}
+        for phase, samples in phases.items()
+    }
     out["final_target"] = last["dense"].get("dense_replay_target_sequence")
     out["final_searchable"] = (last["dense"].get("dense_posting_frontier") or {}).get(
         "searchable"

@@ -4914,6 +4914,11 @@ publication and sync time. The journal regression simulates a first slow
 group with an immediately expired budget and verifies that a subsequent forced
 drain processes the remaining records. Fast groups share a single commit.
 
+Producer backlog pressure skips coalescing and pacing delays. With the
+dense apply budget or checkpoint yield enabled, this signal still permits
+a bounded handoff even when the worker target exceeds the urgent prefix.
+Explicit visibility waits retain their forced drain semantics.
+
 The controller also learns per worker from completed single-window
 background applies. Above eight seconds, it scales the next item limit
 toward three seconds. It grows by a quarter after a fast, at least

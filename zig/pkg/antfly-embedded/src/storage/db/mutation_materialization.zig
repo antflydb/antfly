@@ -3262,7 +3262,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // perform corpus-scale HBC catch-up. Explicit `.full_text`/`.full_index`
             // visibility is still enforced by waitForSyncLevel below.
             if (shouldDeferBacklogPressureForExternalDenseBulk(ctx, sync_level)) return;
-            ctx.executor.forceSequence(@min(sequence, throttle_target));
+            ctx.executor.prioritizeBacklog(@min(sequence, throttle_target));
         }
 
         pub fn applyDerivedBatchContextProfiled(ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, profile: ?*BatchProfile) !void {

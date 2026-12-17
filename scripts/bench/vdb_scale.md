@@ -382,8 +382,13 @@ positions can coexist with a large backlog in the primary replay queue.
 The comparison therefore also tracks the peak gap from the source replay
 target to the searchable position. Unknown positions stay unknown.
 A concurrent progress sample requires two adjacent known searchable
-positions, an advance, and a successful active read in that sampling
-interval. This is sampled evidence. The separate rank-one checks establish
+positions, an advance, new acknowledged rows and a successful active
+read during ingestion. Drain progress cannot satisfy this check.
+The indexing summary splits sampled dense and text rates, backlog and
+flat periods across ingestion, the portion sampled within the last 250,000
+rows and drain. Drain starts at the final ingestion sample. Missing counters
+and resets break a flat period and exclude affected intervals from rates.
+These rates omit the unsampled prefix and may differ from driver throughput. This is sampled evidence. The separate rank-one checks establish
 whether new rows were searchable before consolidation.
 
 The comparator checks final dense readiness and the full row count for
