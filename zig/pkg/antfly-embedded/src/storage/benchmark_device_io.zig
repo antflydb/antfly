@@ -65,6 +65,23 @@ pub const RestartTrace = struct {
 pub const Device = struct {
     reads: u64,
     bytes: u64,
+    writes: ?u64 = null,
+    written: ?u64 = null,
+
+    pub fn difference(self: @This(), start: @This()) !@This() {
+        const prior_writes = start.writes orelse return error.MissingDeviceCounter;
+        const prior_bytes = start.written orelse return error.MissingDeviceCounter;
+        const writes = self.writes orelse return error.MissingDeviceCounter;
+        const written = self.written orelse return error.MissingDeviceCounter;
+        if (writes < prior_writes or written < prior_bytes or self.reads < start.reads or self.bytes < start.bytes)
+            return error.DeviceCounterReset;
+        return .{
+            .reads = self.reads - start.reads,
+            .bytes = self.bytes - start.bytes,
+            .writes = writes - prior_writes,
+            .written = written - prior_bytes,
+        };
+    }
 
     pub fn sample() !?@This() {
         return sampleWithIo(std.testing.io);
@@ -115,15 +132,31 @@ pub const Device = struct {
             if (std.mem.trim(u8, fields.rest(), " \t").len == 0) return error.UnaccountedBenchmarkDevice;
             var reads: ?u64 = null;
             var bytes: ?u64 = null;
+            var writes: ?u64 = null;
+            var written: ?u64 = null;
             while (fields.next()) |field| {
+                if (std.mem.startsWith(u8, field, "wios=")) writes = try std.fmt.parseInt(u64, field[5..], 10);
+                if (std.mem.startsWith(u8, field, "wbytes=")) written = try std.fmt.parseInt(u64, field[7..], 10);
                 if (std.mem.startsWith(u8, field, "rios=")) reads = try std.fmt.parseInt(u64, field[5..], 10);
                 if (std.mem.startsWith(u8, field, "rbytes=")) bytes = try std.fmt.parseInt(u64, field[7..], 10);
             }
-            return .{ .reads = reads orelse return error.MissingDeviceCounter, .bytes = bytes orelse return error.MissingDeviceCounter };
+            return .{ .writes = writes, .written = written, .reads = reads orelse return error.MissingDeviceCounter, .bytes = bytes orelse return error.MissingDeviceCounter };
         }
         return error.MissingBenchmarkDevice;
     }
 };
+
+test "checkpoint device counters include writeback and reject resets" {
+    try checkLifecycleCounters();
+}
+
+pub fn checkLifecycleCounters() !void {
+    const start = try Device.parseCounters("8:1 wios=9 rios=1 rbytes=40 wbytes=100", "8:1");
+    const end = try Device.parseCounters("8:1 rios=3 wbytes=101 rbytes=120 wios=9", "8:1");
+    try std.testing.expectEqual(Device{ .reads = 2, .bytes = 80, .writes = 0, .written = 1 }, try end.difference(start));
+    try std.testing.expectError(error.DeviceCounterReset, start.difference(end));
+    try std.testing.expectError(error.MissingDeviceCounter, end.difference(.{ .reads = 0, .bytes = 0 }));
+}
 
 test "recovery sampler reads the selected device from the mounted peer counters" {
     var tmp = std.testing.tmpDir(.{});

@@ -288,6 +288,16 @@ overlap the idle timer. Record the wait for that timer separately from
 active build and publication time. Compare total written bytes per
 inserted row across arms because their WAL sizes can differ.
 
+For short builds that naturally finish in fewer than 20 searches, use
+`ANTFLY_BENCH_REQUIRE_POOLED_P95=1` in place of the per-window sample
+requirement. Set `ANTFLY_BENCH_WINDOWS=5`, `ANTFLY_BENCH_SYNTHETIC_ROWS=16384`,
+`ANTFLY_CHECKPOINT_PREFIX=6144` and `ANTFLY_BENCH_DB_POLICY=1`. Report
+`building_all` as a request-weighted distribution across the five growth
+windows. Each window still requires active overlap, ordered rankings and
+a passing steady-state comparison. A pooled p95 does not establish p95
+for any individual window. Each arm allows at most 65,536 active samples
+across all windows and fails on overflow.
+
 To measure whether initial conversion pays back, set
 `ANTFLY_BENCH_WINDOWS=3`, `ANTFLY_BENCH_SYNTHETIC_ROWS=12288` and
 `ANTFLY_CHECKPOINT_PREFIX=6144` with lifecycle mode enabled. This runs
@@ -344,6 +354,16 @@ allocator. Keep leak checks enabled for correctness runs.
   each database. Use the same revision, loader and ordered-result checks.
   Both paired p95 measurements must independently meet the 5% limit.
   The original post-drain gate still applies.
+
+On Linux, set `ANTFLY_BENCH_DENSE_IO_DEVICE` to the data device's
+`major:minor` in the isolated benchmark cgroup. Start with a device that
+already has an accounting row. `checkpoint_device` reports cgroup v2
+read and write operations and bytes for ingestion, published searches,
+drain including age waits, steady searches and the two paired comparisons.
+Missing counters or a reset invalidate the run. Buffered writeback can
+cross phase boundaries. These are guest device operations. Report
+`checkpoint_io` process bytes separately. Neither counter proves how
+many operations reached the physical host disk.
 
 Keep the ingestion reader issuing queries through each commit and the
 drain probe issuing queries through the final worker turn. Each commit

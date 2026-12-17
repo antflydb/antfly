@@ -458,8 +458,26 @@ const IngestReader = struct {
     }
 };
 
-pub fn reportIo(arm: []const u8, phase: []const u8, before: ?platform.process_memory.DiskBytes) void {
+pub const IoStart = struct {
+    const Device = @import("benchmark_device_io.zig").Device;
+    process: ?platform.process_memory.DiskBytes = null,
+    device: ?Device = null,
+
+    pub fn capture() !@This() {
+        // The base has already been written. Require an accounted device
+        // at both boundaries when device measurement is requested.
+        return .{ .device = try Device.sample(), .process = platform.process_memory.processDiskBytes() };
+    }
+};
+
+pub fn reportIo(arm: []const u8, phase: []const u8, start: IoStart) !void {
     const end = platform.process_memory.processDiskBytes();
+    if (start.device) |initial| {
+        const last = (try IoStart.Device.sample()) orelse return error.MissingBenchmarkDevice;
+        const counters = try last.difference(initial);
+        std.debug.print("checkpoint_device arm={s} phase={s} reads={} writes={} read_bytes={} write_bytes={}\n", .{ arm, phase, counters.reads, counters.writes.?, counters.bytes, counters.written.? });
+    }
+    const before = start.process;
     if (before == null or end == null or end.?.read < before.?.read or end.?.written < before.?.written) {
         std.debug.print("checkpoint_io arm={s} phase={s} unavailable=true\n", .{ arm, phase });
         return;
@@ -479,6 +497,7 @@ fn steadyPass(control: u64, candidate: u64) bool {
 }
 
 pub fn checkLifecycleGate() !void {
+    try @import("benchmark_device_io.zig").checkLifecycleCounters();
     try std.testing.expect(steadyPass(100, 104));
     try std.testing.expect(!steadyPass(100, 105));
     try std.testing.expect(!steadyPass(100, 0));
@@ -536,7 +555,7 @@ const CheckpointArm = struct {
 fn pairedSearch(slots: []CheckpointArm, data: *const Data, expected: []const Top, phase: []const u8, calibration: bool) !bool {
     var samples = [_]ServingProbe.Summary{ .{}, .{} };
     var streams: [2]ServingProbe = @splat(.{ .data = data, .expected = expected, .pin_request = platform.env.getenvBool("ANTFLY_BENCH_PIN_REQUEST") });
-    const start_io = platform.process_memory.processDiskBytes();
+    const start_io = try IoStart.capture();
     for (0..34) |wave| {
         for (0..expected.len) |q| {
             const first = (wave + q) % 2;
@@ -546,7 +565,7 @@ fn pairedSearch(slots: []CheckpointArm, data: *const Data, expected: []const Top
             }
         }
     }
-    reportIo("both", phase, start_io);
+    try reportIo("both", phase, start_io);
     var paired: [2]u64 = undefined;
     for (&samples, 0..) |*stats, which| {
         stats.report(if (which == 0) "defaults" else if (calibration) "defaults_repeat" else "rows", phase);
@@ -603,6 +622,8 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     defer alloc.free(samples);
     const times = try alloc.alloc(u64, samples.len);
     defer alloc.free(times);
+    const worker_times = try alloc.alloc(u64, samples.len);
+    defer alloc.free(worker_times);
     if (!lifecycle and windows != 1) return error.LifecycleRequired;
     const reference = try alloc.alloc([8]Top, rounds + 1);
     defer alloc.free(reference);
@@ -638,6 +659,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         resources.dense_ingest_row_repack = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_INGEST_ROW_REPACK");
         slot.source = .{ .items = items, .first_id = 1, .visible = .init(0) };
         const source = &slot.source;
+        var pooled = ServingProbe.Summary{ .extended = worker_times };
         var ingest = ServingProbe.Summary{ .extended = times };
         var suffix: CheckpointCost = .{};
         var apply_ns: u64 = 0;
@@ -740,10 +762,10 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                             ingest.report(label, "ingest");
                             try Driver.endSuffix(idx, label, step * 4, apply_ns);
                         }
-                        const before_probes = platform.process_memory.processDiskBytes();
+                        const before_probes = try IoStart.capture();
                         try probe.wave(idx, label, "published_first", 1);
                         try probe.wave(idx, label, "published_warm", 4);
-                        reportIo(label, "published", before_probes);
+                        try reportIo(label, "published", before_probes);
                         continue;
                     }
                     for (0..count) |q| {
@@ -752,13 +774,13 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                     }
                 }
                 if (measure_idle and (row_arm or lifecycle)) {
-                    const before_drain = platform.process_memory.processDiskBytes();
-                    try Driver.drain(idx, boundary, &probe, label, lifecycle);
-                    reportIo(label, "drain", before_drain);
-                    const before_search = platform.process_memory.processDiskBytes();
+                    const before_drain = try IoStart.capture();
+                    try Driver.drain(idx, boundary, &probe, label, if (lifecycle) &pooled else null);
+                    try reportIo(label, "drain", before_drain);
+                    const before_search = try IoStart.capture();
                     try probe.wave(idx, label, "drained_first", 1);
                     try probe.wave(idx, label, "drained_warm", 8);
-                    reportIo(label, "steady", before_search);
+                    try reportIo(label, "steady", before_search);
                     if (lifecycle) {
                         steady[arm] = probe.last_p95_ns orelse return error.InsufficientSteadySamples;
                         window_p95[arm][window] = steady[arm];
@@ -771,6 +793,11 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                     }
                 }
             }
+        }
+        if (lifecycle) {
+            pooled.report(label, "building_all");
+            if (platform.env.getenvBool("ANTFLY_BENCH_REQUIRE_POOLED_P95") and pooled.n < 20)
+                return error.InsufficientWorkerSamples;
         }
         if (lifecycle and position == 0) continue;
         if (lifecycle) {

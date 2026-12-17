@@ -3162,6 +3162,7 @@ const ExperimentalPostingReadState = struct {
         entries: std.ArrayListUnmanaged(Position) = .empty,
         stored: u64 = 0,
         complete: bool = true,
+        includes_base: bool = false,
 
         fn abandon(self: *@This(), alloc: Allocator) void {
             self.entries.deinit(alloc);
@@ -3398,7 +3399,7 @@ const ExperimentalPostingReadState = struct {
             }
         }
         const reuse = skip == 0 and summary != null and summary.?.complete;
-        const end = if (reuse) @min(self.segments.len, 1) else self.segments.len;
+        const end = if (!reuse) self.segments.len else if (summary.?.includes_base) 0 else @min(self.segments.len, 1);
         for (self.segments[skip..end]) |*segment| {
             var keys = segment.keys();
             while (try keys.next()) |key| {
@@ -3478,6 +3479,10 @@ const ExperimentalPostingReadState = struct {
     }
 
     fn rebuildScanAdmission(self: *ExperimentalPostingReadState, dims: usize, bits: u8) !void {
+        return self.rebuildScanAdmissionTracked(dims, bits, null);
+    }
+
+    fn rebuildScanAdmissionTracked(self: *ExperimentalPostingReadState, dims: usize, bits: u8, summary: ?*RowKeySummary) !void {
         var admission = if (self.quantized_directory) |*directory|
             directory.admissionStats()
         else
@@ -3500,11 +3505,16 @@ const ExperimentalPostingReadState = struct {
                 try changed.put(self.alloc, id.*, {});
             }
         } else {
-            var base_keys = self.segments[0].keys();
+            // Finish the newest-first census in the same order as the
+            // delta scan. Debt reconstruction replays these positions in
+            // reverse so newer layouts always supersede older ones.
+            var base_keys = if (summary != null) self.segments[0].reverseKeys() else self.segments[0].keys();
             while (try base_keys.next()) |key| {
                 try self.checkStage();
+                if (summary) |s| s.observe(self.alloc, 0, key);
                 if (key.kind == .quantized_checkpoint) try changed.put(self.alloc, key.id, {});
             }
+            if (summary) |s| s.includes_base = s.complete;
             if (self.quantized_directory) |*directory| {
                 for (0..directory.reader.posting_count) |index| {
                     if (directory.missingProjectionLeafAt(index)) |id| try changed.put(self.alloc, id, {});
@@ -6689,7 +6699,7 @@ pub const HBCIndex = struct {
         wal: u64 = 0,
         segments: u64 = 0,
         folded: usize = 0,
-        disk: ?platform.process_memory.DiskBytes = null,
+        disk: @import("segmented_hbc_bench.zig").IoStart = .{},
     } else void = if (builtin.is_test) .{} else {},
     manual_checkpoint_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     test_row_promotion_limit: if (builtin.is_test) ?usize else void = if (builtin.is_test) null else {},
@@ -14802,12 +14812,12 @@ pub const HBCIndex = struct {
         defer state.staging_build = null;
         var row_summary: ExperimentalPostingReadState.RowKeySummary = .{};
         defer row_summary.entries.deinit(alloc);
-        const track_rows = state.segments.len > 1 and state.retainedPrefix() == null and try state.hasValue(0, .row_chunk);
+        const track_rows = state.segments.len > 0 and state.retainedPrefix() == null and try state.hasValue(0, .row_chunk);
         const summary = if (track_rows) &row_summary else null;
         try state.loadDeltaScanBlocksTracked(metadata_config.dims, metadata_config.metric, summary);
         const blocks_end = if (profile_open) nowNs() else 0;
         if (restart_trace) |*trace| trace.mark("dense_deltas");
-        try state.rebuildScanAdmission(metadata_config.dims, scanQuantizationBits(metadata_config));
+        try state.rebuildScanAdmissionTracked(metadata_config.dims, scanQuantizationBits(metadata_config), summary);
         const admission_end = if (profile_open) nowNs() else 0;
         if (restart_trace) |*trace| trace.mark("dense_admission");
         try state.rebuildRowDebt(summary);
@@ -35510,7 +35520,10 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
                 var summary: ExperimentalPostingReadState.RowKeySummary = .{};
                 defer summary.entries.deinit(staged.alloc);
                 try staged.loadDeltaScanBlocksTracked(idx.metadata.dims, idx.metadata.metric, &summary);
-                try std.testing.expect(summary.complete);
+                staged.leaf_scan_bytes.clearRetainingCapacity();
+                try staged.rebuildScanAdmissionTracked(idx.metadata.dims, scanQuantizationBits(idx.metadata), &summary);
+                try std.testing.expectEqualDeep(incremental, staged.scan_admission);
+                try std.testing.expect(summary.complete and summary.includes_base);
                 try std.testing.expect(summary.entries.items.len > 0);
                 // The second pass forces an incomplete census. Its partial
                 // counters must not leak into the fallback full scan.
@@ -40589,7 +40602,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
     const F = struct {
         pub fn beginSuffix(idx: *HBCIndex) !void {
             if (idx.experimental_posting_write_store.?.wal_committed_bytes != 0) return error.WrongCheckpointBoundary;
-            idx.lifecycle_test = .{ .disk = platform.process_memory.processDiskBytes() };
+            idx.lifecycle_test = .{ .disk = try fixture.IoStart.capture() };
         }
 
         fn fragmentation(idx: *HBCIndex, arm: []const u8, phase: []const u8) !void {
@@ -40625,18 +40638,20 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
         }
 
         pub fn endSuffix(idx: *HBCIndex, arm: []const u8, inserted: usize, ns: u64) !void {
-            fixture.reportIo(arm, "ingest", idx.lifecycle_test.disk);
+            try fixture.reportIo(arm, "ingest", idx.lifecycle_test.disk);
             std.debug.print("checkpoint_rate arm={s} inserted={} apply_ns={} folded_runs={}\n", .{ arm, inserted, ns, idx.lifecycle_test.folded });
             try fragmentation(idx, arm, "loaded");
         }
 
         // Allow the real age threshold to pass once, then charge the
         // actual idle policy, including any chain-limit full rewrite.
-        pub fn drain(idx: *HBCIndex, through: usize, probe: *fixture.ServingProbe, arm: []const u8, lifecycle: bool) !void {
+        pub fn drain(idx: *HBCIndex, through: usize, probe: *fixture.ServingProbe, arm: []const u8, pooled: ?*fixture.ServingProbe.Summary) !void {
+            const lifecycle = pooled != null;
             const age = (posting_rows.Policy{}).max_age_ns;
             // Publish already-running ingestion work before waiting for
             // younger debt to age. Never charge the timer to a worker.
             const start = nowNs();
+            var waiting = fixture.ServingProbe.Summary{};
             var age_wait_ns: u64 = 0;
             var written: u64 = 0;
             var turns: usize = 0;
@@ -40661,24 +40676,19 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                             // Soft debt can be due on an idle turn while the
                             // scheduler still observes the last commit's quiet
                             // window. Wait only after a declined request.
-                            const limit: u64 = if (pending != 0) RowCheckpointSchedule.quiet_ns else age;
+                            // Recheck admission between probes. The quiet
+                            // period starts at commit and fragment age at
+                            // creation, both before this measurement starts.
+                            const limit = age + RowCheckpointSchedule.quiet_ns;
                             if (age_wait_ns >= limit) return error.StalledIdleDebt;
                             const sleep_start = nowNs();
-                            // Keep the published generation serving across age
-                            // delays. Do not count these probes as worker overlap.
-                            const budget = limit - age_wait_ns;
-                            var waiting = fixture.ServingProbe.Summary{};
-                            while (elapsedSince(sleep_start) < budget) {
-                                if (lifecycle and waiting.n < waiting.times.len)
-                                    waiting.add(try probe.run(idx));
-                                const remaining = budget -| elapsedSince(sleep_start);
-                                const wake = if (lifecycle and waiting.n < waiting.times.len)
-                                    @min(remaining, (@as(u64, waiting.n) * 500 * std.time.ns_per_ms) -| elapsedSince(sleep_start))
-                                else
-                                    remaining;
-                                if (wake != 0) try idx.runtimeIo().sleep(std.Io.Duration.fromNanoseconds(wake), .awake);
+                            const budget = @min(limit - age_wait_ns, 500 * std.time.ns_per_ms);
+                            if (lifecycle) {
+                                if (waiting.remaining().len == 0) return error.IncompletePhaseSampling;
+                                waiting.add(try probe.run(idx));
                             }
-                            if (lifecycle) waiting.report(arm, "age_wait");
+                            const wake = budget -| elapsedSince(sleep_start);
+                            if (wake != 0) try idx.runtimeIo().sleep(std.Io.Duration.fromNanoseconds(wake), .awake);
                             age_wait_ns += elapsedSince(sleep_start);
                             continue;
                         }
@@ -40711,6 +40721,8 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 var turn = fixture.ServingProbe.Summary{ .extended = overlap.remaining() };
                 for (samples[0..n]) |sample| {
                     try overlap.recordOverlap(sample, build.admitted_test_ns, build.completed_ns);
+                    // Count actual overlapping requests across windows, never idle probes or per-turn percentiles.
+                    if (pooled) |all| try all.recordOverlap(sample, build.admitted_test_ns, build.completed_ns);
                     turn.intersect(sample, build.admitted_test_ns, build.completed_ns);
                 }
                 if (build.covered_source_sequence > through or (!lifecycle and
@@ -40732,6 +40744,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 return error.IncompleteCheckpoint;
             const wall_ns = elapsedSince(start) -| age_wait_ns;
             if (lifecycle) try fragmentation(idx, arm, "drained");
+            if (waiting.n != 0) waiting.report(arm, "age_wait");
             overlap.report(arm, "building");
             if (lifecycle and overlap.n == 0) return error.NoConsolidationOverlap;
             if (lifecycle and platform.env.getenvBool("ANTFLY_BENCH_REQUIRE_WORKER_P95") and overlap.n < 20)
