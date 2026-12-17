@@ -147,6 +147,31 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete turn"):
             summarize(log.replace("written=70", "written=69", 1))
 
+    def test_match_only_overlapping_positions(self):
+        log = receipt()
+        for arm, positions in [("defaults", [0, 1]), ("rows", [1, 2])]:
+            marker = f"checkpoint_window arm={arm} window=1 through=20"
+            lines = [marker, f"checkpoint_pause arm={arm} ns=2500000000"]
+            for pos in positions:
+                lines.append(
+                    f"checkpoint_burst arm={arm} pos={pos} alone_ns=1000000 worker_ns={pos + 1}000000 alone_cpu=null worker_cpu=1100000 alone_major=null worker_major=0"
+                )
+            log = log.replace(marker, "\n".join(lines))
+        result = summarize(log)["matched_idle"]
+        self.assertEqual(result["matched"], 1)
+        self.assertEqual([r["pos"] for r in result["rows"]["by_position"]], [1])
+        self.assertEqual(result["defaults"]["by_position"][0]["worker"]["mean_ms"], 2)
+        self.assertEqual(result["rows"]["mean_paired_delta_ms"], 1.0)
+        self.assertIsNone(result["defaults"]["worker"]["p95_ms"])
+        self.assertEqual(result["defaults"]["worker"]["cpu_mean_ms"], 1.1)
+        for old, new in (
+            ("pos=0", "pos=1"),
+            ("pos=1", "pos=4"),
+            ("ns=2500000000", "ns=1"),
+        ):
+            with self.assertRaises(ValueError):
+                summarize(log.replace(old, new, 1))
+
     def test_boundary(self):
         failed = (
             receipt()

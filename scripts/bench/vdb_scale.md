@@ -634,6 +634,56 @@ shorter build interval. It cannot isolate processor frequency, scheduling
 or additional work per candidate. Do not enable this policy by default
 based on the continuous runs alone.
 
+### Interpret checkpoint patch costs
+
+In the worker log, `hits` counts pinned cache hits. A cold lookup can
+still find an uncached base and produce a useful patch. For nodes and
+quantized checkpoints separately, `_bases` counts resolved bases,
+`_patches` counts replacements encoded smaller than the input, and
+`_saved` sums the payload bytes avoided. Compare each saving to the
+corresponding lookup time. These are build attempts. Use publication
+receipts for committed bytes and guest device counters for physical I/O.
+
+### Diagnose intermittent search interference
+
+For a diagnostic run use the same nine windows, unset
+`ANTFLY_BENCH_SUSTAINED_DRAIN` and set `ANTFLY_BENCH_MATCH_IDLE=1`.
+Both arms wait for two seconds without a worker, run eight queries,
+pause for 500 ms and repeat the same queries at checkpoint launch.
+The fixture rejects already-running builds and additional eligibility
+waits before the first turn. It checks ordered IDs in both bursts.
+The extra pause and reference search time appear in `diagnostic_s`
+and are excluded from drain work. These runs change the schedule and
+cannot pass `--require-full`.
+
+Use `matched_idle` in the JSON report. For each growth window, the
+parser keeps only query positions that overlapped the first worker in
+both arms. It reports coverage and computes paired changes against
+the corresponding no-worker queries. The full worker distribution can
+be dominated by later requests when one layout has a longer build.
+Report both. Compare CPU and major faults before attributing an increase
+to storage. A short overlap says nothing about later unobserved probes.
+The two layouts have matched timing within each burst. The reference
+burst follows a longer pause than the worker burst. A difference between
+bursts cannot be attributed to the worker alone. Query position also
+determines which fixed query runs. Use `by_position` to compare like
+queries across layouts.
+
+Both diagnostic orders matched all 72 positions across nine windows
+and produced identical ordered results. The ninth window performed a
+full rewrite. None of the matched bursts recorded a major fault.
+
+| Layout order | Matched worker p95, defaults / rows | All overlapping probes, defaults / rows | Pooled worker p95, defaults / rows |
+|---|---:|---:|---:|
+| Defaults first | 3.40 / 3.34 ms | 3,059 / 99 | 1.64 / 3.30 ms |
+| Rows first | 3.34 / 3.13 ms | 3,138 / 103 | 1.58 / 3.01 ms |
+
+The pooled discrepancy persisted even with matched idle history. The
+longer control checkpoints contributed far more late probes. At matching
+positions the candidate showed no p95 penalty in either order. Keep the
+original intermittent gate failure on record. The extra pauses make these
+diagnostics unsuitable as replacements for acceptance runs.
+
 Linux builds also print `checkpoint_slowest` for the slowest probe in
 each measured phase. These thread counters cover CPU time, major faults
 and voluntary and involuntary context switches. The report associates
