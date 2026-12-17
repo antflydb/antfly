@@ -1880,6 +1880,7 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> routed_row_gemv_q6_k_pipeline;
     id<MTLComputePipelineState> routed_shared_row_gemv_q4_k_pipeline;
     id<MTLComputePipelineState> routed_shared_row_gemv_q6_k_pipeline;
+    id<MTLComputePipelineState> moe_route_select_simd_pipeline;
     // Paged-attention block tables too long for setBytes, by content.
     id<MTLBuffer> block_table_buffers[4];
     uint32_t block_table_buffer_next;
@@ -15284,6 +15285,34 @@ static NSString *antfly_metal_shader_source(void) {
            "        for (uint slot = 0u; slot < p.top_k; ++slot) { uint expert = selected_ids_tg[slot]; route_ids[route_base + slot] = expert; route_weights[route_base + slot] = selected_probs_tg[slot] * inv_selected_sum; if (map_slots) { uint mapped = expert < p.num_experts ? expert_to_slot[expert] : 0xFFFFFFFFu; route_slots[route_base + slot] = mapped; misses += mapped == 0xFFFFFFFFu ? 1u : 0u; } }\n"
            "        if (map_slots) miss_rows[row] = misses;\n"
            "    }\n"
+           "}\n"
+           // Top-k routes of one row per SIMD group, for any expert count up
+           // to 1024 (32 per lane): each round takes the largest remaining
+           // logit, the lowest id on ties, and the weights are the softmax
+           // over the selected logits.
+           ANTFLY_MSL_ABI_MOE_ROUTE(antfly_moe_route_select_simd) "\n"
+           "    const uint row = tg.x;\n"
+           "    if (row >= p.rows || p.num_experts == 0u || p.num_experts > 1024u || p.top_k == 0u || p.top_k > 8u) return;\n"
+           "    device const float *l = logits + row * p.num_experts;\n"
+           "    uint taken = 0u; float chosen[8]; uint ids[8];\n"
+           "    for (uint slot = 0u; slot < p.top_k; ++slot) {\n"
+           "        float best = -INFINITY; uint best_id = 0xffffffffu;\n"
+           "        uint i = 0u;\n"
+           "        for (uint e = uint(lane); e < p.num_experts; e += 32u, ++i) {\n"
+           "            if ((taken >> i) & 1u) continue;\n"
+           "            const float v = l[e] * p.logit_scale;\n"
+           "            if (v > best || best_id == 0xffffffffu) { best = v; best_id = e; }\n"
+           "        }\n"
+           "        const float top = simd_max(best);\n"
+           "        const uint winner = simd_min(best == top ? best_id : 0xffffffffu);\n"
+           "        if (winner != 0xffffffffu && (winner & 31u) == uint(lane)) taken |= 1u << (winner >> 5);\n"
+           "        chosen[slot] = top; ids[slot] = winner;\n"
+           "    }\n"
+           "    if (lane != 0u) return;\n"
+           "    float total = 0.0f; float e[8];\n"
+           "    for (uint slot = 0u; slot < p.top_k; ++slot) { e[slot] = exp(chosen[slot] - chosen[0]); total += e[slot]; }\n"
+           "    const uint base = row * p.top_k;\n"
+           "    for (uint slot = 0u; slot < p.top_k; ++slot) { route_ids[base + slot] = ids[slot]; route_weights[base + slot] = e[slot] / total; }\n"
            "}\n"
            // tile-codegen:begin expert.projection.abi.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            ANTFLY_MSL_ABI_MOE_ROUTE(antfly_moe_route_select_tg) " threadgroup float shared_values[2]; threadgroup float expert_exps[128]; threadgroup float expert_probs[128]; threadgroup uint selected_ids_tg[8]; threadgroup float selected_probs_tg[8]; antfly_moe_route_select_tg_impl(logits, route_ids, route_weights, p, route_ids, route_ids, route_ids, false, shared_values, expert_exps, expert_probs, selected_ids_tg, selected_probs_tg, lane, tg); }\n"
@@ -58254,7 +58283,10 @@ static int antfly_metal_encode_dense_linear_on_encoder(
         .in_dim = (uint32_t)in_dim,
         .out_dim = (uint32_t)out_dim,
     };
-    const BOOL use_reduce = out_dim >= 128;
+    // A few outputs over a long row take a SIMD group each: the scalar
+    // kernel's one thread per output walks 2048 inputs alone (~140 us for
+    // one output on an M4 Max, against a few us reduced).
+    const BOOL use_reduce = out_dim >= 128 || in_dim >= 1024;
     const BOOL use_bf16 = runtime->linear_weight_dtypes[slot] == ANTFLY_METAL_DENSE_LINEAR_DTYPE_BF16;
     const BOOL use_f16 = runtime->linear_weight_dtypes[slot] == ANTFLY_METAL_DENSE_LINEAR_DTYPE_F16;
     id<MTLComputePipelineState> pipeline = use_f16
@@ -63501,7 +63533,12 @@ int antfly_metal_decode_runtime_moe_route_select_buffers(
     size_t rows, size_t num_experts, size_t top_k, float logit_scale
 ) {
     if (runtime == NULL || logits_handle == NULL || ids_handle == NULL || weights_handle == NULL) return -1;
-    if (runtime->moe_route_select_pipeline == nil) return -2;
+    if (runtime->moe_route_select_simd_pipeline == nil && num_experts <= 1024u && runtime->precise_library != nil &&
+        !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_MOE_ROUTE_SELECT_SIMD")))
+        runtime->moe_route_select_simd_pipeline = antfly_metal_make_pipeline(runtime->device, runtime->precise_library, @"antfly_moe_route_select_simd");
+    id<MTLComputePipelineState> simd_pipeline = num_experts <= 1024u &&
+        runtime->moe_route_select_simd_pipeline.threadExecutionWidth == 32u ? runtime->moe_route_select_simd_pipeline : nil;
+    if (simd_pipeline == nil && runtime->moe_route_select_pipeline == nil) return -2;
     if (rows == 0 || rows > UINT32_MAX || num_experts == 0 || num_experts > UINT32_MAX || top_k == 0 || top_k > 8 ||
         top_k > num_experts || rows > SIZE_MAX / num_experts / sizeof(float) || !isfinite(logit_scale) || logit_scale <= 0.0f) return -3;
     @autoreleasepool {
@@ -63528,12 +63565,15 @@ int antfly_metal_decode_runtime_moe_route_select_buffers(
         const antfly_metal_moe_route_select_params params = {
             .rows = (uint32_t)rows, .num_experts = (uint32_t)num_experts, .top_k = (uint32_t)top_k, .logit_scale = logit_scale,
         };
-        antfly_metal_set_compute_pipeline(encoder, runtime->moe_route_select_pipeline);
+        antfly_metal_set_compute_pipeline(encoder, simd_pipeline != nil ? simd_pipeline : runtime->moe_route_select_pipeline);
         [encoder setBuffer:logits offset:logits_offset atIndex:0];
         [encoder setBuffer:ids offset:ids_offset atIndex:1];
         [encoder setBuffer:weights offset:weights_offset atIndex:2];
         [encoder setBytes:&params length:sizeof(params) atIndex:3];
-        antfly_metal_dispatch_threads(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(antfly_metal_thread_width(runtime->moe_route_select_pipeline, rows), 1, 1));
+        if (simd_pipeline != nil)
+            antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(32, 1, 1));
+        else
+            antfly_metal_dispatch_threads(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(antfly_metal_thread_width(runtime->moe_route_select_pipeline, rows), 1, 1));
         if (planned_encoder) return 0;
         [encoder endEncoding];
         return antfly_metal_decode_runtime_finish_command_buffer(cb, frame_owned, -8);

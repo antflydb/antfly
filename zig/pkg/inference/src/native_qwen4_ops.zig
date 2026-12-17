@@ -77,7 +77,9 @@ fn open(allocator: std.mem.Allocator, io: std.Io, gguf_path: []const u8, backend
             errdefer compute_factory.closeMetalWeights(allocator, store);
             for (parsed.tensors) |t| try registerTensor(allocator, &store.lazy_weights, source, t.name, true);
             try compute_factory.initializeMetalWeightPrefetch(allocator, store, false);
-            const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{});
+            // Few-row norms (the four 2048-wide streams) reduce across a
+            // SIMD group instead of a thread per row.
+            const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{ .parallel_row_norms = true });
             return .{ .cb = cb, .metal_store = store };
         },
     }
