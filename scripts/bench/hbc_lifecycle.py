@@ -844,6 +844,40 @@ def summarize(log, *, payload_only=False):
             "wrong searchable boundary",
         )
         applied = get("apply", arm, count=4 * n + 1)
+        stages = []
+        if any(kind == "apply_stage" for kind, _ in records):
+            timings = ("capture_ns", "mutate_ns", "persist_ns")
+            fetches = ("caller_fetches", "reader_fetches", "other_fetches")
+            cumulative_ns = 0
+            for j, (stage, batch) in enumerate(
+                zip(get("apply_stage", arm, count=len(applied)), applied)
+            ):
+                fields = timings + fetches + ("through", "reader_queries")
+                require(
+                    all(stage.get(k, "").isdecimal() for k in fields),
+                    "invalid apply counters",
+                )
+                sample = {k: int(stage[k]) for k in fields}
+                require(
+                    stage["through"] == batch["through"]
+                    and sum(sample[k] for k in timings) == int(batch["ns"])
+                    and sum(sample[k] for k in fetches)
+                    == int(batch["external_fetches"])
+                    and (
+                        sample["reader_queries"] > 0
+                        if j
+                        else sample["reader_queries"] == sample["reader_fetches"] == 0
+                    ),
+                    "inconsistent apply accounting",
+                )
+                if j:
+                    stages.append(sample)
+                    cumulative_ns += int(batch["ns"])
+                    if j % 4 == 0:
+                        require(
+                            cumulative_ns == int(cumulative[j // 4 - 1]["apply_ns"]),
+                            "wrong cumulative apply duration",
+                        )
         require(
             [int(r["through"]) for r in applied[::4]] == [base, *through]
             and all(int(r["searchable"]) == int(r["through"]) for r in applied),
@@ -1028,6 +1062,7 @@ def summarize(log, *, payload_only=False):
             "admission_pause_s": sum(admission_pauses[arm]) / 1e9 if pacing else None,
             "window_boundaries": through,
             "window_costs": costs,
+            "apply_stages": stages or None,
             "non_drain_worker_probes": outside if builds else None,
             "inserts": inserted,
             "worker_probes": int(worker["probes"]),

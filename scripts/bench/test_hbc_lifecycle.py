@@ -179,6 +179,31 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, reason):
                 cold_chain(log.replace(old, new, 1))
 
+    def test_split_indexing_and_concurrent_reader_fetches(self):
+        log = receipt()
+        for arm in ("defaults", "rows"):
+            for n in (10, 12, 14, 16, 20):
+                before = f"checkpoint_apply arm={arm} through={n} searchable={n}"
+                reader = 0 if n == 10 else 40
+                stage = f"checkpoint_apply_stage arm={arm} through={n} capture_ns=100000 mutate_ns=2000000 persist_ns=400000 caller_fetches=12 reader_fetches={reader} other_fetches=3 reader_queries={int(n > 10)}"
+                log = log.replace(
+                    before,
+                    f"{stage}\n{before} ns=2500000 external_fetches={15 + reader}",
+                )
+        samples = summarize(log)["rows"]["apply_stages"]
+        self.assertEqual(len(samples), 4)
+        self.assertEqual(sum(r["caller_fetches"] for r in samples), 48)
+        for key in (
+            "reader_fetches=40",
+            "other_fetches=3",
+            "persist_ns=400000",
+            "reader_queries=1",
+        ):
+            with self.assertRaisesRegex(ValueError, "inconsistent apply accounting"):
+                summarize(log.replace(key, key.split("=")[0] + "=0", 1))
+        with self.assertRaisesRegex(ValueError, "wrong cumulative"):
+            summarize(log.replace("apply_ns=10000000", "apply_ns=10000001", 1))
+
     def test_worker_costs_follow_fragmentation_window(self):
         log = receipt()
         for arm in ("rows", "defaults"):

@@ -3892,3 +3892,48 @@ wrote slightly more bytes per insert and took longer to reopen. The
 larger WAL denominator accounts for the lower write-to-WAL ratio.
 The exact loader uses memory. This comparison cannot establish the
 cost of disk-backed reranking, full database restart or API availability.
+
+#### Separating source lookups during ingestion
+
+A width-specialized extended RaBitQ kernel reduced median time spent
+scoring after consolidation by 7–8% in the rows arm on this VM.
+It failed the cross-binary steady gate. In the intermittent rows-first
+profile it also lost 8.3% in apply-and-drain throughput against its own
+defaults. The production change was dropped. Concurrent compiler load
+on a separate laptop run makes its results unsuitable for attribution.
+
+In that VM profile the batch ending at 16,384 rows took 576 ms and
+the sixth drain waited 2.04 s for eligibility. The old counter reported
+870,027 external fetches. Concurrent readers share that source, so it
+cannot establish how many vectors the writer retrieved.
+
+The fixture now logs `checkpoint_apply_stage` for each boundary.
+`caller_fetches` counts successful lookups on the applying thread and
+`reader_fetches` counts them on the concurrent snapshot reader thread.
+`other_fetches` includes any additional worker threads. Counting starts
+before launching the reader and ends after it joins. The apply timer
+excludes that launch and join. The report checks capture, mutation and
+persistence times against each batch and the cumulative window time.
+`apply_stages` omits bootstrap. Older receipts leave this field null.
+
+An intermittent, rows-first probe on the matched guest with the original
+scorer (binary `1ebec4ccbcae`) passed the steady, apply and drain gates for this
+profile. Each arm processed 36 batches of 512 inserts. Snapshot readers
+continued searching the preceding generation during each batch.
+
+| Measurement | Defaults | Incremental |
+|---|---:|---:|
+| Applying thread fetches | 25,269 | 25,269 |
+| Concurrent reader fetches | 1,200,343 | 1,678,598 |
+| Other fetches | 0 | 0 |
+| Concurrent reader queries | 1,367 | 1,921 |
+| Total capture ms | 0.340 | 0.320 |
+| Total mutation ms | 2,393 | 367 |
+| Total persistence ms | 1,282 | 668 |
+| Slowest batch ms | 475 | 37 |
+| Apply and drain rows/s | 1,824 | 2,109 |
+
+Of 321,376 source fetches recorded for the slowest defaults batch,
+612 came from the applying thread. It spent 169 ms in mutation and
+307 ms in persistence. The earlier 576 ms incremental batch did not
+recur. Its stage breakdown remains unknown.

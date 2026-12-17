@@ -85,6 +85,9 @@ const PayloadFile = struct {
 
 // Each segment may resolve only the prefix supplied to it so far.
 const Source = struct {
+    // Foreground search and apply share the source. Record calls on their
+    // own threads and keep any checkpoint/parallel calls in the remainder.
+    threadlocal var local_fetches: u64 = 0;
     items: []const hbc.BatchInsertItem,
     first_id: u64,
     mapped: ?[]const f32 = null,
@@ -152,6 +155,7 @@ const Source = struct {
     fn resolve(self: *Source, id: u64, metadata: []const u8) ![]const f32 {
         if (id < self.first_id or id - self.first_id >= @min(self.items.len, self.visible.load(.acquire))) return error.OutOfSegmentReference;
         if (!std.mem.eql(u8, metadata, std.mem.asBytes(&id))) return error.MismatchedVectorReference;
+        local_fetches +%= 1;
         _ = self.lookups.fetchAdd(1, .monotonic);
         const offset: usize = @intCast(id - self.first_id);
         const input = self.items[offset].vector;
@@ -670,7 +674,11 @@ const IngestReader = struct {
     samples: []ServingProbe.Sample,
     n: usize = 0,
 
+    fetches: u64 = 0,
+
     fn read(self: *@This()) anyerror!void {
+        const before = Source.local_fetches;
+        defer self.fetches = Source.local_fetches -% before;
         self.snapshot.activate();
         defer self.snapshot.deactivate();
         self.started.store(true, .release);
@@ -1038,6 +1046,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                         idx.manual_checkpoint_test = false;
                         idx.lifecycle_test.periods = &periods;
                     }
+                    const before = source.lookups.load(.monotonic);
                     var reader: IngestReader = undefined;
                     var task: ?std.Io.Future(anyerror!void) = null;
                     if (concurrent) {
@@ -1059,17 +1068,20 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                     };
                     const prior = offset;
                     const through = base + round * step;
-                    const before = source.lookups.load(.monotonic);
+                    const local_before = Source.local_fetches;
                     const start = now();
                     try idx.beginExperimentalPostingMutationCapture();
+                    const captured = now();
                     while (offset < through) {
                         const end = @min(through, offset + 768);
                         source.visible.store(end, .release);
                         try idx.batchApplyOptions(items[offset..end], &.{}, .{ .skip_vector_store = true, .assume_absent_ids = true });
                         offset = end;
                     }
+                    const applied = now();
                     try idx.persistExperimentalPostingSidecarAtAppliedSequence(through, .{});
                     const end_apply = now();
+                    const caller_fetches = Source.local_fetches -% local_before;
                     const elapsed = end_apply - start;
                     if (task) |*pending| {
                         reader.stop.store(true, .release);
@@ -1082,6 +1094,11 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                         if (ingest.n == previous) return error.NoIngestionOverlap;
                     }
                     const lookups = source.lookups.load(.monotonic) - before;
+                    const reader_fetches = if (concurrent) reader.fetches else 0;
+                    if (caller_fetches + reader_fetches > lookups) return error.InconsistentSourceAccounting;
+                    std.debug.print("checkpoint_apply_stage arm={s} through={} capture_ns={} mutate_ns={} persist_ns={} caller_fetches={} reader_fetches={} other_fetches={} reader_queries={}\n", .{
+                        label, through, captured - start, applied - captured, end_apply - applied, caller_fetches, reader_fetches, lookups - caller_fetches - reader_fetches, if (concurrent) reader.n else 0,
+                    });
                     const frontier = idx.postingFrontier() orelse return error.NoFrontier;
                     if (frontier.durable < through or frontier.applied != through or frontier.searchable != through) return error.UnsearchableSuffix;
                     if (!lifecycle and round > 0 and frontier.consolidated != prior) return error.UnexpectedConsolidation;
