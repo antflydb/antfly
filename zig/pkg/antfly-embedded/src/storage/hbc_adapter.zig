@@ -7168,6 +7168,11 @@ const ExperimentalPostingCheckpointBuild = struct {
         self.delta_open_ns = elapsedSince(open_start);
         defer staged_writer.deinit();
         var writer = StreamingPostingWriter.init(build_alloc, staged_writer.output(), self.resource_manager);
+        // The delta-only experiment leaves full and compacting builds on
+        // their original policy. Keep the choice local to this writer so
+        // concurrent publications never change each other's cache advice.
+        if (builtin.os.tag == .linux and self.kind == .delta and !writer.retain_edges)
+            writer.retain_edges = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DELTA_SCAN_EDGES");
         defer writer.writer.deinit();
         if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_TIGHT_SCAN_EDGES") and
             platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE") and !platform.env.getenvBool("ANTFLY_BENCH_SEARCH_LIFECYCLE"))

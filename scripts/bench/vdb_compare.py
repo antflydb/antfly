@@ -2268,6 +2268,13 @@ def review_scan_edges(arm, parent, receipts, report):
         if arm != "metadata_pages":
             if hinted:
                 report["review"].append("unexpected_read_advice")
+            if arm == "delta_scan_edges" and any(
+                stats.get("work", {})
+                .get(f"published.{kind}.edge_hint_bytes", {})
+                .get("total", 0)
+                for kind in ("full", "compact_deltas")
+            ):
+                report["review"].append("retention_outside_delta")
             edges = stats.get("work", {}).get("published.delta.edge_hint_bytes", {})
             latest_time = stats.get("stages_ms", {}).get(prefix + "reader_latest", {})
             if (
@@ -2821,7 +2828,12 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     report["review"].append("scan_contention_unverified")
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
                     report["review"].append("missing_ordered_comparison")
-            elif arm in ("metadata_pages", "scan_edges", "reserve_scan_edges"):
+            elif arm in (
+                "metadata_pages",
+                "scan_edges",
+                "reserve_scan_edges",
+                "delta_scan_edges",
+            ):
                 triggered = review_scan_edges(arm, parent, receipts, report)
             elif arm == "replay_handoff":
                 # Count only published builds. The completion worker can
