@@ -373,16 +373,30 @@ def test_encrypted_raft_schema_validation_recovery(monkeypatch):
         assert len(groups) == 1, groups
         group = int(groups[0]["group_id"])
         node = int(server.wait_for_group_leader(group)["leader_store_id"])
-        _, eventually = _journal_client(
+        leader_read, eventually = _journal_client(
             server, psql, server.pgwire_ports[server.data_node_ids.index(node)]
         )
         eventually("ALTER TABLE schema_probe ALTER COLUMN label SET NOT NULL")
-        # Reopen the accepted schema plan and enrolled verifiers before
-        # restarting the data owners on their original encrypted replicas.
-        server.restart_cold_majority(metadata=True, voters=(0, 1, 2))
-        assert server.metadata_stable_leader_id(timeout_s=45) is not None, (
-            server.debug_logs()
-        )
+
+        def recovered(read):
+            rows = read("SELECT label FROM schema_probe WHERE id = 1")
+            return rows.returncode == 0 and rows.stdout.strip() == secret
+
+        # Metadata must reopen accepted evidence with public enrollment
+        # alone. Restore the private keys before restarting data owners.
+        with ExitStack() as withheld:
+            for owner, volume in zip(
+                server.data_node_ids, server.data_volumes, strict=True
+            ):
+                root = volume / f"data-{owner}-replicas"
+                withheld.enter_context(_withhold_publication_signer(root))
+            server.restart_cold_majority(metadata=True, voters=(0, 1, 2))
+            assert server.metadata_stable_leader_id(timeout_s=45) is not None, (
+                server.debug_logs()
+            )
+            assert wait_until(lambda: recovered(leader_read), timeout_s=45), (
+                server.debug_logs()
+            )
         server.restart_cold_majority(
             metadata=False,
             voters=(0, 1, 2),
@@ -393,11 +407,9 @@ def test_encrypted_raft_schema_validation_recovery(monkeypatch):
         for port in server.pgwire_ports:
             read, _ = _journal_client(server, psql, port)
 
-            def recovered():
-                rows = read("SELECT label FROM schema_probe WHERE id = 1")
-                return rows.returncode == 0 and rows.stdout.strip() == secret
-
-            assert wait_until(recovered, timeout_s=45), server.debug_logs()
+            assert wait_until(lambda read=read: recovered(read), timeout_s=45), (
+                server.debug_logs()
+            )
             violation = read("INSERT INTO schema_probe VALUES (2, NULL)")
             assert violation.returncode != 0 and "23502" in violation.stderr, violation
 

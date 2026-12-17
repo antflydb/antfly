@@ -10699,16 +10699,32 @@ the outer certificate. Fresh evidence from a PQ-enrolled root requires
 both signatures. Rechecking an accepted classical observation at install
 or publish still checks live owner authority. A retained countersignature
 must verify if present. A snapshot carrying hybrid evidence requires
-decoder 350 or later, and a retained fenced plan requires 351. This does
-not provide an archive of retired verifier keys.
+decoder 350 or later, and a retained fenced plan requires 351.
+
+[Checkpoint verification](pkg/antfly/src/metadata/schema_validation/retained.zig)
+checks each retained hybrid preparation, observation, historical proof,
+parent and root epoch against the public enrollment of the original
+signing store and root incarnation. This includes completed jobs. Keep
+that enrollment and its public verifier for as long as recovery depends
+on these records. A successor's enrollment cannot replace it. Antfly
+does not yet archive retired verifiers separately.
+
+Snapshot installation checks the staged ledger before committing its
+watermark. Both snapshots and HA checkpoints enforce the decoder
+required by the records they contain. Classical evidence accepted before
+activation remains readable. The ledger does not record an independent
+algorithm choice for each receipt. When restoring older evidence, the
+integrity of the original checkpoint still matters because an absent
+countersignature alone cannot establish when the receipt was accepted.
 
 The [PostgreSQL recovery tests](e2e/antfly/test_pgwire_replication.py)
 exercise a populated table through `ALTER COLUMN ... SET NOT NULL`.
 Both a classical and a hybrid native owner preserve the row and reject a
 null insert after a crash. Withholding the hybrid signing identity prevents
 admission and leaves the column nullable. The encrypted Raft case uses
-three enrolled data voters. It restarts all three metadata voters, waits
-for a stable leader and then stops all three data voters. It checks the
+three enrolled data voters. It withholds their on-disk signing keys,
+restarts all three metadata voters and reads the row after leader
+election. It restores the keys and stops all three data voters. It checks the
 stopped disks for the generated row marker, reopens the data voters, reads
 the row through each listener and checks SQLSTATE `23502`. Replacement
 of the schema owner during a pending

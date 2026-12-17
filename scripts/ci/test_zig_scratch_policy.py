@@ -367,6 +367,18 @@ def dependency_report_operations(source):
 
 
 class HybridProofPolicy(unittest.TestCase):
+    def test_schema_checkpoint_requires_both_verification_layers(self):
+        source = (ROOT / "antfly/src/metadata/storage/apply_store.zig").read_text()
+        # The snapshot validator contains a local reader with a nested get().
+        snapshot = source.split("\nfn validateSchemaReaderSnapshotCut(", 1)[1].split(
+            "\nfn ", 1
+        )[0]
+        self.assertTrue(list(operations(snapshot, {"verifyRecord"})))
+        calls = set(operations(source, {"verifyRecord", "verifyGroup"}))
+        self.assertIn(("verifySchemaValidationCheckpointTxn", "verifyRecord"), calls)
+        self.assertIn(("verifySchemaValidationCheckpointTxn", "verifyGroup"), calls)
+        self.assertIn(("installMetadataSnapshot", "verifyGroup"), calls)
+
     def test_schema_admission_binds_command_before_owner_verification(self):
         root = ROOT / "antfly/src/api"
         # All schema producers finalize the immutable plan at one boundary.

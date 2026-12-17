@@ -7150,9 +7150,71 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 const context: ApplyStore.SchemaValidationContext = .{ .store = store, .group = group };
                 _ = try context.recheckStage(&txn, binding, signed, null);
                 _ = try context.recheckStage(&txn, binding, observation, null);
+                const Archive = struct {
+                    const Reader = struct {
+                        base: *docstore.DocStore.Txn,
+                        verifier: ?[]const u8,
+                        enrollment: ?[]const u8 = null,
+                        pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
+                            if (std.mem.endsWith(u8, key, store_root_enrollment.pq_key_suffix))
+                                return self.verifier orelse error.NotFound;
+                            if (self.enrollment) |row| return row;
+                            return self.base.get(key);
+                        }
+                    };
+
+                    // Re-encode every mutation so the frame checksum is valid.
+                    fn check(alloc: std.mem.Allocator, reader: anytype, group_id: u64, comptime kind: schema_validation.Kind, value: anytype, valid: bool) !void {
+                        const Frame = switch (kind) {
+                            .preparation => schema_validation.PreparationRecord,
+                            .proof => schema_validation.ProofRecord,
+                            .proof_history => schema_validation.roots.HistoricalProofRecord,
+                            .parent => schema_validation.parent.Record,
+                            .root_epoch => schema_validation.roots.EpochRecord,
+                            else => unreachable,
+                        };
+                        const record = try Frame.init(value);
+                        const result = @import("../schema_validation/retained.zig").verifyRecord(alloc, reader, group_id, kind, record.slice());
+                        if (valid) {
+                            _ = try result;
+                            return;
+                        }
+                        try std.testing.expectError(error.InvalidCatalogRecord, result);
+                    }
+                };
+                try Archive.check(a, &txn, group, .preparation, retained, true);
+                try Archive.check(a, &txn, group, .preparation, hybrid, true);
+                var damaged: Archive.Reader = .{ .base = &txn, .verifier = null };
+                try Archive.check(a, &damaged, group, .preparation, retained, true);
+                try Archive.check(a, &damaged, group, .preparation, hybrid, false);
+                const wrong_public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(15))).public_key.toBytes();
+                damaged.verifier = &wrong_public;
+                try Archive.check(a, &damaged, group, .preparation, hybrid, false);
+                var successor = proof.identity;
+                successor.root_incarnation += 1;
+                successor.pq_key_id = pq.key_id;
+                damaged.verifier = &public;
+                damaged.enrollment = try std.json.Stringify.valueAlloc(a, successor, .{});
+                try Archive.check(a, &damaged, group, .preparation, hybrid, false);
+                // A different physical root can use the same signing key,
+                // but must supply fresh evidence from both algorithms.
+                var replacement = hybrid;
+                replacement.value.physical_root_incarnation = 97;
+                replacement.proof = try replacement.proof.sign(root, try replacement.evidenceDigest());
+                try Archive.check(a, &txn, group, .preparation, replacement, false);
+                replacement.schema_validation_mldsa87 = null;
+                try replacement.countersign(a, &pq);
+                try Archive.check(a, &txn, group, .preparation, replacement, true);
+                try Archive.check(a, &txn, group, .proof, signed, true);
+                try Archive.check(a, &txn, group, .proof, observation, true);
+                var history: schema_validation.roots.HistoricalProof = .{ .epoch = 0, .first_saved_epoch = 1, .signed = observation };
+                try Archive.check(a, &txn, group, .proof_history, history, true);
                 switch (observation) {
-                    inline else => |*value| value.schema_validation_mldsa87.?[0] ^= 1,
+                    inline else => |*value| value.schema_validation_mldsa87.?[0] = if (value.schema_validation_mldsa87.?[0] == 'A') 'B' else 'A',
                 }
+                history.signed = observation;
+                try Archive.check(a, &txn, group, .proof, observation, false);
+                try Archive.check(a, &txn, group, .proof_history, history, false);
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, context.recheckStage(&txn, binding, observation, null));
                 if (parent) |source| {
                     // Both the ready ACK and its replacement root predate
@@ -7169,6 +7231,10 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     var grant = source;
                     try grant.countersign(a, &pq);
                     try store.verifySchemaValidationSnapshotParentTxn(&txn, group, binding, 17, grant, null);
+                    var parent_record: schema_validation.parent.Request = .{ .lookup = .fromHead(head), .ordinal = permission_owner.ordinal, .revision = head.revision, .owner_digest = try schema_validation.parent.ownerDigest(permission_owner, head), .signed = grant };
+                    try Archive.check(a, &txn, group, .parent, parent_record, true);
+                    parent_record.signed.schema_validation_mldsa87 = hybrid.schema_validation_mldsa87;
+                    try Archive.check(a, &txn, group, .parent, parent_record, false);
                     const scope: attestation.RaftScope = .{
                         .metadata_incarnation = head.metadata_incarnation,
                         .binding_digest = try attestation.bindingDigest(permission_binding),
@@ -7177,15 +7243,33 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                         .replica_id = proof.authority.raft,
                         .group_id = owner.group_id,
                         .root_generation = proof.root_generation,
-                        .physical_root_incarnation = 17,
+                        .physical_root_incarnation = replacement.value.physical_root_incarnation,
                         .reported_term = source.value.completed.term,
                         .reported_applied_index = source.value.completed.applied_index,
                     };
-                    var boot = try @import("../schema_validation/bootstrap.zig").CertifiedPreparation.sign(retained, source.value.completed, scope, root);
+                    replacement.schema_validation_mldsa87 = null;
+                    var boot = try @import("../schema_validation/bootstrap.zig").CertifiedPreparation.sign(replacement, source.value.completed, scope, root);
                     try boot.countersign(a, &pq);
                     try context.verifyBootstrap(&txn, head, permission_owner, boot);
+                    var epoch: schema_validation.roots.Epoch = .{
+                        .request = .{ .lookup = .fromHead(head), .ordinal = permission_owner.ordinal, .revision = head.revision, .owner_digest = parent_record.owner_digest, .expected_epoch = 0, .lineage = .raft_replay, .proposal = .{ .bootstrap = boot } },
+                        .source_owner = permission_owner,
+                        .required_cut = cut,
+                    };
+                    try Archive.check(a, &txn, group, .root_epoch, epoch, true);
                     boot.preparation.schema_validation_mldsa87 = null;
+                    epoch.request.proposal.bootstrap = boot;
+                    try Archive.check(a, &txn, group, .root_epoch, epoch, false);
                     try std.testing.expectError(error.IndexOwnerReceiptChanged, context.verifyBootstrap(&txn, head, permission_owner, boot));
+                } else {
+                    var epoch: schema_validation.roots.Epoch = .{
+                        .request = .{ .lookup = .fromHead(head), .ordinal = permission_owner.ordinal, .revision = head.revision, .owner_digest = try schema_validation.parent.ownerDigest(permission_owner, head), .expected_epoch = 0, .lineage = .native_recovery, .proposal = .{ .native_bootstrap = replacement } },
+                        .source_owner = permission_owner,
+                        .required_cut = cut,
+                    };
+                    try Archive.check(a, &txn, group, .root_epoch, epoch, true);
+                    epoch.request.proposal.native_bootstrap.schema_validation_mldsa87 = hybrid.schema_validation_mldsa87;
+                    try Archive.check(a, &txn, group, .root_epoch, epoch, false);
                 }
             }
             var foreign_head = head;
@@ -45025,6 +45109,12 @@ pub const ApplyStore = struct {
             } else try txn.put(watermark_key, &encodeMetadataCheckpoint(checkpoint));
             try txn.put(receipt_key, &receipt);
             _ = try self.ensureDerivedCatalogIndexesTxn(&txn, group_id);
+            // Verify classical signatures and lineage over the staged cut.
+            // A malformed ledger must abort before publishing the watermark.
+            schema_validation.verifyGroup(alloc, &txn, group_id, SchemaValidationCheckpoint{ .alloc = alloc, .group = group_id }) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled, error.SnapshotBuildCancelled => return err,
+                else => return error.InvalidMetadataSnapshot,
+            };
             try self.commitUntrackedRelationTxn(&txn);
             committed = true;
         }
@@ -72455,22 +72545,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
         } else if (std.mem.startsWith(u8, row.key, schema_validation.all_prefix)) {
             const record = (try schema_validation.Key.parse(row.key)) orelse return error.InvalidMetadataSnapshot;
             if (record.group != group_id) return error.InvalidMetadataSnapshot;
-            required_version = @max(required_version, if (record.kind == .object_rename_source or (record.kind == .plan and @import("../schema_reader_wire.zig").requiresObjectRenames(row.value))) topology_protocol.sql_object_annotations_version else topology_protocol.schema_validation_publication_version);
-            // Schema publication records frame canonical JSON with a
-            // 12-byte header and a 32-byte digest. Only proof-bearing
-            // records can raise the schema signature decoder requirement.
-            switch (record.kind) {
-                .preparation, .proof, .parent, .root_epoch, .proof_history => {
-                    if (row.value.len < 44) return error.InvalidMetadataSnapshot;
-                    if (@import("../schema_reader_wire.zig").requiresSchemaValidationMldsa87(row.value[12 .. row.value.len - 32]))
-                        required_version = @max(required_version, ProofPolicy.schema_validation.version());
-                },
-                else => {},
-            }
-            if (record.kind == .plan and @import("../schema_reader_wire.zig").requiresSchemaCommandFence(row.value))
-                required_version = @max(required_version, topology_protocol.fenced_schema_validation_version);
-            if (record.kind == .plan and @import("../schema_reader_wire.zig").requiresPartitionMembership(row.value))
-                required_version = @max(required_version, topology_protocol.sql_partition_membership_version);
+            const reader = ManagedRangeReader{ .values_by_key = values };
+            required_version = @max(required_version, try @import("../schema_validation/retained.zig").verifyRecord(alloc, reader, group_id, record.kind, row.value));
         } else if (std.mem.startsWith(u8, row.key, @import("../table_lifecycle_lock.zig").allGroupsPrefix()) and
             (try @import("../table_lifecycle_lock.zig").Lock.decode(row.value)).kind == .schema_validation)
         {
@@ -73571,14 +73647,22 @@ fn verifySchemaValidationCheckpointTxn(alloc: std.mem.Allocator, txn: *docstore.
     defer cursor.close();
     var row = try cursor.seekAtOrAfter(schema_validation.all_prefix);
     var previous_group: ?u64 = null;
+    var activated: u16 = 0;
     while (row) |item| : (row = try cursor.next()) {
         if (!std.mem.startsWith(u8, item.key, schema_validation.all_prefix)) break;
         const key = (try schema_validation.Key.parse(item.key)) orelse return error.InvalidCatalogRecord;
-        if (!try ApplyStore.relationWriterEnabledTxn(txn, key.group)) return error.InvalidCatalogRecord;
+        const required = try @import("../schema_validation/retained.zig").verifyRecord(alloc, txn, key.group, key.kind, item.value);
         if (previous_group != key.group) {
+            if (!try ApplyStore.relationWriterEnabledTxn(txn, key.group)) return error.InvalidCatalogRecord;
+            const activation = ApplyStore.requireTopologyActivationWithAllocatorTxn(alloc, txn, key.group, required) catch |err| switch (err) {
+                error.TableTopologyProtocolUpgradeRequired => return error.InvalidCatalogRecord,
+                else => return err,
+            };
+            activated = activation.version;
             try schema_validation.verifyGroup(alloc, txn, key.group, SchemaValidationCheckpoint{ .alloc = alloc, .group = key.group });
             previous_group = key.group;
         }
+        if (activated < required) return error.InvalidCatalogRecord;
     }
     const dependencies = @import("../schema_validation/dependencies.zig");
     row = try cursor.seekAtOrAfter(dependencies.all_prefix);
@@ -79597,6 +79681,11 @@ test "schema validation publication fences new admission but preserves exact rep
     var canonical = try plan_mod.parse(a, prepared.encoded);
     defer canonical.deinit();
     const bytes = try schema_validation.encodeBegin(a, .{ .plan = canonical.value, .preparations = &proofs, .inputs = &.{input} });
+    {
+        var plan_reader = try store.store.beginReadTxn();
+        defer plan_reader.abort();
+        try std.testing.expectEqual(topology_protocol.fenced_schema_validation_version, try @import("../schema_validation/retained.zig").verifyRecord(a, &plan_reader, group, .plan, prepared.encoded));
+    }
     try std.testing.expectEqual(topology_protocol.fenced_schema_validation_version, schema_validation.requiredDecoderVersion(bytes));
     try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = plan.metadata_incarnation });
     var activation: topology_protocol.Activation = .{ .version = topology_protocol.fenced_schema_validation_version - 1, .incarnation = plan.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
@@ -79605,6 +79694,35 @@ test "schema validation publication fences new admission but preserves exact rep
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.schemaValidationPreflightJson(a, group, bytes));
     activation.version = topology_protocol.fenced_schema_validation_version;
     try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, activation, .{}) });
+    // A correctly framed preparation without a plan passes individual row
+    // checks. The staged ledger audit must abort the entire installation,
+    // leaving the same snapshot index available for the corrected cut.
+    {
+        var key_buf: [192]u8 = undefined;
+        const orphan: schema_validation.Key = .{ .group = group, .table = lookup.table, .id = lookup.id, .kind = .preparation, .ordinal = 0 };
+        const key = try orphan.encode(&key_buf);
+        const frame = try schema_validation.PreparationRecord.init(proofs[0]);
+        const bad = blk: {
+            var txn = try store.store.beginWriteTxn();
+            defer txn.abort();
+            try txn.put(key, frame.slice());
+            break :blk try store.buildMetadataSnapshotTxn(a, &txn, group, null);
+        };
+        const good = blk: {
+            var txn = try store.store.beginReadTxn();
+            defer txn.abort();
+            break :blk try store.buildMetadataSnapshotTxn(a, &txn, group, null);
+        };
+        var receiver = try ApplyStore.init(std.testing.allocator, .{ .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/schema-receiver", .{tmp.sub_path}) });
+        defer receiver.deinit();
+        try std.testing.expectError(error.InvalidMetadataSnapshot, receiver.installMetadataSnapshot(a, group, 99, bad, null));
+        {
+            var read = try receiver.store.beginReadTxn();
+            defer read.abort();
+            try std.testing.expectError(error.NotFound, read.get(key));
+        }
+        try receiver.installMetadataSnapshot(a, group, 99, good, null);
+    }
     // An expired registration must reject preflight but allow a committed
     // proposal to advance the log without reserving the table or plan.
     try std.testing.expectError(error.CatalogGenerationChanged, store.schemaValidationPreflightJson(a, group, bytes));
