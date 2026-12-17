@@ -10205,20 +10205,24 @@ pub const DB = struct {
         // Never wait for a foreground writer while holding consensus progress.
         if (!self.core.tryLockApplyShared()) return error.RaftApplyWriterUnavailable;
         defer self.core.unlockApplyShared();
-        return switch (try orderedApplyDisposition(
-            try readOrderedApplyReceipt(self.alloc, self.core.store),
-            identity,
-        )) {
-            .apply => false,
-            .already_applied => true,
-        };
+        return apply_receipts.visibility.alreadyApplied(self.core.store, self.statementBinding(), identity);
+    }
+
+    /// Only the ordered apply owner may supply an idle close. No read or
+    /// local clock observation can advance the replicated floor.
+    pub fn applyOrderedTimelineClose(self: *DB, identity: OrderedApplyReceipt, owner: apply_receipts.visibility.Owner, through: @import("../statement_timeline.zig").Time) !void {
+        lockApply(self);
+        defer self.core.unlockApply();
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const markers = (try metadata.prepareAt(self.core.store, identity, .{ .close = .{ .owner = owner, .through = through } }, self.statementBinding())) orelse return;
+        try self.core.store.putBatch(markers, &.{});
     }
 
     pub fn recordOrderedApplyReceipt(self: *DB, identity: OrderedApplyReceipt) !void {
         lockApply(self);
         defer self.core.unlockApply();
         var metadata: apply_receipts.visibility.MetadataReceipt = .{};
-        const markers = (try metadata.prepare(self.core.store, identity)) orelse return;
+        const markers = (try metadata.prepareAt(self.core.store, identity, .metadata, self.statementBinding())) orelse return;
         try self.core.store.putBatch(markers, &.{});
     }
 
@@ -26864,16 +26868,12 @@ pub const DB = struct {
 
     // Local sequences can repeat after replacement. A token from another
     // physical history is never a reason to wait for sequence catch-up.
+    fn statementBinding(self: *const DB) apply_receipts.visibility.Binding {
+        return .{ .root = self.root_incarnation, .namespace = self.core.identity_namespace };
+    }
+
     fn statementDomain(self: *const DB) ?[16]u8 {
-        const root = self.durableRootIncarnation() catch return null;
-        var input: [16]u8 = undefined;
-        std.mem.writeInt(u128, &input, root, .big);
-        var hash = std.crypto.hash.Blake3.init(.{});
-        hash.update("antfly/local-statement-root/v1");
-        hash.update(&input);
-        var digest: [32]u8 = undefined;
-        hash.final(&digest);
-        return digest[0..16].*;
+        return apply_receipts.visibility.rootDomain(self.root_incarnation);
     }
 
     fn validateStatementDomain(self: *const DB, req: types.SearchRequest) !void {
@@ -39564,7 +39564,7 @@ pub const DB = struct {
         lockApply(self);
         defer self.core.unlockApply();
         var metadata: apply_receipts.visibility.MetadataReceipt = .{};
-        const markers = (try metadata.prepare(self.core.store, identity)) orelse return;
+        const markers = (try metadata.prepareAt(self.core.store, identity, .metadata, self.statementBinding())) orelse return;
         self.core.markTransactionParticipantResolvedExtraBatch(
             txn_id,
             participant,
@@ -39580,7 +39580,7 @@ pub const DB = struct {
         lockApply(self);
         defer self.core.unlockApply();
         var metadata: apply_receipts.visibility.MetadataReceipt = .{};
-        const markers = (try metadata.prepare(self.core.store, identity)) orelse return;
+        const markers = (try metadata.prepareAt(self.core.store, identity, .metadata, self.statementBinding())) orelse return;
         self.core.markTransactionParticipantsResolvedExtraBatch(
             txn_id,
             participants,
@@ -39623,7 +39623,7 @@ pub const DB = struct {
         lockApply(self);
         defer self.core.unlockApply();
         var metadata: apply_receipts.visibility.MetadataReceipt = .{};
-        const markers = (try metadata.prepare(self.core.store, identity)) orelse return false;
+        const markers = (try metadata.prepareAt(self.core.store, identity, .metadata, self.statementBinding())) orelse return false;
         return try self.core.cleanupTransactionMetadataIfEligibleExtraBatch(
             txn_id,
             cutoff_timestamp,
@@ -61810,17 +61810,7 @@ pub const DB = struct {
         /// Scope local replay positions to their physical owner. This is
         /// stable on reopen, unlike the live publication lease.
         pub fn sequenceDomain(statement: *const @This()) ?[16]u8 {
-            const db = statement.reader.db;
-            const root = db.statementDomain() orelse return null;
-            var namespace: [24]u8 = undefined;
-            doc_identity.encodeNamespace(&namespace, db.core.identity_namespace);
-            var hash = std.crypto.hash.Blake3.init(.{});
-            hash.update("antfly.statement.owner.v1");
-            hash.update(&root);
-            hash.update(&namespace);
-            var digest: [32]u8 = undefined;
-            hash.final(&digest);
-            return digest[0..16].*;
+            return statement.reader.db.statementBinding().domain();
         }
 
         pub fn visibilityWindow(statement: *@This()) !?@import("../statement_timeline.zig").Window {
@@ -182306,77 +182296,147 @@ test "storage.db snapshot admission orders row changes with closes without movin
     const a = std.testing.allocator;
     var directory = try TestDirectory.init("timeline-rows");
     defer directory.cleanup();
-    var db = try DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
-    defer db.close();
     const vis = apply_receipts.visibility;
     const tl = @import("../statement_timeline.zig");
-    const owner = vis.Owner{ .lineage = @splat(1), .incarnation = @splat(2) };
-    const Harness = struct {
-        fn entry(index: u64) vis.Entry {
-            return .{ .owner = owner, .term = 3, .index = index, .predecessor = index - 1 };
-        }
-        fn assignment(index: u64, instant: u64) vis.AssignmentAt {
-            return .{ .entry = entry(index), .assignment = .{ .dependency = tl.Time.tick(1), .proposed = tl.Time.tick(instant), .physical = 1 } };
-        }
-        fn advance(target: *DB, index: u64, command: vis.Command) !void {
-            lockApply(target);
-            defer target.core.unlockApply();
-            var w = try target.core.store.beginWriteTxn();
-            errdefer w.abort();
-            _ = try apply_receipts.stageVisibility(&w, entry(index), command);
-            try w.commit();
-        }
-    };
-    const rows = [_]types.BatchWrite{.{ .key = "visible", .value = "1" }};
-    try Harness.advance(&db, 1, .{ .baseline = tl.Time.tick(1) });
-    try db.applyTimelineRows(&rows, &.{}, Harness.assignment(2, 2), false);
+    var owner: vis.Owner = undefined;
     {
-        var root = try db.core.store.beginReadTxn();
-        defer root.abort();
-        const progress = try vis.Progress.load(&root, owner);
-        try std.testing.expectEqual(tl.Time.tick(2), progress.idleClose(0).?);
-        try Harness.advance(&db, 3, .{ .close = progress.idleClose(3).? });
-    }
-    const k = try internal_keys.documentKeyAlloc(a, "visible");
-    defer a.free(k);
-    var old = try db.core.store.beginReadTxn();
-    defer old.abort();
-    var old_span: [1]tl.Interval = undefined;
-    const view = try vis.primary(&old, owner, &old_span);
-    const fresh = try vis.Progress.load(&old, owner);
-    try std.testing.expect(fresh.idleClose(3) == null);
-    try std.testing.expectEqual(try tl.Time.tick(3).next(), (try fresh.propose(0, tl.Time.tick(0))).proposed);
-    try std.testing.expectEqual(try tl.Time.tick(7).next(), (try fresh.propose(1, tl.Time.tick(7))).proposed);
-    const window = (try vis.pinnedWindow(&old, owner.incarnation)).?;
-    try std.testing.expectEqual(view.history[0], (try window.interval(owner.incarnation)).?);
-    try std.testing.expectEqual(tl.Time.tick(2), view.history[0].since);
-    try std.testing.expectEqualStrings("1", try old.get(k));
-    try std.testing.expectError(error.StaleTimelineAssignment, db.applyTimelineRows(&.{}, &.{"visible"}, Harness.assignment(4, 3), false));
-    try std.testing.expect(!try db.orderedMutationAlreadyApplied(.{ .term = 3, .index = 4 }));
-    var update = Harness.assignment(4, 4);
-    update.assignment = try fresh.propose(4, tl.Time.tick(1));
-    try db.applyTimelineRows(&.{.{ .key = "visible", .value = "2" }}, &.{}, update, false);
-    {
-        var pending = try db.core.store.beginReadTxn();
-        defer pending.abort();
+        var db = try DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+        defer db.close();
+        owner = .{ .lineage = @splat(1), .incarnation = db.statementBinding().domain().? };
+        const Harness = struct {
+            fn entry(bound: vis.Owner, index: u64) vis.Entry {
+                return .{ .owner = bound, .term = 3, .index = index, .predecessor = index - 1 };
+            }
+            fn assignment(bound: vis.Owner, index: u64, instant: u64) vis.AssignmentAt {
+                return .{ .entry = entry(bound, index), .assignment = .{ .dependency = tl.Time.tick(1), .proposed = tl.Time.tick(instant), .physical = 1 } };
+            }
+            fn advance(target: *DB, bound: vis.Owner, index: u64, command: vis.Command) !void {
+                lockApply(target);
+                defer target.core.unlockApply();
+                var w = try target.core.store.beginWriteTxn();
+                errdefer w.abort();
+                _ = try apply_receipts.stageVisibility(&w, entry(bound, index), command);
+                try w.commit();
+            }
+        };
+        const rows = [_]types.BatchWrite{.{ .key = "visible", .value = "1" }};
+        try Harness.advance(&db, owner, 1, .{ .baseline = tl.Time.tick(1) });
+        try db.applyTimelineRows(&rows, &.{}, Harness.assignment(owner, 2, 2), false);
+        {
+            var root = try db.core.store.beginReadTxn();
+            defer root.abort();
+            const progress = try vis.Progress.load(&root, owner);
+            try std.testing.expectEqual(tl.Time.tick(2), progress.idleClose(0).?);
+            try db.applyOrderedTimelineClose(.{ .term = 3, .index = 3 }, owner, progress.idleClose(3).?);
+        }
+        const k = try internal_keys.documentKeyAlloc(a, "visible");
+        defer a.free(k);
+        var old = try db.core.store.beginReadTxn();
+        defer old.abort();
+        var old_span: [1]tl.Interval = undefined;
+        const view = try vis.primary(&old, owner, &old_span);
+        const fresh = try vis.Progress.load(&old, owner);
+        try std.testing.expect(fresh.idleClose(3) == null);
+        try std.testing.expectEqual(try tl.Time.tick(3).next(), (try fresh.propose(0, tl.Time.tick(0))).proposed);
+        try std.testing.expectEqual(try tl.Time.tick(7).next(), (try fresh.propose(1, tl.Time.tick(7))).proposed);
+        const window = (try vis.pinnedWindow(&old, owner.incarnation)).?;
+        try std.testing.expectEqual(view.history[0], (try window.interval(owner.incarnation)).?);
+        try std.testing.expectEqual(tl.Time.tick(2), view.history[0].since);
+        try std.testing.expectEqualStrings("1", try old.get(k));
+        try std.testing.expectError(error.StaleTimelineAssignment, db.applyTimelineRows(&.{}, &.{"visible"}, Harness.assignment(owner, 4, 3), false));
+        try std.testing.expect(!try db.orderedMutationAlreadyApplied(.{ .term = 3, .index = 4 }));
+        var update = Harness.assignment(owner, 4, 4);
+        update.assignment = try fresh.propose(4, tl.Time.tick(1));
+        try db.applyTimelineRows(&.{.{ .key = "visible", .value = "2" }}, &.{}, update, false);
+        {
+            var pending = try db.core.store.beginReadTxn();
+            defer pending.abort();
+            var span: [1]tl.Interval = undefined;
+            try std.testing.expectEqual(0, (try vis.primary(&pending, owner, &span)).history.len);
+            const unclosed = (try vis.pinnedWindow(&pending, owner.incarnation)).?;
+            try std.testing.expect(try unclosed.interval(owner.incarnation) == null);
+            try std.testing.expectEqualStrings("2", try pending.get(k));
+        }
+        try db.applyTimelineRows(&.{}, &.{"visible"}, Harness.assignment(owner, 5, 5), false);
+        try db.recordOrderedApplyReceipt(.{ .term = 3, .index = 6 });
+        try db.applyTimelineRows(&rows, &.{}, update, false);
+        update.entry.owner.incarnation = @splat(7);
+        try std.testing.expectError(error.IncompatibleTimeline, db.applyTimelineRows(&rows, &.{}, update, false));
+        try db.applyOrderedTimelineClose(.{ .term = 3, .index = 7 }, owner, tl.Time.tick(9));
+        try std.testing.expectEqualStrings("1", try old.get(k));
+        var current = try db.core.store.beginReadTxn();
+        defer current.abort();
         var span: [1]tl.Interval = undefined;
-        try std.testing.expectEqual(0, (try vis.primary(&pending, owner, &span)).history.len);
-        const unclosed = (try vis.pinnedWindow(&pending, owner.incarnation)).?;
-        try std.testing.expect(try unclosed.interval(owner.incarnation) == null);
-        try std.testing.expectEqualStrings("2", try pending.get(k));
+        try std.testing.expectEqual(tl.Time.tick(5), (try vis.primary(&current, owner, &span)).history[0].since);
+        try std.testing.expectError(error.NotFound, current.get(k));
+
+        // Ordinary Raft dispatch has no pre-assigned logical time. Derive it
+        // at apply from replicated inputs. A duplicate cannot move the floor.
+        const insert = types.BatchRequest{ .timestamp_ns = 1, .writes = &rows };
+        for (0..2) |_| try db.applyOrderedCommittedMutation(insert, .{ .term = 4, .index = 11 }, false);
+        var after = try db.core.store.beginReadTxn();
+        defer after.abort();
+        const first = try tl.Time.tick(9).next();
+        const progress_after = try vis.Progress.load(&after, owner);
+        try std.testing.expectEqual(first, progress_after.last);
+        try std.testing.expectEqual(first, progress_after.closed);
+        try std.testing.expectEqualStrings("1", try after.get(k));
+        try std.testing.expectError(error.NotFound, current.get(k));
+        try db.applyOrderedCommittedMutation(.{ .timestamp_ns = 18, .deletes = &.{"visible"} }, .{ .term = 4, .index = 12 }, false);
+        var deleted = try db.core.store.beginReadTxn();
+        defer deleted.abort();
+        const final = try vis.Progress.load(&deleted, owner);
+        try std.testing.expectEqual(tl.Time.tick(18), final.closed);
+        try std.testing.expectEqual(@as(u64, 12), final.position.index);
+        try std.testing.expectError(error.NotFound, deleted.get(k));
+        try std.testing.expectEqualStrings("1", try after.get(k));
+
+        // Transform expansion must preserve the replicated clock exactly.
+        const large = (1 << 53) + 123;
+        try db.applyOrderedCommittedMutation(.{ .timestamp_ns = large, .writes = &.{.{ .key = "counter", .value = "{\"count\":1}" }} }, .{ .term = 4, .index = 13 }, false);
+        const inc = types.BatchRequest{ .timestamp_ns = large, .transforms = &.{.{ .key = "counter", .operations = &.{.{ .op = .inc, .path = "count", .value_json = "1" }} }} };
+        for (0..2) |_| try db.applyOrderedCommittedMutation(inc, .{ .term = 4, .index = 14 }, false);
+        {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            const counter = try internal_keys.documentKeyAlloc(a, "counter");
+            defer a.free(counter);
+            try std.testing.expectEqualStrings("{\"count\":2}", try read.get(counter));
+            try std.testing.expectEqual(try tl.Time.tick(large).next(), (try vis.Progress.load(&read, owner)).last);
+        }
+        const next = types.OrderedApplyReceipt{ .term = 5, .index = 19 };
+        var wrong = owner;
+        wrong.incarnation[0] ^= 1;
+        try std.testing.expectError(error.IncompatibleTimeline, db.applyOrderedTimelineClose(next, wrong, tl.Time.tick(20)));
+        try std.testing.expectError(error.MissingTimelineClock, db.applyOrderedCommittedMutation(.{ .writes = &rows }, next, false));
+        try std.testing.expect(!try db.orderedMutationAlreadyApplied(next));
+        for (0..2) |_| try db.applyOrderedTimelineClose(next, owner, tl.Time.tick(20));
+        {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            const recovered = try vis.Progress.load(&read, owner);
+            try std.testing.expectEqual(try tl.Time.tick(large).next(), recovered.closed);
+            try std.testing.expectEqual(next, recovered.position);
+        }
     }
-    try db.applyTimelineRows(&.{}, &.{"visible"}, Harness.assignment(5, 5), false);
-    try db.recordOrderedApplyReceipt(.{ .term = 3, .index = 6 });
-    try db.applyTimelineRows(&rows, &.{}, update, false);
-    update.entry.owner.incarnation = @splat(7);
-    try std.testing.expectError(error.IncompatibleTimeline, db.applyTimelineRows(&rows, &.{}, update, false));
-    try Harness.advance(&db, 7, .{ .close = tl.Time.tick(9) });
-    try std.testing.expectEqualStrings("1", try old.get(k));
-    var current = try db.core.store.beginReadTxn();
-    defer current.abort();
-    var span: [1]tl.Interval = undefined;
-    try std.testing.expectEqual(tl.Time.tick(5), (try vis.primary(&current, owner, &span)).history[0].since);
-    try std.testing.expectError(error.NotFound, current.get(k));
+    // No retained reader, election state or cached cut survives this open.
+    var db = try DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+
+    const committed = types.OrderedApplyReceipt{ .term = 5, .index = 19 };
+    try std.testing.expect(try db.orderedMutationAlreadyApplied(committed));
+    try db.applyOrderedTimelineClose(committed, owner, tl.Time.tick(20));
+    {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        const recovered = try vis.Progress.load(&read, owner);
+        try std.testing.expectEqual(try tl.Time.tick((1 << 53) + 123).next(), recovered.closed);
+        try std.testing.expectEqual(committed, recovered.position);
+    }
+    var buf: [ordered_apply_receipt_value_len]u8 = undefined;
+    const drift = orderedApplyReceiptWrite(.{ .term = 5, .index = 20 }, &buf);
+    try db.core.store.putBatch(&.{drift}, &.{});
+    try std.testing.expectError(error.InvalidTimelinePosition, db.orderedMutationAlreadyApplied(.{ .term = 5, .index = 19 }));
 }
 
 test "privacy ordered apply preflight defers contended readers and preserves replay receipts" {

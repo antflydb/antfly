@@ -70,6 +70,22 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
 
 ## Commit-time visibility checkpoint
 
+- [x] **Ordinary ordered apply.** Exercise the actual ordered batch
+  entry point on a migrated root. Require gaps in log positions,
+  a regressing proposal clock, an increment replayed exactly once,
+  an overtaken idle close, rejection of damaged receipts and recovery
+  after closing and reopening storage. The original v0.3.x regression
+  reported `InvalidTimelinePosition` after the receipt advanced alone.
+  With the ordered apply change on bases `700e3f59fe` and `66f0c590cd`,
+  `zig build statement-admission-test -Dstrip=true -j1` passed 13 on
+  main and 12 on v0.3.x without skips or leaks. This tests storage
+  recovery on a seeded baseline. It does not exercise Raft election.
+- [ ] **Live activation.** Negotiate the command version and common
+  dependency field across voters. Exercise idle leader rotation,
+  replicated decision delivery and restoration with an unresolved
+  participant. Reject unsupported writer paths before proposal. Prove
+  no query-driven metadata writes on a new coordinator.
+
 - [x] Ordered single-range row changes and deletes persist their logical
   assignment with the receipt. A write below a close leaves both unchanged.
   An older read retains its row after update and delete. Verified with
