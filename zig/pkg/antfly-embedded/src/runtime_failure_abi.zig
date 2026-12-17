@@ -881,6 +881,7 @@ pub const Status = enum(u32) {
     commit_requirement_too_large = 921,
     commit_requirement_failed = 922,
     replay_document_not_visible = 923,
+    lite_retirement_backlog_exceeded = 1156,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

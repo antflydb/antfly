@@ -1323,6 +1323,10 @@ fn consumeTestStartFailure() bool {
 
 fn isRecoverableMergeAdmissionError(err: anyerror) bool {
     return switch (err) {
+        error.FileBusy,
+        error.WouldBlock,
+        error.WriterLocked,
+        error.LiteRetirementBacklogExceeded,
         error.ResourceBudgetExceeded,
         error.PersistentDescriptorAdmissionExhausted,
         => true,
