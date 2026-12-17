@@ -323,6 +323,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         resources.dense_posting_row_deltas = false;
         resources.dense_trim_row_delta = false;
         resources.dense_trim_row_wal = false;
+        resources.dense_ingest_row_repack = layout == .rows and platform.env.getenvBool("ANTFLY_EXPERIMENT_INGEST_ROW_REPACK");
         var dir = try Directory.init("checkpoint-layout");
         defer dir.cleanup();
         var source = Source{ .items = items[0..0], .first_id = 1 };
@@ -386,6 +387,13 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                 for (0..count) |q| {
                     const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(&idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5, k);
                     try std.testing.expectEqualSlices(u64, &reference[round][q], &hits);
+                }
+            }
+            if (layout == .rows and platform.env.getenvBool("ANTFLY_BENCH_DRAIN_ROWS")) {
+                try Driver.drain(&idx, rows);
+                for (0..count) |q| {
+                    const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(&idx)), data.queries[q * data.dims ..][0..data.dims], rows, 0.5, k);
+                    try std.testing.expectEqualSlices(u64, &reference[4][q], &hits);
                 }
             }
             close_start = now();

@@ -4125,8 +4125,18 @@ const NativePostingRowDebtPlan = struct {
     entries: [64]NativePostingRowDebt = undefined,
     len: usize = 0,
 
+    ingest: bool = false,
+    deferred_append: bool = false,
+
     fn consider(self: *@This(), debt: NativePostingRowDebt, at_ns: u64) void {
         if (debt.deadline() > at_ns) return;
+        // A WAL checkpoint can durably publish appended blocks without
+        // copying the base for each changed leaf. Keep tombstone, byte,
+        // fragmentation and age limits. Idle work uses the tighter policy.
+        if (self.ingest and debt.stats.physical_rows == debt.stats.rows and debt.ingestDeadline() > at_ns) {
+            self.deferred_append = true;
+            return;
+        }
         for (self.entries[0..self.len]) |entry| if (entry.stats.identity.leaf == debt.stats.identity.leaf) return;
         var position: usize = 0;
         while (position < self.len) : (position += 1) {
@@ -4756,8 +4766,8 @@ const ExperimentalPostingReadGeneration = struct {
         return result;
     }
 
-    fn rowDebtPlan(self: *@This(), at_ns: u64) NativePostingRowDebtPlan {
-        var result = NativePostingRowDebtPlan{};
+    fn rowDebtPlan(self: *@This(), at_ns: u64, ingest: bool) NativePostingRowDebtPlan {
+        var result = NativePostingRowDebtPlan{ .ingest = ingest };
         var current: ?*@This() = self;
         while (current) |generation| : (current = generation.parent) {
             var ids = generation.row_debts.keyIterator();
@@ -5585,6 +5595,8 @@ const ExperimentalPostingCheckpointBuildResult = struct {
     encoded_patch_bytes: u64 = 0,
     source_value_count: u64 = 0,
     trimmed_row_bytes: u64 = 0,
+    deferred_append_repack: bool = false,
+    repacked_leaves: usize = 0,
     scan_build: ExperimentalPostingScanBuildStats = .{},
 };
 
@@ -5686,6 +5698,7 @@ const ExperimentalPostingCheckpointBuild = struct {
     // a successful publication. That consumes a delta slot, resets backoff,
     // and can force a full rewrite without repairing a single scan.
     scan_only: bool = false,
+    ingest_repack: bool = false,
     wal_generation: u64,
     staging_store: posting_segment_store_mod.Store,
     resource_manager: ?*resource_manager_mod.ResourceManager,
@@ -5953,7 +5966,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.projection_source,
             &writer,
             self.kind == .compact_deltas,
-            if (self.scan_only) null else .{ .generation = self.segment_generation },
+            if (self.scan_only) null else .{ .generation = self.segment_generation, .ingest = self.ingest_repack },
         );
         self.delta_append_ns = elapsedSince(append_start);
         // Report completed scan work even when no rows can be published.
@@ -10903,6 +10916,8 @@ pub const HBCIndex = struct {
             .covered_source_sequence = source_sequence,
             .flattened_wal_bytes = source_wal_bytes,
             .scan_only = scan_only,
+            .ingest_repack = kind == .delta and (trigger == .wal or trigger == .row_ingest) and
+                self.resource_manager != null and self.resource_manager.?.dense_ingest_row_repack,
             .wal_generation = posting_store.wal_generation,
             .staging_store = staging_store,
             .resource_manager = self.resource_manager,
@@ -11096,7 +11111,7 @@ pub const HBCIndex = struct {
         // installed prefix independently of any rebased WAL tail. An
         // unstaged publication has unknown coverage, not zero manifests.
         const staged_root = if (build.staged_readers) |readers| experimentalPostingRootState(readers) else null;
-        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{}", .{
+        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{}", .{
             build.segment_generation,
             build.covered_source_sequence,
             result.segment_len,
@@ -11107,6 +11122,8 @@ pub const HBCIndex = struct {
             result.patched_value_bytes,
             result.encoded_patch_bytes,
             result.trimmed_row_bytes,
+            @intFromBool(result.deferred_append_repack),
+            result.repacked_leaves,
             if (staged_root) |r| r.row_manifests.count() else null,
             if (staged_root) |r| r.row_debts.count() else null,
             build.flattened_wal_bytes,
@@ -13438,7 +13455,7 @@ pub const HBCIndex = struct {
         projection_source: ?vectorindex_hbc_runtime.NativeProjectionBuildSource,
         writer: anytype,
         compact_deltas: bool,
-        row_repack: ?struct { generation: u64 },
+        row_repack: ?struct { generation: u64, ingest: bool = false },
     ) !ExperimentalPostingCheckpointBuildResult {
         var scan: PostingCheckpointScan = .{ .manager = foreground_manager, .pacing = pacing };
         const filter_anchors = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CHECKPOINT_ANCHOR_FILTER");
@@ -13470,7 +13487,7 @@ pub const HBCIndex = struct {
             row_values.deinit(alloc);
         }
         const repack_at_ns = nowNs();
-        const row_plan = if (row_repack != null) generation.rowDebtPlan(repack_at_ns) else NativePostingRowDebtPlan{};
+        const row_plan = if (row_repack) |policy| generation.rowDebtPlan(repack_at_ns, policy.ingest) else NativePostingRowDebtPlan{};
         // Bounded, oldest-first per-leaf work; no broad scan of every segment
         // and no global age that makes an unrelated new leaf immediately due.
         for (row_plan.entries[0..row_plan.len]) |debt| {
@@ -13667,6 +13684,8 @@ pub const HBCIndex = struct {
             .encoded_patch_bytes = encoded_patch_bytes,
             .source_value_count = latest.count(),
             .trimmed_row_bytes = trimmed_bytes,
+            .deferred_append_repack = row_plan.deferred_append,
+            .repacked_leaves = repacked_leaves,
             .scan_build = scan_build,
         };
     }
@@ -34681,6 +34700,20 @@ test "native posting row debt is revision scoped oldest first and bounded" {
     const early = NativePostingRowDebt.observe(burst, null, 100);
     try std.testing.expectEqual(@as(u64, 0), early.deadline());
     try std.testing.expectEqual(100 + (posting_rows.Policy{}).max_age_ns, early.ingestDeadline());
+    var idle_plan = NativePostingRowDebtPlan{};
+    var active_plan = NativePostingRowDebtPlan{ .ingest = true };
+    idle_plan.consider(early, 101);
+    active_plan.consider(early, 101);
+    try std.testing.expectEqual(1, idle_plan.len);
+    try std.testing.expectEqual(0, active_plan.len);
+    try std.testing.expect(active_plan.deferred_append);
+    active_plan.consider(early, early.ingestDeadline());
+    try std.testing.expectEqual(1, active_plan.len);
+    var removed = burst;
+    removed.physical_rows = 125;
+    removed.identity.leaf += 1;
+    active_plan.consider(NativePostingRowDebt.observe(removed, null, 100), 101);
+    try std.testing.expectEqual(2, active_plan.len);
     // Simulate ten source commits/s with an idle worker scheduled in each
     // gap. The legacy idle rule would request 900 small checkpoints. An
     // overdue stream should still get an opportunity every 30 seconds.
@@ -34755,6 +34788,10 @@ test "native posting row debt is revision scoped oldest first and bounded" {
         }
         const debt = NativePostingRowDebt.observe(critical, null, 100);
         try std.testing.expect(debt.urgent());
+        var pressure_plan = NativePostingRowDebtPlan{ .ingest = true };
+        pressure_plan.consider(debt, 101);
+        try std.testing.expectEqual(1, pressure_plan.len);
+        try std.testing.expect(!pressure_plan.deferred_append);
         try std.testing.expect(!busy.deferSoftChunks(.ingest, quiet, debt.urgent(), 1, managedPostingMaxDeltaSegments));
     }
     const old = NativePostingRowDebt.observe(stats, null, 100);
@@ -39852,10 +39889,44 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
     const fixture = @import("segmented_hbc_bench.zig");
     const Layout = enum { full, delta, rows };
     const F = struct {
+        // Allow the real age threshold to pass once, then charge the
+        // actual idle policy, including any chain-limit full rewrite.
+        pub fn drain(idx: *HBCIndex, through: usize) !void {
+            const age = (posting_rows.Policy{}).max_age_ns;
+            try idx.runtimeIo().sleep(std.Io.Duration.fromNanoseconds(age), .awake);
+            const start = nowNs();
+            var written: u64 = 0;
+            var turns: usize = 0;
+            while (true) {
+                const current = idx.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoGeneration;
+                const pending = current.rowDebtPlan(nowNs(), false).len;
+                current.release();
+                if (pending == 0) break;
+                if (turns >= managedPostingMaxDeltaSegments + 1) return error.UnboundedIdleDebt;
+                if (!try idx.requestExperimentalPostingCheckpointForIdle()) return error.StalledIdleDebt;
+                const build = idx.experimental_posting_checkpoint_build orelse return error.BuildNotStarted;
+                build.awaitCompletion();
+                if (build.build_error) |err| return err;
+                const result = build.result orelse return error.MissingCheckpoint;
+                if (build.covered_source_sequence != through or build.flattened_wal_bytes != 0 or
+                    result.deferred_append_repack) return error.WrongCheckpointBoundary;
+                const kind = build.kind;
+                if (!try idx.publishReadyExperimentalPostingCheckpointForRecovery()) return error.CheckpointNotPublished;
+                written += result.segment_len;
+                turns += 1;
+                std.debug.print("checkpoint_idle_turn kind={s} planned={} written={}\n", .{ @tagName(kind), pending, result.segment_len });
+            }
+            const frontier = idx.postingFrontier() orelse return error.NoFrontier;
+            if (frontier.durable < through or frontier.applied != through or frontier.searchable != through or frontier.consolidated != through)
+                return error.IncompleteCheckpoint;
+            std.debug.print("checkpoint_idle turns={} written={} work_ns={} remaining_due=0\n", .{ turns, written, elapsedSince(start) });
+        }
+
         pub fn publish(idx: *HBCIndex, layout: Layout, through: usize) !fixture.CheckpointCost {
             const kind: ExperimentalPostingCheckpointKind = if (layout == .full) .full else .delta;
             const started = nowNs();
-            if (!try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, kind)) return error.BuildNotStarted;
+            const trigger: HBCIndex.CheckpointTrigger = if (layout == .rows) .wal else .explicit;
+            if (!try idx.startPostingCheckpointFor(&idx.experimental_posting_write_store.?, kind, trigger)) return error.BuildNotStarted;
             const build = idx.experimental_posting_checkpoint_build.?;
             build.awaitCompletion();
             if (build.build_error) |err| return err;
@@ -39872,6 +39943,26 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             if (frontier.applied != through or frontier.durable < through or frontier.consolidated != through) return error.IncompleteCheckpoint;
             const gen = idx.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoGeneration;
             defer gen.release();
+            // Account for the actual published file, outside the timed path.
+            // The key directory exposes lengths without loading cold payloads.
+            const segments = gen.root.?.segments;
+            const last = &segments[segments.len - 1];
+            var keys = last.keys();
+            var bytes: [256]u64 = @splat(0);
+            var entries: [256]usize = @splat(0);
+            var overhead: u64 = result.segment_len;
+            while (try keys.next()) |key| {
+                const tag = @backingInt(key.kind);
+                entries[tag] += 1;
+                bytes[tag] += key.payload_len;
+                overhead = std.math.sub(u64, overhead, key.payload_len) catch return error.BadSegmentAccounting;
+            }
+            for (entries, 0..) |count, tag| {
+                if (count == 0) continue;
+                const record: vectorindex_posting_segment.EntryKind = @fromBackingInt(@intCast(tag));
+                std.debug.print("checkpoint_component layout={s} through={} kind={s} entries={} bytes={}\n", .{ @tagName(layout), through, @tagName(record), count, bytes[tag] });
+            }
+            std.debug.print("checkpoint_component layout={s} through={} kind=framing entries=1 bytes={} deferred_append_repack={} repacked_leaves={}\n", .{ @tagName(layout), through, overhead, @intFromBool(result.deferred_append_repack), result.repacked_leaves });
             const patches = result.patch_stats;
             std.debug.print("checkpoint_layout layout={s} through={} broad={} wal={} written={} build_ns={} publish_ns={} readers_ns={} append_ns={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} scan_ns={} manifests={} patch_attempts={} patch_hits={} patches={} patch_savings={}\n", .{
                 @tagName(layout),       through,                     broad,             wal,                          result.segment_len,               prepared - started, installed - prepared, readers,            append,

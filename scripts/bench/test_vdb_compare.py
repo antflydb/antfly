@@ -31,6 +31,7 @@ from vdb_compare import (
     read,
     source_progress,
     tail_window,
+    validation_metrics,
 )
 from vdb_scale import (
     checkpoint_summary,
@@ -504,6 +505,64 @@ class CompareTests(unittest.TestCase):
                 )
                 self.assertAlmostEqual(
                     report["percent_vs_shipping"]["guest_write_bytes_per_row"], -10
+                )
+
+    def test_charge_post_convergence_io_before_cgroup_restart(self):
+        def sample(written):
+            return dict(
+                devices={"1:0": {"wbytes": written}}, peak=512, disk_free=1000 - written
+            )
+
+        self.assertEqual(validation_metrics({}, "1:0", 2), {})
+        receipt = dict(
+            baseline=sample(100),
+            before_restart=sample(300),
+            after_validation=sample(400),
+            validation_s=7,
+            document_s=1,
+            recovered_ready_s=3,
+            recovered_query_s=4,
+        )
+        m = validation_metrics(receipt, "1:0", 2)
+        self.assertEqual(m["validation_io"]["wbytes"], 100)
+        self.assertEqual(m["write_bytes_per_row_through_validation"], 150)
+        with self.assertRaises(ValueError):
+            validation_metrics(dict(receipt, recovered_query_s=2), "1:0", 2)
+        with self.assertRaises(ValueError):
+            validation_metrics(dict(receipt, after_validation=sample(50)), "1:0", 2)
+        del receipt["validation_s"]
+        with self.assertRaises(ValueError):
+            validation_metrics(receipt, "1:0", 2)
+
+    def test_repack_regression_can_hide_behind_faster_parent(self):
+        trials = {arm: fixture(arm) for arm in ("shipping", "row_wal", "row_repack")}
+        trials["row_wal"][1].update(rows_per_s=120, checkpoint_bytes_per_row=80)
+        trials["row_repack"][1].update(rows_per_s=110, checkpoint_bytes_per_row=60)
+        report = compare(trials, policy="row_repack")["arms"]["row_repack"]
+        self.assertAlmostEqual(report["percent_vs_shipping"]["rows_per_s"], 10)
+        self.assertAlmostEqual(report["percent_vs_row_wal"]["rows_per_s"], -100 / 12)
+        self.assertEqual(report["percent_vs_row_wal"]["checkpoint_bytes_per_row"], -25)
+        self.assertIn("rows_per_s", report["review_vs_row_wal"])
+        self.assertIn("review_vs_row_wal", report["review"])
+
+    def test_repack_policy_requires_published_deferral(self):
+        self.assertEqual(
+            arm_args("row_repack"),
+            arm_args("row_wal") + ["-e", "ANTFLY_EXPERIMENT_INGEST_ROW_REPACK=1"],
+        )
+        trials = {arm: fixture(arm) for arm in ("shipping", "row_wal", "row_repack")}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            for kind, flag in (("full", 1), ("delta", 0), ("delta", 1)):
+                path.write_text(
+                    f"dense posting checkpoint published kind={kind} row_manifests=8 "
+                    f"deferred_append_repack={flag} repacked_leaves=2\n"
+                )
+                trials["row_repack"][1]["checkpoint_work"] = checkpoint_work(path)
+                arm = compare(trials, policy="row_repack")["arms"]["row_repack"]
+                self.assertEqual(
+                    "no_append_repack_deferred" in arm["review"],
+                    (kind, flag) != ("delta", 1),
                 )
 
     def test_row_wal_policy_requires_a_real_saving(self):
