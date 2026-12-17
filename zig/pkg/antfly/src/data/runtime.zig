@@ -18,6 +18,7 @@ const server_coordinated_ttl = @import("../storage/server_coordinated_ttl.zig");
 const hot_standby_protocol = @import("../replication/hot_standby/mod.zig");
 const hot_standby_publisher_adapter = @import("../storage/hot_standby/db_commit.zig");
 const std = @import("std");
+const session_directory = @import("../storage/session_directory.zig");
 const snapshot_retention = @import("../replication/snapshot_retention.zig");
 const store_report_update = @import("../metadata/store_report_update.zig");
 const store_report_baseline = @import("../metadata/store_report_baseline.zig");
@@ -14395,7 +14396,7 @@ pub const DataServer = struct {
         {
             if (self.write_source.replica_root_dir.len == 0) return error.InvalidApiServerConfig;
             if (self.owned_session_store_path == null)
-                self.owned_session_store_path = try std.fmt.allocPrint(self.alloc, "{s}/api-transaction-sessions", .{self.write_source.replica_root_dir});
+                self.owned_session_store_path = try std.fs.path.join(self.alloc, &.{ self.write_source.replica_root_dir, session_directory.directory });
             api_server_cfg.session_store_path = self.owned_session_store_path;
             api_server_cfg.session_store_path_only = true;
             api_server_cfg.session_store_scope = .node_local;
@@ -51024,6 +51025,11 @@ pub fn runFromIterator(
 
     // Both session layouts persist SQL intents, including row values. Bind
     // them to this physical root before either API path opens its backend.
+    const sessions_path = try std.fs.path.join(alloc, &.{ resolved.replica_root_dir, session_directory.directory });
+    defer alloc.free(sessions_path);
+    var session_guard = try @import("antfly_local_sources").storage_db_generation_lifecycle.beginProcessExclusiveWithIo(sessions_path, setup_io.io());
+    defer session_guard.deinit();
+    try session_guard.reconcilePublished();
     const SessionMount = @import("antfly_local_sources").common_directory_key_mount.Mount;
     const session_mount: ?*SessionMount = mount: {
         const settings = @import("../quepaxa/replica_wal.zig");
@@ -51032,12 +51038,10 @@ pub fn runFromIterator(
         if (raft_ring != null and quepaxa_ring != null) return error.InvalidConfiguration;
         const ring = raft_ring orelse quepaxa_ring orelse break :mount null;
         const root = try @import("antfly_local_sources").storage_db_root_identity.loadOrCreate(alloc, setup_io.io(), resolved.replica_root_dir);
-        var scope: [16]u8 = undefined;
-        std.mem.writeInt(u128, &scope, root.incarnation, .little);
-        var owner: [80]u8 = undefined;
+        const binding = session_directory.owner(root.incarnation);
         break :mount try SessionMount.init(alloc, .{
             .keyring_path = ring,
-            .owner = try std.fmt.bufPrint(&owner, "antfly/data-sessions/v1/{x}", .{&scope}),
+            .owner = &binding,
         });
     };
     defer if (session_mount) |mount| mount.deinit();
@@ -51049,16 +51053,11 @@ pub fn runFromIterator(
     const trusted_pgwire = trusted_principal_secret != null and trusted_principal_issuer != null and
         if (pgwire_config) |pgwire| pgwire.enabled else false;
     const session_config = if (trusted_pgwire) loaded_config.?.transaction_sessions else null;
-    const session_root = if (trusted_pgwire)
-        try std.fmt.allocPrint(alloc, "{s}/api-transaction-sessions", .{resolved.replica_root_dir})
-    else
-        null;
-    defer if (session_root) |path| alloc.free(path);
     var session_backend: ?antfly.lsm_backend.BackendHandle =
-        if (session_root) |path| try antfly.lsm_backend.BackendHandle.open(alloc, path, .{ .directory_key = session_key }) else null;
+        if (trusted_pgwire) try antfly.lsm_backend.BackendHandle.open(alloc, sessions_path, .{ .directory_key = session_key }) else null;
     defer if (session_backend) |*backend| backend.close();
     var session_store = if (session_backend) |*backend|
-        try backend.backend.runtimeStore(alloc, .{ .name = "system/api-transaction-sessions" })
+        try backend.backend.runtimeStore(alloc, .{ .name = session_directory.trusted_namespace })
     else
         null;
     defer if (session_store) |*store| store.deinit();

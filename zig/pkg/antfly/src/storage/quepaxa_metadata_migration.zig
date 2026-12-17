@@ -17,6 +17,7 @@
 const std = @import("std");
 const local = @import("antfly_local_sources");
 const lsm = local.storage_lsm_backend;
+const enrollment = @import("directory_enrollment.zig");
 const lifecycle = local.storage_db_generation_lifecycle;
 const fs = @import("antfly_runtime_fs").fs_paths;
 const roots = @import("../replication/replica_root.zig");
@@ -104,8 +105,8 @@ fn migrateVoter(comptime voters: usize, a: std.mem.Allocator, io: std.Io, reques
     var metadata_ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = request.metadata_keyring };
     const wal_key: lsm.DirectoryKey = .{ .io = io, .provider = wal_ring.provider(), .owner = journal_owner };
     const projection_key: lsm.DirectoryKey = .{ .io = io, .provider = metadata_ring.provider(), .owner = metadata_owner };
-    const wal_protected = try hasEnvelope(io, journal);
-    const projection_protected = try hasEnvelope(io, projection);
+    const wal_protected = try enrollment.hasEnvelope(io, journal);
+    const projection_protected = try enrollment.hasEnvelope(io, projection);
     const last = try verifyJournal(Log, a, journal, config, if (wal_protected) .{
         .owner = journal_owner,
         .keyring_path = request.wal_keyring,
@@ -130,8 +131,8 @@ fn migrateVoter(comptime voters: usize, a: std.mem.Allocator, io: std.Io, reques
         try file.sync(io);
         try fs.syncDirectoryHandlePortable(io, genesis.dir);
     }
-    if (!wal_protected) try enroll(a, io, journal, &wal_transition, wal_key);
-    if (!projection_protected) try enroll(a, io, projection, &projection_transition, projection_key);
+    if (!wal_protected) try enrollment.enroll(a, io, journal, &wal_transition, wal_key, &.{null});
+    if (!projection_protected) try enrollment.enroll(a, io, projection, &projection_transition, projection_key, &.{null});
     if (try verifyJournal(Log, a, journal, config, .{
         .owner = journal_owner,
         .keyring_path = request.wal_keyring,
@@ -152,67 +153,10 @@ fn migrateVoter(comptime voters: usize, a: std.mem.Allocator, io: std.Io, reques
     };
 }
 
-fn hasEnvelope(io: std.Io, path: []const u8) !bool {
-    const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
-    defer dir.close(io);
-    const stat = dir.statFile(io, "directory.key", .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return err,
-    };
-    if (stat.kind != .file) return error.InvalidNativeCheckpoint;
-    return true;
-}
-
 fn verifyJournal(comptime Log: type, a: std.mem.Allocator, path: [:0]const u8, config: Log.Config, keys: ?local.storage_wal.DirectoryKeyringOptions) !u64 {
     var wal = try Wal.open(path.ptr, .{ .backend = .lsm, .read_only = true, .directory_keyring = keys });
     defer wal.close();
     var log = try Log.recover(a, &wal, config);
     defer log.deinit();
     return wal.lastLsn();
-}
-
-fn enroll(a: std.mem.Allocator, io: std.Io, path: []const u8, transition: *lifecycle.ExclusiveTransition, key: lsm.DirectoryKey) !void {
-    var stage = try transition.beginStaging();
-    defer stage.deinit();
-    {
-        var source = try lsm.Backend.open(a, path, .{ .backend = .{ .create_if_missing = false } });
-        defer source.close();
-        var pin = try source.pinNativeCheckpoint();
-        defer pin.deinit();
-        const dir = try std.Io.Dir.cwd().openDir(io, stage.path(), .{ .iterate = true, .follow_symlinks = false });
-        defer dir.close(io);
-        try local.storage_db_native_backup.enrollPinnedPrimary(a, io, &pin, dir, key, .none);
-        // The authenticated checkpoint admits initialization of the empty
-        // protected WAL. Recover both logical views before exchanging roots.
-        var target = try lsm.Backend.open(a, stage.path(), .{ .directory_key = key });
-        defer target.close();
-        try verifyRecords(a, &source, &target);
-    }
-    if (try stage.publish() != .durable) return error.DurabilityOutcomeUnknown;
-    try transition.reconcilePublished();
-}
-
-fn verifyRecords(a: std.mem.Allocator, source: *lsm.Backend, target: *lsm.Backend) !void {
-    var source_store = try source.runtimeStore(a, .{});
-    defer source_store.deinit();
-    var target_store = try target.runtimeStore(a, .{});
-    defer target_store.deinit();
-    var source_txn = try source_store.beginRead();
-    defer source_txn.abort();
-    var target_txn = try target_store.beginRead();
-    defer target_txn.abort();
-    var left = try source_txn.openCursor();
-    defer left.close();
-    var right = try target_txn.openCursor();
-    defer right.close();
-    var from = try left.first();
-    var to = try right.first();
-    while (from) |record| {
-        const candidate = to orelse return error.MetadataMigrationStateChanged;
-        if (!std.mem.eql(u8, record.key, candidate.key) or !std.mem.eql(u8, record.value, candidate.value))
-            return error.MetadataMigrationStateChanged;
-        from = try left.next();
-        to = try right.next();
-    }
-    if (to != null) return error.MetadataMigrationStateChanged;
 }

@@ -396,6 +396,14 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         std.debug.print("Verified the directory primary wrapping key. Retained backups keep their original wrapping keys.\n", .{});
         return;
     }
+    if (std.mem.eql(u8, kind, "encrypt-session-store")) {
+        const replica = iterator.next() orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        if (iterator.next() != null) return error.InvalidArguments;
+        const json = try @import("../storage/session_directory.zig").encrypt(init.gpa, init.io, replica, keyring);
+        defer init.gpa.free(json);
+        return printVerification(init.io, json);
+    }
     if (std.mem.eql(u8, kind, "migrate-quepaxa-metadata")) {
         const metadata_migration = @import("../storage/quepaxa_metadata_migration.zig");
         const path = iterator.next() orelse return error.InvalidArguments;
@@ -790,6 +798,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage export-encrypted-directory <directory> <backup.afe> <archive-keyring> [--source-keyring <owner-id> <keyring>]\n", .{});
     std.debug.print("Usage: antfly storage restore-encrypted-directory <backup.afe> <new-directory> <archive-keyring> <owner-id> <directory-keyring> [--protected-authority <config.json> < signing-secret]\n", .{});
     std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring> [--table-id N]\n", .{});
+    std.debug.print("Usage: antfly storage encrypt-session-store <stopped-data-replica-root> <primary-keyring>\n", .{});
     std.debug.print("Usage: antfly storage migrate-quepaxa-metadata <voter-directory> <catalog|agent> <node-id> <group-id> <incarnation> <comma-separated-voters> <wal-keyring> <metadata-keyring>\n", .{});
     std.debug.print("Usage: antfly storage recover-vector-block <damaged.afvb> <vector-blocks-dir> <source-vectors-dir> <new-output-file>\n", .{});
     std.debug.print("Usage: antfly storage verify-lake-cache-key <absolute-cache-root> <absolute-current-keyring>\n", .{});

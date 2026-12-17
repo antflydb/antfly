@@ -8077,6 +8077,28 @@ replacement. Include it once per voter in rotation and recovery checks.
 Drain or reconcile outstanding transactions before offline migration of
 a plaintext node. Restoring table data alone does not recover sessions.
 
+For an existing distributed session directory, stop the data process,
+retain a recoverable copy of its volume and run
+`antfly storage encrypt-session-store <data-replica-root> <primary-keyring>`.
+Pass the parent containing `root_identity.checkpoint` and the session
+directory. The command derives the owner from that checkpoint, pins the
+plaintext generation, compares the default and trusted session namespaces
+with an encrypted staged copy, publishes it and reports the verified key
+dependency. Retrying against an encrypted store verifies the current
+envelope without rotating it. Restart with that primary keyring after
+migrating the other plaintext stores it covers. This command only handles
+distributed sessions. It does not migrate standalone databases or erase
+old plaintext volumes, snapshots or backups.
+
+On disposable encrypted APFS, the packaged CLI migrated ordinary and
+trusted session stores on three Raft voters each. The checks required
+live-process refusal, wrong-key rejection, stable envelopes on retry
+and a SQL write and read after restart. The same build migrated three
+QuePaxa catalog voters and three agent voters with rolling writes,
+retries and cold quorum recovery. These fixtures start with plaintext
+from the current build. They do not establish released-version upgrade
+compatibility or preservation of in-flight transactions.
+
 The local three-voter QuePaxa document and relational rotation drills
 rewrapped all nine primary-keyring stores, rejected the previous wrapping
 key and checked each voter's session store ID after table replacement.
@@ -11018,9 +11040,18 @@ Kubernetes v1.37.0. The drill checked the binary digest against the build
 and verified the restored file and document after the replacement
 archive key was removed from the cluster.
 
-The data drill now requires 18 directory checks across three voters,
-including one session store per voter. The 15-store measurements below
-predate session encryption and do not qualify the expanded inventory.
+The six-volume kind drill passed with the stripped Linux arm64 Debug
+binary from `03f450d092` (SHA-256
+`9dfb7c70c826db030a9a96bec8b9099828776f6de85181234764b229910ecfab`).
+It rotated 18 data stores, including one session store per voter, and
+six catalog stores. The drill checked all 24 distinct store identities
+and compared the envelope hashes from authenticated rotation receipts
+with the files on cold reopen and again on six replacement volumes.
+All three data voters reopened in isolation. After quorum recovery and
+a further write after volume restore, every voter read all nine rows.
+Hosted IAM, KMS and snapshot retention require separate qualification.
+
+The older 15-store measurements below predate session encryption.
 
 The first six-volume run timed out on table creation. The data and volume
 drills now wait for a linearizable catalog snapshot with live status reports

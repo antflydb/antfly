@@ -36,6 +36,8 @@ from test_backup_restore import (
     _assert_table_protection,
     _enroll_store_root_once,
     _retained_row_markers,
+    _session_directory,
+    _verify_directory_key,
     _wait_for_constraints_enforced,
 )
 from test_standalone_trusted_principal import _token
@@ -178,6 +180,90 @@ def _withhold_collection_signer(root):
     finally:
         assert not key.exists()
         saved.rename(key)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("trusted", [False, True], ids=["ordinary", "trusted"])
+def test_offline_session_encryption(monkeypatch, trusted):
+    from encrypted_volumes import encrypted_image
+
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    psql = os.environ.get("ANTFLY_TEST_PSQL_BIN") or shutil.which("psql")
+    if not psql:
+        pytest.skip("requires psql")
+    if trusted:
+        monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_SECRET", os.urandom(32).hex())
+        monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_ISSUER", "session-upgrade")
+    with encrypted_image("session-upgrade") as work:
+        monkeypatch.setenv("TMPDIR", str(work))
+        monkeypatch.setenv(
+            "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", harness.AUTH_BOOTSTRAP_PASSWORD
+        )
+        server = PgwireBackupCluster(binary, {}, backend="raft", root_parent=work)
+        try:
+            ring = server.root / "primary.json"
+            wrong = server.root / "wrong.json"
+            _write_spool_keyring(ring, "sessions")
+            _write_spool_keyring(wrong, "sessions")
+            sql, eventually = _journal_client(server, psql, server.pgwire_ports[0])
+            result = sql("BEGIN", "SELECT 1", "ROLLBACK")
+            assert result.returncode == 0, result.stderr
+
+            def encrypt(root, keyring):
+                return subprocess.run(
+                    [binary, "storage", "encrypt-session-store", root, keyring],
+                    capture_output=True,
+                    timeout=30,
+                )
+
+            def migrate():
+                ids = set()
+                for node, volume in zip(
+                    server.data_node_ids, server.data_volumes, strict=True
+                ):
+                    root = volume / f"data-{node}-replicas"
+                    identity = (root / "root_identity.checkpoint").read_bytes()
+                    path, owner = _session_directory(root, identity)
+                    envelope = path / "directory.key"
+                    assert not envelope.exists()
+                    first = encrypt(root, ring)
+                    assert first.returncode == 0, first.stderr
+                    original = envelope.read_bytes()
+                    receipt = _verify_directory_key(
+                        binary, path, owner, ring, "sessions"
+                    )
+                    assert json.loads(first.stdout) == receipt
+                    assert encrypt(root, wrong).returncode > 0
+                    repeated = encrypt(root, ring)
+                    assert repeated.returncode == 0, repeated.stderr
+                    assert json.loads(repeated.stdout) == receipt
+                    assert envelope.read_bytes() == original
+                    ids.add(receipt["store_id"])
+                assert len(ids) == len(server.data_node_ids)
+
+            live = server.data_volumes[0] / "data-4-replicas"
+            refused = encrypt(live, ring)
+            assert refused.returncode > 0
+            assert b"GenerationTransitionActive" in refused.stderr, refused.stderr
+            server.process_env["ANTFLY_RAFT_PRIMARY_KEYRING"] = str(ring)
+            server.restart_cold_majority(
+                metadata=False, voters=(0, 1, 2), inspect_stopped=migrate
+            )
+
+            # HTTP status can precede pgwire authentication after a cold start.
+            def ready():
+                probe = sql("SELECT 1")
+                return probe.returncode == 0 and probe.stdout.strip() == "1"
+
+            assert wait_until(ready, timeout_s=45), server.debug_logs()
+            eventually("CREATE TABLE session_upgrade (id BIGINT PRIMARY KEY)")
+            eventually("INSERT INTO session_upgrade VALUES (73)")
+            result = sql("SELECT id FROM session_upgrade")
+            assert result.returncode == 0 and result.stdout.strip() == "73", result
+        finally:
+            server.stop()
 
 
 @pytest.mark.e2e_resource("antfly_process")
