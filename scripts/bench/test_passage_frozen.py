@@ -17,9 +17,9 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from passage_frozen import FrozenReads
+from passage_frozen import FrozenReads, fixed_schedule
 from passage_lifecycle import LifecycleProbes
 
 
@@ -95,6 +95,91 @@ class FrozenTest(unittest.TestCase):
                 [0, *range(2, 408)],
             )
 
+    def test_completion_uses_latest_finish_even_if_earlier_slot(self):
+        events = [
+            dict(
+                probe="active",
+                scheduled_s=i / 2,
+                slot=i,
+                match=True,
+                arrival_latency_s=0.2,
+            )
+            for i in range(8)
+        ]
+        events[1]["arrival_latency_s"] = 11.5
+        result = fixed_schedule(events[::-1], 8)
+        self.assertEqual(result["completion_s"], 12)
+        with self.assertRaisesRegex(ValueError, "repeated"):
+            fixed_schedule(events[:-1] + events[:1], 8)
+        events[7]["slot"] = 6
+        with self.assertRaisesRegex(ValueError, "scheduled result"):
+            fixed_schedule(events, 8)
+        events[7] = dict(probe="active_skipped", reason="client_limit", scheduled_s=3.5)
+        self.assertIsNone(fixed_schedule(events, 8)["completion_s"])
+
+    def test_independent_opening_budgets(self):
+        reads = FrozenReads([entry(i) for i in range(408)])
+        for elapsed, single, recovery, passed in (
+            (1, True, False, False),
+            (0.99, True, False, True),
+            (12, False, False, True),
+            (12.01, False, False, False),
+            (15, False, True, True),
+            (15.01, False, True, False),
+            (None, False, True, False),
+        ):
+            with (
+                self.subTest(elapsed=elapsed),
+                patch.object(
+                    reads, "_run", return_value={"completion_s": elapsed}
+                ) as run,
+            ):
+                status = (
+                    Mock(side_effect=[self.frontier(3, 6), self.frontier(4, 6)])
+                    if recovery
+                    else None
+                )
+                result = reads.opening_wave(None, single=single, recovery_status=status)
+                run.assert_called_once_with(None, 1 if single else 8)
+                self.assertEqual(result["passed"], passed)
+
+    @staticmethod
+    def frontier(applied, target):
+        return dict(
+            dense_replay_applied_sequence=applied, dense_replay_target_sequence=target
+        )
+
+    def test_recovery_must_be_observed(self):
+        reads = FrozenReads([entry(i) for i in range(408)])
+        with patch.object(reads, "_run", return_value={"completion_s": 9}) as run:
+            for before in (
+                self.frontier(7, 7),
+                self.frontier(-1, 7),
+                self.frontier(8, 7),
+            ):
+                with self.assertRaises(ValueError):
+                    reads.opening_wave(None, recovery_status=lambda: before)
+                run.assert_not_called()
+            for after in (
+                self.frontier(3, 6),
+                self.frontier(4, 5),
+                self.frontier(2, 7),
+            ):
+                status = Mock(side_effect=[self.frontier(3, 6), after])
+                result = reads.opening_wave(None, recovery_status=status)
+                self.assertTrue(result["latency_passed"])
+                self.assertFalse(result["passed"])
+
+    def test_single_opening_has_no_warmup(self):
+        entries = [entry(i) for i in range(408)]
+        first = Mock(wraps=entries[0][0])
+        entries[0] = (first, *entries[0][1:])
+        with TemporaryDirectory() as td:
+            result = FrozenReads(entries).opening_wave(Path(td) / "one", single=True)
+            first.assert_called_once_with()
+            self.assertEqual(result["successful"], 1)
+            self.assertEqual(result["completion_s"], result["max_s"])
+
     def test_preflight(self):
         with self.assertRaises(ValueError):
             FrozenReads([entry(1)] * 407)
@@ -125,6 +210,17 @@ class FrozenTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid or reused batch"):
             FrozenWrites(post, [first], marker)
 
+        partial = FrozenWrites(
+            lambda body: (200, dict(status="committed", errors=["partial"])),
+            batches(),
+            marker,
+        )
+        self.assertEqual(
+            partial.preflight_absent_ids, tuple(str(i) for i in range(128))
+        )
+        with self.assertRaisesRegex(RuntimeError, "unacknowledged"):
+            partial()
+        self.assertEqual(partial.report["acknowledged_rows"], 0)
         write = FrozenWrites(post, batches(), marker)
         with self.assertRaises(RuntimeError):
             write()

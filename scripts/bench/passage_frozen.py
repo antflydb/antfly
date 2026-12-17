@@ -16,12 +16,49 @@
 """Aggregate-only serving checks for the private retained HTTP trial."""
 
 import json
+import math
 import threading
 import time
 from urllib.error import HTTPError
 
 from passage_lifecycle import LifecycleProbes, serving_window
 from passage_write_stall import summary
+
+
+def fixed_schedule(events, count):
+    """Use scheduled arrival times, independent of completion or log order."""
+    if count not in (1, 8, 408) or len(events) != count:
+        raise ValueError("incomplete serving window")
+    slots = set()
+    for event in events:
+        due = event["scheduled_s"]
+        slot = round(due * 2)
+        if (
+            not math.isclose(due, slot * 0.5, rel_tol=0, abs_tol=1e-8)
+            or not 0 <= slot < count
+            or slot in slots
+        ):
+            raise ValueError("invalid or repeated scheduled arrival")
+        if event["probe"] == "active":
+            elapsed = event["arrival_latency_s"]
+            if (
+                event["slot"] != slot
+                or not math.isfinite(elapsed)
+                or elapsed < 0
+                or type(event["match"]) is not bool
+            ):
+                raise ValueError("invalid scheduled result")
+        elif event["probe"] != "active_skipped" or "match" in event:
+            raise ValueError("invalid scheduled outcome")
+        slots.add(slot)
+    report = serving_window(events)
+    if report["successful"] == count:
+        report["completion_s"] = max(
+            e["scheduled_s"] + e["arrival_latency_s"] for e in events
+        )
+    else:
+        report["completion_s"] = None
+    return report
 
 
 class FrozenReads:
@@ -81,25 +118,71 @@ class FrozenReads:
             return dict(result, failure="request_or_response")
 
     def serving_only(self, path):
-        """One fixed wave, without a preflight that would prime the cold path."""
+        """Retain the full sustained-serving schedule and its original budgets."""
+        return self._run(path, len(self.entries))
+
+    def opening_wave(self, path, *, recovery_status=None, single=False):
+        """Time one independent cold opening. Bracket recovery outside the measured window."""
+
+        def sample():
+            status = recovery_status()
+            values = (
+                status["dense_replay_applied_sequence"],
+                status["dense_replay_target_sequence"],
+            )
+            if (
+                not all(type(n) is int and n >= 0 for n in values)
+                or values[0] > values[1]
+            ):
+                raise ValueError("invalid replacement frontier")
+            return values
+
+        if recovery_status is not None:
+            if single:
+                raise ValueError("no single-query recovery budget")
+            before, target = sample()
+            if before == target:
+                raise ValueError("no replacement backlog at dispatch")
+        report = self._run(path, 1 if single else 8)
+        elapsed = report["completion_s"]
+        budget = 1 if single else 15 if recovery_status is not None else 12
+        report["budget_s"] = budget
+        report["latency_passed"] = elapsed is not None and (
+            elapsed < budget if single else elapsed <= budget
+        )
+        report["passed"] = report["latency_passed"]
+        if recovery_status is not None:
+            after, final_target = sample()
+            report["recovery"] = dict(
+                applied_before=before,
+                target_before=target,
+                applied_after=after,
+                target_after=final_target,
+                advanced=after > before and final_target >= target,
+            )
+            report["passed"] &= report["recovery"]["advanced"]
+        return report
+
+    def _run(self, path, count):
         probes = LifecycleProbes(path, scheduled=True)
 
         def read(due):
             slot = round((due - probes.start) / probes.interval)
             result = self.read(slot)
-            probes.record("active", arrival_latency_s=time.monotonic() - due, **result)
+            probes.record(
+                "active",
+                scheduled_s=due - probes.start,
+                arrival_latency_s=time.monotonic() - due,
+                **result,
+            )
 
         with path.open("x") as probes.file:
             probes.start = time.monotonic()
-            probes.run_schedule(
-                threading.Event(), read, probes.start, count=len(self.entries)
-            )
+            probes.run_schedule(threading.Event(), read, probes.start, count=count)
             elapsed = time.monotonic() - probes.start
         with path.open() as stream:
             events = list(map(json.loads, stream))
-        report = serving_window(events)
-        if report["arrivals"] != len(self.entries):
-            raise RuntimeError("incomplete serving window")
+        report = fixed_schedule(events, count)
         report.update(
             elapsed_s=elapsed,
             successful_per_s=report["successful"] / elapsed,
@@ -127,6 +210,8 @@ class FrozenWrites:
                 vec = doc["_embeddings"]["vec"]
                 if len(vec) != 768 or not all(type(x) in (int, float) for x in vec):
                     raise ValueError("invalid vector")
+            if not self.payloads:
+                self.preflight_absent_ids = tuple(batch)
             seen.update(batch)
             self.payloads.append(
                 json.dumps(
@@ -157,7 +242,11 @@ class FrozenWrites:
             for payload in self.payloads:
                 sent = time.monotonic()
                 status, reply = self.post(payload)
-                if status != 200 or reply.get("status") != "committed":
+                if (
+                    status != 200
+                    or reply.get("status") != "committed"
+                    or reply.get("errors")
+                ):
                     raise RuntimeError("unacknowledged batch")
                 times.append((time.monotonic() - sent) * 1000)
         finally:
