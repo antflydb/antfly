@@ -11169,6 +11169,13 @@ a full scan. A pinned GCS recovery requires both the retained stream
 and restored file descriptors. The temporary destination is deleted
 after verification. Its key does not become a retained backup dependency.
 
+When managed S3 and GCS recovery receipts share the same checks file
+digest, they must agree on the probe count and the managed and ordinary
+table lists. Table order and archive version can differ. A conflict
+leaves the affected scopes unverified and withholds the fleet dependency
+manifest. This comparison checks the consistency of the receipts. Each
+drill must still run the pinned probes against its own restored data.
+
 Physical generation and ordinary-state reports identify wrappers by both
 role and path. Match the WAL owner and both apply-directory owners to
 the independent inventory. Match each snapshot's four descriptors to

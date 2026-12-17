@@ -1859,7 +1859,7 @@ def match_s3_restore(pin, audit, copy, sources, now):
         if pin["probe_count"] < len(tables):
             raise ValueError("missing S3 managed table probes")
         expected.update(tables=tables, ordinary_tables=ordinary)
-    archive, retained, lite = match_archive_payload(expected, report, copy)
+    _, retained, lite = match_archive_payload(expected, report, copy)
     # Both observations must be complete. Reject different table generations,
     # wrapper identities or cipher requirements even for identical ciphertext.
     require_descriptors(copy)
@@ -1872,18 +1872,18 @@ def match_s3_restore(pin, audit, copy, sources, now):
         raise ValueError("S3 restored archive differs from audited dependencies")
     if lite is not None:
         EnvelopeDependency.read(lite, "aflite", required=True)
-    return archive, lite, report
+    return report
 
 
 def match_s3_archives(entry, audit, scan, sources, result, now):
     def verify(pin, copy):
-        archive, lite, receipt = match_s3_restore(pin, audit, copy, sources, now)
+        receipt = match_s3_restore(pin, audit, copy, sources, now)
         encryption = receipt["object_encryption"]
         if scan.receipts is not None:
             scan.receipts.verified_archive(pin, receipt)
         version = (S3, audit["bucket"], copy["object_key"], copy["version_id"])
         scan.envelope_bindings.append(((*version, "object_encryption"), encryption))
-        scan.envelope_bindings.extend(recovery_bindings(archive, lite))
+        scan.envelope_bindings.extend(recovery_bindings(receipt))
 
     count, errors = reconcile_archive_restores(
         audit["copies"],
@@ -1943,7 +1943,7 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
                 (digest, archive["size_bytes"]),
             )
         )
-        scan.envelope_bindings.extend(recovery_bindings(archive, lite))
+        scan.envelope_bindings.extend(recovery_bindings(receipt))
 
     count, errors = reconcile_archive_restores(
         required,

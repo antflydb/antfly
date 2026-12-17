@@ -260,12 +260,25 @@ def match_archive_payload(pin, report, copy):
     return archive, retained, lite["file_protection"]
 
 
-def recovery_bindings(archive, lite):
+def recovery_bindings(receipt):
     """Bind receipt observations to authenticated bytes across providers."""
+    archive = receipt["archive"]
     digest = archive["sha256"]
     yield from content_bindings(digest, archive)
-    if lite is None:
+    if "managed_restore" in receipt:
+        # The checks file fixes the complete table inventory and probe list,
+        # even when operators reuse it across different archives and providers.
+        managed = receipt["managed_restore"]
+        yield (
+            ("managed_checks", managed["checks_sha256"]),
+            (
+                managed["verified_probe_count"],
+                sorted(table["table"] for table in managed["tables"]),
+                sorted(managed["ordinary_tables"]),
+            ),
+        )
         return
+    lite = receipt["lite_restore"]["file_protection"]
     yield from (
         # Repeated restores may use fresh destination keys and check
         # different canaries. The full scan must count the same rows.

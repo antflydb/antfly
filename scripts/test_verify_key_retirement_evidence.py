@@ -5008,8 +5008,21 @@ def live_gcs_generation(plan, reports, tmp_path, *, size):
     return entry, audit, source
 
 
-def pin_gcs_recovery(tmp_path, entry, audit, source, archive, lite_restore):
+def pin_gcs_recovery(
+    tmp_path, entry, audit, source, archive, lite_restore=None, *, managed=None
+):
     receipt = tmp_path / "gcs-recovery.json"
+    if managed is None:
+        payload = dict(lite_restore=lite_restore)
+        checks = dict(document_sha256=lite_restore["document_sha256"])
+    else:
+        payload = dict(managed_restore=managed)
+        checks = dict(
+            tables=[row["table"] for row in managed["tables"]],
+            ordinary_tables=managed["ordinary_tables"],
+            managed_checks_sha256=managed["checks_sha256"],
+            probe_count=managed["verified_probe_count"],
+        )
     restore = dict(
         audit="gcs-restore",
         status="verified",
@@ -5030,7 +5043,7 @@ def pin_gcs_recovery(tmp_path, entry, audit, source, archive, lite_restore):
         metageneration=source["metageneration"],
         kms_key_name=source["kms_key_name"],
         archive=archive,
-        lite_restore=lite_restore,
+        **payload,
     )
     receipt.write_text(json.dumps(restore))
     entry["archive_recoveries"] = [
@@ -5039,7 +5052,7 @@ def pin_gcs_recovery(tmp_path, entry, audit, source, archive, lite_restore):
             generation=source["generation"],
             archive_size=archive["size_bytes"],
             archive_sha256=archive["sha256"],
-            document_sha256=lite_restore["document_sha256"],
+            **checks,
             report=receipt.name,
             report_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest(),
         )
@@ -5543,12 +5556,7 @@ def s3_recovery_receipt(audit, copy, principal, **recovery):
     )
 
 
-def test_pinned_managed_s3_drill_replaces_summary_for_exact_version(
-    voter_plan, tmp_path
-):
-    plan, reports, _, reconcile = make_rolling_plan(voter_plan, "s3")
-    entry = next(scope for scope in plan["scopes"] if scope["audit"] == evidence.S3)
-    audit = reports["s3"]
+def pinned_managed_s3_receipt(audit, tmp_path):
     role = "arn:aws:sts::111111111111:assumed-role/recovery/"
     audit["recovery_principal"] = role + "inventory"
     copy = audit["copies"][0]
@@ -5573,6 +5581,62 @@ def test_pinned_managed_s3_drill_replaces_summary_for_exact_version(
         probe_count=2,
         report=path.name,
     )
+    report = s3_recovery_receipt(
+        audit,
+        copy,
+        role + "drill",
+        managed_restore=dict(
+            checks_sha256=pin["managed_checks_sha256"],
+            verified_probe_count=2,
+            ordinary_tables=copy["ordinary_tables"],
+            tables=deepcopy(copy["managed_tables"][::-1]),
+        ),
+    )
+
+    return pin, report, path
+
+
+@pytest.mark.parametrize("change", ["count", "managed", "ordinary"])
+def test_managed_checks_bind_same_probes_across_clouds(inventories, tmp_path, change):
+    plan, reports, write, now = inventories
+    entry = next(scope for scope in plan["scopes"] if scope["audit"] == evidence.S3)
+    pin, report, path = pinned_managed_s3_receipt(reports["s3"], tmp_path)
+    path.write_text(json.dumps(report))
+    pin["report_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    entry["archive_recoveries"] = [pin]
+    # The same checks can run against different archives in different orders.
+    archive = dict(report["archive"], sha256="76" * 32)
+    managed = deepcopy(report["managed_restore"])
+    managed["tables"].reverse()
+    gcs = live_gcs_generation(plan, reports, tmp_path, size=archive["size_bytes"])
+
+    def verify():
+        pin_gcs_recovery(tmp_path, *gcs, archive, managed=managed)
+        return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+
+    assert verify()["status"] == evidence.CLEAR
+    if change == "count":
+        managed["verified_probe_count"] += 1
+    elif change == "managed":
+        managed["tables"].pop()
+    else:
+        managed["ordinary_tables"] = []
+    conflict = verify()
+    assert conflict["status"] == evidence.UNVERIFIED
+    assert set(conflict["fleet"]["unverified_scopes"]) == {"gcs", "s3"}
+    assert "dependency_manifest" not in conflict
+    managed["checks_sha256"] = "34" * 32
+    assert verify()["status"] == evidence.CLEAR
+
+
+def test_pinned_managed_s3_drill_replaces_summary_for_exact_version(
+    voter_plan, tmp_path
+):
+    plan, reports, _, reconcile = make_rolling_plan(voter_plan, "s3")
+    entry = next(scope for scope in plan["scopes"] if scope["audit"] == evidence.S3)
+    audit = reports["s3"]
+    copy = audit["copies"][0]
+    pin, report, path = pinned_managed_s3_receipt(audit, tmp_path)
     summary = tmp_path / "backup-recovery.json"
     plan.update(
         version=5, backup_recovery=dict(path=summary.name, recovery_identity="operator")
@@ -5611,17 +5675,6 @@ def test_pinned_managed_s3_drill_replaces_summary_for_exact_version(
         in missing["fleet"]["backup_recovery"]["reason"]
     )
     entry["archive_recoveries"] = [pin]
-    report = s3_recovery_receipt(
-        audit,
-        copy,
-        role + "drill",
-        managed_restore=dict(
-            checks_sha256=pin["managed_checks_sha256"],
-            verified_probe_count=2,
-            ordinary_tables=copy["ordinary_tables"],
-            tables=deepcopy(copy["managed_tables"][::-1]),
-        ),
-    )
 
     def verify(receipt):
         path.write_text(json.dumps(receipt))
@@ -5647,7 +5700,10 @@ def test_pinned_managed_s3_drill_replaces_summary_for_exact_version(
         ("version", "different"),
         ("bucket_owner", "000000000000"),
         ("recovery_role_id", "wrong"),
-        ("recovery_principal", role.replace("/recovery/", "/writer/") + "drill"),
+        (
+            "recovery_principal",
+            report["recovery_principal"].replace("/recovery/", "/writer/"),
+        ),
         ("started_at", "2000-01-01T00:00:00Z"),
         ("verified_recovery_bytes", True),
         ("object_key_arn", "other"),
