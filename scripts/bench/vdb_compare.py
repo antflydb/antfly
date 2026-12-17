@@ -29,6 +29,7 @@ from vdb_scale import (
     MATCHED_LIMITS,
     POLICY_FLAGS,
     PROTECTED_ARMS,
+    REFILL_ARMS,
     SCAN_ARMS,
     SCAN_FIELDS,
     TIMED_SCAN_FIELDS,
@@ -1522,8 +1523,7 @@ def scan_comparison(receipts, device):
         policies == SCAN_ARMS
         or (
             len(policies) == 2
-            and policies[1] in PROTECTED_ARMS
-            and PROTECTED_ARMS[policies[1]] == policies[0]
+            and (PROTECTED_ARMS | REFILL_ARMS).get(policies[1]) == policies[0]
         ),
         "unmatched scan policies",
     )
@@ -2456,7 +2456,7 @@ if __name__ == "__main__":
     mode.add_argument(
         "--scan-interference",
         action="store_true",
-        help="Compare profiled shipping, rotation and timed_rotation waves in order",
+        help="Compare three ordered scan policies or a matched protection or refill pair",
     )
     mode.add_argument(
         "--partial-ingestion",
@@ -2470,7 +2470,9 @@ if __name__ == "__main__":
         parser.error("--require-matched requires lifecycle trials")
     if args.scan_interference:
         if len(args.trials) not in (2, 3):
-            parser.error("expected three scan policies or a matched protected pair")
+            parser.error(
+                "expected three scan policies or a matched protection or refill pair"
+            )
         print(
             json.dumps(
                 scan_comparison(

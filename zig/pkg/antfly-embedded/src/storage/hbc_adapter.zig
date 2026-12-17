@@ -15811,6 +15811,7 @@ pub const HBCIndex = struct {
             if (quantized_directory) |*directory| {
                 directory.mapped_checksum_reads = true;
                 directory.enableHotLeaves(hotPostingLimit());
+                directory.refill_evicted = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS");
                 if (builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_EXPERIMENT_ORDERED_POSTING_READS", true)) {
                     // Only reserve claims for mappings that support positional reads.
                     // Optional acceleration must never fail generation open.
@@ -21716,7 +21717,11 @@ pub const HBCIndex = struct {
             reused = false;
             var permit = try resource_manager_mod.StorageIo.acquireFor(self.resource_manager, resource_manager_mod.StorageIo.current, self.runtimeIo());
             defer permit.release();
-            break :cold try directory.getSearchAt(handle.entry_index, node_id, &lease);
+            var hint = directory.adviseEvicted(handle.entry_index);
+            errdefer hint.release();
+            const view = try directory.getSearchAt(handle.entry_index, node_id, &lease);
+            lease.refill = hint;
+            break :cold view;
         };
         var view = try self.nativeLeafScanView(raw);
         view.lease = lease;
@@ -23222,7 +23227,7 @@ pub const HBCIndex = struct {
         defer if (selected) |*bits| bits.deinit(self.alloc);
         for (probes) |probe| {
             const handle = probe.native_scan_handle orelse continue;
-            if (handle.directory != @as(*anyopaque, @ptrCast(dir)) or handle.generation != @as(*const anyopaque, generation) or dir.hotSearchReady(handle.entry_index) or !dir.canGroupColdEntry(handle.entry_index)) continue;
+            if (handle.directory != @as(*anyopaque, @ptrCast(dir)) or handle.generation != @as(*const anyopaque, generation) or dir.hotSearchReady(handle.entry_index) or !dir.wantsOrderedRead(handle.entry_index)) continue;
             if (selected == null) selected = std.DynamicBitSetUnmanaged.initEmpty(self.alloc, count) catch return;
             selected.?.set(handle.entry_index);
         }
