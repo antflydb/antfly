@@ -36,15 +36,6 @@ fn codec(comptime kind: ledger.Kind) ?type {
     };
 }
 
-fn requiresHybrid(kind: ledger.Kind, bytes: []const u8) !bool {
-    switch (kind) {
-        inline else => |tag| if (comptime codec(tag) == null) return false,
-    }
-    // publication.Record frames canonical JSON with a header and digest.
-    if (bytes.len < 44) return error.InvalidCatalogRecord;
-    return wire.requiresSchemaValidationMldsa87(bytes[12 .. bytes.len - 32]);
-}
-
 /// Return the minimum decoder for this record. The snapshot and HA
 /// checkpoint paths must enforce the same floor, even for terminal jobs.
 pub fn verifyRecord(a: std.mem.Allocator, reader: anytype, group: u64, kind: ledger.Kind, bytes: []const u8) !u16 {
@@ -59,32 +50,41 @@ pub fn verifyRecord(a: std.mem.Allocator, reader: anytype, group: u64, kind: led
     }
     // verifyGroup separately checks classical signatures, canonical encoding,
     // proof digests and lineage. Never impose a newer floor on legacy records.
-    if (!try requiresHybrid(kind, bytes)) return baseline;
-    switch (kind) {
-        inline else => |tag| {
-            const Record = (comptime codec(tag)) orelse return error.InvalidCatalogRecord;
+    const dual = switch (kind) {
+        inline else => |tag| blk: {
+            const Record = (comptime codec(tag)) orelse return baseline;
             const value = Record.decode(bytes) catch return error.InvalidCatalogRecord;
-            switch (tag) {
+            break :blk switch (tag) {
                 .preparation => try verifyReceipt(a, reader, group, value),
                 .parent => try verifyReceipt(a, reader, group, value.signed),
-                .proof, .proof_history => {
+                .proof, .proof_history => obs: {
                     const observation = if (tag == .proof) value else value.signed;
-                    switch (observation) {
+                    break :obs switch (observation) {
                         inline else => |signed| try verifyReceipt(a, reader, group, signed),
-                    }
+                    };
                 },
                 .root_epoch => switch (value.request.proposal) {
                     inline .audited, .audited_native => |audit| try verifyReceipt(a, reader, group, audit.observation),
                     inline .bootstrap, .native_bootstrap => |certificate| try verifyReceipt(a, reader, group, certificate),
                 },
                 else => unreachable,
-            }
+            };
         },
-    }
-    return hybrid.Policy.schema_validation.version();
+    };
+    return if (dual) hybrid.Policy.schema_validation.version() else baseline;
 }
 
-fn verifyReceipt(a: std.mem.Allocator, reader: anytype, group: u64, receipt: anytype) !void {
+fn verifyReceipt(a: std.mem.Allocator, reader: anytype, group: u64, receipt: anytype) !bool {
+    // A removed countersignature changes the Ed25519 signing input. Check
+    // that choice even when the decoder sees only a classical receipt.
+    receipt.proof.verify(try receipt.evidenceDigest()) catch return error.InvalidCatalogRecord;
+    if (receipt.schema_validation_mldsa87 == null) {
+        if (@hasField(@TypeOf(receipt), "preparation")) {
+            if (receipt.preparation.schema_validation_mldsa87 != null) return error.InvalidCatalogRecord;
+            receipt.preparation.proof.verify(try receipt.preparation.evidenceDigest()) catch return error.InvalidCatalogRecord;
+        }
+        return false;
+    }
     const identity = receipt.proof.identity;
     var buf: [256]u8 = undefined;
     const raw = reader.get(try enrollment.key(&buf, group, identity.store_id, identity.root_incarnation)) catch |err| switch (err) {
@@ -97,4 +97,5 @@ fn verifyReceipt(a: std.mem.Allocator, reader: anytype, group: u64, receipt: any
     };
     const public = try hybrid.retainedVerifier(reader, group, enrolled, true);
     receipt.verifyCountersignature(a, public) catch return error.InvalidCatalogRecord;
+    return true;
 }

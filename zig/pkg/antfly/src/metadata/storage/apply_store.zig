@@ -7127,7 +7127,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
                 try store.applyStoreRootEnrollmentTxn(&txn, group, try std.json.Stringify.valueAlloc(a, try upgrade.toDomain(), .{}));
                 var hybrid = retained;
-                try hybrid.countersign(a, &pq);
+                try hybrid.countersign(root, &pq);
                 var fresh = authority;
                 fresh.witness = .{ .preparation = hybrid };
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, fresh.authorize(&txn, head, permission_owner, .begin));
@@ -7144,7 +7144,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationObservationTxn(&txn, group, binding, signed, null));
                 var observation = signed;
                 switch (observation) {
-                    inline else => |*value| try value.countersign(a, &pq),
+                    inline else => |*value| try value.countersign(root, &pq),
                 }
                 _ = try store.verifySchemaValidationObservationTxn(&txn, group, binding, observation, null);
                 const context: ApplyStore.SchemaValidationContext = .{ .store = store, .group = group };
@@ -7184,6 +7184,9 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 };
                 try Archive.check(a, &txn, group, .preparation, retained, true);
                 try Archive.check(a, &txn, group, .preparation, hybrid, true);
+                var stripped = hybrid;
+                stripped.schema_validation_mldsa87 = null;
+                try Archive.check(a, &txn, group, .preparation, stripped, false);
                 var damaged: Archive.Reader = .{ .base = &txn, .verifier = null };
                 try Archive.check(a, &damaged, group, .preparation, retained, true);
                 try Archive.check(a, &damaged, group, .preparation, hybrid, false);
@@ -7203,7 +7206,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 replacement.proof = try replacement.proof.sign(root, try replacement.evidenceDigest());
                 try Archive.check(a, &txn, group, .preparation, replacement, false);
                 replacement.schema_validation_mldsa87 = null;
-                try replacement.countersign(a, &pq);
+                replacement.proof = try replacement.proof.sign(root, try replacement.evidenceDigest());
+                try replacement.countersign(root, &pq);
                 try Archive.check(a, &txn, group, .preparation, replacement, true);
                 try Archive.check(a, &txn, group, .proof, signed, true);
                 try Archive.check(a, &txn, group, .proof, observation, true);
@@ -7229,7 +7233,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     _ = try store.updateListingStoreTxn(&txn, group, current.store_id, current);
                     try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationSnapshotParentTxn(&txn, group, binding, 17, source, null));
                     var grant = source;
-                    try grant.countersign(a, &pq);
+                    try grant.countersign(root, &pq);
                     try store.verifySchemaValidationSnapshotParentTxn(&txn, group, binding, 17, grant, null);
                     var parent_record: schema_validation.parent.Request = .{ .lookup = .fromHead(head), .ordinal = permission_owner.ordinal, .revision = head.revision, .owner_digest = try schema_validation.parent.ownerDigest(permission_owner, head), .signed = grant };
                     try Archive.check(a, &txn, group, .parent, parent_record, true);
@@ -7248,8 +7252,9 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                         .reported_applied_index = source.value.completed.applied_index,
                     };
                     replacement.schema_validation_mldsa87 = null;
+                    replacement.proof = try replacement.proof.sign(root, try replacement.evidenceDigest());
                     var boot = try @import("../schema_validation/bootstrap.zig").CertifiedPreparation.sign(replacement, source.value.completed, scope, root);
-                    try boot.countersign(a, &pq);
+                    try boot.countersign(root, &pq);
                     try context.verifyBootstrap(&txn, head, permission_owner, boot);
                     var epoch: schema_validation.roots.Epoch = .{
                         .request = .{ .lookup = .fromHead(head), .ordinal = permission_owner.ordinal, .revision = head.revision, .owner_digest = parent_record.owner_digest, .expected_epoch = 0, .lineage = .raft_replay, .proposal = .{ .bootstrap = boot } },
@@ -7260,6 +7265,11 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     boot.preparation.schema_validation_mldsa87 = null;
                     epoch.request.proposal.bootstrap = boot;
                     try Archive.check(a, &txn, group, .root_epoch, epoch, false);
+                    // Stripping the inner signature invalidates the signed
+                    // mode before live enrollment checks. Substitution keeps
+                    // the mode but must fail the detached verification.
+                    try std.testing.expectError(error.InvalidGenerationPublication, context.verifyBootstrap(&txn, head, permission_owner, boot));
+                    boot.preparation.schema_validation_mldsa87 = boot.schema_validation_mldsa87;
                     try std.testing.expectError(error.IndexOwnerReceiptChanged, context.verifyBootstrap(&txn, head, permission_owner, boot));
                 } else {
                     var epoch: schema_validation.roots.Epoch = .{

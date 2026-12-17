@@ -25,8 +25,9 @@ const Digest = [32]u8;
 const signing = local.storage_db_root_signing_identity;
 const detached = @import("../hybrid_proof.zig").detached;
 
-/// Bind detached evidence to the existing physical commitment. Logical
-/// progress, classical receipt bytes and replay identities stay unchanged.
+/// The classical signer commits to the selected mode. Removing detached
+/// evidence must invalidate the remaining signature. Legacy receipts keep
+/// their original digest and logical progress is independent of the mode.
 pub fn ReceiptEvidence(comptime Receipt: type, comptime family: detached.Family) type {
     if (@FieldType(Receipt, "proof") != roots.ProofFor(@field(roots.Family, @tagName(family))))
         @compileError("detached and classical schema families must agree");
@@ -53,12 +54,30 @@ pub fn ReceiptEvidence(comptime Receipt: type, comptime family: detached.Family)
             try writer.endObject();
         }
 
-        pub fn countersign(self: *Receipt, _: std.mem.Allocator, pq: *const signing.PqIdentity) !void {
+        pub fn evidenceDigest(self: Receipt) !Digest {
+            const digest = try self.payloadDigest();
+            if (self.schema_validation_mldsa87 == null) return digest;
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update("antfly/schema-validation/ed25519+ml-dsa-87/v1\x00");
+            hash.update(&digest);
+            var bound: Digest = undefined;
+            hash.final(&bound);
+            return bound;
+        }
+
+        pub fn countersign(self: *Receipt, root: signing.State, pq: *const signing.PqIdentity) !void {
             if (self.schema_validation_mldsa87 != null or pq.root_incarnation != self.proof.identity.root_incarnation)
                 return error.Forbidden;
-            const digest = try self.evidenceDigest();
-            try self.proof.verify(digest);
-            self.schema_validation_mldsa87 = try family.sign(pq, &try self.proof.commitment(digest));
+            try self.proof.verify(try self.evidenceDigest());
+            // Do not expose a partially upgraded bootstrap on signing failure.
+            var candidate = self.*;
+            if (comptime family == .schema_bootstrap)
+                try candidate.preparation.countersign(root, pq);
+            candidate.schema_validation_mldsa87 = @splat(0);
+            const digest = try candidate.evidenceDigest();
+            candidate.proof = try candidate.proof.sign(root, digest);
+            candidate.schema_validation_mldsa87 = try family.sign(pq, &try candidate.proof.commitment(digest));
+            self.* = candidate;
         }
 
         pub fn verifyCountersignature(self: Receipt, _: std.mem.Allocator, public: ?*const signing.PqPublicKey) !void {
@@ -106,7 +125,8 @@ pub const SignedPreparation = struct {
     pub const countersign = Evidence.countersign;
     pub const verifyCountersignature = Evidence.verifyCountersignature;
 
-    pub fn evidenceDigest(self: @This()) !Digest {
+    pub const evidenceDigest = Evidence.evidenceDigest;
+    pub fn payloadDigest(self: @This()) !Digest {
         try self.value.validate();
         if (self.value.replication_pending) return error.ReplicationPublisherUnavailable;
         if (self.completed) |completed| {
@@ -194,7 +214,8 @@ pub const SignedNativeObservation = struct {
         try requireSignable(self.rooted);
         return logicalHeaderDigest(self.rooted.observation.header.?);
     }
-    pub fn evidenceDigest(self: @This()) !Digest {
+    pub const evidenceDigest = Evidence.evidenceDigest;
+    pub fn payloadDigest(self: @This()) !Digest {
         try requireSignable(self.rooted);
         return hashValue("antfly/schema-validation-observed-state/v1", self.rooted.observation);
     }
@@ -321,7 +342,8 @@ pub const SignedRaftObservation = struct {
         try requireSignable(self.rooted);
         return logicalHeaderDigest(self.rooted.observation.header.?);
     }
-    pub fn evidenceDigest(self: @This()) !Digest {
+    pub const evidenceDigest = Evidence.evidenceDigest;
+    pub fn payloadDigest(self: @This()) !Digest {
         try requireSignable(self.rooted);
         if (self.rooted.completed) |completed| return hashValue("antfly/schema-validation-raft-observed-state/v2", .{
             .observation = self.rooted.observation,
@@ -401,7 +423,8 @@ pub const SignedSnapshotParent = struct {
     pub const countersign = Evidence.countersign;
     pub const verifyCountersignature = Evidence.verifyCountersignature;
 
-    pub fn evidenceDigest(self: @This()) !Digest {
+    pub const evidenceDigest = Evidence.evidenceDigest;
+    pub fn payloadDigest(self: @This()) !Digest {
         try self.value.validate();
         return hashValue("antfly/schema-validation-frozen-parent-image/v1", self.value);
     }
@@ -508,17 +531,20 @@ fn expectHybridReceipt(original: anytype) !void {
     try std.testing.expectError(error.Forbidden, original.verifyCountersignature(a, &public));
     var hybrid = original;
     pq.root_incarnation ^= 1;
-    try std.testing.expectError(error.Forbidden, hybrid.countersign(a, &pq));
+    try std.testing.expectError(error.Forbidden, hybrid.countersign(try Fixture.root(), &pq));
     pq.root_incarnation ^= 1;
-    try hybrid.countersign(a, &pq);
-    try std.testing.expectError(error.Forbidden, hybrid.countersign(a, &pq));
+    try hybrid.countersign(try Fixture.root(), &pq);
+    try std.testing.expectError(error.Forbidden, hybrid.countersign(try Fixture.root(), &pq));
     try std.testing.expectError(error.Forbidden, hybrid.verifyCountersignature(a, null));
     const wire = try std.json.Stringify.valueAlloc(a, hybrid, .{});
     try std.testing.expect(std.mem.indexOf(u8, wire, "\"schema_validation_mldsa87\":\"") != null);
     if (@hasDecl(Receipt, "max_wire_bytes")) try std.testing.expect(wire.len <= Receipt.max_wire_bytes);
     const decoded = try std.json.parseFromSliceLeaky(Receipt, a, wire, .{});
     try decoded.verifyCountersignature(a, &public);
-    try std.testing.expectEqualSlices(u8, &try original.evidenceDigest(), &try decoded.evidenceDigest());
+    var stripped = decoded;
+    stripped.schema_validation_mldsa87 = null;
+    try std.testing.expectError(error.InvalidGenerationPublication, stripped.proof.verify(try stripped.evidenceDigest()));
+    try original.proof.verify(try original.evidenceDigest());
     try decoded.proof.verify(try decoded.evidenceDigest());
     var changed = decoded;
     changed.proof.signature[0] ^= 1;

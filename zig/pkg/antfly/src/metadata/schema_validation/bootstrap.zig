@@ -36,25 +36,20 @@ pub const CertifiedPreparation = struct {
     pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
     pub const jsonStringify = Evidence.jsonStringify;
 
-    pub fn countersign(self: *@This(), a: std.mem.Allocator, pq: *const local.storage_db_root_signing_identity.PqIdentity) !void {
-        // Publish the pair only after both signatures succeed.
-        var prepared = self.preparation;
-        try prepared.countersign(a, pq);
-        try Evidence.countersign(self, a, pq);
-        self.preparation = prepared;
-    }
+    pub const countersign = Evidence.countersign;
+    pub const evidenceDigest = Evidence.evidenceDigest;
 
     pub fn verifyCountersignature(self: @This(), a: std.mem.Allocator, public: ?*const local.storage_db_root_signing_identity.PqPublicKey) !void {
         try Evidence.verifyCountersignature(self, a, public);
         try self.preparation.verifyCountersignature(a, public);
     }
 
-    pub fn evidenceDigest(self: @This()) !Digest {
+    pub fn payloadDigest(self: @This()) !Digest {
         try self.preparation.value.validate();
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update("antfly/schema-validation-bootstrap-physical-cut/v1");
         var writer = std.Io.Writer.Hashing(std.crypto.hash.Blake3).initHasher(hash, &.{});
-        // The original bootstrap commitment covers the classical preparation.
+        // Commit to the inner Ed25519 signature, which binds its mode.
         var preparation = self.preparation;
         preparation.schema_validation_mldsa87 = null;
         try std.json.Stringify.value(.{ preparation, self.completed }, .{}, &writer.writer);
