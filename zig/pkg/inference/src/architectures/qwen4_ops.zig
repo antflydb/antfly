@@ -299,8 +299,18 @@ const Step = struct {
         try self.cb.decoderRuntimeSubmitAndWaitFrame();
         const values = try self.cb.toFloat32(tensor, self.allocator);
         errdefer self.allocator.free(values);
-        self.framed = try self.cb.decoderRuntimeBeginFrame();
+        self.framed = try self.beginFrame();
         return values;
+    }
+
+    /// A frame whose projections and norms may take the parallel row
+    /// kernels (several outputs per SIMD group), as plan frames do.
+    fn beginFrame(self: *Step) !bool {
+        if (!try self.cb.decoderRuntimeBeginFrame()) return false;
+        // ANTFLY_QWEN4_OPS_ORDERED_ROWS=1 keeps the one-output kernels.
+        if (!@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_ORDERED_ROWS"))
+            self.cb.decoderRuntimeSetParallelRowKernels(true);
+        return true;
     }
 
     fn weight(self: *Step, layer: ?usize, name: []const u8) !CT {
@@ -799,7 +809,8 @@ const Step = struct {
     }
 
     fn run(self: *Step) !CT {
-        self.framed = self.seq.frames and try self.cb.decoderRuntimeBeginFrame();
+        self.framed = self.seq.frames and try self.beginFrame();
+        defer self.cb.decoderRuntimeSetParallelRowKernels(false);
         errdefer if (self.framed) self.cb.decoderRuntimeCancelFrame() catch {};
         const logits = try self.forward();
         if (self.framed) try self.cb.decoderRuntimeSubmitAndWaitFrame();
