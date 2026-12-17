@@ -423,6 +423,40 @@ def summarize(log, *, payload_only=False):
             "invalid checkpoint policy",
         )
         result["configuration"]["checkpoint_policy"] = policy
+    # The initial publication can resolve chunks before a delta turn.
+    # Only count lookups in measured row windows with a full rewrite.
+    lookups = []
+    active_window = None
+    for kind, r in records:
+        if kind == "window":
+            active_window = int(r["window"]) if r["arm"] == "rows" else None
+        elif kind == "idle":
+            active_window = None
+        elif kind == "row_lookup":
+            require(active_window is not None, "unassigned checkpoint lookup")
+            if (
+                active_window <= len(drains["rows"])
+                and "full" in drains["rows"][active_window - 1]
+            ):
+                lookups.append(r)
+    if lookups:
+        require(
+            result.get("configuration", {})
+            .get("checkpoint_policy", {})
+            .get("row_lookup")
+            == "true",
+            "unrequested checkpoint lookup",
+        )
+        for item in lookups:
+            require(
+                int(item["leaves"]) > 0
+                and int(item["hits"]) >= 0
+                and int(item["base_reads"]) >= 0,
+                "invalid checkpoint lookup",
+            )
+        result["row_lookup"] = {
+            k: sum(int(r[k]) for r in lookups) for k in ("leaves", "hits", "base_reads")
+        }
     if any(kind == "order" for kind, _ in records):
         order_trace = get("order")[0]
         digest = order_trace["sha256"]
@@ -1029,6 +1063,14 @@ def check_orders(a, b):
 
 def check_cycle_coverage(run):
     cycle = run.get("worker_cycle")
+    if (
+        run.get("configuration", {}).get("checkpoint_policy", {}).get("row_lookup")
+        == "true"
+    ):
+        require(
+            run.get("row_lookup", {}).get("hits", 0) > 0,
+            "no verified checkpoint lookup hits",
+        )
     require(cycle is not None, "missing paired worker coverage")
     require(cycle["matched"] == cycle["same_position"], "shifted worker queries")
     require(

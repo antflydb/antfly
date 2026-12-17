@@ -399,6 +399,40 @@ as a contributor to the intermittent result. Individual queries can
 still slow down. These diagnostics change the schedule and do not
 replace the original measurements. Keep the policy experimental.
 
+### Reuse verified row locations during a full checkpoint
+
+Set `ANTFLY_BENCH_CHECKPOINT_ROW_LOOKUP=1` on the focused Zig
+fixture only. During a full rewrite the prototype looks up row chunks
+and quantization origins in the validated map of overlay and delta
+values, then consults only the base segment on a miss. It still checks
+chunk framing and origin identity. A generation pin protects the borrowed
+bytes. The full lifecycle gate requires hits in a measured full-rewrite
+window. Initial publication alone cannot qualify the experiment.
+
+Linux fixture `c2dffa6d0fb6c87b701e06e3fa35e806f691c952df98105045ba679b135afa1d`
+used the experimental switch before it was restricted to test builds.
+The same binary ran with reuse on and off, once in each order and
+traffic pattern. Each trial also ran the PR defaults. Window nine
+resolved 1,244 locations for 241 leaves from the map with no base
+fallbacks. All eight runs preserved ordered rankings and recovered
+549/800 hits. The table compares just the two incremental configurations.
+
+| Final rewrite, including handoff | Existing lookup | Verified map |
+|---|---:|---:|
+| Continuous, defaults first | 32.85 ms | 35.46 ms |
+| Continuous, candidate first | 33.28 ms | 33.19 ms |
+| Intermittent, defaults first | 37.53 ms | 39.64 ms |
+| Intermittent, candidate first | 38.35 ms | 37.98 ms |
+
+Every final drain read 144 KiB in 16 operations and wrote 2,813,952
+bytes. The existing lookup passed all four lifecycle runs. With the map
+enabled, the intermittent candidate-first run failed the window-eight
+steady gate at 2.12 ms versus 1.79 ms for PR defaults. The slow sample
+used 2.12 ms of CPU and recorded zero major faults. This window preceded
+the full rewrite. The data do not establish that the lookup caused the
+regression or that avoiding repeated directory searches improves
+physical locality. Keep the map experiment confined to the fixture.
+
 ### Isolate cold checkpoint reads
 
 Build just the checkpoint test with `zig build install-checkpoint-layout-bench`

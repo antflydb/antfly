@@ -4637,7 +4637,30 @@ const NativePostingRows = struct {
 
 /// A decode-local interner. Its chunks own independent backing leases, never
 /// a generation reference (which would form a cycle through the row cache).
+/// Only valid after collecting *all* overlay and delta keys for a full
+/// checkpoint. Values borrow the captured generation. A present null hides
+/// the base. Row chunks have no patch representation or deferred entries.
+const CheckpointRowLookup = struct {
+    generation: *ExperimentalPostingReadGeneration,
+    latest: *const ExperimentalPostingLatestValues,
+    base: *vectorindex_posting_segment.VerifiedReader,
+    hits: usize = 0,
+    base_reads: usize = 0,
+
+    fn get(self: *@This(), serial: u64) !?[]const u8 {
+        if (self.latest.get(experimentalPostingValueKey(serial, .row_chunk))) |bytes| {
+            self.hits += 1;
+            return bytes;
+        }
+        self.base_reads += 1;
+        return self.base.getValue(serial, .row_chunk);
+    }
+};
+
 const NativePostingRowResolver = struct {
+    // This experiment did not reduce device reads. Keep the resolver
+    // and its extra state out of production searches.
+    checkpoint: if (builtin.is_test) ?*CheckpointRowLookup else void = if (builtin.is_test) null else {},
     mapped: bool = false,
     alloc: Allocator,
     generation: *ExperimentalPostingReadGeneration,
@@ -4646,6 +4669,10 @@ const NativePostingRowResolver = struct {
     origins: std.AutoHashMapUnmanaged(u64, *posting_rows.Origin) = .empty,
     redirects: std.AutoHashMapUnmanaged(u64, posting_rows.Redirect) = .empty,
     resolutions_test: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+
+    fn checkpointLookup(self: *const @This()) ?*CheckpointRowLookup {
+        return if (builtin.is_test) self.checkpoint else null;
+    }
 
     pub fn deinit(self: *NativePostingRowResolver) void {
         var values = self.chunks.valueIterator();
@@ -4662,6 +4689,7 @@ const NativePostingRowResolver = struct {
     // The caller pins every backing until decode returns. Resolve the
     // newest frame just once, before taking its long-lived scoring lease.
     const Frame = union(enum) {
+        checkpoint: []const u8,
         capture: *ExperimentalPostingValueBlob,
         materialized: []const u8,
         segment: struct { owner: posting_segment_store_mod.RetainedSegment, data: []const u8 },
@@ -4669,7 +4697,7 @@ const NativePostingRowResolver = struct {
         fn bytes(self: Frame) []const u8 {
             return switch (self) {
                 .capture => |blob| blob.bytes(),
-                .materialized => |data| data,
+                .checkpoint, .materialized => |data| data,
                 .segment => |mapped| mapped.data,
             };
         }
@@ -4701,6 +4729,10 @@ const NativePostingRowResolver = struct {
     }
 
     fn loadOrigin(self: *@This(), serial: u64) !*posting_rows.Origin {
+        if (self.checkpointLookup()) |lookup| {
+            const bytes = (try lookup.get(serial)) orelse return error.MissingPostingChunk;
+            return posting_rows.Origin.decode(self.alloc, bytes);
+        }
         var resolved = (try self.generation.resolveValueAlloc(self.alloc, serial, .row_chunk)) orelse return error.MissingPostingChunk;
         defer resolved.deinit(self.alloc);
         return posting_rows.Origin.decode(self.alloc, resolved.bytes);
@@ -4711,7 +4743,11 @@ const NativePostingRowResolver = struct {
         const key = experimentalPostingValueKey(serial, .row_chunk);
         if (self.redirects.contains(serial)) return null;
         if (builtin.is_test) self.resolutions_test += 1;
-        const frame: Frame = if (self.capture) |index| blk: {
+        const frame: Frame = if (self.checkpointLookup()) |lookup| blk: {
+            std.debug.assert(self.capture == null and self.generation == lookup.generation);
+            const bytes = (try lookup.get(serial)) orelse return null;
+            break :blk .{ .checkpoint = bytes };
+        } else if (self.capture) |index| blk: {
             if (index.experimental_posting_captured_values.get(key)) |stored|
                 break :blk .{ .capture = stored orelse return null };
             break :blk (try self.generation.rowFrame(serial)) orelse return null;
@@ -4725,6 +4761,7 @@ const NativePostingRowResolver = struct {
             return null;
         }
         const chunk = switch (frame) {
+            .checkpoint => |bytes| try self.openCheckpoint(bytes),
             .capture => |blob| try self.openBlob(blob),
             .materialized => |bytes| try self.openCopy(bytes),
             .segment => |mapped| try self.openSegment(mapped.owner, mapped.data),
@@ -4737,6 +4774,19 @@ const NativePostingRowResolver = struct {
     fn releaseBlob(ptr: *anyopaque) void {
         const blob: *ExperimentalPostingValueBlob = @ptrCast(@alignCast(ptr));
         blob.release();
+    }
+
+    fn openCheckpoint(self: *@This(), bytes: []const u8) !*posting_rows.Chunk {
+        if (@intFromPtr(bytes.ptr) % 8 != 0) return self.openCopy(bytes);
+        const origin = try self.originForChunk(bytes);
+        // Hold the owner, never the temporary lookup. Checkpoint snapshots
+        // are transient and are never installed in the generation's cache.
+        self.generation.retain();
+        errdefer self.generation.release();
+        return posting_rows.Chunk.open(self.alloc, bytes, .{ .leased = .{
+            .ptr = self.generation,
+            .release = ExperimentalPostingReadGeneration.releaseOpaque,
+        } }, origin);
     }
 
     fn openBlob(self: *@This(), blob: *ExperimentalPostingValueBlob) !*posting_rows.Chunk {
@@ -13892,8 +13942,9 @@ pub const HBCIndex = struct {
         manager: ?*resource_manager_mod.ResourceManager,
         pacing: ?*PostingCheckpointPacing,
         reclaimer: ?*ExperimentalPostingSequentialReclaimer,
+        lookup: ?*CheckpointRowLookup,
     ) !void {
-        var resolver = NativePostingRowResolver{ .alloc = alloc, .generation = generation };
+        var resolver = NativePostingRowResolver{ .alloc = alloc, .generation = generation, .checkpoint = if (builtin.is_test) lookup else {} };
         defer resolver.deinit();
         var snapshot = try posting_rows.Snapshot.decode(alloc, encoded, &resolver);
         defer snapshot.deinit();
@@ -14006,6 +14057,8 @@ pub const HBCIndex = struct {
         defer row_chunks.deinit(alloc);
         var row_leaves = std.AutoHashMapUnmanaged(u64, void).empty;
         defer row_leaves.deinit(alloc);
+        var row_lookup = CheckpointRowLookup{ .generation = generation, .latest = &latest, .base = &root.segments[0] };
+        const use_lookup = builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_CHECKPOINT_ROW_LOOKUP");
         const row_cursor = try generation.value(0, .row_chunk);
         const defer_nonroot = row_cursor == null and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES");
         var deferred_count: usize = 0;
@@ -14085,7 +14138,7 @@ pub const HBCIndex = struct {
                     defer quantized_value.deinit(alloc);
                     const quantized = quantized_value.bytes;
                     if (posting_rows.isManifest(quantized)) {
-                        try appendRowCheckpoint(alloc, &output, null, generation, node_id, covered_source_sequence, quantized, &row_chunks, segment_generation, &idle, foreground_manager, pacing, &base_reclaimer);
+                        try appendRowCheckpoint(alloc, &output, null, generation, node_id, covered_source_sequence, quantized, &row_chunks, segment_generation, &idle, foreground_manager, pacing, &base_reclaimer, if (use_lookup) &row_lookup else null);
                         try row_leaves.put(alloc, node_id, {});
                     } else if (node_id == metadata.root_node) {
                         try writer.appendValueAt(sink, node_id, .quantized_checkpoint, covered_source_sequence, quantized);
@@ -14097,6 +14150,8 @@ pub const HBCIndex = struct {
         base_reclaimer.reclaimObserved();
 
         {
+            if (builtin.is_test and use_lookup and row_leaves.count() != 0)
+                std.debug.print("checkpoint_row_lookup generation={} leaves={} hits={} base_reads={}\n", .{ segment_generation, row_leaves.count(), row_lookup.hits, row_lookup.base_reads });
             if (row_leaves.count() != 0) std.log.info("dense posting row checkpoint generation={} sequence={} leaves={} retained_chunks={}", .{ segment_generation, covered_source_sequence, row_leaves.count(), row_chunks.count() });
             try writer.alignForValue(sink, .centroid_directory);
             const block_rows = std.math.clamp((1024 * 1024) / (@as(usize, metadata.dims) * 4 + 16), 1, 1024);
@@ -37958,6 +38013,28 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
                 try std.testing.expectEqual(old_rows.snapshot.runs[0].chunk.checksum, resolved_chunk.checksum);
                 try std.testing.expect(try single.redirect(serial) == null);
                 try std.testing.expectEqual(1, single.resolutions_test);
+                {
+                    var latest = ExperimentalPostingLatestValues.empty;
+                    defer latest.deinit(alloc);
+                    var patches = ExperimentalPostingDeferredPatches.empty;
+                    defer patches.deinit(alloc);
+                    var scan = PostingCheckpointScan{};
+                    try collectExperimentalPostingStreamingCompactionValues(alloc, pinned, &latest, &patches, &scan);
+                    const root = experimentalPostingRootState(pinned).?;
+                    var lookup = CheckpointRowLookup{ .generation = pinned, .latest = &latest, .base = &root.segments[0] };
+                    var indexed = NativePostingRowResolver{ .alloc = alloc, .generation = pinned, .checkpoint = &lookup };
+                    defer indexed.deinit();
+                    const original = (try indexed.get(serial)).?;
+                    try std.testing.expectEqual(resolved_chunk.checksum, original.checksum);
+                    try std.testing.expectEqualSlices(u8, resolved_chunk.bytes, original.bytes);
+                    const reads = lookup.base_reads;
+                    const key = experimentalPostingValueKey(serial, .row_chunk);
+                    try latest.put(alloc, key, resolved_chunk.bytes);
+                    try std.testing.expectEqualSlices(u8, resolved_chunk.bytes, (try lookup.get(serial)).?);
+                    try latest.put(alloc, key, null);
+                    try std.testing.expect(try lookup.get(serial) == null);
+                    try std.testing.expectEqual(reads, lookup.base_reads);
+                }
                 try std.testing.expect(overlay.rowManifestKnown(leaf) == true);
                 // A classic replacement or tombstone hides the inherited
                 // manifest without acquiring a cold I/O permit. An AFRM
