@@ -1225,9 +1225,15 @@ the model:
   of the packed tensor), so a GPU backend loads only the experts a token
   selects; no backend's `mulMatId` takes the packed 3D Q4_K/Q6_K tensors.
 
-Routing and the PLE stream gates read back to the host for now, and on
-Metal the Gated DeltaNet step falls back to the host (the qualified Metal
-kernels group heads and gate with SiLU). `antfly-inference-dev qwen4-ops
+Routing and the PLE stream gates read back to the host for now. The
+Gated DeltaNet step's tiled heads and sigmoid gate come from a generated
+kernel, `lib/tile` `gated_delta_step`: one description renders Metal and
+CUDA, a workgroup per value head with a thread per value column, the conv
+history in registers and the state read from one slot and written to the
+other. It serves every head map and gate (Qwen 3.5's grouped/SiLU keeps
+its qualified kernels unless `ANTFLY_METAL_GATED_DELTA_TILE=1` or
+`ANTFLY_CUDA_GATED_DELTA_TILE=1`), and matches native for tiled and
+grouped heads with a sigmoid gate. `antfly-inference-dev qwen4-ops
 <model dir> <prompt> --backend native|metal` decodes greedily and prints
 the ids and text for comparison with the CUDA session's `chat`.
 

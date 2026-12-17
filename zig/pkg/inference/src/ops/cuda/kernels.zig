@@ -2691,6 +2691,7 @@ pub const KernelModule = struct {
     rms_add_q8_1_2560: driver_mod.CUfunction = null,
     rms_add_scale_q8_1_2560: driver_mod.CUfunction = null,
     rms_q8_1_1536: driver_mod.CUfunction = null,
+    gated_delta_step_d128_k4: driver_mod.CUfunction = null,
     rms_add_q8_1_1536: driver_mod.CUfunction = null,
     rms_add_scale_q8_1_1536: driver_mod.CUfunction = null,
     rms_norm_f32_bf16: driver_mod.CUfunction = null,
@@ -3182,6 +3183,7 @@ pub const KernelModule = struct {
             "rms_channel_source_finish_bf16_values_f32",
         }) |program| if (comptime std.mem.eql(u8, field, program)) return "antfly_" ++ field ++ "_kernel";
         if (std.mem.eql(u8, field, "row_softmax_f32_vec4_block1024")) return "antfly_" ++ field;
+        if (std.mem.eql(u8, field, "gated_delta_step_d128_k4")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "categorical_entropy_bf16_rows_256")) return "antfly_" ++ field;
         if (isRoutedPlaneSymbol(field) or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "linear_f32_tree_k2816") or std.mem.eql(u8, field, "linear_f32_m32n32k32_k2816_n128")) return "antfly_" ++ field;
@@ -6949,6 +6951,35 @@ pub const KernelModule = struct {
             @ptrCast(&scalar_ptr), @ptrCast(&rows_u32),   @ptrCast(&eps_value),
         };
         try launchBlocks(function, ctx, dim / 256, 256, &params);
+    }
+
+    /// One Gated DeltaNet step (lib/tile gated_delta_step), a workgroup of
+    /// 128 threads per value head. Pointers in the kernel's buffer order.
+    pub fn launchGatedDeltaStep(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        pointers: [13]driver_mod.CUdeviceptr,
+        rows: u32,
+        key_heads: u32,
+        value_heads: u32,
+        tiled: bool,
+        sigmoid_gate: bool,
+        eps: f32,
+    ) driver_mod.Error!void {
+        const function = self.gated_delta_step_d128_k4 orelse return error.CudaKernelUnavailable;
+        var ptrs = pointers;
+        var step_params = extern struct { rows: u32, key_heads: u32, value_heads: u32, tiled: u32, sigmoid_gate: u32, eps: f32 }{
+            .rows = rows,
+            .key_heads = key_heads,
+            .value_heads = value_heads,
+            .tiled = @intFromBool(tiled),
+            .sigmoid_gate = @intFromBool(sigmoid_gate),
+            .eps = eps,
+        };
+        var params: [14]?*anyopaque = undefined;
+        for (&ptrs, 0..) |*ptr, i| params[i] = @ptrCast(ptr);
+        params[13] = @ptrCast(&step_params);
+        try launchBlocks(function, ctx, value_heads, 128, &params);
     }
 
     pub fn launchRmsNormF32(

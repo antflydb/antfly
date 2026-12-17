@@ -145,6 +145,45 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *Qwen35LinearS
     return try self.ctFromOwnedMetalTensor(output);
 }
 
+/// `gatedDeltaStep` through the generated step kernel, which reads the
+/// state slots and writes the other two directly.
+fn tileStep(self: *MetalCompute, request: *const ops.GatedDeltaStepRequest, runtime: *anyopaque, conv_in: *MetalTensor, conv_out: *MetalTensor, recurrent_in: *MetalTensor, recurrent_out: *MetalTensor) !?CT {
+    if (conv_in.deviceHandle() == conv_out.deviceHandle() and conv_in.deviceByteOffset() == conv_out.deviceByteOffset()) return error.InvalidTensorShape;
+    if (recurrent_in.deviceHandle() == recurrent_out.deviceHandle() and recurrent_in.deviceByteOffset() == recurrent_out.deviceByteOffset()) return error.InvalidTensorShape;
+    const cb = self.computeBackend();
+    var weights: [4]MetalTensor = undefined;
+    var weight_count: usize = 0;
+    defer for (weights[0..weight_count]) |*weight| weight.deinit();
+    for ([_]CT{ request.conv_weight, request.a_log, request.dt_bias, request.norm_weight }) |input| {
+        weights[weight_count] = try stepSideWeight(self, &cb, input);
+        weight_count += 1;
+    }
+    var inputs: [4]MetalTensor = undefined;
+    var input_count: usize = 0;
+    defer for (inputs[0..input_count]) |*input| input.deinit();
+    for ([_]CT{ request.mixed, request.z, request.beta, request.a }) |input| {
+        inputs[input_count] = try self.ownedDeviceMetalTensorFromCt(input);
+        input_count += 1;
+    }
+    const value_width = request.value_heads * request.value_head_dim;
+    var output = try MetalTensor.deviceAllocateWithAllocator(self.allocator, runtime, request.rows * value_width * 4, .private, &.{ @intCast(request.rows), @intCast(value_width) });
+    errdefer output.deinit();
+    conv_out.invalidateHostMirror();
+    recurrent_out.invalidateHostMirror();
+    const tensors = [_]*const MetalTensor{ &inputs[0], &inputs[1], &inputs[2], &inputs[3], &weights[0], &weights[1], &weights[2], &weights[3], conv_in, conv_out, recurrent_in, recurrent_out, &output };
+    var handles: [13]?*anyopaque = undefined;
+    var offsets: [13]usize = undefined;
+    for (tensors, &handles, &offsets) |tensor, *handle, *offset| {
+        if (!tensor.isDevice() or tensor.dtype != .f32) return error.UnsupportedTensorType;
+        handle.* = tensor.deviceHandle();
+        offset.* = tensor.deviceByteOffset();
+    }
+    const raw = self.provider_impl.raw_decode_runtime orelse return null;
+    const rc = metal_runtime_mod.antfly_metal_decode_runtime_gated_delta_step(raw, &handles, &offsets, @intCast(request.rows), @intCast(request.key_heads), @intCast(request.value_heads), @intFromBool(request.head_map == .tiled), @intFromBool(request.gate == .sigmoid), request.eps);
+    if (rc != 0) return error.GatedDeltaStepMetalFailed;
+    return try self.ctFromOwnedMetalTensor(output);
+}
+
 /// Retained views of a prefilled layer's current conv history and recurrent
 /// matrix: where a planned step's recurrent state is copied from and
 /// written back to.
@@ -181,9 +220,12 @@ fn stepSideWeight(self: *MetalCompute, cb: *const ops.ComputeBackend, input: CT)
 /// starts as a copy of `recurrent_in`.
 pub fn gatedDeltaStepOp(ctx: *anyopaque, request: *const ops.GatedDeltaStepRequest) anyerror!?CT {
     const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-    // The qualified kernels map heads in groups and gate with SiLU.
-    if (request.head_map != .grouped or request.gate != .silu) return null;
-    if (request.key_head_dim != 128 or request.value_head_dim != 128 or request.kernel != 4 or request.eps != 1e-6) return null;
+    // The generated step (lib/tile gated_delta_step) serves every head map
+    // and gate; the qualified core, grouped heads with a SiLU gate.
+    const tile = request.head_map != .grouped or request.gate != .silu or
+        @import("antfly_platform").env.getenvBool("ANTFLY_METAL_GATED_DELTA_TILE");
+    if (request.key_head_dim != 128 or request.value_head_dim != 128 or request.kernel != 4) return null;
+    if (!tile and request.eps != 1e-6) return null;
     if (request.rows == 0 or request.rows > std.math.maxInt(i32) or request.key_heads == 0 or request.key_heads > 64 or
         request.value_heads == 0 or request.value_heads > 64 or request.value_heads % request.key_heads != 0) return null;
     const raw = self.provider_impl.raw_decode_runtime orelse return null;
@@ -204,6 +246,7 @@ pub fn gatedDeltaStepOp(ctx: *anyopaque, request: *const ops.GatedDeltaStepReque
     // The history kernel reads every input column before any CTA writes:
     // an in-place history would race, so the two must differ.
     if (conv_in.deviceHandle() == conv_out.deviceHandle() and conv_in.deviceByteOffset() == conv_out.deviceByteOffset()) return error.InvalidTensorShape;
+    if (tile) return tileStep(self, request, runtime, conv_in, conv_out, recurrent_in, recurrent_state);
     const cb = self.computeBackend();
     var weights: [4]MetalTensor = undefined;
     var weight_count: usize = 0;
@@ -311,6 +354,17 @@ test "LightOnOCR3 shared side weights retain immutable identities and bounded de
 test "Metal gated delta step ping-pongs caller state and matches native" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable() or !metal_runtime_mod.appleSimdgroupDeviceDefault()) return error.SkipZigTest;
+    try checkStepAgainstNative(1, 2, .grouped, .silu);
+}
+
+test "Metal generated gated delta step takes tiled heads and a sigmoid gate" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable() or !metal_runtime_mod.appleSimdgroupDeviceDefault()) return error.SkipZigTest;
+    try checkStepAgainstNative(2, 4, .tiled, .sigmoid);
+    try checkStepAgainstNative(2, 4, .grouped, .sigmoid);
+}
+
+fn checkStepAgainstNative(comptime kh: usize, comptime vh: usize, head_map: ops.GatedDeltaStepRequest.HeadMap, gate: ops.GatedDeltaStepRequest.Gate) !void {
     const allocator = std.testing.allocator;
     var store = testMetalWeightStoreInit(allocator);
     defer store.lazy_weights.deinit(allocator);
@@ -325,8 +379,6 @@ test "Metal gated delta step ping-pongs caller state and matches native" {
     var native = native_mod.NativeCompute.init(allocator, &native_store, null);
     defer native.deinit();
     const host = ops.ComputeBackend{ .ptr = &native, .vtable = &native_mod.vtable_impl };
-    const kh = 1;
-    const vh = 2;
     const dim = 128;
     const kernel = 4;
     const rows = 8;
@@ -400,6 +452,8 @@ test "Metal gated delta step ping-pongs caller state and matches native" {
                 .value_head_dim = dim,
                 .kernel = kernel,
                 .eps = 1e-6,
+                .head_map = head_map,
+                .gate = gate,
             })) orelse return error.TestUnexpectedResult;
             defer backend.free(core);
             const values = try backend.toFloat32(core, allocator);

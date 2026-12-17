@@ -605,8 +605,10 @@ fn gatedDeltaStepWeight(self: *CudaCompute, weight: CT, count: usize) !?buffer_m
 pub fn gatedDeltaStepOp(ctx: *anyopaque, request: *const ops.GatedDeltaStepRequest) anyerror!?CT {
     if (comptime !cuda_enabled) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    // The qualified kernels map heads in groups and gate with SiLU.
-    if (request.head_map != .grouped or request.gate != .silu) return null;
+    // The generated step (lib/tile gated_delta_step) serves every head map
+    // and gate; the qualified LightOnOCR module, grouped heads with SiLU.
+    const tile = request.head_map != .grouped or request.gate != .silu or
+        platform.env.getenvBool("ANTFLY_CUDA_GATED_DELTA_TILE");
     if (request.key_head_dim != 128 or request.value_head_dim != 128 or request.kernel != 4) return null;
     const n = request.rows;
     const kh = request.key_heads;
@@ -632,6 +634,21 @@ pub fn gatedDeltaStepOp(ctx: *anyopaque, request: *const ops.GatedDeltaStepReque
     var weights: [4]buffer_mod.DeviceBuffer = undefined;
     for ([_]CT{ request.conv_weight, request.a_log, request.dt_bias, request.norm_weight }, [_]usize{ channels * 4, vh, vh, 128 }, &weights) |weight, count, *out| {
         out.* = (try gatedDeltaStepWeight(self, weight, count)) orelse return null;
+    }
+    if (tile) {
+        const shape = [_]i32{ @intCast(n), @intCast(width) };
+        const output = (try allocUninitF32ShapeOp(self, &shape)).?;
+        errdefer freeTensor(self, output);
+        try self.kernels.launchGatedDeltaStep(&self.ctx, .{
+            tensorFromCt(request.mixed).buffer.ptr, tensorFromCt(request.z).buffer.ptr,
+            tensorFromCt(request.beta).buffer.ptr,  tensorFromCt(request.a).buffer.ptr,
+            weights[0].ptr,                         weights[1].ptr,
+            weights[2].ptr,                         weights[3].ptr,
+            conv_in.buffer.ptr,                     conv_out.buffer.ptr,
+            recurrent_in.buffer.ptr,                recurrent_state.buffer.ptr,
+            tensorFromCt(output).buffer.ptr,
+        }, @intCast(n), @intCast(kh), @intCast(vh), request.head_map == .tiled, request.gate == .sigmoid, request.eps);
+        return output;
     }
     try self.lighton.recurrent.init(&self.ctx);
     const layout = try @import("gated_delta.zig").PacketScratch.init(n, channels, 0);
@@ -1259,6 +1276,16 @@ test "GLiDE CUDA chunked linear core matches recurrence and resets row history" 
 
 test "CUDA gated delta step ping-pongs caller state and matches native" {
     if (comptime !cuda_enabled) return error.SkipZigTest;
+    try checkStepAgainstNative(1, 2, .grouped, .silu);
+}
+
+test "CUDA generated gated delta step takes tiled heads and a sigmoid gate" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    try checkStepAgainstNative(2, 4, .tiled, .sigmoid);
+    try checkStepAgainstNative(2, 4, .grouped, .sigmoid);
+}
+
+fn checkStepAgainstNative(comptime kh: usize, comptime vh: usize, head_map: ops.GatedDeltaStepRequest.HeadMap, gate: ops.GatedDeltaStepRequest.Gate) !void {
     const allocator = std.testing.allocator;
     var compute = try CudaCompute.testing.init(allocator);
     defer compute.deinit();
@@ -1269,8 +1296,6 @@ test "CUDA gated delta step ping-pongs caller state and matches native" {
     var native = native_mod.NativeCompute.init(allocator, &native_store, null);
     defer native.deinit();
     const host = ops.ComputeBackend{ .ptr = &native, .vtable = &native_mod.vtable_impl };
-    const kh = 1;
-    const vh = 2;
     const dim = 128;
     const kernel = 4;
     const rows = 8;
@@ -1344,6 +1369,8 @@ test "CUDA gated delta step ping-pongs caller state and matches native" {
                 .value_head_dim = dim,
                 .kernel = kernel,
                 .eps = 1e-6,
+                .head_map = head_map,
+                .gate = gate,
             })) orelse return error.TestUnexpectedResult;
             defer backend.free(core);
             const values = try backend.toFloat32(core, allocator);

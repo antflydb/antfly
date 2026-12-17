@@ -1874,6 +1874,7 @@ typedef struct antfly_metal_decode_runtime {
     size_t workspace_parked_readers;
     id<MTLCommandQueue> queue;
     id<MTLLibrary> library;
+    id<MTLComputePipelineState> gated_delta_step_pipeline;
     id<MTLLibrary> precise_library;
     id<MTLComputePipelineState> moe_slot_activation_pack_f32_pipeline;
     // The legacy precise slot may contain a fast fallback. Strict consumers
@@ -22965,6 +22966,80 @@ static NSString *antfly_metal_shader_source(void) {
            "    }\n"
            "}\n"
            // tile-codegen:end recurrence.direct.7 family
+           // tile-codegen:begin recurrence.gated_delta_step family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "struct AntflyGatedDeltaStepParams { unsigned int rows; unsigned int key_heads; unsigned int value_heads; unsigned int tiled; unsigned int sigmoid_gate; float eps; };\n"
+           "    static inline float antfly_gds_reduce(float v, threadgroup float *partial, unsigned t) {\n"
+           "        v = simd_sum(v);\n"
+           "        if ((t & 31u) == 0u) partial[t >> 5] = v;\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        float total = 0.0f;\n"
+           "        for (uint w = 0u; w < 4u; ++w) total += partial[w];\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        return total;\n"
+           "    }\n"
+           "kernel void antfly_gated_delta_step_d128_k4(device const float *mixed [[buffer(0)]], device const float *z [[buffer(1)]], device const float *beta [[buffer(2)]], device const float *alpha [[buffer(3)]], device const float *conv_weight [[buffer(4)]], device const float *a_log [[buffer(5)]], device const float *dt_bias [[buffer(6)]], device const float *norm_weight [[buffer(7)]], device const float *conv_in [[buffer(8)]], device float *conv_out [[buffer(9)]], device const float *recurrent_in [[buffer(10)]], device float *recurrent_out [[buffer(11)]], device float *output [[buffer(12)]], constant AntflyGatedDeltaStepParams &p [[buffer(13)]], uint h [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]]) {\n"
+           "    threadgroup float qs[128];\n"
+           "    threadgroup float ks[128];\n"
+           "    threadgroup float partial[4];\n"
+           "    const unsigned key_heads = p.key_heads, value_heads = p.value_heads;\n"
+           "    const unsigned conv_dim = (2u * key_heads + value_heads) * 128u;\n"
+           "    const unsigned kh = p.tiled != 0u ? h % key_heads : h / (value_heads / key_heads);\n"
+           "    const unsigned channel[3] = { kh * 128u + t, (key_heads + kh) * 128u + t, (2u * key_heads + h) * 128u + t };\n"
+           "    float history[3][4], weight[3][4];\n"
+           "    for (unsigned i = 0u; i < 3u; ++i) for (unsigned j = 0u; j < 4u; ++j) {\n"
+           "        history[i][j] = conv_in[channel[i] * 4u + j];\n"
+           "        weight[i][j] = conv_weight[channel[i] * 4u + j];\n"
+           "    }\n"
+           "    float s[128];\n"
+           "    for (unsigned key = 0u; key < 128u; ++key) s[key] = recurrent_in[(h * 128u + key) * 128u + t];\n"
+           "    const float decay_scale = -precise::exp(a_log[h]);\n"
+           "    const float q_scale = 1.0f / precise::sqrt((float)128);\n"
+           "    for (unsigned r = 0u; r < p.rows; ++r) {\n"
+           "        float x[3];\n"
+           "        for (unsigned i = 0u; i < 3u; ++i) {\n"
+           "            const float input = mixed[r * conv_dim + channel[i]];\n"
+           "            float sum = 0.0f;\n"
+           "            for (unsigned j = 0u; j + 1u < 4u; ++j) sum += history[i][j + 1u] * weight[i][j];\n"
+           "            sum += input * weight[i][3u];\n"
+           "            for (unsigned j = 0u; j + 1u < 4u; ++j) history[i][j] = history[i][j + 1u];\n"
+           "            history[i][3u] = input;\n"
+           "            x[i] = sum / (1.0f + precise::exp(-sum));\n"
+           "        }\n"
+           "        const float q_norm = 1.0f / precise::sqrt(antfly_gds_reduce(x[0] * x[0], partial, t) + 1e-6f);\n"
+           "        const float k_norm = 1.0f / precise::sqrt(antfly_gds_reduce(x[1] * x[1], partial, t) + 1e-6f);\n"
+           "        qs[t] = x[0] * q_norm * q_scale;\n"
+           "        ks[t] = x[1] * k_norm;\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        const float b = 1.0f / (1.0f + precise::exp(-beta[r * value_heads + h]));\n"
+           "        const float raw = alpha[r * value_heads + h] + dt_bias[h];\n"
+           "        const float soft = raw > 20.0f ? raw : (raw < -20.0f ? precise::exp(raw) : precise::log(1.0f + precise::exp(raw)));\n"
+           "        const float decay = precise::exp(decay_scale * soft);\n"
+           "        float memory = 0.0f;\n"
+           "        for (unsigned key = 0u; key < 128u; ++key) {\n"
+           "            s[key] *= decay;\n"
+           "            memory += s[key] * ks[key];\n"
+           "        }\n"
+           "        const float delta = (x[2] - memory) * b;\n"
+           "        float o = 0.0f;\n"
+           "        for (unsigned key = 0u; key < 128u; ++key) {\n"
+           "            s[key] += ks[key] * delta;\n"
+           "            o += s[key] * qs[key];\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        const float inv_rms = 1.0f / precise::sqrt(antfly_gds_reduce(o * o, partial, t) / (float)128 + p.eps);\n"
+           "        const float g = z[(r * value_heads + h) * 128u + t];\n"
+           "        const float gate = p.sigmoid_gate != 0u ? 1.0f / (1.0f + precise::exp(-g)) : g / (1.0f + precise::exp(-g));\n"
+           "        output[(r * value_heads + h) * 128u + t] = o * inv_rms * norm_weight[t] * gate;\n"
+           "    }\n"
+           "    for (unsigned key = 0u; key < 128u; ++key) recurrent_out[(h * 128u + key) * 128u + t] = s[key];\n"
+           "    // A query/key head is written by the first value head that reads it.\n"
+           "    const bool first = p.tiled != 0u ? h < key_heads : h % (value_heads / key_heads) == 0u;\n"
+           "    for (unsigned i = 0u; i < 3u; ++i) {\n"
+           "        if (i < 2u && !first) continue;\n"
+           "        for (unsigned j = 0u; j < 4u; ++j) conv_out[channel[i] * 4u + j] = history[i][j];\n"
+           "    }\n"
+           "}\n"
+           // tile-codegen:end recurrence.gated_delta_step family
            // tile-codegen:begin reduce.gated_delta_norm.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
         ANTFLY_MSL_GDN_NORM(antfly_qwen35_norm, antfly_qwen35_params, 1, p.seq*p.value_heads, "", "0")
            // tile-codegen:end reduce.gated_delta_norm.0 family
@@ -44437,6 +44512,41 @@ static int antfly_metal_encode_recurrent_core(
         }
         if (shared_encoder) [shared endEncoding];
         return antfly_metal_decode_runtime_finish_command_buffer(cb,frame_owned,-9);
+    }
+}
+
+/// One Gated DeltaNet step (lib/tile gated_delta_step): handles are mixed,
+/// z, beta, a, conv_weight, a_log, dt_bias, norm_weight, conv_in, conv_out,
+/// recurrent_in, recurrent_out, output. 128-wide heads, kernel 4.
+int antfly_metal_decode_runtime_gated_delta_step(
+    antfly_metal_decode_runtime *runtime, void *const *handles, const size_t *offsets,
+    uint32_t rows, uint32_t key_heads, uint32_t value_heads, uint32_t tiled, uint32_t sigmoid_gate, float eps
+) {
+    if (runtime == NULL || handles == NULL || offsets == NULL || rows == 0 || key_heads == 0 || value_heads == 0) return -1;
+    @autoreleasepool {
+        if (runtime->gated_delta_step_pipeline == nil) {
+            if (runtime->device == nil || runtime->library == nil) return -2;
+            runtime->gated_delta_step_pipeline = antfly_metal_make_pipeline(runtime->device, runtime->library, @"antfly_gated_delta_step_d128_k4");
+            if (runtime->gated_delta_step_pipeline == nil) return -3;
+        }
+        id<MTLBuffer> buffers[13];
+        for (size_t i = 0; i < 13; i++) {
+            if (handles[i] == NULL) return -4;
+            buffers[i] = (__bridge id<MTLBuffer>)handles[i];
+        }
+        bool frame_owned = true;
+        id<MTLCommandBuffer> cb = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
+        if (cb == nil) return -5;
+        if (!frame_owned) for (size_t i = 0; i < 13; i++) if (antfly_metal_decode_runtime_retain_frame_resource(runtime, buffers[i]) != 0) return -6;
+        struct { uint32_t rows, key_heads, value_heads, tiled, sigmoid_gate; float eps; } params = { rows, key_heads, value_heads, tiled, sigmoid_gate, eps };
+        id<MTLComputeCommandEncoder> encoder = antfly_metal_tracked_compute_command_encoder_for(cb, ANTFLY_METAL_COMPUTE_SOURCE_OTHER);
+        if (encoder == nil) return -7;
+        antfly_metal_set_compute_pipeline(encoder, runtime->gated_delta_step_pipeline);
+        for (size_t i = 0; i < 13; i++) [encoder setBuffer:buffers[i] offset:offsets[i] atIndex:i];
+        [encoder setBytes:&params length:sizeof(params) atIndex:13];
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(value_heads, 1, 1), MTLSizeMake(128, 1, 1));
+        [encoder endEncoding];
+        return antfly_metal_decode_runtime_finish_command_buffer(cb, frame_owned, -8);
     }
 }
 

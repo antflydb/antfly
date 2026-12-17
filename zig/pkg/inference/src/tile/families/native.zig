@@ -86,6 +86,8 @@ pub const regions = r.regions(&.{
     r.shared(r.metalFamily("reduce.rows", @import("native/metal_reduce_rows.zig")), &.{.{ .operation = "statistics.tree", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .precision = "F32 maximum/sum; original nonfinite and empty-row policy", .schedule = "256-lane halving shared tree; native softmax/log-softmax and reduction epilogues" }}),
     r.metalFamily("reduce.scan", @import("native/metal_reduce_scan.zig")),
     r.metalFamily("reduce.gated_delta_norm", @import("native/metal_reduce_gated_delta_norm.zig")),
+    r.metalFamily("recurrence.gated_delta_step", @import("native/metal_gated_delta_step.zig")),
+    r.cudaFamily("recurrence.gated_delta_step", @import("native/cuda_gated_delta_step.zig")),
     r.metalFamily("reduce.recurrent_norm", @import("native/metal_reduce_recurrent_norm.zig")),
     r.metalFamily("reduce.recurrent_norm_cached", @import("native/metal_reduce_recurrent_norm_cached.zig")),
     r.shared(r.metalFamily("reduce.sample", @import("native/metal_reduce_sample.zig")), &.{

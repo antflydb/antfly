@@ -1506,8 +1506,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (buf.mutable_state) return null;
         if (buf.session_projector_source) return buf.cache_identity;
         if (buf.owned or buf.lazy_entry == null) return null;
+        // Unmirrored slots on the provider are opt-in: request-scoped slot
+        // accounting (GLiNER, Whisper's prepared schedule) expects them on
+        // the request.
         const owns_copy = dense_mirror or (buf.native_dense_bytes == null and buf.quantized_storage == null and
-            buf.runtime_quantized_storage == null and !getenvBool("ANTFLY_METAL_DISABLE_PROVIDER_UNMIRRORED_SLOTS"));
+            buf.runtime_quantized_storage == null and getenvBool("ANTFLY_METAL_PROVIDER_UNMIRRORED_SLOTS"));
         return if (owns_copy) immutableModelValueIdentity(buf.lazy_entry.?) else null;
     }
     pub fn parameterCacheReusable(identity: ?ParameterIdentity) bool {

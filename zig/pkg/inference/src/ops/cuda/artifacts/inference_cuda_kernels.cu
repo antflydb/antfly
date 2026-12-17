@@ -19264,3 +19264,82 @@ extern "C" __global__ void antfly_categorical_entropy_bf16_rows_256(
     }
 }
 // tile-codegen:end sampling.categorical family
+// tile-codegen:begin recurrence.gated_delta_step family (do not edit; run: zig build tile-kernel-codegen -- --write)
+struct AntflyGatedDeltaStepParams { unsigned int rows; unsigned int key_heads; unsigned int value_heads; unsigned int tiled; unsigned int sigmoid_gate; float eps; };
+static __device__ __forceinline__ float antfly_gds_warp_sum(float v) {
+    for (int offset = 16; offset; offset >>= 1) v += __shfl_xor_sync(0xffffffffu, v, offset);
+    return v;
+}
+    static __device__ __forceinline__ float antfly_gds_reduce(float v, float *partial, unsigned t) {
+        v = antfly_gds_warp_sum(v);
+        if ((t & 31u) == 0u) partial[t >> 5] = v;
+        __syncthreads();
+        float total = 0.0f;
+        for (uint w = 0u; w < 4u; ++w) total += partial[w];
+        __syncthreads();
+        return total;
+    }
+extern "C" __global__ void __launch_bounds__(128) antfly_gated_delta_step_d128_k4(const float *__restrict__ mixed, const float *__restrict__ z, const float *__restrict__ beta, const float *__restrict__ alpha, const float *__restrict__ conv_weight, const float *__restrict__ a_log, const float *__restrict__ dt_bias, const float *__restrict__ norm_weight, const float *__restrict__ conv_in, float *__restrict__ conv_out, const float *__restrict__ recurrent_in, float *__restrict__ recurrent_out, float *__restrict__ output, const AntflyGatedDeltaStepParams p) {
+    const unsigned h = blockIdx.x, t = threadIdx.x;
+    __shared__ float qs[128];
+    __shared__ float ks[128];
+    __shared__ float partial[4];
+    const unsigned key_heads = p.key_heads, value_heads = p.value_heads;
+    const unsigned conv_dim = (2u * key_heads + value_heads) * 128u;
+    const unsigned kh = p.tiled != 0u ? h % key_heads : h / (value_heads / key_heads);
+    const unsigned channel[3] = { kh * 128u + t, (key_heads + kh) * 128u + t, (2u * key_heads + h) * 128u + t };
+    float history[3][4], weight[3][4];
+    for (unsigned i = 0u; i < 3u; ++i) for (unsigned j = 0u; j < 4u; ++j) {
+        history[i][j] = conv_in[channel[i] * 4u + j];
+        weight[i][j] = conv_weight[channel[i] * 4u + j];
+    }
+    float s[128];
+    for (unsigned key = 0u; key < 128u; ++key) s[key] = recurrent_in[(h * 128u + key) * 128u + t];
+    const float decay_scale = -expf(a_log[h]);
+    const float q_scale = 1.0f / sqrtf((float)128);
+    for (unsigned r = 0u; r < p.rows; ++r) {
+        float x[3];
+        for (unsigned i = 0u; i < 3u; ++i) {
+            const float input = mixed[r * conv_dim + channel[i]];
+            float sum = 0.0f;
+            for (unsigned j = 0u; j + 1u < 4u; ++j) sum += history[i][j + 1u] * weight[i][j];
+            sum += input * weight[i][3u];
+            for (unsigned j = 0u; j + 1u < 4u; ++j) history[i][j] = history[i][j + 1u];
+            history[i][3u] = input;
+            x[i] = sum / (1.0f + expf(-sum));
+        }
+        const float q_norm = 1.0f / sqrtf(antfly_gds_reduce(x[0] * x[0], partial, t) + 1e-6f);
+        const float k_norm = 1.0f / sqrtf(antfly_gds_reduce(x[1] * x[1], partial, t) + 1e-6f);
+        qs[t] = x[0] * q_norm * q_scale;
+        ks[t] = x[1] * k_norm;
+        __syncthreads();
+        const float b = 1.0f / (1.0f + expf(-beta[r * value_heads + h]));
+        const float raw = alpha[r * value_heads + h] + dt_bias[h];
+        const float soft = raw > 20.0f ? raw : (raw < -20.0f ? expf(raw) : logf(1.0f + expf(raw)));
+        const float decay = expf(decay_scale * soft);
+        float memory = 0.0f;
+        for (unsigned key = 0u; key < 128u; ++key) {
+            s[key] *= decay;
+            memory += s[key] * ks[key];
+        }
+        const float delta = (x[2] - memory) * b;
+        float o = 0.0f;
+        for (unsigned key = 0u; key < 128u; ++key) {
+            s[key] += ks[key] * delta;
+            o += s[key] * qs[key];
+        }
+        __syncthreads();
+        const float inv_rms = 1.0f / sqrtf(antfly_gds_reduce(o * o, partial, t) / (float)128 + p.eps);
+        const float g = z[(r * value_heads + h) * 128u + t];
+        const float gate = p.sigmoid_gate != 0u ? 1.0f / (1.0f + expf(-g)) : g / (1.0f + expf(-g));
+        output[(r * value_heads + h) * 128u + t] = o * inv_rms * norm_weight[t] * gate;
+    }
+    for (unsigned key = 0u; key < 128u; ++key) recurrent_out[(h * 128u + key) * 128u + t] = s[key];
+    // A query/key head is written by the first value head that reads it.
+    const bool first = p.tiled != 0u ? h < key_heads : h % (value_heads / key_heads) == 0u;
+    for (unsigned i = 0u; i < 3u; ++i) {
+        if (i < 2u && !first) continue;
+        for (unsigned j = 0u; j < 4u; ++j) conv_out[channel[i] * 4u + j] = history[i][j];
+    }
+}
+// tile-codegen:end recurrence.gated_delta_step family
