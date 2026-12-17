@@ -3184,7 +3184,7 @@ pub const MetadataHttpServer = struct {
 
     pub fn metadataStatus(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const result = self.readOperations().status(requestContext(ctx)) catch |err| return metadataReadError(ctx, err);
-        try ctx.setHeader(metadata_api.frontier_decoder_header, "2");
+        try ctx.setHeader(metadata_api.frontier_decoder_header, "1");
         if (self.internal_service_auth_capability) |capability| {
             try ctx.setHeader("X-Antfly-Internal-Service-Auth", capability);
         }

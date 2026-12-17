@@ -299,7 +299,6 @@ pub const Issuance = struct {
             .definition = self.definition,
             .schema_version = readers[0].proof.schema_version,
             .predecessor = self.predecessor,
-            .history = "",
             .participants = vector,
         };
         try head.validate(alloc);
@@ -1589,44 +1588,6 @@ test "retained read client search cohort cold recovery checks the exact vector a
     try std.testing.expectEqual(@as(u64, 493), aligned.readers[1].proof.read_revision);
     try std.testing.expectEqual(7, lookup.calls);
     aligned.deinit();
-    // A newer fully indexed or primary-only statement supersedes the
-    // metadata head. A fresh coordinator has no live witness registry.
-    // Only the precise earlier vector under identical owners qualifies.
-    opts.frontier = null;
-    const prior = lookup.head.vectorDigest();
-    lookup.head.history = &prior;
-    lookup.head.predecessor = @splat(1);
-    vector[0].revision = 1232;
-    vector[0].identity = 2232;
-    vector[1].revision = 493;
-    vector[1].identity = 1493;
-    for (0..4) |trial| {
-        state = .{ .alignment = .recover };
-        var fake = vector;
-        fake[0].revision = 1230;
-        fake[0].identity = 2230;
-        fake[1].revision = 492;
-        fake[1].identity = 1492;
-        switch (trial) {
-            0 => {},
-            1 => {
-                fake[0].revision -= 1;
-                fake[1].revision += 1;
-            },
-            2 => fake[0].identity += 1,
-            3 => fake[0].placement.root += 1,
-            else => unreachable,
-        }
-        var observed = lookup.head;
-        observed.participants = &fake;
-        const evidence = observed.vectorDigest();
-        lookup.head.history = &evidence;
-        var result = try acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
-        defer result.deinit();
-        try std.testing.expectEqual(@as(u64, if (trial == 0) 1230 else 1232), result.readers[0].proof.read_revision);
-        try std.testing.expectEqual(@as(u64, if (trial == 0) 492 else 493), result.readers[1].proof.read_revision);
-    }
-    try std.testing.expectEqual(11, lookup.calls);
     try std.testing.expectEqual(0, state.pinned);
 }
 

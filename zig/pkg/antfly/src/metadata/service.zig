@@ -16278,9 +16278,7 @@ pub const MetadataHttpService = struct {
         defer self.alloc.free(bytes);
         const store = self.projectedStore() orelse return false;
         const protocol = try store.statementProtocol(self.metadata_group_id, .{});
-        // An old activated group has only established V1 replay safety.
-        // A read may never upgrade the persisted decoder floor.
-        if (!protocol.activated or !protocol.history_activated) return false;
+        if (!protocol.activated) return false;
         var parsed = try @import("storage/statement_frontier.zig").decode(self.alloc, bytes);
         defer parsed.deinit();
         if (parsed.value.metadata_group != self.metadata_group_id or
@@ -22584,7 +22582,6 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         const durable = @import("storage/statement_frontier.zig");
         const incarnation = (try store.statementProtocol(group, .{})).incarnation orelse return error.MissingMetadataIncarnation;
         const head = durable.Head{
-            .history = "",
             .incarnation = incarnation,
             .metadata_group = group,
             .table = 99,
@@ -22599,23 +22596,11 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         try std.testing.expect(!try svc.publishPendingStatement());
         try std.testing.expectEqual(before, svc.raft.host.http_host.host.raftStatus(group).?.applied_index);
         try std.testing.expect(!(try store.statementProtocol(group, .{})).activated);
-        // Activation of the original command cannot let a background
-        // read silently opt the group into the historical decoder.
-        var original_head = head;
-        original_head.history = null;
-        const original_wire = try std.json.Stringify.valueAlloc(a, original_head, .{ .emit_null_optional_fields = false });
-        defer a.free(original_wire);
-        _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .publish_statement_frontier = original_wire });
-        const old_protocol = try store.statementProtocol(group, .{});
-        try std.testing.expect(old_protocol.activated and !old_protocol.history_activated);
-        svc.statement_pending.offer(a, head.table, bytes);
-        try std.testing.expect(!try svc.publishPendingStatement());
-        try std.testing.expectEqual(old_protocol.checkpoint, (try store.statementProtocol(group, .{})).checkpoint);
         // Simulate an explicit operator activation on this isolated voter.
         // No table 99 exists, so even the well-formed vector must lose CAS.
         _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .publish_statement_frontier = bytes });
         const active = try store.statementProtocol(group, .{});
-        try std.testing.expect(active.activated and active.history_activated);
+        try std.testing.expect(active.activated);
         var stale = head;
         stale.incarnation[0] = if (incarnation[0] == 'a') 'b' else 'a';
         const wrong = try std.json.Stringify.valueAlloc(a, stale, .{});
