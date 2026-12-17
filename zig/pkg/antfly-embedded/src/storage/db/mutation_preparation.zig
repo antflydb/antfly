@@ -1375,7 +1375,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     const precompute = try shouldPrecomputeGeneratedRequest(self, precompute_mode, request);
                     var reprocess_snapshot: @import("enrichment/document_extraction_completion.zig").Snapshot = .{};
                     var force_extraction = false;
-                    const only_incomplete_assets = selection == .incomplete;
+                    const only_incomplete_assets = selection == .incomplete or selection == .needs_review;
                     if (force_asset and (selection != .all or !precompute)) {
                         // Generic asset bodies are not document manifests.
                         // Classify first, so forcing them never reads a second
@@ -1393,7 +1393,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             };
                             defer if (manifest) |raw| alloc.free(raw);
                             if (manifest) |raw| reprocess_snapshot = try @import("enrichment/document_extraction_completion.zig").snapshot(alloc, raw);
-                            if (only_incomplete_assets and reprocess_snapshot.complete()) continue;
+                            if (selection == .needs_review) {
+                                if (reprocess_snapshot.review_pages == 0 or reprocess_snapshot.quality.selected(selection.needs_review) == 0) continue;
+                                if (!reprocess_snapshot.complete() or reprocess_snapshot.pdf_sha256 == null or (reprocess_snapshot.retained_ocr orelse 0) < reprocess_snapshot.review_pages) return error.OcrResumeRequiresFullReprocess;
+                            } else if (only_incomplete_assets and reprocess_snapshot.complete()) continue;
                         }
                     }
                     // Page reuse runs in replay. Even synchronous repair must
@@ -1415,7 +1418,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             {
                                 const key = try intent.receiptKeyAlloc(alloc, request.doc_key, requestArtifactName(request));
                                 errdefer alloc.free(key);
-                                const receipt: []const u8 = if (selection != .all) &intent.incompleteReceipt(&encoded) else &intent.newReceipt(&encoded);
+                                const receipt: []const u8 = if (selection == .needs_review) &intent.reviewReceipt(&encoded, selection.needs_review) else if (selection != .all) &intent.incompleteReceipt(&encoded) else &intent.newReceipt(&encoded);
                                 const value = try alloc.dupe(u8, receipt);
                                 errdefer alloc.free(value);
                                 try artifact_writes.append(alloc, .{ .key = key, .value = value });

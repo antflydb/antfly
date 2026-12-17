@@ -25475,6 +25475,8 @@ pub const ApiHttpServer = struct {
         };
         defer parsed.deinit();
 
+        if (parsed.value.reasons.len != 0 and parsed.value.selection != .needs_review) return try publicOperationTextResponse(self.alloc, 400, "reasons require needs_review");
+        if (parsed.value.selection == .preview_review) return try publicOperationTextResponse(self.alloc, 400, "use dry_run on the bounded reprocess endpoint");
         const encoded = try self.artifact_reprocess_job_store.startJob(self.alloc, table_name, artifact_name, parsed.value);
         defer self.alloc.free(encoded);
         if (parsed.value.advance) {
@@ -25581,6 +25583,7 @@ pub const ApiHttpServer = struct {
             .from_key = if (shard_resumes.len > 0) "" else (running_state.next_key orelse running_state.from_key),
             .to_key = running_state.to_key,
             .selection = running_state.selection,
+            .reasons = running_state.reasons,
             .limit = running_state.limit,
             .shard_cursors = shard_resumes,
         };

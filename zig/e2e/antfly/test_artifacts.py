@@ -441,7 +441,9 @@ def test_document_artifact_manifest_and_reprocess_job_e2e(stateful_api):
     assert terminal_advance["scanned"] == current["scanned"]
 
 
-def _region_window_pdf(pages, inline_image=False, *, labeled_plate=False):
+def _region_window_pdf(
+    pages, inline_image=False, *, labeled_plate=False, footer="FOOTER"
+):
     kids = " ".join(f"{4 + n * 2} 0 R" for n in range(pages))
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
@@ -458,7 +460,7 @@ def _region_window_pdf(pages, inline_image=False, *, labeled_plate=False):
             grid = "q 0.1 0.6 0.2 rg 0 80 201 100 re f Q "
             if labeled_plate:
                 grid += "BT /F1 18 Tf 20 140 Td (FOOTER) Tj ET "
-            text = "FOOTER"
+            text = footer
         if n in (9, 17):
             # Source-sampled grayscale ruling, as in a scanned PDF. Keep the
             # line ends square and aligned at the outer grid intersections.
@@ -500,6 +502,101 @@ def _region_window_pdf(pages, inline_image=False, *, labeled_plate=False):
             ]
         )
     return _pdf_from_objects(objects + images)
+
+
+def test_pdf_review_preview_and_preserve(stateful_api, pdf_ocr_e2e_server):
+    server = pdf_ocr_e2e_server
+    server.whole_page_text = "AB12345678"
+    table = f"pdf_quality_{time.time_ns()}"
+    artifact = _document_units_asset_enrichment()
+    artifact["producer_json"]["config"]["ocr"] = {
+        "mode": "always",
+        "render": {"dpi": 72},
+        "reader": {
+            "provider": "antfly",
+            "model": "antflydb/Florence-2-base@" + "a" * 40,
+            "api_url": server.reader_api_url,
+        },
+    }
+    artifact["producer_json"] = json.dumps(artifact["producer_json"])
+    artifact["name"] = DOCUMENT_UNITS_ARTIFACT
+    index = {
+        "type": "full_text",
+        "field": "text",
+        "sources": [{"artifact": DOCUMENT_UNITS_ARTIFACT}],
+    }
+    stateful_api.create_table(
+        table,
+        indexes={
+            "primary_text": {**index, "enrichments": [artifact]},
+            "other_text": index,
+        },
+    )
+    data = base64.b64encode(
+        _region_window_pdf(1, footer=server.whole_page_text)
+    ).decode()
+    stateful_api.batch_write(
+        table,
+        inserts={
+            "pdf": {
+                "filename": "test.pdf",
+                "mime_type": "application/pdf",
+                "url": "data:application/pdf;base64," + data,
+                "version": "1",
+            }
+        },
+        sync_level="write",
+    )
+    path = _document_artifact_path(table, "pdf", DOCUMENT_UNITS_ARTIFACT)
+    endpoint = _table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT) + "/reprocess"
+
+    def published():
+        try:
+            return stateful_api.get(path)
+        except requests.HTTPError:
+            return {}
+
+    assert wait_until(lambda: published().get("unit_count") == 1, timeout_s=60)
+    before = published()
+    assert before["quality_counts"]["needs_review"] == 1, before
+    assert not before["ocr_failed_page_numbers"]
+    params = {"selection": "needs_review", "dry_run": True}
+    preview = stateful_api.post(endpoint, {**params, "reasons": ["garbled_text"]})
+    assert preview["review_preview"]["pages"] == 0
+    preview = stateful_api.post(endpoint, {**params, "reasons": ["footer_only"]})
+    assert preview["review_preview"]["pages"] == 1
+    assert preview["reprocessed"] == 0
+    assert published()["generation"] == before["generation"]
+    assert server.stats()["png_requests"] == 1
+    server.whole_page_text = "Incorrect serial number AB99999999"
+    result = stateful_api.post(
+        endpoint, {"selection": "needs_review", "reasons": ["footer_only"]}
+    )
+    assert result["reprocessed"] == 1, result
+    assert wait_until(
+        lambda: published().get("generation", 0) > before["generation"], timeout_s=60
+    ), published()
+    assert published()["quality_counts"]["needs_review"] == 1
+    assert server.stats()["png_requests"] == 2
+    response = stateful_api.post(
+        f"/tables/{table}/query",
+        {
+            "fields": ["text", "provenance"],
+            "order_by": [{"field": "_hierarchy.position"}],
+            "hierarchy": {
+                "children": {
+                    "parent": {"level": "source", "id": "pdf"},
+                    "level": "unit",
+                }
+            },
+            "limit": 1,
+        },
+    )
+    unit = response["responses"][0]["hits"]["hits"][0]["_source"]
+    assert unit["text"].strip() == "AB12345678"
+    quality = unit["provenance"]["quality"]
+    assert quality["status"] == "needs_review"
+    assert quality["human_verified"] is False
 
 
 def test_managed_pdf_repair_only_reads_failed_page(stateful_api, pdf_ocr_e2e_server):
@@ -554,7 +651,18 @@ def test_managed_pdf_repair_only_reads_failed_page(stateful_api, pdf_ocr_e2e_ser
     assert wait_until(
         lambda: debt() == {"primary_text", "other_text"}, timeout_s=60, interval_s=0.25
     )
-    before = stateful_api.get(path)
+
+    def published_failure():
+        try:
+            result = stateful_api.get(path)
+        except requests.HTTPError as exc:
+            if exc.response is None or exc.response.status_code != 404:
+                raise
+            return None
+        return result if result.get("ocr_failed_page_numbers") == [2] else None
+
+    before = wait_until(published_failure, timeout_s=60, interval_s=0.25)
+    assert before, server.stats()
     assert before["ocr_failed_page_numbers"] == [2]
     initial = server.stats()["png_requests"]
     assert initial == 3

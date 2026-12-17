@@ -2820,6 +2820,7 @@ pub fn handleDocumentArtifactManifest(
         unsupported_reason: ?[]const u8,
         unit_count: usize,
         chunk_count: usize,
+        quality_counts: ?db_mod.types.QualitySummary = null,
         ocr_attempted_count: usize,
         ocr_selected_count: usize,
         ocr_retained_embedded_count: usize,
@@ -2874,6 +2875,7 @@ pub fn handleDocumentArtifactManifest(
             .unsupported_reason = manifest.unsupported_reason,
             .unit_count = manifest.unit_count,
             .chunk_count = manifest.chunk_count,
+            .quality_counts = manifest.quality_counts,
             .ocr_attempted_count = manifest.ocr_attempted_count,
             .ocr_selected_count = manifest.ocr_selected_count,
             .ocr_retained_embedded_count = manifest.ocr_retained_embedded_count,
@@ -2944,6 +2946,7 @@ pub fn handleDocumentArtifactManifests(
         unsupported_reason: ?[]const u8,
         unit_count: usize,
         chunk_count: usize,
+        quality_counts: ?db_mod.types.QualitySummary = null,
         ocr_attempted_count: usize,
         ocr_selected_count: usize,
         ocr_retained_embedded_count: usize,
@@ -3009,6 +3012,7 @@ pub fn handleDocumentArtifactManifests(
             .unsupported_reason = manifest.unsupported_reason,
             .unit_count = manifest.unit_count,
             .chunk_count = manifest.chunk_count,
+            .quality_counts = manifest.quality_counts,
             .ocr_attempted_count = manifest.ocr_attempted_count,
             .ocr_selected_count = manifest.ocr_selected_count,
             .ocr_retained_embedded_count = manifest.ocr_retained_embedded_count,
@@ -3070,7 +3074,9 @@ pub fn handleReprocessDocumentArtifactRange(
     api: TableApi,
 ) !OwnedResponse {
     const Request = struct {
+        dry_run: bool = false,
         selection: db_mod.types.ArtifactReprocessSelection = .all,
+        reasons: []const db_mod.types.ReviewReason = &.{},
         from_key: []const u8 = "",
         to_key: []const u8 = "",
         limit: u32 = 100,
@@ -3091,6 +3097,7 @@ pub fn handleReprocessDocumentArtifactRange(
     };
     const Response = struct {
         reprocess: []const u8,
+        review_preview: ?db_mod.types.ReviewPreview = null,
         reprocess_status: []const u8,
         artifact_name: []const u8,
         scanned: usize,
@@ -3109,8 +3116,12 @@ pub fn handleReprocessDocumentArtifactRange(
     };
     defer parsed.deinit();
 
+    if (parsed.value.reasons.len != 0 and parsed.value.selection != .needs_review) return .{ .status = 400, .body = try alloc.dupe(u8, "reasons require needs_review") };
+    if (parsed.value.dry_run and parsed.value.selection != .needs_review) return .{ .status = 400, .body = try alloc.dupe(u8, "dry_run requires needs_review") };
+    const preview = parsed.value.dry_run or parsed.value.selection == .preview_review;
     var result = api.executeReprocessDocumentArtifactRange(alloc, table_name, artifact_name, .{
-        .selection = parsed.value.selection,
+        .selection = if (preview) .preview_review else parsed.value.selection,
+        .reasons = parsed.value.reasons,
         .from_key = parsed.value.from_key,
         .to_key = parsed.value.to_key,
         .limit = parsed.value.limit,
@@ -3156,7 +3167,8 @@ pub fn handleReprocessDocumentArtifactRange(
     return .{
         .status = 202,
         .body = try std.json.Stringify.valueAlloc(alloc, Response{
-            .reprocess = "triggered",
+            .review_preview = result.review_preview,
+            .reprocess = if (preview) "preview" else "triggered",
             .reprocess_status = if (pending_shards == 0) "complete" else "in_progress",
             .artifact_name = artifact_name,
             .scanned = result.scanned,
@@ -6828,6 +6840,10 @@ test "public document artifact range reprocess handler returns bounded summary" 
             if (!std.mem.eql(u8, table_name, "docs")) return error.InternalFailure;
             if (!std.mem.eql(u8, artifact_name, "document_units_v1")) return error.InternalFailure;
             if (req.selection != expected_selection) return error.InternalFailure;
+            if (req.selection == .preview_review) {
+                if (req.reasons.len != 1 or req.reasons[0] != .footer_only) return error.InternalFailure;
+                return .{ .review_preview = .{ .pages = 3 } };
+            }
             if (!std.mem.eql(u8, req.from_key, "doc:a")) return error.InternalFailure;
             if (req.shard_cursors.len != 1) return error.InternalFailure;
             if (req.shard_cursors[0].group_id != 42) return error.InternalFailure;
@@ -6917,6 +6933,14 @@ test "public document artifact range reprocess handler returns bounded summary" 
     try std.testing.expectEqual(@as(usize, 1), parsed.value.shard_cursors[0].reprocessed);
     try std.testing.expectEqual(@as(usize, 1), parsed.value.shard_cursors[0].failed);
     try std.testing.expectEqual(@as(u32, 10), parsed.value.shard_cursors[0].limit);
+    Backend.expected_selection = .preview_review;
+    var preview = try handleReprocessDocumentArtifactRange(std.testing.allocator, "docs", "document_units_v1", "{\"selection\":\"needs_review\",\"dry_run\":true,\"reasons\":[\"footer_only\"]}", Backend.iface());
+    defer preview.deinit(std.testing.allocator);
+    try std.testing.expectEqual(202, preview.status);
+    try std.testing.expect(std.mem.indexOf(u8, preview.body, "\"pages\":3") != null);
+    var bad = try handleReprocessDocumentArtifactRange(std.testing.allocator, "docs", "document_units_v1", "{\"dry_run\":true}", Backend.iface());
+    defer bad.deinit(std.testing.allocator);
+    try std.testing.expectEqual(400, bad.status);
     // Omitted selection keeps the all default; unknown policies must not be
     // silently interpreted as a request to regenerate accepted artifacts.
     Backend.expected_selection = .all;

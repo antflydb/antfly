@@ -1353,7 +1353,138 @@ fn isUtf8Boundary(text: []const u8, offset: usize) bool {
         (offset == 0 or offset == text.len or text[offset] & 0xc0 != 0x80);
 }
 
+/// Derived exclusively from retained unit evidence. No model result grants
+/// human verification, and a partial fragment review is never page approval.
+pub const PageQuality = struct {
+    version: u8 = 1,
+    status: enum { unknown, accepted, recovered, needs_review, unresolved, failed } = .unknown,
+    reasons: []const []const u8 = &.{},
+    partial_review: bool = false,
+    human_verified: bool = false,
+    pub fn retryReason(self: @This(), u: Unit) ?@import("../types.zig").ReviewReason {
+        if (self.status != .needs_review or self.partial_review or !u.ocr_attempted or u.page_number == null or self.reasons.len == 0) return null;
+        return std.meta.stringToEnum(@import("../types.zig").ReviewReason, self.reasons[0]);
+    }
+};
+
+pub fn footerIdentifier(text: []const u8) bool {
+    const s = std.mem.trim(u8, text, &std.ascii.whitespace);
+    if (s.len < 8 or s.len > 32) return false;
+    var prefix: usize = 0;
+    while (prefix < s.len and std.ascii.isUpper(s[prefix])) prefix += 1;
+    if (prefix < 2 or prefix > 10 or s.len - prefix < 6) return false;
+    for (s[prefix..]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+fn uncertainIdentifier(text: []const u8) bool {
+    var digits: usize = 0;
+    for (text) |c| if (std.ascii.isDigit(c)) {
+        digits += 1;
+        if (digits >= 4) break;
+    };
+    if (digits < 4) return false;
+    for ([_][]const u8{ "serial no", "serial number", "s/n:", "s/n ", "wwn:", "model:", "part no", "p/n:" }) |label| if (std.ascii.findIgnoreCase(text, label) != null) return true;
+    return false;
+}
+pub fn identifiersConflict(old: []const u8, new: []const u8) bool {
+    if (!footerIdentifier(old) and !uncertainIdentifier(old)) return false;
+    if (old.len > 4096 or new.len > 65536) return true;
+    var ids = std.mem.tokenizeAny(u8, old, " \t\r\n:|,;[]()");
+    while (ids.next()) |id| {
+        if (id.len < 4 or id.len > 64) continue;
+        var digits: usize = 0;
+        for (id) |c| if (std.ascii.isDigit(c)) {
+            digits += 1;
+        };
+        if (digits < 3) continue;
+        var found = false;
+        var candidates = std.mem.tokenizeAny(u8, new, " \t\r\n:|,;[]()");
+        while (candidates.next()) |value| {
+            if (std.mem.eql(u8, id, value)) found = true else if (footerIdentifier(id) and footerIdentifier(value) and std.mem.eql(u8, id[0..2], value[0..2])) return true;
+        }
+        if (!found) return true;
+    }
+    return false;
+}
+pub fn pageQuality(u: Unit) PageQuality {
+    const status = u.extraction_status orelse "";
+    if (@hasField(Unit, "page_review")) {
+        if (u.page_review != null) return .{ .status = .needs_review, .partial_review = true, .reasons = &.{"partial_review"} };
+    }
+    if (std.mem.eql(u8, status, "failed_ocr")) {
+        const warning = u.extraction_warning orelse "";
+        if (std.mem.indexOf(u8, warning, "ReadOutputTruncated") != null) return .{ .status = .unresolved, .reasons = &.{"output_limit"} };
+        if (std.mem.indexOf(u8, warning, "DocumentUnresolved") != null) return .{ .status = .unresolved, .reasons = &.{"reader_unresolved"} };
+        return .{ .status = .failed, .reasons = &.{"ocr_failed"} };
+    }
+    if (!u.ocr_attempted and !u.ocr_used) {
+        if (status.len == 0 and u.native_text_quality != null and (u.tables_json != null or !u.native_text_quality.?.needsFallback())) return .{ .status = .accepted };
+        return .{};
+    }
+    if (u.ocr_output_quality == null) return .{};
+    if (std.mem.endsWith(u8, u.extraction_warning orelse "", ";quality_retry=identifier_disagreement")) return .{ .status = .needs_review, .reasons = &.{"identifier_disagreement"} };
+    if (std.mem.eql(u8, u.method, "ocr_photo_candidate")) return .{ .status = .needs_review, .reasons = &.{"uncovered_text_regions"} };
+    const visual = if (u.native_text_diagnostics) |d| d.has_nontext_visual else std.mem.eql(u8, u.unit_type, "image");
+    if (visual and u.tables_json == null and footerIdentifier(u.text)) return .{ .status = .needs_review, .reasons = &.{"footer_only"} };
+    if (uncertainIdentifier(u.text)) return .{ .status = .needs_review, .reasons = &.{"identifier_unverified"} };
+    if (std.ascii.findIgnoreCase(u.text, "[redacted]") != null) return .{ .status = .needs_review, .reasons = &.{"redaction_marker"} };
+    if (std.mem.count(u8, u.text, "|") >= 2 and std.mem.indexOfScalar(u8, std.mem.trim(u8, u.text, &std.ascii.whitespace), '\n') == null) return .{ .status = .needs_review, .reasons = &.{"table_fragment"} };
+    if (u.ocr_confidence) |v| if (v < 0.70) return .{ .status = .needs_review, .reasons = &.{"low_confidence"} };
+    const quality = assessTextQuality(u.text, .{});
+    if (quality.garbled or quality.replacement_corrupted or quality.font_corrupted) return .{ .status = .needs_review, .reasons = &.{"garbled_text"} };
+    if (quality.non_whitespace_chars == 0) return .{ .status = .unknown, .reasons = &.{"no_text"} };
+    if (std.mem.eql(u8, u.method, "ocr_text_regions") or std.mem.eql(u8, u.method, "ocr_quality_recovery")) return .{ .status = .recovered };
+    if (std.mem.eql(u8, status, "completed") or std.mem.eql(u8, status, "completed_embedded_preferred")) return .{ .status = .accepted };
+    return .{};
+}
+
+pub const QualityCounts = struct {
+    summary: @import("../types.zig").QualitySummary = .{},
+    pub fn record(self: *@This(), unit: Unit) void {
+        const q = pageQuality(unit);
+        switch (q.status) {
+            inline else => |v| @field(&self.summary, @tagName(v)) += 1,
+        }
+        if (q.partial_review) self.summary.partial_reviews += 1;
+        if (q.retryReason(unit)) |reason| {
+            self.summary.retryable_pages += 1;
+            self.summary.by_reason[@backingInt(reason)] += 1;
+        }
+    }
+};
+
+test "OCR resume OCR quality distinguishes short text, footer risk and proven empty grids" {
+    var u = Unit{ .text = @constCast("AB12345678"), .method = @constCast("pdf_text"), .unit_id = &.{}, .unit_type = @constCast("page"), .page_number = 1 };
+    try std.testing.expect(pageQuality(u).status == .unknown);
+    u.native_text_quality = .{ .too_short = true };
+    u.native_text_diagnostics = .{ .has_nontext_visual = true };
+    u.tables_json = @constCast("[]");
+    try std.testing.expect(pageQuality(u).status == .accepted);
+    u.tables_json = null;
+    u.extraction_status = @constCast("completed_embedded_preferred");
+    u.ocr_attempted = true;
+    u.ocr_output_quality = @constCast("{}");
+    var counts = QualityCounts{};
+    counts.record(u);
+    try std.testing.expectEqual(1, counts.summary.retryable_pages);
+    try std.testing.expectEqual(0, counts.summary.selected(2));
+    try std.testing.expect(identifiersConflict(u.text, "AB12345678 AB12345679"));
+    try std.testing.expect(!identifiersConflict(u.text, "Court records AB12345678"));
+    u.text = @constCast("S/N: 1234ABC");
+    try std.testing.expect(identifiersConflict(u.text, "S/N: 1234ABCD"));
+    try std.testing.expect(pageQuality(u).retryReason(u) == .identifier_unverified);
+    u.text = @constCast("Short title");
+    try std.testing.expect(pageQuality(u).status == .accepted);
+    u.ocr_confidence = 0.25;
+    try std.testing.expect(pageQuality(u).status == .needs_review);
+    u.extraction_status = @constCast("failed_ocr");
+    u.extraction_warning = @constCast("ReadOutputTruncated");
+    try std.testing.expect(pageQuality(u).status == .unresolved);
+}
+
 pub const Result = struct {
+    quality_counts: QualityCounts = .{},
     /// Receipt credited by this manifest publication, if this pass owns it.
     reprocess_sequence: u64 = 0,
     /// Borrowed policy snapshot, serialized before the request is released.

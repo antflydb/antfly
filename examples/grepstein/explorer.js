@@ -35,6 +35,118 @@ function unitEvidence(match) {
   // projected document; a narrow document projection can omit these fields.
   return { ...document, provenance: { ...document.provenance, ...unit.provenance } };
 }
+const qualityLabels = {
+  unknown: "Quality unknown", accepted: "Accepted", recovered: "Recovered",
+  needs_review: "Needs review", unresolved: "Partial OCR", failed: "OCR failed",
+};
+function pageEvidence(match) {
+  const unit = unitEvidence(match);
+  const field = k => unit.provenance?.[k] ?? unit["provenance." + k] ?? unit[k];
+  const q = field("quality");
+  const known = q?.version === 1 && Object.hasOwn(qualityLabels, q.status);
+  return {
+    status: known ? q.status : "unknown",
+    reasons: known && Array.isArray(q.reasons) ? q.reasons.filter(v => typeof v === "string") : [],
+    verified: known && q.human_verified === true,
+    box: field("page_bbox"), regions: field("text_regions"),
+    page: field("page_number"), model: field("reader_model"), revision: field("reader_revision"),
+  };
+}
+function regionMap(info) {
+  const valid = b => Array.isArray(b) && b.length === 4 && b.every(Number.isFinite) && b[0] < b[2] && b[1] < b[3];
+  if (!valid(info.box) || !Array.isArray(info.regions) || !info.regions.length) return null;
+  const [x, y, right, top] = info.box, width = right - x, height = top - y;
+  const map = document.createElement("div"), rotate = document.createElement("button");
+  const canvas = document.createElement("div"), label = document.createElement("small");
+  label.textContent = "Source coordinates · select a text region";
+  rotate.type = "button";
+  rotate.textContent = "Rotate map";
+  let turns = 0;
+  rotate.onclick = () => {
+    turns = (turns + 1) % 4;
+    canvas.style.transform = "rotate(" + turns * 90 + "deg)";
+  };
+  Object.assign(canvas.style, { position: "relative", width: "50%", margin: "25% auto",
+    border: "1px solid currentColor", aspectRatio: width + " / " + height });
+  for (const [i, region] of info.regions.slice(0, 128).entries()) {
+    if (!valid(region?.bbox)) continue;
+    const [l, b, r, t] = region.bbox;
+    if (l < x || b < y || r > right || t > top) continue;
+    const mark = document.createElement("button");
+    mark.type = "button";
+    mark.title = "Region " + (i + 1) + " · " + region.bbox.join(", ") + " pt";
+    mark.setAttribute("aria-label", mark.title);
+    Object.assign(mark.style, { position: "absolute", padding: "0", minWidth: "0", minHeight: "0",
+      background: "#4194ed44", border: "1px solid #1d65ba",
+      left: (l - x) / width * 100 + "%", top: (top - t) / height * 100 + "%",
+      width: (r - l) / width * 100 + "%", height: (t - b) / height * 100 + "%" });
+    mark.onclick = () => { label.textContent = mark.title; };
+    canvas.append(mark);
+  }
+  if (!canvas.children.length) return null;
+  map.append(rotate, label, canvas);
+  return map;
+}
+function pageReview(card, info, url, offset, transcript) {
+  const badge = document.createElement("strong");
+  badge.textContent = [qualityLabels[info.status], ...info.reasons, info.verified ? "Human verified" : "Unverified",
+    info.model, info.revision].filter(Boolean).join(" · ");
+  card.append(document.createElement("br"), badge);
+  if (!Number.isSafeInteger(info.page) || info.page < 1) return;
+  const page = info.page + offset;
+  const panel = document.createElement("details"), title = document.createElement("summary");
+  title.textContent = "Review transcription · page " + page;
+  panel.append(title);
+  // Never load source PDFs while rendering the search results.
+  panel.ontoggle = () => {
+    panel.replaceChildren(title);
+    if (!panel.open) return;
+    const compare = document.createElement("div"), frame = document.createElement("iframe");
+    compare.style.display = "grid";
+    compare.style.gridTemplateColumns = "repeat(auto-fit, minmax(min(100%, 20rem), 1fr))";
+    frame.title = "Source page " + page;
+    frame.src = url + "#page=" + page;
+    frame.style.width = "100%";
+    frame.style.height = "60vh";
+    const text = document.createElement("pre");
+    text.textContent = transcript;
+    text.style.whiteSpace = "pre-wrap";
+    const side = document.createElement("div");
+    side.append(text);
+    const map = regionMap(info);
+    if (map) side.append(map);
+    compare.append(frame, side);
+    panel.append(compare);
+  };
+  card.append(panel);
+}
+function resultQualityFilter(rows) {
+  if (!rows.length) return;
+  const picker = document.createElement("select");
+  picker.setAttribute("aria-label", "Filter OCR quality in returned PDF results");
+  const filters = new Map([["all", () => true], ["Human verified", p => p.verified], ["Unverified", p => !p.verified]]);
+  for (const [status, label] of Object.entries(qualityLabels)) filters.set(label, p => p.status === status);
+  for (const { pages } of rows) for (const p of pages) for (const reason of p.reasons) {
+    filters.set("Reason · " + reason, p => p.reasons.includes(reason));
+  }
+  for (const [label, pass] of filters) {
+    let docs = 0, count = 0;
+    for (const row of rows) {
+      const matched = row.pages.filter(pass);
+      if (matched.length) docs++;
+      count += new Set(matched.map(p => p.page).filter(Number.isSafeInteger)).size;
+    }
+    const option = document.createElement("option");
+    option.value = label;
+    option.textContent = (label === "all" ? "Returned PDFs" : label) + " · " + docs + " records · " + count + " cited pages";
+    picker.append(option);
+  }
+  picker.onchange = () => {
+    for (const row of rows) row.card.hidden = !row.pages.some(filters.get(picker.value));
+  };
+  if (results.prepend) results.prepend(picker);
+  else results.append(picker);
+}
 function timestamp(evidence, field) {
   const canonical = field.replace("_ms", "_time_ms");
   const value = evidence.provenance?.[canonical] ?? evidence.provenance?.[field] ?? evidence["provenance." + canonical] ?? evidence["provenance." + field];
@@ -65,6 +177,7 @@ document.querySelector("#search").onsubmit = async (e) => {
     let data = await response.json();
     if (request !== current) return;
     let groups = data.responses || [data];
+    const pdfRows = [];
     let total = 0;
     for (let group of groups) {
       if (group.error) throw Error(group.error);
@@ -112,6 +225,7 @@ document.querySelector("#search").onsubmit = async (e) => {
           const firstTime = timestamp(first, "start_ms");
           if (firstTime !== null) link.href += "#t=" + firstTime;
         }
+        if (collection.profile === "pdf" && matches.length) pdfRows.push({ card, pages: matches.map(pageEvidence) });
         for (let match of matches) {
           let p = document.createElement("p");
           p.textContent = (match._source || match.source || {}).text || "";
@@ -129,6 +243,8 @@ document.querySelector("#search").onsubmit = async (e) => {
               card.append(seek);
             }
           }
+          if (collection.profile === "pdf") pageReview(card, pageEvidence(match), mediaURL,
+            Math.max(1, source.metadata?.page_start || 1) - 1, p.textContent);
           card.append(p);
         }
         let evidence = document.createElement("details"),
@@ -153,6 +269,7 @@ document.querySelector("#search").onsubmit = async (e) => {
         results.append(graph);
       }
     }
+    resultQualityFilter(pdfRows);
     status.textContent =
       total +
       " results. Semantic and graph modes require their enrichment stages to finish.";
