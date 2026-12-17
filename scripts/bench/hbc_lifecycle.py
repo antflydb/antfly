@@ -93,6 +93,29 @@ def worker_cycle(records, windows):
         "slower": sum(d > 0 for d in changes),
     }
     result["matched_windows"] = len({w for w, _ in pairs})
+    # Only same-position probes have comparable exposure to the first turn.
+    # Short cycles cannot support a p95. Preserve gaps and report maxima.
+    by_window = [[] for _ in range(windows)]
+    for key in pairs:
+        baseline, candidate = (samples[a][key] for a in ("defaults", "rows"))
+        if baseline["pos"] == candidate["pos"]:
+            by_window[key[0] - 1].append((baseline, candidate))
+    result["by_window"] = []
+    for window, group in enumerate(by_window, 1):
+        summary = {"window": window, "paired": len(group)}
+        for field in ("ns", "score_ns", "rerank_ns", "cpu_ns", "major"):
+            if not group or any("null" in (x[field], y[field]) for x, y in group):
+                continue
+            differences = [int(y[field]) - int(x[field]) for x, y in group]
+            if field == "major":
+                summary["major_faults_delta"] = sum(differences)
+            else:
+                name = "latency" if field == "ns" else field.removesuffix("_ns")
+                summary[name + "_mean_delta_ms"] = sum(differences) / len(group) / 1e6
+                if field == "ns":
+                    summary["max_delta_ms"] = max(differences) / 1e6
+                    summary["slower"] = sum(value > 0 for value in differences)
+        result["by_window"].append(summary)
     for arm, data in samples.items():
         times = sorted(int(data[k]["ns"]) for k in pairs)
         result[arm] = {
