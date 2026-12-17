@@ -308,6 +308,24 @@ class Lifecycle(unittest.TestCase):
                 receipt() + "\ncheckpoint_window_pair defaults_ns=100 candidate_ns=104"
             )
 
+    def test_charged_throughput_counts_policy_waits(self):
+        self.assertTrue(summarize(receipt())["drain_throughput_ok"])
+        run = summarize(
+            receipt().replace(
+                "arm=rows work_ns=1000000000", "arm=rows work_ns=1200000000"
+            )
+        )
+        self.assertTrue(run["throughput_ok"])
+        self.assertFalse(run["drain_throughput_ok"])
+        run = summarize(
+            receipt().replace(
+                "arm=defaults work_ns=1000000000 wait_ns=2000000000",
+                "arm=defaults work_ns=1000000000 wait_ns=0",
+            )
+        )
+        self.assertTrue(run["throughput_ok"])
+        self.assertFalse(run["drain_throughput_ok"])
+
     def test_costs(self):
         rows = summarize(receipt())["rows"]
         self.assertEqual(rows["physical_bytes_per_insert"], 20)

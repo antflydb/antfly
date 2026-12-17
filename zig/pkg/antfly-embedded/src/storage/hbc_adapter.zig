@@ -4301,6 +4301,42 @@ const RowCheckpointSchedule = struct {
     last_commit: AtomicU64 = .init(0),
     last_checkpoint_activity: AtomicU64 = .init(0),
 
+    // The foreground mutation lane serializes commits. Publish the three
+    // earlier times before last_commit. Only advisory idle scheduling uses
+    // the history, never visibility or the WAL pressure path.
+    prior: [3]AtomicU64 = @splat(.init(0)),
+    last_build_ns: AtomicU64 = .init(0),
+
+    fn recordCommit(self: *@This(), at: u64, adaptive: bool) void {
+        if (adaptive) {
+            self.prior[2].store(self.prior[1].load(.monotonic), .monotonic);
+            self.prior[1].store(self.prior[0].load(.monotonic), .monotonic);
+            self.prior[0].store(self.last_commit.load(.monotonic), .monotonic);
+        }
+        self.last_commit.store(at, .release);
+    }
+
+    // An idle poll may follow a short append burst well before quiet_ns.
+    // Require four commits after the last checkpoint and four missed
+    // intervals at the slowest recent cadence. Charge the previous build
+    // (including handoff) too. Retain ordinary pacing at the full rewrite
+    // boundary and when the WAL cannot amortize one delta slot.
+    fn burstDrained(self: *const @This(), at: u64, wal: u64, retained: u64, depth: usize) bool {
+        if (depth >= managedPostingMaxDeltaSegments or retained == 0 or
+            retained > managedPostingIdleCheckpointWalBytes or wal *| managedPostingMaxDeltaSegments < retained) return false;
+        const last = self.last_commit.load(.acquire);
+        const checkpoint = self.last_checkpoint_activity.load(.acquire);
+        var interval = @max(25 * std.time.ns_per_ms, self.last_build_ns.load(.acquire));
+        var newer = last;
+        for (&self.prior) |*stamp| {
+            const earlier = stamp.load(.monotonic);
+            if (earlier <= checkpoint or earlier >= newer) return false;
+            interval = @max(interval, newer - earlier);
+            newer = earlier;
+        }
+        return at -| last >= interval *| 4;
+    }
+
     fn idleForRewrite(self: *const @This(), observed: u64, at: u64) bool {
         const last = @max(observed, self.last_commit.load(.acquire), self.last_checkpoint_activity.load(.acquire));
         return observed != 0 and at -| last >= (posting_rows.Policy{}).max_age_ns;
@@ -4339,6 +4375,29 @@ const RowCheckpointSchedule = struct {
         return activity == 0 or at -| activity >= (posting_rows.Policy{}).max_age_ns;
     }
 };
+
+test "native posting row debt is revision scoped across adaptive idle bursts" {
+    var schedule: RowCheckpointSchedule = .{};
+    const ms = std.time.ns_per_ms;
+    const retained = 8 * 1024 * 1024;
+    const wal = retained / managedPostingMaxDeltaSegments;
+    for (1..4) |i| schedule.recordCommit(i * 10 * ms, true);
+    try std.testing.expect(!schedule.burstDrained(200 * ms, wal, retained, 0));
+    schedule.recordCommit(40 * ms, true);
+    try std.testing.expect(!schedule.burstDrained(139 * ms, wal, retained, 0));
+    try std.testing.expect(schedule.burstDrained(140 * ms, wal, retained, 0));
+    try std.testing.expect(!schedule.burstDrained(140 * ms, wal - 1, retained, 0));
+    try std.testing.expect(!schedule.burstDrained(140 * ms, wal, retained, managedPostingMaxDeltaSegments));
+    try std.testing.expect(!schedule.burstDrained(140 * ms, retained * 2, managedPostingIdleCheckpointWalBytes + 1, 0));
+    schedule.last_build_ns.store(500 * ms, .release);
+    try std.testing.expect(!schedule.burstDrained(2000 * ms, wal, retained, 1));
+    schedule.last_build_ns.store(0, .release);
+    schedule.last_checkpoint_activity.store(10 * ms, .release);
+    try std.testing.expect(!schedule.burstDrained(140 * ms, wal, retained, 1));
+    schedule.recordCommit(200 * ms, true);
+    try std.testing.expect(!schedule.burstDrained(839 * ms, wal, retained, 1));
+    try std.testing.expect(schedule.burstDrained(840 * ms, wal, retained, 1));
+}
 
 const NativePostingRowDebts = std.AutoHashMapUnmanaged(u64, ?NativePostingRowDebt);
 
@@ -12113,7 +12172,9 @@ pub const HBCIndex = struct {
         try self.installPreparedExperimentalPostingCheckpointRebasedTail(posting_store, &prepared, build.rebase_source orelse build.source_generation, build.staged_readers, build.staged_rebase);
         // A slow build may itself exceed the entire age interval. Do not
         // start another optional repack immediately after installing it.
-        self.row_checkpoint_schedule.last_checkpoint_activity.store(nowNs(), .release);
+        const installed_ns = nowNs();
+        self.row_checkpoint_schedule.last_build_ns.store(installed_ns -| build.queued_ns, .release);
+        self.row_checkpoint_schedule.last_checkpoint_activity.store(installed_ns, .release);
         std.log.info("dense checkpoint handoff generation={} sequence={} kind={s} completed_wait_ns={} prepare_ns={} install_ns={} written_bytes={} retained_bytes={} attempt={}_{}", .{
             build.segment_generation,                 build.covered_source_sequence,                     @tagName(build.kind),
             prepare_started_ns -| build.completed_ns, install_started_ns -| prepare_started_ns,          nowNs() -| install_started_ns,
@@ -13534,7 +13595,7 @@ pub const HBCIndex = struct {
         // Aborts, coverage-only commits and maintenance do not extend the
         // activity window. Only count rows visible in the committed view.
         if (source_commit and touched_keys.len != 0)
-            self.row_checkpoint_schedule.last_commit.store(nowNs(), .release);
+            self.row_checkpoint_schedule.recordCommit(nowNs(), self.resource_manager != null and self.resource_manager.?.dense_adaptive_row_idle);
         if (trace_capture) publication_finished = nowNs();
         if (builtin.is_test) self.lifecycle_test.folded += packed_runs;
         if (skipped_row_payload > 0) {
@@ -21033,6 +21094,13 @@ pub const HBCIndex = struct {
         if (generation.row_debt_deadline_ns == std.math.maxInt(u64)) return false;
         const at = nowNs();
         if (self.resource_manager) |manager| {
+            if (manager.dense_adaptive_row_idle and manager.dense_batch_row_repack and
+                phase == .idle and generation.row_debt_deadline_ns == 0 and !generation.row_urgent and
+                !manager.shouldDeferSoftCompactionForDerivedReplay())
+            {
+                const store = if (self.experimental_posting_write_store) |*active| active else return false;
+                if (self.row_checkpoint_schedule.burstDrained(at, wal_bytes, store.segment_bytes, delta_count)) return true;
+            }
             if (manager.dense_batch_row_repack and generation.row_ingest_deadline_ns == 0 and
                 self.row_checkpoint_schedule.deferSoftChunks(phase, at, generation.row_urgent, wal_bytes, delta_count)) return false;
             if (manager.dense_defer_age_repack and self.row_checkpoint_schedule.deferAge(

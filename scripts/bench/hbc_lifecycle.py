@@ -962,6 +962,17 @@ def summarize(log, *, payload_only=False):
         == ("1 passed; 0 skipped; 0 failed; 0 leaked." in log),
         "inconsistent benchmark exit",
     )
+
+    # A fast apply path can conceal slower progress if clients drain at
+    # every boundary. Keep this separate from the ordinary search gate.
+    def charged_ns(arm):
+        return int(get("cumulative", arm, count=n)[-1]["apply_ns"]) + sum(
+            int(r["work_ns"]) + int(r["wait_ns"]) for r in get("idle", arm, count=n)
+        )
+
+    result["drain_throughput_ok"] = 95 * charged_ns("rows") < 100 * charged_ns(
+        "defaults"
+    )
     result["full_coverage"] = all(
         result[arm]["full_windows"] for arm in ("defaults", "rows")
     )
@@ -1098,7 +1109,18 @@ if __name__ == "__main__":
                 *(summarize(path.read_text()) for path in args.other_load),
             ]
             passed = check_lifecycle(*runs)
-            print(json.dumps({"lifecycle_ok": passed, "runs": runs}, indent=2))
+            print(
+                json.dumps(
+                    {
+                        "lifecycle_ok": passed,
+                        "drain_throughput_ok": all(
+                            r["drain_throughput_ok"] for r in runs
+                        ),
+                        "runs": runs,
+                    },
+                    indent=2,
+                )
+            )
             raise SystemExit(0 if passed else 1)
         passed = check_orders(report, other)
         if args.require_full:

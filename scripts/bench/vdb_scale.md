@@ -301,6 +301,48 @@ apply took 119.6 ms versus 128.6 ms without it. With reuse second,
 apply took 119.9 ms versus 104.1 ms without it. The read savings
 repeat. These short apply samples cannot establish throughput parity.
 
+### Adaptive idle scheduling
+
+Repeat the preceding nine-window experiment with
+`ANTFLY_EXPERIMENT_ADAPTIVE_ROW_IDLE=1` on the candidate. This experiment
+only advances optional consolidation of due soft debt. It requires four
+source commits since the last checkpoint. After the last commit it waits
+for four times the largest of the three commit gaps, previous build and
+handoff duration, and 25 ms. The regular quiet rule still applies if
+earlier. A delta must have room in the chain, retained segments must
+total at most 64 MiB, and the WAL must cover at least one eighth of that
+size. Active replay pressure blocks acceleration. Urgent and required
+work retain their existing triggers.
+
+Binary `f0733628b44d04cd3480649e85c304bff4c965348262ab272f028f473b342da4`
+ran both traffic patterns in both orders. All four matched the prior
+ordered digest at 37 boundaries and recovered 549/800 hits. Eight delta
+windows each waited one 500 ms polling interval. The final full rewrite
+still waited two seconds. Total waiting dropped from 18.01–18.27 s to
+6.00–6.09 s. The benchmark measures time until a successful poll, which
+includes polling granularity.
+
+| Measurement | PR defaults | Adaptive candidate |
+|---|---:|---:|
+| Search during ingestion | 2.44–2.79 ms | 0.99–1.17 ms |
+| Published before drain | 1.32–1.44 ms | 0.82–1.01 ms |
+| Worker, continuous | 1.54–1.62 ms | 1.11–1.15 ms |
+| Worker, intermittent | 1.54–1.57 ms | 1.95–2.44 ms |
+| Drained warm | 1.29–1.63 ms | 0.79–0.84 ms |
+| Guest reads / writes | 3,289–3,290 / 106–118 | 269–270 / 103–115 |
+| Logical bytes per WAL byte | 2.64 | 2.28 |
+| Device write bytes per insert | 1,460 | 1,470 |
+| Active consolidation work | 3.57–3.95 s | 0.22–0.32 s |
+| Apply rows/s | 6,387–6,806 | 27,397–28,271 |
+| Rows/s charging work and waits | 2,698–2,899 | 2,604–2,680 |
+
+`lifecycle_ok` checks ordered results, steady latency, apply throughput
+and coverage. The separate `drain_throughput_ok` requires less than
+5% throughput loss after including work and eligibility waits in each
+run. Three of four runs failed this additional check. Keep the setting
+experimental. These small burst results do not establish a gain on
+large replacement indexes.
+
 ### Isolate cold checkpoint reads
 
 Build just the checkpoint test with `zig build install-checkpoint-layout-bench`
@@ -2547,3 +2589,21 @@ schedules and reconciles progress and checkpoint summaries. It separates
 ingestion from drain and measures device traffic through the last sample.
 A missing catch-up time or searchable sequence remains unknown. A diagnostic
 cannot qualify a configuration or replace the restart and recall checks.
+
+### Replacement witness overlap
+
+For timed receipts with observation intervals,
+`source_progress.driver_timing.scheduled_reads` separates serving arrivals
+scheduled inside a replacement vector probe from other ingestion arrivals.
+Membership uses the half-open interval from probe start to finish and
+includes skipped slots. The final acknowledgement ends ingestion.
+Out-of-order finishes do not affect grouping. The benchmark charges all
+diagnostic time to ingestion and retains every slot in the main gates.
+
+In the earlier 1M plus 250K campaign, shipping skipped 240 of 2,329 slots
+during probes and 5 of 3,846 outside. The row repack trial skipped 8,136
+of 13,116 during probes and 371 of 12,896 outside. These are associations.
+The replacement probe and active reader may stall on the same resource.
+A separate controlled experiment must distinguish shared pressure from
+contention induced by the probe. Neither rate includes post-ingestion
+drain arrivals.

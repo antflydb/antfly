@@ -58,7 +58,7 @@ def check(ok, message):
         raise ValueError(message)
 
 
-def driver_timing(records, ingestion_s, writes):
+def driver_timing(records, ingestion_s, writes, arrivals=None):
     """Partition elapsed ingestion time without changing the throughput denominator."""
     check(math.isfinite(ingestion_s) and ingestion_s > 0, "invalid ingestion time")
     check(all(math.isfinite(w) and w >= 0 for w in writes), "invalid write duration")
@@ -74,6 +74,7 @@ def driver_timing(records, ingestion_s, writes):
     }
     if not records or any("observation_s" not in rec for rec in records):
         return result
+    probes = []
     totals = {}
     prior = 0.0
     for rec in records:
@@ -96,6 +97,30 @@ def driver_timing(records, ingestion_s, writes):
             if begin < ingestion_s:
                 check(end <= ingestion_s, "observation overlaps final write")
                 totals[name] = totals.get(name, 0.0) + end - begin
+                if name == "vector_probe":
+                    probes.append((begin, end))
+    if arrivals is not None:
+        # Membership uses the scheduled arrival, including skipped slots.
+        # A slow request can straddle a boundary. This describes exposure,
+        # never an attribution of its entire cost to a witness.
+        groups = {"during_vector_probe": [], "outside_vector_probe": []}
+        pos = 0
+        for read in sorted(arrivals, key=lambda r: r["i"]):
+            due = read["i"] * 0.5
+            if due >= ingestion_s:
+                break
+            while pos < len(probes) and probes[pos][1] <= due:
+                pos += 1
+            inside = pos < len(probes) and probes[pos][0] <= due
+            groups["during_vector_probe" if inside else "outside_vector_probe"].append(
+                read
+            )
+        result["vector_probe_count"] = len(probes)
+        result["vector_probe_max_s"] = max((b - a for a, b in probes), default=None)
+        result["scheduled_reads"] = {
+            k: serving_phases(group, ingestion_s)["ingestion"]
+            for k, group in groups.items()
+        }
     diagnostics = math.fsum(totals.values())
     check(diagnostics <= remaining + 1e-6, "observations exceed driver time")
     result.update(
@@ -183,7 +208,7 @@ def indexing_intervals(records, kind):
 
 
 def source_progress(
-    path, preload, expected_rows=None, *, ingestion_s=None, writes=None
+    path, preload, expected_rows=None, *, ingestion_s=None, writes=None, arrivals=None
 ):
     """The primary replay target can lead even a fully synced posting WAL."""
     out = {
@@ -268,7 +293,7 @@ def source_progress(
                     previous[name] = value
     check(last is not None and last.get("phase") == "drain", "missing drain sample")
     if ingestion_s is not None:
-        out["driver_timing"] = driver_timing(loading, ingestion_s, writes)
+        out["driver_timing"] = driver_timing(loading, ingestion_s, writes, arrivals)
     # Include the final acknowledgement as the baseline for drain.
     phases = {"ingestion": loading, "drain": loading[-1:] + draining}
     if expected_rows is not None and expected_rows > 250_000:
@@ -1037,7 +1062,12 @@ def diagnose(root, device):
     samples, writes, checkpoints = _schedule(root, r)
     path = root / "progress.jsonl"
     progress = source_progress(
-        path, r["preload"], r["rows"], ingestion_s=r["ingestion_s"], writes=writes
+        path,
+        r["preload"],
+        r["rows"],
+        ingestion_s=r["ingestion_s"],
+        writes=writes,
+        arrivals=samples,
     )
     last = None
     with path.open() as stream:
@@ -1182,6 +1212,7 @@ def read(root, device):
             r["rows"],
             ingestion_s=r["ingestion_s"],
             writes=writes,
+            arrivals=samples,
         ),
         "rows_per_s": rows / r["ingestion_s"],
         "tail_rows_per_s": r.get("tail_rows_per_s"),
