@@ -21,6 +21,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -33,7 +34,14 @@ import (
 // each candidate. An operator can switch the alias back during rollback.
 type corpusPipeline struct{ units, chunks, text, pages string }
 
-var pinnedReader = regexp.MustCompile(`^[^@[:space:]]+@[0-9a-fA-F]{40}$`)
+var readerReference = regexp.MustCompile(`^(?:hf:)?([a-zA-Z0-9_.-]+)/([a-zA-Z0-9_.-]+)(?::[a-zA-Z0-9_.:-]+)?@(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$`)
+
+// Match the server's immutableAntflyModel registry reference rules.
+func pinnedReader(model string) bool {
+	m := readerReference.FindStringSubmatch(model)
+	return m != nil && m[1] != "." && m[1] != ".." && m[2] != "." && m[2] != ".."
+}
+
 var originalPipeline = corpusPipeline{corpusUnits, corpusChunks, corpusTextIndex, corpusUnitsIndex}
 
 func selectPipeline(suffix string) (corpusPipeline, error) {
@@ -47,6 +55,11 @@ func selectPipeline(suffix string) (corpusPipeline, error) {
 }
 
 func migrateCmd(args []string) error {
+	return runMigration(args, os.Stdout)
+}
+func runMigration(args []string, output io.Writer) error {
+	report := json.NewEncoder(output)
+	report.SetIndent("", "  ")
 	f := flag.NewFlagSet("migrate", flag.ContinueOnError)
 	endpoint := f.String("url", DefaultAntflyURL, "Antfly API root")
 	table := f.String("table", "", "Required PDF table from the serving collection")
@@ -71,6 +84,22 @@ func migrateCmd(args []string) error {
 	if f.NArg() != 0 || *suffix == "" || *table == "" {
 		return fmt.Errorf("provide --pipeline and --table without positional arguments")
 	}
+	var errFlag error
+	f.Visit(func(option *flag.Flag) {
+		switch option.Name {
+		case "batch-size", "from-key", "to-key":
+			if *action != "start" {
+				errFlag = fmt.Errorf("--%s only applies to start", option.Name)
+			}
+		case "job":
+			if *action != "advance" && *action != "cancel" && *action != "status" {
+				errFlag = fmt.Errorf("--job requires advance, status or cancel")
+			}
+		}
+	})
+	if errFlag != nil {
+		return errFlag
+	}
 	target, err := pipelineTarget(*endpoint, *table)
 	if err != nil {
 		return err
@@ -89,7 +118,7 @@ func migrateCmd(args []string) error {
 		return err
 	}
 	if *action == "plan" {
-		return printCorpusJSON(map[string]string{"table": *table, "units": p.units, "chunks": p.chunks, "text": p.text, "pages": p.pages, "alias": *alias})
+		return report.Encode(map[string]string{"table": *table, "units": p.units, "chunks": p.chunks, "text": p.text, "pages": p.pages, "alias": *alias})
 	}
 	if p == originalPipeline && *action != "restore" {
 		return fmt.Errorf("use restore for the original v1 pipeline")
@@ -119,6 +148,21 @@ func migrateCmd(args []string) error {
 		}
 		return byName, nil
 	}
+	if *action == "start" || *action == "advance" || *action == "attach" || *action == "promote" {
+		if *action == "advance" && *job == 0 {
+			return fmt.Errorf("advance requires --job")
+		}
+		if *action == "start" && (*limit < 1 || *limit > 1000 || (*to != "" && *from >= *to)) {
+			return fmt.Errorf("start requires an ordered key range and batch-size 1..1000")
+		}
+		catalog, e := inventory()
+		if e != nil {
+			return e
+		}
+		if catalog[p.units].Kind != "asset" || catalog[p.chunks].Kind != "chunk" || catalog[p.chunks].Source != p.units {
+			return fmt.Errorf("expected %s to consume %s", p.chunks, p.units)
+		}
+	}
 	jobs := "/artifacts/" + p.units + "/reprocess-jobs"
 	var result json.RawMessage
 	switch *action {
@@ -144,17 +188,18 @@ func migrateCmd(args []string) error {
 				return fmt.Errorf("artifact %s already exists, inspect the existing stage before continuing", name)
 			}
 		}
-		if _, e = request("PUT", "/artifacts/"+p.units+"/enrichment", units); e != nil {
+		create := func(name string, definition any) error {
+			_, err := corpusRequestHeaders(ctx, client, http.MethodPut, base+"/artifacts/"+name+"/enrichment", definition, http.Header{"If-None-Match": {"*"}}, nil)
+			return err
+		}
+		if e = create(p.units, units); e != nil {
 			return e
 		}
-		if _, e = request("PUT", "/artifacts/"+p.chunks+"/enrichment", chunks); e != nil {
+		if e = create(p.chunks, chunks); e != nil {
 			return fmt.Errorf("registered %s but failed to register %s: %w", p.units, p.chunks, e)
 		}
-		return printCorpusJSON(map[string]string{"units": p.units, "chunks": p.chunks})
+		return report.Encode(map[string]string{"units": p.units, "chunks": p.chunks})
 	case "start":
-		if *job != 0 || *limit < 1 || *limit > 1000 || (*to != "" && *from >= *to) {
-			return fmt.Errorf("start requires a new job, ordered key range and batch-size 1..1000")
-		}
 		result, err = request("POST", jobs, map[string]any{"advance": false, "selection": "incomplete", "limit": *limit, "from_key": *from, "to_key": *to})
 	case "advance", "status", "cancel":
 		if *job == 0 {
@@ -181,13 +226,6 @@ func migrateCmd(args []string) error {
 				return e
 			}
 			defer unlock()
-			catalog, e := inventory()
-			if e != nil {
-				return e
-			}
-			if catalog[p.units].Kind != "asset" || catalog[p.chunks].Kind != "chunk" || catalog[p.chunks].Source != p.units {
-				return fmt.Errorf("expected %s to consume %s", p.chunks, p.units)
-			}
 			// A successfully qualified pilot manifest may cover only a subset
 			// of the live table. Fail closed on additional or unobserved rows.
 			tableInfo, e := request("GET", "", nil)
@@ -250,16 +288,7 @@ func migrateCmd(args []string) error {
 			if e != nil {
 				return e
 			}
-			var idx struct {
-				Config struct {
-					Type    string
-					Sources []struct{ Artifact string }
-				}
-			}
-			if e = json.Unmarshal(raw, &idx); e != nil {
-				return e
-			}
-			if idx.Config.Type != "full_text" || len(idx.Config.Sources) != 1 || idx.Config.Sources[0].Artifact != target.artifact {
+			if !pipelineTextIndex(raw, target.artifact) {
 				return fmt.Errorf("unexpected source for %s", target.name)
 			}
 			if *action == "promote" {
@@ -273,7 +302,7 @@ func migrateCmd(args []string) error {
 			}
 		}
 		if *action == "attach" {
-			return printCorpusJSON(q)
+			return report.Encode(q)
 		}
 		require := "complete"
 		if restore {
@@ -283,14 +312,34 @@ func migrateCmd(args []string) error {
 		if *expected != "" {
 			body["expected_index"] = *expected
 		}
-		result, err = request("PUT", "/index-aliases/"+*alias, body)
+		path := "/index-aliases/" + *alias
+		result, err = request("PUT", path, body)
+		if err != nil {
+			return err
+		}
+		// A replay returns the original receipt, even after a later rollback.
+		current, e := request("GET", path, nil)
+		if e != nil {
+			return fmt.Errorf("alias change acknowledged but current binding unverified: %w", e)
+		}
+		var binding struct {
+			Index string
+			Key   string `json:"idempotency_key"`
+		}
+		if e = json.Unmarshal(current, &binding); e != nil {
+			return e
+		}
+		if binding.Index != p.text || binding.Key != *key {
+			return fmt.Errorf("alias change superseded, %s currently points at %q", *alias, binding.Index)
+		}
+		result = current
 	default:
 		return fmt.Errorf("unknown migration action %q", *action)
 	}
 	if err != nil {
 		return err
 	}
-	return printCorpusJSON(result)
+	return report.Encode(result)
 }
 
 type pipelineArtifact struct {
@@ -356,4 +405,18 @@ func migrationSourceIndex(raw []byte) (string, error) {
 		return "", fmt.Errorf("no versioned document index for source coverage")
 	}
 	return selected, nil
+}
+
+func pipelineTextIndex(raw []byte, artifact string) bool {
+	var idx struct {
+		Config struct {
+			Type, Field string
+			Sources     []struct{ Artifact, Field string }
+		}
+	}
+	if json.Unmarshal(raw, &idx) != nil || idx.Config.Type != "full_text" || len(idx.Config.Sources) != 1 {
+		return false
+	}
+	source := idx.Config.Sources[0]
+	return source.Artifact == artifact && (source.Field == "text" || idx.Config.Field == "text") && (source.Field == "" || source.Field == "text") && (idx.Config.Field == "" || idx.Config.Field == "text")
 }

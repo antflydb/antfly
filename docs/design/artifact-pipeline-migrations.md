@@ -19,8 +19,10 @@ even if the original pages all succeeded.
 
 Reserve space for both sets of artifacts, postings and merge work until rollback
 expires. No source copy is required. During overlap, new writes may feed both
-pipelines. Restrict catalog mutations to one operator while staging. The two
-producer registrations are separate writes and the inventory check is advisory.
+pipelines. Restrict catalog mutations to one operator while staging. Each producer
+registration uses `If-None-Match: *` on the catalog snapshot used for the write.
+An existing declaration returns 412. The two writes are separate. Upgrade the
+API before staging and ensure intermediaries forward the conditional header.
 After an interrupted stage, inspect both definitions and finish the missing
 registration or choose a fresh suffix. Never silently overwrite a partial stage.
 
@@ -53,6 +55,7 @@ registration or choose a fresh suffix. Never silently overwrite a partial stage.
 6. Promote the chunk text alias with the exact previous physical name, a fresh
    idempotency key and complete readiness. The server validates the target
    against a catalog cut. Reuse that key only to reconcile the same request.
+   The CLI reads back the current binding to catch replay after rollback.
    Competing expected targets fail. An A → B → A sequence can satisfy an old
    name comparison, so serialize promotions. Retain the physical targets.
 7. Validate new searches and a fresh page traversal. Roll back with a reverse

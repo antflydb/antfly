@@ -339,6 +339,8 @@ and reprocess generation still match. This reuse also applies to synchronous
 
 If a recipe change returns HTTP 409 `artifact_producer_in_use`, retrying the same
 PUT cannot fix it. Give the replacement producer and its consumers fresh names.
+Use `If-None-Match: *` on the enrichment PUT to prevent replacing an existing
+declaration. A 412 means the producer already exists. Inspect it before continuing.
 Create a bounded job on the new extraction artifact with `selection: "incomplete"`
 and `advance: false`. Advance it explicitly and verify the actual page manifests.
 Attach replacement indexes after qualification. Keep the old indexes for rollback.

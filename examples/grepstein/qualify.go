@@ -18,6 +18,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -178,6 +179,9 @@ func qualifyPipeline(ctx context.Context, client *http.Client, tableURL, state s
 	if err != nil {
 		return q, err
 	}
+	if pipeline != originalPipeline && profile.Evidence != pdfPageEvidence {
+		return q, fmt.Errorf("versioned pipeline requires a PDF publication")
+	}
 	q.Profile = profile.Name
 	var publication struct {
 		SHA256 string `json:"sha256"`
@@ -189,10 +193,13 @@ func qualifyPipeline(ctx context.Context, client *http.Client, tableURL, state s
 	// Both public grep streams must be ready. Chunk completion alone does not
 	// establish that the extraction-unit index has published its new revision.
 	if checkIndexes {
-		for _, index := range []string{pipeline.text, pipeline.pages} {
+		for index, artifact := range map[string]string{pipeline.text: pipeline.chunks, pipeline.pages: pipeline.units} {
 			raw, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/indexes/"+index, nil)
 			if err != nil {
 				return q, err
+			}
+			if pipeline != originalPipeline && !pipelineTextIndex(raw, artifact) {
+				return q, fmt.Errorf("unexpected source for %s", index)
 			}
 			ready, err := indexComplete(raw)
 			if err != nil {
@@ -216,7 +223,8 @@ func qualifyPipeline(ctx context.Context, client *http.Client, tableURL, state s
 	group.SetLimit(concurrency)
 	var counts sync.Mutex
 	var scanErr error
-	reader := bufio.NewReader(file)
+	seal := sha256.New()
+	reader := bufio.NewReader(io.TeeReader(file, seal))
 	for workerCtx.Err() == nil {
 		var record corpusRecord
 		_, err := readCorpusLine(reader, &record)
@@ -257,6 +265,9 @@ func qualifyPipeline(ctx context.Context, client *http.Client, tableURL, state s
 	}
 	if err := ctx.Err(); err != nil {
 		return q, err
+	}
+	if fmt.Sprintf("%x", seal.Sum(nil)) != publication.SHA256 {
+		return q, fmt.Errorf("publication changed during qualification")
 	}
 	if q.Records == 0 {
 		return q, fmt.Errorf("empty extraction inventory")
@@ -373,6 +384,12 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 	if artifact.Route != profile.Route || artifact.Merge != "converged" || artifact.LastError != "" {
 		return q, fmt.Errorf("%s: extraction is failed, incomplete or unsupported (route=%q, merge=%q, error=%q)", record.ID, artifact.Route, artifact.Merge, artifact.LastError)
 	}
+	if unitsArtifact != corpusUnits {
+		record.unitsArtifact = unitsArtifact
+		if err = validateCandidatePDF(raw, record); err != nil {
+			return q, err
+		}
+	}
 	if profile.Evidence != pdfPageEvidence {
 		if profile.Evidence == groundedImageEvidence && (*artifact.Units != 1 || *coverage.Attempted != 1) {
 			return q, fmt.Errorf("%s: image requires exactly one completed native reader unit", record.ID)
@@ -430,4 +447,35 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 	q.Records++
 	q.Units = *artifact.Units
 	return q, nil
+}
+
+// Require the bytes, producer and raw manifest behind a candidate to match
+// the sealed publication. A converged summary alone can describe older work.
+func validateCandidatePDF(raw []byte, record corpusRecord) error {
+	var snapshot ocrSnapshot
+	if err := json.Unmarshal(raw, &snapshot); err != nil {
+		return err
+	}
+	m, err := snapshot.inventory()
+	if err != nil {
+		return fmt.Errorf("%s: %w", record.ID, err)
+	}
+	source, _ := record.Document["url"].(string)
+	uri, err := url.Parse(source)
+	if err != nil || !validProcessingLocator(uri) || corpusMIME(uri.Path) != "application/pdf" ||
+		!pdfDigestPattern.MatchString(m.PDFDigest) || m.PDFDigest != strings.TrimSuffix(path.Base(uri.Path), path.Ext(uri.Path)) ||
+		record.Document["version"] != m.PDFDigest+":"+uri.Query().Get("generation") ||
+		snapshot.ID != record.ID || m.Name != record.unitProducer() || m.URL != source {
+		return fmt.Errorf("%s: candidate producer or PDF identity differs from publication", record.ID)
+	}
+	meta, _ := record.Document["metadata"].(map[string]any)
+	first, okFirst := corpusMetadataNumber(meta["page_start"])
+	last, okLast := corpusMetadataNumber(meta["page_end"])
+	if !okFirst || !okLast || first < 1 || first != float64(int(first)) || last-first+1 != float64(m.Count) {
+		return fmt.Errorf("%s: candidate PDF page count differs from publication", record.ID)
+	}
+	if *m.Incomplete != 0 || m.Retryable == nil || *m.Retryable != 0 {
+		return fmt.Errorf("%s: incomplete candidate PDF", record.ID)
+	}
+	return nil
 }

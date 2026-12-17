@@ -22299,7 +22299,8 @@ pub const ApiHttpServer = struct {
         };
 
         const binding = common_config.provider_transport_route.managedDefault(self.configuredInferenceAPIURL(), self.antfly_provider != null) catch return error.InternalFailure;
-        const admitted = indexes_api.addEnrichmentWithProviderBinding(alloc, table_before.indexes_json, artifact_name, enrichment_json, binding) catch |err| {
+        const admitted = indexes_api.addEnrichmentWithProviderBinding(alloc, table_before.indexes_json, artifact_name, enrichment_json, binding, request.create_artifact_only) catch |err| {
+            if (err == error.ArtifactAlreadyExists) return error.ArtifactAlreadyExists;
             std.log.warn("artifact enrichment validation failed stage=assemble_table table={s} artifact={s} err={s} request_id={s}", .{ table_name, artifact_name, @errorName(err), request.request_id });
             switch (err) {
                 error.EnrichmentInUse => return error.DependencyConflict,

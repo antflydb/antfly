@@ -88,7 +88,12 @@ func nativeImageFixture(t *testing.T, variant uint8, asJPEG ...bool) []byte {
 	return data.Bytes()
 }
 
+func TestLocalNativeGCSMigration(t *testing.T) {
+	testLocalNativeGCSExtraction(t, nativeCorpusSmokeOptions{OCR: true, Migration: true})
+}
+
 type nativeCorpusSmokeOptions struct {
+	Migration                                    bool
 	Profile                                      string
 	OCR, HostedSTT, JPEG, FramedSTT, PolicyRetry bool
 }
@@ -233,6 +238,9 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 		readerConfig = filepath.Join(root, "reader.json")
 		inferenceURL = readerServer.URL
 		model := "e2e-reader"
+		if options.Migration {
+			model = "test/e2e-reader@" + strings.Repeat("a", 40)
+		}
 		if pictures {
 			model = imageFixtureModel
 		}
@@ -306,6 +314,55 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 	}
 	if last != nil || !qualification.Complete || (profile == "pdf" && qualification.Pages != 1) || (speech && (qualification.AudioRecords != 1 || qualification.TranscriptSegments != 2)) || (pictures && (qualification.ImageRecords != 1 || qualification.GroundedBlocks != 2)) {
 		t.Fatalf("native GCS qualification: %+v %v", qualification, last)
+	}
+	if options.Migration {
+		t.Setenv("GREPSTEIN_COLLECTIONS", "")
+		run := func(action, pipeline string, extra ...string) string {
+			var out bytes.Buffer
+			args := []string{"--action", action, "--pipeline", pipeline, "--url", endpoint, "--table", "gcs_e2e", "--state", root}
+			if err := runMigration(append(args, extra...), &out); err != nil {
+				t.Fatalf("%s: %v", action, err)
+			}
+			return out.String()
+		}
+		run("stage", "v2", "--reader-config", readerConfig, "--recovery-model", "test/recovery@"+strings.Repeat("b", 40), "--source-connection", "gcs-e2e", "--inference-url", inferenceURL)
+		job := run("start", "v2")
+		for i := 0; i < 6; i++ {
+			var status struct {
+				ID    uint64 `json:"job_id"`
+				Phase string
+			}
+			if err := json.Unmarshal([]byte(job), &status); err != nil || status.ID == 0 {
+				t.Fatal(job, err)
+			}
+			if status.Phase == "succeeded" {
+				break
+			}
+			job = run("advance", "v2", "--job", strconv.FormatUint(status.ID, 10))
+			if i == 5 {
+				t.Fatal(job)
+			}
+		}
+		candidate, _ := selectPipeline("v2")
+		for _, attached := range []bool{false, true} {
+			deadline := time.Now().Add(time.Minute)
+			for {
+				_, err := qualifyPipeline(ctx, client, tableURL, root, 2, candidate, attached)
+				if err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("candidate attached=%v: %v", attached, err)
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+			if !attached {
+				run("attach", "v2")
+			}
+		}
+		run("promote", "v2", "--idempotency-key", "activate-v2")
+		run("restore", "v1", "--expected-index", candidate.text, "--idempotency-key", "rollback")
+		return
 	}
 	// Expand through a separate sealed catalog containing both the accepted
 	// sample and one new PDF. Conditional insertion must never rewrite sample.

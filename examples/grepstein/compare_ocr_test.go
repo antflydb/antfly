@@ -63,12 +63,19 @@ func TestCompareOCR(t *testing.T) {
 		if err := json.Unmarshal([]byte(item.Raw), &inventory); err != nil {
 			t.Fatal(err)
 		}
-		inventory.PDFDigest = "identical"
+		inventory.Name = item.Name
+		inventory.URL = item.URL
+		inventory.PDFDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		data, _ := json.Marshal(inventory)
 		item.Raw = string(data)
 	}
 	if _, err := compareOCR(prior, candidate); err != nil {
 		t.Fatal(err)
+	}
+	forged := candidate
+	forged.Name = "document_units_v3"
+	if _, err := compareOCR(prior, forged); err == nil {
+		t.Fatal("accepted mismatched artifact identity")
 	}
 	changed := snapshot(3)
 	var inventory ocrInventory

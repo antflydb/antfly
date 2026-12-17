@@ -6968,18 +6968,18 @@ pub const HierarchyChildren = struct {
     level: []const u8,
     /// Producer name. Required for members. For units, select one extraction producer before paging.
     artifact: ?[]const u8 = null,
-    /// For unit traversal, follow the unique extraction producer of this index alias. Mutually exclusive with artifact.
-    index_alias: ?[]const u8 = null,
     /// Optional case-sensitive necessary literal for member traversal. The server may omit members only when their published text cannot contain it at the retained cut. Callers verify returned members. Unsupported or unproven plans may return the full traversal.
     literal_hint: ?std.json.Value = null,
+    /// For unit traversal, follow the unique extraction producer of this index alias. Mutually exclusive with artifact.
+    index_alias: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "parent", "parent", false },
         .{ "level", "level", false },
         .{ "artifact", "artifact", true },
-        .{ "index_alias", "index_alias", true },
         .{ "literal_hint", "literal_hint", true },
+        .{ "index_alias", "index_alias", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -7000,12 +7000,12 @@ pub const HierarchyChildren = struct {
             try jw.objectField("artifact");
             try jw.write(value);
         }
-        if (self.index_alias) |value| {
-            try jw.objectField("index_alias");
-            try jw.write(value);
-        }
         if (self.literal_hint) |value| {
             try jw.objectField("literal_hint");
+            try jw.write(value);
+        }
+        if (self.index_alias) |value| {
+            try jw.objectField("index_alias");
             try jw.write(value);
         }
         try jw.endObject();
