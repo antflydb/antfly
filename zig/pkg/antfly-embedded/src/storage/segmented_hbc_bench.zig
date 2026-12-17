@@ -735,6 +735,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const calibration = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_DEFAULTS_PAIR");
     const reverse = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_ROWS_FIRST");
     const paired_windows = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_PAIR_WINDOWS");
+    const compact_sort = lifecycle and !calibration and platform.env.getenvBool("ANTFLY_EXPERIMENT_COMPACT_RERANK_SORT");
     const skip_overflow = lifecycle and !calibration and platform.env.getenvBool("ANTFLY_EXPERIMENT_SKIP_STABLE_OVERFLOW");
     const count_bounds = lifecycle and !calibration and platform.env.getenvBool("ANTFLY_EXPERIMENT_COUNT_RERANK_BOUNDS");
     const fused = lifecycle and !calibration and platform.env.getenvBool("ANTFLY_EXPERIMENT_FUSED_NO_COPY");
@@ -745,7 +746,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const batch = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_BATCH_RERANK");
     if (distance and !batch) return error.DistanceRequiresLifecycleBatch;
     if (lifecycle) std.debug.print("checkpoint_loader mode={s}\n", .{if (distance) "distance" else if (batch) "batch" else "scalar"});
-    if (lifecycle) std.debug.print("checkpoint_lifecycle batch_rerank={} native_base={} calibration={} rows_first={} paired_windows={} fused={} count_bounds={} skip_overflow={}\n", .{ batch, native_base, calibration, reverse, paired_windows, fused, count_bounds, skip_overflow });
+    if (lifecycle) std.debug.print("checkpoint_lifecycle batch_rerank={} native_base={} calibration={} rows_first={} paired_windows={} fused={} count_bounds={} skip_overflow={} compact_sort={}\n", .{ batch, native_base, calibration, reverse, paired_windows, fused, count_bounds, skip_overflow, compact_sort });
     const measure_idle = lifecycle or platform.env.getenvBool("ANTFLY_BENCH_DRAIN_ROWS");
     const samples = try alloc.alloc(ServingProbe.Sample, if (lifecycle) ServingProbe.limit else 0);
     defer alloc.free(samples);
@@ -786,6 +787,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             slot.dir = try Directory.init("checkpoint-layout");
             slot.resources = @import("resource_manager.zig").ResourceManager.init(.{});
             if (lifecycle) resources.dense_count_rerank_bounds = row_arm and count_bounds;
+            if (lifecycle) resources.dense_compact_rerank_sort = row_arm and compact_sort;
             if (lifecycle) resources.dense_skip_stable_overflow = row_arm and skip_overflow;
             if (lifecycle) resources.dense_fused_no_copy = row_arm and fused;
             // Isolate process-wide experimental options from the PR control,

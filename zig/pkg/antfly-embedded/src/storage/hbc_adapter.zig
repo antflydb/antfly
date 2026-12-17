@@ -6674,15 +6674,17 @@ const ExperimentalPostingCheckpointBuild = struct {
         // Keep logging outside the measured append and finish intervals.
         const scan = result.scan_build;
         const patches = result.patch_stats;
-        std.log.info("dense checkpoint patch costs sequence={} attempts={} hits={} hit_bytes={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} node_bases={} node_patches={} node_saved={} quantized_bases={} quantized_patches={} quantized_saved={}", .{
+        std.log.info("dense checkpoint patch costs sequence={} attempts={} hits={} hit_bytes={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} node_bases={} node_patches={} node_saved={} quantized_bases={} quantized_patches={} quantized_saved={} generation={} kind={s} attempt={}_{}", .{
             self.covered_source_sequence, patches.attempts,     patches.hits,       patches.hit_bytes,       patches.node_lookup_ns,    patches.quantized_lookup_ns, patches.encode_ns,
-            patches.node_bases,           patches.node_patches, patches.node_saved, patches.quantized_bases, patches.quantized_patches, patches.quantized_saved,
+            patches.node_bases,           patches.node_patches, patches.node_saved, patches.quantized_bases, patches.quantized_patches, patches.quantized_saved,     self.segment_generation,
+            @tagName(self.kind),          self.queued_ns,       self.attempt,
         });
-        std.log.info("dense checkpoint delta scan generation={} sequence={} captured_wal_bytes={} source_values={} pending_checked={} changed_leaves={} written_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={} discovery_ns={} source_begin_ns={} rebuild_ns={} retained_manifests={}", .{
+        std.log.info("dense checkpoint delta scan generation={} sequence={} captured_wal_bytes={} source_values={} pending_checked={} changed_leaves={} written_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={} discovery_ns={} source_begin_ns={} rebuild_ns={} retained_manifests={} kind={s} attempt={}_{}", .{
             self.segment_generation, self.covered_source_sequence, self.flattened_wal_bytes, result.source_value_count,
             scan.pending_checked,    scan.changed_leaves,          scan.written_rows,        scan.deferred_dirty,
             scan.deferred_quantized, scan.deferred_projection,     scan.discovery_ns,        scan.source_begin_ns,
-            scan.rebuild_ns,         scan.retained_manifests,
+            scan.rebuild_ns,         scan.retained_manifests,      @tagName(self.kind),      self.queued_ns,
+            self.attempt,
         });
         if (self.kind == .delta and self.flattened_wal_bytes == 0 and result.source_value_count == 0 and result.scan_build.written_rows == 0) {
             // Abort the temporary writer before fsync/rename. Neither a new
@@ -22790,6 +22792,10 @@ pub const HBCIndex = struct {
         else
             null;
         lease.rerank = try manager.dense_rerank_admission.acquire(self.runtimeIo(), cancellation);
+    }
+
+    pub fn nativeCompactRerankSort(self: *const HBCIndex) bool {
+        return if (self.resource_manager) |manager| manager.dense_compact_rerank_sort else false;
     }
 
     pub fn nativeSkipStableOverflow(self: *const HBCIndex) bool {

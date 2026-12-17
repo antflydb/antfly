@@ -246,6 +246,9 @@ def fixture(arm):
         "progress": {"distinct_rank_one_ahead_of_checkpoint": 1},
         "checkpoint_bytes_per_row": 512,
     }
+    for phase in ("replacement_warm", "reopened_warm"):
+        cut = {"target": 129, "searchable": 129, "consolidated": 129}
+        m[phase] = {"start": cut, "end": cut.copy(), "n": 128, "ms": {"p95": 20}}
     return r, m
 
 
@@ -316,6 +319,36 @@ class CompareTests(unittest.TestCase):
                 )
                 self.assertEqual(checkpoint_work(path)["matched_layouts"], {})
                 self.assertEqual(checkpoint_summary(path)["wal_comparison"]["pairs"], 0)
+
+    def test_longest_checkpoint_only_joins_same_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            key = " generation=2 sequence=100 kind=delta"
+            worker = "dense checkpoint worker" + key + " success=true "
+            patch = "dense checkpoint patch costs" + key
+            lines = [
+                worker + "attempt=81_1 build_wall_ns=100 build_pause_ns=30",
+                worker + "attempt=81_2 build_wall_ns=80 build_pause_ns=50",
+                patch + " attempt=81_2 node_lookup_ns=60",
+                patch + " attempt=81_1 node_lookup_ns=10",
+                "dense checkpoint delta scan" + key + " attempt=81_1 rebuild_ns=20",
+                "dense checkpoint handoff" + key + " completed_wait_ns=99",
+            ]
+            path.write_text("\n".join(lines))
+            self.assertEqual(
+                checkpoint_work(path)["longest_builds_ns"]["delta.true"],
+                {
+                    "build_wall_ns": 100,
+                    "build_pause_ns": 30,
+                    "node_lookup_ns": 10,
+                    "rebuild_ns": 20,
+                },
+            )
+            path.write_text("\n".join(lines + [lines[3]]))
+            self.assertNotIn(
+                "node_lookup_ns",
+                checkpoint_work(path)["longest_builds_ns"]["delta.true"],
+            )
 
     def test_driver_observations_exclude_post_ack_and_keep_legacy_unknown(self):
         from vdb_compare import driver_timing
@@ -1136,6 +1169,13 @@ class CompareTests(unittest.TestCase):
             ["replacement_warm_unconsolidated", "reopened_warm_p95"],
         )
 
+    def test_no_warm_fields_in_any_arm_cannot_pass(self):
+        for _, m in self.inputs.values():
+            del m["replacement_warm"], m["reopened_warm"]
+        flags = compare(self.inputs)["arms"]["incremental"]["review"]
+        self.assertIn("missing_replacement_warm", flags)
+        self.assertIn("missing_reopened_warm", flags)
+
     def test_legacy_receipts_cannot_certify_replacement_latency(self):
         for _, m in self.inputs.values():
             m["replacement_warm"] = None
@@ -1204,6 +1244,11 @@ class CompareTests(unittest.TestCase):
             arm_args("row_overflow"),
             arm_args("row_bounds") + ["-e", "ANTFLY_EXPERIMENT_SKIP_STABLE_OVERFLOW=1"],
         )
+        self.assertEqual(
+            arm_args("row_sort"),
+            arm_args("row_overflow")
+            + ["-e", "ANTFLY_EXPERIMENT_COMPACT_RERANK_SORT=1"],
+        )
         for policy in (
             "row_edges",
             "row_io",
@@ -1211,12 +1256,14 @@ class CompareTests(unittest.TestCase):
             "row_directory",
             "row_bounds",
             "row_overflow",
+            "row_sort",
         ):
             parent = {
                 "row_cache": "row_edges",
                 "row_directory": "row_cache",
                 "row_bounds": "row_directory",
                 "row_overflow": "row_bounds",
+                "row_sort": "row_overflow",
             }.get(policy, "row_pack")
             arms = ("shipping", parent, policy)
             trials = {a: fixture(a) for a in arms}
@@ -1258,6 +1305,7 @@ class CompareTests(unittest.TestCase):
                     "row_directory",
                     "row_bounds",
                     "row_overflow",
+                    "row_sort",
                 ):
                     self.assertIn("no_published_compact_hints", issues())
                     path.write_text(
@@ -1267,21 +1315,26 @@ class CompareTests(unittest.TestCase):
                         + " compact_hint_bytes=4096"
                     )
                     candidate["checkpoint_work"] = checkpoint_work(path)
-                if policy in ("row_directory", "row_bounds", "row_overflow"):
+                if policy in (
+                    "row_directory",
+                    "row_bounds",
+                    "row_overflow",
+                    "row_sort",
+                ):
                     self.assertIn("no_published_directory_hints", issues())
                     path.write_text(
                         path.read_text()
                         + "\ndense posting checkpoint published kind=full edge_hint_bytes=4096 directory_hint_bytes=4096"
                     )
                     candidate["checkpoint_work"] = checkpoint_work(path)
-                if policy in ("row_bounds", "row_overflow"):
+                if policy in ("row_bounds", "row_overflow", "row_sort"):
                     self.assertIn(f"no_reopened_warm_gain_vs_{parent}", issues())
                     for phase in ("replacement_warm", "reopened_warm"):
                         candidate[phase]["ms"]["p95"] = 18
                     candidate["reads_per_row_through_validation"] = 3
                 self.assertEqual([], issues())
                 candidate["reads_per_row_through_validation"] = (
-                    4 if policy in ("row_bounds", "row_overflow") else 3
+                    4 if policy in ("row_bounds", "row_overflow", "row_sort") else 3
                 )
                 self.assertIn(
                     f"no_saving_reads_per_row_through_validation_vs_{parent}", issues()
