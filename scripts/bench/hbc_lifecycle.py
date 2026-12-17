@@ -438,8 +438,76 @@ def cold_chain(log):
         "hint_calls": sum(pair[0] for pair in hints.values()),
         "hint_bytes": sum(pair[1] for pair in hints.values()),
         "planned_neighbors": sum(pair[2] for pair in hints.values()),
+        "wal_by_cut": [int(row.get("wal", 0)) for row in layouts],
+        "direct_by_cut": [int(row.get("direct_node_bytes", 0)) for row in layouts],
+        "segment_by_cut": [int(row["written"]) for row in layouts],
+        "node_lookup_ns": sum(int(row.get("node_lookup_ns", 0)) for row in layouts),
+        "quantized_lookup_ns": sum(
+            int(row.get("quantized_lookup_ns", 0)) for row in layouts
+        ),
+        "recall": [
+            (int(r["recall_hits"]), int(r["recall_total"]))
+            for r in select("suffix", arm="delta")
+        ],
         "wall_ns": wall,
         "segment_bytes": sum(int(row["written"]) for row in layouts),
+    }
+
+
+def compare_node_budget(control, candidate):
+    for field in ("fixture", "boundaries", "order", "wal_by_cut", "recall"):
+        require(control[field] == candidate[field], "unmatched node trial " + field)
+    require(
+        len(candidate["recall"]) == 1
+        and 0 <= candidate["recall"][0][0] <= candidate["recall"][0][1]
+        and candidate["recall"][0][1] > 0,
+        "missing exhaustive recall",
+    )
+    require(
+        not any(control["direct_by_cut"]) and any(candidate["direct_by_cut"]),
+        "missing direct node treatment",
+    )
+    require(
+        all(
+            r["hint_calls"] > 0 and r["planned_neighbors"] > 0
+            for r in (control, candidate)
+        ),
+        "missing grouped control",
+    )
+    for side in (control, candidate):
+        require(
+            all(
+                len(side[key]) == 4
+                for key in ("wal_by_cut", "direct_by_cut", "segment_by_cut")
+            ),
+            "missing checkpoint boundary",
+        )
+    for i, wal in enumerate(candidate["wal_by_cut"]):
+        charge = candidate["direct_by_cut"][i]
+        previous = control["segment_by_cut"][i]
+        current = candidate["segment_by_cut"][i]
+        require(
+            wal > 0 and 0 <= charge <= min(64 * 1024 * 1024, wal // 16),
+            "invalid node charge",
+        )
+        require(
+            previous > 0 and current > 0,
+            "missing segment size",
+        )
+
+    def total(r, metric):
+        return sum(s[metric] for s in r["phases"].values())
+
+    return {
+        "lower_physical_reads": total(candidate, "reads") < total(control, "reads"),
+        "lower_wall_time": candidate["wall_ns"] < control["wall_ns"],
+        "lower_node_lookup": 0
+        < candidate["node_lookup_ns"]
+        < control["node_lookup_ns"],
+        "segment_growth_below_5pct": candidate["segment_bytes"]
+        < control["segment_bytes"] * 1.05,
+        "device_bytes_non_increasing": total(candidate, "read_bytes")
+        <= total(control, "read_bytes"),
     }
 
 
@@ -1384,7 +1452,14 @@ if __name__ == "__main__":
         metavar="CANDIDATE",
         help="Compare matched cold delta chains without issuing a lifecycle verdict",
     )
+    parser.add_argument(
+        "--direct-nodes",
+        action="store_true",
+        help="Compare bounded direct writes to grouped cold patch reads",
+    )
     args = parser.parse_args()
+    if args.direct_nodes and not args.cold_chain:
+        parser.error("--direct-nodes requires --cold-chain")
     if args.cold_chain:
         if (
             args.opposite_order
@@ -1397,6 +1472,14 @@ if __name__ == "__main__":
         a, b = (cold_chain(path.read_text()) for path in (args.log, args.cold_chain))
         for key in ("fixture", "boundaries", "order"):
             require(a[key] == b[key], "unmatched cold chain " + key)
+        if args.direct_nodes:
+            print(
+                json.dumps(
+                    {"control": a, "candidate": b, "checks": compare_node_budget(a, b)},
+                    indent=2,
+                )
+            )
+            raise SystemExit(0)
         require(a["segment_bytes"] == b["segment_bytes"], "unmatched segment bytes")
         if b["planned_neighbors"]:
             require(

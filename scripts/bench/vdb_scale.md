@@ -1353,6 +1353,26 @@ Publication logs count successful grouped advice calls. Require fewer
 physical reads through catch-up and validation than both the individual
 advice arm and shipping. Keep the optimization opt-in pending those checks.
 
+### Bounded direct node writes with grouped patch reads
+
+Compare grouped reads alone with grouped reads plus
+`ANTFLY_EXPERIMENT_NODE_PATCH_BUDGET` using
+`hbc_lifecycle.py control.log --cold-chain candidate.log --direct-nodes`.
+The planner skips prospective direct writes without charging the budget.
+Only serialization spends it. The planner still rejects gaps containing a
+whole unused page.
+
+On the 6,144-row, 1,536-dimensional Linux fixture at 300 read IOPS, both
+arm orders reduced physical reads from 1,010 to 954 and bytes read from
+26,103,808 to 25,255,936 across four 512-row increments. Segment bytes
+rose from 32,266,555 to 32,307,707 for 8,123,200 WAL bytes. Direct nodes
+consumed 490,989 budget bytes. Ordered results matched at all five
+boundaries and both arms recovered 503 of 800 exhaustive neighbors.
+Build plus publication fell from 3.436 to 3.004 seconds in one order and
+rose from 3.195 to 3.281 seconds in the other. Faster node lookup coincided
+with slower quantized lookup. Keep this option experimental until the
+physical savings produce a repeatable lifecycle benefit.
+
 ### Writer advice under pressure
 
 Use `--policy reserve_scan_edges` with `shipping`, `scan_edges` and
