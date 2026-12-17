@@ -4314,7 +4314,7 @@ const NativePostingRowDebtPlan = struct {
     // instead of invalidating every cached reader again one age window
     // later. Keep due work first and decline partial tails or extra turns.
     const IdleTail = struct {
-        entries: [32]NativePostingRowDebt = undefined,
+        entries: [64]NativePostingRowDebt = undefined,
         len: usize = 0,
         overflow: bool = false,
 
@@ -4355,8 +4355,13 @@ const NativePostingRowDebtPlan = struct {
             // A packed idle delta already funds a reader handoff. Absorb a
             // complete small tail only when both the due work and sealed
             // WAL dominate the extra bytes. Never add a separate checkpoint.
-            const funded = captured_bytes != 0 and self.len <= plan.len / 4 and
-                extra <= @min(256 * 1024, captured_bytes / 4, due_bytes / 4);
+            // Charge the tail against both the sealed input and the resulting
+            // batch. Young rows can occupy at most one third of the total
+            // by bytes and leaf count, even for small leaves.
+            const funded = captured_bytes != 0 and self.len <= plan.len / 2 and
+                extra <= @min(512 * 1024, captured_bytes / 3, due_bytes / 2);
+            if (builtin.is_test and captured_bytes != 0 and @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_SEARCH_LIFECYCLE"))
+                std.debug.print("checkpoint_tail selected={} young={} selected_bytes={} young_bytes={} captured_bytes={} funded={}\n", .{ plan.len, self.len, due_bytes, extra, captured_bytes, funded });
             if (!tiny and !ordinary and !funded) return;
             if (extra +| due_bytes > posting_rows.Policy.hard_bytes) return;
             for (self.entries[0..self.len]) |item| plan.consider(item, std.math.maxInt(u64));
@@ -6088,6 +6093,8 @@ test "checkpoint patch window bounds full node fallback and excludes compaction"
 const CheckpointPatchStats = struct {
     direct_node_bytes: usize = 0,
     edge_hint_bytes: usize = 0,
+    compact_hint_bytes: usize = 0,
+    directory_hint_bytes: usize = 0,
     window_calls: usize = 0,
     window_entries: usize = 0,
     window_bytes: usize = 0,
@@ -6178,6 +6185,10 @@ const StagedExperimentalPostingCheckpoint = struct {
 };
 
 const StreamingPostingWriter = struct {
+    // Charge only newly repacked serving chunks. Their source runs and
+    // redirects can be much larger and are primarily recovery inputs.
+    compact_budget: usize,
+    compact_hints: usize = 0,
     retain_edges: bool,
     alloc: Allocator,
     sink: *lsm_backend.storage_io.AtomicWriteSink,
@@ -6185,6 +6196,7 @@ const StreamingPostingWriter = struct {
 
     fn init(alloc: Allocator, sink: *lsm_backend.storage_io.AtomicWriteSink, manager: ?*resource_manager_mod.ResourceManager) @This() {
         return .{
+            .compact_budget = if (manager != null and manager.?.dense_repack_cache) 8 * 1024 * 1024 else 0,
             .retain_edges = builtin.os.tag == .linux and (if (manager) |rm| rm.dense_scan_edges else @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SCAN_EDGES")),
             .alloc = alloc,
             .sink = sink,
@@ -6194,6 +6206,48 @@ const StreamingPostingWriter = struct {
 
     fn appendValueAt(self: *@This(), id: u64, kind: vectorindex_posting_segment.EntryKind, sequence: u64, bytes: []const u8) !void {
         try self.appendValueBorrowedAt(id, kind, sequence, bytes);
+    }
+
+    // Stream the vector location directory under the remainder of the
+    // repack allowance. End at a whole page even when a block straddles it.
+    // Hints never change writer offsets or the segment's bytes.
+    const DirectorySink = struct {
+        sink: *lsm_backend.storage_io.AtomicWriteSink,
+        limit: usize,
+        advised: usize = 0,
+
+        fn init(owner: *StreamingPostingWriter, manager: ?*resource_manager_mod.ResourceManager) @This() {
+            const offset = owner.sink.len();
+            const budget = if (owner.retain_edges and manager != null and manager.?.dense_directory_cache) owner.compact_budget else 0;
+            return .{ .sink = owner.sink, .limit = std.mem.alignBackward(usize, offset, std.heap.pageSize()) +| budget };
+        }
+
+        pub fn len(self: *const @This()) usize {
+            return self.sink.len();
+        }
+
+        pub fn appendSlice(self: *@This(), bytes: []const u8) !void {
+            const retained = @min(bytes.len, self.limit -| self.len());
+            if (retained != 0) {
+                const before = self.sink.retainedEdgeBytes();
+                self.sink.retainNextEdges(retained, retained);
+                self.advised += self.sink.retainedEdgeBytes() - before;
+            }
+            try self.sink.appendSlice(bytes);
+        }
+    };
+
+    fn retainCompact(self: *@This(), bytes: usize) !void {
+        if (!self.retain_edges or self.compact_budget == 0) return;
+        try self.writer.alignForValue(self.sink, .row_chunk);
+        const page = std.heap.pageSize();
+        const start = self.sink.len();
+        const span = std.mem.alignForward(usize, start + bytes, page) - std.mem.alignBackward(usize, start, page);
+        if (span > self.compact_budget) return;
+        const before = self.sink.retainedEdgeBytes();
+        self.sink.retainNextEdges(bytes, bytes);
+        self.compact_hints += self.sink.retainedEdgeBytes() - before;
+        self.compact_budget -= span;
     }
 
     fn appendValueBorrowedAt(self: *@This(), id: u64, kind: vectorindex_posting_segment.EntryKind, sequence: u64, value: []const u8) !void {
@@ -6541,6 +6595,7 @@ const ExperimentalPostingCheckpointBuild = struct {
         );
         self.delta_append_ns = elapsedSince(append_start);
         result.patch_stats.edge_hint_bytes = writer.sink.retainedEdgeBytes();
+        result.patch_stats.compact_hint_bytes = writer.compact_hints;
         // Report completed scan work even when no rows can be published.
         // Keep logging outside the measured append and finish intervals.
         const scan = result.scan_build;
@@ -6967,6 +7022,8 @@ pub const HBCIndex = struct {
         folded: usize = 0,
         direct_node_bytes: usize = 0,
         edge_hint_bytes: usize = 0,
+        compact_hint_bytes: usize = 0,
+        directory_hint_bytes: usize = 0,
         window_entries: usize = 0,
         disk: @import("segmented_hbc_bench.zig").IoStart = .{},
         periods: ?*@import("segmented_hbc_bench.zig").BuildPeriods = null,
@@ -11937,6 +11994,8 @@ pub const HBCIndex = struct {
             self.lifecycle_test.segments += result.segment_len;
             self.lifecycle_test.direct_node_bytes += result.patch_stats.direct_node_bytes;
             self.lifecycle_test.edge_hint_bytes += result.patch_stats.edge_hint_bytes;
+            self.lifecycle_test.compact_hint_bytes += result.patch_stats.compact_hint_bytes;
+            self.lifecycle_test.directory_hint_bytes += result.patch_stats.directory_hint_bytes;
             self.lifecycle_test.window_entries += result.patch_stats.window_entries;
             if (self.lifecycle_test.periods) |periods| periods.record(build.admitted_test_ns, build.completed_ns);
         }
@@ -11944,7 +12003,7 @@ pub const HBCIndex = struct {
         // installed prefix independently of any rebased WAL tail. An
         // unstaged publication has unknown coverage, not zero manifests.
         const staged_root = if (build.staged_readers) |readers| experimentalPostingRootState(readers) else null;
-        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} direct_node_bytes={}", .{
+        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} compact_hint_bytes={} directory_hint_bytes={} direct_node_bytes={}", .{
             build.segment_generation,
             build.covered_source_sequence,
             result.segment_len,
@@ -11967,6 +12026,8 @@ pub const HBCIndex = struct {
             result.patch_stats.window_bytes,
             result.patch_stats.window_warm,
             result.patch_stats.edge_hint_bytes,
+            result.patch_stats.compact_hint_bytes,
+            result.patch_stats.directory_hint_bytes,
             result.patch_stats.direct_node_bytes,
         });
         if (build.kind == .delta) std.log.info("dense posting delta acceleration source_values={} changed_leaves={} scan_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={}", .{
@@ -13568,7 +13629,10 @@ pub const HBCIndex = struct {
         defer compact.deinit();
         const manifest = try compact.encode();
         defer alloc.free(manifest);
-        if (repack.compact) |chunk| try appendRowCheckpointValue(writer, sink, serial, .row_chunk, sequence, chunk.bytes);
+        if (repack.compact) |chunk| {
+            if (comptime @TypeOf(writer) == *StreamingPostingWriter) try writer.retainCompact(chunk.bytes.len);
+            try appendRowCheckpointValue(writer, sink, serial, .row_chunk, sequence, chunk.bytes);
+        }
         for (snapshot.runs) |run| {
             if ((try emitted.getOrPut(alloc, run.chunk.serial)).found_existing) continue;
             const redirect = try repack.encodeRedirect(run.chunk);
@@ -14054,7 +14118,8 @@ pub const HBCIndex = struct {
         std.mem.sort(ExperimentalVectorOverride, vector_overrides.items, {}, ExperimentalVectorOverride.lessThan);
 
         try writer.alignForValue(sink, .vector_directory);
-        var directory_writer = try vectorindex_hbc_vector_directory.StreamingWriter.init(alloc, sink);
+        var directory_sink = StreamingPostingWriter.DirectorySink.init(&output, foreground_manager);
+        var directory_writer = try vectorindex_hbc_vector_directory.StreamingWriter.init(alloc, &directory_sink);
         defer directory_writer.deinit();
         // Row count is at most the old row count plus the number of overlay
         // keys. Reserving this upper bound avoids corpus scans and descriptor
@@ -14071,11 +14136,11 @@ pub const HBCIndex = struct {
                 if (check) |active| try active(context.?);
                 try yieldExperimentalCheckpointForForeground(foreground_manager, pacing);
             }
-            try directory_writer.appendRow(sink, row.id, row.leaf, row.metadata);
+            try directory_writer.appendRow(&directory_sink, row.id, row.leaf, row.metadata);
             if (row.leaf) |value| base_reclaimer.observe(value);
             if (row.metadata) |value| base_reclaimer.observe(value);
         }
-        const vector_directory_finish = try directory_writer.finish(sink);
+        const vector_directory_finish = try directory_writer.finish(&directory_sink);
         std.log.info(
             "dense vector directory staged format=v2 rows={} leaves={} metadata={} blocks={} bytes={} values={} index={} root={}",
             .{
@@ -14107,6 +14172,7 @@ pub const HBCIndex = struct {
             .callback = check,
             .context = context,
         });
+        const hint_bytes = sink.retainedEdgeBytes();
         const staged = try staged_writer.finish(finish.admission_checksum);
         if (staged.bytes != finish.bytes) return error.InvalidStagedPostingSegment;
         std.log.info("dense posting checkpoint staging sequence={} bytes={} overlay_ns={} topology_ns={} scans_ns={} directory_ns={} sync_ns={} total_ns={} deferred_patches={}", .{
@@ -14120,6 +14186,7 @@ pub const HBCIndex = struct {
             .result = .{
                 .segment_len = staged.bytes,
                 .posting_count = posting_count,
+                .patch_stats = .{ .edge_hint_bytes = hint_bytes, .compact_hint_bytes = output.compact_hints, .directory_hint_bytes = directory_sink.advised },
             },
             .staged = staged,
         };
@@ -20410,6 +20477,12 @@ pub const HBCIndex = struct {
         key_views_storage: [][]const u8,
         values_storage: []?[]const u8,
     ) !void {
+        // This batch consumes every reference before the transaction lease
+        // can end. Sorted lookups already bypass borrowed metadata entries.
+        // Avoid re-admitting every rerank candidate on each query.
+        if (self.bypass_external_vector_cache and self.resource_manager != null and
+            self.resource_manager.?.dense_lease_batch_metadata and experimentalPostingGenerationFromTxn(txn) != null)
+            return self.getMetadataManySortedInTxnWithScratchUncached(txn, vector_ids, out_metadata, lookup_storage, key_views_storage, values_storage);
         return try vectorindex_hbc_index.getMetadataManySortedInTxnWithScratch(
             self,
             txn,
@@ -36668,14 +36741,14 @@ test "native posting row debt is revision scoped oldest first and bounded" {
     try std.testing.expectEqual(27, residual.len);
     residual.finish(&funded);
     try std.testing.expectEqual(137, funded.len);
-    residual.finishWithWal(&funded, 27 * 8192 * 4 - 1);
+    residual.finishWithWal(&funded, 27 * 8192 * 3 - 1);
     try std.testing.expectEqual(137, funded.len);
-    residual.entries[0].stats.physical_bytes += 5 * 8192 + 1;
+    residual.entries[0].stats.physical_bytes += 38 * 8192;
     residual.finishWithWal(&funded, 2 * 1024 * 1024);
     try std.testing.expectEqual(137, funded.len);
     residual.entries[0].stats.physical_bytes = 8192;
     var oversized = residual;
-    for (165..171) |id| {
+    for (165..203) |id| {
         var another = young;
         another.stats.identity.leaf = id;
         oversized.observe(&funded, another, 101);
@@ -36689,6 +36762,27 @@ test "native posting row debt is revision scoped oldest first and bounded" {
     funded.ingest = false;
     residual.finishWithWal(&funded, 1394406);
     try std.testing.expectEqual(164, funded.len);
+
+    // A 206-leaf idle checkpoint used to leave 44 younger fragments
+    // for another age interval despite a sufficient captured WAL.
+    var backing: [256]NativePostingRowDebt = undefined;
+    var large = NativePostingRowDebtPlan{ .workspace = &backing };
+    var pending = NativePostingRowDebtPlan.IdleTail{};
+    for (0..206) |i| {
+        var item = if (i < 162) early else young;
+        item.stats.identity.leaf = i + 1;
+        item.stats.physical_bytes = 8192;
+        pending.observe(&large, item, 101);
+    }
+    try std.testing.expectEqual(44, pending.len);
+    pending.finishWithWal(&large, 44 * 8192 * 3 - 1);
+    try std.testing.expectEqual(162, large.len);
+    large.len = 87;
+    pending.finishWithWal(&large, 1513509);
+    try std.testing.expectEqual(87, large.len);
+    large.len = 162;
+    pending.finishWithWal(&large, 1513509);
+    try std.testing.expectEqual(206, large.len);
 
     var storage: [10]NativePostingRowDebt = undefined;
     var batched = NativePostingRowDebtPlan{ .workspace = &storage };
@@ -37087,6 +37181,35 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
                 try std.testing.expectError(error.MissingPostingChunk, resolver.get(rows.snapshot.runs[0].chunk.serial));
             };
             try std.testing.expect(row_count > 0);
+            // The known-bad path fills the heap cache even though a leased
+            // rerank already owns every metadata slice until the batch ends.
+            {
+                const saved_batch = manager.dense_batch_scalar_metadata;
+                const saved_lease = manager.dense_lease_batch_metadata;
+                const saved_bypass = idx.bypass_external_vector_cache;
+                defer {
+                    manager.dense_batch_scalar_metadata = saved_batch;
+                    manager.dense_lease_batch_metadata = saved_lease;
+                    idx.setBypassExternalVectorCache(saved_bypass);
+                }
+                manager.dense_batch_scalar_metadata = true;
+                idx.setBypassExternalVectorCache(true);
+                for ([_]bool{ false, true }) |lease| {
+                    manager.dense_lease_batch_metadata = lease;
+                    idx.clearMetadataCache();
+                    var txn = try idx.beginRuntimeSearchTxn();
+                    defer txn.abort();
+                    var views: [2][]const f32 = undefined;
+                    var lookup: [2]FixedKeyLookup = undefined;
+                    var keys: [2][]const u8 = undefined;
+                    var values: [2]?[]const u8 = undefined;
+                    var tmp: [4]f32 = undefined;
+                    var vectors: [8]f32 = undefined;
+                    try std.testing.expect(try idx.getExternalVectorViewsSortedWithScratch(&txn, &.{ 20, 21 }, &views, &lookup, &keys, &values, &tmp, &vectors));
+                    for (views, 20..) |view, id| try std.testing.expectEqualSlices(f32, &Fixture.vector(id), view);
+                    try std.testing.expectEqual(@as(u32, if (lease) 0 else 2), idx.metadata_cache.count());
+                }
+            }
             try Fixture.check(&idx, &.{});
             {
                 var diagnostic = try idx.searchProfiledRequest(.{ .query = &Fixture.vector(20), .k = 8 });
@@ -42073,7 +42196,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 max_chunks = @max(max_chunks, debt.stats.chunks);
             };
             const wal = idx.experimental_posting_write_store.?.wal_committed_bytes;
-            std.debug.print("checkpoint_hints arm={s} phase={s} window_entries={} edge_hint_bytes={} direct_node_bytes={}\n", .{ arm, phase, idx.lifecycle_test.window_entries, idx.lifecycle_test.edge_hint_bytes, idx.lifecycle_test.direct_node_bytes });
+            std.debug.print("checkpoint_hints arm={s} phase={s} window_entries={} edge_hint_bytes={} compact_hint_bytes={} directory_hint_bytes={} direct_node_bytes={}\n", .{ arm, phase, idx.lifecycle_test.window_entries, idx.lifecycle_test.edge_hint_bytes, idx.lifecycle_test.compact_hint_bytes, idx.lifecycle_test.directory_hint_bytes, idx.lifecycle_test.direct_node_bytes });
             const input = idx.lifecycle_test.wal + wal;
             const output = input + idx.lifecycle_test.segments;
             std.debug.print("checkpoint_cost arm={s} phase={s} total_bytes={} amplification_milli={} wal_tail={}\n", .{ arm, phase, output, output * 1000 / @max(input, 1), wal });
@@ -42094,7 +42217,11 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             // Publish already-running ingestion work before waiting for
             // younger debt to age. Never charge the timer to a worker.
             const start = nowNs();
-            var waiting = fixture.ServingProbe.Summary{};
+            const sustained = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_SUSTAINED_DRAIN");
+            if (sustained) std.debug.print("checkpoint_wait_load arm={s} sustained=1\n", .{arm});
+            const wait_times = try idx.alloc.alloc(u64, if (sustained) fixture.ServingProbe.limit else 0);
+            defer idx.alloc.free(wait_times);
+            var waiting = fixture.ServingProbe.Summary{ .extended = if (sustained) wait_times else null };
             var age_wait_ns: u64 = 0;
             var written: u64 = 0;
             var turns: usize = 0;
@@ -42127,8 +42254,13 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                             const sleep_start = nowNs();
                             const budget = @min(limit - age_wait_ns, 500 * std.time.ns_per_ms);
                             if (lifecycle) {
-                                if (waiting.remaining().len == 0) return error.IncompletePhaseSampling;
-                                waiting.add(try probe.run(idx));
+                                // Keep rechecking the actual scheduler twice a second in
+                                // both profiles. Only the intervening reader load differs.
+                                while (true) {
+                                    if (waiting.remaining().len == 0) return error.IncompletePhaseSampling;
+                                    waiting.add(try probe.run(idx));
+                                    if (!sustained or elapsedSince(sleep_start) >= budget) break;
+                                }
                             }
                             const wake = budget -| elapsedSince(sleep_start);
                             if (wake != 0) try idx.runtimeIo().sleep(std.Io.Duration.fromNanoseconds(wake), .awake);

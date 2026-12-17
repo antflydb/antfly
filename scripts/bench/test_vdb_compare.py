@@ -1172,8 +1172,19 @@ class CompareTests(unittest.TestCase):
             arm_args("row_edges") + ["-e", "ANTFLY_EXPERIMENT_PATCH_WINDOW=1"],
         )
         cut = {"target": 100, "searchable": 100, "consolidated": 100}
-        for policy in ("row_edges", "row_io"):
-            arms = ("shipping", "row_pack", policy)
+        self.assertEqual(
+            arm_args("row_cache"),
+            arm_args("row_edges") + ["-e", "ANTFLY_EXPERIMENT_REPACK_CACHE=1"],
+        )
+        self.assertEqual(
+            arm_args("row_directory"),
+            arm_args("row_cache") + ["-e", "ANTFLY_EXPERIMENT_DIRECTORY_CACHE=1"],
+        )
+        for policy in ("row_edges", "row_io", "row_cache", "row_directory"):
+            parent = {"row_cache": "row_edges", "row_directory": "row_cache"}.get(
+                policy, "row_pack"
+            )
+            arms = ("shipping", parent, policy)
             trials = {a: fixture(a) for a in arms}
 
             def issues(trials=trials, policy=policy):
@@ -1202,15 +1213,31 @@ class CompareTests(unittest.TestCase):
                 )
                 path.write_text(prefix + "dense posting checkpoint published " + fields)
                 candidate["checkpoint_work"] = checkpoint_work(path)
+                if policy in ("row_cache", "row_directory"):
+                    self.assertIn("no_published_compact_hints", issues())
+                    path.write_text(
+                        prefix
+                        + "dense posting checkpoint published "
+                        + fields
+                        + " compact_hint_bytes=4096"
+                    )
+                    candidate["checkpoint_work"] = checkpoint_work(path)
+                if policy == "row_directory":
+                    self.assertIn("no_published_directory_hints", issues())
+                    path.write_text(
+                        path.read_text()
+                        + "\ndense posting checkpoint published kind=full edge_hint_bytes=4096 directory_hint_bytes=4096"
+                    )
+                    candidate["checkpoint_work"] = checkpoint_work(path)
                 self.assertEqual([], issues())
                 candidate["reads_per_row_through_validation"] = 3
                 self.assertIn(
-                    "no_saving_reads_per_row_through_validation_vs_row_pack", issues()
+                    f"no_saving_reads_per_row_through_validation_vs_{parent}", issues()
                 )
                 candidate["guest_write_bytes_per_row"] = 501
-                self.assertIn("no_write_saving_vs_row_pack", issues())
-                trials["row_pack"][0]["_ranking_proof"]["before"].reverse()
-                self.assertIn("replacement_order_vs_row_pack", issues())
+                self.assertIn(f"no_write_saving_vs_{parent}", issues())
+                trials[parent][0]["_ranking_proof"]["before"].reverse()
+                self.assertIn(f"replacement_order_vs_{parent}", issues())
                 for _, m in trials.values():
                     del m["reopened_warm"]
                 self.assertIn("missing_reopened_warm", issues())

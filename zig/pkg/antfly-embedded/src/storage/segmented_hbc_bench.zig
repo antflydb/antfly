@@ -51,6 +51,16 @@ const Source = struct {
         }
     }
 
+    // Exercise the database's exact distance callback boundary, including
+    // transaction-owned metadata. Keep payloads in memory as in batch().
+    fn score(ctx: *anyopaque, ids: []const u64, metadata: []const ?[]const u8, query: []const f32, query_measure: f32, metric: @import("antfly_vector").vector.DistanceMetric, distances: []f32, scratch: []f32, dims: usize, workspace: hbc.HBCIndex.ExternalVectorBatchDistanceScratch, _: ?*hbc.SearchProfile) !void {
+        if (query.len != dims or distances.len != ids.len or workspace.vector_views.len < ids.len) return error.InvalidBatch;
+        const views = workspace.vector_views[0..ids.len];
+        try batch(ctx, ids, metadata, views, scratch, dims);
+        for (views, distances) |view, *distance|
+            distance.* = @import("antfly_vector").vector.distanceToQuery(query, query_measure, view, metric);
+    }
+
     fn resolve(self: *Source, id: u64, metadata: []const u8) ![]const f32 {
         if (id < self.first_id or id - self.first_id >= @min(self.items.len, self.visible.load(.acquire))) return error.OutOfSegmentReference;
         if (!std.mem.eql(u8, metadata, std.mem.asBytes(&id))) return error.MismatchedVectorReference;
@@ -359,7 +369,32 @@ pub const ServingProbe = struct {
     cursor: usize = 0,
     last_p95_ns: ?u64 = null,
 
+    const Work = struct {
+        cpu_ns: u64,
+        major: usize,
+        voluntary: usize,
+        involuntary: usize,
+
+        fn capture() ?@This() {
+            if (comptime @import("builtin").os.tag != .linux) return null;
+            const usage = std.posix.getrusage(std.os.linux.rusage.THREAD);
+            return .{
+                .cpu_ns = platform.time.threadCpuNs() orelse return null,
+                .major = @intCast(usage.majflt),
+                .voluntary = @intCast(usage.nvcsw),
+                .involuntary = @intCast(usage.nivcsw),
+            };
+        }
+
+        fn delta(before: ?@This(), after: ?@This()) ?@This() {
+            const a = before orelse return null;
+            const b = after orelse return null;
+            return .{ .cpu_ns = b.cpu_ns -| a.cpu_ns, .major = b.major -| a.major, .voluntary = b.voluntary -| a.voluntary, .involuntary = b.involuntary -| a.involuntary };
+        }
+    };
+
     pub const Sample = struct {
+        work: ?Work = null,
         start: u64,
         end: u64,
         lookup: u64,
@@ -374,6 +409,7 @@ pub const ServingProbe = struct {
     pub fn run(self: *@This(), idx: *hbc.HBCIndex) !Sample {
         const q = self.cursor % self.expected.len;
         self.cursor += 1;
+        const before = Work.capture();
         const start = now();
         // The ingestion reader already holds its previous-prefix view.
         // All other phases can measure acquisition per request, including
@@ -392,12 +428,14 @@ pub const ServingProbe = struct {
         };
         defer answer.results.deinit();
         const end = now();
+        const work = Work.delta(before, Work.capture());
         const hits = answer.results.getHits();
         if (hits.len != k) return error.ShortRanking;
+        if (idx.external_vector_batch_distance_loader != null and answer.profile.rerank_metadata_vectors_loaded == 0) return error.DistanceLoaderNotExercised;
         for (hits, self.expected[q]) |hit, id| {
             if (hit.vector_id != id or !std.math.isFinite(hit.distance)) return error.ChangedRanking;
         }
-        return .{ .start = start, .end = end, .lookup = answer.profile.native_leaf_lookup_ns, .score = answer.profile.leaf_score_ns, .rerank = answer.profile.rerank_ns, .candidates = answer.profile.rerank_candidate_count, .metadata = answer.profile.rerank_metadata_lookup_ns, .vector_load = answer.profile.rerank_vector_load_ns, .scans = answer.profile.native_row_scans };
+        return .{ .work = work, .start = start, .end = end, .lookup = answer.profile.native_leaf_lookup_ns, .score = answer.profile.leaf_score_ns, .rerank = answer.profile.rerank_ns, .candidates = answer.profile.rerank_candidate_count, .metadata = answer.profile.rerank_metadata_lookup_ns, .vector_load = answer.profile.rerank_vector_load_ns, .scans = answer.profile.native_row_scans };
     }
 
     // Preallocate outside the measured interval. A full buffer invalidates
@@ -416,6 +454,7 @@ pub const ServingProbe = struct {
         vector_load: u64 = 0,
         scans: u64 = 0,
         overlap_ns: u64 = 0,
+        slowest: ?Sample = null,
 
         fn storage(self: *@This()) []u64 {
             return self.extended orelse &self.times;
@@ -432,6 +471,8 @@ pub const ServingProbe = struct {
         }
 
         pub fn add(self: *@This(), sample: Sample) void {
+            if (self.slowest == null or sample.end - sample.start > self.slowest.?.end - self.slowest.?.start)
+                self.slowest = sample;
             self.storage()[self.n] = sample.end - sample.start;
             self.n += 1;
             self.lookup += sample.lookup;
@@ -455,6 +496,9 @@ pub const ServingProbe = struct {
             std.mem.sort(u64, values, {}, std.sort.asc(u64));
             const p95 = if (self.n >= 20) values[(values.len * 95 - 1) / 100] else null;
             const max = if (self.n > 0) values[values.len - 1] else null;
+            if (self.slowest) |s| {
+                if (s.work) |work| std.debug.print("checkpoint_slowest arm={s} phase={s} ns={} cpu_ns={} major={} voluntary={} involuntary={} lookup_ns={} score_ns={} vector_load_ns={}\n", .{ arm, phase, s.end - s.start, work.cpu_ns, work.major, work.voluntary, work.involuntary, s.lookup, s.score, s.vector_load });
+            }
             std.debug.print("checkpoint_search arm={s} phase={s} probes={} p95_ns={?} max_ns={?} lookup_ns={} score_ns={} rerank_ns={} row_scans={} overlap_ns={} candidates={} metadata_ns={} vector_load_ns={}\n", .{ arm, phase, self.n, p95, max, self.lookup, self.score, self.rerank, self.scans, self.overlap_ns, self.candidates, self.metadata, self.vector_load });
         }
     };
@@ -580,7 +624,11 @@ const CheckpointArm = struct {
         self.index.setIo(runtime_io);
         self.index.attachResourceManager(&self.resources);
         self.index.setExternalVectorLoader(&self.source, Source.load);
-        if (batch) self.index.setExternalVectorBatchScratchLoader(&self.source, Source.batch);
+        if (batch) {
+            self.index.setExternalVectorBatchScratchLoader(&self.source, Source.batch);
+            if (platform.env.getenvBool("ANTFLY_BENCH_DISTANCE_RERANK"))
+                self.index.setExternalVectorBatchDistanceLoader(&self.source, Source.score);
+        }
         self.index.setBypassExternalVectorCache(true);
         return &self.index;
     }
@@ -659,7 +707,10 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     if (reverse and calibration) return error.InvalidBenchmarkOrder;
     const pin_request = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_PIN_REQUEST");
     if (lifecycle) std.debug.print("checkpoint_request pinned={}\n", .{pin_request});
+    const distance = platform.env.getenvBool("ANTFLY_BENCH_DISTANCE_RERANK");
     const batch = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_BATCH_RERANK");
+    if (distance and !batch) return error.DistanceRequiresLifecycleBatch;
+    if (lifecycle) std.debug.print("checkpoint_loader mode={s}\n", .{if (distance) "distance" else if (batch) "batch" else "scalar"});
     if (lifecycle) std.debug.print("checkpoint_lifecycle batch_rerank={} native_base={} calibration={} rows_first={}\n", .{ batch, native_base, calibration, reverse });
     const measure_idle = lifecycle or platform.env.getenvBool("ANTFLY_BENCH_DRAIN_ROWS");
     const samples = try alloc.alloc(ServingProbe.Sample, if (lifecycle) ServingProbe.limit else 0);
@@ -697,6 +748,9 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             resources.dense_node_patch_budget = false;
             resources.dense_patch_window = false;
             resources.dense_scan_edges = false;
+            resources.dense_lease_batch_metadata = false;
+            resources.dense_repack_cache = false;
+            resources.dense_directory_cache = false;
         }
         resources.dense_batch_row_repack = row_arm and resources.dense_batch_row_repack;
         resources.dense_defer_age_repack = row_arm and resources.dense_defer_age_repack;

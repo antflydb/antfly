@@ -64,7 +64,20 @@ def summarize(log):
     require(
         [int(w["window"]) for w in windows] == list(range(1, n + 1)), "window sequence"
     )
-    result = {}
+    modes = [r["mode"] for kind, r in records if kind == "loader"]
+    require(
+        len(modes) <= 1 and all(m in ("distance", "scalar", "batch") for m in modes),
+        "unknown loader",
+    )
+    result = {"loader": modes[0] if modes else "unreported"}
+    sustained = [
+        r["arm"] for k, r in records if k == "wait_load" and r.get("sustained") == "1"
+    ]
+    require(
+        not sustained or sorted(sustained) == ["defaults"] * n + ["rows"] * n,
+        "inconsistent drain load",
+    )
+    result["sustained_drain"] = bool(sustained)
     for arm in ("defaults", "rows"):
         cumulative = get("cumulative", arm, count=n)
         require(
@@ -97,6 +110,10 @@ def summarize(log):
         require(
             recovery["ordered"] == "true" and int(recovery["inserted"]) == inserted,
             "recovery mismatch",
+        )
+        require(
+            all(int(r["overlap_ns"]) > 0 for r in get("search", arm, "ingest", n)),
+            "missing ingestion overlap",
         )
         loaded = get("fragmentation", arm, "loaded", n)
         drained = get("fragmentation", arm, "drained", n)
@@ -137,7 +154,16 @@ def summarize(log):
                 )
             return [int(r["p95_ns"]) / 1e6 for r in probes]
 
+        apply_ns = int(cumulative[-1]["apply_ns"])
+        work_ns = total(idle, "work_ns")
+        wait_ns = total(idle, "wait_ns")
+        require(
+            all(int(r["work_ns"]) >= 0 and int(r["wait_ns"]) >= 0 for r in idle),
+            "negative drain duration",
+        )
         result[arm] = {
+            "apply_and_work_rows_s": inserted * 1e9 / (apply_ns + work_ns),
+            "apply_and_drain_rows_s": inserted * 1e9 / (apply_ns + work_ns + wait_ns),
             "first_wave_max_ms": {
                 phase: [int(r["max_ns"]) / 1e6 for r in get("search", arm, phase, n)]
                 for phase in ("published_first", "drained_first")
@@ -194,6 +220,62 @@ def summarize(log):
             }
             | {p: search(p)[0] for p in ("building_all", "live_pair", "interleaved")},
         }
+        hints = [
+            r
+            for k, r in records
+            if k == "hints" and r["arm"] == arm and r["phase"] == "drained"
+        ]
+        if hints and any("compact_hint_bytes" in r for r in hints):
+            require(
+                len(hints) == n
+                and all(
+                    0
+                    <= int(r.get("compact_hint_bytes", -1))
+                    <= int(r["edge_hint_bytes"])
+                    for r in hints
+                ),
+                "invalid compact hint coverage",
+            )
+            result[arm]["compact_hint_bytes"] = total(hints, "compact_hint_bytes")
+            if any("directory_hint_bytes" in r for r in hints):
+                require(
+                    all(
+                        0
+                        <= int(r.get("directory_hint_bytes", -1))
+                        <= int(r["edge_hint_bytes"]) - int(r["compact_hint_bytes"])
+                        for r in hints
+                    ),
+                    "invalid directory hint coverage",
+                )
+                result[arm]["directory_hint_bytes"] = total(
+                    hints, "directory_hint_bytes"
+                )
+        # Older logs have no thread counters. Pair a diagnostic only with
+        # its own maximum, never the p95 or a different growth window.
+        timings = [
+            r
+            for kind, r in records
+            if kind == "search" and r.get("arm") == arm and int(r["probes"]) > 0
+        ]
+        samples = [
+            r for kind, r in records if kind == "slowest" and r.get("arm") == arm
+        ]
+        if samples:
+            require(len(samples) == len(timings), "partial slow-query counters")
+            tails = {}
+            for i, sample in enumerate(samples):
+                phase = timings[i]
+                name = sample["phase"]
+                require(
+                    name == phase["phase"] and sample["ns"] == phase["max_ns"],
+                    "mismatched slow-query counters",
+                )
+                tail = {
+                    k: int(v) for k, v in sample.items() if k not in ("arm", "phase")
+                }
+                if name not in tails or tail["ns"] > tails[name]["ns"]:
+                    tails[name] = tail
+            result[arm]["slowest_by_phase"] = tails
     require(
         result["rows"]["inserts"] == result["defaults"]["inserts"]
         and result["rows"]["window_boundaries"]
@@ -218,9 +300,28 @@ def summarize(log):
             == [int(w[key]) for w in windows],
             "window latency mismatch",
         )
+    result["steady_p95_regression_pct"] = {
+        "windows": [
+            100 * (int(w["candidate_ns"]) / int(w["defaults_ns"]) - 1) for w in windows
+        ],
+        **{
+            p: 100
+            * (
+                result["rows"]["search_p95_ms"][p]
+                / result["defaults"]["search_p95_ms"][p]
+                - 1
+            )
+            for p in ("live_pair", "interleaved")
+        },
+    }
     result["steady_ok"] = all(
         passes(w) for w in windows + [get("live_pair")[0], get("interleaved")[0]]
     )
+    if "steady_ok" in gate:
+        require(
+            gate["steady_ok"] == str(all(passes(w) for w in windows)).lower(),
+            "steady gate mismatch",
+        )
     durations = [
         int(get("cumulative", name, count=n)[-1]["apply_ns"])
         for name in ("defaults", "rows")
