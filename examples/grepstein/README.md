@@ -1418,8 +1418,12 @@ page points. Ordinary artifact full-text search and grep use the same unit.
 `coverage: partial` identifies human-reviewed evidence. Corpus no-match remains
 inconclusive while pages are incomplete. To correct a review, submit the full
 replacement list for that page against its latest manifest. An empty list
-withdraws its reviewed lines. An explicit fresh OCR run can supersede review
-output. Confirm publication again after reprocessing or replacing source bytes.
+withdraws its reviewed lines. Pages with failed OCR and successful pages
+marked `needs_review` accept fragments. Fresh OCR replays the latest
+native review for each page when the PDF digest and extraction binding
+still match. A new source or producer requires a fresh binding. This direct
+seed route trusts the authenticated writer to supply reviewer metadata.
+Use the Explorer journal for authenticated decision history.
 
 ### Benchmark orientation before enabling automatic OCR
 
@@ -1545,7 +1549,43 @@ or verification to narrow the displayed records. Counts cover returned
 records and cited pages only. Open **Review transcription** to compare the
 matching passage with the original PDF. The separate coordinate map shows
 up to 128 source rectangles when available. Rotation changes the map only.
-No review action writes data or starts inference.
+Reviewing a page is read-only by default. To allow decisions, create a private
+Antfly table for the journal in the same database and set
+`GREPSTEIN_REVIEW_TABLE` to its physical name. Keep the journal out of
+the collection list. Give the Explorer service account read and write access
+only to the participating corpus and journal tables. Serve over HTTPS and
+set `GREPSTEIN_REVIEWERS` to a JSON object mapping each trusted reviewer's
+name to the lowercase SHA-256 hex digest of a distinct random bearer token
+(at least 32 characters). Reviewers have access to all configured PDF
+collections. Use separate deployments for different trust boundaries.
+
+Open **Review transcription**, enter your token and choose **Load review**.
+Check the page, then queue it or publish a list of text fragments with
+normalized display rectangles. **Earlier decision** walks the history.
+**Withdraw fragments** removes the published human lines. The journal
+retains the decision, including the authenticated reviewer, timestamp and
+prior event. Keep its retention and access policy consistent with the PDFs.
+No action marks a whole page verified.
+
+The same bearer-authenticated endpoint accepts GET and POST at
+`/api/reviews?collection=pdf&id=DOCUMENT&page=ORIGINAL_PAGE`. Read
+`version`, `row_version` and `decision.event` first. Pass the event as
+`previous` (empty for the first decision). Use `action` of `queue`,
+`publish` or `withdraw`, with `fragments` like
+`[{"text":"S/N 1234","bbox":[0.1,0.2,0.7,0.3]}]` for publication and
+`[]` otherwise. Use GET with `event` for history or `queue=1` with the
+returned `cursor` for up to 50 queued pages. Reload after a conflict.
+A pending commit requires observation before any retry.
+
+Publication uses the same revision-specific `ocr_reviews` field as the
+reviewed grep binding above. It does not replace machine text or add a
+native index. With the journal configured, replacement loads reconcile
+decisions after the load checkpoint. For out-of-band replacements run
+`grepstein replay-reviews -url URL -table TABLE` to inspect and repeat
+with `-apply` to restore projections. Replay walks batches of 16 current
+decisions, skips changed versions and unmanaged annotations, and guards
+both the source and decision versions. A journal is scoped to a physical
+table name. Keep the old journal when migrating to a new table name.
 
 See [selective repair](../../docs/design/derived-documents/reprocess-diagnostics.md#inspect-and-repair-suspect-ocr)
 for the read-only estimate, job controls and publication checks. For Grepstein

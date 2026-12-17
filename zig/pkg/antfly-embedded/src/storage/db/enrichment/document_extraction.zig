@@ -1476,6 +1476,7 @@ pub fn pageQuality(u: Unit) PageQuality {
     }
     if (u.ocr_output_quality == null) return .{};
     if (std.mem.endsWith(u8, u.extraction_warning orelse "", ";quality_retry=identifier_disagreement")) return .{ .status = .needs_review, .reasons = &.{"identifier_disagreement"} };
+    if (std.mem.endsWith(u8, u.extraction_warning orelse "", ";barcode_disagreement")) return .{ .status = .needs_review, .reasons = &.{"identifier_disagreement"} };
     if (std.mem.eql(u8, u.method, "ocr_photo_candidate")) return .{ .status = .needs_review, .reasons = &.{"uncovered_text_regions"} };
     const visual = if (u.native_text_diagnostics) |d| d.has_nontext_visual else std.mem.eql(u8, u.unit_type, "image");
     if (visual and u.tables_json == null and footerIdentifier(u.text)) return .{ .status = .needs_review, .reasons = &.{"footer_only"} };

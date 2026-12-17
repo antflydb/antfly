@@ -462,7 +462,6 @@ pub fn mergeRepairAlloc(alloc: Allocator, old: ?[]const u8, url: []const u8, con
             const prior_units = prev.object.get("units") orelse return error.InvalidArtifactSeed;
             if (prior_units != .array) return error.InvalidArtifactSeed;
             for (prior_units.array.items) |page| {
-                if (page == .object and page.object.contains("review") and prior.generation != guard.generation) continue;
                 if (!numbers.contains(try artifact_seeds.pageNumber(page))) try items.array.append(page);
             }
         }
@@ -842,7 +841,7 @@ test "page repair accumulation binds all supplied outputs to the exact source" {
     try std.testing.expect(std.mem.indexOf(u8, (try repairSeed(changed, "pdf", "recipe")).?, "\"one\"") == null);
 }
 
-test "page repair accumulation retains concurrent reviews and retires published overlays" {
+test "page repair accumulation retains reviews across publication generations" {
     const a = std.testing.allocator;
     const review = "{\"pdf_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reviewer\":\"records\",\"fragments\":[{\"text\":\"line\",\"bbox\":[0,0,0.5,1]}]}";
     const first = try mergeRepairAlloc(a, null, "pdf", "recipe", "{\"repair\":{\"generation\":1,\"source_fingerprint\":\"x\"},\"units\":[{\"page_number\":1,\"review\":" ++ review ++ "}]}");
@@ -861,5 +860,5 @@ test "page repair accumulation retains concurrent reviews and retires published 
     defer a.free(later);
     const current = try std.json.parseFromSlice(std.json.Value, a, (try repairSeed(later, "pdf", "recipe")).?, .{});
     defer current.deinit();
-    try std.testing.expectEqual(@as(usize, 1), current.value.object.get("units").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 3), current.value.object.get("units").?.array.items.len);
 }

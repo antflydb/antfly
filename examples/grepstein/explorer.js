@@ -25,6 +25,7 @@ fetch("/api/collections").then(async response => {
     option.value = collection.id;
     option.textContent = collection.label;
     collectionPicker.append(option);
+    if (collection.reviews === "enabled") reviewQueue(collection);
   }
 }).catch(error => { status.textContent = error.message; });
 
@@ -48,6 +49,7 @@ function pageEvidence(match) {
     status: known ? q.status : "unknown",
     reasons: known && Array.isArray(q.reasons) ? q.reasons.filter(v => typeof v === "string") : [],
     verified: known && q.human_verified === true,
+    warning: field("extraction_warning"),
     box: field("page_bbox"), regions: field("text_regions"),
     page: field("page_number"), model: field("reader_model"), revision: field("reader_revision"),
   };
@@ -87,7 +89,118 @@ function regionMap(info) {
   map.append(rotate, label, canvas);
   return map;
 }
-function pageReview(card, info, url, offset, transcript) {
+function reviewQueue(collection) {
+  const panel = document.createElement("details"), title = document.createElement("summary");
+  title.textContent = collection.label + " · Review queue";
+  const password = document.createElement("input"), load = document.createElement("button");
+  password.type = "password";
+  password.autocomplete = "off";
+  password.placeholder = "Reviewer token";
+  load.type = "button";
+  load.textContent = "Load queue";
+  const list = document.createElement("div");
+  let cursor = "";
+  load.onclick = async () => {
+    load.disabled = true;
+    try {
+      const query = new URLSearchParams({collection:collection.id, queue:"1", cursor});
+      const response = await fetch("/api/reviews?" + query, {redirect:"error", cache:"no-store",
+        headers:{Authorization:"Bearer " + password.value}});
+      if (!response.ok) throw Error("Cannot load queue. Check reviewer access.");
+      const data = await response.json();
+      list.replaceChildren();
+      for (const item of data.items) {
+        const card = document.createElement("article"), heading = document.createElement("strong");
+        heading.textContent = item.id;
+        card.append(heading);
+        const original = "/original?" + new URLSearchParams({id:item.id,collection:collection.id});
+        pageReview(card, {status:"needs_review", reasons:[], page:item.page, reviewsEnabled:true},
+          original, 0, "Queued for manual review", item.version);
+        list.append(card);
+      }
+      if (!data.items.length) list.textContent = "No queued pages";
+      cursor = data.cursor;
+      load.textContent = cursor ? "Next 50" : "Reload queue";
+    } catch (err) { list.textContent = err.message; }
+    finally { password.value = ""; load.disabled = false; }
+  };
+  panel.append(title,password,load,list);
+  panel.ontoggle = () => {
+    if (!panel.open) { password.value = ""; list.replaceChildren(); cursor = ""; load.textContent = "Load queue"; }
+  };
+  results.before(panel);
+}
+
+function reviewControls(side, original, page, version) {
+  const endpoint = original.replace(/^\/original\?/, "/api/reviews?") + "&page=" + page;
+  const token = document.createElement("input"), message = document.createElement("p");
+  token.type = "password";
+  token.autocomplete = "off";
+  token.placeholder = "Reviewer token";
+  token.setAttribute("aria-label", "Reviewer token");
+  const editor = document.createElement("div");
+  function button(parent, label, run) {
+    const control = document.createElement("button");
+    control.type = "button";
+    control.textContent = label;
+    control.onclick = async () => {
+      control.disabled = true;
+      try { await run(); } catch (err) { message.textContent = err.message; }
+      finally { control.disabled = false; }
+    };
+    parent.append(control);
+  }
+  async function request(suffix, command) {
+    const response = await fetch(endpoint + suffix, {
+      method: command ? "POST" : "GET", cache: "no-store", redirect: "error",
+      headers: {Authorization: "Bearer " + token.value, "Content-Type": "application/json"},
+      body: command && JSON.stringify(command)
+    });
+    if (!response.ok) throw new Error(response.status === 409 ? "Review changed. Load the latest decision." :
+      response.status === 401 ? "Check your reviewer token." : "Review unavailable. Check access, source and fragments.");
+    return { data: await response.json(), pending: response.status === 202 };
+  }
+  side.append(token);
+  button(side, "Load review", async () => {
+    const {data} = await request("");
+    if (data.version !== version) throw new Error("Source changed. Search again.");
+    editor.replaceChildren();
+    const head = data.decision;
+    const history = document.createElement("pre");
+    history.style.whiteSpace = "pre-wrap";
+    let prior;
+    function show(event) {
+      history.textContent = event.event ? JSON.stringify(event, null, 2) : "No decision yet";
+      prior = event.previous;
+    }
+    show(head);
+    editor.append(history);
+    button(editor, "Earlier decision", async () => {
+      if (prior) show((await request("&event=" + prior)).data.decision);
+      else message.textContent = "Start of history";
+    });
+    const help = document.createElement("p"), fragments = document.createElement("textarea");
+    help.textContent = "One line per region. Use normalized [left, top, right, bottom] coordinates from the displayed page. Publish replaces the current human fragments only.";
+    fragments.setAttribute("aria-label", "Reviewed fragments as JSON");
+    fragments.rows = 8;
+    fragments.value = JSON.stringify(head.fragments?.length ? head.fragments : [{text:"",bbox:[0,0,1,1]}], null, 2);
+    editor.append(help, fragments);
+    async function commit(action) {
+      const {pending} = await request("", {action, version, row_version:data.row_version, previous:head.event,
+        fragments:action === "publish" ? JSON.parse(fragments.value) : []});
+      editor.replaceChildren();
+      token.value = "";
+      message.textContent = pending ? "Decision committed. Visibility pending." : "Decision saved.";
+    }
+    if (!head.event) button(editor, "Queue for review", () => commit("queue"));
+    button(editor, "Publish fragments", () => commit("publish"));
+    if (head.action === "publish") button(editor, "Withdraw fragments", () => commit("withdraw"));
+    message.textContent = "";
+  });
+  side.append(editor, message);
+}
+
+function pageReview(card, info, url, offset, transcript, version) {
   const badge = document.createElement("strong");
   badge.textContent = [qualityLabels[info.status], ...info.reasons, info.verified ? "Human verified" : "Unverified",
     info.model, info.revision].filter(Boolean).join(" · ");
@@ -105,7 +218,7 @@ function pageReview(card, info, url, offset, transcript) {
     compare.style.display = "grid";
     compare.style.gridTemplateColumns = "repeat(auto-fit, minmax(min(100%, 20rem), 1fr))";
     frame.title = "Source page " + page;
-    frame.src = url + "#page=" + page;
+    frame.src = url + (version ? "&version=" + encodeURIComponent(version) : "") + "#page=" + page;
     frame.style.width = "100%";
     frame.style.height = "60vh";
     const text = document.createElement("pre");
@@ -113,8 +226,15 @@ function pageReview(card, info, url, offset, transcript) {
     text.style.whiteSpace = "pre-wrap";
     const side = document.createElement("div");
     side.append(text);
+    if (typeof info.warning === "string" && info.warning.includes("photo_evidence=")) {
+      const evidence = document.createElement("pre");
+      evidence.style.whiteSpace = "pre-wrap";
+      evidence.textContent = "Machine evidence · verify against source\n" + info.warning;
+      side.append(evidence);
+    }
     const map = regionMap(info);
     if (map) side.append(map);
+    if (version && info.reviewsEnabled) reviewControls(side, url, page, version);
     compare.append(frame, side);
     panel.append(compare);
   };
@@ -243,8 +363,8 @@ document.querySelector("#search").onsubmit = async (e) => {
               card.append(seek);
             }
           }
-          if (collection.profile === "pdf") pageReview(card, pageEvidence(match), mediaURL,
-            Math.max(1, source.metadata?.page_start || 1) - 1, p.textContent);
+          if (collection.profile === "pdf") pageReview(card, {...pageEvidence(match), reviewsEnabled: collection.reviews}, mediaURL,
+            Math.max(1, source.metadata?.page_start || 1) - 1, p.textContent, source.version);
           card.append(p);
         }
         let evidence = document.createElement("details"),
