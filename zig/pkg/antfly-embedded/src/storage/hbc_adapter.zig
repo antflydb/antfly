@@ -4302,11 +4302,16 @@ const RowCheckpointSchedule = struct {
     // An idle poll may follow a short append burst well before quiet_ns.
     // Require four commits after the last checkpoint and four missed
     // intervals at the slowest recent cadence. Charge the previous build
-    // (including handoff) too. Retain ordinary pacing at the full rewrite
-    // boundary and when the WAL cannot amortize one delta slot.
+    // (including handoff) too. Charge a full chain twice the idle interval
+    // and allow early rewrite only for a small base. The entire retained
+    // chain must still fit within the ordinary idle checkpoint budget.
     fn burstDrained(self: *const @This(), at: u64, wal: u64, retained: u64, depth: usize) bool {
-        if (depth >= managedPostingMaxDeltaSegments or retained == 0 or
-            retained > managedPostingIdleCheckpointWalBytes or wal *| managedPostingMaxDeltaSegments < retained) return false;
+        const rewrite = depth == managedPostingMaxDeltaSegments;
+        // At maximum depth the rewrite replaces the base AND every
+        // delta. Require at least their mean size in new log records.
+        const slots: u64 = if (rewrite) managedPostingMaxDeltaSegments + 1 else managedPostingMaxDeltaSegments;
+        if (depth > managedPostingMaxDeltaSegments or retained == 0 or
+            retained > managedPostingIdleCheckpointWalBytes or wal *| slots < retained) return false;
         const last = self.last_commit.load(.acquire);
         const checkpoint = self.last_checkpoint_activity.load(.acquire);
         var interval = @max(25 * std.time.ns_per_ms, self.last_build_ns.load(.acquire));
@@ -4317,7 +4322,8 @@ const RowCheckpointSchedule = struct {
             interval = @max(interval, newer - earlier);
             newer = earlier;
         }
-        return at -| last >= interval *| 4;
+        const missed: u64 = if (rewrite) 8 else 4;
+        return at -| last >= interval *| missed;
     }
 
     fn idleForRewrite(self: *const @This(), observed: u64, at: u64) bool {
@@ -4371,6 +4377,12 @@ test "native posting row debt is revision scoped across adaptive idle bursts" {
     try std.testing.expect(schedule.burstDrained(140 * ms, wal, retained, 0));
     try std.testing.expect(!schedule.burstDrained(140 * ms, wal - 1, retained, 0));
     try std.testing.expect(!schedule.burstDrained(140 * ms, wal, retained, managedPostingMaxDeltaSegments));
+    const cap = managedPostingIdleCheckpointWalBytes;
+    try std.testing.expect(!schedule.burstDrained(240 * ms, cap / (managedPostingMaxDeltaSegments + 1) - 1, cap, managedPostingMaxDeltaSegments));
+    try std.testing.expect(!schedule.burstDrained(239 * ms, cap, cap, managedPostingMaxDeltaSegments));
+    try std.testing.expect(schedule.burstDrained(240 * ms, cap, cap, managedPostingMaxDeltaSegments));
+    try std.testing.expect(!schedule.burstDrained(240 * ms, cap, cap + 1, managedPostingMaxDeltaSegments));
+    try std.testing.expect(!schedule.burstDrained(240 * ms, cap, cap, managedPostingMaxDeltaSegments + 1));
     try std.testing.expect(!schedule.burstDrained(140 * ms, retained * 2, managedPostingIdleCheckpointWalBytes + 1, 0));
     schedule.last_build_ns.store(500 * ms, .release);
     try std.testing.expect(!schedule.burstDrained(2000 * ms, wal, retained, 1));
