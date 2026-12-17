@@ -1621,6 +1621,27 @@ CPU_POLICIES = ("row_bounds", "row_overflow", "row_sort")
 DIRECTORY_POLICIES = ("row_directory", *CPU_POLICIES, "row_nodes", "row_inherit")
 
 
+def lifecycle_publications(counters):
+    """Only published WAL prefixes count. Retain separate adaptive evidence."""
+    work = counters.get("work", {})
+
+    def peak(field):
+        return max(
+            work.get(f"published.{kind}.{field}", {}).get("max", 0)
+            for kind in ("full", "compact_deltas", "delta")
+        )
+
+    groups = counters.get("layouts_by_trigger_depth", {})
+    return {
+        "folded_runs": counters.get("events", {}).get("wal_folded_runs", 0),
+        "peak_row_manifests": peak("row_manifests"),
+        "peak_row_debts": peak("row_debts"),
+        "adaptive_publications": sum(
+            v["count"] for k, v in groups.items() if k.split(".")[1:2] == ["row_burst"]
+        ),
+    }
+
+
 def comparison_arms(checkpoint_policies, policy):
     if policy is not None:
         check(
@@ -1730,6 +1751,27 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("count")
                 ):
                     report["review"].append("missing_broad_delta_control")
+            elif arm == "row_lifecycle":
+                evidence = lifecycle_publications(counters)
+                report["lifecycle_publications"] = evidence
+                # Test the bundle, without claiming that each constituent
+                # contributed on a large base. A native row publication and
+                # actual WAL folding are mandatory.
+                triggered = min(evidence["folded_runs"], evidence["peak_row_manifests"])
+                if not all("_ranking_proof" in receipts[k][0] for k in arms):
+                    report["review"].append("missing_ordered_comparison")
+                for field in (
+                    "guest_reads_per_row",
+                    "reads_per_row_through_validation",
+                ):
+                    if not 0 < m.get(field, 0) < control.get(field, 0):
+                        report["review"].append(f"no_saving_{field}_vs_shipping")
+                for field in (
+                    "guest_write_bytes_per_row",
+                    "write_bytes_per_row_through_validation",
+                ):
+                    if not 0 < m.get(field, 0) < control.get(field, 0) * 1.05:
+                        report["review"].append(f"write_amplification_{field}")
             elif arm in (
                 "row_pack",
                 "row_edges",

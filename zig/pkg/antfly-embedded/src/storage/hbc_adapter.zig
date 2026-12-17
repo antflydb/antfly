@@ -11995,7 +11995,7 @@ pub const HBCIndex = struct {
         return self.startPostingCheckpointFor(posting_store, kind_override, .explicit);
     }
 
-    const CheckpointTrigger = enum { explicit, wal, row_ingest, row_idle, row_space, idle_wal, obsolete, acceleration, readiness, capacity };
+    const CheckpointTrigger = enum { explicit, wal, row_ingest, row_idle, row_burst, row_space, idle_wal, obsolete, acceleration, readiness, capacity };
 
     fn postingMaintenanceStopping(self: *const HBCIndex) bool {
         const manager = self.resource_manager orelse return false;
@@ -12017,7 +12017,7 @@ pub const HBCIndex = struct {
         // Reject discretionary work before resolving source metadata or
         // sealing an extent. A worker-side cancellation alone is too late.
         switch (trigger) {
-            .row_ingest, .row_idle, .row_space, .idle_wal, .obsolete, .acceleration => if (self.postingMaintenanceStopping()) return false,
+            .row_ingest, .row_idle, .row_burst, .row_space, .idle_wal, .obsolete, .acceleration => if (self.postingMaintenanceStopping()) return false,
             .explicit, .wal, .readiness, .capacity => {},
         }
         const checkpoint = posting_store.checkpoint orelse return false;
@@ -12117,7 +12117,7 @@ pub const HBCIndex = struct {
             .covered_source_sequence = source_sequence,
             .flattened_wal_bytes = source_wal_bytes,
             .scan_only = scan_only,
-            .idle_repack = kind != .compact_deltas and (trigger == .idle_wal or trigger == .row_idle),
+            .idle_repack = kind != .compact_deltas and (trigger == .idle_wal or trigger == .row_idle or trigger == .row_burst),
             .ingest_repack = kind == .delta and (trigger == .wal or trigger == .row_ingest) and
                 self.resource_manager != null and self.resource_manager.?.dense_ingest_row_repack,
             .wal_generation = posting_store.wal_generation,
@@ -12589,7 +12589,7 @@ pub const HBCIndex = struct {
         if (builtin.is_test and self.manual_checkpoint_test and posting_store.wal_committed_bytes < managedPostingCheckpointHardWalBytes) return;
         const wal_due = shouldStartExperimentalPostingCheckpoint(posting_store.wal_committed_bytes, posting_store.deltaSegmentCount());
         if (!self.experimentalPostingCheckpointBuildPresent() and
-            posting_store.checkpoint != null and (wal_due or self.rowRepackDue(.ingest, posting_store.deltaSegmentCount(), posting_store.wal_committed_bytes)))
+            posting_store.checkpoint != null and (wal_due or self.rowRepackTrigger(.ingest, posting_store.deltaSegmentCount(), posting_store.wal_committed_bytes) != null))
         {
             if (!try self.startPostingCheckpointFor(posting_store, null, if (wal_due) .wal else .row_ingest)) {
                 // A deferred live build still owns its retry policy. Only
@@ -12684,11 +12684,14 @@ pub const HBCIndex = struct {
         // serving rows, however, must eventually be reclaimed even if no new
         // WAL traffic arrives. That build still yields to foreground work.
         const idle_wal = shouldStartExperimentalPostingIdleCheckpoint(posting_store.wal_committed_bytes, posting_store.deltaSegmentCount());
-        if (!self.experimentalPostingCheckpointBuildPresent() and
-            (compact_obsolete_scans or idle_wal or self.rowRepackDue(.idle, posting_store.deltaSegmentCount(), posting_store.wal_committed_bytes)))
-        {
-            const trigger: CheckpointTrigger = if (compact_obsolete_scans) .obsolete else if (idle_wal) .idle_wal else .row_idle;
-            _ = try self.startPostingCheckpointFor(posting_store, null, trigger);
+        if (!self.experimentalPostingCheckpointBuildPresent()) {
+            const trigger: ?CheckpointTrigger = if (compact_obsolete_scans)
+                .obsolete
+            else if (idle_wal)
+                .idle_wal
+            else
+                self.rowRepackTrigger(.idle, posting_store.deltaSegmentCount(), posting_store.wal_committed_bytes);
+            if (trigger) |reason| _ = try self.startPostingCheckpointFor(posting_store, null, reason);
         }
         const generation_after = posting_store.latestSegmentGeneration() orelse 0;
         const progressed = generation_after != generation_before or
@@ -21221,29 +21224,28 @@ pub const HBCIndex = struct {
         return .{ .rabit = try snapshot.materialize(self.alloc) };
     }
 
-    fn rowRepackDue(self: *const HBCIndex, phase: RowCheckpointSchedule.Phase, delta_count: usize, wal_bytes: u64) bool {
-        const generation = @constCast(self).retainCurrentExperimentalPostingReadGeneration() orelse return false;
+    fn rowRepackTrigger(self: *const HBCIndex, phase: RowCheckpointSchedule.Phase, delta_count: usize, wal_bytes: u64) ?CheckpointTrigger {
+        const generation = @constCast(self).retainCurrentExperimentalPostingReadGeneration() orelse return null;
         defer generation.release();
-        if (generation.row_debt_deadline_ns == std.math.maxInt(u64)) return false;
+        if (generation.row_debt_deadline_ns == std.math.maxInt(u64)) return null;
         const at = nowNs();
-        if (self.resource_manager) |manager| {
-            if (manager.dense_adaptive_row_idle and manager.dense_batch_row_repack and
-                phase == .idle and generation.row_debt_deadline_ns == 0 and !generation.row_urgent and
-                !manager.shouldDeferSoftCompactionForDerivedReplay())
-            {
-                const store = if (self.experimental_posting_write_store) |*active| active else return false;
-                if (self.row_checkpoint_schedule.burstDrained(at, wal_bytes, store.segment_bytes, delta_count)) return true;
-            }
-            if (manager.dense_batch_row_repack and generation.row_ingest_deadline_ns == 0 and
-                self.row_checkpoint_schedule.deferSoftChunks(phase, at, generation.row_urgent, wal_bytes, delta_count)) return false;
-            if (manager.dense_defer_age_repack and self.row_checkpoint_schedule.deferAge(
-                phase,
-                at,
-                generation.row_ingest_deadline_ns,
-                manager.shouldDeferSoftCompactionForDerivedReplay(),
-            )) return false;
-        }
-        return self.row_checkpoint_schedule.due(phase, at, generation.row_ingest_deadline_ns, generation.row_debt_deadline_ns, delta_count);
+        const schedule = &self.row_checkpoint_schedule;
+        const deferred = if (self.resource_manager) |manager|
+            (manager.dense_batch_row_repack and generation.row_ingest_deadline_ns == 0 and
+                schedule.deferSoftChunks(phase, at, generation.row_urgent, wal_bytes, delta_count)) or
+                (manager.dense_defer_age_repack and schedule.deferAge(phase, at, generation.row_ingest_deadline_ns, manager.shouldDeferSoftCompactionForDerivedReplay()))
+        else
+            false;
+        // Never credit an adaptive burst for a checkpoint already due under
+        // the ordinary age, structural or tombstone policy.
+        if (!deferred and schedule.due(phase, at, generation.row_ingest_deadline_ns, generation.row_debt_deadline_ns, delta_count))
+            return if (phase == .idle) .row_idle else .row_ingest;
+        const manager = self.resource_manager orelse return null;
+        if (phase != .idle or !manager.dense_adaptive_row_idle or !manager.dense_batch_row_repack or
+            generation.row_debt_deadline_ns != 0 or generation.row_urgent or
+            manager.shouldDeferSoftCompactionForDerivedReplay()) return null;
+        const store = if (self.experimental_posting_write_store) |*active| active else return null;
+        return if (schedule.burstDrained(at, wal_bytes, store.segment_bytes, delta_count)) .row_burst else null;
     }
 
     fn storeNativePostingRows(self: *HBCIndex, txn: anytype, node_id: u64, qs: *const QuantizedSet) !bool {
@@ -33403,7 +33405,7 @@ test "native posting initial acceleration is distinct from later consolidation" 
         try std.testing.expect(!try idx.requestNativePostingAcceleration());
         try std.testing.expect(!try idx.requestExperimentalPostingCheckpointForIdle());
         try std.testing.expect(!try idx.startIdleRowReclamation());
-        for ([_]HBCIndex.CheckpointTrigger{ .row_ingest, .row_idle, .row_space, .idle_wal, .obsolete, .acceleration }) |trigger|
+        for ([_]HBCIndex.CheckpointTrigger{ .row_ingest, .row_idle, .row_burst, .row_space, .idle_wal, .obsolete, .acceleration }) |trigger|
             try std.testing.expect(!try idx.startPostingCheckpointFor(store, null, trigger));
         try std.testing.expect(idx.experimental_posting_checkpoint_build == null);
         try std.testing.expectEqual(wal, store.wal_generation);

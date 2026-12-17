@@ -666,6 +666,63 @@ class CompareTests(unittest.TestCase):
                     self.assertEqual(counters["events"]["sliced_windows"], windows)
                     self.assertEqual(counters["events"]["sliced_apply_ns"], 501)
 
+    def test_lifecycle_policy_requires_observed_rows_and_counts_only_admitted_bursts(
+        self,
+    ):
+        self.assertEqual(
+            arm_args("row_lifecycle"),
+            arm_args("row_inherit") + ["-e", "ANTFLY_EXPERIMENT_ADAPTIVE_ROW_IDLE=1"],
+        )
+        trials = {a: fixture(a) for a in ("shipping", "row_lifecycle")}
+        for i, (_, m) in enumerate(trials.values()):
+            m.update(
+                guest_reads_per_row=3 - i,
+                reads_per_row_through_validation=4 - i,
+                guest_write_bytes_per_row=100 + i,
+                write_bytes_per_row_through_validation=100 + i,
+            )
+
+        def result():
+            return compare(trials, policy="row_lifecycle")["arms"]["row_lifecycle"]
+
+        r, m = trials["row_lifecycle"]
+        self.assertIn("checkpoint_policy_not_exercised", result()["review"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            key = "generation=12 sequence=40 kind=delta attempt=1_2"
+            start = f"dense posting checkpoint build started {key} wal_prefix_bytes=100 trigger=row_burst chain_deltas=3\n"
+            written = f"dense posting checkpoint published {key} row_manifests=19 row_debts=3\n"
+            folded = "dense posting WAL omitted superseded rows sequence=12 payload_bytes=3456 folded_runs=2\n"
+            worker = f"dense checkpoint worker {key} build_wall_ns=100 success=true\n"
+            handoff = f"dense checkpoint handoff {key} written_bytes=100 completed_wait_ns=10\n"
+            for suffix, expected in (
+                (worker, 0),
+                (worker + handoff, 1),
+                (worker + handoff + handoff, 0),
+            ):
+                path.write_text(start + written + folded + suffix)
+                m["checkpoint_work"] = checkpoint_work(path)
+                self.assertEqual(result()["review"], [])
+                self.assertEqual(
+                    result()["lifecycle_publications"],
+                    {
+                        "peak_row_manifests": 19,
+                        "peak_row_debts": 3,
+                        "folded_runs": 2,
+                        "adaptive_publications": expected,
+                    },
+                )
+            path.write_text(start + folded + worker)
+            m["checkpoint_work"] = checkpoint_work(path)
+            self.assertIn("checkpoint_policy_not_exercised", result()["review"])
+        del r["_ranking_proof"]
+        m["guest_write_bytes_per_row"] = 105
+        m["guest_reads_per_row"] = 3
+        flags = result()["review"]
+        self.assertIn("missing_ordered_comparison", flags)
+        self.assertIn("write_amplification_guest_write_bytes_per_row", flags)
+        self.assertIn("no_saving_guest_reads_per_row_vs_shipping", flags)
+
     def test_checkpoint_policy_isolation(self):
         from vdb_scale import parse_args
 

@@ -2071,6 +2071,30 @@ backlogs every 30 seconds and at readiness. Check `progress.jsonl` for
 drain records and `summary.json` for the drain outcome and elapsed
 `seed_drain_s`. Acknowledgement alone cannot certify the snapshot.
 
+For the end-to-end comparison of the focused lifecycle candidate, use
+the same binary and seed for both arms. In the loop above use
+`for arm in shipping row_lifecycle` and pass `--read-iops-device` with
+the guest data disk to both trials. Compare using
+`vdb_compare.py --device "$DEVICE" --policy row_lifecycle trial-shipping trial-row_lifecycle`.
+Here `$DEVICE` is the major and minor pair from the guest. Supply the
+device path to the driver and the numeric pair to the comparison.
+
+The candidate adds adaptive row idle scheduling to `row_inherit`. The
+comparison requires actual WAL folding and published row manifests,
+unchanged serving order and identical replacement rankings before and
+after restart. It flags missing physical read savings or a write byte
+increase of at least 5% through catch-up or validation. The write check
+is a diagnostic budget for this candidate. Report any increase alongside
+the measured benefit. Both throughput and steady search retain their
+independent limits.
+
+Inspect `lifecycle_publications` for peak staged manifest and debt counts.
+The adaptive count includes only positive WAL prefixes with a unique
+start, successful worker and handoff for `row_burst`. Ordinary row debt
+has priority in attribution. The 64 MiB retained-chain budget can rule
+out early idle scheduling on large indexes. A zero count means the run
+cannot support a performance claim about that individual switch.
+
 Each trial mounts the seed read-only in a helper, copies it into a new
 volume and verifies its contents before starting the server. Allow room
 for a full copy, growth and the 18 GiB reserve. Verify the guest device
