@@ -683,6 +683,101 @@ positions the candidate showed no p95 penalty in either order. Keep the
 original intermittent gate failure on record. The extra pauses make these
 diagnostics unsuitable as replacements for acceptance runs.
 
+### Pairing warm searches at each consolidation boundary
+
+For diagnosis set `ANTFLY_BENCH_PAIR_WINDOWS=1` on the nine-window
+fixture. This keeps two independent live indexes. It advances both
+through the same four batches and idle drain before advancing either
+index again. At each boundary it alternates the leading layout per
+query and wave. It checks ordered results for two warmup waves and
+32 timed waves of eight searches per arm. The last boundary uses
+`live_pair`. Earlier boundaries emit `window_pair`. Inspect
+`paired_window_p95_ms` in the JSON report.
+
+The diagnostic preserves the original post-drain test. It also fails
+if any interleaved window reaches a 5% regression. Extra queries can
+change cache state before the next insert, so the qualification command
+rejects paired-window diagnostics. Use the original independent runs
+for acceptance. In either mode `ANTFLY_EXPERIMENT_FUSED_NO_COPY=1`
+applies only to the candidate. The lifecycle header records both settings.
+
+The ordinary array scorer decides which rows to refine against the
+cutoff on entry to a leaf. Streaming eight-row batches or scoring a
+prefix-filtered leaf in several runs now keeps that same cutoff.
+The heap still admits candidates in order. The small regression fills
+a two-hit heap before the second batch and checks both refinement count
+and the final ordered heap against array scoring.
+
+For eligible unfiltered native row spans, leave the fused switch off to
+borrow member IDs while computing the two score columns with the array
+kernel. The row lease keeps IDs in scoring order. This avoids copying
+IDs and physical positions and allocating vector decode buffers in
+the approximate leaf pass. It does not bypass exact reranking.
+
+Before the final subgroup drain guard, the borrowed-ID diagnostic
+passed in both orders with identical ordered hits (549/800 exhaustive).
+Across windows one through eight, interleaved p95 fell 3.9–19.4%
+against PR defaults. After the full rewrite the two advantages were
+0.9% and 0.5%. Neither layout issued device reads in the paired waves.
+A separate experiment streaming scores directly into the heap missed
+the live p95 threshold by a wide margin in one order (1.53 vs 1.31 ms).
+These fixture results include the other row-storage changes. They do
+not estimate the isolated effect of borrowing IDs.
+
+### Independent borrowed-ID runs
+
+Both continuous orders passed. The intermittent runs failed the
+strict post-drain p95 check at windows three (+24.2%, defaults
+first) and four (+53.4%, rows first). Each run recovered 549/800
+exhaustive hits and preserved ordered results, including after reopen.
+The test used the nine-window configuration above with the subgroup
+drain guard and fused scoring off, before adding percentile logging.
+ReleaseFast Linux arm64 binary SHA-256 was
+`2eab859bb0ec66c3a3c7ff7094b062eb3c8463560710ec715172a5ef9a0cce5c`.
+
+| Metric | PR defaults | Borrowed IDs with row storage |
+|---|---:|---:|
+| Final insertion window search p95 | 2.98–3.24 ms | 1.59–1.68 ms |
+| Final pre-consolidation search p95 | 1.68–1.77 ms | 1.41–1.60 ms |
+| Continuous worker overlap p95 | 1.44–1.56 ms | 1.39–1.40 ms |
+| Intermittent worker overlap p95 | 1.54–1.56 ms | 2.43–3.01 ms |
+| Final post-consolidation search p95 | 1.27–2.04 ms | 1.26–1.35 ms |
+| Interleaved p95 after reopen | 1.21–1.31 ms | 1.19–1.30 ms |
+| Maximum debt leaves / chunks | 0 / 0 | 228 / 990 |
+| Guest reads | 3,289–3,290 | 269–270 |
+| Guest bytes read | 16,441,344 | 3,325,952 |
+| Guest bytes written | 26,910,720 | 27,090,944 |
+| Guest write bytes / WAL byte | 2.666 | 2.300 |
+| Apply rows/s | 6,427–6,810 | 24,042–29,153 |
+| Active consolidation work | 3.63–4.04 s | 0.23–0.39 s |
+| Forced age waits | 0 s | 18.02–18.24 s |
+| Rows/s charging work and age waits | 2,707–2,837 | 961–976 |
+| Index reopen time | 1.16–1.24 ms | 1.49–2.12 ms |
+
+The WAL denominators differ. At the same number of inserts the row
+layout wrote 0.67% more device bytes, despite its smaller ratio.
+The device totals cover insertion, pre-drain searches, consolidation
+and post-drain searches. Initial index creation and reopen are separate.
+Charging the age wait after each window models a client that waits
+for consolidation before resuming writes. It is not a measurement of
+uninterrupted ingestion. Keep these optimizations opt-in.
+
+The percentile trace uses the original warm sequence. For each
+window, `steady_tail` reports the zero-based position of the first
+probe matching p95, the number of tied samples, and four consecutive
+quarter means. CPU time, scheduling counters and stage timings belong
+to that probe. Read them separately from `window_max_counters`.
+
+Both traced intermittent repeats failed one window. Defaults first
+missed window nine at probe 64 of 64 (1.323 vs 1.210 ms). Rows first
+missed window two at probe six (1.373 vs 0.981 ms). Neither p95 sample
+faulted a page into memory from disk. Thread CPU times were 1.325 and
+1.375 ms. In window two the candidate averaged 1.107 ms over the first
+16 probes and 0.810–0.842 ms over each remaining group of 16. In window
+nine even the last group averaged 1.131 ms. Both orders passed the
+interleaved live and reopened comparisons. These observations do not
+establish one common cause or justify discarding early samples.
+
 ### Checkpoint isolation from the search cache
 
 A checkpoint that inspects a changed leaf validates the cursor, source
