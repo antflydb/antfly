@@ -988,7 +988,17 @@ def worker_windows(root, device, samples, *, terminal=None):
         elif q > c2:
             state = "searchable_ahead"
         elif q == c == q2 == c2:
-            state = "stable_consolidated"
+            # Sequence coverage can stay constant through a physical rewrite.
+            # Legacy observations cannot distinguish that case from idle time.
+            before, after = posting_layout(left), posting_layout(right)
+            if before is None or after is None:
+                state = "checkpoint_only"
+            elif before != after:
+                state = "layout_transition"
+            elif before["debt_leaves"]:
+                state = "checkpointed_with_debt"
+            else:
+                state = "stable_consolidated"
         else:
             state = "transition"
         return state, start[1], stop[0]

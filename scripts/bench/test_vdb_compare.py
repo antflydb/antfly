@@ -1760,8 +1760,26 @@ class CompareTests(unittest.TestCase):
             )
             self.assertEqual(timed["building"]["frontier"]["transition"]["errors"], 1)
             self.assertEqual(
-                timed["outside"]["frontier"]["stable_consolidated"]["arrivals"], 2
+                timed["outside"]["frontier"]["checkpoint_only"]["arrivals"], 2
             )
+            clean = {
+                "segments": 2,
+                "overlay_depth": 0,
+                "debt_leaves": 0,
+                "debt_chunks": 0,
+                "debt_runs": 0,
+            }
+            dirty = dict(clean, debt_leaves=2, debt_chunks=5, debt_runs=6)
+            for i, rec in enumerate(records):
+                rec["dense"]["dense_posting_frontier"]["layout"] = (
+                    dirty if i < 5 else clean
+                )
+            save()
+            physical = worker_windows(root, "x", samples)["outside"]["frontier"]
+            self.assertEqual(physical["checkpointed_with_debt"]["arrivals"], 1)
+            self.assertEqual(physical["layout_transition"]["arrivals"], 1)
+            for rec in records:
+                rec["dense"]["dense_posting_frontier"]["layout"] = clean
             records[5]["observation_s"]["dense"] = [4.4, 4.6]
             save()
             gap = worker_windows(root, "x", samples)["outside"]["frontier"]

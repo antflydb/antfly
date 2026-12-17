@@ -2114,7 +2114,7 @@ zero row debt at their boundaries. Multiple immutable segments are
 allowed. Identical observations do not exclude intervening publication.
 Receipts without layout telemetry remain diagnostic only. The focused
 Zig fixture independently checks the gauges against a traversal of
-live leaf manifests before and after each consolidation.
+the visible leaf debt maps before and after each consolidation.
 
 Each trial mounts the seed read-only in a helper, copies it into a new
 volume and verifies its contents before starting the server. Allow room
@@ -2724,9 +2724,12 @@ fixture measures actual search overlap and fragmentation directly.
 Within each worker group, `frontier` subdivides scheduled searches on the
 serving table by the replacement's observed state. `searchable_ahead`
 requires the earlier searchable sequence to exceed even the later
-consolidated sequence. `stable_consolidated` requires both sequences to
-match and remain unchanged at both observations. Other changes are
-transitions. Missing or regressing cuts and arrivals outside the dense
+consolidated sequence. When both sequences match and remain unchanged,
+`stable_consolidated` requires equal layouts and zero row debt at both
+observations. Stable layouts with debt count as `checkpointed_with_debt`.
+Changed layouts count as `layout_transition` even at the same source
+sequence. Missing layout telemetry counts as `checkpoint_only`. Other
+sequence changes are transitions. Missing or regressing cuts and arrivals outside the dense
 observation brackets remain unknown. These counts assume monotone
 frontiers during the same-process trial. They measure interference on
 the active table. The next probe measures the replacement directly.
@@ -3098,3 +3101,37 @@ but indexed 17.5–19.1% more rows per second overall. Its larger WAL
 denominator makes the write ratio look favorable even though device
 bytes per row increased by 0.67%. This repeat predates the nonblocking
 completion sweep and does not measure that change or the server path.
+
+### Live fragmentation verification on main at `1ccb16bd9a`
+
+The same nine-window Linux fixture used checkpoint binary SHA-256
+`d602321c5a3ea8c14453263ee07fe5ba145a10f8595a675df7b03511d2e072a3`.
+The new incremental counters matched an independent traversal of visible
+row debt at all 72 publication and 72 drain boundaries. The candidate
+peaked at 228 fragmented leaves and 990 chunks. No row debt remained
+at any drain boundary. Both arms performed a full rewrite at window nine.
+
+All four comparisons passed with identical ordered results and 549/800
+exhaustive neighbors recovered by both arms. The smallest steady p95
+improvement was 21.4%. Ranges below use the final window for ingestion,
+fragmented and drained searches, and all windows for worker overlap,
+throughput and device counters.
+
+| Measurement | PR defaults | Incremental rows |
+|---|---:|---:|
+| Ingestion search p95, ms | 3.14–3.98 | 1.29–1.56 |
+| Fragmented search p95, ms | 1.57–1.75 | 0.96–1.34 |
+| Worker overlap search p95, ms | 1.53–1.68 | 1.01–1.06 |
+| Drained search p95, ms | 1.31–1.52 | 0.92–0.98 |
+| Active consolidation, s | 5.49–5.56 | 1.77–1.95 |
+| Eligibility waits, s | 0 | 4.50–4.57 |
+| Apply and drain rows/s including waits | 2,224–2,250 | 2,560–2,660 |
+| Guest reads / bytes | 3,290 / 16,441,344 | 270 / 3,325,952 |
+| Guest writes | 106–118 | 103–116 |
+| Device write bytes per insert | 1,460.00 | 1,469.78 |
+| Device write bytes per WAL byte | 2.666 | 2.300 |
+| HBC reopen time, ms | 1.07–1.21 | 1.47–2.37 |
+
+Throughput including waits improved 13.8–19.6% despite a longer total
+drain interval. The local fixture uses in-memory exact vectors. These
+figures do not establish sustained server performance at one million rows.
