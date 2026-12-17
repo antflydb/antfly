@@ -11900,6 +11900,13 @@ pub const HBCIndex = struct {
         // a second lane cannot read a build after the first one frees it.
         lockAtomic(&self.experimental_posting_checkpoint_build_mu);
         defer self.experimental_posting_checkpoint_build_mu.unlock();
+        return self.publishCompletedPostingCheckpointLocked(posting_store);
+    }
+
+    fn publishCompletedPostingCheckpointLocked(
+        self: *HBCIndex,
+        posting_store: *posting_segment_store_mod.Store,
+    ) !bool {
         const build = self.experimental_posting_checkpoint_build orelse return false;
         if (!build.completed.load(.acquire)) return false;
         // Test-only synchronization point used to prove that teardown cannot
@@ -12428,26 +12435,49 @@ pub const HBCIndex = struct {
     /// sustained foreground traffic: it performs no corpus scan and is the
     /// operation that releases a full WAL's recoverable capacity pressure.
     pub fn publishReadyExperimentalPostingCheckpointForRecovery(self: *HBCIndex) !bool {
+        return try self.claimPostingCheckpoint(false) == .published;
+    }
+
+    const Completion = enum { idle, deferred, published };
+
+    /// Completion sweeps own a shared catalog lease and exclude backups.
+    /// Never queue those resources behind a join, teardown or another publisher.
+    pub fn tryPublishPostingCheckpoint(self: *HBCIndex) !Completion {
+        return self.claimPostingCheckpoint(true);
+    }
+
+    fn claimPostingCheckpoint(self: *HBCIndex, opportunistic: bool) !Completion {
+        if (opportunistic) {
+            if (!self.experimental_posting_checkpoint_build_mu.tryLock()) {
+                _ = self.posting_publication_lock_deferrals.fetchAdd(1, .monotonic);
+                return .deferred;
+            }
+        } else lockAtomic(&self.experimental_posting_checkpoint_build_mu);
+        var drain_legacy = false;
+        defer if (drain_legacy) self.drainLegacyLsmDetachAfterNativeActivationBestEffort();
+        defer self.experimental_posting_checkpoint_build_mu.unlock();
+        const build = self.experimental_posting_checkpoint_build orelse return .idle;
+        if (!build.completed.load(.acquire)) return .idle;
         if (!self.experimental_posting_sidecar_managed or
             !self.experimental_posting_wal_authoritative.load(.acquire) or
             self.experimental_posting_maintenance_capture_active)
         {
-            return false;
+            return .deferred;
         }
         const capturing = self.experimental_posting_capture_enabled;
         if (capturing) {
-            const store = if (self.experimental_posting_write_store) |*store| store else return false;
-            if (!self.canPublishDuringSourceCapture(store)) return false;
-        } else if (self.write_session_depth != 0) return false;
-        if (!self.experimentalPostingCheckpointBuildCompleted()) return false;
+            const store = if (self.experimental_posting_write_store) |*store| store else return .deferred;
+            if (!self.canPublishDuringSourceCapture(store)) return .deferred;
+        } else if (self.write_session_depth != 0) return .deferred;
         if (self.experimental_posting_write_store == null) {
             self.experimental_posting_write_store = try self.openExperimentalPostingStore();
         }
-        const progressed = try self.publishCompletedExperimentalPostingCheckpointBuild(
+        const progressed = try self.publishCompletedPostingCheckpointLocked(
             &self.experimental_posting_write_store.?,
         );
-        if (!capturing) self.drainLegacyLsmDetachAfterNativeActivationBestEffort();
-        return progressed;
+        drain_legacy = !capturing;
+        if (progressed) return .published;
+        return if (self.experimental_posting_checkpoint_build != null) .deferred else .idle;
     }
 
     /// At a caller-proven stable publication boundary, flatten every committed

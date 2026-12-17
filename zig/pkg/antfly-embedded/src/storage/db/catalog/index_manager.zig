@@ -12066,11 +12066,10 @@ pub const IndexManager = struct {
                 continue;
             }
             defer entry.apply_mutex.unlock();
-            if (!entry.index.experimentalPostingCheckpointBuildCompleted()) continue;
-            if (try entry.index.publishReadyExperimentalPostingCheckpointForRecovery()) {
-                result.published += 1;
-            } else if (entry.index.experimentalPostingCheckpointBuildPresent()) {
-                result.deferred = true;
+            switch (try entry.index.tryPublishPostingCheckpoint()) {
+                .idle => {},
+                .published => result.published += 1,
+                .deferred => result.deferred = true,
             }
         }
         return result;
@@ -53332,6 +53331,20 @@ test "completed native publication defers to capture ownership without starting 
         const busy = try manager.publishCompletedDensePostingCheckpoints();
         try std.testing.expect(busy.deferred);
         try std.testing.expectEqual(@as(usize, 0), busy.published);
+    }
+    // A builder join can outlive a sweep. Keep the completion pending and
+    // release both outer leases even when build ownership is contended.
+    {
+        try std.testing.expect(entry.index.experimental_posting_checkpoint_build_mu.tryLock());
+        defer entry.index.experimental_posting_checkpoint_build_mu.unlock();
+        const busy = try manager.publishCompletedDensePostingCheckpoints();
+        try std.testing.expect(busy.deferred);
+        try std.testing.expectEqual(@as(usize, 0), busy.published);
+        try std.testing.expectEqual(build, entry.index.experimental_posting_checkpoint_build.?);
+        try std.testing.expect(entry.apply_mutex.tryLock());
+        entry.apply_mutex.unlock();
+        try std.testing.expect(manager.native_backup_pin_mu.tryLock());
+        manager.native_backup_pin_mu.unlock();
     }
     try entry.index.beginExperimentalPostingMutationCapture();
     const capturing = try manager.publishCompletedDensePostingCheckpoints();
