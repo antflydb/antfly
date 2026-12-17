@@ -103,6 +103,22 @@ All handoffs still contribute to total written bytes. The ratio describes
 posting reconstruction only. It excludes the primary store and does not
 measure device write amplification.
 
+The offline comparator reports `checkpoint_work` for both tables. Worker
+attempts are grouped by checkpoint kind and success. Compare reader staging
+on the worker with reader opening at installation. Queue time, CPU time,
+worker wall time and overlap with active mutation capture are separate
+observations. Their intervals can overlap, so summing them would overstate
+elapsed time. Missing CPU samples are excluded.
+
+For a separate reader preparation experiment, set
+`ANTFLY_EXPERIMENT_INHERIT_DELTA_SCANS=1` and enable
+`ANTFLY_DB_OPEN_PROFILE=1` on both the control and treatment for timing.
+Only the treatment should enable inheritance. Compare `inherited_scans`
+against `delta_scans` and measure `scan_blocks_ns` and `admission_ns`.
+The experiment requires a staged delta with identical pinned prefix
+mappings and no materialized WAL overrides in either root. A cold reopen
+or a consolidated segment always rebuilds the directory map.
+
 ### Prefix comparisons
 
 Run the same three arms on the first 2,000,000 shuffled rows before

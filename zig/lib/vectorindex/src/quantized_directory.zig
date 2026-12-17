@@ -1252,18 +1252,33 @@ pub const VerifiedReader = struct {
 
     pub fn init(alloc: Allocator, data: []const u8) !VerifiedReader {
         const reader = try Reader.init(data);
+        return initMetadata(alloc, reader, null);
+    }
+
+    /// The caller independently pins the identical immutable mapping for
+    /// the successor lifetime. Only decoded metadata is reusable. Verification
+    /// state and query coordination belong to each reader independently.
+    pub fn reopenPinned(self: *const VerifiedReader, alloc: Allocator) !VerifiedReader {
+        return initMetadata(alloc, self.reader, self.projection_offsets);
+    }
+
+    fn initMetadata(alloc: Allocator, reader: Reader, previous: ?[]const usize) !VerifiedReader {
         const verification = try alloc.alloc(std.atomic.Value(u8), reader.posting_count);
         errdefer alloc.free(verification);
         for (verification) |*state| state.* = .init(unknown);
         const offsets = try alloc.alloc(usize, reader.posting_count + 1);
         errdefer alloc.free(offsets);
-        offsets[0] = 0;
-        for (0..reader.posting_count) |index| {
-            const range = reader.projectionRange(index);
-            const entry = try reader.entryBytes(index);
-            if (range.len > entry.len) return error.InvalidQuantizedDirectory;
-            const rows = if (reader.dims == 0) 0 else range.len / (@as(u64, reader.dims) * 2);
-            offsets[index + 1] = try std.math.add(usize, offsets[index], std.math.cast(usize, rows) orelse return error.InvalidQuantizedDirectory);
+        if (previous) |source| {
+            @memcpy(offsets, source);
+        } else {
+            offsets[0] = 0;
+            for (0..reader.posting_count) |index| {
+                const range = reader.projectionRange(index);
+                const entry = try reader.entryBytes(index);
+                if (range.len > entry.len) return error.InvalidQuantizedDirectory;
+                const rows = if (reader.dims == 0) 0 else range.len / (@as(u64, reader.dims) * 2);
+                offsets[index + 1] = try std.math.add(usize, offsets[index], std.math.cast(usize, rows) orelse return error.InvalidQuantizedDirectory);
+            }
         }
         const rows = try alloc.alloc(std.atomic.Value(u8), offsets[reader.posting_count]);
         for (rows) |*state| state.* = .init(unknown);
