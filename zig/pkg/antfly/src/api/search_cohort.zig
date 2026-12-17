@@ -293,7 +293,124 @@ pub const Issuance = struct {
     }
 };
 
+/// Per storage runtime, partitioned by table. Routing snapshots can retire
+/// while a reader is waiting. Keep scheduling independent of their lifetime.
+/// A turn conveys no visibility evidence. The caller owns the intrusive node
+/// until cancellation or fence release, and holds no storage lease while waiting.
+pub const CaptureQueue = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    pending: std.DoublyLinkedList = .{},
+    sequence: u64 = 0,
+
+    fn first(self: *CaptureQueue, table: []const u8) ?*Turn {
+        var node = self.pending.first;
+        while (node) |n| : (node = n.next) {
+            const turn: *Turn = @fieldParentPtr("node", n);
+            if (std.mem.eql(u8, turn.table, table)) return turn;
+        }
+        return null;
+    }
+
+    fn waiting(self: *CaptureQueue, table: []const u8, offer: bool) ?u64 {
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        const head = self.first(table) orelse return null;
+        if (offer) head.offers +|= 1;
+        return head.ticket;
+    }
+
+    /// A writer can offer a short window before installing new intents.
+    /// No admission lock spans a sleep. Never wait for a successor,
+    /// projection replay, execution or delivery.
+    pub fn yieldToHead(self: *CaptureQueue, table: []const u8, budget: RoutingBudget) !bool {
+        const epoch = self.waiting(table, true) orelse return false;
+        const end = budget.nowNs() +| 10 * std.time.ns_per_ms;
+        for (0..10) |_| {
+            try budget.cancellation.check();
+            const left = end -| budget.nowNs();
+            if (left == 0) return true;
+            budget.sleepNs(@min(left, std.time.ns_per_ms)) catch {
+                try budget.cancellation.check();
+                return true;
+            };
+            if ((self.waiting(table, false) orelse return true) != epoch) return true;
+        }
+        return true;
+    }
+
+    fn lock(self: *CaptureQueue) void {
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    pub const Turn = struct {
+        queue: ?*CaptureQueue = null,
+        table: []const u8 = "",
+        ticket: u64 = 0,
+        offers: usize = 0,
+        node: std.DoublyLinkedList.Node = .{},
+        queued: bool = false,
+
+        pub fn ready(self: *Turn, contended: bool) bool {
+            const q = self.queue orelse return true;
+            q.lock();
+            defer q.mutex.unlock();
+            if (!self.queued) {
+                if (!contended and q.first(self.table) == null) return true;
+                q.sequence +%= 1;
+                self.ticket = q.sequence;
+                q.pending.append(&self.node);
+                self.queued = true;
+            }
+            return q.first(self.table) == self;
+        }
+
+        pub fn leave(self: *Turn) void {
+            if (!self.queued) return;
+            const q = self.queue.?;
+            q.lock();
+            defer q.mutex.unlock();
+            q.pending.remove(&self.node);
+            self.queued = false;
+        }
+    };
+};
+
+test "retained read client search cohort queues busy captures until release or cancellation" {
+    var queue: CaptureQueue = .{};
+    var first = CaptureQueue.Turn{ .queue = &queue };
+    var cancelled = CaptureQueue.Turn{ .queue = &queue };
+    var next = CaptureQueue.Turn{ .queue = &queue };
+    try std.testing.expect(first.ready(false));
+    try std.testing.expect(next.ready(false));
+    try std.testing.expect(first.ready(true));
+    try std.testing.expect(!cancelled.ready(true));
+    try std.testing.expect(!next.ready(false));
+    var signal = std.atomic.Value(bool).init(true);
+    var budget = RoutingBudget.init(null);
+    budget.cancellation = .fromAtomic(&signal);
+    try std.testing.expectError(error.Canceled, queue.yieldToHead("", budget));
+    try std.testing.expectEqual(1, first.offers);
+    try std.testing.expect(!try queue.yieldToHead("unrelated", budget));
+    var other = CaptureQueue.Turn{ .queue = &queue, .table = "unrelated" };
+    try std.testing.expect(other.ready(true));
+    other.leave();
+    const original = queue.waiting("", false).?;
+    cancelled.leave();
+    try std.testing.expectEqual(original, queue.waiting("", false).?);
+    try std.testing.expect(!next.ready(true));
+    first.leave();
+    try std.testing.expect(queue.waiting("", false).? != original);
+    try std.testing.expect(next.ready(false));
+    try std.testing.expect(!first.ready(false));
+    next.leave();
+    next.leave();
+    try std.testing.expect(first.ready(false));
+    first.leave();
+    try std.testing.expect(queue.pending.first == null);
+}
+
 pub const Options = struct {
+    capture_turn: ?*CaptureQueue.Turn = null,
     issuance: ?Issuance = null,
     /// Only the storage coordinator enables replay alignment. A null
     /// history is valid, including on the first query after failover.
@@ -375,6 +492,7 @@ pub fn Reader(comptime Pin: type) type {
     return struct {
         proof: Proof,
         value: Pin,
+        remote: bool = false,
         // Copied only from the original owner under the overlapping fences.
         // A later pin can report a newer freshness target, never a newer cut.
         fenced: ?struct { revision: u64, identity: u64 } = null,
@@ -447,11 +565,41 @@ pub fn Cohort(comptime Pin: type) type {
 }
 
 fn releaseReaders(comptime Pin: type, readers: []Reader(Pin)) void {
-    var i = readers.len;
-    while (i > 0) {
-        i -= 1;
-        readers[i].value.deinit();
+    // Remote close may wait on transport. Retire local versions first,
+    // including a partially pinned cohort on cancellation or proof failure.
+    // Only the independent location flag survives deinit of the pin.
+    inline for (.{ false, true }) |remote| {
+        var i = readers.len;
+        while (i > 0) {
+            i -= 1;
+            if (readers[i].remote == remote) readers[i].value.deinit();
+        }
     }
+}
+
+test "retained read client search cohort retires local versions before remote close" {
+    const Pin = struct {
+        id: u8,
+        log: *[4]u8,
+        n: *usize,
+
+        fn deinit(self: *@This()) void {
+            self.log[self.n.*] = self.id;
+            self.n.* += 1;
+            self.* = undefined;
+        }
+    };
+    var order: [4]u8 = undefined;
+    var n: usize = 0;
+    var readers: [4]Reader(Pin) = undefined;
+    for (&readers, 0..) |*entry, i| entry.* = .{
+        .proof = undefined,
+        .remote = i % 2 == 1,
+        .value = .{ .id = @intCast(i), .log = &order, .n = &n },
+    };
+    releaseReaders(Pin, &readers);
+    try std.testing.expectEqual(4, n);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0, 3, 1 }, &order);
 }
 
 fn checkCover(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), opts: Options) !void {
@@ -562,6 +710,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     for (participants, fences, readers) |part, fence, *entry| {
         try opts.check();
         entry.* = try part.pin(part.ctx, alloc, fence);
+        entry.remote = fence.remote;
         pinned += 1;
         try entry.proof.check(opts, part.group_id);
         if (entry.proof.schema_version != readers[0].proof.schema_version) return error.CatalogGenerationChanged;
@@ -578,6 +727,8 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
         };
     }
     releaseFences(fences, &held);
+    // Replay, durable proof lookup and query execution are independent.
+    if (opts.capture_turn) |turn| turn.leave();
     const domain = sequenceDomain(opts, readers);
     if (opts.minimums.len != 0 and (domain == null or !std.meta.eql(domain, opts.floor_domain)))
         return error.InvalidQueryRequest;
@@ -704,6 +855,7 @@ fn repin(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), o
     defer fence.release_fn(fence.ptr);
     try opts.check();
     pinned = try part.pin(part.ctx, alloc, fence);
+    pinned.?.remote = fence.remote;
     try pinned.?.proof.check(opts, part.group_id);
     try fence.validate_fn(fence.ptr);
     try opts.check();
@@ -711,6 +863,7 @@ fn repin(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), o
 }
 
 const Fixture = struct {
+    successor: ?*CaptureQueue.Turn = null,
     frontier: ?*Frontier = null,
     changed: enum { none, missing, replaced, identity, bounds } = .none,
     width: usize = 2,
@@ -756,6 +909,7 @@ const Fixture = struct {
         fn capture(ptr: *anyopaque, _: std.mem.Allocator) !?Fence {
             const state = get(ptr).state;
             if (state.validated >= state.width) {
+                if (state.successor) |next| try std.testing.expect(next.ready(false));
                 try std.testing.expect(state.alignment != .none);
                 try std.testing.expectEqual(0, state.held);
             } else try std.testing.expectEqual(state.width, state.admitted);
@@ -1326,10 +1480,18 @@ test "retained read client search cohort applies freshness floors before choosin
 test "retained read client search cohort aligns exact targets after releasing fences without history" {
     const a = std.testing.allocator;
     for ([_]@FieldType(Fixture, "alignment"){ .recover, .overtake, .replace, .cancel, .lost }) |mode| {
-        var state = Fixture{ .alignment = mode };
+        var queue: CaptureQueue = .{};
+        var current = CaptureQueue.Turn{ .queue = &queue };
+        defer current.leave();
+        var next = CaptureQueue.Turn{ .queue = &queue };
+        defer next.leave();
+        try std.testing.expect(current.ready(true));
+        try std.testing.expect(!next.ready(false));
+        var state = Fixture{ .alignment = mode, .successor = &next };
         var left = Fixture.Owner{ .state = &state, .id = 10 };
         var right = Fixture.Owner{ .state = &state, .id = 4 };
         var opts = Fixture.options;
+        opts.capture_turn = &current;
         opts.replay_budget = .init(null);
         opts.cancellation = .fromAtomic(&state.signal);
         const attempt = acquire(Fixture.Pin, a, &.{ left.participant("", "m"), right.participant("m", null) }, opts);

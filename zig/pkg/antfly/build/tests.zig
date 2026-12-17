@@ -8082,6 +8082,16 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     index_manager_vopr_step.dependOn(&run_index_manager_vopr_tests.step);
 
     const db_test_mod = makeStorageModule(b, "pkg/antfly/src/db_test_root.zig", target, optimize, build_options, platform_mod, hash_mod);
+    const statement_admission_tests = b.addTest(.{
+        .root_module = db_test_mod,
+        .filters = &.{"storage.db snapshot admission"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const statement_admission_run = addFilteredTestRunArtifact(b, statement_admission_tests);
+    statement_admission_run.addArg("--require-no-skips");
+    b.step("statement-admission-test", "Verify logical and physical snapshot exclusion")
+        .dependOn(&statement_admission_run.step);
+
     const tables_test_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly-embedded/src/document_tables_test_root.zig"),
         .target = target,

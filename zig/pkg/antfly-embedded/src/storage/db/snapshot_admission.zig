@@ -24,6 +24,10 @@ const builtin = @import("builtin");
 const apply_rw_lock_mod = @import("apply_rw_lock.zig");
 
 pub const SnapshotAdmission = struct {
+    // Native read transactions retain files through their storage owner.
+    // Only file images need to stop compaction in addition to logical writes.
+    // Blocking acquisition order is physical, then logical.
+    physical_lock: apply_rw_lock_mod.ApplyRwLock = .{},
     lock: apply_rw_lock_mod.ApplyRwLock = .{},
     mutation_revision: @import("antfly_platform").atomic.Value(u64) = .init(0),
 
@@ -94,6 +98,7 @@ pub const SnapshotAdmission = struct {
     };
 
     pub const CaptureLease = struct {
+        physical: bool = true,
         admission: *SnapshotAdmission,
         active: bool = true,
 
@@ -106,6 +111,7 @@ pub const SnapshotAdmission = struct {
         pub fn release(self: *@This()) void {
             if (!self.active) return;
             self.admission.lock.unlockExclusive();
+            if (self.physical) self.admission.physical_lock.unlockExclusive();
             self.active = false;
         }
 
@@ -120,30 +126,28 @@ pub const SnapshotAdmission = struct {
         admission: *SnapshotAdmission,
 
         /// Promote a verified logical operation before its first write.
-        pub fn beginMutation(self: *const @This()) MutationLease {
-            self.admission.lock.retainShared();
-            self.admission.markMutation();
-            return .{ .admission = self.admission };
+        pub fn tryBeginMutation(self: *const @This()) ?MutationLease {
+            return self.admission.tryAcquireMutation();
         }
 
         pub fn release(self: *@This()) void {
-            self.admission.lock.unlockShared();
+            self.admission.physical_lock.unlockShared();
             self.* = undefined;
         }
     };
 
     pub fn acquirePhysicalMaintenance(self: *@This()) PhysicalMaintenanceLease {
-        self.lock.lockShared();
+        self.physical_lock.lockShared();
         return .{ .admission = self };
     }
 
     pub fn acquirePhysicalMaintenanceIo(self: *@This(), io: std.Io, cancellation: anytype) !PhysicalMaintenanceLease {
-        try self.lock.lockSharedIo(io, cancellation);
+        try self.physical_lock.lockSharedIo(io, cancellation);
         return .{ .admission = self };
     }
 
     pub fn tryAcquirePhysicalMaintenance(self: *@This()) ?PhysicalMaintenanceLease {
-        if (!self.lock.tryLockShared()) return null;
+        if (!self.physical_lock.tryLockShared()) return null;
         return .{ .admission = self };
     }
 
@@ -168,6 +172,7 @@ pub const SnapshotAdmission = struct {
     }
 
     pub fn acquireCapture(self: *@This()) CaptureLease {
+        self.physical_lock.lockExclusive();
         self.lock.lockExclusive();
         return .{ .admission = self };
     }
@@ -176,15 +181,45 @@ pub const SnapshotAdmission = struct {
     /// partial set of fences. The coordinator releases all acquired leases
     /// before parking/retrying when any owner cannot admit capture immediately.
     pub fn tryAcquireCapture(self: *@This()) ?CaptureLease {
-        if (!self.lock.tryLockExclusive()) return null;
+        if (!self.physical_lock.tryLockExclusive()) return null;
+        if (!self.lock.tryLockExclusive()) {
+            self.physical_lock.unlockExclusive();
+            return null;
+        }
         return .{ .admission = self };
     }
 
+    pub fn tryAcquireLogicalCapture(self: *@This()) ?CaptureLease {
+        if (!self.lock.tryLockExclusive()) return null;
+        return .{ .admission = self, .physical = false };
+    }
+
     pub fn acquireCaptureIo(self: *@This(), io: std.Io, cancellation: anytype) !CaptureLease {
+        try self.physical_lock.lockExclusiveIo(io, cancellation);
+        errdefer self.physical_lock.unlockExclusive();
         try self.lock.lockExclusiveIo(io, cancellation);
         return .{ .admission = self };
     }
 };
+
+test "storage.db snapshot admission logical capture overlaps physical work but excludes promotion" {
+    var admission: SnapshotAdmission = .{};
+    var physical = admission.tryAcquirePhysicalMaintenance().?;
+    var read = admission.tryAcquireLogicalCapture().?;
+    try std.testing.expect(physical.tryBeginMutation() == null);
+    try std.testing.expect(admission.tryAcquireMutation() == null);
+    try std.testing.expect(admission.tryAcquireCapture() == null);
+    read.release();
+    var promoted = physical.tryBeginMutation().?;
+    physical.release();
+    try std.testing.expect(admission.tryAcquireLogicalCapture() == null);
+    try std.testing.expect(admission.tryAcquireCapture() == null);
+    promoted.release();
+    var image = admission.tryAcquireCapture().?;
+    defer image.release();
+    try std.testing.expect(admission.tryAcquirePhysicalMaintenance() == null);
+    try std.testing.expect(admission.tryAcquireLogicalCapture() == null);
+}
 
 test "storage.db snapshot admission excludes capture during physical maintenance" {
     var admission: SnapshotAdmission = .{};
