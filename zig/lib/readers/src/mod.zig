@@ -203,6 +203,14 @@ pub const EncodedImage = struct {
     page_number: ?u32 = null,
 };
 
+/// Opt in to per-image completion status on the framed Antfly transport.
+/// Older servers ignore this and retain the strict whole-request error.
+pub const completion_header = "X-Antfly-Read-Completion";
+
+pub fn itemCompletionRequested(framed: bool, value: ?[]const u8) bool {
+    return framed and std.mem.eql(u8, value orelse "", "per-item");
+}
+
 pub const EncodedRequest = struct {
     /// Combining independent work requires a discovered per-item contract.
     require_batch_contract: bool = false,
@@ -1007,8 +1015,12 @@ const AntflyReaderState = struct {
 
         const url = try std.fmt.allocPrint(alloc, "{s}/read", .{self.api_url});
         defer alloc.free(url);
-        var header_buf: [5][2][]const u8 = undefined;
+        var header_buf: [6][2][]const u8 = undefined;
         var header_count: usize = 0;
+        if (req.allow_incomplete) {
+            header_buf[header_count] = .{ completion_header, "per-item" };
+            header_count += 1;
+        }
         if (self.auth_header) |header| {
             header_buf[header_count] = header;
             header_count += 1;
@@ -2066,8 +2078,17 @@ test "antfly reader URI and encoded transports retain composite completion and e
             server.handleOne() catch {};
         }
     };
+    const Headers = struct {
+        fn partial(req: httpx.testing_mod.RequestInfo) !void {
+            try std.testing.expect(itemCompletionRequested(true, req.header(completion_header)));
+            try std.testing.expect(!itemCompletionRequested(false, req.header(completion_header)));
+        }
+        fn strict(req: httpx.testing_mod.RequestInfo) !void {
+            try std.testing.expect(req.header(completion_header) == null);
+        }
+    };
     for (0..3) |mode| {
-        var server = try httpx.TestServer.start(a, io, &.{.{ .method = .POST, .path = "/read", .respond = .{ .body = "{\"object\":\"list\",\"model\":\"agent\",\"data\":[{\"object\":\"read\",\"index\":0,\"text\":\"Partial receipt\",\"status\":\"truncated\",\"source_id\":\"image-0\",\"number\":1,\"fields\":{\"amount\":9007199254740993.01}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3}}" } }});
+        var server = try httpx.TestServer.start(a, io, &.{.{ .method = .POST, .path = "/read", .assert_request = if (mode == 1) Headers.partial else Headers.strict, .respond = .{ .body = "{\"object\":\"list\",\"model\":\"agent\",\"data\":[{\"object\":\"read\",\"index\":0,\"text\":\"Partial receipt\",\"status\":\"truncated\",\"source_id\":\"image-0\",\"number\":1,\"fields\":{\"amount\":9007199254740993.01}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3}}" } }});
         defer server.deinit();
         var group = std.Io.Group.init;
         defer group.cancel(io);
@@ -2360,4 +2381,24 @@ test "weighted HTTP admission preserves Retry-After only for the refused invocat
     response.status.code = 429;
     try std.testing.expectEqual(error.InferenceUpstreamRateLimited, readAntflyResponseError(a, response, std.testing.io, &delay));
     try std.testing.expectEqual(@as(?u64, 12000), delay);
+}
+
+/// Diagnostic only. Legitimate blank grids and lists can be periodic too.
+/// Inspect a bounded suffix only after the decoder has exhausted its budget.
+pub fn repetitiveTail(text: []const u8) bool {
+    if (text.len < 512) return false;
+    const tail = text[text.len - 512 ..];
+    for (1..65) |period| {
+        if (std.mem.eql(u8, tail[period..], tail[0 .. tail.len - period])) return true;
+    }
+    return false;
+}
+
+test "truncated OCR repetition hint checks only a sustained periodic suffix" {
+    var repeated: [520]u8 = undefined;
+    for (&repeated, 0..) |*b, i| b.* = "abcde"[i % 5];
+    try std.testing.expect(repetitiveTail(&repeated));
+    try std.testing.expect(!repetitiveTail(repeated[0..511]));
+    repeated[519] = 'x';
+    try std.testing.expect(!repetitiveTail(&repeated));
 }

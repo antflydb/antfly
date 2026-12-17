@@ -56,6 +56,12 @@ fn span(tag: xml.Tag, name: []const u8) !usize {
 const tableOpening = markdown.tableOpening;
 
 pub fn hasInvalidTable(a: A, bytes: []const u8) !bool {
+    var found = false;
+    return scanTables(a, bytes, &found);
+}
+
+pub fn scanTables(a: A, bytes: []const u8, found: *bool) !bool {
+    found.* = false;
     if (tableOpening(bytes) == null and std.mem.indexOfScalar(u8, bytes, '|') == null) return false;
     var pos: usize = 0;
     while (pos < bytes.len) {
@@ -76,6 +82,7 @@ pub fn hasInvalidTable(a: A, bytes: []const u8) !bool {
             if (pos == bytes.len or std.mem.indexOfScalar(u8, line, '|') == null or markdown.Grounding.parse(line) != null) continue;
             const end = lineEnd(bytes, pos);
             const width = markdown.dividerWidth(bytes[pos..end]) orelse continue;
+            found.* = true;
             if (width != markdown.width(line) or width > 1_000_000) return true;
             pos = end;
             var rows: usize = 1;
@@ -89,6 +96,7 @@ pub fn hasInvalidTable(a: A, bytes: []const u8) !bool {
             }
             continue;
         };
+        found.* = true;
         const open = start + offset;
         const close = std.ascii.findIgnoreCase(bytes[open..], "</table>") orelse return true;
         pos = open + close + "</table>".len;

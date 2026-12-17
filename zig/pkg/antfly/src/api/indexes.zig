@@ -550,7 +550,7 @@ pub fn encodeArtifactEnrichmentList(
     const scratch = arena.allocator();
     const parsed = try std.json.parseFromSlice(std.json.Value, scratch, encoded, .{});
     const artifacts = parsed.value.object.getPtr("artifacts").?;
-    for (artifacts.array.items) |*artifact| {
+    for (artifacts.array.items, enrichments[0..unique_len]) |*artifact, config| {
         if (artifact.object.get("chunker_json")) |legacy| {
             if (legacy == .string and legacy.string.len > 0) {
                 const chunker = std.json.parseFromSlice(std.json.Value, scratch, legacy.string, .{}) catch null;
@@ -565,6 +565,8 @@ pub fn encodeArtifactEnrichmentList(
         try appendPublicConfigValue(scratch, &public, artifact.*, null, .enrichment);
         var projected = try std.json.parseFromSlice(std.json.Value, scratch, public.items, .{});
         _ = projected.value.object.orderedRemove("chunker_json");
+        if (try @import("ocr_policy.zig").describe(scratch, config.producer_json)) |policy|
+            try projected.value.object.put(scratch, "ocr_policy", policy);
         artifact.* = projected.value;
     }
     return try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});

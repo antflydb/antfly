@@ -310,17 +310,7 @@ const pdf = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or bu
         };
 
         pub const default_render_bytes_per_pixel_reserve: usize = 12;
-        pub const PageRenderResult = struct {
-            page_number: usize,
-            max_output_bytes: ?usize = null,
-            rendered: ?@import("antfly_pdf").RenderedPageImage = null,
-            failure: ?anyerror = null,
-            render_elapsed_ns: u64 = 0,
-            pub fn deinit(self: *@This(), alloc: Allocator) void {
-                if (self.rendered) |*page| page.deinit(alloc);
-                self.* = undefined;
-            }
-        };
+        pub const PageRenderResult = @import("antfly_pdf").PageRenderResult;
         pub const RenderedPageBatch = struct {
             results: []PageRenderResult,
             requested_parallelism: usize,
@@ -1372,6 +1362,7 @@ pub const Result = struct {
     route_type: []u8,
     unsupported_reason: []u8 = "",
     units: []Unit,
+    pdf_sha256: ?[64]u8 = null,
     ocr_attempted_count: usize = 0,
     ocr_selected_count: usize = 0,
     ocr_retained_embedded_count: usize = 0,

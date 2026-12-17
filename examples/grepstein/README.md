@@ -230,11 +230,96 @@ The 8192-token value is the first-call budget, not a retry-only allowance. Keep
 it explicit in the reader file: new tables move this value into the artifact's
 `execution.max_output_tokens_per_item` policy, separate from the semantic producer
 recipe and the deployment's maximum. For existing tables, update that execution
-field through artifact PUT while retaining the stored producer, then use
-`selection: incomplete` in a bounded reprocess job. Completed source artifacts
-are preserved; incomplete PDFs may repeat pages within that source artifact. Dense HTML tables can consume many tokens even
-when their visible word count is modest. Do not change sampling, rendering,
-model revision, or source identity while comparing output-budget policies.
+field through artifact PUT. Preserve the existing non-producer fields and omit
+`producer`, `producer_json` and `transcriber` to retain the stored recipe.
+The reported `ocr_policy.reader_max_tokens` describes the original reader.
+Check the execution override separately. Verify that the deployed reader admits
+the requested limit before retrying.
+
+Start with one known incomplete document. For a bounded reprocess job, set
+`selection: incomplete` and restrict the key range. The job limit bounds rows
+scanned per shard per pass. A successful job means the work was accepted.
+The selection applies to documents. For a partial PDF with successful OCR,
+an incomplete-only retry now requires a matching source and extraction recipe
+and verified saved pages. New PDF manifests bind retries to a SHA-256
+digest of the downloaded bytes. Older manifests may rely on declared
+source versions, so verify those versions are immutable. If the required
+evidence is missing, inspect
+`OcrResumeRequiresFullReprocess` before explicitly requesting a full rerun.
+This protects earlier text even if a new classifier would skip OCR. A full
+rerun can replace every page. Older deployments can also rerun successful
+pages during incomplete-only retries.
+
+Before submitting, save the generation and failed page numbers. If the budget
+covers only those pages, hold documents that mix successful and failed OCR.
+After publication compare the actual page numbers as well as the counts. A
+lower failure count can hide a newly failed page. The manifest counts describe
+the resulting document and cannot establish how many inference calls ran.
+
+#### Read pages with different decoding times
+
+Use the unified Antfly API with durable document storage and a configured
+local reader for long-running page reads. The shared synchronous Cloud
+`/read` endpoint does not expose these jobs.
+
+```sh
+python3 read_ocr_jobs.py --jobs-url "$ANTFLY_API_URL/ai/v1/read/jobs" \
+   --model "$PINNED_READER" --output ./page-results page-*.png
+```
+
+Set `ANTFLY_INFERENCE_TOKEN` for authentication. This writes private review
+files in input order by filename and never modifies the table. Each job owns
+one PNG of at most 8 MiB. Two jobs can run concurrently. A short page frees
+a slot immediately. Use `--workers 1` for a smaller pool. Jobs have a
+600-second deadline by default and a separate output budget of 8192 tokens
+per page. The helper requests cancellation on interruption or timeout after
+receiving a job ID. Check server status after a lost submission response
+before retrying to avoid duplicate charges. Inspect any findings and the
+source image before accepting output. Repeating suffixes on truncated pages
+can indicate either a decoding loop or a genuinely repetitive form.
+
+For a rotated scan or a dense region, inspect the original PNG and create
+a local plan like the following. Use its exact SHA-256 and one to eight
+boxes. Each box gives left, top, exclusive right, exclusive bottom in
+original pixels, then clockwise degrees (0, 90, 180 or 270).
+
+```json
+{"sha256":"<digest>","regions":[[0,0,800,600,90]]}
+```
+
+With Pillow installed, add `--regions plan.json` and pass only that PNG
+(up to 16 MP). Each box creates one billable job. The helper skips the
+full-page read, saves each crop result with its coordinates and returns
+a review-required exit code even when all crops finish. Check reading order,
+omissions and punctuation before accepting any text.
+
+#### Verify a retry
+
+Save the single-document `document_units_v1?detail=raw` responses privately
+before submitting a retry and after publication. Compare them locally with
+`grepstein compare-ocr before.json after.json`. This command makes no requests.
+It reports pages no longer marked failed, still failed and newly failed. It
+shows both attempt counts and exits nonzero for changed attempt counts,
+incomplete coverage, a changed extraction fingerprint or
+insufficient evidence. A fingerprint change prevents page reuse even with the
+same source URL. A page disappearing from the failure list does not prove its
+text is accurate. Inspect changed pages before expanding a retry.
+
+Inspect the document artifact with `?detail=raw`. While a retry is pending,
+the previous generation may still report `merge_status: converged`. When
+`reprocess` is present, Grepstein qualification requires `status: published`
+and a generation at least as high as `requested_generation`. It then checks
+the new manifest for incomplete units and OCR failures. For a split PDF,
+the failure page number is relative to the current document window.
+
+| Failure | First check |
+| --- | --- |
+| `DocumentUnresolved` | Review the page and the reader result. Count it as a failure even if a previous truncation warning disappeared. |
+| `ReadOutputTruncated` | Compare the execution budget with the reader ceiling. At the ceiling, inspect layout and repetition before another attempt. |
+| `RenderWorkerMemoryLimitExceeded` | Measure a single page with reduced concurrency. Distinguish scratch pressure from retained output. |
+| `RenderedPageOutputTooLarge` | Check the encoded attachment cap. Test `model_input` and compare text quality before changing render bounds. |
+| `PdfRenderTimeout` | Isolate the slow PDF and measure rendering separately from inference. |
+
 #### Qualify the OCR ladder
 
 For a small comparison table, pass
@@ -249,30 +334,24 @@ register the Antfly reader aliases with their leaf endpoints and credentials.
 | --- | --- | --- |
 | `document/ocr-fast` | `lightonai/LightOnOCR-3-0.8B:safetensors@36d8636925327c671bd8e479c517a004f7566bd9` | 8192 |
 | `document/ocr-accurate` | `lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a` | 8192 |
-| `document/ocr-fallback` | `google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0@4b4a2c1d584be7264f87aac328a1bc739ce81b6c` | 512 |
 
-Also configure `document/ocr-verifier` with a fourth pinned OCR model on
-an inference endpoint you operate. Grepstein submits rasterized pages, so a
-replacement transcript needs independent visual corroboration. Configure the
-verifier's `max_tokens` and the definition's `max_total_tokens` to cover its
-deployment limits.
+The two-reader policy accepts ordinary complete image transcripts from the
+fast reader. It submits incomplete, low-confidence and table pages once more
+to the accurate reader using the original image. A missing table or another
+incomplete read stays unresolved. This is primary reader selection, with no
+claim of independent verification. For known dense datasets select the 4B
+reader directly. Compare cell positions and values with reviewed originals
+before promotion. A consistently missing column can pass structural checks.
 
-For a local run, the aliases can point at a separate Antfly process that
-hosts the pinned models. For Cloud, the managed route places 0.8B on the L4
-or A100 write pool, 4B on A100 write, and Gemma 4 on A100 read. The 512-token
-Gemma cap makes that fallback suitable for short pages or crops. For
-longer transcripts, use a separate Gemma deployment with a higher read
-limit and configure the alias and binding to match. Point the qualification
-run at the coordinator through its default endpoint or `--inference-url`.
-The existing 4B profile remains the default until the accuracy and throughput
-comparison passes on the same pages.
-
-For a reproducible local comparison, `lightonocr-coordinator.example.json`
-pins the four reader revisions tested with v0.3.10. Run the coordinator
-from the directory containing `models/` and serve the pinned models on a
-separate local process at `http://127.0.0.1:18971/ai/v1`. The E2B verifier
-and E4B fallback share a model family and can make correlated errors.
-Check the replacement against the original image before promotion.
+New public OCR producers default to `ocr.render.resolution = "model_input"`.
+For a bounded render trial, start with
+`{"resolution":"model_input","dpi":150,"max_dimension":1600,"max_pixels":2000000}`
+under `ocr.render`. Compare small print and grid cells against the original
+before rollout. A successful render alone says nothing about transcription quality.
+Existing recipes with no resolution retain `requested_dpi`. Set that explicitly
+for fixed-DPI workflows. A rendering change needs a new recipe and separate
+qualification. To test locally, use `lightonocr-coordinator.example.json`
+with the leaf endpoint at `http://127.0.0.1:18971/ai/v1`.
 
 Save the single-image coordinator response from `/ai/v1/read` privately.
 Check the image digest, reader identities, events and expected literals.
@@ -305,12 +384,30 @@ cells explicitly and escape literal pipes. A short or surplus row is unresolved
 even if generation stopped normally. The offline audit checks flat Markdown
 tables as well as HTML.
 
-For verifier qualification, save the candidate and independent verifier
+For cell-level qualification, prepare a private JSON reference from the original
+image. Include its SHA-256 and a rectangular grid including headers. Use an
+empty string for a blank cell and JSON null for an unchecked cell.
+
+```json
+{"image_sha256":"<lowercase SHA-256>","cells":[["Name","Value"],["","42"]]}
+```
+
+```sh
+python3 check_ocr_pilot.py page.png response.json --reference-grid reviewed.json
+```
+
+The command compares one flat HTML or Markdown table by cell position and
+normalizes whitespace. It prints counts without cell content. It exits
+successfully only for complete coverage, an exact match and a response bound
+to the source digest. Raw leaf responses without a digest are diagnostic only.
+Run the coordinator evidence checks separately to verify reader provenance.
+
+For an offline comparison, save the fast and accurate reader
 responses for the **same image or crop**. Run the following offline, repeating
 `--compare` for each matched pair.
 
 ```sh
-python3 check_ocr_pilot.py --compare accurate.json verifier.json
+python3 check_ocr_pilot.py --compare fast.json accurate.json
 ```
 
 The counts distinguish exact text after trimming, identical words with matching
@@ -319,7 +416,9 @@ Incomplete pages, malformed tables and mismatched source hashes when both
 are present count as needing review, even for identical text. The comparison
 is diagnostic. Inspect originals and record the model revisions
 and source hashes separately. Equal words can still hide shifted values. The
-runtime still requires exact text and the existing source and structure checks.
+two-reader policy leaves conflicting complete tables unresolved. A missing,
+truncated or malformed first pass can be replaced by a complete second pass.
+Neither reader serves as an independent verifier.
 
 Use `--reader-max-output-tokens 8192` with
 `zig/tools/qualify_reader_generator_pools.py` to exercise its exact rejection
@@ -336,7 +435,7 @@ mark them repaired merely because a manifest exists.
 
 For a targeted retry of a sparse PDF, set `execution.max_ocr_recovery_regions`
 on its extraction artifact to a number from 1 to 8. After a pinned reader
-reports `ReadOutputTruncated`, Antfly can make up to that many additional
+reports `ReadOutputTruncated` or `DocumentUnresolved`, Antfly can make up to that many additional
 one-image reads for the affected page. It groups visible marks into
 top-to-bottom bands. On an opaque grayscale form with a repeated grid, it
 locates text by accounting for long, thin rulings between cell intersections.
