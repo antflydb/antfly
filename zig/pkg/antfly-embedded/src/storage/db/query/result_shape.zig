@@ -268,6 +268,9 @@ fn rewriteLocalTotal(result: *types.SearchResult, source: types.SearchResult, or
 
 fn rewriteLocalTotalAfterObservedDrop(result: *types.SearchResult, source: types.SearchResult, original_hits_len: usize, local_total: usize) void {
     if (local_total == original_hits_len) return;
+    // Dropping a selected hit may have hidden a candidate beyond this
+    // page. The original sorter did not prove the shortened window.
+    result.ordered_window_complete = false;
     rewriteLocalTotal(result, source, original_hits_len, local_total);
 }
 

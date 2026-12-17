@@ -8525,6 +8525,9 @@ fn admitMatchAllSortCandidates(
     return .{ .items = try admission.items.toOwnedSlice(alloc) };
 }
 
+// Only the producer can attest that a short cursor page exhausted the
+// ordered input. Total hits includes matches on the other side of the
+// cursor. Never infer exhaustion in the coordinator from that count.
 fn sortAndPageMatchAllCandidatesAlloc(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -8683,6 +8686,7 @@ fn sortAndPageMatchAllCandidatesAlloc(
     return .{
         .alloc = alloc,
         .hits = selected,
+        .ordered_window_complete = true,
         .total_hits = @intCast(@min(candidates.items.len, @as(usize, std.math.maxInt(u32)))),
         .sort_profile = if (collect_sort_profile) sortResultProfile(effective_req, plan, native_loader != null, profile) else null,
         .graph_results = &.{},
@@ -8924,6 +8928,7 @@ fn sortAndPageMatchAllCandidateStreamAlloc(
     return .{
         .alloc = alloc,
         .hits = selected,
+        .ordered_window_complete = !stream_stats.stopped_early and options.primary_key_stop_before == null,
         .total_hits = stream_ctx.total_hits,
         .total_hits_relation = if (stream_stats.stopped_early or options.primary_key_stop_before != null) .gte else .exact,
         .sort_profile = if (collect_sort_profile) sortResultProfile(effective_req, plan, native_loader != null, profile) else null,
@@ -9089,6 +9094,7 @@ fn sortAndPageMatchAllIdSeekAlloc(
         .hits = hits,
         .total_hits = @intCast(@min(stats.accepted_count, @as(usize, std.math.maxInt(u32)))),
         .total_hits_relation = if (stats.stopped_early or reverse) .gte else .exact,
+        .ordered_window_complete = !stats.stopped_early and !reverse,
         .sort_profile = if (collect_sort_profile) sortResultProfile(effective_req, plan, false, profile) else null,
         .graph_results = &.{},
     };
@@ -10336,6 +10342,7 @@ fn sortAndPageMatchAllSortedSnapshotAlloc(
         .hits = hits,
         .total_hits = @intCast(@min(selected_count, @as(usize, std.math.maxInt(u32)))),
         .total_hits_relation = if (stopped_early or heap.items.len > 0) .gte else .exact,
+        .ordered_window_complete = !stopped_early and heap.items.len == 0,
         .sort_profile = if (collect_sort_profile) sortResultProfile(effective_req, plan, true, profile) else null,
         .graph_results = &.{},
     };
@@ -16903,6 +16910,9 @@ fn sortAndPageTextDocValueCandidatesAlloc(
         .hits = selected,
         .total_hits = boundedU32(visible_candidate_count),
         .total_hits_relation = if (visible_candidate_count > std.math.maxInt(u32) or (ordered != null and bitmap != null and !bitmap.?.cardinality_exact)) .gte else .exact,
+        // A postings scan drains its iterator even when the cursor skips
+        // most matches. A sorted accelerator can stop at a page boundary.
+        .ordered_window_complete = ordered == null or (ordered_exhausted and ordered_tile_at == ordered_tile_len),
         .sort_profile = if (collect_sort_profile) sortResultProfile(effective_req, plan, true, profile) else null,
         .graph_results = &.{},
     };
@@ -23790,6 +23800,7 @@ fn sortAndPageMatchAllOrdinalDocValueCandidatesAlloc(
     var out = types.SearchResult{
         .alloc = alloc,
         .hits = selected,
+        .ordered_window_complete = true,
         .total_hits = total_hits,
         .total_hits_relation = .exact,
         .sort_profile = if (collect_sort_profile) sortResultProfile(effective_req, plan, true, profile) else null,
@@ -24473,6 +24484,9 @@ pub fn searchMatchAll(
 
         if (postprocess_req.order_by.len > 0) {
             try sortAndPageSearchResultInPlace(&filtered, postprocess_req, executor.ctx, executor.load_stored, sort_plan, native_sort_loader);
+            // The complete candidate set was filtered before paging. The
+            // corpus total still counts rows discarded by the cursor.
+            filtered.ordered_window_complete = filtered.total_hits_relation == .exact;
             filtered_owned = false;
             errdefer filtered.deinit();
             if (postprocess_req.include_stored) {
@@ -37103,6 +37117,39 @@ test "match_all native candidate sort applies cursor before admission" {
         .require_native = true,
         .runtime_schema = schema,
     };
+
+    // Exercise the real producer and coordinator together. The two
+    // matches after the cursor fit in a short window over three rows.
+    for ([_]bool{ false, true }) |backwards| {
+        var page_inputs = MatchAllCandidates{ .items = try alloc.alloc(MatchAllCandidate, 3) };
+        page_inputs.items[0] = .{ .id = try alloc.dupe(u8, "doc:a"), .ordinal = 1 };
+        page_inputs.items[1] = .{ .id = try alloc.dupe(u8, "doc:b"), .ordinal = 2 };
+        page_inputs.items[2] = .{ .id = try alloc.dupe(u8, "doc:c"), .ordinal = 3 };
+        defer page_inputs.deinit(alloc);
+        const request = types.SearchRequest{
+            .order_by = &order_by,
+            .include_stored = false,
+            .limit = 10,
+            .search_after = if (backwards) &.{} else &after_cursor,
+            .search_before = if (backwards) &before_cursor else &.{},
+        };
+        var page_loader = Loader{};
+        var page = try sortAndPageMatchAllCandidatesAlloc(alloc, request, &page_inputs, null, testUnexpectedLoadStoredCallback, plan, .{
+            .ctx = &page_loader,
+            .require_native = true,
+            .load = Loader.load,
+        });
+        defer page.deinit();
+        try std.testing.expectEqual(3, page.total_hits);
+        try std.testing.expect(page.ordered_window_complete);
+        const combined = try mergeDistributedSortedSearchResultsWithRuntimeSchemaAlloc(alloc, request, &.{page}, schema);
+        defer testFreeOwnedHits(alloc, combined.hits);
+        try std.testing.expectEqual(2, combined.hits.len);
+        try std.testing.expectEqualStrings(if (backwards) "doc:a" else "doc:b", combined.hits[0].id);
+        try std.testing.expectEqualStrings(if (backwards) "doc:b" else "doc:c", combined.hits[1].id);
+        try std.testing.expectEqual(2, try result_shape.dropSearchHitsWithMissingStoredData(alloc, &page));
+        try std.testing.expect(!page.ordered_window_complete);
+    }
 
     var after_candidates = MatchAllCandidates{
         .items = try alloc.alloc(MatchAllCandidate, 3),
