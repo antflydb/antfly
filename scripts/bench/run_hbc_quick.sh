@@ -17,25 +17,34 @@
 # Build a common HBC-only driver on a clean copy of the requested revision.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-rev=$(git rev-parse --verify "${1:?usage: run_hbc_quick.sh REV [INSERTS] [MODE] [local|bypass]}^{commit}")
+rev=$(git rev-parse --verify "${1:?usage: run_hbc_quick.sh REV [INSERTS] [MODE] [local|bypass] [memory|mapped|cold]}^{commit}")
 size=${2:-4096}
 mode=${3:-mixed}
 policy=${4:-local}
+source_mode=${5:-memory}
+case "$source_mode" in
+  memory|mapped) ;;
+  cold) [[ "$policy" == bypass && "$(uname -s)" == Linux && -n "${ANTFLY_BENCH_DENSE_IO_DEVICE:-}" ]] || { echo "cold requires Linux, bypass and ANTFLY_BENCH_DENSE_IO_DEVICE" >&2; exit 2; } ;;
+  *) exit 2;;
+esac
 case "$policy" in local|bypass) ;; *) exit 2;; esac
 case "$mode" in mixed|ingest|search) ;; *) exit 2;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/hbc-quick.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 opt=${OPTIMIZE:-Debug}
-driver=$(cat "$0" zig/tools/bench_hbc_quick.zig | shasum -a 256 | cut -d" " -f1)
+device=zig/pkg/antfly-embedded/src/storage/benchmark_device_io.zig
+driver=$(cat "$0" zig/tools/bench_hbc_quick.zig "$device" | shasum -a 256 | cut -d" " -f1)
 cache="$PWD/zig/zig-out/quick/$rev-$driver-$(zig version)-$(uname -sm | tr " " _)-$opt"
-echo "revision=$rev zig=$(zig version) optimize=$opt driver=$driver mode=$mode suffix=$size cache=$policy"
+echo "revision=$rev zig=$(zig version) optimize=$opt driver=$driver mode=$mode suffix=$size cache=$policy source=$source_mode"
 if test -x "$cache"; then
-  "$cache" "$work/index" "$size" "$mode" "$policy"
+  "$cache" "$work/index" "$size" "$mode" "$policy" "$source_mode"
   exit
 fi
 mkdir -p "$(dirname "$cache")"
 git archive "$rev" zig | tar -x -C "$work"
 cp zig/tools/bench_hbc_quick.zig "$work/zig/tools/"
+# Keep counters identical across revisions without replacing engine code.
+cp "$device" "$work/zig/pkg/antfly-embedded/src/storage/quick_device_io.zig"
 cd "$work/zig"
 # Reuse the isolated module graph even on branches predating the benchmark.
 python3 - <<'PY'
@@ -47,6 +56,7 @@ p.write_text(s.replace("tools/bench_hbc_publication.zig","tools/bench_hbc_quick.
 PY
 cat >>pkg/antfly-embedded/src/storage/hbc_adapter.zig <<'ZIG'
 
+pub const QuickDeviceIo = @import("quick_device_io.zig");
 pub const QuickResources = resource_manager_mod.ResourceManager;
 pub fn quickStart(idx: *HBCIndex, full: bool) !void {
     if (!try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, if (full) .full else .delta)) return error.NotStarted;
@@ -62,4 +72,4 @@ ZIG
 zig build bench-hbc-publication -j3 -Doptimize="$opt"
 cp zig-out/bin/bench_hbc_publication "$cache.$$"
 mv "$cache.$$" "$cache"
-"$cache" "$work/index" "$size" "$mode" "$policy"
+"$cache" "$work/index" "$size" "$mode" "$policy" "$source_mode"
