@@ -136,6 +136,9 @@ def read_cap_args(device):
     return ["--device-read-iops", f"{device}:300"]
 
 
+MATCHED_LIMITS = {"cpus": 4, "memory_bytes": 8 << 30, "swap_bytes": 0}
+
+
 def read_cap(name, device):
     # Docker charges I/O to the whole disk even when /data is on a
     # partition. Inspect the actual mount rather than trusting a flag.
@@ -150,22 +153,31 @@ def read_cap(name, device):
         if test -f "$disk/partition"; then disk="$disk/.."; fi
         cat "$disk/dev"
         sed -n 's/^DEVNAME=//p' "$disk/uevent"
-        cat /sys/fs/cgroup/io.max
+        cd /sys/fs/cgroup
+        cat cpu.max memory.max memory.swap.max io.max
     """,
     )
     lines = raw.splitlines()
     if (
-        len(lines) < 3
+        len(lines) < 6
         or not re.fullmatch(r"[0-9]+:[0-9]+", lines[0])
         or "/dev/" + lines[1] != device
     ):
         raise ValueError("missing read limit or wrong data disk")
-    limits = [line.split()[1:] for line in lines[2:] if line.split()[:1] == lines[:1]]
+    quota, period = map(int, lines[2].split())
+    if (
+        period <= 0
+        or quota != MATCHED_LIMITS["cpus"] * period
+        or int(lines[3]) != MATCHED_LIMITS["memory_bytes"]
+        or int(lines[4]) != MATCHED_LIMITS["swap_bytes"]
+    ):
+        raise ValueError("unexpected CPU, memory or swap limit")
+    limits = [line.split()[1:] for line in lines[5:] if line.split()[:1] == lines[:1]]
     if len(limits) != 1 or [
         item for item in limits[0] if item.startswith("riops=")
     ] != ["riops=300"]:
         raise ValueError("missing 300 read IOPS limit on data disk")
-    return {"device": lines[0], "path": device, "riops": 300}
+    return {"device": lines[0], "path": device, "riops": 300, **MATCHED_LIMITS}
 
 
 class ReadinessDeadline(TimeoutError):

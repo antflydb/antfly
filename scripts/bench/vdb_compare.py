@@ -24,6 +24,7 @@ from collections import Counter
 from pathlib import Path
 
 from vdb_scale import (
+    MATCHED_LIMITS,
     POLICY_FLAGS,
     SCAN_FIELDS,
     N,
@@ -1215,6 +1216,14 @@ def verified_cap(receipt, device=None, *, restart=True):
         device is None or device == initial["device"],
         "wrong read limit accounting device",
     )
+    if MATCHED_LIMITS.keys() & initial.keys():
+        check(
+            all(
+                type(initial.get(k)) is int and initial[k] == v
+                for k, v in MATCHED_LIMITS.items()
+            ),
+            "wrong CPU, memory or swap limit",
+        )
     return initial
 
 
@@ -1836,6 +1845,9 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
     if base.get("profile_scans"):
         matched["diagnostic_scan_profile"] = True
     matched["read_cap"] = cap
+    matched["resource_limits_verified"] = (
+        cap is not None and MATCHED_LIMITS.keys() <= cap.keys()
+    )
     if base.get("seed_sha256"):
         matched.update(
             seed_sha256=base["seed_sha256"],
@@ -1968,6 +1980,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Summarize one finalized load and drain, even if the lifecycle failed",
     )
+    parser.add_argument(
+        "--require-matched",
+        action="store_true",
+        help="Require verified CPU, memory, swap and read IOPS in every lifecycle trial",
+    )
     parser.add_argument("trials", type=Path, nargs="+")
     mode.add_argument(
         "--scan-interference",
@@ -1975,6 +1992,8 @@ if __name__ == "__main__":
         help="Compare profiled shipping, rotation and timed_rotation waves in order",
     )
     args = parser.parse_args()
+    if args.require_matched and (args.scan_interference or args.diagnostic):
+        parser.error("--require-matched requires lifecycle trials")
     if args.scan_interference:
         if len(args.trials) != 3:
             parser.error("expected shipping, rotation and timed_rotation")
@@ -1999,20 +2018,11 @@ if __name__ == "__main__":
     arms = comparison_arms(args.checkpoint_policies, args.policy)
     if len(args.trials) != len(arms):
         parser.error("expected trials in order: " + ", ".join(arms))
-    print(
-        json.dumps(
-            compare(
-                dict(
-                    zip(
-                        arms,
-                        [read(path, args.device) for path in args.trials],
-                        strict=True,
-                    )
-                ),
-                checkpoint_policies=args.checkpoint_policies,
-                policy=args.policy,
-            ),
-            indent=2,
-            allow_nan=False,
-        )
+    report = compare(
+        dict(zip(arms, [read(path, args.device) for path in args.trials], strict=True)),
+        checkpoint_policies=args.checkpoint_policies,
+        policy=args.policy,
     )
+    if args.require_matched and not report["matched"]["resource_limits_verified"]:
+        parser.error("missing verified CPU, memory, swap or IOPS limits")
+    print(json.dumps(report, indent=2, allow_nan=False))
