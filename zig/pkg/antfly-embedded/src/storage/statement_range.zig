@@ -115,11 +115,19 @@ const State = struct {
 
     oldest: Time = Time.tick(0),
 
-    const size = 124;
+    // Changed by every row-bearing effect, including a resolved vote
+    // whose commit instant equals the prepare instant.
+    row_position: u64,
+    const size = 132;
+    const legacy_size = 124;
+    fn recognizable(b: []const u8) bool {
+        return (b.len == size and std.mem.eql(u8, b[0..4], "STL2")) or
+            (b.len == legacy_size and std.mem.eql(u8, b[0..4], "STL1"));
+    }
 
     fn encode(s: State) [size]u8 {
         var b: [size]u8 = undefined;
-        @memcpy(b[0..4], "STL1");
+        @memcpy(b[0..4], "STL2");
         @memcpy(b[4..20], &s.entry.owner.lineage);
         @memcpy(b[20..36], &s.entry.owner.incarnation);
         std.mem.writeInt(u64, b[36..44], s.entry.term, .big);
@@ -129,13 +137,15 @@ const State = struct {
         std.mem.writeInt(u64, b[84..92], s.close_position, .big);
         std.mem.writeInt(u64, b[92..100], s.debts, .big);
         std.mem.writeInt(u128, b[100..116], @backingInt(s.oldest), .big);
-        std.mem.writeInt(u64, b[116..124], std.hash.XxHash64.hash(0, b[0..116]), .big);
+        std.mem.writeInt(u64, b[116..124], s.row_position, .big);
+        std.mem.writeInt(u64, b[124..132], std.hash.XxHash64.hash(0, b[0..124]), .big);
         return b;
     }
 
     fn decode(b: []const u8, owner: Owner) !State {
-        if (b.len != size or !std.mem.eql(u8, b[0..4], "STL1") or
-            std.mem.readInt(u64, b[116..124], .big) != std.hash.XxHash64.hash(0, b[0..116]))
+        if (!recognizable(b)) return error.InvalidTimelineRecord;
+        const body = b[0 .. b.len - 8];
+        if (std.mem.readInt(u64, b[body.len..][0..8], .big) != std.hash.XxHash64.hash(0, body))
             return error.InvalidTimelineRecord;
         if (!std.mem.eql(u8, b[4..20], &owner.lineage) or !std.mem.eql(u8, b[20..36], &owner.incarnation))
             return error.IncompatibleTimeline;
@@ -146,6 +156,8 @@ const State = struct {
                 .index = std.mem.readInt(u64, b[44..52], .big),
                 .predecessor = 0,
             },
+            // An older head cannot certify any earlier generation.
+            .row_position = if (b.len == legacy_size) std.mem.readInt(u64, b[44..52], .big) else std.mem.readInt(u64, b[116..124], .big),
             .last = try decodeTime(b[52..68]),
             .closed = try decodeTime(b[68..84]),
             .close_position = std.mem.readInt(u64, b[84..92], .big),
@@ -154,7 +166,7 @@ const State = struct {
         };
         if ((s.debts == 0) != (@backingInt(s.oldest) == 0) or @backingInt(s.oldest) > @backingInt(s.last))
             return error.InvalidTimelineRecord;
-        if (s.entry.term == 0 or s.close_position == 0 or s.close_position > s.entry.index)
+        if (s.row_position == 0 or s.row_position > s.entry.index or s.entry.term == 0 or s.close_position == 0 or s.close_position > s.entry.index)
             return error.InvalidTimelineRecord;
         return s;
     }
@@ -189,12 +201,16 @@ pub fn intentKey(id: Id) [intent_prefix.len + 16]u8 {
     return intent_prefix ++ id;
 }
 
+pub fn requireLegacyMutation(txn: anytype) !void {
+    if (try raw(txn, &state_key) != null) return error.MissingTimelineClock;
+}
+
 pub fn requireUnreserved(txn: anytype, id: Id) !void {
     // This guard runs for ordinary transactions too. Probe the batch overlay
     // without materializing a bound LSM snapshot just to test membership.
-    var present: [1]bool = undefined;
-    try txn.containsManySorted(&.{&intentKey(id)}, &present);
-    if (present[0]) return error.TimelineDecisionRequired;
+    var present: [2]bool = undefined;
+    try txn.containsManySorted(&.{ &state_key, &intentKey(id) }, &present);
+    if (present[0] or present[1]) return error.TimelineDecisionRequired;
 }
 
 // Prepared while the storage owner holds ordered apply admission. Only
@@ -236,7 +252,7 @@ const ReceiptPosition = @import("db/types.zig").OrderedApplyReceipt;
 
 fn appliedHead(txn: anytype, prior: ?ReceiptPosition, binding: ?Binding) !?State {
     const bytes = (try raw(txn, &state_key)) orelse return null;
-    if (bytes.len != State.size) return error.InvalidTimelineRecord;
+    if (!State.recognizable(bytes)) return error.InvalidTimelineRecord;
     const owner = Owner{ .lineage = bytes[4..20].*, .incarnation = if (binding) |b| b.domain() orelse return error.InvalidTimelineOwner else bytes[20..36].* };
     try owner.validate();
     const head = try State.decode(bytes, owner);
@@ -286,7 +302,7 @@ pub const MetadataReceipt = struct {
 
     // Only classify commands on activated roots. New controls must
     // participate explicitly before they can advance a visibility floor.
-    fn requireRowEffect(batch: *const @import("db/types.zig").BatchRequest) !void {
+    pub fn requireRowEffect(batch: *const @import("db/types.zig").BatchRequest) !void {
         if (batch.writes.len == 0 and batch.deletes.len == 0 and batch.transforms.len == 0) return error.UnsupportedTimelineEffect;
         if (batch.timestamp_ns == 0) return error.MissingTimelineClock;
         @setEvalBranchQuota(10000);
@@ -357,6 +373,7 @@ pub const MetadataReceipt = struct {
             .explicit => |at| {
                 if (!std.meta.eql(at.entry, head.entry)) return error.InvalidTimelinePosition;
                 try head.assign(at.assignment);
+                head.row_position = incoming.index;
             },
             .close => |proposal| {
                 // Rows can overtake a queued idle close. Consume the position
@@ -372,6 +389,7 @@ pub const MetadataReceipt = struct {
                 const assigned = try timeline.earliest(clock.physical, clock.dependency, head.last, head.closed);
                 if (!valid(assigned)) return error.ClockExhausted;
                 head.last = assigned;
+                head.row_position = incoming.index;
                 // Future assignments must exceed last. Existing prepares
                 // still cap visibility until their decisions are applied.
                 head.closed = head.last;
@@ -454,6 +472,7 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
         const initial = State{
             .entry = entry,
             .closed = command.baseline,
+            .row_position = entry.index,
             .last = command.baseline,
             .close_position = entry.index,
             .debts = 0,
@@ -465,7 +484,10 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
     s.entry = entry;
     switch (command) {
         .baseline => return error.DuplicateTimelineBaseline,
-        .commit => |a| try s.assign(a),
+        .commit => |a| {
+            try s.assign(a);
+            s.row_position = entry.index;
+        },
         .prepare => |p| {
             // Backpressure must precede a positive prepare vote. Never
             // evict an unresolved reservation to admit another transaction.
@@ -490,6 +512,7 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
                 // has prevented that close from exposing a partial batch.
                 if (@backingInt(commit) < @backingInt(t) or !valid(commit)) return error.InvalidTimelineDecision;
                 if (@backingInt(commit) > @backingInt(s.last)) s.last = commit;
+                s.row_position = entry.index;
             }
             if (@backingInt(t) < @backingInt(s.oldest)) return error.InvalidTimelineRecord;
             if (t == s.oldest) {
@@ -544,13 +567,41 @@ pub fn component(txn: anytype, owner: Owner, applied: @import("db/types.zig").Or
     return inspect(txn, owner, applied, history, null);
 }
 
+/// Validate that a later receipt can certify a cached row generation.
+/// Callers must separately establish identical journal sequence, identity
+/// and schema. A later close can advance without any new document writes.
+pub fn admissionWindow(cached: anytype, current: anytype, binding: Binding, same_generation: bool) !?timeline.Window {
+    const readReceipt = @import("db/apply_receipts.zig").readOrderedApplyReceiptTxn;
+    const prior = try appliedHead(cached, try readReceipt(cached), binding);
+    const head = try appliedHead(current, try readReceipt(current), binding);
+    if (prior == null and head == null) return null;
+    const old = prior orelse return error.IncompatibleTimeline;
+    const now = head orelse return error.IncompatibleTimeline;
+    if (!std.meta.eql(old.entry.owner, now.entry.owner) or now.entry.index < old.entry.index or now.entry.term < old.entry.term or now.close_position < old.close_position or
+        @backingInt(now.closed) < @backingInt(old.closed)) return error.IncompatibleTimeline;
+    if (now.entry.index == old.entry.index and !std.meta.eql(old, now)) return error.InvalidTimelinePosition;
+    // A prepare followed by abort can change the logical clock alone.
+    // A resolution can change rows without moving either replay or clock.
+    if (@backingInt(now.last) < @backingInt(old.last) or now.row_position < old.row_position)
+        return error.InvalidTimelinePosition;
+    if (!same_generation or old.row_position != now.row_position) return pinnedWindow(cached, binding.domain());
+    const fresh = (try pinnedWindow(current, binding.domain())) orelse return error.MissingTimelineBaseline;
+    // Preparing a vote need not destroy a previously usable interval.
+    // The future decision is above the cached close by construction.
+    if (try fresh.interval(now.entry.owner.incarnation) == null) {
+        const previous = (try pinnedWindow(cached, binding.domain())) orelse return error.MissingTimelineBaseline;
+        if (try previous.interval(old.entry.owner.incarnation) != null) return previous;
+    }
+    return fresh;
+}
+
 // A primary root contains every applied mutation up to its latest assignment.
 // That exact root is valid from the assignment through the durable close.
 // This conservative suffix can be empty while votes remain outstanding.
 // Storage with historical versions may supply additional proven spans.
 pub fn pinnedWindow(txn: anytype, incarnation: ?Id) !?timeline.Window {
     const bytes = (try raw(txn, &state_key)) orelse return null;
-    if (bytes.len != State.size) return error.InvalidTimelineRecord;
+    if (!State.recognizable(bytes)) return error.InvalidTimelineRecord;
     const owner = Owner{ .lineage = bytes[4..20].*, .incarnation = incarnation orelse return error.IncompatibleTimeline };
     var spans: [1]timeline.Interval = undefined;
     const evidence = try primary(txn, owner, &spans);
@@ -598,4 +649,32 @@ fn inspect(txn: anytype, owner: Owner, applied: @import("db/types.zig").OrderedA
         .unresolved_min = first,
         .history = spans,
     };
+}
+
+test "docstore statement timeline head upgrade never certifies rows before its receipt" {
+    const owner = Owner{ .lineage = @splat(1), .incarnation = @splat(2) };
+    const state: State = .{
+        .entry = .{ .owner = owner, .term = 4, .index = 11, .predecessor = 0 },
+        .last = Time.tick(4),
+        .closed = Time.tick(7),
+        .close_position = 9,
+        .row_position = 5,
+        .debts = 0,
+    };
+    const encoded = state.encode();
+    try std.testing.expectEqualDeep(state, try State.decode(&encoded, owner));
+    var legacy: [State.legacy_size]u8 = undefined;
+    @memcpy(legacy[0..116], encoded[0..116]);
+    @memcpy(legacy[0..4], "STL1");
+    std.mem.writeInt(u64, legacy[116..124], std.hash.XxHash64.hash(0, legacy[0..116]), .big);
+    const conservative = try State.decode(&legacy, owner);
+    try std.testing.expectEqual(state.entry.index, conservative.row_position);
+    try std.testing.expectEqualDeep(conservative, try State.decode(&conservative.encode(), owner));
+    var impossible = state;
+    impossible.row_position += state.entry.index;
+    try std.testing.expectError(error.InvalidTimelineRecord, State.decode(&impossible.encode(), owner));
+    var tampered = encoded;
+    tampered[123] ^= 1;
+    try std.testing.expectError(error.InvalidTimelineRecord, State.decode(&tampered, owner));
+    try std.testing.expectError(error.InvalidTimelineRecord, State.decode(tampered[0..State.legacy_size], owner));
 }

@@ -38911,7 +38911,9 @@ pub const RaftApplyStore = struct {
         }
         const rows = try decodeMetadataSnapshotAlloc(alloc, encoded);
         defer freeMetadataSnapshotRows(alloc, rows);
-        try validateMetadataSnapshotRows(alloc, group_id, rows);
+        var incoming_timelines: SnapshotTimelines = .empty;
+        defer incoming_timelines.deinit(alloc);
+        try validateSnapshotForInstall(alloc, group_id, rows, null, &incoming_timelines);
         var floor_buf: [160]u8 = undefined;
         const floor_key = try metadataIncarnationKeyForGroup(&floor_buf, group_id);
         const incoming_floor = for (rows) |row| {
@@ -39016,6 +39018,7 @@ pub const RaftApplyStore = struct {
             break :blk try self.collectMetadataSnapshotRowsTxn(alloc, &read_txn, group_id, null, false);
         };
         defer freeMetadataSnapshotRows(alloc, existing);
+        try checkSnapshotTimelines(group_id, existing, &incoming_timelines);
         const derived_existing = blk: {
             var read_txn = try self.store.beginReadTxn();
             defer read_txn.abort();
@@ -64036,7 +64039,123 @@ fn validateMetadataSnapshotRows(
     return validateMetadataSnapshotRowsCancelable(alloc, group_id, rows, null);
 }
 
+const SnapshotTimelines = std.AutoHashMapUnmanaged(u64, ?metadata.TableRecord.StatementTimeline);
+
+/// Decoding ATL1 verifies framing only. Bind each table to the incoming
+/// metadata authority before consulting any local state, even on first boot.
+fn snapshotTableIdentity(group: u64, row: docstore.OwnedKVPair) !BorrowedTableProjection {
+    const view = borrowTableProjection(row.value, .identity) catch return error.InvalidMetadataSnapshot;
+    var buf: [160]u8 = undefined;
+    if (!std.mem.eql(u8, row.key, try tableKeyForGroup(&buf, group, view.table_id))) return error.InvalidMetadataSnapshot;
+    return view;
+}
+
+fn requireSnapshotAuthority(view: BorrowedTableProjection, authority: ?MetadataIncarnationRecord) !void {
+    const timeline = view.statement_timeline orelse return;
+    const floor = authority orelse return error.InvalidMetadataSnapshot;
+    if (!floor.statement_frontier) return error.InvalidMetadataSnapshot;
+    timeline.requireAuthority(floor.incarnation, view.table_id) catch return error.InvalidMetadataSnapshot;
+}
+
+/// Called under the install recheck on the same rows being replaced. A
+/// dropped table may disappear. A surviving ID cannot revert to legacy or
+/// switch lineage, even when the incoming decoder floor is still present.
+fn checkSnapshotTimelines(group: u64, existing: []const docstore.OwnedKVPair, incoming: *const SnapshotTimelines) !void {
+    var buf: [160]u8 = undefined;
+    const prefix = try tablePrefixForGroup(&buf, group);
+    for (existing) |row| {
+        if (!std.mem.startsWith(u8, row.key, prefix)) continue;
+        const prior = try snapshotTableIdentity(group, row);
+        if (prior.statement_timeline == null) continue;
+        const replacement = incoming.getPtr(prior.table_id) orelse continue;
+        if (!unchangedStatementTimeline(prior.statement_timeline, replacement.*)) return error.InvalidMetadataSnapshot;
+    }
+}
+
+test "metadata.table storage extension preserves statement timeline through cold Raft install and rollback" {
+    const a = std.testing.allocator;
+    const cluster: [32]u8 = @splat('a');
+    const group = group_ids.main_metadata_group_id;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/timeline-source", .{tmp.sub_path});
+    defer a.free(src);
+    const dst = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/timeline-target", .{tmp.sub_path});
+    defer a.free(dst);
+    var source = try RaftApplyStore.init(a, .{ .root_dir = src });
+    defer source.deinit();
+    try source.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = cluster });
+    var table = metadata.TableRecord{ .table_id = 7, .name = "docs" };
+    try source.applyStandaloneCommand(group, .{ .upsert_table = table });
+    {
+        var txn = try source.store.beginWriteTxn();
+        errdefer txn.abort();
+        try writeMetadataIncarnationRecordTxn(&txn, group, .{ .incarnation = cluster, .statement_frontier = true });
+        try txn.commit();
+    }
+    const legacy = try source.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(legacy);
+    // Seed an already activated source. No ordinary table mutation
+    // may opt into the protocol or change a committed activation.
+    table.statement_timeline = try metadata.TableRecord.StatementTimeline.derive(cluster, 7, 5);
+    {
+        const encoded = try encodeTableRecord(a, table);
+        defer a.free(encoded);
+        var buf: [160]u8 = undefined;
+        var txn = try source.store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.put(try tableKeyForGroup(&buf, group, 7), encoded);
+        try txn.commit();
+    }
+    const activated = try source.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(activated);
+    {
+        var target = try RaftApplyStore.init(a, .{ .root_dir = dst });
+        defer target.deinit();
+        try std.testing.expect(try target.snapshotBuilder().installSnapshot(a, group, 5, activated));
+        try std.testing.expectError(error.InvalidMetadataSnapshot, target.snapshotBuilder().installSnapshot(a, group, 6, legacy));
+    }
+    var recovered = try RaftApplyStore.init(a, .{ .root_dir = dst });
+    defer recovered.deinit();
+    const restored = try recovered.listTables(a, group);
+    defer recovered.freeTables(a, restored);
+    try std.testing.expectEqual(1, restored.len);
+    try std.testing.expectEqualDeep(table.statement_timeline, restored[0].statement_timeline);
+    try std.testing.expect(try recovered.snapshotBuilder().installSnapshot(a, group, 6, activated));
+}
+
+test "metadata.table storage extension preserves statement timeline on snapshot install" {
+    const a = std.testing.allocator;
+    const cluster: [32]u8 = @splat('a');
+    const floor: MetadataIncarnationRecord = .{ .incarnation = cluster, .statement_frontier = true };
+    const timeline = try metadata.TableRecord.StatementTimeline.derive(cluster, 7, 5);
+    const bytes = try encodeTableRecord(a, .{ .table_id = 7, .name = "rows", .statement_timeline = timeline });
+    defer a.free(bytes);
+    var buf: [160]u8 = undefined;
+    const group = group_ids.main_metadata_group_id;
+    const row: docstore.OwnedKVPair = .{ .key = @constCast(try tableKeyForGroup(&buf, group, 7)), .value = bytes };
+    const view = try snapshotTableIdentity(group, row);
+    try requireSnapshotAuthority(view, floor);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotAuthority(view, null));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotAuthority(view, .{ .incarnation = cluster }));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotAuthority(view, .{ .incarnation = @splat('b'), .statement_frontier = true }));
+    var incoming: SnapshotTimelines = .empty;
+    defer incoming.deinit(a);
+    try checkSnapshotTimelines(group, &.{row}, &incoming);
+    try incoming.put(a, 7, null);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, checkSnapshotTimelines(group, &.{row}, &incoming));
+    try incoming.put(a, 7, try metadata.TableRecord.StatementTimeline.derive(cluster, 7, 6));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, checkSnapshotTimelines(group, &.{row}, &incoming));
+    try incoming.put(a, 7, timeline);
+    try checkSnapshotTimelines(group, &.{row}, &incoming);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, snapshotTableIdentity(group + 1, row));
+}
+
 fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u64, rows: []const docstore.OwnedKVPair, cancelled: ?*const std.atomic.Value(bool)) !void {
+    return validateSnapshotForInstall(alloc, group_id, rows, cancelled, null);
+}
+
+fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: []const docstore.OwnedKVPair, cancelled: ?*const std.atomic.Value(bool), incoming: ?*SnapshotTimelines) !void {
     if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
     var seen = std.StringHashMapUnmanaged([]const u8).empty;
     defer seen.deinit(alloc);
@@ -64052,11 +64171,20 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
         result.value_ptr.* = row.value;
         if (std.mem.startsWith(u8, row.key, frontier_prefix)) has_frontier = true;
     }
-    if (has_frontier) {
-        var floor_buf: [160]u8 = undefined;
-        const bytes = seen.get(try metadataIncarnationKeyForGroup(&floor_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
-        const floor = decodeMetadataIncarnationRecord(bytes) catch return error.InvalidMetadataSnapshot;
-        if (!floor.statement_frontier) return error.InvalidMetadataSnapshot;
+    var floor_buf: [160]u8 = undefined;
+    const authority: ?MetadataIncarnationRecord = if (seen.get(try metadataIncarnationKeyForGroup(&floor_buf, group_id))) |bytes|
+        decodeMetadataIncarnationRecord(bytes) catch return error.InvalidMetadataSnapshot
+    else
+        null;
+    if (has_frontier and (authority == null or !authority.?.statement_frontier)) return error.InvalidMetadataSnapshot;
+    var table_buf: [160]u8 = undefined;
+    const tables_prefix = try tablePrefixForGroup(&table_buf, group_id);
+    for (rows) |row| {
+        if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
+        if (!std.mem.startsWith(u8, row.key, tables_prefix)) continue;
+        const view = try snapshotTableIdentity(group_id, row);
+        try requireSnapshotAuthority(view, authority);
+        if (incoming) |out| try out.put(alloc, view.table_id, view.statement_timeline);
     }
     try validateQuePaxaPlacementSnapshot(alloc, group_id, rows, &seen, cancelled);
     validateSchemaReaderSnapshotCut(alloc, group_id, rows, &seen, cancelled) catch |err| switch (err) {

@@ -9363,6 +9363,7 @@ test "docstore statement timeline cold coordinator rejects a partial batch and r
             try w.commit();
         }
         try mgr.initTransactionWithParticipantsCreatedAtAndRole(id, 100, 100, &roster, i == 0);
+        try std.testing.expectError(error.TimelineDecisionRequired, mgr.writeIntentsExtraBatch(id, &.{.{ .key = "batch", .value = "invalid" }}, &.{}, .{}));
         try mgr.writeIntentsExtraBatch(id, &.{.{ .key = "batch", .value = "new" }}, &.{}, .{ .timeline_vote = .{
             .entry = Harness.entry(i, 2),
             .assignment = .{ .dependency = tl.Time.tick(1), .physical = 1, .proposed = votes[i].at },

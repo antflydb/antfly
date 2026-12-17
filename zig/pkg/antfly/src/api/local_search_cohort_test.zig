@@ -99,13 +99,28 @@ test "retained read client search cohort intersects native primary pins after co
     const native = @import("antfly_local_sources").storage_statement_read_fence;
     const receipts = native.test_receipts;
     const T = native.timeline.Time;
+    const imports = @import("antfly_local_sources");
+    const Stamp = @import("../data/statement_close.zig").Stamp;
+    const realm: [32]u8 = @splat('a');
+    const timeline = try imports.common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 1);
+    const left_route: imports.metadata_catalog_route_contract.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = realm,
+        .catalog_revision = 8,
+        .table_id = 7,
+        .topology_epoch = 5,
+        .statement_timeline = timeline,
+        .route = .{ .group_id = 21, .range_id = 21, .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+    };
+    var right_route = left_route;
+    right_route.route = .{ .group_id = 34, .range_id = 34, .identity_namespace = .{ .table_id = 7, .shard_id = 34, .range_id = 34 } };
     var l_path = try TestDirectory.init("cold-left");
     defer l_path.cleanup();
     var r_path = try TestDirectory.init("cold-right");
     defer r_path.cleanup();
-    var left = try db_mod.DB.open(a, l_path.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    var left = try db_mod.DB.open(a, l_path.path(), .{ .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 }, .start_optional_runtimes = false, .start_index_workers = false });
     defer left.close();
-    var right = try db_mod.DB.open(a, r_path.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    var right = try db_mod.DB.open(a, r_path.path(), .{ .identity_namespace = .{ .table_id = 7, .shard_id = 34, .range_id = 34 }, .start_optional_runtimes = false, .start_index_workers = false });
     defer right.close();
     var request = db_mod.types.SearchRequest{};
     request.limit = 0;
@@ -126,12 +141,12 @@ test "retained read client search cohort intersects native primary pins after co
         try std.testing.expect(legacy.read_time == null);
         for (legacy.readers, 0..) |reader, i| domains[i] = reader.proof.sequence_domain orelse return error.MissingDomain;
     }
-    opts.required_lineage = @as([16]u8, @splat(11));
+    opts.required_lineage = timeline.lineage;
     try std.testing.expectError(error.CatalogGenerationChanged, sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts));
     // Offline migration of two drained databases. The only common time is
     // tick 7. The independent receipt positions deliberately differ.
     for ([_]*db_mod.DB{ &left, &right }, 0..) |database, i| {
-        const owner = receipts.visibility.Owner{ .lineage = @splat(11), .incarnation = domains[i] };
+        const owner = receipts.visibility.Owner{ .lineage = timeline.lineage, .incarnation = domains[i] };
         var txn = try database.core.store.beginWriteTxn();
         errdefer txn.abort();
         const index: u64 = if (i == 0) 3 else 70;
@@ -141,7 +156,7 @@ test "retained read client search cohort intersects native primary pins after co
     }
     opts.required_lineage = @as([16]u8, @splat(12));
     try std.testing.expectError(error.CatalogGenerationChanged, sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts));
-    opts.required_lineage = @as([16]u8, @splat(11));
+    opts.required_lineage = timeline.lineage;
     for (0..2) |_| {
         var current = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts);
         defer current.deinit();
@@ -151,23 +166,31 @@ test "retained read client search cohort intersects native primary pins after co
 
     // The previous cut cannot certify these unseen combinations. The idle
     // owner advances by close alone while the other replaces a document.
-    const idle = receipts.visibility.Owner{ .lineage = @splat(11), .incarnation = domains[1] };
-    try left.applyOrderedTimelineMutation(.{ .timestamp_ns = 12, .writes = &.{.{ .key = "a", .value = "{\"n\":17}" }} }, .{ .term = 2, .index = 8 }, .{ .lineage = idle.lineage, .physical = 12 }, false);
+    const idle = receipts.visibility.Owner{ .lineage = timeline.lineage, .incarnation = domains[1] };
+    const ordered = @import("../data/statement_entry.zig");
+    const target: ordered.Target = .{ .table = "docs", .fence = &left_route, .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } } };
+    var rows = db_mod.types.BatchRequest{ .timestamp_ns = 9001, .writes = &.{.{ .key = "a", .value = "{\"n\":17}" }} };
+    if (comptime @hasField(db_mod.types.BatchRequest, "source_producer")) rows.source_producer = .ordinary;
+    const row12 = try ordered.encode(a, target, .{ .rows = .{ .lineage = idle.lineage, .physical = 12 } }, rows);
+    defer a.free(row12);
+    try std.testing.expectError(error.InvalidTimelineOwner, ordered.apply(a, &right, target, .{ .term = 2, .index = 90 }, row12, false));
+    try ordered.apply(a, &left, target, .{ .term = 2, .index = 8 }, row12, false);
     // A newer left row and the unadvanced idle owner have no common
     // instant, although both are at their respective primary targets.
     try std.testing.expectError(error.IndexRebuilding, sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts));
     try std.testing.expect(l.held == null and r.held == null);
     const probe = try right.probeTimeline(idle.lineage) orelse return error.ExpectedIdleProbe;
     try std.testing.expectEqualDeep(idle, probe.progress.owner);
-    try right.applyOrderedTimelineClose(.{ .term = 3, .index = 95 }, probe.progress.owner, probe.progress.idleClose(15) orelse return error.ExpectedIdleClose);
+    try Stamp.apply(&right, &right_route, .{ .term = 3, .index = 95 }, &try Stamp.encode(&right_route, .{ .close = probe.progress.idleClose(15) orelse return error.ExpectedIdleClose }), null, false);
     for (0..2) |round| {
         var current = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts);
         defer current.deinit();
         try std.testing.expectEqual(T.tick(if (round == 0) 12 else 21), current.read_time orelse return error.MissingVisibility);
         try std.testing.expect(l.held == null and r.held == null);
         if (round == 0) {
-            try left.applyOrderedTimelineMutation(.{ .timestamp_ns = 21, .writes = &.{.{ .key = "a", .value = "{\"n\":38}" }} }, .{ .term = 2, .index = 10 }, .{ .lineage = idle.lineage, .physical = 21 }, false);
-            try right.applyOrderedTimelineClose(.{ .term = 4, .index = 109 }, idle, T.tick(23));
+            const row21 = try Stamp.encode(&left_route, .{ .rows = .{ .lineage = idle.lineage, .physical = 21 } });
+            try Stamp.apply(&left, &left_route, .{ .term = 2, .index = 10 }, &row21, .{ .timestamp_ns = 21, .writes = &.{.{ .key = "a", .value = "{\"n\":38}" }} }, false);
+            try Stamp.apply(&right, &right_route, .{ .term = 4, .index = 109 }, &try Stamp.encode(&right_route, .{ .close = T.tick(23) }), null, false);
         }
         var totals = query_api.QueryResponseMeta{};
         defer totals.deinit(a);

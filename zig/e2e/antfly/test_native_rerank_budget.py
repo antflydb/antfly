@@ -41,6 +41,7 @@ def test_failed_first_page_releases_native_capacity(tmp_path):
                     "query_cursors": {
                         "background_warming": False,
                         "retention_ms": ttl_ms,
+                        "max_native_cuts": 1,
                         "max_durable_native_cuts": 1,
                     }
                 }
@@ -118,6 +119,7 @@ def test_failed_first_page_releases_native_capacity(tmp_path):
             assert r.status_code == 503
             assert r.json()["code"] == "reranker_temporarily_unavailable"
             assert "remote_snapshot" not in r.text
+            assert not bindings(), "failed first page still owns a linked generation"
         finally:
             inference.stop()
         write({"c": {"rank": 3, "text": "gamma Ada Lovelace"}})
@@ -129,9 +131,23 @@ def test_failed_first_page_releases_native_capacity(tmp_path):
         assert cursor.startswith("native2:")
         after = first["hits"]["hits"][0]["_sort"]
         write({"d": {"rank": 4, "text": "fourth document"}})
-        exhausted = ordered("_id")
-        assert exhausted.status_code == 422
-        assert exhausted.json()["error"] == "query_candidate_budget_exceeded"
+
+        def retention_markers():
+            return {
+                path
+                for path in server.root.rglob("*")
+                if "native-query-links" in path.parts
+                and path.suffix in {".pending", ".abandoned", ".retired"}
+            }
+
+        previous = retention_markers()
+        assert not any(path.suffix == ".retired" for path in previous)
+        for _ in range(3):
+            exhausted = ordered("_id")
+            assert exhausted.status_code == 422, exhausted.text
+            assert exhausted.json()["error"] == "query_candidate_budget_exceeded"
+            assert retention_markers() <= previous
+            assert len(bindings()) == 1
         resumed = ordered("_id", remote_snapshot=cursor, search_after=after, limit=10)
         assert resumed.ok, resumed.text
         assert [h["_id"] for h in resumed.json()["responses"][0]["hits"]["hits"]] == [

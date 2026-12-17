@@ -243,6 +243,10 @@ pub fn decodeForApply(alloc: std.mem.Allocator, payload: []const u8) !OwnedApply
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload, options);
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidReplicatedBatch;
+    // A timeline entry requires authenticated range dispatch. It cannot
+    // be projected, replayed or downgraded as a legacy row or barrier.
+    if (parsed.value.object.contains("statement_v1") or parsed.value.object.contains("statement_rows"))
+        return error.UnsupportedRaftBatchProtocolVersion;
     if (parsed.value.object.contains("history_commit_time_ns") or parsed.value.object.contains("row_batch_json")) {
         const clock = @import("history_clock_entry.zig");
         if (payload.len > clock.max_bytes) return error.InvalidReplicatedBatch;

@@ -272,6 +272,43 @@ must authenticate the active coordinator and send the original decision
 to each participant. Without this adapter, keep the debt outstanding.
 The version-only resolver cannot represent this decision.
 
+### Binding an idle close to cached readers
+
+An unchanged replay sequence does not prove row equality. A participant
+can resolve at its vote instant and install rows without appending to the
+ordinary replay journal. Store the last row-changing receipt in the owner
+head (STL2) in the same primary commit. Baseline, row apply and committed
+resolution advance it. Prepare, abort, ACK and idle close preserve it.
+Treat a validated older STL1 head conservatively as possibly changing
+rows through its last receipt. Enable writes of the new format only on
+compatible owners.
+
+A fresh statement can use a later close with an immutable cached reader
+when the admission transaction proves equal row position, replay sequence,
+identity generation, schema and physical owner. The probe must support
+stable cursor reads of unresolved votes. The statement copies the proven
+interval before releasing admission and keeps the original mapping and
+index readers. Never widen an issued proof, including a retained cursor.
+When rows differ, retain the cached proof. A hole in coverage stays a hole.
+
+### Internal range commands
+
+Use the ordered route at the entry's position to validate the internal
+stamp. ATS1 binds the table timeline, topology epoch, metadata group,
+owner group, range and identity namespace. The clock sample, caller
+dependency and optional history timestamp are independent. Bind an idle
+close to the same identity. Each replica derives the physical incarnation
+from its own admitted root. The checksum detects corruption. Authority
+comes from the replicated route, owner lease and authenticated proposal.
+
+Do not enable issuance on the strength of a numeric protocol version.
+Both branches must negotiate explicit writer and recovery capabilities,
+including the linked owner ABI, before accepting a tagged envelope.
+Legacy apply must reject that envelope before row projection. A split
+must transfer the row position and unresolved reservations or drain
+during the ownership handoff. A restore into a new history requires a
+new activation. Never infer these transitions from a wall clock.
+
 For readers already bound to the exact primary revision by native
 statement admission, carry the owner's closed suffix in the internal
 ranked-read reply. The prepare response advertises support and the pin
@@ -318,6 +355,17 @@ Include activation in the routing epoch, compact projections, borrowed
 routes and participant fences. A coordinator must know the required
 lineage before collecting pins. Agreement among replacement replicas
 alone cannot establish which history is authoritative.
+
+During metadata snapshot install, validate every encoded table identity
+against its key and the snapshot's metadata incarnation before taking
+the apply lock. Activated tables require the cluster decoder floor.
+Under the serialized install recheck compare each surviving active table
+ID with the incoming timeline. Missing activation or a different epoch
+invalidates the whole snapshot. Dropping an ID and creating a distinct
+ID is separate from changing a surviving table's lineage. A cold replica
+can check a supplied activation but still needs authenticated snapshot
+provenance to detect an omitted one. The decoder floor alone cannot prove
+which tables were activated.
 
 Fence admission while draining legacy intents, invalidating pre-baseline
 publications and installing matching owner receipts. Keep an interrupted

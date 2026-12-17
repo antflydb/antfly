@@ -18846,12 +18846,43 @@ pub const ApiHttpServer = struct {
         return self.executePlainPublicTableQueryWithDelivery(alloc, source, table_name, body, row_filter_json, authenticated_identity, request_deadline_ns, query_embedding_security_scope, cancellation, response_label, catalog_resolver, null);
     }
 
+    /// Retain ownership across encoding and the final response callback.
+    /// Requests and nodes live in the outer catalog arena. Failed inner
+    /// attempts still clean up immediately, before any readiness retry.
+    const FirstPageScope = struct {
+        const Node = struct {
+            repo: @import("native_query_repository.zig").Repository,
+            request: @import("antfly_local_sources").storage_db_native_query_cut.Request,
+            next: ?*Node,
+        };
+        first: ?*Node = null,
+        composed_leaf: bool = false,
+        exposed: bool = false,
+
+        fn finish(scope: *@This()) void {
+            while (scope.first) |node| {
+                scope.first = node.next;
+                node.repo.finishFirstPage(node.request, scope.exposed);
+                node.repo.deinit();
+            }
+        }
+    };
+
     const PublicReadHandoff = struct {
         const Validation = @import("antfly_local_sources").api_query_response.DeliveryValidation;
         identity: ?AuthenticatedIdentity,
         table: []const u8,
         request: api_operation.RequestContext,
         parent: ?Validation = null,
+        delivery_authorized: bool = false,
+
+        fn beforeDelivery(raw: *anyopaque) !void {
+            const guard: *@This() = @ptrCast(@alignCast(raw));
+            try check(raw);
+            // Delivery can fail after a partial write. Once validated,
+            // conservatively keep the cursor until expiry.
+            guard.delivery_authorized = true;
+        }
 
         fn check(raw: *anyopaque) !void {
             const guard: *@This() = @ptrCast(@alignCast(raw));
@@ -19005,7 +19036,7 @@ pub const ApiHttpServer = struct {
         var guarded_delivery = delivery;
         if (guarded_delivery) |*sink| {
             guard.parent = sink.authorization;
-            sink.authorization = .{ .ptr = &guard, .check = PublicReadHandoff.check };
+            sink.authorization = .{ .ptr = &guard, .check = PublicReadHandoff.beforeDelivery };
         }
         if (try self.queryTableDefinition(resolver.arena, resolver, table_name, lake_request)) |table| {
             if (try @import("lake_index_text_query.zig").executeScopedWithDelivery(alloc, self, table, query_req.req, lake_request, guarded_delivery, resolver.lake_scope)) |result| return guard.finish(alloc, result);
@@ -19016,6 +19047,28 @@ pub const ApiHttpServer = struct {
         // reader's owned-response shortcut; lake delivery was handled above.
         const native_delivery = if (guarded_delivery) |sink| (if (sink.typed_result != null or sink.native_graph_result != null) sink else null) else null;
         if (native_delivery != null) try query_req.prepareEncodedDelivery(alloc);
+        // A borrowed cursor can already have readers. Only own newly
+        // minted pages and retire them before any possible handoff.
+        const CutRepository = @import("native_query_repository.zig").Repository;
+        var pending: ?CutRepository = null;
+        var handed_off = false;
+        defer if (pending) |*repo| {
+            const exposed = if (resolver.first_pages) |pages| pages.exposed else guard.delivery_authorized;
+            repo.finishFirstPage(query_req.req.native_query_cut.?, handed_off or exposed);
+            repo.deinit();
+        };
+        // create is derived from the server-minted capability, including
+        // tokens minted by a composed leaf before it enters this function.
+        if (self.cfg.deployment_mode == .standalone) {
+            if (query_req.req.native_query_cut) |request| {
+                if (request.create) {
+                    var repo = try CutRepository.init(self.alloc, self.cfg.node_config, self.cfg.secret_store, self.cfg.deployment_mode, self.cfg.native_lake_artifact_base_dir);
+                    errdefer repo.deinit();
+                    try repo.beginFirstPage(request, cancellation orelse .none);
+                    pending = repo;
+                }
+            }
+        }
         const result = (queryWithTransientReadRetryAndDelivery(
             alloc,
             self.sharedApiIo(),
@@ -19037,7 +19090,19 @@ pub const ApiHttpServer = struct {
             error.InvalidArgument => return error.InvalidQueryRequest,
             else => return err,
         }) orelse return error.TableNotFound;
-        return guard.finish(alloc, result);
+        const owned_result = try guard.finish(alloc, result);
+        if (pending) |repo| if (resolver.first_pages) |pages| {
+            const node = resolver.arena.create(FirstPageScope.Node) catch |err| {
+                var failed = owned_result;
+                failed.deinit(alloc);
+                return err;
+            };
+            node.* = .{ .repo = repo, .request = query_req.req.native_query_cut.?, .next = pages.first };
+            pages.first = node;
+            pending = null;
+        };
+        handed_off = true;
+        return owned_result;
     }
 
     const CatalogGraphReadContext = struct {
@@ -26550,6 +26615,7 @@ pub const ApiHttpServer = struct {
         query_embedding_retry_not_before_ns: u64 = 0,
         request_id: []const u8 = "",
         query_started_ns: ?u64 = null,
+        first_pages: ?*FirstPageScope = null,
         native_capture_token: ?[]const u8 = null,
         readiness: db_mod.types.QueryReadiness = .{},
         lake_scope: ?*@import("lake_index_text_query.zig").Scope = null,
@@ -27769,13 +27835,17 @@ pub const ApiHttpServer = struct {
         const deadline = query_contract.queryExecutionDeadlineNsFromBody(self.alloc, body) catch return self.publicQueryOperationErrorResponse(table_name, body, error.InvalidQueryRequest);
         var catalog_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer catalog_arena.deinit();
+        var pages: FirstPageScope = .{};
+        defer pages.finish();
         const Bridge = struct {
+            pages: *FirstPageScope,
             server: *ApiHttpServer,
             table_name: []const u8,
             target: @import("antfly_local_sources").api_query_response.Delivery,
             fn start(raw: *anyopaque, length: usize) !void {
                 const self_: *@This() = @ptrCast(@alignCast(raw));
                 try self_.server.reachQueryResultLifecycle("public.table.query", self_.table_name, length);
+                self_.pages.exposed = true;
                 try self_.target.start_fn(self_.target.ptr, length);
             }
             fn write(raw: *anyopaque, bytes: []const u8) !void {
@@ -27786,11 +27856,12 @@ pub const ApiHttpServer = struct {
                 const self_: *@This() = @ptrCast(@alignCast(raw));
                 try self_.server.reachQueryResultLifecycle("public.table.query", self_.table_name, 0);
                 const target = self_.target.typed_result.?;
+                self_.pages.exposed = true;
                 try target.consume(target.ptr, result);
             }
         };
-        var bridge: ?Bridge = if (delivery) |target| .{ .server = self, .table_name = table_name, .target = target } else null;
-        var resolver = CatalogQueryResolver{ .arena = catalog_arena.allocator(), .request_id = request_id, .query_started_ns = public_started, .prefer_retained_snapshot = if (delivery) |d| d.prefer_retained_snapshot else false, .delivery = if (bridge) |*value| .{ .ptr = value, .typed_result = if (value.target.typed_result != null) .{ .ptr = value, .consume = Bridge.consume } else null, .start_fn = Bridge.start, .write_fn = Bridge.write, .max_bytes = value.target.max_bytes, .preparation_bytes = value.target.preparation_bytes, .spill_io = self.embedding_provider_runtime.io, .consume_columns = value.target.typed_result == null } else null };
+        var bridge: ?Bridge = if (delivery) |target| .{ .pages = &pages, .server = self, .table_name = table_name, .target = target } else null;
+        var resolver = CatalogQueryResolver{ .first_pages = &pages, .arena = catalog_arena.allocator(), .request_id = request_id, .query_started_ns = public_started, .prefer_retained_snapshot = if (delivery) |d| d.prefer_retained_snapshot else false, .delivery = if (bridge) |*value| .{ .ptr = value, .typed_result = if (value.target.typed_result != null) .{ .ptr = value, .consume = Bridge.consume } else null, .start_fn = Bridge.start, .write_fn = Bridge.write, .max_bytes = value.target.max_bytes, .preparation_bytes = value.target.preparation_bytes, .spill_io = self.embedding_provider_runtime.io, .consume_columns = value.target.typed_result == null } else null };
         var binding = bind: {
             const started = platform_time.monotonicNs();
             defer public_profile.record(&self.lake_query_metrics, .public_binding, started);
@@ -28152,7 +28223,11 @@ pub const ApiHttpServer = struct {
                     } else query;
                     var identity = try cloneCatalogIdentity(a, runner.identity);
                     defer if (identity) |*owned| owned.deinit(a);
-                    var resolver = CatalogQueryResolver{ .arena = scratch, .lake_scope = &lane.scope, .request_id = runner.request_id, .query_started_ns = leaf_started };
+                    // A parallel leaf owns its scratch allocator until it
+                    // finishes encoding. Do not share an arena across lanes.
+                    var pages: FirstPageScope = .{ .composed_leaf = true };
+                    defer pages.finish();
+                    var resolver = CatalogQueryResolver{ .first_pages = &pages, .arena = scratch, .lake_scope = &lane.scope, .request_id = runner.request_id, .query_started_ns = leaf_started };
                     const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = runner.deadline, .cancellation = lane.cancellation.token() };
                     var binding = binding: {
                         const started = @import("antfly_platform").time.monotonicNs();
@@ -28209,6 +28284,7 @@ pub const ApiHttpServer = struct {
                     const encoded = try std.json.Stringify.valueAlloc(runner.server.alloc, parsed, .{});
                     runner.server.alloc.free(response.body);
                     response.body = encoded;
+                    pages.exposed = true;
                     return response;
                 }
                 fn saveCursor(raw: *anyopaque, a: std.mem.Allocator, bytes: []const u8) ![]const u8 {
@@ -28518,7 +28594,11 @@ pub const ApiHttpServer = struct {
             query_response.deinit(self.alloc);
             return err;
         };
-        return contextual_operations.json(query_response.json, false);
+        const success = contextual_operations.json(query_response.json, false);
+        if (catalog_resolver) |resolver| if (resolver.first_pages) |pages| {
+            if (!pages.composed_leaf) pages.exposed = true;
+        };
+        return success;
     }
 
     fn handlePublicTableMultiQuery(
