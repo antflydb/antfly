@@ -104,7 +104,10 @@ pub const ReadSafetyBarrier = struct {
 
         pub fn validate(self: @This(), incarnation: u128, term: u64, is_leader: bool, quorum_index: u64) !void {
             if (!is_leader or incarnation != self.incarnation or term != self.term) return error.NotLeader;
-            if (quorum_index > self.applied_index) return error.ReadUnavailable;
+            // A frozen proof is sampled while application is fenced. A
+            // smaller quorum cannot certify a restored or reused completion
+            // cursor ahead of committed history. A larger one needs replay.
+            if (quorum_index != self.applied_index) return error.ReadUnavailable;
         }
     };
 

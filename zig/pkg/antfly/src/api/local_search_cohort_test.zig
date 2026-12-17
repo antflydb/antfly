@@ -1584,3 +1584,15 @@ test "retained read client search cohort distinguishes frozen and retained quoru
     try std.testing.expectError(error.NotLeader, proof.validateRetained(6, 9, true, 21, 21));
     try std.testing.expectError(error.NotLeader, proof.validateRetained(5, 9, false, 21, 21));
 }
+
+test "retained read client search cohort rejects a rewound quorum and allows newer retained completions" {
+    const Barrier = @import("../raft/read_gate.zig").ReadSafetyBarrier;
+    const proof: Barrier.FrozenProof = .{ .incarnation = 5, .term = 9, .applied_index = 20, .local_mount = 7 };
+    try proof.validate(5, 9, true, 20);
+    try std.testing.expectError(error.ReadUnavailable, proof.validate(5, 9, true, 19));
+    try std.testing.expectError(error.ReadUnavailable, proof.validate(5, 9, true, 21));
+    try std.testing.expectError(error.NotLeader, proof.validate(5, 10, true, 20));
+    try std.testing.expectError(error.ReadUnavailable, proof.validateRetained(5, 9, true, 19, 22));
+    try std.testing.expectError(error.ReadUnavailable, proof.validateRetained(5, 9, true, 21, 20));
+    try proof.validateRetained(5, 9, true, 21, 22);
+}
