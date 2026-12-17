@@ -270,6 +270,9 @@ def checkpoint_work(path):
             "patched_value_bytes",
             "encoded_patch_bytes",
             "trimmed_row_bytes",
+            "wal_prefix_bytes",
+            "row_manifests",
+            "row_debts",
         ),
         "delta scan": ("changed_leaves", "written_rows", "retained_manifests"),
         "patch costs": ("attempts", "hits", "hit_bytes"),
@@ -571,6 +574,8 @@ def read(root, device):
         "checkpoint_work": checkpoint_work(root / "server.log"),
         "checkpoint_bytes_per_row": checkpoints["written_bytes"] / rows,
         "guest_io": io[device],
+        "guest_read_bytes_per_row": io[device]["rbytes"] / rows,
+        "guest_write_bytes_per_row": io[device]["wbytes"] / rows,
         "ingestion_windows": ingestion_windows(
             root / "progress.jsonl", device, r["baseline"], samples
         ),
@@ -651,10 +656,15 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             "unmatched effort sweep",
         )
         report = review(r, m, control)
-        if arm in ("broad", "rows") and control["checkpoint_bytes_per_row"]:
-            report["percent_vs_shipping"]["checkpoint_bytes_per_row"] = 100 * (
-                m["checkpoint_bytes_per_row"] / control["checkpoint_bytes_per_row"] - 1
-            )
+        for metric in (
+            "checkpoint_bytes_per_row",
+            "guest_read_bytes_per_row",
+            "guest_write_bytes_per_row",
+        ):
+            if control.get(metric) and metric in m:
+                report["percent_vs_shipping"][metric] = 100 * (
+                    m[metric] / control[metric] - 1
+                )
         if arm in POLICY_FLAGS:
             counters = m.get("checkpoint_work", {})
             if arm == "broad":
@@ -673,12 +683,12 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 ):
                     report["review"].append("missing_broad_delta_control")
             elif arm == "rows":
-                # Count trimming only on installed delta segments. This is
-                # gross elided payload, not net savings against shipping.
+                # Clean appends can retain manifests with no discarded data.
+                # Require evidence in the installed prefix, not a build attempt.
                 triggered = (
                     counters.get("work", {})
-                    .get("published.delta.trimmed_row_bytes", {})
-                    .get("total", 0)
+                    .get("published.delta.row_manifests", {})
+                    .get("max", 0)
                 )
             elif arm == "capture":
                 triggered = (

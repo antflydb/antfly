@@ -299,18 +299,28 @@ python vdb_compare.py --policy layouts --device "$DEVICE" \
   "$OUT/shipping" "$OUT/broad" "$OUT/rows"
 ```
 
-The rows arm needs a positive trimmed payload count on published deltas.
-This measures records omitted by trimming. Use the percentage change in
-total checkpoint bytes per acknowledged row to assess net segment savings.
-Compare physical writes separately since the WAL and other stores also
-write to the device. Check tail indexing rates, latency, catch-up and
-restart even when segments shrink.
+The rows arm requires a published delta with row manifests in its
+staged root. Compare the peak manifest count and outstanding leaf debt
+using `published.delta.row_manifests.max` and `published.delta.row_debts.max`
+under `checkpoint_work.work`. These counts describe a generation and
+can repeat across publications. Trimming measures omitted payloads
+and may be zero even when row blocks are in use.
+
+Compare `published.delta.wal_prefix_bytes` with the corresponding
+published segment bytes to detect cost shifting into the WAL. Prefixes
+exclude the uncheckpointed tail. The comparator reports changes in
+checkpoint bytes per acknowledged row and guest reads and writes in
+bytes per row through catch-up. Guest counters include other stores.
+Never add logical checkpoint bytes to guest writes. Check tail indexing
+rates, latency, catch-up and restart even when segments shrink.
 
 For a small publication control, run
 `ANTFLY_BENCH_BATCH_PROFILE=1 zig build antfly-cold-split-test -j2` from
 `zig/` and inspect `checkpoint_pair`. The fixture adds one or 128 vectors
 to a 256-row four-bit index. It replays the same deterministic mutations
-on separate fresh stores, forces each checkpoint layout, compares the
+on separate fresh stores with full rewrites, ordinary deltas and native
+row deltas. It reports the base, WAL prefix and published segment sizes
+separately because each layout can change all three. It compares the
 ordered filtered hits across stores and verifies them after publication
 and reopening. It bypasses the production WAL size threshold. The reported
 time includes worker dispatch through publication on a small test store.

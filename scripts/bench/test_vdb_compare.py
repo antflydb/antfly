@@ -203,23 +203,33 @@ class CompareTests(unittest.TestCase):
         )
         inputs = {arm: fixture(arm) for arm in ("shipping", "broad", "rows")}
         metrics = inputs["rows"][1]
+        inputs["shipping"][1]["guest_write_bytes_per_row"] = 200
+        metrics["guest_write_bytes_per_row"] = 180
         metrics["checkpoint_bytes_per_row"] = (
             1.25 * inputs["shipping"][1]["checkpoint_bytes_per_row"]
         )
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "server.log"
-            for kind in ("full", "delta"):
+            for kind, manifests in (
+                ("full", "5"),
+                ("delta", "null"),
+                ("delta", "0"),
+                ("delta", "5"),
+            ):
                 log.write_text(
-                    f"dense posting checkpoint published kind={kind} trimmed_row_bytes=7000\n"
+                    f"dense posting checkpoint published kind={kind} trimmed_row_bytes=0 row_manifests={manifests} row_debts=2\n"
                 )
                 metrics["checkpoint_work"] = checkpoint_work(log)
                 report = compare(inputs, policy="layouts")["arms"]["rows"]
                 self.assertEqual(
                     "checkpoint_policy_not_exercised" in report["review"],
-                    kind == "full",
+                    kind == "full" or manifests != "5",
                 )
                 self.assertAlmostEqual(
                     report["percent_vs_shipping"]["checkpoint_bytes_per_row"], 25
+                )
+                self.assertAlmostEqual(
+                    report["percent_vs_shipping"]["guest_write_bytes_per_row"], -10
                 )
 
     def test_broad_policy_requires_eligible_publications_in_both_arms(self):
@@ -332,7 +342,7 @@ class CompareTests(unittest.TestCase):
             log.write_text(
                 "dense posting checkpoint staging sequence=0 topology_ns=1000000\n"
                 "dense posting checkpoint staging sequence=6 topology_ns=314000000000 deferred_patches=17\n"
-                "dense posting checkpoint published kind=delta bytes=82 patched_value_bytes=100 encoded_patch_bytes=14\n"
+                "dense posting checkpoint published kind=delta bytes=82 patched_value_bytes=100 encoded_patch_bytes=14 wal_prefix_bytes=38\n"
                 "dense posting checkpoint published kind=full bytes=800 patched_value_bytes=0 encoded_patch_bytes=0\n"
                 "dense checkpoint delta scan changed_leaves=19 written_rows=7 retained_manifests=12\n"
             )
@@ -342,6 +352,8 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(work["published.delta.patched_value_bytes"]["total"], 100)
         self.assertEqual(work["published.delta.encoded_patch_bytes"]["total"], 14)
         self.assertEqual(work["published.full.bytes"]["total"], 800)
+        self.assertEqual(work["published.delta.wal_prefix_bytes"]["total"], 38)
+        self.assertNotIn("published.full.wal_prefix_bytes", work)
         self.assertEqual(work["delta scan.retained_manifests"]["total"], 12)
         self.assertEqual(work["staging.deferred_patches"]["total"], 17)
         self.assertNotIn("staging.sequence_zero.deferred_patches", work)

@@ -11277,7 +11277,11 @@ pub const HBCIndex = struct {
         });
         self.native_acceleration_retry = .{};
         self.row_repack_retry = .{};
-        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={}", .{
+        // The staged root is retained until build teardown. Report the
+        // installed prefix independently of any rebased WAL tail. An
+        // unstaged publication has unknown coverage, not zero manifests.
+        const staged_root = if (build.staged_readers) |readers| experimentalPostingRootState(readers) else null;
+        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} row_manifests={?} row_debts={?} wal_prefix_bytes={}", .{
             build.segment_generation,
             build.covered_source_sequence,
             result.segment_len,
@@ -11288,6 +11292,9 @@ pub const HBCIndex = struct {
             result.patched_value_bytes,
             result.encoded_patch_bytes,
             result.trimmed_row_bytes,
+            if (staged_root) |r| r.row_manifests.count() else null,
+            if (staged_root) |r| r.row_debts.count() else null,
+            build.flattened_wal_bytes,
         });
         if (build.kind == .delta) std.log.info("dense posting delta acceleration source_values={} changed_leaves={} scan_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={}", .{
             result.source_value_count,
@@ -30690,13 +30697,12 @@ test "posting reader rebase retains blobs tombstones and coverage without replay
     try std.testing.checkAllAllocationFailures(std.testing.allocator, testPostingRebaseOwnership, .{});
 }
 
-test "independent maintenance compares full and delta encoding on the same captured four-bit mutations" {
+test "independent maintenance compares full delta and row publication on deterministic four-bit mutations" {
     const alloc = std.testing.allocator;
     var runtime = std.Io.Threaded.init(alloc, .{});
     defer runtime.deinit();
     var resources = resource_manager_mod.ResourceManager.init(.{});
     defer resources.deinit(alloc);
-    resources.dense_posting_row_deltas = false;
     const F = struct {
         fn vector(id: u64) [64]f32 {
             var rng = std.Random.DefaultPrng.init(id);
@@ -30719,14 +30725,15 @@ test "independent maintenance compares full and delta encoding on the same captu
             }
             try idx.persistExperimentalPostingSidecarAtAppliedSequence(last, .{});
         }
-        fn publish(idx: *HBCIndex, kind: ExperimentalPostingCheckpointKind) !u64 {
+        const Publication = struct { bytes: u64, trimmed: u64 };
+        fn publish(idx: *HBCIndex, kind: ExperimentalPostingCheckpointKind) !Publication {
             try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, kind));
             const build = idx.experimental_posting_checkpoint_build.?;
             build.awaitCompletion();
             if (build.build_error) |err| return err;
-            const bytes = build.result.?.segment_len;
+            const result: Publication = .{ .bytes = build.result.?.segment_len, .trimmed = build.result.?.trimmed_row_bytes };
             try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
-            return bytes;
+            return result;
         }
         const Hit = struct { id: u64, distance: f32 };
         fn rank(idx: *HBCIndex) ![10]Hit {
@@ -30746,7 +30753,11 @@ test "independent maintenance compares full and delta encoding on the same captu
     for ([_]u64{ 1, 128 }) |added| {
         var reference: ?[10]F.Hit = null;
         var full_bytes: u64 = 0;
-        for ([_]ExperimentalPostingCheckpointKind{ .full, .delta }) |kind| {
+        const Layout = enum { full, delta, rows };
+        for ([_]Layout{ .full, .delta, .rows }) |layout| {
+            resources.dense_posting_row_deltas = layout == .rows;
+            resources.dense_trim_row_delta = layout == .rows;
+            const kind: ExperimentalPostingCheckpointKind = if (layout == .full) .full else .delta;
             var tp = TestPath{};
             const path = tp.init();
             defer tp.cleanup();
@@ -30762,7 +30773,7 @@ test "independent maintenance compares full and delta encoding on the same captu
                 idx.setExperimentalPostingAuthorityTransitionPermitted(true);
                 try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
                 try F.append(&idx, 1, 256);
-                const base = try F.publish(&idx, .full);
+                const base = (try F.publish(&idx, .full)).bytes;
                 try F.append(&idx, 257, last);
                 expected = try F.rank(&idx);
                 if (reference) |hits| try std.testing.expectEqualDeep(hits, expected);
@@ -30770,15 +30781,20 @@ test "independent maintenance compares full and delta encoding on the same captu
                 const gen = idx.retainCurrentExperimentalPostingReadGeneration().?;
                 defer gen.release();
                 const started = nowNs();
-                const bytes = try F.publish(&idx, kind);
+                const publication = try F.publish(&idx, kind);
+                const bytes = publication.bytes;
                 const elapsed = nowNs() -| started;
                 try std.testing.expectEqualDeep(expected, try F.rank(&idx));
                 if (platform.env.getenvBool("ANTFLY_BENCH_BATCH_PROFILE"))
-                    std.debug.print("checkpoint_pair added={} nodes={} broad={} base={} kind={s} written={} publish_ns={}\n", .{
-                        added, gen.search_view.node_count, broadPostingOverlay(gen), base, @tagName(kind), bytes, elapsed,
+                    std.debug.print("checkpoint_pair added={} nodes={} broad={} base={} kind={s} written={} trimmed={} wal={} publish_ns={}\n", .{
+                        added, gen.search_view.node_count, broadPostingOverlay(gen), base, @tagName(layout), bytes, publication.trimmed, gen.wal_committed_bytes.load(.acquire), elapsed,
                     });
                 try std.testing.expectEqual(added > 1, broadPostingOverlay(gen));
-                if (kind == .full) {
+                if (layout == .rows) {
+                    const current = idx.retainCurrentExperimentalPostingReadGeneration().?;
+                    defer current.release();
+                    try std.testing.expect(current.root.?.row_manifests.count() > 0);
+                } else if (kind == .full) {
                     full_bytes = bytes;
                 } else if (added == 1) {
                     try std.testing.expect(bytes < full_bytes);
