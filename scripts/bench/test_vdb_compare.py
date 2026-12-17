@@ -245,7 +245,7 @@ class CompareTests(unittest.TestCase):
                 ("shipping", "delta", "false"),
             ):
                 key = f"generation=3 sequence=9 kind={kind}"
-                start = f"dense posting checkpoint build started {key} wal_prefix_bytes=300 broad_rewrite={rewrite} broad_eligible=true\n"
+                start = f"dense posting checkpoint build started {key} wal_prefix_bytes={128 * 2**20} broad_rewrite={rewrite} broad_eligible=true trigger=wal node_count=9 changed_scan_keys=7\n"
                 worker = (
                     f"dense checkpoint worker {key} success=true build_wall_ns=123\n"
                 )
@@ -260,6 +260,12 @@ class CompareTests(unittest.TestCase):
                     start + worker,
                     start + worker * 2 + install,
                     start.replace("eligible=true", "eligible=false") + worker + install,
+                    start.replace("keys=7", "keys=6") + worker + install,
+                    start.replace("keys=7", "missing") + worker + install,
+                    start.replace("trigger=wal", "trigger=idle") + worker + install,
+                    start.replace(str(128 * 2**20), str(128 * 2**20 - 1))
+                    + worker
+                    + install,
                 ):
                     log.write_text(invalid)
                     metrics["checkpoint_work"] = checkpoint_work(log)
@@ -267,6 +273,9 @@ class CompareTests(unittest.TestCase):
                 log.write_text(start + worker + install)
                 metrics["checkpoint_work"] = checkpoint_work(log)
                 self.assertNotIn(flag, review())
+                cohort = metrics["checkpoint_work"]["broad_eligible_layouts"][kind]
+                self.assertEqual(cohort["min_changed_per_node"], 7 / 9)
+                self.assertEqual(cohort["max_changed_per_node"], 7 / 9)
 
     def test_layout_normalization_excludes_ambiguous_or_unpublished_workers(self):
         def attempt(seq, size, kind="delta", success="true", extra=False):
