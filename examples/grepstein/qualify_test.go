@@ -142,7 +142,7 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 }
 
 func TestOCRFailureGuidance(t *testing.T) {
-	for outcome, want := range map[string]string{"missing_reference": "retained text", "reference_mismatch": "retained text", "partial": "retained text", "output_limit": "smaller crops", "unsupported_geometry": "rotation", "unpinned_reader": "Pin", "private": "reader limit"} {
+	for outcome, want := range map[string]string{"missing_reference": "retained text", "reference_mismatch": "retained text", "partial": "retained text", "output_limit": "smaller crops", "ReadOutputTruncated": "smaller crops", "unsupported_geometry": "rotation", "unpinned_reader": "Pin", "private": "reader limit"} {
 		f := ocrFailure{Code: "ReadOutputTruncated", Message: "private; region_recovery=" + outcome + "; region_calls=2"}
 		if got := f.guidance(); !strings.Contains(got, want) || strings.Contains(got, "private") {
 			t.Fatalf("bad recovery guidance %q", got)

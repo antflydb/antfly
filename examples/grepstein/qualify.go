@@ -89,7 +89,7 @@ func (f ocrFailure) guidance() string {
 			advice = "Recovery could not verify the whole page against the retained text. Review the original and crop transcripts before replacing text"
 		case "no_supported_layout", "unsupported_geometry":
 			advice = "Inspect the page rotation and layout and select crops manually"
-		case "output_limit":
+		case "output_limit", "ReadOutputTruncated":
 			advice = "A recovery crop reached the output limit. Inspect for repetition and review smaller crops"
 		case "unpinned_reader":
 			advice = "Pin the OCR reader revision before enabling region recovery"
