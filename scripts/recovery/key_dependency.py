@@ -677,7 +677,7 @@ def transfer_descriptors(copy, *, required=False):
     """Bind the nested envelopes to the authenticated transfer, independent of WAL rewrap."""
     roles = raft_transfer_roles(copy)
     if not ({"transfer_dependencies", "transfer_materialization"} & copy.keys()):
-        if required and roles:
+        if roles and (required or "key_dependency" in copy):
             raise ValueError("missing required transfer descriptors")
         return {}
     raw = copy.get("transfer_dependencies")

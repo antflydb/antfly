@@ -4189,6 +4189,12 @@ def test_raft_snapshot_cipher_retirement(
         del legacy["transfer_dependencies"], legacy["transfer_materialization"]
         with pytest.raises(ValueError):
             retention.require_descriptors(legacy)
+        with pytest.raises(ValueError, match="missing required transfer"):
+            retention.retained_dependencies(legacy, False)
+        del legacy["key_dependency"]
+        assert retention.retained_dependencies(legacy, False).keys == (
+            retention.retained_dependencies(row, False).keys
+        )
         for field in (
             "transfer_dependencies",
             "transfer_materialization",

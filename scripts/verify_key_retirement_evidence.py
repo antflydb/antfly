@@ -1910,7 +1910,13 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
             pin, audit, copy, sources, now
         )
         if lite is not None:
-            pinned = "key_dependency_version" in entry
+            # A Lite drill attests both the source stream and the temporary
+            # restored file. Treat mixed legacy/v1 evidence as incomplete.
+            pinned = (
+                "key_dependency_version" in entry
+                or "key_dependency" in archive
+                or "key_dependency" in lite
+            )
             EnvelopeDependency.read(archive, "afe", required=pinned)
             EnvelopeDependency.read(lite, "aflite", required=pinned)
         components = local_components(retained, True)

@@ -2333,6 +2333,17 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
         return evidence.reconcile(write(), lambda: now)
 
     if change == "managed-generation":
+        local["key_dependency"] = remote["key_dependency"] = dict(
+            version=1,
+            revision=1,
+            role="backup_stream",
+            scope="antfly/backup-stream-key/v1",
+            member=remote["object_id"],
+            key_reference=remote["wrapping_key_id"],
+            key_version=None,
+            cipher=remote["envelope_cipher"],
+            recovery="restore_and_read",
+        )
         for i, table in enumerate(remote["managed_tables"], 1):
             describe_managed_table(table, i)
             describe_managed_table(local["tables"][-i], i)
@@ -2343,6 +2354,15 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
     # S3 storage encryption is independent of the archive's wrapping keys.
     assert reconcile()["status"] == evidence.CLEAR
     if change == "managed-generation":
+        for copy, tables in ((local, "tables"), (remote, "managed_tables")):
+            outer = copy.pop("key_dependency")
+            assert reconcile()["status"] == evidence.UNVERIFIED
+            copy["key_dependency"] = outer
+            inner = [t.pop("key_dependencies") for t in copy[tables]]
+            assert reconcile()["status"] == evidence.UNVERIFIED
+            for table, pair in zip(copy[tables], inner):
+                table["key_dependencies"] = pair
+        assert reconcile()["status"] == evidence.CLEAR
         describe_managed_table(local["tables"][0], 3)
     elif change in ("file_id", "policy_id"):
         local["tables"][0][change] = "ab" * 16
@@ -5267,6 +5287,13 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
         recovery="cold_reopen_and_read",
     )
     assert repin() == evidence.CLEAR
+    del entry["key_dependency_version"]
+    for source in (archive, lite):
+        original = source.pop("key_dependency")
+        assert repin() == evidence.UNVERIFIED
+        source["key_dependency"] = original
+    assert repin() == evidence.CLEAR
+    entry["key_dependency_version"] = 1
     lite["key_dependency"]["member"] = archive["stream_id"]
     assert repin() == evidence.UNVERIFIED
     lite["key_dependency"]["member"] = lite["file_id"]

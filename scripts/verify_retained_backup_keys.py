@@ -992,7 +992,12 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             managed_table_inventory(
                 {**copy, "tables": [row["table"] for row in tables]}
             )
-            pairs = managed_descriptors(tables)
+            # A single scan authenticates the stream and all restored keys.
+            # Preserve legacy reports without descriptors, but a partial v1
+            # set cannot fall back to wrapping IDs for a missing layer.
+            pairs = managed_descriptors(tables, required=envelope is not None)
+            if pairs and envelope is None:
+                raise ValueError("missing managed archive stream descriptor")
             for table in tables:
                 pair = pairs.get(table["table"], {})
                 add(
