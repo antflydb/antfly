@@ -213,6 +213,27 @@ describe("Search", () => {
     expect(screen.getByText("A semantic search has no offset.")).toBeTruthy();
   });
 
+  it("previews and sends the cosine cutoff of only the selected index", async () => {
+    const server = fakeTablesServer({
+      docs: {
+        ...DOCS,
+        indexes: { ...DOCS.indexes, frames: { type: "embeddings", distance_metric: "cosine" } },
+      },
+    });
+    renderConsole(
+      ROUTES,
+      "/tables/docs/search?q=water&index=by_meaning&index=frames&threshold=frames:0.7"
+    );
+    await screen.findByRole("list", { name: "Results" });
+    expect((screen.getByLabelText("Similarity above for frames") as HTMLInputElement).value).toBe(
+      "0.7"
+    );
+    expect(screen.getByText(/Cosine distance below 0.3/)).toBeTruthy();
+    expect(searches(server)[0]).toMatchObject({
+      index_distance_bounds: { frames: { max_distance: 0.3 } },
+    });
+  });
+
   it("says a table has no vector index", async () => {
     fakeTablesServer({ docs: { ...DOCS, indexes: { full_text_index_v1: { type: "full_text" } } } });
     renderConsole(ROUTES, "/tables/docs/search");

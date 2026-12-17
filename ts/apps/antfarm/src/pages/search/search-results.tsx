@@ -267,6 +267,15 @@ export function ResultRefine({
 
 function Trace({ result, asked }: { result: SearchResult; asked: boolean }) {
   const trace = traceJson(result);
+  const hits = searchHits(result);
+  const contributions = Object.entries(result.profile?.dense_indexes ?? {}).flatMap(
+    ([name, index]) =>
+      (index.contributions ?? []).map((row) => ({
+        ...row,
+        name,
+        document: hits[row.position - 1]?._id ?? `Result ${row.position}`,
+      }))
+  );
   const headingId = useId();
   if (!trace && !asked) return null;
   return (
@@ -274,6 +283,20 @@ function Trace({ result, asked }: { result: SearchResult; asked: boolean }) {
       <h3 id={headingId} className="text-sm font-medium text-foreground">
         Trace
       </h3>
+      {contributions.length > 0 ? (
+        <RecordsTable
+          label="Vector scores before reranking"
+          rows={contributions}
+          rowKey={(row) => `${row.position}:${row.name}`}
+          columns={[
+            { header: "Document", cell: (row) => row.document },
+            { header: "Index", cell: (row) => row.name },
+            { header: "Rank", align: "end", cell: (row) => row.rank },
+            { header: "Raw score", align: "end", cell: (row) => formatScore(row.score) },
+            { header: "Contribution", align: "end", cell: (row) => formatScore(row.contribution) },
+          ]}
+        />
+      ) : null}
       {trace ? (
         <CodeValue value={trace} label="Trace" copyName="trace" />
       ) : (
