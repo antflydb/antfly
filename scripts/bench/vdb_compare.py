@@ -16,20 +16,21 @@
 """Compare three matched VectorDBBench lifecycle receipts offline."""
 
 import argparse
+import itertools
 import json
 import math
 import re
 from pathlib import Path
 
 from vdb_scale import (
-    N,
     POLICY_FLAGS,
+    N,
     arm_args,
     checkpoint_key,
     checkpoint_summary,
     dense_ready,
-    effort_summary,
     device_difference,
+    effort_summary,
     progress_summary,
     restart_rankings,
     serving_counts,
@@ -115,7 +116,7 @@ def indexing_intervals(records, kind):
         return r[kind].get("replay_applied_sequence")
 
     rows = indexed = advancing = skips = intervals = invalid = 0
-    for before, after in zip(records, records[1:]):
+    for before, after in itertools.pairwise(records):
         start, end = before.get("elapsed"), after.get("elapsed")
         a, b = before.get("rows"), after.get("rows")
         x, y = (r[kind].get("total_indexed") for r in (before, after))
@@ -185,6 +186,9 @@ def source_progress(
     """The primary replay target can lead even a fully synced posting WAL."""
     out = {
         "unknown_source_gap": 0,
+        "uncertified_projection_pending": 0,
+        "serving_windows_with_new_rank_one_witness": 0,
+        "uncertified_windows_with_new_rank_one_witness": 0,
         "peak_target_searchable_gap": None,
         "active_unready_samples": 0,
         "probe_errors": 0,
@@ -193,6 +197,7 @@ def source_progress(
     }
     previous = {}
     previous_searchable = None
+    highest_witness = 0
     loading, draining = [], []
     last = None
     with path.open() as stream:
@@ -220,17 +225,37 @@ def source_progress(
                 out["peak_target_searchable_gap"] = max(
                     out["peak_target_searchable_gap"] or 0, gap
                 )
+            if searchable is None and dense.get("dense_vector_projection_pending"):
+                out["uncertified_projection_pending"] += 1
             window = rec["serving_completed"]
-            if (
+            concurrent = (
                 not drain
                 and len(loading) >= 2
                 and loading[-2].get("rows") is not None
                 and rec.get("rows") is not None
                 and rec["rows"] > loading[-2]["rows"]
+                and window["slots"] > window["errors"] + window["skips"]
+            )
+            # A new positive probe proves visibility of one acknowledged ID.
+            # It cannot certify coverage of the intervening sequence range.
+            row = probe.get("row")
+            if (
+                not drain
+                and probe.get("rank") == 1
+                and "vector_error" not in probe
+                and type(row) is int
+                and highest_witness < row <= (rec.get("rows") or 0)
+            ):
+                if concurrent:
+                    out["serving_windows_with_new_rank_one_witness"] += 1
+                    if searchable is None:
+                        out["uncertified_windows_with_new_rank_one_witness"] += 1
+                highest_witness = row
+            if (
+                concurrent
                 and searchable is not None
                 and previous_searchable is not None
                 and searchable > previous_searchable
-                and window["slots"] > window["errors"] + window["skips"]
             ):
                 out["samples_with_serving_and_searchable_progress"] += 1
             previous_searchable = searchable
@@ -315,7 +340,14 @@ def checkpoint_layouts(attempts, *, broad_only=False):
             ):
                 continue
         row = totals.setdefault(
-            kind, dict(count=0, prefix_bytes=0, build_ns=0, wait_ns=0, written_bytes=0)
+            kind,
+            {
+                "count": 0,
+                "prefix_bytes": 0,
+                "build_ns": 0,
+                "wait_ns": 0,
+                "written_bytes": 0,
+            },
         )
         row["count"] += 1
         if broad_only:
@@ -503,7 +535,7 @@ def paired_effort(raw):
         latency = np.array([[a[0], b[0]] for a, b in pairs], dtype=np.float64)
         rank = math.ceil(len(pairs) * 0.95) - 1
 
-        def costs(batch):
+        def costs(batch, rank=rank):
             # Compare the two marginal nearest-rank p95s, not p95 of paired deltas.
             p95 = np.partition(batch, rank, axis=1)[:, rank, :]
             total = batch.sum(axis=1)

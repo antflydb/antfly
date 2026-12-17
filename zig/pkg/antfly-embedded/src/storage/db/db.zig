@@ -50037,21 +50037,25 @@ pub const DB = struct {
                 if (!item.backfill_active and item.replay_target_sequence > 0) item.backfill_progress = 1.0;
             }
             normalizeReplayStatusFromDurableCheckpoint(item);
-            if (item.kind == .dense_vector and
-                self.core.index_manager.vectorBlockProjectionRequiredForDenseIndex(item.name) and
-                !self.core.index_manager.vectorBlockReadyForDenseIndexAtSequence(
-                    item.name,
-                    item.replay_applied_sequence,
-                    dense_vector_active_count,
-                ))
-            {
+            // Refresh both transitions under the apply guard. A cached
+            // pending bit must not outlive a live generation certificate.
+            // Keep existing blockers if the resident index disappeared.
+            if (item.kind == .dense_vector and self.core.denseIndex(item.name) != null) {
+                item.dense_vector_projection_pending =
+                    self.core.index_manager.vectorBlockProjectionRequiredForDenseIndex(item.name) and
+                    !self.core.index_manager.vectorBlockReadyForDenseIndexAtSequence(
+                        item.name,
+                        item.replay_applied_sequence,
+                        dense_vector_active_count,
+                    );
+            }
+            if (item.kind == .dense_vector and item.dense_vector_projection_pending) {
                 // When the native exact-vector projection is enabled it is
                 // part of query readiness, not best-effort maintenance. Apply
                 // this after replay normalization so it cannot be overwritten
                 // by an otherwise-clean durable generation.
                 item.backfill_active = true;
                 item.backfill_progress = @min(item.backfill_progress, 0.999);
-                item.dense_vector_projection_pending = true;
             }
             item.dense_posting_frontier = null;
             for (item.source_replay) |*source| {
@@ -137866,6 +137870,26 @@ test "dense replacement publishes a vector acknowledged after its build snapshot
         defer db.close();
         try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true}" });
         try db.batch(.{ .writes = &.{.{ .key = "seed", .value = "{\"_embeddings\":{\"vec\":[1,0]}}" }}, .sync_level = .full_index });
+        {
+            var cached = try db.runtimeStatusStatsConsistent(a);
+            defer types.freeDBStats(a, cached);
+            const status = for (cached.indexes) |*item| {
+                if (std.mem.eql(u8, item.name, "vec")) break item;
+            } else return error.MissingIndexStatus;
+            // Workers are stopped. Publish the exact-vector base explicitly
+            // and refresh a status captured before the certificate existed.
+            status.dense_vector_projection_pending = true;
+            _ = try db.publishVectorBlockBasesAtStableTip();
+            const fresh = try db.runtimeStatusStatsConsistent(a);
+            defer types.freeDBStats(a, fresh);
+            const ready = for (fresh.indexes) |item| {
+                if (std.mem.eql(u8, item.name, "vec")) break item;
+            } else return error.MissingIndexStatus;
+            try std.testing.expect(!ready.dense_vector_projection_pending);
+            try db.overlayRuntimeStatusConsistent(a, &cached);
+            try std.testing.expect(!status.dense_vector_projection_pending);
+            try std.testing.expectEqual(ready.dense_posting_frontier.?.searchable, status.dense_posting_frontier.?.searchable);
+        }
         var interleave = Interleave{};
         db.shadow_index_repair_hook = .{ .ptr = &interleave, .after_snapshot_build = Interleave.afterSnapshot };
         defer db.shadow_index_repair_hook = null;
