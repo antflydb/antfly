@@ -1313,7 +1313,14 @@ cannot guarantee that a dense page fits or that every cell is correct.
 Set `ANTFLY_API_KEY`, `ANTFLY_URL` (including `/db/v1`), `PDF_TABLE`,
 `INFERENCE_URL`, `SOURCE_CONNECTION` and `INFERENCE_SECRET` for the installation.
 The last two are server references. Keep credentials out of the reader JSON.
-Only the default plan action is offline.
+Only the default plan action is offline. Set `GREPSTEIN_COLLECTIONS` from the
+serving revision and `PDF_TABLE` to the exact PDF table in that list. Confirm
+the API endpoint and source inventory belong to the same deployment. The
+migration requires an explicit table and checks the local collection list
+when supplied. A separate operator shell cannot discover deployed settings
+automatically. Each collection defaults to `document_text` independently.
+The optional `text_index` affects only text searches for that collection.
+Deploy a compatible explorer before adding the field to its configuration.
 
 ```bash
 migrate_pdf() {
@@ -1323,8 +1330,13 @@ migrate_pdf() {
 migrate_pdf v2 plan
 # Initially bind the alias to the existing queryable index.
 migrate_pdf v1 restore --idempotency-key initial-v1
-export GREPSTEIN_TEXT_INDEX=document_search
-# Restart the explorer with this setting before staging.
+# In the existing collection list, update only the selected PDF binding.
+export GREPSTEIN_COLLECTIONS="$(jq -ce --arg table "$PDF_TABLE" '
+  if any(.[]; .profile == "pdf" and .table == $table)
+  then map(if .table == $table then .text_index = "document_search" else . end)
+  else error("missing PDF binding") end' <<< "$GREPSTEIN_COLLECTIONS")"
+# Deploy this collection list to the compatible explorer and verify both
+# PDF and audio searches before continuing. An export only affects this shell.
 migrate_pdf v2 stage --reader-config migration-reader.example.json \
   --inference-url "$INFERENCE_URL" --inference-secret "$INFERENCE_SECRET" \
   --source-connection "$SOURCE_CONNECTION" \
@@ -1364,7 +1376,7 @@ migrate_pdf v2 promote --expected-index document_text --idempotency-key promote-
 
 The explorer's text alias and unit requests using `index_alias: document_search`
 follow the switch. Update pinned grep bindings separately. Graph reconciliation
-with `./grepstein graph --pipeline v2` rewrites shared graph rows and belongs
+with `./grepstein graph --pipeline v2 --table "$PDF_TABLE" --url "$ANTFLY_URL"` rewrites shared graph rows and belongs
 in a separate maintenance window after qualification. Vector indexes keep their
 own bindings. Keep the original indexes for rollback. To restore a queryable
 v1 even with known incomplete pages, run the following conditional switch and
