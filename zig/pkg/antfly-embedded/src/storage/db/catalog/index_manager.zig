@@ -2166,6 +2166,14 @@ pub const IndexManager = struct {
             }
         };
 
+        fn coalesces(pin: *const PendingCut, binding: TextCut.Binding, revision: u64, applied: u64) bool {
+            // Registry replacement advances the namespace even when a
+            // schema version and the physical text writer are reused.
+            if (pin.binding.schema > binding.schema) return true;
+            return std.meta.eql(pin.binding, binding) and pin.revision > applied and
+                revision -| pin.revision <= max_text_cut_lag;
+        }
+
         pub threadlocal var test_before_enqueue: ?struct { ptr: *anyopaque, run: *const fn (*anyopaque) anyerror!void } = null;
         // Readers coalesce on the first outstanding primary pin. Replacing
         // it on every read would move the goal faster than replay can run.
@@ -2173,7 +2181,7 @@ pub const IndexManager = struct {
             const epoch = blk: {
                 while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
                 defer self.cut_mutex.unlock();
-                if (self.pending_cut) |existing| if (existing.revision > applied and revision -| existing.revision <= max_text_cut_lag) return;
+                if (self.pending_cut) |existing| if (coalesces(existing, binding, revision, applied)) return;
                 break :blk self.replay_read_epoch;
             };
             const pin = a.create(PendingCut) catch return;
@@ -2200,18 +2208,26 @@ pub const IndexManager = struct {
             if (builtin.is_test) if (test_before_enqueue) |hook| hook.run(hook.ptr) catch @panic("could not advance replay fixture");
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             const old = self.pending_cut;
-            const install = self.replay_read_epoch == epoch and
-                (old == null or old.?.revision <= applied or revision -| old.?.revision > max_text_cut_lag);
+            // A foreground reader can publish while beginReadTxn runs.
+            // No replay callback will complete a reservation for that cut.
+            const covered = if (self.cut) |cut| cut.revision >= revision and std.meta.eql(cut.binding, binding) else false;
+            const install = !covered and self.replay_read_epoch == epoch and
+                (old == null or !coalesces(old.?, binding, revision, applied));
             if (install) self.pending_cut = pin;
             self.cut_mutex.unlock();
             if (!install) pin.release() else if (old) |prev| prev.release();
         }
 
-        fn retainPendingForReplay(self: *TextIndex, sequence: u64) ?*PendingCut {
+        fn retainPendingForReplay(self: *TextIndex, sequence: u64, binding: ?TextCut.Binding, retired: *?*PendingCut) ?*PendingCut {
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             defer self.cut_mutex.unlock();
             self.replay_read_epoch +%= 1;
             const pin = self.pending_cut orelse return null;
+            if (binding == null or !std.meta.eql(pin.binding, binding.?)) {
+                retired.* = pin;
+                self.pending_cut = null;
+                return null;
+            }
             if (pin.revision < sequence) return null;
             _ = pin.refs.fetchAdd(1, .monotonic);
             return pin;
@@ -2289,16 +2305,24 @@ pub const IndexManager = struct {
             candidate.* = .{ .alloc = a, .primary = fork, .snapshot = snapshot.retain(), .revision = revision, .identity = identity, .binding = binding };
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             const old = self.cut;
-            const install = old == null or old.?.revision < revision or !std.meta.eql(old.?.binding, binding);
+            // A delayed callback must not evict a newer namespace or
+            // consume its reservation. Detach only our own binding under
+            // the same lock as publication. Retire native pins outside it.
+            const install = old == null or (old.?.binding.schema <= binding.schema and
+                (old.?.revision < revision or !std.meta.eql(old.?.binding, binding)));
             if (install) self.cut = candidate;
+            const handoff = if (self.pending_cut) |pin|
+                (if (pin.revision <= revision and std.meta.eql(pin.binding, binding)) pin else null)
+            else
+                null;
+            if (handoff != null) self.pending_cut = null;
             self.cut_mutex.unlock();
-            if (self.takePendingThrough(revision)) |pending| {
+            if (handoff) |pending| {
                 // A foreground capture may publish before the replay
                 // callback. It owns the same handoff obligation, but a
                 // newer or rebuilt projection cannot fulfill this pin.
                 defer pending.release();
-                if (pending.revision == revision and pending.identity == identity and
-                    std.meta.eql(pending.binding, binding)) pending.complete(snapshot);
+                if (pending.revision == revision and pending.identity == identity) pending.complete(snapshot);
             }
             if (!install) candidate.release() else if (old) |cut| cut.release();
         }
@@ -6881,11 +6905,25 @@ pub const IndexManager = struct {
         // a group commit can advance this fallback beyond a candidate
         // opened earlier but still waiting to enter the pending slot.
         var current = try store.beginReadTxn();
+        var retired: ?*TextIndex.PendingCut = null;
+        defer if (retired) |old| old.release();
         const pin = blk: {
             self.catalog_mutex.lockShared();
             defer self.catalog_mutex.unlockShared();
             const entry = self.textIndexEntry(name) orelse return current;
-            break :blk entry.retainPendingForReplay(sequence) orelse return current;
+            // Validate before feeding replay. A publication-time check alone
+            // cannot undo postings collected from a retired primary.
+            const locked = entry.analysis_mutex.tryLockShared();
+            defer if (locked) entry.unlockAnalysisShared();
+            const binding: ?TextCut.Binding = if (locked and self.schema_registry != null and
+                self.primary_store == store) .{
+                .root = self.lsm_root_generation,
+                .schema = self.schema_registry.?.namespace_generation.load(.acquire),
+                .version = self.activeSchemaVersion(),
+                .projection = entry.projection_revision,
+                .instance = entry.instance_id,
+            } else null;
+            break :blk entry.retainPendingForReplay(sequence, binding, &retired) orelse return current;
         };
         defer pin.release();
         current.abort();

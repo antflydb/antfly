@@ -2604,6 +2604,7 @@ pub const SearchRequest = struct {
     read_mode: ?ReadMode = null,
     minimum_revision: ?u64 = null,
     minimum_revision_token: ?[]const u8 = null,
+    minimum_revision_domain: ?[16]u8 = null,
     minimum_shard_revisions: []const ShardMinimum = &.{},
     response_live_read: bool = false,
     /// A peer with the v0.3.0 strict query decoder requires the original reply shape.
@@ -2844,6 +2845,7 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "read_mode",
     "minimum_revision",
     "minimum_revision_token",
+    "minimum_revision_domain",
     "minimum_shard_revisions",
     "omit_resolved_indexes",
     "prepared_read_table_id",
@@ -3993,6 +3995,7 @@ pub const ShardIdentityReadGeneration = struct {
 pub const SearchResult = struct {
     // Assigned only by the storage owner. Never decoded from request JSON.
     read_revision: ?u64 = null,
+    read_domain: ?[16]u8 = null,
     target_revision: ?u64 = null,
     read_projection: ?[]u8 = null,
     /// Owned complete-domain buckets produced before the statement releases

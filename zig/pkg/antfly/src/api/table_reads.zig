@@ -3721,13 +3721,18 @@ pub const ProvisionedTableReadSource = struct {
             return error.CatalogGenerationChanged;
         // Validate the complete cover before admission. The route also
         // rejects duplicate group IDs before acquiring any owner fences.
+        var floors: []u64 = &.{};
+        defer a.free(floors);
+        defer prepared.statement_minimums = &.{};
         if (minimum.len != 0) {
             if (minimum.len != prepared.group_ids.len or minimum[0].table_id != prepared.table_id) return error.InvalidQueryRequest;
             const domain = @import("search_cohort.zig").revisionDomain(prepared.metadata_group_id, prepared.metadata_incarnation, prepared.table_id, prepared.topology_epoch);
             for (minimum) |floor| {
                 if (!std.meta.eql(floor.revision_domain, domain) or floor.table_id != prepared.table_id) return error.InvalidQueryRequest;
             }
-            for (prepared.group_ids) |id| _ = try db_mod.types.ShardMinimum.lookup(minimum, id);
+            floors = try a.alloc(u64, minimum.len);
+            for (prepared.group_ids, floors) |id, *floor| floor.* = try db_mod.types.ShardMinimum.lookup(minimum, id);
+            prepared.statement_minimums = floors;
         }
         // Alignment borrows the same bounded admission interval as retries.
         // Keep all attempts inside the physical owner and route lifetimes.
@@ -3752,7 +3757,7 @@ pub const ProvisionedTableReadSource = struct {
             if (platform_time.monotonicNs() >= deadline) return admission_error;
             var candidate = (if (local) self.acquireLocalRankedCohort(a, table, prepared, req) else self.acquireOwnerRankedCohort(a, table, prepared, req, consistency)) catch |err| {
                 if (err == error.CatalogRoutingSnapshotTimeout) return error.Timeout;
-                if (err != error.Backpressured and err != error.IndexRebuilding) return err;
+                if (err != error.Backpressured and err != error.IndexRebuilding and err != error.StatementFloorPending) return err;
                 // Failed capture has unwound every owner. Drop structural
                 // admission before waiting so the next attempt can align
                 // replay and revalidate the pinned topology independently.
@@ -3761,7 +3766,7 @@ pub const ProvisionedTableReadSource = struct {
                 const remaining = deadline -| platform_time.monotonicNs();
                 // Backpressure describes one unsuccessful try-lock. Only
                 // the elapsed admission timeout is a terminal result.
-                const exhausted = if (err == error.Backpressured) error.Timeout else err;
+                const exhausted = if (err == error.IndexRebuilding) err else error.Timeout;
                 admission_error = exhausted;
                 if (remaining == 0) {
                     std.log.warn("statement admission expired err={s} busy_captures={d} projection_retries={d}", .{ @errorName(err), busy_captures, projection_retries });
@@ -3790,29 +3795,6 @@ pub const ProvisionedTableReadSource = struct {
                 return error.Timeout;
             }
             admission_error = error.Timeout;
-            // A valid cut may still be too early for read-your-writes.
-            // Release the entire cohort before sleeping, then retry under
-            // the original budget. Never combine proofs across attempts.
-            if (minimum.len != 0) {
-                var satisfied = true;
-                for (cohort.readers) |entry| {
-                    const floor = db_mod.types.ShardMinimum.lookup(minimum, entry.proof.group_id) catch |err| {
-                        candidate.deinit();
-                        return err;
-                    };
-                    if (entry.proof.read_revision < floor) satisfied = false;
-                }
-                if (!satisfied) {
-                    candidate.deinit();
-                    prepared.releaseActivity();
-                    try checkQueryDeadline(req);
-                    if (now >= deadline) return error.Timeout;
-                    budget.sleepNs(@min(delay, deadline - now)) catch |err|
-                        return if (err == error.CatalogRoutingSnapshotTimeout) error.Timeout else err;
-                    delay = @min(delay * 2, 25 * std.time.ns_per_ms);
-                    continue;
-                }
-            }
             // Once capture has contended, keep the admitted exact cut.
             // Giving it up to prefer a projection can starve a valid scan.
             if (busy_captures != 0 or now >= prefer_until or projection_retries >= 8 or !cohort.projectionPending()) return candidate;
@@ -3869,7 +3851,7 @@ pub const ProvisionedTableReadSource = struct {
             }
             participant.* = state.participant();
         }
-        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation });
+        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .minimums = prepared.statement_minimums, .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation });
     }
 
     fn acquireLocalRankedCohort(
@@ -3930,6 +3912,7 @@ pub const ProvisionedTableReadSource = struct {
         }
         var pins = try sc.acquireRouted(db_mod.DB.RankedStatement, alloc, participants, prepared.group_ids, .{
             .replay_budget = if (prepared.activity == null) prepared.replay_budget else null,
+            .minimums = prepared.statement_minimums,
             .frontier = prepared.ranked_frontier,
             .metadata_group_id = prepared.metadata_group_id,
             .metadata_incarnation = prepared.metadata_incarnation,
@@ -3957,6 +3940,7 @@ pub const ProvisionedTableReadSource = struct {
 
     const PreparedSpanRead = struct {
         statement_admission_ns: ?u64 = null,
+        statement_minimums: []const u64 = &.{},
         replay_budget: ?table_catalog.RoutingBudget = null,
         full_ranked_span: bool = false,
         ranked_frontier: ?*@import("search_cohort.zig").Frontier = null,

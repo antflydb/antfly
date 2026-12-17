@@ -3720,6 +3720,7 @@ test "api query contract published consistency is independent of freshness" {
     var result: db_mod.types.SearchResult = .{ .alloc = a, .hits = &.{}, .total_hits = 0 };
     try std.testing.expectError(error.UnsupportedQueryRequest, encodeQueryResponses(a, "docs", worker.req, .{}, result));
     try std.testing.expect(try observedRead(a, .{}, result) == null);
+    result.read_domain = @as([16]u8, @splat(6));
     result.read_revision = 103;
     result.target_revision = 105;
     const implicit = (try observedRead(a, .{}, result)).?;
@@ -3730,6 +3731,20 @@ test "api query contract published consistency is independent of freshness" {
     var body = try std.json.parseFromSlice(std.json.Value, a, response.json, .{});
     defer body.deinit();
     const entry = body.value.object.get("responses").?.array.items[0].object;
+    const token = entry.get("revision_token").?.string;
+    try std.testing.expect(std.mem.startsWith(u8, token, "rev2_"));
+    const resume_body = try std.json.Stringify.valueAlloc(a, .{ .consistency = .{ .mode = "at_least", .minimum_revision_token = token } }, .{});
+    defer a.free(resume_body);
+    var next = try parsePublicQueryRequest(a, null, "docs", resume_body);
+    defer next.deinit(a);
+    try std.testing.expectEqual(result.read_domain, next.req.minimum_revision_domain);
+    try std.testing.expectEqual(result.read_revision, next.req.minimum_revision);
+    try std.testing.expect(try observedRead(a, next.req, result) != null);
+    result.read_revision = 104;
+    result.read_domain = @as([16]u8, @splat(7));
+    try std.testing.expectError(error.InvalidQueryRequest, observedRead(a, next.req, result));
+    result.read_domain = null;
+    try std.testing.expectError(error.InvalidQueryRequest, observedRead(a, next.req, result));
     try std.testing.expectEqual(@as(i64, 103), entry.get("consistency").?.object.get("read_revision").?.integer);
     try std.testing.expect(!entry.get("freshness").?.object.get("caught_up").?.bool);
     for ([_][]const u8{ "at_least", "snapshot", "unknown" }) |mode| {
@@ -5049,7 +5064,7 @@ const Revision = struct {
         if (reads.len > max_groups or (reads.len != 0 and table_id == 0)) return null;
         const prefix = if (domain != null) scoped else legacy;
         const header: usize = if (domain != null) 32 else 16;
-        if (domain != null and reads.len == 0) return error.InvalidQueryRequest;
+        if (reads.len == 0 and table_id != 0) return error.InvalidQueryRequest;
         const bytes = try a.alloc(u8, header + @max(1, reads.len) * 16 + 16);
         if (domain) |id| @memcpy(bytes[16..32], &id);
         defer a.free(bytes);
@@ -5058,8 +5073,9 @@ const Revision = struct {
         @memcpy(bytes[0..8], digest[0..8]);
         std.mem.writeInt(u64, bytes[8..16], table_id, .big);
         if (reads.len == 0) {
-            @memset(bytes[16..24], 0);
-            std.mem.writeInt(u64, bytes[24..32], scalar.?, .big);
+            const pair = bytes[header..];
+            @memset(pair[0..8], 0);
+            std.mem.writeInt(u64, pair[8..16], scalar.?, .big);
         }
         for (reads, 0..) |read, i| {
             const pair = bytes[header + i * 16 ..];
@@ -5102,9 +5118,10 @@ const Revision = struct {
             if (!std.mem.eql(u8, bytes[0..8], digest[0..8])) return error.InvalidQueryRequest;
         }
         const table_id = std.mem.readInt(u64, bytes[8..16], .big);
-        if (size == 48 and std.mem.readInt(u64, bytes[16..24], .big) == 0) {
+        if (size == header + 32 and std.mem.readInt(u64, bytes[header..][0..8], .big) == 0) {
             if (table_id != 0) return error.InvalidQueryRequest;
-            req.minimum_revision = std.mem.readInt(u64, bytes[24..32], .big);
+            req.minimum_revision_domain = if (bound_token) bytes[16..32].* else null;
+            req.minimum_revision = std.mem.readInt(u64, bytes[header..][8..16], .big);
             return;
         }
         const Minimum = db_mod.types.ShardMinimum;
@@ -5165,6 +5182,8 @@ fn observedRead(a: std.mem.Allocator, req: db_mod.types.SearchRequest, result: d
     if (mode == .snapshot) return null;
     const revision = result.read_revision orelse return error.UnsupportedQueryRequest;
     if (revision > (result.target_revision orelse return error.UnsupportedQueryRequest)) return error.InvalidQueryRequest;
+    if (req.minimum_revision_token != null and
+        (result.read_domain == null or !std.meta.eql(req.minimum_revision_domain, result.read_domain))) return error.InvalidQueryRequest;
     if (revision < (req.minimum_revision orelse 0)) return error.IndexRebuilding;
     const config = if (result.read_projection) |raw| try takeOpenApiObjectMap(a, try ant_json.parseFromSliceLeaky(std.json.Value, a, raw, .{})) else null;
     return .{ .mode = @tagName(mode), .read_revision = revision, .index = if (req.full_text_queries.len == 1) req.full_text_queries[0].index_name else req.index_name, .config = config };
@@ -5269,7 +5288,12 @@ pub fn encodeValidatedQueryResponses(
             .table = req.response_table_name orelse table_name,
             .remote_snapshot = meta.remote_snapshot orelse if (req.native_query_cut != null) req.remote_snapshot else null,
             .live_read = if (req.response_live_read) true else null,
-            .revision_token = try Revision.encode(arena, table_name, meta.revision_table_id, meta.revision_domain, result.read_revision, meta.shard_reads),
+            .revision_token = if (meta.shard_reads.len != 0)
+                try Revision.encode(arena, table_name, meta.revision_table_id, meta.revision_domain, null, meta.shard_reads)
+            else if (result.read_domain) |domain|
+                try Revision.encode(arena, table_name, 0, domain, result.read_revision, &.{})
+            else
+                null,
             .shard_reads = try observedShardReads(arena, req, meta, result),
             .consistency = if (meta.shard_reads.len == 0) try observedRead(arena, req, result) else null,
             .freshness = if (result.read_revision) |rev| .{ .target_revision = result.target_revision orelse return error.UnsupportedQueryRequest, .caught_up = rev == result.target_revision.? } else null,

@@ -6369,7 +6369,11 @@ pub const DB = struct {
         const pin = entry.takePendingThrough(revision) orelse return .done;
         defer pin.release();
         // Never combine a skipped primary boundary with later postings.
+        const registry = manager.schema_registry orelse return .done;
         if (pin.revision != revision or entry.backfill_active.load(.acquire) != 0 or
+            ctx.publication_root_generation != pin.binding.root or
+            registry.namespace_generation.load(.acquire) != pin.binding.schema or
+            manager.activeSchemaVersion() != pin.binding.version or
             entry.projection_revision != pin.binding.projection or entry.instance_id != pin.binding.instance or
             manager.textCutPressure()) return .done;
         const view = entry.persistent.writer.acquireStatementSnapshot() catch return .done;
@@ -26835,6 +26839,30 @@ pub const DB = struct {
     pub fn getRange(self: *DB) types.ByteRange {
         if (comptime storage_engine.enabled) return storage_engine.call("getRange", .{self}) catch @panic("incompatible storage owner");
         return self.core.byteRange();
+    }
+
+    // Local sequences can repeat after replacement. A token from another
+    // physical history is never a reason to wait for sequence catch-up.
+    fn statementDomain(self: *const DB) ?[16]u8 {
+        const root = self.durableRootIncarnation() catch return null;
+        var input: [16]u8 = undefined;
+        std.mem.writeInt(u128, &input, root, .big);
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/local-statement-root/v1");
+        hash.update(&input);
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        return digest[0..16].*;
+    }
+
+    fn validateStatementDomain(self: *const DB, req: types.SearchRequest) !void {
+        if (req.minimum_revision_token == null or req.minimum_revision == null) return;
+        if (req.minimum_revision_domain == null or !std.meta.eql(req.minimum_revision_domain, self.statementDomain()))
+            return error.InvalidQueryRequest;
+    }
+
+    fn stampStatementDomain(self: *const DB, result: *types.SearchResult) void {
+        if (result.read_revision != null) result.read_domain = self.statementDomain();
     }
 
     pub fn durableRootIncarnation(self: *const DB) !u128 {
@@ -55099,9 +55127,11 @@ pub const DB = struct {
         if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
         var row_policy_lease = try self.local_execution.row_policy_gate.enterUnsupportedSearch();
         defer row_policy_lease.release();
+        try self.validateStatementDomain(req);
         var page = try self.executeAdmittedDenseProfile(alloc, req, accounting);
         errdefer page.result.deinit();
         try row_policy_lease.checkCurrent();
+        self.stampStatementDomain(&page.result);
         return page;
     }
 
@@ -55205,6 +55235,7 @@ pub const DB = struct {
     }
 
     fn queryLeaseSearchAttempt(self: *DB, alloc: Allocator, req: types.SearchRequest, allow_handoff: bool, accounting: *QueryRecoveryAccounting) !SearchWithDenseProfileResult {
+        try self.validateStatementDomain(req);
         var external_work = DenseExternalWork.init(self, .apply_shared, accounting);
         if (allow_handoff) external_work.activate();
         defer if (allow_handoff) external_work.deinit();
@@ -55223,8 +55254,9 @@ pub const DB = struct {
         };
         const locked: Locked = .{ .db = db, .profile = if (req.profile) &profile else null };
         // An aggregation rerun may be answered from typed doc-value columns.
-        const result = (try db.searchWithAggregationDocValues(alloc, identity_prefix.req, locked)) orelse
+        var result = (try db.searchWithAggregationDocValues(alloc, identity_prefix.req, locked)) orelse
             try locked.run(alloc, identity_prefix.req);
+        self.stampStatementDomain(&result);
         return .{
             .request = snapshot_req,
             .result = result,
@@ -55339,9 +55371,11 @@ pub const DB = struct {
         // The visibility lease spans every executor, including legacy
         // fallback and vector paths. A policy change during scoring must
         // discard the owned page before exposing it to an API adapter.
+        try self.validateStatementDomain(req);
         var page = try self.executeAdmittedSearch(alloc, req, exec_ctx, accounting, statement_only);
         errdefer page.result.deinit();
         try row_policy_lease.checkCurrent();
+        self.stampStatementDomain(&page.result);
         return page;
     }
 
@@ -59985,9 +60019,11 @@ pub const DB = struct {
     ) !ProfiledDenseSearchWithCapturedRequestResult {
         var row_policy_lease = try self.local_execution.row_policy_gate.enterUnsupportedSearch();
         defer row_policy_lease.release();
+        try self.validateStatementDomain(req);
         var page = try self.executeAdmittedDenseRequest(alloc, req, dense, accounting);
         errdefer page.profiled.result.deinit();
         try row_policy_lease.checkCurrent();
+        self.stampStatementDomain(&page.profiled.result);
         return page;
     }
 
@@ -60938,6 +60974,16 @@ pub const DB = struct {
         target: u64,
         request: types.SearchRequest,
 
+        // Admission is the only phase that can advance to a reserved
+        // primary. Once execution starts, hold only the selected readers.
+        fn discardReservations(self: *@This()) void {
+            if (self.reservation) |pin| {
+                self.reservation = null;
+                pin.release();
+            }
+            for (self.peers) |*peer| peer.discardReservations();
+        }
+
         fn release(self: *@This()) void {
             if (self.reservation) |pin| pin.release();
             for (self.peers) |*peer| peer.release();
@@ -61576,6 +61622,7 @@ pub const DB = struct {
         scope: ?doc_set.ResolvedDocFilter = null,
 
         pub fn temporalReduce(statement: *@This(), a: Allocator, shards: ?[]const u8) ![]u8 {
+            statement.reader.discardReservations();
             try statement.validateCurrent();
             const projection = statement.temporal orelse {
                 if (statement.constraints.len == 0 or shards != null) return error.UnsupportedQueryRequest;
@@ -62014,6 +62061,7 @@ pub const DB = struct {
         }
 
         pub fn componentStats(statement: *@This(), a: Allocator, i: usize) !@FieldType(types.SearchRequest, "distributed_text_stats") {
+            statement.reader.discardReservations();
             try statement.validateCurrent();
             const reader = try statement.componentReader(i);
             var req = try statement.scopedRequest(false);
@@ -62028,6 +62076,7 @@ pub const DB = struct {
         }
 
         pub fn search(statement: *@This(), a: Allocator, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats")) !SearchWithCapturedRequestResult {
+            statement.reader.discardReservations();
             try db_query_search.checkSearchRequestDeadline(statement.reader.request);
             const db = statement.reader.db;
             try db.enforcePortableRuntimeGate();
@@ -62040,6 +62089,7 @@ pub const DB = struct {
         /// retains these pins through the merge and returns each winner to
         /// the reader that selected its ordinal.
         pub fn searchShard(statement: *@This(), a: Allocator, per_list: ListStats) !SearchWithCapturedRequestResult {
+            statement.reader.discardReservations();
             const reader = &statement.reader;
             if (statement.vector_only) {
                 if (per_list.len != 0) return error.InvalidQueryRequest;
@@ -62157,6 +62207,7 @@ pub const DB = struct {
         }
 
         pub fn searchComponents(statement: *@This(), a: Allocator, per_list: ListStats) !SearchWithCapturedRequestResult {
+            statement.reader.discardReservations();
             if (per_list.len != statement.reader.peers.len + 1) return error.CatalogGenerationChanged;
             if (per_list.len == 1) return statement.search(a, per_list[0]);
             try db_query_search.checkSearchRequestDeadline(statement.reader.request);
@@ -62439,6 +62490,8 @@ pub const DB = struct {
         var shape = req;
         shape.read_mode = .published;
         shape.minimum_revision = null;
+        shape.minimum_revision_token = null;
+        shape.minimum_revision_domain = null;
         // The text gate above has validated the primary query. Check only
         // the remaining options against the shared snapshot allowlist.
         if (direct != null) shape.query = .{ .match_all = {} };
@@ -62631,6 +62684,7 @@ pub const DB = struct {
         if (fence) |held_fence| try self.bindStatementFence(&reader, held_fence);
         self.core.unlockApplyShared();
         held = false;
+        if (fence == null) reader.discardReservations();
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.captured = platform_time.monotonicNs();
         };
@@ -63383,6 +63437,8 @@ pub const DB = struct {
         if (req.read_mode == .at_least and req.minimum_revision != null) {
             shape.read_mode = .published;
             shape.minimum_revision = null;
+            shape.minimum_revision_token = null;
+            shape.minimum_revision_domain = null;
         }
         const reducing = req.aggregations_json.len != 0;
         const multiple = req.dense_queries.len > 1;
@@ -63477,8 +63533,11 @@ pub const DB = struct {
                 {
                     cut.release(entry);
                     pair = null;
-                } else if (primary.revision == target and primary.identity == snapshot_req.identity_read_generation)
+                } else if (entry.index.supportsNamespaceRead() and primary.revision == target and primary.identity == snapshot_req.identity_read_generation)
                     break :capture try cut.forkDense(entry);
+                // Block generations and their primary mappings can change
+                // without advancing the document sequence. Prefer the current
+                // physical pair when available, retaining the old pair for lag.
             }
             if (try if (entry.index.supportsNamespaceRead()) catalog.captureNamespaceDense(entry, target) else catalog.captureDenseReadSnapshotWithPrimary(entry, target, pin_primary)) |fresh| {
                 var view = fresh;
@@ -139185,6 +139244,106 @@ test "db removing one repair pin preserves pressure gate for another index" {
     try std.testing.expect(!db.async_context.index_repair_replay_pinned.load(.acquire));
 }
 
+test "published text query pins isolate reservations across a schema namespace replacement" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("replay-schema-replacement");
+    defer tmp.cleanup();
+    var database = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer database.close();
+    try database.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try database.batch(.{ .writes = &.{.{ .key = "a", .value = "{}" }}, .sync_level = .full_index });
+    try std.testing.expect(try database.executor.pauseWorker("text"));
+    defer database.executor.resumeWorker("text");
+    const entry = database.core.textIndexEntry("text").?;
+    const revision = database.core.nextDerivedSequence();
+    const registry = database.core.schema_registry;
+    const manager = database.core.index_manager;
+    const previous = index_manager_mod.IndexManager.TextCut.Binding{
+        .root = database.core.root_generation,
+        .schema = database.core.schemaNamespaceGeneration(),
+        .version = manager.activeSchemaVersion(),
+        .projection = entry.projection_revision,
+        .instance = entry.instance_id,
+    };
+    // Start with an empty slot even if the initial write auto-published.
+    entry.retireCutBefore(null);
+    const Foreground = struct {
+        db: *DB,
+        binding: index_manager_mod.IndexManager.TextCut.Binding,
+        fn run(ptr: *anyopaque) !void {
+            const hook: *@This() = @ptrCast(@alignCast(ptr));
+            const text = hook.db.core.textIndexEntry("text").?;
+            var txn = try hook.db.core.store.beginReadTxn();
+            defer txn.abort();
+            const snap = try text.persistent.writer.acquireStatementSnapshot();
+            defer snap.release();
+            const seq = hook.db.core.nextDerivedSequence();
+            text.publishCut(std.testing.allocator, &txn, snap, seq, seq, hook.binding);
+        }
+    };
+    {
+        const Entry = index_manager_mod.IndexManager.TextIndex;
+        var foreground: Foreground = .{ .db = &database, .binding = previous };
+        Entry.test_before_enqueue = .{ .ptr = &foreground, .run = Foreground.run };
+        defer Entry.test_before_enqueue = null;
+        entry.requestCut(a, database.core.store, previous, revision, revision, 0);
+        try std.testing.expectEqual(@as(?u64, null), entry.pendingRevision());
+        const won = entry.acquireCut() orelse return error.MissingForegroundCut;
+        defer won.release();
+        try std.testing.expectEqual(revision, won.revision);
+    }
+    entry.retireCutBefore(null);
+    entry.requestCut(a, database.core.store, previous, revision, revision, 0);
+    const stale = entry.reservePending(revision, previous) orelse return error.MissingOldReservation;
+    defer stale.release();
+    var replacement = try registry.prepareReplaceAll(null);
+    defer replacement.deinit();
+    registry.replaceAllPrepared(&replacement);
+    var current = previous;
+    current.schema = database.core.schemaNamespaceGeneration();
+    current.version = manager.activeSchemaVersion();
+    try std.testing.expect(current.schema != previous.schema);
+
+    // Completion for the old primary must not wake the old reservation.
+    try std.testing.expect(DB.refreshTextCut(database.async_context, "text", revision) == .done);
+    try std.testing.expect(stale.ready.load(.acquire) == null);
+
+    // Race two requests at exactly the same replay sequence. The first
+    // belongs to the retired namespace. A late publisher must not consume
+    // the current pin or displace its publication, in either order.
+    entry.requestCut(a, database.core.store, previous, revision, revision, 0);
+    entry.requestCut(a, database.core.store, current, revision, revision, 0);
+    const valid = entry.reservePending(revision, current) orelse return error.MissingNewReservation;
+    defer valid.release();
+    const snapshot = try entry.persistent.writer.acquireStatementSnapshot();
+    defer snapshot.release();
+    entry.publishCut(a, &stale.primary, snapshot, revision, revision, previous);
+    try std.testing.expectEqual(@as(?u64, revision), entry.pendingRevision());
+    try std.testing.expect(DB.refreshTextCut(database.async_context, "text", revision) == .done);
+    try std.testing.expect(valid.ready.load(.acquire) != null);
+    entry.publishCut(a, &stale.primary, snapshot, revision, revision, previous);
+    const published = entry.acquireCut() orelse return error.MissingReplayCut;
+    defer published.release();
+    try std.testing.expectEqualDeep(current, published.binding);
+
+    // Replay may still be collecting old journal keys after replacement.
+    // Compare the actual transaction selected for collection on either side.
+    try database.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"state\":1}" }}, .sync_level = .write });
+    const next = database.core.nextDerivedSequence();
+    entry.requestCut(a, database.core.store, current, next, next, revision);
+    try database.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"state\":2}" }}, .sync_level = .write });
+    var before = try manager.beginTextReplayRead(database.core.store, "text", next);
+    defer before.abort();
+    try std.testing.expectEqual(next, try database.core.store.lastReplaySequenceFromTxn(&before, 0));
+    var second = try registry.prepareReplaceAll(null);
+    defer second.deinit();
+    registry.replaceAllPrepared(&second);
+    var after = try manager.beginTextReplayRead(database.core.store, "text", next);
+    defer after.abort();
+    try std.testing.expectEqual(next + 1, try database.core.store.lastReplaySequenceFromTxn(&after, 0));
+    try std.testing.expectEqual(@as(?u64, null), entry.pendingRevision());
+}
+
 test "published text query pins reject a primary overtaken by replay before enqueue" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("replay-overtook-reader");
@@ -139499,6 +139658,45 @@ test "published text query pins one document generation under continuous replay"
                 }
             }
         }
+    }
+}
+
+test "published text query pins bind scalar minimums to a durable root across reopen" {
+    const a = std.testing.allocator;
+    var first = try TestDirectory.init("statement-origin");
+    defer first.cleanup();
+    var second = try TestDirectory.init("statement-successor");
+    defer second.cleanup();
+    var req: types.SearchRequest = .{
+        .index_name = "text",
+        .full_text = .{ .match = .{ .field = "state", .text = "selected" } },
+        .include_stored = false,
+        .limit = 1,
+        .read_mode = .published,
+    };
+    for (0..3) |i| {
+        var owner = try DB.open(a, if (i == 2) second.path() else first.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+        defer owner.close();
+        if (i != 1) {
+            try owner.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+            try owner.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"state\":\"selected\"}" }}, .sync_level = .full_index });
+        }
+        if (i == 2) {
+            try owner.batch(.{ .writes = &.{.{ .key = "b", .value = "{}" }}, .sync_level = .full_index });
+            try std.testing.expect(owner.core.nextDerivedSequence() > req.minimum_revision.?);
+            try std.testing.expectError(error.InvalidQueryRequest, owner.search(a, req));
+            req.minimum_revision_domain = null;
+            try std.testing.expectError(error.InvalidQueryRequest, owner.search(a, req));
+            continue;
+        }
+        var page = try owner.search(a, req);
+        defer page.deinit();
+        try std.testing.expect(page.read_domain != null and page.read_revision != null);
+        if (i == 1) try std.testing.expectEqual(req.minimum_revision_domain, page.read_domain);
+        req.minimum_revision_domain = page.read_domain;
+        req.minimum_revision = page.read_revision;
+        req.minimum_revision_token = "decoded";
+        req.read_mode = .at_least;
     }
 }
 
@@ -140023,6 +140221,25 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
         var old = try db.search(a, page);
         defer old.deinit();
         try check.run(old, 1, 2, if (vector) 23 else 12);
+        if (!vector) {
+            var local = try db.captureRankedStatement(a, req, null);
+            defer local.deinit();
+            try std.testing.expect(local.reader.reservation == null);
+            for (local.reader.peers) |peer| try std.testing.expect(peer.reservation == null);
+            var selected = blk: {
+                var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+                defer fence.release();
+                break :blk try db.captureRankedStatementAtFence(a, req, &fence);
+            };
+            defer selected.deinit();
+            try std.testing.expect(selected.canAlign());
+            const stats = try selected.componentStats(a, 0);
+            defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+            try std.testing.expect(selected.reader.reservation == null);
+            for (selected.reader.peers) |peer| try std.testing.expect(peer.reservation == null);
+            try std.testing.expect(!try selected.alignReserved());
+            try std.testing.expectEqual(@as(u64, 1), selected.revision());
+        }
 
         // The foreground is the union of both lists. The background is
         // the authorized primary population, counted only once.

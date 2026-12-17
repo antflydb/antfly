@@ -60,6 +60,27 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
 
 ## Verification ledger for #2172
 
+### December 17, admission and delivery
+
+- [x] Both lines passed all 50 storage cases with zero reported leaks.
+  An unpublished target races foreground publication and registry
+  replacement. Check replay's selected afterimage before indexing and
+  refuse callbacks for retired bindings. An old admitted text cohort
+  drops unused primary reservations before scoring. Block-backed dense
+  reads prefer the new physical mapping at the same document revision.
+- [x] A local ranked statement accepts its floor after a cold reopen and
+  rejects the same floor on another root with a larger sequence. Verify
+  token identity before waiting and again during response encoding.
+- [x] Local Colony recovery and federation passed 40 tests, including
+  eight checkpoint scenarios on temporary PostgreSQL. A fresh personal
+  Workspace audit is reusable only in the same delivery, with a matching
+  manifest, configuration and current grant. Live discovery survives
+  indexed route failure. Grant loss before delivery discards the page.
+  Nectar passed 32 hosted tests, including missing grant revalidation.
+- [ ] Verify the same changes in production. A duplicate provider audit
+  is a demonstrated retry hazard. Attribution of the live failures
+  requires delivery traces and a fresh authorized run.
+
 The following entries record evidence at particular revisions. Earlier
 failures and unchecked experiments are preserved for reproduction.
 
@@ -820,9 +841,12 @@ use the rev2 domain derived from that incarnation, metadata group, table
 ID and topology epoch. Admission and response encoding check all shard
 floors. Reject a missing domain on a bound route, malformed incarnation,
 or changed route. A checksum detects corruption. It conveys no privilege.
-Legacy rev1 remains unscoped on scalar and unbound routes. Same-cluster
-restore with unchanged routing metadata still requires a durable reset
-lineage. Scalar lineage and write receipt issuance are also open.
+Local scalar rev2 tokens include a domain digest of the durable owner
+root. Unidentified roots cannot issue them. A legacy scalar token has
+no lineage and fails admission. Preserve explicit numeric floors for
+callers using local sequences. Legacy rev1 vectors apply only to unbound
+routes. A full rollback that copies the root identity, replica continuity,
+and write receipt issuance still need independent evidence.
 The coordinator validates the exact group set and checks each pinned
 reader independently. Workers never wait for an individual floor under
 the acquisition fence. Release insufficient cohorts before waiting.

@@ -162,6 +162,8 @@ pub const Options = struct {
     /// Only the storage coordinator enables replay alignment. A null
     /// history is valid, including on the first query after failover.
     replay_budget: ?RoutingBudget = null,
+    /// Validated by the route owner and ordered exactly like participants.
+    minimums: []const u64 = &.{},
     frontier: ?*Frontier = null,
     metadata_group_id: u64 = 0,
     metadata_incarnation: ?[32]u8 = null,
@@ -354,6 +356,7 @@ fn releaseFences(fences: []Fence, held: *usize) void {
 }
 
 fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), opts: Options) !Cohort(Pin) {
+    if (opts.minimums.len != 0 and opts.minimums.len != participants.len) return error.InvalidQueryRequest;
     const readers = try alloc.alloc(Reader(Pin), participants.len);
     errdefer alloc.free(readers);
     var pinned: usize = 0;
@@ -384,14 +387,24 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     }
     try opts.check();
     releaseFences(fences, &held);
+    // A historical cut may be consistent yet too old. Keep its exact
+    // target reservations when they can satisfy the floor. If even one
+    // primary is behind, polling replay cannot possibly satisfy the query.
+    var needs_target = false;
+    for (opts.minimums, 0..) |floor, i| {
+        const proof = readers[i].proof;
+        if (proof.target_revision < floor) return error.StatementFloorPending;
+        if (proof.read_revision < floor) needs_target = true;
+    }
     if (opts.frontier) |frontier| {
         frontier.verify(readers, opts) catch |err| {
             if (err != error.IndexRebuilding) return err;
-            try alignAtFence(Pin, alloc, participants, readers, opts);
+            needs_target = true;
         };
     } else if (opts.replay_budget != null) {
-        try alignAtFence(Pin, alloc, participants, readers, opts);
+        needs_target = true;
     }
+    if (needs_target) try alignAtFence(Pin, alloc, participants, readers, opts);
     try opts.check();
     return .{ .alloc = alloc, .readers = readers, .revision_domain = revisionDomain(opts.metadata_group_id, opts.metadata_incarnation, opts.table_id, opts.topology_epoch) };
 }
@@ -866,6 +879,47 @@ test "retained read client search cohort never splices lagging owners from two a
     try std.testing.expectError(error.IndexRebuilding, cold.verify(&rows, opts));
     for (&rows) |*row| row.proof.read_revision = row.proof.target_revision;
     try cold.verify(&rows, opts);
+}
+
+test "retained read client search cohort applies freshness floors before choosing historical readers" {
+    const a = std.testing.allocator;
+    var frontier = Frontier.init(a);
+    defer frontier.deinit();
+    var opts = Fixture.options;
+    opts.frontier = &frontier;
+    opts.replay_budget = .init(null);
+    var state = Fixture{ .alignment = .recover };
+    var left = Fixture.Owner{ .state = &state, .id = 10, .lag = 0 };
+    var right = Fixture.Owner{ .state = &state, .id = 4, .lag = 0 };
+    const parts = [_]Participant(Fixture.Pin){ left.participant("", "m"), right.participant("m", null) };
+    // Certify the old vector. Only one range requires a newer revision.
+    var initial = try acquire(Fixture.Pin, a, &parts, opts);
+    initial.deinit();
+    left.lag = 1;
+    right.lag = 1;
+    state = .{ .alignment = .recover };
+    opts.minimums = &.{ 1230, 492 };
+    var covered = try acquire(Fixture.Pin, a, &parts, opts);
+    try std.testing.expectEqual(2, state.validated);
+    covered.deinit();
+
+    state = .{ .alignment = .recover };
+    opts.minimums = &.{ 1231, 492 };
+    var aligned = try acquire(Fixture.Pin, a, &parts, opts);
+    try std.testing.expectEqual(1231, (try aligned.reader(10)).revision);
+    try std.testing.expectEqual(493, (try aligned.reader(4)).revision);
+    aligned.deinit();
+    try std.testing.expectEqual(4, state.validated);
+
+    state = .{ .alignment = .recover };
+    opts.minimums = &.{ 1231, 494 };
+    try std.testing.expectError(error.StatementFloorPending, acquire(Fixture.Pin, a, &parts, opts));
+    try std.testing.expectEqual(2, state.validated);
+    try std.testing.expectEqual(0, state.pinned);
+    try std.testing.expectEqual(0, state.held);
+    opts.minimums = &.{1231};
+    try std.testing.expectError(error.InvalidQueryRequest, acquire(Fixture.Pin, a, &parts, opts));
+    try std.testing.expectEqual(2, state.admitted);
 }
 
 test "retained read client search cohort aligns exact targets after releasing fences without history" {
