@@ -3554,6 +3554,33 @@ const ExperimentalPostingReadState = struct {
     /// entries are relative to the preceding prefix, so a bounded recursive
     /// walk reconstructs at most six generations. Callers own only the final
     /// reconstructed allocation; borrowed full values remain mmap-backed.
+    // A patch is relative to the last immutable value, never to the
+    // materialized WAL overlay. Compaction drops all intermediate deltas,
+    // so it must bypass even a verified cache hit on the same root.
+    fn checkpointPatchBase(self: *ExperimentalPostingReadState, alloc: Allocator, id: u64, kind: vectorindex_posting_wal.RecordKind, compact: bool) !?CheckpointPatchBase {
+        if (!compact and self.patch_cache_bytes.load(.acquire) != 0) {
+            if (self.acquireCachedPatch(experimentalPostingValueKey(id, kind), false)) |entry| {
+                return .{ .value = .{ .bytes = entry.bytes }, .pin = entry };
+            }
+        }
+        const resolved = self.resolveSegmentValueAlloc(alloc, if (compact) 1 else self.segments.len, id, kind) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+        return .{ .value = resolved orelse return null };
+    }
+
+    const CheckpointPatchBase = struct {
+        value: ExperimentalPostingResolvedValue,
+        pin: ?*PostingPatchEntry = null,
+
+        fn deinit(self: *@This(), alloc: Allocator) void {
+            self.value.deinit(alloc);
+            if (self.pin) |entry| entry.release();
+            self.* = undefined;
+        }
+    };
+
     fn resolveSegmentValueAlloc(
         self: *ExperimentalPostingReadState,
         alloc: Allocator,
@@ -5441,11 +5468,21 @@ pub const PostingCheckpointStats = struct {
     flattened_generation: bool,
 };
 
+const CheckpointPatchStats = struct {
+    attempts: u64 = 0,
+    hits: u64 = 0,
+    hit_bytes: u64 = 0,
+    node_lookup_ns: u64 = 0,
+    quantized_lookup_ns: u64 = 0,
+    encode_ns: u64 = 0,
+};
+
 const ExperimentalPostingCheckpointBuildResult = struct {
     segment_bytes: []u8 = &.{},
     segment_len: u64,
     posting_count: u64,
     patch_count: u64 = 0,
+    patch_stats: CheckpointPatchStats = .{},
     patched_value_bytes: u64 = 0,
     encoded_patch_bytes: u64 = 0,
     source_value_count: u64 = 0,
@@ -5807,6 +5844,10 @@ const ExperimentalPostingCheckpointBuild = struct {
         // Report completed scan work even when no rows can be published.
         // Keep logging outside the measured append and finish intervals.
         const scan = result.scan_build;
+        const patches = result.patch_stats;
+        std.log.info("dense checkpoint patch costs sequence={} attempts={} hits={} hit_bytes={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={}", .{
+            self.covered_source_sequence, patches.attempts, patches.hits, patches.hit_bytes, patches.node_lookup_ns, patches.quantized_lookup_ns, patches.encode_ns,
+        });
         std.log.info("dense checkpoint delta scan generation={} sequence={} captured_wal_bytes={} source_values={} pending_checked={} changed_leaves={} written_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={} discovery_ns={} source_begin_ns={} rebuild_ns={} retained_manifests={}", .{
             self.segment_generation, self.covered_source_sequence, self.flattened_wal_bytes, result.source_value_count,
             scan.pending_checked,    scan.changed_leaves,          scan.written_rows,        scan.deferred_dirty,
@@ -10831,6 +10872,8 @@ pub const HBCIndex = struct {
             return false;
         };
         const prepare_started_ns = nowNs();
+        const during_source_capture = self.experimental_posting_capture_enabled and self.experimental_posting_capture_owner == .source;
+        self.accountCheckpointCaptureUntil(build, prepare_started_ns);
         var prepared = try posting_store.prepareStagedReceiptPreservingWalTail(
             build.segment_generation,
             build.covered_source_sequence,
@@ -10853,9 +10896,9 @@ pub const HBCIndex = struct {
             prepare_started_ns -| build.completed_ns, install_started_ns -| prepare_started_ns,          nowNs() -| install_started_ns,
             result.segment_len,                       posting_store.segment_bytes -| result.segment_len,
         });
-        std.log.info("dense checkpoint completion blockers generation={} source_capture_overlap_ns={} maintenance_capture_overlap_ns={} rebase_stage_ns={} lock_deferrals={}", .{
+        std.log.info("dense checkpoint completion blockers generation={} source_capture_overlap_ns={} maintenance_capture_overlap_ns={} rebase_stage_ns={} lock_deferrals={} during_source_capture={}", .{
             build.segment_generation, build.source_capture_overlap_ns,                                                           build.maintenance_capture_overlap_ns,
-            build.rebase_stage_ns,    self.posting_publication_lock_deferrals.load(.monotonic) -| build.lock_deferrals_at_start,
+            build.rebase_stage_ns,    self.posting_publication_lock_deferrals.load(.monotonic) -| build.lock_deferrals_at_start, @intFromBool(during_source_capture),
         });
         self.native_acceleration_retry = .{};
         self.row_repack_retry = .{};
@@ -11785,7 +11828,14 @@ pub const HBCIndex = struct {
         defer self.experimental_posting_checkpoint_build_mu.unlock();
         const build = self.experimental_posting_checkpoint_build orelse return;
         if (!build.completed.load(.acquire) and build.rebase_source == null) return;
-        const overlap = nowNs() -| @max(self.experimental_posting_capture_started_ns, build.completed_ns);
+        self.accountCheckpointCaptureUntil(build, nowNs());
+    }
+
+    // Only the first boundary (capture end or checkpoint handoff) owns
+    // this interval. Handoff detaches the build before the capture ends.
+    fn accountCheckpointCaptureUntil(self: *const HBCIndex, build: *ExperimentalPostingCheckpointBuild, end_ns: u64) void {
+        if (!self.experimental_posting_capture_enabled) return;
+        const overlap = end_ns -| @max(self.experimental_posting_capture_started_ns, build.completed_ns);
         if (self.experimental_posting_capture_owner == .maintenance) {
             build.maintenance_capture_overlap_ns +|= overlap;
         } else {
@@ -13179,6 +13229,7 @@ pub const HBCIndex = struct {
 
         var posting_count: u64 = 0;
         var patch_count: u64 = 0;
+        var patch_stats: CheckpointPatchStats = .{};
         var patched_value_bytes: u64 = 0;
         var encoded_patch_bytes: u64 = 0;
         var centroid_directory = if (metadata) |value|
@@ -13243,23 +13294,28 @@ pub const HBCIndex = struct {
                 };
                 var emitted_patch = false;
                 if (if (posting_rows.isManifest(value_bytes)) null else experimentalPostingSegmentPatchKind(record_kind)) |patch_kind| {
-                    var base_value = root.resolveSegmentValueAlloc(
-                        alloc,
-                        if (compact_deltas) 1 else root.segments.len,
-                        id,
-                        record_kind,
-                    ) catch |err| switch (err) {
-                        error.NotFound => null,
-                        else => return err,
-                    };
+                    const lookup_start = nowNs();
+                    var base_value = try root.checkpointPatchBase(alloc, id, record_kind, compact_deltas);
+                    patch_stats.attempts += 1;
+                    if (record_kind == .base) {
+                        patch_stats.node_lookup_ns +|= elapsedSince(lookup_start);
+                    } else {
+                        patch_stats.quantized_lookup_ns +|= elapsedSince(lookup_start);
+                    }
                     if (base_value) |*base| {
                         defer base.deinit(alloc);
+                        if (base.pin != null) {
+                            patch_stats.hits += 1;
+                            patch_stats.hit_bytes +|= base.value.bytes.len;
+                        }
+                        const encode_start = nowNs();
                         const patch = try vectorindex_posting_wal.encodeReplacementPatchAlloc(
                             alloc,
                             record_kind,
-                            base.bytes,
+                            base.value.bytes,
                             value_bytes,
                         );
+                        patch_stats.encode_ns +|= elapsedSince(encode_start);
                         if (patch.len < value_bytes.len) {
                             patch_count = std.math.add(u64, patch_count, 1) catch return error.PostingSegmentTooLarge;
                             patched_value_bytes = std.math.add(u64, patched_value_bytes, value_bytes.len) catch
@@ -13308,6 +13364,7 @@ pub const HBCIndex = struct {
             .segment_len = 0,
             .posting_count = posting_count,
             .patch_count = patch_count,
+            .patch_stats = patch_stats,
             .patched_value_bytes = patched_value_bytes,
             .encoded_patch_bytes = encoded_patch_bytes,
             .source_value_count = latest.count(),
@@ -27535,6 +27592,50 @@ test "posting capture value leases release reconstructed patches at transaction 
     try std.testing.expectEqual(@as(u64, 0), state.patch_cache_accounting.current());
 }
 
+test "checkpoint patch base pins only immutable values and bypasses newer deltas for compaction" {
+    var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
+    defer allocator_state.deinit();
+    const alloc = allocator_state.allocator();
+    for ([_]vectorindex_posting_wal.RecordKind{ .base, .quantized_checkpoint }) |kind| {
+        const original = @as([4096]u8, @splat(7));
+        var updated = original;
+        updated[41] = 9;
+        const base = try buildTestExperimentalPostingSegment(alloc, 41, experimentalPostingSegmentKind(kind).?, 1, &original);
+        defer alloc.free(base);
+        const patch = try vectorindex_posting_wal.encodeReplacementPatchAlloc(alloc, kind, &original, &updated);
+        defer alloc.free(patch);
+        const delta = try buildTestExperimentalPostingSegment(alloc, 41, experimentalPostingSegmentPatchKind(kind).?, 2, patch);
+        defer alloc.free(delta);
+        const state = try createTestExperimentalPostingReadState(alloc, &.{ base, delta });
+        defer {
+            state.deinit();
+            alloc.destroy(state);
+        }
+        var reader: vectorindex_store.NamespaceReadTxn = undefined;
+        reader.value_lease = null;
+        defer if (reader.value_lease) |lease| lease.release(lease.ptr);
+        const prior = (try state.valueWithLease(41, kind, &reader)).?;
+        try state.set(41, kind, "unpublished WAL value");
+        var full = (try state.checkpointPatchBase(alloc, 41, kind, true)).?;
+        defer full.deinit(alloc);
+        try std.testing.expectEqualSlices(u8, &original, full.value.bytes);
+        {
+            var cached = (try state.checkpointPatchBase(alloc, 41, kind, false)).?;
+            defer cached.deinit(alloc);
+            try std.testing.expectEqual(prior.ptr, cached.value.bytes.ptr);
+            reader.value_lease.?.release(reader.value_lease.?.ptr);
+            reader.value_lease = null;
+            _ = state.reclaimPatchCache(std.math.maxInt(u64));
+            try std.testing.expectEqual(@as(usize, 0), state.patch_cache_bytes.load(.acquire));
+            try std.testing.expectEqualSlices(u8, &updated, cached.value.bytes);
+        }
+        try std.testing.expectEqual(@as(u64, 0), state.patch_cache_accounting.current());
+        var fallback = (try state.checkpointPatchBase(alloc, 41, kind, false)).?;
+        defer fallback.deinit(alloc);
+        try std.testing.expectEqualSlices(u8, &updated, fallback.value.bytes);
+    }
+}
+
 test "posting patch cache eviction retains request values and physical accounting" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
@@ -28872,6 +28973,14 @@ fn testCheckpointDuringCapture(commit: bool) !void {
         try idx.beginStreamingReplaySession();
         try Fixture.insert(&idx, 3);
         const pending = idx.metadata;
+        var sample: ExperimentalPostingCheckpointBuild = undefined;
+        sample.completed_ns = idx.experimental_posting_capture_started_ns + 10;
+        sample.source_capture_overlap_ns = 0;
+        idx.accountCheckpointCaptureUntil(&sample, sample.completed_ns + 57);
+        try std.testing.expectEqual(@as(u64, 57), sample.source_capture_overlap_ns);
+        sample.completed_ns = idx.experimental_posting_capture_started_ns -| 10;
+        idx.accountCheckpointCaptureUntil(&sample, idx.experimental_posting_capture_started_ns + 23);
+        try std.testing.expectEqual(@as(u64, 80), sample.source_capture_overlap_ns);
         manager.dense_checkpoint_during_capture = false;
         try std.testing.expect(!try idx.publishReadyExperimentalPostingCheckpointForRecovery());
         manager.dense_checkpoint_during_capture = true;

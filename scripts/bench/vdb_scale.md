@@ -110,6 +110,19 @@ worker wall time and overlap with active mutation capture are separate
 observations. Their intervals can overlap, so summing them would overstate
 elapsed time. Missing CPU samples are excluded.
 
+Use the total and sample count for `completion blockers.during_source_capture`
+to identify publications that finished inside an open source window.
+Older logs omit this field and can undercount overlap when the checkpoint
+publishes first. Compare completed wait independently of this counter.
+
+The `patch costs` counters split delta append time into node lookup,
+quantized lookup and replacement encoding. These are subsets of append
+time. Attempts include missing bases, larger patches discarded in favor
+of whole values, and compactions that must bypass the cache. Hits count
+temporary pins on existing immutable values. Hit bytes measure reused
+logical data, not physical disk savings. Compare against device reads and
+published bytes separately. Older binaries omit these counters.
+
 For a separate reader preparation experiment, set
 `ANTFLY_EXPERIMENT_INHERIT_DELTA_SCANS=1` and enable
 `ANTFLY_DB_OPEN_PROFILE=1` on both the control and treatment for timing.
@@ -225,7 +238,13 @@ A completed trial with skipped requests remains visible with a serving
 warning. Review warnings across all three arms, including shipping.
 Percentages are relative to shipping. Negative latency changes and positive
 throughput changes indicate improvement. The 5% checks apply to throughput
-and warm p95. Inspect any ordered-result change before drawing conclusions
+and to warm search and write p95. The separate `tail_window` shows latency,
+errors and skips over the same final batch-aligned 250,000 rows used for
+tail throughput. Its start is reconstructed from the reported row count
+and rate. Reads are assigned by scheduled arrival, including calls that
+finish after insertion ends. Short smoke trials omit this measurement.
+
+Inspect any ordered-result change before drawing conclusions
 about storage equivalence. An independently built preload can differ even
 when each run preserves its own results.
 
