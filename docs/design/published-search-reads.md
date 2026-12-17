@@ -85,6 +85,39 @@ Historical task lists below describe individual experiments only.
   Persisting the coordinator ring or comparing Raft indexes cannot
   substitute for this proof.
 
+- [x] Nectar `cb1f9ac` passed 17 source tests and TypeScript checking.
+  The personal account ID joins the live catalog entry. Workspace labels
+  distinguish identical names and exclude Slack team and user IDs.
+  A revoked grant cannot make a listed workspace selectable.
+- [x] Both branches passed the ranked cohort suite (18 checks) with a
+  dropped reply after remote pin transfer in either route order. Both
+  acquisition fences and all remote slots were empty on return. During
+  replay a lagging reader must supply its separately fenced identity.
+  Omitting it cannot seed history or authorize a replacement.
+- [x] Colony `91f11d507` ran the personal Google and Microsoft member
+  tests and quota cancellation cases against disposable PostgreSQL with
+  migrations through 175. The sync owner can cancel ordinary work with
+  read access. Repeat requests wake deferred work once. Other users,
+  purge operations and restarts stay outside this delegated path.
+- [ ] **Durable publication protocol.** Reuse the metadata group's
+  replicated conditional updates and snapshot transfer. Reserve a
+  typed operation so an old writer or generic job CAS cannot install
+  unchecked evidence. Inside apply, check nonzero cluster incarnation,
+  table and schema, transition generation, absence of active transitions,
+  the expected previous head and complete membership. Compare ordered
+  range bounds, execution owner, effective identity namespace and reset
+  lineage with the current records. Test a split followed by a stale
+  proposal in the same apply batch. The catalog cursor advances after
+  projection of the batch and can miss that split. Group membership
+  alone cannot distinguish a bounds change.
+  Capture under overlapping primary fences, release them before any
+  metadata proposal, and keep the old available cut until every new
+  component is reconstructible. Suppress stale completions. On restart
+  reacquire and verify all native readers before serving. Verify that
+  a metadata outage cannot break a freshly proven in-request read.
+  A live publication digest includes an owner lifetime and cannot
+  represent a durable reset lineage. Do not persist it as a certificate.
+
 - [x] On main `7037886fce` and v0.3.x `48b0e0e753`, stripped
   local servers passed seven Sources integration checks and the
   distributed minimum revision HTTP test. The retained snapshot

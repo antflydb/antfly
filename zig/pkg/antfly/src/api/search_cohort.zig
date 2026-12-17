@@ -65,7 +65,7 @@ pub const Frontier = struct {
                 target.update(std.mem.asBytes(&v));
             }
             observed.update(std.mem.asBytes(&p.identity_generation));
-            const fenced_identity = p.target_identity_generation orelse p.identity_generation;
+            const fenced_identity = try p.fencedIdentity();
             target.update(std.mem.asBytes(&fenced_identity));
             observed.update(&p.range_digest.?);
             target.update(&p.range_digest.?);
@@ -145,14 +145,25 @@ pub const Proof = struct {
     range_digest: ?[32]u8 = null,
     publication: ?[16]u8 = null,
 
+    // Only a reader at the primary cut can attest to its ordinal domain
+    // without a separate observation. Replay can cross an identity reset.
+    pub fn fencedIdentity(self: Proof) !u64 {
+        if (self.read_revision > self.target_revision) return error.CatalogGenerationChanged;
+        if (self.read_revision < self.target_revision)
+            return self.target_identity_generation orelse error.CatalogGenerationChanged;
+        if (self.target_identity_generation) |target| {
+            if (target != self.identity_generation) return error.CatalogGenerationChanged;
+        }
+        return self.identity_generation;
+    }
+
     fn check(self: Proof, opts: Options, group_id: u64) !void {
         if (self.table_id != opts.table_id or self.group_id != group_id or
             self.topology_epoch != opts.topology_epoch or (opts.schema_version != null and self.schema_version != opts.schema_version) or
             self.read_revision > self.target_revision) return error.CatalogGenerationChanged;
         // A lagging reader is safe on one shard, but individual older cuts
         // need a shared transaction frontier before they can be combined.
-        if (self.read_revision == self.target_revision and self.identity_generation != (self.target_identity_generation orelse self.identity_generation))
-            return error.CatalogGenerationChanged;
+        _ = try self.fencedIdentity();
         if (self.read_revision < self.target_revision and opts.frontier == null and opts.replay_budget == null) return error.IndexRebuilding;
     }
 };
@@ -385,7 +396,7 @@ fn alignAtFence(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
                 continue;
             }
             if (next.read_revision != target) continue;
-            if (next.identity_generation != (prior.target_identity_generation orelse prior.identity_generation))
+            if (next.identity_generation != (try prior.fencedIdentity()))
                 return error.IndexRebuilding;
             entry.value.deinit();
             entry.* = replacement;
@@ -402,7 +413,7 @@ fn consumeReservation(comptime Pin: type, entry: *Reader(Pin), target: u64) !boo
     if (!try entry.value.alignReserved()) return false;
     const identity = entry.value.identity();
     if (entry.value.revision() != target or identity !=
-        (entry.proof.target_identity_generation orelse entry.proof.identity_generation)) return error.CatalogGenerationChanged;
+        (try entry.proof.fencedIdentity())) return error.CatalogGenerationChanged;
     entry.proof.read_revision = target;
     entry.proof.identity_generation = identity;
     return true;
@@ -504,7 +515,10 @@ const Fixture = struct {
                 .identity => proof.identity_generation += 1,
             };
             if (state.pinned == 1) switch (state.fault) {
-                .stale => proof.target_revision += 1,
+                .stale => {
+                    proof.target_revision += 1;
+                    proof.target_identity_generation = proof.identity_generation;
+                },
                 .ahead => proof.read_revision += 1,
                 .split => proof.topology_epoch += 1,
                 .fail_pin => return error.OutOfMemory,
@@ -637,6 +651,37 @@ test "retained read client search cohort binds lag to validated publications on 
     try std.testing.expectEqual(expected, frontier.observations.count());
 }
 
+test "retained read client search cohort never infers a primary identity across lag" {
+    var frontier = Frontier.init(std.testing.allocator);
+    defer frontier.deinit();
+    const opts = Options{ .table_id = 7, .topology_epoch = 8 };
+    const Entry = struct { proof: Proof };
+    var rows = [_]Entry{.{ .proof = .{
+        .table_id = 7,
+        .group_id = 1,
+        .topology_epoch = 8,
+        .read_revision = 10,
+        .target_revision = 11,
+        .identity_generation = 7,
+        .publication = @splat(1),
+        .range_digest = @splat(2),
+    } }};
+    const p = &rows[0].proof;
+    try std.testing.expectError(error.CatalogGenerationChanged, p.check(opts, 1));
+    try std.testing.expectError(error.CatalogGenerationChanged, frontier.verify(&rows, opts));
+    try std.testing.expectEqual(0, frontier.observations.count());
+    p.read_revision = 11;
+    p.target_revision = 12;
+    p.target_identity_generation = 8;
+    try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
+    p.read_revision = 12;
+    try std.testing.expectError(error.CatalogGenerationChanged, p.check(opts, 1));
+    p.identity_generation = 8;
+    p.target_identity_generation = null;
+    try p.check(opts, 1);
+    try frontier.verify(&rows, opts);
+}
+
 test "retained read client search cohort remembers fenced primaries through replay without mixing owners" {
     var frontier = Frontier.init(std.testing.allocator);
     defer frontier.deinit();
@@ -698,6 +743,7 @@ test "retained read client search cohort never splices lagging owners from two a
         .read_revision = 10 * n,
         .target_revision = 10 * n,
         .identity_generation = 4,
+        .target_identity_generation = 4,
         .publication = @splat(@intCast(n)),
         .range_digest = @splat(@intCast(n)),
     } };

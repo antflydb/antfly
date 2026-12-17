@@ -64,9 +64,10 @@ pub const Read = struct {
 
     pub fn alignReserved(self: *Read) !bool {
         if (!self.reserved) return false;
+        const expected = self.target_identity_generation orelse return error.CatalogGenerationChanged;
         const align_fn = self.vtable.align_reserved orelse return false;
         const identity = (try Abi.call("align_reserved", self.boundary_dispatch, align_fn, .{self.ptr})) orelse return false;
-        if (identity != (self.target_identity_generation orelse self.identity_generation)) return error.CatalogGenerationChanged;
+        if (identity != expected) return error.CatalogGenerationChanged;
         self.read_revision = self.target_revision;
         self.identity_generation = identity;
         self.reserved = false;
