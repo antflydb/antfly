@@ -40747,6 +40747,10 @@ test "HBC runtime batch mode preserves bulk only for non-direct LSM bulk session
 // Test helpers
 // ============================================================================
 
+test "segmented HBC compares independent bulk builds with incremental inserts" {
+    try @import("segmented_hbc_bench.zig").run();
+}
+
 const TestPath = struct {
     directory: ?@import("../common/test_directory.zig").TestDirectory = null,
 

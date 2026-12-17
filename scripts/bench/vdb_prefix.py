@@ -90,6 +90,42 @@ def batches(root, count):
     raise ValueError("short training prefix")
 
 
+def segment_fixture(output, rows, questions, blocks):
+    """Write the exact float32 input used by Zig and score its one-based row IDs."""
+    import numpy as np
+    import struct
+    import tempfile
+
+    q = np.asarray(questions, dtype="<f4")
+    if q.ndim != 2 or not (
+        400 <= rows <= N and 1 <= len(q) <= 1000 and 2 <= q.shape[1] <= D
+    ):
+        raise ValueError("invalid segment shape")
+    import os
+
+    with tempfile.NamedTemporaryFile(dir=output.parent) as f:
+        f.write(struct.pack("<4sIII", b"HBC1", rows, q.shape[1], len(q)))
+
+        def feed():
+            seen = 0
+            for keys, batch in blocks:
+                v = np.asarray(batch, dtype="<f4")
+                if v.shape != (len(keys), q.shape[1]) or seen + len(v) > rows:
+                    raise ValueError("invalid segment block")
+                f.write(v.tobytes())
+                yield np.arange(seen + 1, seen + 1 + len(v), dtype=np.int64), v
+                seen += len(v)
+            if seen != rows:
+                raise ValueError("incomplete segment fixture")
+
+        truth = exact(q, feed(), 100)
+        f.write(q.tobytes())
+        f.write(np.asarray(truth, dtype="<u8").tobytes())
+        # Publish only a complete input without a second multi-GiB copy.
+        f.flush()
+        os.link(f.name, output)
+
+
 def build(root, rows, output):
     if not 100 <= rows < N:
         raise ValueError("invalid prefix")
@@ -107,5 +143,22 @@ if __name__ == "__main__":
     p.add_argument("dataset", type=Path)
     p.add_argument("rows", type=int)
     p.add_argument("output", type=Path)
+    p.add_argument(
+        "--segment-queries",
+        type=int,
+        help="Write a Zig HBC fixture using the first 1–1000 queries",
+    )
     a = p.parse_args()
-    build(a.dataset, a.rows, a.output)
+    if a.segment_queries is None:
+        build(a.dataset, a.rows, a.output)
+    else:
+        if not 1 <= a.segment_queries <= 1000 or not 400 <= a.rows <= N:
+            p.error("segment fixture requires 400–5M rows and 1–1000 queries")
+        stage(a.dataset, a.rows)
+        segment_fixture(
+            a.output,
+            a.rows,
+            [v for v, _ in queries(a.dataset)[: a.segment_queries]],
+            batches(a.dataset, a.rows),
+        )
+        print("segment fixture", a.rows, a.segment_queries, digest(a.output))
