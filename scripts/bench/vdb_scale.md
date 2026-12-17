@@ -137,6 +137,51 @@ the initial capture. Report the initial build cost separately since
 this changes the starting representation. Both switches are test-only.
 The full and delta controls always start with classic leaves.
 
+### Account for consolidation after the last insert
+
+Use `ANTFLY_BENCH_DRAIN_ROWS=1` with the layout test. After all four
+updates the rows arm waits one real debt-age interval and lets the idle
+worker publish until no leaf is due. It fails on stalled or unbounded
+work and rechecks the searchable frontier and ordered rankings before
+close and on reopen. This opt-in adds about 30 seconds. Add
+`checkpoint_idle.written` and `work_ns` to suffix totals. The intentional
+wait is excluded from work. Report both sets of numbers. The
+`checkpoint_component` records account for payloads by kind from the
+installed segment directory, with header, alignment and index costs
+grouped as framing.
+
+Compare with and without `ANTFLY_EXPERIMENT_INGEST_ROW_REPACK=1`.
+This switch applies the ingestion thresholds to append-only leaves
+during WAL and ingestion-triggered delta checkpoints. It preserves
+the age, fragmentation and byte bounds. Idle work, deletes, folds
+and full rewrites retain their ordinary rules. Keep WAL pruning the
+same in both arms. Check probe latency and idle bytes as well as the
+cost of publishing while writes continue.
+
+For a sustained comparison use `--policy row_repack` with shipping,
+row_wal and row_repack receipts from the same seed and binary. The
+last two differ only in this switch. A published delta must report
+`deferred_append_repack=1` to demonstrate that the rule applied.
+This flag records an eligible deferral in the planner. It does not
+measure bytes saved. Compare output and serving metrics directly.
+
+The comparator includes both shipping-relative and parent-relative
+changes. A regression against the parent arm requires review even when
+the combined settings outperform shipping. The driver samples the same
+guest cgroup again after warm queries and the replacement recall sweep,
+before stopping the process. `validation_io` reports that additional
+traffic and `write_bytes_per_row_through_validation` includes it in the
+total since ingestion began. This window includes query traffic and
+any maintenance that ran concurrently. Its duration varies with query
+speed and it does not establish that all debt drained. Check the
+standalone idle experiment separately.
+
+`document_s`, `recovered_ready_s` and `recovered_query_s` use the same
+restart origin. They record the first observed correct document, ready
+index counts and coverage, and successful lexical and dense witnesses
+respectively. All observations are sequential. Earlier runs without the
+additional interval remain readable separately.
+
 ### Test WAL pruning independently
 
 Set `ANTFLY_EXPERIMENT_TRIM_ROW_WAL=1` for the checkpoint fixture's

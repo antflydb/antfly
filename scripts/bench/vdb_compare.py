@@ -420,6 +420,8 @@ def checkpoint_work(path):
             "patched_value_bytes",
             "encoded_patch_bytes",
             "trimmed_row_bytes",
+            "repacked_leaves",
+            "deferred_append_repack",
             "wal_prefix_bytes",
             "row_manifests",
             "row_debts",
@@ -803,6 +805,39 @@ def diagnose(root, device):
     }
 
 
+def validation_metrics(r, device, rows):
+    keys = (
+        "after_validation",
+        "validation_s",
+        "recovered_ready_s",
+        "recovered_query_s",
+    )
+    if not any(k in r for k in keys):
+        return {}
+    check(all(k in r for k in keys), "partial validation interval")
+    timings = [r["document_s"], r["recovered_ready_s"], r["recovered_query_s"]]
+    check(
+        all(math.isfinite(t) and t >= 0 for t in timings)
+        and timings == sorted(timings)
+        and math.isfinite(r["validation_s"])
+        and r["validation_s"] > 0,
+        "invalid recovery timing",
+    )
+    end = r["after_validation"]
+    extra = device_difference(r["before_restart"], end)
+    through = device_difference(r["baseline"], end)
+    check(device in extra and device in through, "missing validation device")
+    return {
+        "validation_s": r["validation_s"],
+        "validation_io": extra[device],
+        "write_bytes_per_row_through_validation": through[device]["wbytes"] / rows,
+        "peak_cgroup_through_validation": end["peak"],
+        "disk_growth_through_validation": r["baseline"]["disk_free"] - end["disk_free"],
+        "recovered_ready_s": r["recovered_ready_s"],
+        "recovered_query_s": r["recovered_query_s"],
+    }
+
+
 def read(root, device):
     def load(name):
         return json.loads((root / name).read_text())
@@ -875,6 +910,9 @@ def read(root, device):
             )
         },
     }
+    metrics.update(validation_metrics(r, device, rows))
+    if "query_ms" in r:
+        metrics["query_ms"] = r["query_ms"]
     if "effort_sweep" in r:
         raw = load("effort.json")
         check(set(raw) == {"0.50", "0.55", "0.60"}, "unexpected effort sweep")
@@ -899,6 +937,8 @@ def comparison_arms(checkpoint_policies, policy):
             not checkpoint_policies and (policy in POLICY_FLAGS or policy == "layouts"),
             "invalid policy selection",
         )
+        if policy == "row_repack":
+            return ("shipping", "row_wal", "row_repack")
         if policy == "row_wal":
             return ("shipping", "rows", "row_wal")
         if policy == "layouts":
@@ -935,16 +975,39 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             ("effort_sweep" in m) == ("effort_sweep" in control),
             "unmatched effort sweep",
         )
+        check(
+            ("validation_io" in m) == ("validation_io" in control),
+            "unmatched validation interval",
+        )
         report = review(r, m, control)
+        # A combined improvement over shipping can conceal a regression
+        # from the last switch. Compare against its actual parent too.
+        parent = {"row_wal": "rows", "row_repack": "row_wal"}.get(arm)
+        if parent in receipts:
+            ref = receipts[parent][1]
+            isolated = review(r, m, ref)
+            report[f"percent_vs_{parent}"] = isolated["percent_vs_shipping"]
+            report[f"review_vs_{parent}"] = isolated["review"]
+            if isolated["review"]:
+                report["review"].append(f"review_vs_{parent}")
+        else:
+            parent = None
         for metric in (
             "checkpoint_bytes_per_row",
             "guest_read_bytes_per_row",
             "guest_write_bytes_per_row",
+            "write_bytes_per_row_through_validation",
+            "recovered_ready_s",
+            "recovered_query_s",
         ):
-            if control.get(metric) and metric in m:
-                report["percent_vs_shipping"][metric] = 100 * (
-                    m[metric] / control[metric] - 1
-                )
+            for baseline in ("shipping", parent):
+                if baseline is None:
+                    continue
+                reference = receipts[baseline][1].get(metric)
+                if reference and metric in m:
+                    report[f"percent_vs_{baseline}"][metric] = 100 * (
+                        m[metric] / reference - 1
+                    )
         if arm in POLICY_FLAGS:
             counters = m.get("checkpoint_work", {})
             if arm == "broad":
@@ -962,7 +1025,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("count")
                 ):
                     report["review"].append("missing_broad_delta_control")
-            elif arm in ("rows", "row_wal"):
+            elif arm in ("rows", "row_wal", "row_repack"):
                 # Clean appends can retain manifests with no discarded data.
                 # Require evidence in the installed prefix, not a build attempt.
                 triggered = (
@@ -970,9 +1033,15 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("published.delta.row_manifests", {})
                     .get("max", 0)
                 )
-                if arm == "row_wal" and not counters.get("events", {}).get(
-                    "omitted_row_payload_bytes"
+                if arm == "row_repack" and not (
+                    counters.get("work", {})
+                    .get("published.delta.deferred_append_repack", {})
+                    .get("total", 0)
                 ):
+                    report["review"].append("no_append_repack_deferred")
+                if arm in ("row_wal", "row_repack") and not counters.get(
+                    "events", {}
+                ).get("omitted_row_payload_bytes"):
                     report["review"].append("no_wal_rows_pruned")
             elif arm == "capture":
                 triggered = (
@@ -1106,7 +1175,7 @@ if __name__ == "__main__":
     mode.add_argument(
         "--policy",
         choices=sorted([*POLICY_FLAGS, "layouts"]),
-        help="Compare shipping and one policy. layouts adds broad and rows. row_wal adds rows and row_wal.",
+        help="Compare shipping and one policy. layouts adds broad and rows. row_wal adds rows and row_wal. row_repack adds row_wal and row_repack.",
     )
     mode.add_argument(
         "--checkpoint-policies",

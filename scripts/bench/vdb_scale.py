@@ -442,6 +442,7 @@ POLICY_FLAGS = {
     "broad": ("BROAD_POSTING_REWRITE",),
     "rows": ROW_STORAGE,
     "row_wal": (*ROW_STORAGE, "TRIM_ROW_WAL"),
+    "row_repack": (*ROW_STORAGE, "TRIM_ROW_WAL", "INGEST_ROW_REPACK"),
 }
 
 
@@ -1105,6 +1106,9 @@ def run(a):
         receipt["load_and_drain_io"] = device_difference(
             receipt["baseline"], receipt["before_restart"]
         )
+        # Shutdown/restart destroys the cgroup. Account for work during
+        # warm serving and recall before those counters are lost.
+        validation_start = clock()
         receipt["warm_after"] = warm()
         receipt["serving_status"] = status("serve")
         receipt["replacement_status"] = status("replacement")
@@ -1123,6 +1127,8 @@ def run(a):
                 query_ms=summary(lat),
                 query_per_s=len(q) * 1000 / sum(lat),
             )
+        receipt["after_validation"] = sample()
+        receipt["validation_s"] = clock() - validation_start
         stop()
         t = clock()
         start()
@@ -1134,10 +1140,12 @@ def run(a):
         )
         receipt["document_s"] = clock() - t
         wait(lambda: ready("replacement", a.rows), 1800)
+        receipt["recovered_ready_s"] = clock() - t
         if not lexical("replacement", last) or last not in search(
             "replacement", packed
         ):
             raise ValueError("lost replacement")
+        receipt["recovered_query_s"] = clock() - t
         receipt["recovered_witnesses"] = 0
         for key, _ in witnesses.values():
             if call(f"replacement/documents/key:{key}?fields=id").get("id") != key:
