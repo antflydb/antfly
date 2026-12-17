@@ -6008,6 +6008,19 @@ test "CDC initialization metadata requires enrolled ML-DSA after the proof floor
         try std.testing.expectError(error.ExternalTransactionDecisionChanged, target.subscriptionProofVerifierTxn(&txn, group, .replication_receipts, identity, false));
         const verifier = try target.subscriptionProofVerifierTxn(&txn, group, .replication_receipts, identity, true);
         try std.testing.expectEqualSlices(u8, &public, verifier.?);
+        // Neither enrollment nor the subscription floor is enough to
+        // require a countersignature from a publisher collecting its debt.
+        try std.testing.expect(try target.publicationCollectionVerifierTxn(&txn, group, identity) == null);
+    }
+    upgraded.version = ProofPolicy.logical_collection.version();
+    try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, upgraded, .{}) });
+    const after_collection_activation = try source.snapshotBuilder().buildSnapshot(a, group);
+    try std.testing.expect(try target.snapshotBuilder().installSnapshot(a, group, 6, after_collection_activation));
+    for ([_]*ApplyStore{ &source, &target }) |store| {
+        var txn = try store.store.beginReadTxn();
+        defer txn.abort();
+        const verifier = try store.publicationCollectionVerifierTxn(&txn, group, identity);
+        try std.testing.expectEqualSlices(u8, &public, verifier.?);
     }
 }
 
@@ -38381,6 +38394,18 @@ pub const ApplyStore = struct {
             return switch (query) {
                 .next => |after| std.json.Stringify.valueAlloc(backing, try journal.nextCollection(scratch, &txn, group, incarnation, after), .{}),
                 .authorize => |permission| std.json.Stringify.valueAlloc(backing, try journal.authorizeCollection(scratch, &txn, group, incarnation, permission), .{}),
+                .signing => |request_signing| blk: {
+                    // Resolve the signer only for outstanding debt in this catalog.
+                    // Activation and verifier bytes come from the same transaction.
+                    _ = try self.standbyRelationActivationTxn(&txn, group, ProofPolicy.logical_collection.version());
+                    if (!std.mem.eql(u8, &request_signing.identity.metadata_incarnation, &incarnation))
+                        return error.StoreRootEnrollmentChanged;
+                    _ = (try journal.authorizeCollection(scratch, &txn, group, incarnation, request_signing.permission)) orelse
+                        return error.LogicalCaptureControlChanged;
+                    const public = try self.publicationCollectionVerifierTxn(&txn, group, request_signing.identity);
+                    const id: ?[32]u8 = if (public) |key| StoreRootSigning.pqKeyId(key) else null;
+                    break :blk std.json.Stringify.valueAlloc(backing, id, .{});
+                },
             };
         }
         if (request.demand_routes) |routes| {
@@ -38772,6 +38797,11 @@ pub const ApplyStore = struct {
         try plan.apply(txn);
     }
 
+    fn publicationCollectionVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
+        const proof = @import("../../api/logical_replication_publisher_attestation.zig").CollectionProof;
+        return self.negotiatedRootVerifierTxn(txn, group, identity, proof.hybrid_policy.?);
+    }
+
     fn applyPublicationCollectionAckTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, ack: @import("../../api/logical_replication_publisher_attestation.zig").CollectionReceipt) !void {
         _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.sql_publication_collection_version);
         const journal = @import("../../system_catalog/replication/decision_journal.zig");
@@ -38789,6 +38819,17 @@ pub const ApplyStore = struct {
             .completed = ack.completed,
         }) catch |err| switch (err) {
             error.IndexOwnerReceiptChanged, error.InvalidControlReceiptPosition => return,
+            else => return err,
+        };
+        // Only the observation is retained. Verify every fresh purge and
+        // marker clearance against enrollment before advancing the journal.
+        // A stale or malformed ACK leaves the debt pending for re-attestation.
+        const public = self.publicationCollectionVerifierTxn(txn, group, ack.proof.identity) catch |err| switch (err) {
+            error.StoreRootEnrollmentChanged => return,
+            else => return err,
+        };
+        ack.verifyCountersignature(a, public) catch |err| switch (err) {
+            error.Forbidden => return,
             else => return err,
         };
         try journal.acceptCollection(a, txn, current, ack.value);

@@ -863,6 +863,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{
             "relational index publication admission requires its own coordinated decoder floor",
             "source receipt admission preserves",
+            "logical collection admission preserves",
+            "relational index publication and other enrolled proof policies",
             "FK generation proof decoder",
             "native FK layout retirement",
             "SQL relation lifetime FK receipts bind actual native position descriptor and enrolled signer",

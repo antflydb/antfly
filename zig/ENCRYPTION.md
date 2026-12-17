@@ -10579,11 +10579,38 @@ pairs each Ed25519 signing domain with its acceptance domain. These strings
 are part of the durable format, including trailing zero bytes where present.
 Compilation rejects duplicate domains and requires a hybrid policy for new
 families. The registry links index ownership, managed-file installation and
-native restore to their respective decoder policies. The two replication
-receipt families share a metadata-group minimum. Twelve registered
-families remain classical. They cover schema validation and logical
-replication capture and collection. A registry entry alone
-does not countersign a receipt.
+native restore to their respective decoder policies. The subscription
+stage and physical acknowledgment receipts share a metadata-group
+minimum. Eleven registered families remain classical. They cover schema
+validation and logical replication capture.
+
+Decoder 348 adds ML-DSA-87 to [logical publication cleanup
+receipts](pkg/antfly/src/api/logical_replication_publisher_attestation.zig).
+Upgrade Raft data owners before activating that decoder. A data owner
+checks that the cleanup request is still authorized, then obtains the
+enrolled key fingerprint for the exact root that observed the operation.
+The countersignature binds the Ed25519 proof, the cleanup permission,
+the purge or marker clearance observation and the completed Raft prefix.
+The catalog rechecks activation and enrollment before accepting either
+action. An enrolled owner that still emits a classical receipt after
+activation leaves the cleanup pending.
+
+Classical receipts omit the new property. The cleanup journal retains
+the observation, so historical entries need no rewritten signatures.
+Enrollment of the replacement verifier and activation of the decoder
+are separate steps. A root without an enrolled verifier continues to
+use Ed25519. The QuePaxa catalog remains at decoder 347 and does not
+admit this command.
+
+The [packaged journal test](e2e/antfly/test_pgwire_replication.py) enrolled
+a classical root, added its ML-DSA-87 verifier and confirmed activation of
+decoder 348. It prepared a published insert, withheld the second signer
+and rolled the transaction back. The pending purge referenced the prepared
+capture and survived a crash of both processes. Restoring the signer
+allowed the purge and marker clearance to finish. The test also required
+a subsequent insert to succeed. The classical case checked publication
+and inserts without a second signer. These checks use one Raft voter.
+A mixed-version voter rollout still needs qualification.
 
 Store-root enrollment and the six relational index proof formats use
 the same [root signer](pkg/antfly-embedded/src/storage/db/root_signing_identity.zig).

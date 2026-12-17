@@ -642,6 +642,7 @@ class HybridProofPolicy(unittest.TestCase):
                 "index_ack_pq_version",
                 "fk_generation_pq_version",
                 "native_initial_child_version",
+                "logical_collection_pq_version",
             }
             <= versions
         )

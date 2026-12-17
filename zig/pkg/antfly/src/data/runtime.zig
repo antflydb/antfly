@@ -34328,7 +34328,8 @@ pub const DataServer = struct {
         const source = try self.ensureKernelOwnerSource();
         const observed = try source.observePublicationCollectionAtRoot(a, group, table, permission, context);
         const value = observed.value orelse blk: {
-            const initial = try self.publicationCaptureProof(CaptureWorker.Proofs.CollectionProof, a, group, ref.namespace, observed.root_generation, permission.realm.incarnation, context);
+            var initial = try self.publicationCaptureProof(CaptureWorker.Proofs.CollectionProof, a, group, ref.namespace, observed.root_generation, permission.realm.incarnation, context);
+            defer std.crypto.secureZero(u8, &initial.root.seed);
             const now = platform_time.monotonicNs();
             const remaining = (context.deadline_ns orelse (now +| 5 * std.time.ns_per_s)) -| now;
             if (remaining == 0) return error.DeadlineExceeded;
@@ -34344,9 +34345,43 @@ pub const DataServer = struct {
             if (applied.root_generation != observed.root_generation) return error.LogicalCaptureControlChanged;
             break :blk applied.value orelse return error.LogicalCaptureReceiptPending;
         };
-        const signer = try self.publicationCaptureProof(CaptureWorker.Proofs.CollectionProof, a, group, ref.namespace, observed.root_generation, permission.realm.incarnation, context);
+        var signer = try self.publicationCaptureProof(CaptureWorker.Proofs.CollectionProof, a, group, ref.namespace, observed.root_generation, permission.realm.incarnation, context);
+        defer std.crypto.secureZero(u8, &signer.root.seed);
         try self.refreshPublicationReceiptStatus(a, group, table, context);
-        return (CaptureWorker.Proofs.CollectionReceipt{ .permission = permission, .value = value, .completed = signer.completed, .proof = signer.proof }).sign(signer.root, a);
+        var receipt = try (CaptureWorker.Proofs.CollectionReceipt{ .permission = permission, .value = value, .completed = signer.completed, .proof = signer.proof }).sign(signer.root, a);
+        // Older catalogs do not understand the signing lookup. Only send it
+        // after activation. Metadata independently enforces the minimum on
+        // every ACK, including one that crossed an activation boundary.
+        const remote = self.remote_metadata orelse return error.MissingMetadataApi;
+        const policy = CaptureWorker.Proofs.CollectionProof.hybrid_policy.?;
+        var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(context.cancellation);
+        const version = try remote.storeRootActivatedVersionWithBudget(.{
+            .deadline_ns = try RemoteMetadataSource.requestDeadlineOnClock(context, remote.awakeNs(), 5 * std.time.ns_per_s),
+            .io = remote.io,
+            .cancellation = &cancellation,
+        });
+        if (policy.active(version)) {
+            try context.ensureActive();
+            const payload = try self.status_source.systemCatalog(a, context, .{ .sql_publication_capture_work = .{ .collection = .{ .signing = .{
+                .permission = permission,
+                .identity = signer.proof.identity,
+            } } } });
+            defer a.free(payload);
+            const parsed = try std.json.parseFromSlice(?[32]u8, a, payload, .{});
+            defer parsed.deinit();
+            if (parsed.value) |expected| {
+                const runtime = try self.ensureBackendRuntime();
+                const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
+                const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+                var pq = (try signing.loadPqIdentity(a, io, self.write_source.replica_root_dir, signer.root.root_incarnation)) orelse
+                    return error.StoreRootEnrollmentChanged;
+                defer std.crypto.secureZero(u8, &pq.seed);
+                if (!std.crypto.timing_safe.eql([32]u8, expected, pq.key_id)) return error.StoreRootEnrollmentChanged;
+                try receipt.countersign(a, &pq);
+            }
+        }
+        try context.ensureActive();
+        return receipt;
     }
 
     fn requirePublicationCollectionPermission(self: *DataServer, a: std.mem.Allocator, permission: PublicationPublisher.GcPermission, context: antfly.public_api.operation.RequestContext) !void {
@@ -48109,6 +48144,10 @@ const RemoteMetadataSource = struct {
     }
 
     fn storeRootActivatedVersion(self: *RemoteMetadataSource) !u16 {
+        return self.storeRootActivatedVersionWithBudget(null);
+    }
+
+    fn storeRootActivatedVersionWithBudget(self: *RemoteMetadataSource, budget: ?antfly.metadata_http_client.RequestBudget) !u16 {
         // Registration probes readiness before every other metadata call it
         // makes. A deterministic workload that injects an unreachable/stale
         // leader through `fetch_head_error` must see that same fault here,
@@ -48118,11 +48157,11 @@ const RemoteMetadataSource = struct {
         if (@import("builtin").is_test) {
             if (self.test_faults.fetch_head_error) |err| return err;
         }
-        return self.withMetadataApiClient(u16, struct {
-            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, _: void) !u16 {
-                return client.storeRootActivatedVersion(base_uri);
+        return self.withMetadataApiClientBudget(u16, struct {
+            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, _: void, attempt: ?antfly.metadata_http_client.RequestBudget) !u16 {
+                return client.storeRootActivatedVersionWithBudget(base_uri, attempt);
             }
-        }.call, {});
+        }.call, {}, budget);
     }
 
     fn storeRootSigningReadiness(self: *RemoteMetadataSource) !bool {

@@ -1708,8 +1708,12 @@ pub const ExternalPreparation = struct {
         for (bindings, self.manifest, self.participants.items, 0..) |candidate, *part, physical, index| {
             const binding = candidate orelse continue;
             try binding.roster.validate();
+            // SQL writers pin the relational version on the physical intent.
+            // Preserve the original intent and lock manifest when hashing it.
+            const version = physical.relational_schema_version orelse part.schema_version orelse return error.CatalogGenerationChanged;
             if (part.route.route.execution != .replicated or binding.roster.relation.physical_table_id != part.route.table_id or
-                part.schema_version != binding.roster.relation.schema_version) return error.CatalogGenerationChanged;
+                version != binding.roster.relation.schema_version or
+                (part.schema_version != null and part.schema_version.? != version)) return error.CatalogGenerationChanged;
             const ns = part.route.route.identity_namespace;
             const digests = try hashing.digests(a, .{
                 .namespace = .{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id },

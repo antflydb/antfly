@@ -546,6 +546,11 @@ pub const BatchRequest = struct {
     /// effect-free controls never acquire a document revision envelope.
     pub fn admittedDocumentVersionScheme(self: @This(), revisions_supported: bool) DocumentVersionScheme {
         if (self.document_version_scheme != .admit_current) return self.document_version_scheme;
+        // Publication PREPARE already bound this exact scheme into its
+        // pre-grant intent. The isolated codec requires the neutral scheme
+        // unless a retained-history owner supplied an explicit revision.
+        if (self.transaction) |command| if (command == .prepare and command.prepare.publication_capture != null)
+            return .admit_current;
         // Planned graph cleanup carries only independently guarded internal
         // retirement keys. Its hint never authorizes user row deletion.
         const row_effects = !self.graph_endpoint_cleanup and (self.writes.len != 0 or self.deletes.len != 0 or self.transforms.len != 0);

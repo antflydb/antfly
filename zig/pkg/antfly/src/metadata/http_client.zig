@@ -947,7 +947,12 @@ pub const MetadataHttpClient = struct {
     /// Zero selects the baseline registration when the route is unavailable on
     /// a released peer. Transient failures and malformed replies remain errors.
     pub fn storeRootActivatedVersion(self: *MetadataHttpClient, base_uri: []const u8) !u16 {
-        return self.storeDecoderReadiness(base_uri, routes.Routes.internal_store_root_readiness, topology_protocol.store_root_uuid_decoder_version);
+        return self.storeRootActivatedVersionWithBudget(base_uri, null);
+    }
+
+    pub fn storeRootActivatedVersionWithBudget(self: *MetadataHttpClient, base_uri: []const u8, budget: ?RequestBudget) !u16 {
+        const ready = (try self.decoderReadiness(metadata_api.StoreDecoderReadiness, base_uri, routes.Routes.internal_store_root_readiness, topology_protocol.store_root_uuid_decoder_version, budget)) orelse return 0;
+        return ready.activated_version;
     }
 
     /// Separate authenticated v18 admission. Old leaders do not expose this

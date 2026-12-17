@@ -3864,7 +3864,11 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         @import("hybrid_proof.zig").Policy.native_initial_child.version()
     else
         0;
-    const envelope_version = @max(index_proof_version, audience_version, receipt_version, fk_proof_version, native_child_version);
+    const collection_version: u16 = if (command == .apply_system_catalog and wire.requiresLogicalCollectionMldsa87(command.apply_system_catalog))
+        @import("hybrid_proof.zig").Policy.logical_collection.version()
+    else
+        0;
+    const envelope_version = @max(index_proof_version, audience_version, receipt_version, fk_proof_version, native_child_version, collection_version);
     if (command == .apply_restore_staging and wire.requiresRestoreReservationOutcome(command.apply_restore_staging)) {
         // Marker detection is conservative on malformed JSON. Do not treat a
         // parse failure as a valid reservation-only capability floor.
@@ -4932,6 +4936,22 @@ test "FK generation proof decoder gates parent and source evidence across catalo
     }
 }
 
+test "logical collection admission preserves the historical decoder and gates countersignature fields" {
+    const a = std.testing.allocator;
+    const legacy =
+        \\{"sql_publication_collection_ack":{"note":"logical_collection_mldsa87"}}
+    ;
+    try std.testing.expectEqual(metadata_topology_protocol.sql_publication_collection_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog = legacy }));
+    for ([_][]const u8{
+        \\{"sql_publication_collection_ack":{"logical_collection_mldsa87":"proof"}}
+        ,
+        \\{"sql_publication_collection_ack":{"logical_collection_mldsa\u00387":null}}
+        ,
+    }) |encoded| {
+        try std.testing.expectEqual(metadata_topology_protocol.logical_collection_pq_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog = encoded }));
+    }
+}
+
 test "source receipt admission preserves the historical prepared decoder and gates escaped evidence" {
     const a = std.testing.allocator;
     try std.testing.expectEqual(metadata_topology_protocol.sql_prepared_lock_handoff_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_sql_prepared_transaction = "{}" }));
@@ -5207,10 +5227,6 @@ pub fn ensureSqlReplicationCatalogCapabilityWithContext(service: anytype, contex
 
 pub fn ensureSqlPublicationSlotControlCapabilityWithContext(service: anytype, context: api_operation.RequestContext) !void {
     try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.sql_publication_slot_control_version);
-}
-
-pub fn ensureSqlPublicationCollectionCapabilityWithContext(service: anytype, context: api_operation.RequestContext) !void {
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.sql_publication_collection_version);
 }
 
 pub fn ensureSqlPublicationCaptureCapabilityWithContext(service: anytype, context: api_operation.RequestContext) !void {

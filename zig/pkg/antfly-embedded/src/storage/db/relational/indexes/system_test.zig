@@ -13241,6 +13241,12 @@ test "native publication capture observes actual owner and binds ordered replay 
         try std.testing.expectEqual(if (i == 2) base_index - 1 else base_index, observed_capacity.position.raft.index);
         demand.capacity = try observed_capacity.grant(a);
         intent.publication_capture = demand;
+        var proposal = intent.asBatch(id, 1);
+        for ([_]bool{ false, true }) |revisions| {
+            try std.testing.expectEqual(db_mod.types.DocumentVersionScheme.admit_current, proposal.admittedDocumentVersionScheme(revisions));
+        }
+        proposal.document_version_scheme = .revision_v1;
+        try std.testing.expectEqual(db_mod.types.DocumentVersionScheme.revision_v1, proposal.admittedDocumentVersionScheme(true));
         try std.testing.expect((try database.observePublicationOutbox(observed_capacity)) == null);
         try std.testing.expect((try database.observePublicationTerminal(observed_capacity)) == null);
         if (i == 2) {

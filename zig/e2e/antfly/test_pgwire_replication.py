@@ -34,6 +34,7 @@ from test_backup_restore import (
     PgwireBackupCluster,
     _assert_markers_absent,
     _assert_table_protection,
+    _enroll_store_root_once,
     _retained_row_markers,
     _wait_for_constraints_enforced,
 )
@@ -41,7 +42,8 @@ from test_standalone_trusted_principal import _token
 
 
 @pytest.mark.e2e_resource("antfly_process")
-def test_journal_publication_requires_enrolled_root():
+@pytest.mark.parametrize("hybrid", [False, True], ids=["classical", "hybrid"])
+def test_journal_publication_requires_enrolled_root(hybrid):
     binary = harness.resolve_binary_path(
         os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
     )
@@ -64,7 +66,7 @@ def test_journal_publication_requires_enrolled_root():
         "PGCONNECT_TIMEOUT": "5",
     }
 
-    def sql(statement):
+    def sql(*statements):
         return subprocess.run(
             [
                 psql,
@@ -75,8 +77,7 @@ def test_journal_publication_requires_enrolled_root():
                 "ON_ERROR_STOP=1",
                 "-v",
                 "VERBOSITY=verbose",
-                "-c",
-                statement,
+                *(arg for statement in statements for arg in ("-c", statement)),
             ],
             env=env,
             capture_output=True,
@@ -85,10 +86,14 @@ def test_journal_publication_requires_enrolled_root():
         )
 
     def eventually(statement):
+        last_error = None
+
         def ready():
+            nonlocal last_error
             result = sql(statement)
             if result.returncode == 0:
                 return True
+            last_error = result.stderr
             # Roster activation changes the write's catalog cut. Only a
             # definite pre-commit rejection may retry this fixture write.
             assert (
@@ -98,7 +103,7 @@ def test_journal_publication_requires_enrolled_root():
             ), result.stderr
             return False
 
-        wait_until(ready, timeout_s=30)
+        assert wait_until(ready, timeout_s=30), (last_error, server.debug_logs())
 
     try:
         eventually("CREATE TABLE publication_probe (id BIGINT PRIMARY KEY)")
@@ -114,39 +119,114 @@ def test_journal_publication_requires_enrolled_root():
             f"{server.metadata_admin_url}/metadata/v1/status", timeout=5
         )
         status.raise_for_status()
-        proof = subprocess.check_output(
-            [
-                binary,
-                "internal",
-                "store-root",
-                "proof",
-                "--replica-root-dir",
-                str(server.replica_root),
-                "--metadata-incarnation",
-                status.json()["metadata_incarnation"],
-                "--node-id",
-                "2",
-                "--store-id",
-                "2",
-            ],
-            timeout=10,
-        )
-        enrollment = requests.post(
-            f"{server.api_url}/store-roots/enroll",
-            data=proof,
-            headers={"content-type": "application/json"},
-            auth=("admin", harness.AUTH_BOOTSTRAP_PASSWORD),
-            timeout=15,
-        )
-        enrollment.raise_for_status()
+        for command in ["proof", "prepare-pq-enrollment"] if hybrid else ["proof"]:
+            proof = subprocess.check_output(
+                [
+                    binary,
+                    "internal",
+                    "store-root",
+                    command,
+                    "--replica-root-dir",
+                    str(server.replica_root),
+                    "--metadata-incarnation",
+                    status.json()["metadata_incarnation"],
+                    "--node-id",
+                    "2",
+                    "--store-id",
+                    "2",
+                ],
+                timeout=10,
+            )
+            _enroll_store_root_once(requests, server.api_url, json.loads(proof))
         admitted = sql(ddl)
         if admitted.returncode != 0:
             assert "ERROR:  40003:" in admitted.stderr, admitted.stderr
+        if hybrid:
+            _check_collection_signer_recovery(server, sql)
         eventually("INSERT INTO publication_probe VALUES (3)")
         duplicate = sql(ddl)
         assert duplicate.returncode != 0 and "ERROR:  42710:" in duplicate.stderr
     finally:
         server.stop()
+
+
+def _check_collection_signer_recovery(server, sql):
+    url = server.metadata_admin_url
+    ready = requests.post(
+        url + "/internal/v1/catalog/store-root-readiness",
+        headers=harness.internal_service_headers(),
+        timeout=5,
+    )
+    ready.raise_for_status()
+    assert ready.json()["activated_version"] >= 348
+
+    def read(request):
+        body = json.dumps(request).encode()
+        response = requests.post(
+            url + "/internal/v1/system-catalog",
+            data=body,
+            headers={
+                **harness.internal_service_headers(),
+                **harness.setting_authority_header(body, "admin"),
+                "Content-Type": "application/json",
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "3000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            },
+            timeout=5,
+        )
+        assert response.ok, response.text
+        return response.json()
+
+    def pending():
+        return read({"sql_publication_capture_work": {"collection": {"next": None}}})
+
+    def record():
+        records = read({"sql_prepared_read": {"gid": "collection_signer_recovery"}})[
+            "records"
+        ]
+        return records[0] if records else None
+
+    assert pending() is None
+    assert wait_until(
+        lambda: read({"sql_publication_capture_work": {"after": None}}) is None,
+        timeout_s=45,
+    ), server.debug_logs()
+    result = sql(
+        "BEGIN",
+        "INSERT INTO publication_probe VALUES (73)",
+        "PREPARE TRANSACTION 'collection_signer_recovery'",
+    )
+    assert result.returncode == 0, (result.stderr, server.debug_logs())
+    prepared = record()
+    assert prepared and prepared.get("publication_captures")
+    # Withhold only the disposable fixture's second signer. A classical
+    # receipt cannot discharge the debt once the enrolled floor is active.
+    key = server.replica_root / "root_signing_identity.v2.checkpoint"
+    saved = key.rename(key.with_suffix(".withheld"))
+    try:
+        result = sql("ROLLBACK PREPARED 'collection_signer_recovery'")
+        assert result.returncode == 0, result.stderr
+        debt = wait_until(pending, timeout_s=20)
+        assert debt and debt["permission"]["action"] == "purge", debt
+        assert (
+            debt["permission"]["debt"]["reference"]
+            == prepared["publication_captures"][0]
+        )
+        server.pause(crash=True)
+        server.resume()
+        assert pending() == debt
+        until = time.monotonic() + 5
+        while time.monotonic() < until:
+            assert pending() == debt
+            time.sleep(0.4)
+    finally:
+        assert not key.exists()
+        saved.rename(key)
+    assert wait_until(lambda: pending() is None, timeout_s=60), (
+        pending(),
+        server.debug_logs(),
+    )
 
 
 def _write_spool_keyring(path, key_id):

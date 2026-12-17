@@ -38,6 +38,7 @@ pub const Family = enum {
     fk_generation,
     source_apply,
     source_physical_ack,
+    logical_collection,
     activation_request,
     activation_approval,
     install,
@@ -74,6 +75,7 @@ pub const Family = enum {
             .fk_generation => "antfly/fk-generation-native-receipt",
             .source_apply => "antfly/source-apply",
             .source_physical_ack => "antfly/source-physical-ack",
+            .logical_collection => "antfly/logical-collection",
             .activation_request => "antfly/managed-raft/activation-request",
             .activation_approval => "antfly/managed-raft/activation-approval",
             .install => "antfly/managed-table/accepted-install",
@@ -131,6 +133,17 @@ pub const Family = enum {
         if (public) |key| return try self.require(key, encoded);
         if (encoded.* != null) return error.Forbidden;
         return null;
+    }
+
+    /// Variable-length wire fields borrow the request arena. Apply the same
+    /// presence and canonical encoding rules as fixed-size proof fields.
+    pub fn admitSlice(self: Family, public: ?*const signing.PqPublicKey, encoded: ?[]const u8) !?Evidence {
+        const bytes = encoded orelse {
+            if (public != null) return error.Forbidden;
+            return null;
+        };
+        if (bytes.len != @sizeOf(EncodedSignature)) return error.Forbidden;
+        return self.bind(public orelse return error.Forbidden, bytes[0..@sizeOf(EncodedSignature)]);
     }
 
     pub fn require(self: Family, public: *const signing.PqPublicKey, encoded: *const ?EncodedSignature) !Evidence {

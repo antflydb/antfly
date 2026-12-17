@@ -555,7 +555,9 @@ pub const relational_activation_commit_version: u16 = 345;
 pub const native_initial_child_version: u16 = 346;
 // Atomic cancellation of a private unlogged FK plan after a signed owner loss.
 pub const lost_initial_child_version: u16 = 347;
-pub const current_version: u16 = lost_initial_child_version;
+/// Enrolled Raft owners countersign logical publication collection receipts.
+pub const logical_collection_pq_version: u16 = 348;
+pub const current_version: u16 = logical_collection_pq_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 
@@ -822,6 +824,15 @@ test "metadata table topology protocol preserves ML-DSA proof requirements acros
     value.version = replication_receipts_mldsa87_version;
     const receipts = try std.json.Stringify.valueAlloc(a, value, .{});
     defer a.free(receipts);
+    value.version = lost_initial_child_version;
+    const before_collection = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(before_collection);
+    value.version = logical_collection_pq_version;
+    const collection = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(collection);
+    try requireRetainedProofActivation(a, before_collection, collection);
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, collection, before_collection));
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, collection, null));
     try requireRetainedProofActivation(a, index_ack, receipts);
     try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, receipts, index_ack));
     try requireRetainedProofActivation(a, binding, index_ack);

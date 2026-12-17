@@ -196,6 +196,30 @@ pub const CollectionReceipt = struct {
     value: publisher.GcObservation,
     completed: local.storage_read_consistency.ReadSafetyBarrier.FrozenProof,
     proof: CollectionProof,
+    logical_collection_mldsa87: ?[]const u8 = null,
+
+    const family: @import("../metadata/hybrid_proof.zig").detached.Family = .logical_collection;
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "logical_collection_mldsa87") and self.logical_collection_mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try @import("../metadata/store_root_enrollment.zig").writeFields(self, writer);
+    }
+
+    pub fn countersign(self: *@This(), a: A, pq: *const signing.PqIdentity) !void {
+        if (self.logical_collection_mldsa87 != null or pq.root_incarnation != self.proof.identity.root_incarnation)
+            return error.Forbidden;
+        try self.validate(a);
+        const encoded = try family.sign(pq, &try self.proof.commitment(try self.logicalDigest(a)));
+        self.logical_collection_mldsa87 = try a.dupe(u8, &encoded);
+    }
+
+    pub fn verifyCountersignature(self: @This(), a: A, public: ?*const signing.PqPublicKey) !void {
+        if (try family.admitSlice(public, self.logical_collection_mldsa87)) |evidence|
+            try evidence.verify(&try self.proof.commitment(try self.logicalDigest(a)));
+    }
 
     fn logicalDigest(self: @This(), a: A) ![32]u8 {
         return capture.canonicalDigest(a, "antfly/logical-collection/v1\x00", .{ .permission_digest = try self.permission.digest(a), .value = self.value, .completed = self.completed });
@@ -213,6 +237,7 @@ pub const CollectionReceipt = struct {
 
     pub fn sign(self: @This(), root: signing.State, a: A) !@This() {
         var result = self;
+        result.logical_collection_mldsa87 = null;
         result.proof = try self.proof.sign(root, try self.logicalDigest(a));
         try result.validate(a);
         return result;
@@ -602,6 +627,30 @@ test "SQL logical replication capture receipts bind exact owner images and contr
     const command = @import("../system_catalog/catalog_mutations.zig").publicationCollectionAckCommand(collected);
     const command_bytes = try std.json.Stringify.valueAlloc(scratch, command, .{});
     try std.testing.expect(@import("../metadata/schema_reader_wire.zig").requiresSqlPublicationCollection(command_bytes));
+    try std.testing.expect(std.mem.indexOf(u8, command_bytes, "logical_collection_mldsa87") == null);
+    const public = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(52))).public_key.toBytes();
+    var pq: signing.PqIdentity = .{ .seed = @splat(52), .root_incarnation = root.root_incarnation, .key_id = signing.pqKeyId(&public) };
+    try collected.verifyCountersignature(a, null);
+    try std.testing.expectError(error.Forbidden, collected.verifyCountersignature(a, &public));
+    var hybrid = collected;
+    pq.root_incarnation += 1;
+    try std.testing.expectError(error.Forbidden, hybrid.countersign(scratch, &pq));
+    pq.root_incarnation = root.root_incarnation;
+    try hybrid.countersign(scratch, &pq);
+    try std.testing.expectError(error.Forbidden, hybrid.countersign(scratch, &pq));
+    try std.testing.expectError(error.Forbidden, hybrid.verifyCountersignature(a, null));
+    const wire = try std.json.Stringify.valueAlloc(scratch, hybrid, .{});
+    const decoded = try std.json.parseFromSliceLeaky(CollectionReceipt, scratch, wire, .{});
+    try decoded.validate(a);
+    try decoded.verifyCountersignature(a, &public);
+    var modified = decoded;
+    modified.completed.applied_index += 1;
+    modified = try modified.sign(root, a);
+    try std.testing.expect(modified.logical_collection_mldsa87 == null);
+    modified.logical_collection_mldsa87 = decoded.logical_collection_mldsa87;
+    try std.testing.expectError(error.Forbidden, modified.verifyCountersignature(a, &public));
+    modified.logical_collection_mldsa87 = "short";
+    try std.testing.expectError(error.Forbidden, modified.verifyCountersignature(a, &public));
     try Journal.acceptCollection(scratch, &abort_txn, cleanup, collected.value);
     try Journal.acceptCollection(scratch, &abort_txn, cleanup, collected.value);
     try std.testing.expect((try Journal.authorizeCollection(scratch, &abort_txn, request.scope.realm.group_id, incarnation, cleanup)) == null);

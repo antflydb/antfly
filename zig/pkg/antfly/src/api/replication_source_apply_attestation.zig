@@ -126,8 +126,8 @@ pub const Receipt = struct {
     }
 
     pub fn verifyPq(self: @This(), a: A, public: *const signing.PqPublicKey) !void {
-        const encoded = try signatureBytes(self.source_receipt_mldsa87 orelse return error.Forbidden);
-        try family.bind(public, encoded).verify(&try commitment(self, a));
+        const evidence = try family.admitSlice(public, self.source_receipt_mldsa87) orelse return error.Forbidden;
+        try evidence.verify(&try commitment(self, a));
     }
 
     pub fn validate(self: @This(), a: A) !void {
@@ -223,8 +223,8 @@ pub const Acknowledged = struct {
     }
 
     pub fn verifyPq(self: @This(), a: A, public: *const signing.PqPublicKey) !void {
-        const encoded = try signatureBytes(self.source_receipt_mldsa87 orelse return error.Forbidden);
-        try family.bind(public, encoded).verify(&try commitment(self, a));
+        const evidence = try family.admitSlice(public, self.source_receipt_mldsa87) orelse return error.Forbidden;
+        try evidence.verify(&try commitment(self, a));
     }
 
     pub fn sign(self: @This(), key: signing.State, a: A) !@This() {
