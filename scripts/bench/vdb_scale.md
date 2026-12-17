@@ -184,7 +184,12 @@ Do not compare binaries that lack the counters on the parent.
 
 For the small Linux test, use the device setup in the following section.
 Start with no experimental variables and use a fresh directory per run.
-Run with node reuse and inheritance set to (0,0), (1,0) and (1,1).
+Run all four combinations of node reuse and inheritance, then reverse
+the order. Compare each to the same binary with both settings off.
+The encoder leases verified nodes from the immutable chain. A freshly
+decoded patch transfers to the cache when the allocators match. Borrowed
+mappings require a copy, and a failed reservation leaves ownership with
+the caller. Materialized overrides win even when a cached node exists.
 
 ```sh
 ANTFLY_BENCH_COLD_ROW_CHAIN=1 ANTFLY_BENCH_ROW_BASE=1 \
@@ -247,6 +252,54 @@ Intermittent worker p95 rose from 1.60–1.67 ms to 1.69–2.23 ms.
 The incremental layout still accumulated 18.01–18.24 s of policy waits
 over the nine drains. This comparison includes other optimizations
 relative to PR defaults. It cannot isolate the cost of either reuse flag.
+
+### WAL node leases and consolidation under load
+
+The focused Linux ARM64 ReleaseFast binary
+`6b8197c2f6388349c7e2e5154e2178c157c863ed8b174db6dce0e9b594450146`
+used the same nine-window settings with WAL node leases. The synthetic
+index grew from 4,096 to 22,528 rows. Each arm had four 512-row commits
+per window. All four combinations of arm order and traffic passed the
+ordered and steady-state gates with identical recovered recall (549/800).
+The last window forced a full rewrite. The candidate reached 228 leaves
+with debt and 990 chunks, clearing both at each drain. These are ranges
+across runs. Ingestion, published and drained figures use the median of
+nine window p95s per run. Worker p95 pools actual overlaps.
+
+| Measurement | PR defaults | Incremental candidate |
+|---|---:|---:|
+| Search during ingestion | 2.31–3.07 ms | 0.96–1.01 ms |
+| Published before drain | 1.19–1.28 ms | 0.77–0.83 ms |
+| Worker, continuous | 1.44–1.55 ms | 1.00–1.06 ms |
+| Worker, intermittent | 1.46–1.49 ms | 2.42–2.45 ms |
+| Drained warm | 1.61–1.80 ms | 0.78–0.93 ms |
+| Reopened interleaved | 1.18–1.25 ms | 0.88–1.00 ms |
+| Guest reads / writes | 3,289 / 113–120 | 270 / 111–116 |
+| Logical bytes per WAL byte | 2.64 | 2.28 |
+| Device write bytes per insert | 1,460 | 1,470 |
+| Active consolidation work | 3.44–3.79 s | 0.21–0.35 s |
+| Eligibility wait over nine drains | 0 s | 18.01–18.27 s |
+| Apply rows/s | 6,547–6,962 | 28,837–29,701 |
+| Rows/s charging work and waits | 2,835–2,945 | 958–977 |
+
+Intermittent runs included 124–127 overlapping candidate queries versus
+3,181–3,199 control queries. At the 72 matched first-cycle positions per
+order, 57 and 60 candidate calls were slower. Excluding position zero,
+candidate p95 still reached 2.22–2.33 ms against 1.54–1.62 ms. Matched
+cycles recorded zero major faults. Mean scoring time
+rose from 0.40–0.41 to 0.74–0.78 ms. With continuous traffic every matched
+position improved in both orders. The policy waits, intermittent tail and
+device write overhead remain reasons to keep these settings experimental.
+The fixture deliberately serializes draining and the next insertion window.
+
+In the separate 768-dimensional cold-chain diagnostic on that same
+binary, both runs with the two reuse settings off issued 857 reads
+(4,403,200 bytes) versus 209 (1,748,992 bytes) with both on. Build plus
+publication took 2.50–2.56 s versus 0.50–0.51 s. All four wrote
+4,091,904 device bytes and recovered 497/800 hits. With reuse first,
+apply took 119.6 ms versus 128.6 ms without it. With reuse second,
+apply took 119.9 ms versus 104.1 ms without it. The read savings
+repeat. These short apply samples cannot establish throughput parity.
 
 ### Isolate cold checkpoint reads
 
@@ -556,6 +609,12 @@ published probes and drain. A request spanning several builds contributes
 one latency and the sum of its overlapping intervals. Report `building`
 separately for drain-only overlap. Older receipts counted only drain
 probes in `building_all`. Keep those populations separate.
+The JSON report aligns each arm’s `window_costs` with the searchable
+boundary. Compare leaf and chunk debt with the work and policy wait,
+device counters per phase, logical bytes per WAL byte, apply rate and
+drain-only search latency. Short drains report count and maximum with
+a null p95. `non_drain_worker_probes` counts pooled requests outside
+drain. Keep the last full rewrite visible alongside earlier deltas.
 Each window still requires active overlap, ordered rankings and
 a passing steady-state comparison. A pooled p95 does not establish p95
 for any individual window. Each arm allows at most 65,536 active samples

@@ -64,6 +64,37 @@ def receipt(arms=("defaults", "rows")):
 
 
 class Lifecycle(unittest.TestCase):
+    def test_worker_costs_follow_fragmentation_window(self):
+        log = receipt()
+        for arm in ("rows", "defaults"):
+            log += f"\ncheckpoint_search arm={arm} phase=building probes=20 p95_ns=100 max_ns=109"
+        window = summarize(log)["rows"]["window_costs"][0]
+        self.assertEqual(window["worker_p95_ms"], 0.0001)
+        self.assertEqual(window["apply_rows_s"], 1000)
+        self.assertEqual(window["chunks"], 12)
+        self.assertEqual(window["device"]["drain"]["writes"], 1)
+        extra = log.replace(
+            "phase=building_all probes=20", "phase=building_all probes=25"
+        )
+        self.assertEqual(summarize(extra)["rows"]["non_drain_worker_probes"], 5)
+        short = log.replace(
+            "phase=building probes=20 p95_ns=100",
+            "phase=building probes=12 p95_ns=null",
+        )
+        self.assertIsNone(summarize(short)["rows"]["window_costs"][0]["worker_p95_ms"])
+        with self.assertRaisesRegex(ValueError, "worker probe mismatch"):
+            summarize(
+                log.replace("phase=building probes=20", "phase=building probes=21", 1)
+            )
+        with self.assertRaisesRegex(ValueError, "invalid worker percentile"):
+            summarize(
+                log.replace(
+                    "phase=building probes=20 p95_ns=100",
+                    "phase=building probes=20 p95_ns=110",
+                    1,
+                )
+            )
+
     def test_cold_payload_diagnostics(self):
         log = (
             "checkpoint_lifecycle rows_first=false calibration=false disk_payload=true\n"
