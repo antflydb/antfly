@@ -1081,6 +1081,74 @@ test "retained read client search cohort never splices lagging owners from two a
     try cold.verify(&rows, opts);
 }
 
+test "retained read client search cohort transfers an issued asymmetric frontier without coordinator state" {
+    const a = std.testing.allocator;
+    const Lookup = struct {
+        state: *Fixture,
+        bytes: []const u8,
+        calls: usize = 0,
+
+        fn load(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: u64, _: RoutingBudget) !?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(0, self.state.held);
+            try std.testing.expectEqual(3, self.state.validated);
+            try std.testing.expectEqual(1, group);
+            try std.testing.expectEqual(7, table);
+            self.calls += 1;
+            return try alloc.dupe(u8, self.bytes);
+        }
+    };
+    const ids = [_]u64{ 10, 4, 8 };
+    const cut = [_]u64{ 103, 206, 305 };
+    const lag = [_]u64{ 2, 1, 4 };
+    const keys = [_][]const u8{ "", "g", "m" };
+    var state = Fixture{ .width = 3, .alignment = .recover };
+    var owners: [3]Fixture.Owner = undefined;
+    var parts: [3]Participant(Fixture.Pin) = undefined;
+    var route: [3]Issuance.Range = undefined;
+    for (ids, 0..) |id, i| {
+        owners[i] = .{ .state = &state, .id = id, .initial = cut[i], .lag = 0 };
+        parts[i] = owners[i].participant(keys[i], if (i + 1 == keys.len) null else keys[i + 1]);
+        route[i] = .{ .group = id, .shard = id, .range = id, .bounds = @splat(@intCast(id)) };
+    }
+    var opts = Fixture.options;
+    opts.metadata_group_id = 1;
+    opts.metadata_incarnation = @as([32]u8, @splat('a'));
+    opts.replay_budget = .init(null);
+    const bytes = capture: {
+        var issuer = opts;
+        issuer.issuance = .{ .generation = 3, .definition = @splat(1), .predecessor = null, .ranges = &route };
+        var cohort = try acquireRouted(Fixture.Pin, a, &parts, &ids, issuer);
+        defer cohort.deinit();
+        break :capture try a.dupe(u8, cohort.candidate orelse return error.MissingStatementFrontier);
+    };
+    defer a.free(bytes);
+    try std.testing.expectEqual(0, state.pinned);
+
+    // Only the storage record survives. A second capture would lose
+    // leadership, so an accepted read must use exactly the certified cut.
+    var lookup = Lookup{ .state = &state, .bytes = bytes };
+    opts.recovery = .{ .ptr = &lookup, .lookup = Lookup.load };
+    for (&owners, lag) |*owner, delta| owner.lag = delta;
+    for (0..4) |trial| {
+        state = .{ .width = 3, .alignment = .lost };
+        for (&owners, 0..) |*owner, i| owner.initial = cut[i] + @as(u64, @intFromBool(i == trial));
+        if (trial < 3) {
+            // One component is already at a later batch. It cannot be
+            // spliced into the earlier publication even if others match.
+            try std.testing.expectError(error.ReadUnavailable, acquireRouted(Fixture.Pin, a, &parts, &ids, opts));
+        } else {
+            var recovered = try acquireRouted(Fixture.Pin, a, &parts, &ids, opts);
+            defer recovered.deinit();
+            try std.testing.expectEqual(3, state.validated);
+            for (ids, cut) |id, revision| try std.testing.expectEqual(revision, (try recovered.reader(id)).revision);
+        }
+        try std.testing.expectEqual(0, state.held);
+        try std.testing.expectEqual(0, state.pinned);
+    }
+    try std.testing.expectEqual(4, lookup.calls);
+}
+
 test "retained read client search cohort cold recovery checks the exact vector after releasing fences" {
     const Lookup = struct {
         state: *Fixture,
