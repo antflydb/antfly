@@ -277,7 +277,12 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         b,
         native_inference_mod,
         "antfly-inference-core",
-        @import("shared_library.zig").inferenceCompileMaxRss(target.result.os.tag, antfly_imports.shared_inference_core, antfly_imports.darwin_release_memory, antfly_imports.darwin_cross_release_memory),
+        @import("shared_library.zig").nativeInferenceCompileMaxRss(b.graph.host.result, target.result, .{
+            .optimize = optimize,
+            .inference_optimize = native_inference_mod.optimize orelse optimize,
+            .strip = strip,
+            .sanitize_thread = antfly_imports.sanitize_thread,
+        }, @import("shared_library.zig").inferenceCompileMaxRss(target.result.os.tag, antfly_imports.shared_inference_core, antfly_imports.darwin_release_memory, antfly_imports.darwin_cross_release_memory)),
     );
     native_inference.link_function_sections = true;
     native_inference.link_data_sections = true;

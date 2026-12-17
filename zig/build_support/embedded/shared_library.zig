@@ -29,6 +29,31 @@ pub fn inferenceCompileMaxRss(os: std.Target.Os.Tag, shared: bool, measured_darw
     return (if (os == .macos and measured_darwin) @as(u64, 8) else 12) * gib;
 }
 
+pub fn nativeInferenceCompileMaxRss(host: std.Target, target: std.Target, profile: struct {
+    optimize: std.lang.Optimize,
+    inference_optimize: std.lang.Optimize,
+    strip: bool,
+    sanitize_thread: bool = false,
+}, fallback: u64) u64 {
+    // Apple Silicon to ARM64 Linux musl peaked at 14,183,366,656 bytes.
+    if (host.os.tag == .macos and host.cpu.arch == .aarch64 and
+        target.os.tag == .linux and target.cpu.arch == .aarch64 and target.abi == .musl and
+        profile.strip and profile.optimize == .fast and profile.inference_optimize == .fast and !profile.sanitize_thread)
+        return @max(fallback, 17 * 1024 * 1024 * 1024);
+    return fallback;
+}
+
+test "Apple Silicon static Linux inference archive reserves measured peak" {
+    const host = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos });
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl });
+    const gib = 1024 * 1024 * 1024;
+    const peak = 14_183_366_656;
+    const claim = nativeInferenceCompileMaxRss(host, target, .{ .optimize = .fast, .inference_optimize = .fast, .strip = true }, 12 * gib);
+    try std.testing.expect(claim >= peak + peak / 4);
+    try std.testing.expectEqual(20 * gib, nativeInferenceCompileMaxRss(host, target, .{ .optimize = .fast, .inference_optimize = .fast, .strip = true }, 20 * gib));
+    try std.testing.expectEqual(12 * gib, nativeInferenceCompileMaxRss(host, target, .{ .optimize = .fast, .inference_optimize = .debug, .strip = true }, 12 * gib));
+}
+
 test "qualified inference core keeps peak margin and fits beside API compilation" {
     const gib = 1024 * 1024 * 1024;
     const claim = inferenceCompileMaxRss(.macos, true, true, false);
