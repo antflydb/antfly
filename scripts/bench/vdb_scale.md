@@ -3277,7 +3277,8 @@ the comparison. Check the exit status even when the report exists.
 
 The report's `costs` array shows the worst per-window p95 change while
 inserting, before consolidation and after consolidation. The steady
-maximum includes the paired live and reopened searches. Worker p95
+maximum includes the paired live and reopened searches and any intermediate
+window pairs in diagnostic runs. Worker p95
 uses two views of the same run. The pool includes all searches that
 overlapped an admitted build, including cooperative pauses. The paired
 view uses only corresponding query positions from the first aligned
@@ -3484,3 +3485,35 @@ Including waits, indexing throughput rose from 2,204–2,236 to
 2,587–2,637 rows/s. Reopen took 1.51–1.65 ms versus 1.16–1.42 ms.
 The next gate uses the 1M snapshot and 250K inserts with disk-backed
 exact vectors. These synthetic results alone do not qualify defaults.
+
+### Lifecycle check at main `60622005de`
+
+The four foreground comparisons with the preceding fixture and workload
+passed on Linux ReleaseFast binary SHA-256
+`86efea45832830dbe183fdbb9253b64673a7c70b07bedcc9b145d5209a8c8bda`.
+All ordered results matched and both arms recovered 549/800 neighbors.
+The smallest steady p95 reduction across all checks was 20.4%. As
+above, worker overlap pools nine windows and the other search rows
+report the final window. Totals cover all nine windows.
+
+| Measurement | PR defaults | Incremental rows |
+|---|---:|---:|
+| Ingestion search p95, ms | 3.08–3.29 | 1.31–1.37 |
+| Published before consolidation p95, ms | 1.72–1.81 | 1.09–1.20 |
+| Background worker overlap p95, ms | 1.50–1.58 | 1.04–1.07 |
+| After consolidation p95, ms | 1.31–1.92 | 0.96–1.01 |
+| Peak fragmented leaves / chunks | 0 / 0 | 228 / 990 |
+| Active consolidation, s | 5.51–5.58 | 1.73–1.85 |
+| Drain including eligibility waits, s | 5.51–5.58 | 6.24–6.40 |
+| Apply and drain rows/s | 2,212–2,229 | 2,614–2,674 |
+| Guest reads | 3,289–3,290 | 270 |
+| Guest writes | 106–120 | 109–116 |
+| Device write bytes per insert | 1,460.00 | 1,469.78 |
+| Device write bytes per WAL byte | 2.666 | 2.300 |
+| HBC reopen, ms | 1.18–1.29 | 1.51–1.82 |
+
+Paired throughput improved 18.1–20.9% including all waits. The incremental
+arm wrote 0.67% more per insert. Its larger WAL denominator lowered the
+write ratio. The separate classic delta reservation and test-only pressure
+cap stayed off. The in-memory exact vectors exclude storage contention
+from fetching exact payloads on the server.
