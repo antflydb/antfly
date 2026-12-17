@@ -3693,6 +3693,8 @@ pub const ProvisionedTableReadSource = struct {
     fn acquireStatement(self: *ProvisionedTableReadSource, comptime local: bool, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) !(if (local) LocalRankedCohort else @import("search_cohort.zig").Cohort(RoutedRankedPin)) {
         const deadline = @min(req.execution_deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
         const budget = self.catalog.budget(self.catalog.deadlineFrom(.{ .deadline_ns = deadline }));
+        if (req.prepared_read_table_id != 0 and req.prepared_read_table_id != prepared.table_id)
+            return error.CatalogGenerationChanged;
         // Alignment borrows the same bounded admission interval as retries.
         // Keep all attempts inside the physical owner and route lifetimes.
         prepared.replay_budget = budget;

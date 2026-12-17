@@ -62814,6 +62814,11 @@ pub const DB = struct {
         // Public query transport attaches response and graph labels even
         // to plain dense requests. Keep the originals for encoding. Actual
         // graph operations and graph coverage claims remain unsupported.
+        // Schema routing validates the prepared table against the owner
+        // before pinning. These transport fields do not affect row selection.
+        remaining.prepared_read_table_id = 0;
+        remaining.response_live_read = false;
+        remaining.omit_resolved_indexes = false;
         remaining.response_table_name = null;
         if (req.graph_queries.len == 0) remaining.graph_owning_table = "";
         if (req.include_stored) remaining.fields = &.{};

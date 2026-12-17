@@ -114,6 +114,14 @@ each of the two alternating write sizes on both branches.
   accelerator, incompatible config or accelerator transfer limit discards
   all partials before scanning. Actual schema changes, owner changes,
   cancellation, authorization and exact scan limits remain errors.
+- [x] Reproduce HTTP schema preparation in the two-owner coordinator
+  test. The parser, default index router and prepared table ID together
+  reproduced `UnsupportedQueryRequest` for a bounded hourly histogram.
+  Both the coordinator and the owner check a nonzero prepared ID before
+  pinning. The storage shape check ignores this validated routing field.
+  A wrong ID returns `CatalogGenerationChanged`. All 14 checks in
+  `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1` passed on
+  each branch with no skips or reported leaks.
 - [ ] Qualify all eight HTTP cases including the bounded unindexed control.
   The older main binary returned correct counts but no shard evidence.
   Require the same observed revision when switching plans. Preserve
@@ -154,6 +162,14 @@ in `zig/`. The following passed on both branches with no skips or leaks.
   require the selected postings and original row to publish together.
   Preserve a single pending slot and recheck after status notification.
   A longer contention interval still needs sustained qualification.
+- [x] Reran each stripped storage test binary 10 times under
+  `/usr/bin/time -l` with suite filters `published text query pins`,
+  `published view survives` and `dense scoped snapshot keeps two tenant rankings`.
+  Each invocation passed 40 tests with zero skips or leaks, including
+  continuous replay, replacement, cancellation and revocation. Process
+  maximum RSS ranged from 113,623,040 to 119,767,040 bytes on main and
+  116,064,256 to 118,472,704 on v0.3.x. Independent test processes do
+  not establish a bound on long-running compaction or disk retention.
 - [x] `lake-native-source-test` (14). Reopen a sparse checkpoint in a
   new scratch directory and publish a second checkpoint. Before the fix
   the LSM parent sync reached above the overlay on main and failed with

@@ -112,6 +112,8 @@ pub const Read = struct {
                 self.alloc.destroy(self);
             }
         };
+        if (input.request.prepared_read_table_id != 0 and input.request.prepared_read_table_id != input.table_id)
+            return error.CatalogGenerationChanged;
         const target = try db.statementFenceSequence(fence);
         const owner = try a.create(Owner);
         errdefer a.destroy(owner);

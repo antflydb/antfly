@@ -392,6 +392,8 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
         .indexes_json = routing.default_indexes_json,
         .placement_role = "data",
     }, &bounded.req);
+    bounded.req.prepared_read_table_id = 7;
+    bounded.req.response_table_name = "docs";
     try std.testing.expect(bounded.req.primary_text_index_name == null);
     try std.testing.expect(bounded.req.index_name == null);
     const hour_req = try primary_routes.rankedShardRequest(alloc, bounded.req) orelse return error.ExpectedTemporalReduction;
@@ -409,6 +411,9 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
         var input = Native.RankedInput{ .table = "docs", .table_id = 7, .schema_version = 999, .request = owned_req };
         try std.testing.expectError(error.SchemaVersionChanged, right.captureRankedReadAtFence(alloc, &fence, input));
         input.schema_version = null;
+        input.request.prepared_read_table_id = 8;
+        try std.testing.expectError(error.CatalogGenerationChanged, right.captureRankedReadAtFence(alloc, &fence, input));
+        input.request.prepared_read_table_id = input.table_id;
         break :blk try right.captureRankedReadAtFence(alloc, &fence, input);
     };
     defer retained.deinit();
