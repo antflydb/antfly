@@ -4302,9 +4302,9 @@ scripts/bench/run_hbc_quick.sh HEAD 16384 mixed
 scripts/bench/run_hbc_quick.sh HEAD 4096 ingest bypass
 ```
 
-The last argument defaults to `local`. Use `bypass` to disable HBC's
+The cache argument defaults to `local`. Use `bypass` to disable HBC's
 local exact-vector cache, as the index manager does when a mapped
-vector generation is present. Both modes use the same memory-backed
+vector generation is present. Both policies default to the same memory-backed
 loader. The comparison isolates cache accounting and lookup overhead
 without simulating storage latency. Only compare revisions under the
 same policy. Both policies use the same binary.
@@ -4326,7 +4326,31 @@ a 64-query verification pass.
 Use Debug for fast correctness checks. For performance comparisons use
 `OPTIMIZE=ReleaseFast`, run the arms sequentially in both orders and
 record interference from other host activity. This fixture isolates
-HBC with an in-memory external vector source. It cannot reproduce
-HTTP shutdown, text replay, cold exact-vector I/O, or the matched VM
-disk limit. Use the seeded trial for those checks and the exhaustive
+HBC from HTTP shutdown and text replay. It does not impose a disk limit. Use the seeded trial for those checks and the exhaustive
 oracle for recall.
+
+
+### Isolating external vector reads
+
+Run the same mixed workload with a private file of exact vectors.
+
+```bash
+scripts/bench/run_hbc_quick.sh HEAD 4096 mixed bypass mapped
+```
+
+The fifth argument selects the vector source. The default is `memory`.
+The `mapped` fixture syncs the file once and allows ordinary OS caching.
+For Linux `cold` trials, place TMPDIR on the measured volume, set
+ANTFLY_BENCH_DENSE_IO_DEVICE to its major:minor pair, and run in a
+dedicated cgroup with a readable io.stat. Use `bypass` to prevent the
+local HBC vector cache from answering the probe.
+
+`cold` evicts only the private exact-vector file before capture and
+the first eight-query pass at each boundary. It checks zero resident
+pages and requires actual loader calls and device reads on each first
+pass. The immediate repeat measures reuse. Posting and metadata pages
+retain their natural residency. Device totals cover the entire cgroup.
+A null counter means unavailable. Loader calls can hit the page cache.
+Compare ordered hashes across modes and keep mapped and cold timing
+series separate. The synthetic file uses contiguous 128-dimensional
+rows and does not model production block placement.

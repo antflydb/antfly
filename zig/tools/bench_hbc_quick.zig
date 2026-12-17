@@ -26,9 +26,70 @@ const Order = [queries][k]u64;
 
 const Source = struct {
     items: []hbc.BatchInsertItem,
+    io: std.Io,
+    file: ?std.Io.File = null,
+    mapping: ?[]align(std.heap.page_size_min) u8 = null,
+    cold: bool,
+    loads: std.atomic.Value(u64) = .init(0),
+
+    fn attach(self: *Source, path: []const u8, data: []const [dims]f32) !void {
+        const file = try std.Io.Dir.createFileAbsolute(self.io, path, .{ .read = true, .exclusive = true });
+        errdefer file.close(self.io);
+        const bytes = std.mem.sliceAsBytes(data);
+        try file.writeStreamingAll(self.io, bytes);
+        try file.sync(self.io);
+        const mapping = try std.posix.mmap(null, bytes.len, .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
+        errdefer std.posix.munmap(mapping);
+        if (self.cold) try std.posix.madvise(mapping.ptr, mapping.len, std.posix.MADV.RANDOM);
+        self.file = file;
+        self.mapping = mapping;
+    }
+    fn deinit(self: *Source) void {
+        if (self.mapping) |mapping| std.posix.munmap(mapping);
+        if (self.file) |file| file.close(self.io);
+    }
+
+    fn drop(self: *Source) !void {
+        if (self.cold) _ = try hbc.QuickDeviceIo.evictMappedFile(std.heap.smp_allocator, self.file.?, self.mapping.?);
+    }
+
+    const Device = hbc.QuickDeviceIo.Device;
+    fn sample(self: *Source) !?Device {
+        if (comptime @import("builtin").os.tag != .linux) return null;
+        return Device.sampleWithIo(self.io);
+    }
+
+    fn report(self: *Source, phase: []const u8, start: ?Device, elapsed: u64, prior: u64, require_read: bool) !void {
+        const count = self.loads.load(.monotonic) - prior;
+        const counters = if (start) |initial| try ((try self.sample()) orelse return error.MissingDevice).difference(initial) else null;
+        std.debug.print("quick_io stage={s} elapsed_ns={} loads={} reads={?} read_bytes={?} writes={?} written_bytes={?}\n", .{ phase, elapsed, count, if (counters) |c| c.reads else null, if (counters) |c| c.bytes else null, if (counters) |c| c.writes else null, if (counters) |c| c.written else null });
+        if (require_read and self.cold and (count == 0 or counters == null or counters.?.reads == 0 or counters.?.bytes == 0)) return error.NoPhysicalReads;
+    }
+
+    fn probe(self: *Source, idx: *Index, expected: Order, phase: []const u8) !void {
+        if (self.mapping == null) return;
+        try self.drop();
+        for (0..2) |pass| {
+            const tag = try std.fmt.allocPrint(std.heap.smp_allocator, "{s}_{s}", .{ phase, if (pass == 0) "first" else "repeat" });
+            defer std.heap.smp_allocator.free(tag);
+            const before = try self.sample();
+            const prior = self.loads.load(.monotonic);
+            const t = now();
+            const actual = try ranking(idx);
+            const elapsed = now() - t;
+            if (!std.meta.eql(actual, expected)) return error.ChangedOrder;
+            try self.report(tag, before, elapsed, prior, pass == 0);
+        }
+    }
+
     fn load(raw: *anyopaque, a: std.mem.Allocator, id: u64, _: []const u8) ![]f32 {
         const self: *Source = @ptrCast(@alignCast(raw));
         if (id == 0 or id > self.items.len) return error.InvalidVector;
+        if (self.mapping) |bytes| {
+            _ = self.loads.fetchAdd(1, .monotonic);
+            const rows: [*]const [dims]f32 = @ptrCast(bytes.ptr);
+            return a.dupe(f32, &rows[id - 1]);
+        }
         return a.dupe(f32, self.items[id - 1].vector);
     }
 };
@@ -125,7 +186,10 @@ fn checkpoint(idx: *Index, full: bool, expected: ?Order, times: []u64) !void {
 pub fn main(init: std.process.Init) !void {
     const alloc = std.heap.smp_allocator;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 5) return error.ExpectedPathSizeModeAndCache;
+    if (args.len != 6) return error.ExpectedSourceMode;
+    const cold = std.mem.eql(u8, args[5], "cold");
+    const mapped = cold or std.mem.eql(u8, args[5], "mapped");
+    if (!mapped and !std.mem.eql(u8, args[5], "memory")) return error.InvalidSource;
     const bypass = std.mem.eql(u8, args[4], "bypass");
     if (!bypass and !std.mem.eql(u8, args[4], "local")) return error.InvalidCacheMode;
     const path = try init.arena.allocator().dupeSentinel(u8, args[1], 0);
@@ -143,7 +207,10 @@ pub fn main(init: std.process.Init) !void {
         item.* = .{ .vector_id = id, .vector = v };
         item.metadata = std.mem.asBytes(&item.vector_id);
     }
-    var src = Source{ .items = items };
+    if (cold and !bypass) return error.ColdRequiresBypass;
+    var src = Source{ .items = items, .io = init.io, .cold = cold };
+    defer src.deinit();
+    if (mapped) try src.attach(try std.fmt.allocPrint(init.arena.allocator(), "{s}.vectors", .{path}), data);
     var resources = hbc.QuickResources.init(.{});
     defer resources.deinit(alloc);
     const config = hbc.HBCConfig{ .dims = dims, .metric = .cosine, .leaf_size = 64, .branching_factor = 32, .quantization_bits = 4, .use_random_ortho_trans = true, .storage_backend = .lsm };
@@ -162,8 +229,13 @@ pub fn main(init: std.process.Init) !void {
         try apply(&idx, items[0..prefix], prefix);
         try checkpoint(&idx, true, null, times);
         const base = try ranking(&idx);
+        try src.probe(&idx, base, "before");
         try steady(&idx, base, "before");
         if (only_search) return;
+        try src.drop();
+        const incoming = try src.sample();
+        const loads = src.loads.load(.monotonic);
+        const capture_start = now();
         {
             var reader: Reader = undefined;
             if (mixed) reader = .{ .snapshot = idx.captureQuerySnapshot() orelse return error.MissingSnapshot, .expected = base, .times = times };
@@ -191,9 +263,16 @@ pub fn main(init: std.process.Init) !void {
             }
             std.debug.print("quick_ingest rows={} ns={} rows_s={}\n", .{ suffix, end - started, suffix * std.time.ns_per_s / @max(1, end - started) });
         }
+        if (mapped) try src.report("capture", incoming, now() - capture_start, loads, false);
         final = try ranking(&idx);
+        try src.probe(&idx, final, "fragmented");
         try steady(&idx, final, "fragmented");
+        const consolidation = try src.sample();
+        const prior_loads = src.loads.load(.monotonic);
+        const begin = now();
         try checkpoint(&idx, false, if (mixed) final else null, times);
+        if (mapped) try src.report("checkpoint", consolidation, now() - begin, prior_loads, false);
+        try src.probe(&idx, final, "published");
         try steady(&idx, final, "published");
     }
     const restart = now();
