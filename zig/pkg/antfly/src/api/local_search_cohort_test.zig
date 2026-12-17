@@ -1451,6 +1451,26 @@ fn hybridOwners(comptime Owner: type, vector_store: bool) !void {
         .include_all_fields = false,
         .fields = &.{"n"},
     };
+    {
+        try left.updateRange(.{ .start = "", .end = "m" });
+        try right.updateRange(.{ .start = "m", .end = "" });
+        var parsed = try query_api.parsePublicQueryRequest(a, null, "docs",
+            \\{"fields":["n"],"select":{"label":{"field":"body"}}}
+        );
+        defer parsed.deinit(a);
+        var projected = req;
+        projected.field_projection_json = parsed.req.field_projection_json;
+        projected.field_projection_plan = parsed.req.field_projection_plan;
+        try Owner.verifyDelivery(&peer.revoke_at_delivery, &coordinator, a, projected);
+        projected.offset = 1;
+        projected.limit = 1;
+        projected.aggregations_json =
+            \\{"total":{"type":"sum","field":"n"}}
+        ;
+        try Owner.verifyDelivery(&peer.revoke_at_delivery, &coordinator, a, projected);
+        try std.testing.expect(peer.held == null and local.held == null);
+        for (registry.slots) |slot| try std.testing.expect(slot.entry == null);
+    }
     const shard = try routes.rankedShardRequest(a, req) orelse return error.ExpectedHybrid;
     var pins = try Owner.acquire(&coordinator, a, shard, false);
     defer pins.deinit();

@@ -5535,10 +5535,10 @@ pub const ProvisionedTableReadSource = struct {
         start_ns: u64,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !query_api.QueryResponse {
-        if (req.aggregations_json.len == 0 and !statement_fusion.enabled(req))
+        if (req.field_projection_json.len == 0 and req.aggregations_json.len == 0 and !statement_fusion.enabled(req))
             return executeRankedPage(self, alloc, alloc, table, req, groups, pins, start_ns, delivery);
 
-        // Row reductions and multi-list fusion retain every shard window.
+        // Scalar projections, reductions and fusion retain whole shard windows.
         // Limit their combined working set independently of row count. Pins
         // and the returned response have separate, longer lifetimes.
         var budget = RankedWorkspace{ .backing = alloc, .limit = 64 << 20 };
@@ -5652,14 +5652,16 @@ pub const ProvisionedTableReadSource = struct {
             if (try executeOwnerRankedQuery(routed, alloc, table_name, &prepared, routing_session.tableRanges(prepared.table_id), prepared.ranked_frontier, req, consistency, start_ns, delivery)) |page| return page;
             if (comptime !control_only_storage_sources) {
                 if (routed.local_read_source == null and routed.distributed_router == null) {
-                    if (try rankedShardRequest(alloc, req)) |shard| capture: {
+                    if (try rankedShardRequest(alloc, statementProjectionInput(req))) |shard| capture: {
                         var ranked = routed.acquireStatement(true, alloc, table_name, &prepared, shard, req.minimum_shard_revisions, consistency) catch |err| switch (err) {
                             error.UnsupportedQueryRequest => break :capture,
                             else => return err,
                         };
                         defer ranked.deinit();
                         try requireRankedRanges(&ranked.pins, routing_session.tableRanges(prepared.table_id));
-                        return try routed.finishRankedQuery(alloc, table_name, req, group_ids, &ranked, start_ns, delivery);
+                        var output = req;
+                        if (query_contract.fieldProjectionStorageEligible(req)) output.defer_stored_projection = true;
+                        return try routed.finishRankedQuery(alloc, table_name, output, group_ids, &ranked, start_ns, delivery);
                     }
                 }
             }
@@ -10330,7 +10332,7 @@ fn reducePinnedBackground(
 // output expressions off the worker wire and evaluate only global winners
 // from retained afterimages, including fields hidden by the public mask.
 fn statementProjectionInput(req: db_mod.types.SearchRequest) db_mod.types.SearchRequest {
-    if (req.field_projection_json.len == 0) return req;
+    if (!query_contract.fieldProjectionStorageEligible(req)) return req;
     var input = req;
     input.field_projection_json = "";
     input.field_projection_plan = null;
@@ -32698,6 +32700,9 @@ fn implementationTests() type {
                 });
                 defer db.close();
                 try db.addIndex(.{ .name = "full_text_index_v0", .kind = .full_text, .config_json = "{}" });
+                // Real admission checks the persisted physical boundaries
+                // against the route, even on a freshly reopened owner.
+                try db.updateRange(if (id == 7001) .{ .start = "", .end = "m" } else .{ .start = "m", .end = "" });
                 try db.batch(.{ .writes = &.{.{ .key = if (id == 7001) "a" else "z", .value = "{\"body\":\"archive\"}" }}, .sync_level = .full_index });
             }
             const FakeCatalog = struct {
@@ -32738,6 +32743,30 @@ fn implementationTests() type {
             const req = db_mod.types.SearchRequest{ .index_name = "full_text_index_v0", .full_text = .{ .match = .{ .field = "body", .text = "archive" } }, .limit = 2 };
             for ([_]bool{ false, true, true }) |cached| {
                 if (cached) source.cache = &cache;
+                {
+                    var selected = try query_api.parsePublicQueryRequest(alloc, null, "docs",
+                        \\{"fields":["missing"],"select":{"label":{"field":"body"}}}
+                    );
+                    defer selected.deinit(alloc);
+                    var projection = req;
+                    projection.include_all_fields = false;
+                    projection.include_stored = true;
+                    projection.fields = selected.req.fields;
+                    projection.field_projection_json = selected.req.field_projection_json;
+                    projection.field_projection_plan = selected.req.field_projection_plan;
+                    var page = (try source.queryAttempt(alloc, "docs", projection, .stale, null)) orelse return error.MissingRankedPage;
+                    defer page.deinit(alloc);
+                    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, page.json, .{});
+                    defer parsed.deinit();
+                    const response_row = parsed.value.object.get("responses").?.array.items[0].object;
+                    try std.testing.expectEqual(2, response_row.get("shard_reads").?.array.items.len);
+                    const rows = response_row.get("hits").?.object.get("hits").?.array.items;
+                    try std.testing.expectEqual(2, rows.len);
+                    for (rows) |row| {
+                        try std.testing.expectEqualStrings("archive", row.object.get("_computed").?.object.get("label").?.string);
+                        try std.testing.expect(!row.object.get("_source").?.object.contains("body"));
+                    }
+                }
                 var prepared = try source.prepareRoutedSpanRead(alloc, "docs", "", "", .{ .search = req }, .stale, readPreparationKindForQuery(req));
                 defer prepared.deinit();
                 try std.testing.expectEqual(2, prepared.group_ids.len);
@@ -33234,7 +33263,7 @@ fn implementationTests() type {
                         try std.testing.expectError(error.RetainedReadScopeChanged, ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, &bounds, null, req, .stale, reader.monotonicNs(), .{ .ptr = &started, .start_fn = Sink.start, .write_fn = Sink.write }));
                         try std.testing.expect(!started);
                         revoke.* = false;
-                        if (req.aggregations_json.len != 0) {
+                        if (req.aggregations_json.len != 0 or req.field_projection_json.len != 0) {
                             const collect = (try ownerRankedShardRequest(a, statementProjectionInput(req))).?;
                             var pins = try acquire(source, a, collect, false);
                             defer pins.deinit();
@@ -33260,13 +33289,13 @@ fn implementationTests() type {
                         try std.testing.expectEqual(2, observations.len);
                         for (observations, ids, 1..) |observation, id, revision| {
                             try std.testing.expectEqual(@as(i64, @intCast(id)), observation.object.get("group_id").?.integer);
-                            try std.testing.expectEqual(@as(i64, @intCast(revision)), observation.object.get("consistency").?.object.get("read_revision").?.integer);
+                            try std.testing.expectEqual(@as(i64, if (req.dense_queries.len != 0) 1 else @intCast(revision)), observation.object.get("consistency").?.object.get("read_revision").?.integer);
                             try std.testing.expect(observation.object.get("freshness").?.object.get("caught_up").?.bool);
                         }
                         const hits = entry.get("hits").?.object.get("hits").?.array.items;
                         if (req.aggregations_json.len != 0) {
                             const sum = entry.get("aggregations").?.object.get("total").?.object.get("value").?;
-                            try std.testing.expectEqual(@as(f64, 5), if (sum == .integer) @as(f64, @floatFromInt(sum.integer)) else sum.float);
+                            try std.testing.expectEqual(@as(f64, if (req.dense_queries.len != 0) 10 else 5), if (sum == .integer) @as(f64, @floatFromInt(sum.integer)) else sum.float);
                         }
                         try std.testing.expectEqual(@min(req.limit, 2), hits.len);
                         for (hits) |hit| {
@@ -33276,7 +33305,19 @@ fn implementationTests() type {
                                 try std.testing.expect(row.object.contains("n"));
                                 if (req.field_projection_json.len != 0) {
                                     const computed = hit.object.get("_computed") orelse return error.MissingComputedField;
-                                    try std.testing.expectEqualStrings("archive", computed.object.get("label").?.string);
+                                    const label = computed.object.get("label") orelse return error.MissingComputedField;
+                                    if (req.dense_queries.len == 0) {
+                                        try std.testing.expectEqualStrings("archive", label.string);
+                                    } else {
+                                        const expected: []const u8 = switch (row.object.get("n").?.integer) {
+                                            1 => "archive",
+                                            2 => "archive archive",
+                                            3 => "other",
+                                            4 => "archive in the long tail",
+                                            else => return error.MixedHybridPage,
+                                        };
+                                        try std.testing.expectEqualStrings(expected, label.string);
+                                    }
                                 }
                             } else try std.testing.expect(row == .null);
                         }
