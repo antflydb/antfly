@@ -20270,8 +20270,20 @@ pub const IndexManager = struct {
                 .none => return error.ExperimentalPostingCaptureOwnershipInvalid,
             }
         }
-        if (options.replay_window and entry.index.deferReplayForPostingCapacity())
-            return error.PostingRowBackpressure;
+        if (options.replay_window) switch (entry.index.postingReplayAdmission()) {
+            .capture => {},
+            .retry => return error.PostingRowBackpressure,
+            .publish => {
+                // Completion normally takes backup then apply. We already
+                // own apply, so never block acquiring the backup fence here.
+                // Capture must choose its mutation base *after* the swap.
+                if (!self.native_backup_pin_mu.tryLock()) return error.PostingRowBackpressure;
+                defer self.native_backup_pin_mu.unlock();
+                if (!try entry.index.publishReadyExperimentalPostingCheckpointForRecovery() and
+                    entry.index.experimentalPostingCheckpointBuildPresent())
+                    return error.PostingRowBackpressure;
+            },
+        };
         var capture_exact_vectors = false;
         if (self.vector_block_storage != null) {
             if (entry.index.experimentalPostingDurableAppliedSequence()) |posting_sequence| {
@@ -55770,6 +55782,44 @@ test "completed native publication defers to capture ownership without starting 
     const captured_current = try native_backup.readFileAlloc(alloc, runtime.io(), current_path, 1024 * 1024);
     defer alloc.free(captured_current);
     try std.testing.expectEqualStrings(generation.current_bytes, captured_current);
+
+    // A replay window arrives after a capacity deferral. The completed
+    // checkpoint has lost its notification and no maintenance turn runs.
+    // A backup in the CURRENT-to-hardlink gap must keep ownership first.
+    resources.dense_replay_headroom = true;
+    try entry.index.beginExperimentalPostingMutationCapture();
+    try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 2, .vector = &.{ 1, 0 }, .metadata = "doc:2" }}, .{ .skip_vector_store = true });
+    try entry.index.persistExperimentalPostingSidecarAtAppliedSequence(2, .{});
+    try std.testing.expect(try entry.index.requestExperimentalPostingFullCheckpointForReadiness());
+    const pending = entry.index.experimental_posting_checkpoint_build.?;
+    const stop_at = platform_time.monotonicNs() +| 10 * std.time.ns_per_s;
+    while (!pending.completed.load(.acquire)) {
+        if (platform_time.monotonicNs() >= stop_at) return error.TestUnexpectedResult;
+        try runtime.io().sleep(.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(pending.flattened_wal_bytes > 0);
+    pending.replay_deferred = true;
+    pending.pacing.forced.store(true, .release);
+    const replay: IndexManager.DensePostingCaptureOptions = .{ .replay_window = true };
+    try std.testing.expect(entry.apply_mutex.tryLock());
+    defer entry.apply_mutex.unlock();
+    {
+        try std.testing.expect(manager.native_backup_pin_mu.tryLock());
+        defer manager.native_backup_pin_mu.unlock();
+        const blocked = manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay);
+        if (blocked) |lease| {
+            if (lease) |owned| try manager.cancelDensePostingSidecarCaptureLeaseByName("completion", owned);
+            return error.ReplayReenteredBeforeWalHandoff;
+        } else |err| try std.testing.expectEqual(error.PostingRowBackpressure, err);
+        try std.testing.expect(!entry.index.experimentalPostingMutationCaptureActive());
+        try std.testing.expectEqual(pending, entry.index.experimental_posting_checkpoint_build.?);
+    }
+    const fresh = (try manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay)).?;
+    defer manager.cancelDensePostingSidecarCaptureLeaseByName("completion", fresh) catch unreachable;
+    try std.testing.expect(fresh.ownsLifecycle());
+    try std.testing.expect(entry.index.experimental_posting_checkpoint_build == null);
+    try std.testing.expectEqual(@as(u64, 0), entry.index.experimental_posting_write_store.?.wal_committed_bytes);
+    try std.testing.expectEqual(@as(?u64, 2), entry.index.experimentalPostingDurableAppliedSequence());
 }
 
 test "read-only vector generation load preserves unpublished writer files" {

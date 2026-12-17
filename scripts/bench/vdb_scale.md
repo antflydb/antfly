@@ -225,9 +225,10 @@ Each experimental arm changes one setting from shipping.
 * **headroom** enables `ANTFLY_EXPERIMENT_REPLAY_HEADROOM`. Before a fresh
   replay window, defer to an in-flight checkpoint of the same WAL when
   less than twice the last committed state batch remains free. The reserve
-  is capped at 64 MiB. The estimate resets on open. A completed worker
-  must allow replay to proceed so publication can make progress. The
-  512 MiB append limit remains authoritative.
+  is capped at 64 MiB. The estimate resets on open. After a deferral, publish the
+  completed checkpoint before starting another replay window. If a backup
+  owns the publication fence, retry without opening a mutation capture.
+  The 512 MiB append limit remains authoritative.
 * **broad** enables `ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE`. Compare a
   full native rewrite with patch reconstruction when one overlay touches
   at least three quarters of the published node count. Only WAL-triggered
@@ -240,6 +241,16 @@ deferred builder), `broad_rewrite_started` and `wal_capacity_rejection`
 inconclusive. Compare committed bytes per row, worker time, scheduled
 reads, write p95, catch-up, restart, and ranking against shipping. A
 larger full checkpoint may save random reads at the cost of more writes.
+
+For a small encoding control, run
+`ANTFLY_BENCH_BATCH_PROFILE=1 zig build antfly-cold-split-test -j2` from
+`zig/` and inspect `checkpoint_pair`. The fixture adds one or 128 vectors
+to a 256-row four-bit index. It encodes a delta in memory and forces a
+full rewrite from the same captured mutations. It checks the overlay
+breadth decision and compares filtered rankings before publication,
+after the full rewrite and after reopening. It bypasses the production
+WAL size threshold. The byte counts measure encoding only. The fixture
+does not install the delta or measure physical I/O.
 
 ### Compare search effort on the recovered index
 
