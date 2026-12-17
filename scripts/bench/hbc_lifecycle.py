@@ -449,6 +449,9 @@ def summarize(log, *, payload_only=False):
         "unknown loader",
     )
     result = {"loader": modes[0] if modes else "unreported"}
+    if any(k == "idle_poll" for k, _ in records):
+        require(get("idle_poll")[0] == {"ms": "50"}, "unknown idle polling interval")
+        result["diagnostic_poll_ms"] = 50
     if any(k == "lifecycle" for k, _ in records):
         config = get("lifecycle")[0].copy()
         order = config.pop("rows_first")
@@ -1094,6 +1097,9 @@ def check_orders(a, b):
         and a["sustained_drain"] == b["sustained_drain"],
         "unmatched load",
     )
+    require(
+        all("diagnostic_poll_ms" not in r for r in (a, b)), "diagnostic idle polling"
+    )
     require(all(r.get("payload") is None for r in (a, b)), "induced payload faults")
     require(all(r["matched_idle"] is None for r in (a, b)), "diagnostic burst")
     require(
@@ -1309,7 +1315,8 @@ if __name__ == "__main__":
     if args.require_full:
         check_cycle_coverage(report)
     if args.require_full and (
-        report.get("configuration", {}).get("calibration") != "false"
+        "diagnostic_poll_ms" in report
+        or report.get("configuration", {}).get("calibration") != "false"
         or report.get("configuration", {}).get("paired_windows") == "true"
         or report.get("payload") is not None
     ):

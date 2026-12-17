@@ -343,6 +343,42 @@ run. Three of four runs failed this additional check. Keep the setting
 experimental. These small burst results do not establish a gain on
 large replacement indexes.
 
+### Check sensitivity to the idle polling interval
+
+The fixture rechecks eligibility after each declined request. A 500 ms
+poll can make a short timer appear much longer. To isolate this effect,
+prefix the ordinary four-run `run_hbc_lifecycle.sh` command with
+`ANTFLY_BENCH_FINE_IDLE_POLL=1` and use a fresh output directory. This
+changes only the recheck interval to 50 ms. It preserves the quiet
+period, debt limits and checkpoint admission rules. Sustained mode
+keeps searching between polls. Intermittent mode submits one search per
+poll, so its request count can rise. Compare each profile with the same
+profile and arm order at 500 ms. Check ordered digests, work time, waits
+and throughput including drain. The wrapper emits one
+`*.diagnostic.json` per run. The acceptance comparator rejects this
+cadence even when both arms used it.
+
+With Linux ReleaseFast fixture SHA-256
+`8437f1f18f8a3f4f751523f003bc1d633c962f8d3f3a7543823ab29b15432df2`,
+all four 50 ms diagnostics matched the ordered digests of their 500 ms
+counterparts at `f44f7a843d`. The following ranges span the two load
+profiles and both arm orders. Times include all nine windows.
+
+| Incremental rows | 500 ms recheck | 50 ms diagnostic |
+|---|---:|---:|
+| Waiting for eligibility, s | 4.50–4.56 | 1.06–1.11 |
+| Active work, s | 1.84–1.89 | 1.84–1.90 |
+| Total drain, s | 6.34–6.44 | 2.90–2.96 |
+| Apply and drain, rows/s | 2,587–2,637 | 5,069–5,212 |
+| Worker overlap search p95, ms | 1.03–1.05 | 1.02–1.05 |
+| Device reads | 270 | 269–270 |
+
+The default layout delivered 2,219–2,225 rows/s at the finer interval.
+Polling granularity explains most of the measured incremental wait in
+this small fixture. The database has its own wakeup and admission paths.
+Use the 500 ms measurements for the existing gate and measure server
+timing independently.
+
 ### Small full rewrites after an append burst
 
 Use the adaptive idle schedule above. At the eight-delta limit an

@@ -42048,6 +42048,9 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             // Publish already-running ingestion work before waiting for
             // younger debt to age. Never charge the timer to a worker.
             const sustained = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_SUSTAINED_DRAIN");
+            // Diagnostic only. Keep the ordinary qualification cadence
+            // and the production quiet-period policy unchanged.
+            const poll_ms: u64 = if (lifecycle and platform.env.getenvBool("ANTFLY_BENCH_FINE_IDLE_POLL")) 50 else 500;
             const wake_control = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_MATCH_IDLE");
             const burst = 8;
             var baseline: [burst]fixture.ServingProbe.Sample = undefined;
@@ -42102,9 +42105,9 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                             const limit = age + RowCheckpointSchedule.quiet_ns;
                             if (age_wait_ns >= limit) return error.StalledIdleDebt;
                             const sleep_start = nowNs();
-                            const budget = @min(limit - age_wait_ns, 500 * std.time.ns_per_ms);
+                            const budget = @min(limit - age_wait_ns, poll_ms * std.time.ns_per_ms);
                             if (lifecycle) {
-                                // Keep rechecking the actual scheduler twice a second in
+                                // Keep rechecking the actual scheduler at the same rate in
                                 // both profiles. Only the intervening reader load differs.
                                 while (true) {
                                     if (waiting.remaining().len == 0) return error.IncompletePhaseSampling;

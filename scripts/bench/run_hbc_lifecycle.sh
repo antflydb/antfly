@@ -24,6 +24,11 @@ fixture=$1
 device=$2
 number=$3
 out=$4
+fine=${ANTFLY_BENCH_FINE_IDLE_POLL:-0}
+case "$fine" in
+    0|1) ;;
+    *) echo "ANTFLY_BENCH_FINE_IDLE_POLL must be 0 or 1" >&2; exit 2 ;;
+esac
 mkdir -- "$out"
 shasum -a 256 "$fixture" >"$out/sha256"
 cat >"$out/profile.env" <<'EOF'
@@ -54,6 +59,10 @@ ANTFLY_BENCH_WINDOWS=9
 ANTFLY_CHECKPOINT_PREFIX=4096
 ANTFLY_BENCH_RESTART_PATH=fixture
 EOF
+if [[ $fine == 1 ]]; then
+    echo "Diagnostic 50 ms polling only. No qualification verdict." >&2
+    echo ANTFLY_BENCH_FINE_IDLE_POLL=1 >>"$out/profile.env"
+fi
 failed=0
 for arm in 10 11 00 01; do
     log=$out/$arm.log
@@ -73,7 +82,15 @@ for arm in 10 11 00 01; do
             grep -q '^checkpoint_gate .*ordered=true' "$log" || { tail -10 "$log" >&2; exit 1; }
             failed=1
         }
+    if [[ $fine == 1 ]]; then
+        grep -qx 'checkpoint_idle_poll ms=50' "$log" || { echo "Missing diagnostic marker" >&2; exit 1; }
+        python3 "$(dirname "$0")/hbc_lifecycle.py" "$log" >"$out/$arm.diagnostic.json" || {
+            [[ -s "$out/$arm.diagnostic.json" ]] || exit 1
+            failed=1
+        }
+    fi
 done
+if [[ $fine == 1 ]]; then exit "$failed"; fi
 python3 "$(dirname "$0")/hbc_lifecycle.py" --require-foreground "$out/10.log" \
     --opposite-order "$out/11.log" --other-load "$out/00.log" "$out/01.log" >"$out/report.json"
 exit "${failed:-0}"
