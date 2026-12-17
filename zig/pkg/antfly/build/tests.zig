@@ -7672,6 +7672,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     docstore_test_mod.addImport("antfly_regex", options.antfly_imports.regex);
     docstore_test_mod.addImport("antfly_schema_openapi", options.antfly_imports.schema_openapi);
     options.antfly_imports.configure(b, docstore_test_mod, true);
+    const visibility_tests = b.addTest(.{
+        .root_module = docstore_test_mod,
+        .filters = &.{"docstore statement timeline"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-statement-apply-test", "Verify durable commit admission, rollback and late resolution")
+        .dependOn(&addFilteredTestRunArtifact(b, visibility_tests).step);
+
     const docstore_unit_tests = b.addTest(.{
         .root_module = docstore_test_mod,
         .filters = &.{ "storage.docstore.", "storage.transactions.", "storage.range_protection." },

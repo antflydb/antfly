@@ -103,11 +103,24 @@ The independent storage oracle also passed on both branches using
 intersection, plus invalid coverage, clock exhaustion and reserved votes.
 These are tests of the selection rules. Live failover remains unqualified.
 
-The earlier server run failed a two-shard resumed sort on both branches.
-The v0.3.x published Lake receipt barrier also returned a storage 503.
-Keep both gates open until rerun. An independent failure after reranking
-can leave a retained binding and exhaust capacity for a subsequent query.
+On both branches `zig build antfly-statement-apply-test -Dstrip=true -j1`
+passed a DocStore rollback/reopen test and a TxnManager intent test.
+They cover lower-bound rejection, a delayed commit after a close, abort,
+owner mismatch, a missing oldest vote, and rejection of unstamped
+mutation or resolution. The ordered storage primitive remains opt-in.
+Replicated negotiation, coordinator decision persistence, all-writer
+coverage and a real multi-owner restart test remain activation blockers.
 
+The previous two-shard 422 reproduced with a text-postings collector
+and a short resumed window. Main `2bd49811fa` and release `37110c3cc5`
+passed one- and two-shard forward, backward and empty cursor pages after
+restart. With `ANTFLY_E2E_COMPOSED_CONCURRENT_WRITES=1` the local
+retention, composed Lake and distributed finalization selection passed
+11/11 on main and 10/11 on release. The release published Lake receipt
+barrier returned a storage 503 with no change to the Lake-specific
+unavailable counters. Both Lake cases passed in isolation on rerun.
+Keep this gate open. An independent failure after reranking can leave
+a retained binding and exhaust capacity for a subsequent query.
 
 ### December 17, statement retention and source scope
 

@@ -151,6 +151,7 @@ pub const GlobalReplayKind = enum(u8) {
     latest_sequence = 0x03,
     replication_applied = 0x04,
     ordered_document_applied = 0x05,
+    statement_timeline = 0x5d,
     artifact_presence = 0x20,
     asset_source_index = 0x21,
     child_range_outbox = 0x22,

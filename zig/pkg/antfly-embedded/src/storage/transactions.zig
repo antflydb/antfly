@@ -633,7 +633,25 @@ pub const DagUploadCompletion = struct {
     stage_metadata: *const fn (*anyopaque, Allocator, *backend_erased.Batch) anyerror!void,
 };
 
+const visibility_receipts = @import("db/apply_receipts.zig");
+const range_visibility = visibility_receipts.visibility;
+const TimelineEffect = struct {
+    entry: range_visibility.Entry,
+    command: range_visibility.Command,
+
+    fn stage(self: TimelineEffect, batch: anytype, writes: []const docstore.KVPair, deletes: []const []const u8) !void {
+        // Never allow an independently supplied receipt to overwrite this
+        // decision. Duplicate entries are handled before entering phase two.
+        for (writes) |pair| if (range_visibility.reserved(pair.key)) return error.InvalidTimelineRecord;
+        for (deletes) |key| if (range_visibility.reserved(key)) return error.InvalidTimelineRecord;
+        if (try visibility_receipts.stageVisibility(batch, self.entry, self.command) != .apply)
+            return error.InvalidTimelinePosition;
+    }
+};
+
 pub const ResolutionExtraBatch = struct {
+    /// Only an authenticated durable phase-two decision may supply this.
+    timeline_decision: ?struct { entry: range_visibility.Entry, commit: ?@import("statement_timeline.zig").Time } = null,
     /// Internal phase-two evidence obtained from the pinned authority route.
     dag_source_acceptances: []const DagPreparedSource.Acceptance = &.{},
     /// Present only when the trusted publication writer supplies the artifact
@@ -761,6 +779,7 @@ pub const ReplicationAcknowledgement = struct {
 };
 
 pub const MutationExtraBatch = struct {
+    timeline_vote: ?struct { entry: range_visibility.Entry, assignment: range_visibility.Assignment } = null,
     /// A replicated coordinator ACK may race with an external ABORT that
     /// arrived before BEGIN and already resolved its only local participant.
     ordered_coordinator_ack: bool = false,
@@ -1748,6 +1767,12 @@ pub const TxnManager = struct {
             try @import("committed_history.zig").requireCompletionReservation(&probe, namespace[0..24].*, frozen.value.admission);
         } else if (extra_batch.completion_owner != null) return error.SourceTransactionIdentityConflict else if (try self.keyExists(@import("committed_history.zig").policy_key)) return error.ChangefeedCapabilityUnsupported;
         const first_prepare = record.prepared_known and !record.prepared and record.intent_revision == 0;
+        if (!first_prepare and try self.keyExists(&range_visibility.intentKey(txn_id))) return error.TimelineDecisionRequired;
+        if (extra_batch.timeline_vote != null and (!first_prepare or intents.len == 0 or extra_batch.publication_prepare_sink != null or extra_batch.external_decision_owner != null or record.dag_source_required)) return error.InvalidTimelineVote;
+        const timeline_effect: ?TimelineEffect = if (extra_batch.timeline_vote) |vote|
+            .{ .entry = vote.entry, .command = .{ .prepare = .{ .id = txn_id, .vote = vote.assignment } } }
+        else
+            null;
         const source_input_key = makeSidecarKey(dag_source_input_prefix, txn_id);
         if (record.dag_source_required and !extra_batch.dag_source_provisional) {
             const vote = extra_batch.dag_prepare orelse return error.GraphConstraintAttemptConflict;
@@ -2158,6 +2183,8 @@ pub const TxnManager = struct {
         const ticket = try self.applyBatchStaged(writes.items, extra_batch.deletes, null, .{
             .previous = if (previous_admission) |old| old.reservation() else 0,
             .next = admission.reservation(),
+            .timeline_id = txn_id,
+            .timeline = timeline_effect,
             .dag_batch = if (changes_sources or extra_batch.dag_prepare != null or extra_batch.dag_source != null or extra_batch.dag_source_provisional) .{ .prepare = .{ .id = txn_id, .payload = extra_batch.dag_prepare, .source = extra_batch.dag_source, .changes_sources = changes_sources, .first_prepare = first_prepare, .source_provisional = extra_batch.dag_source_provisional } } else null,
             .capture = if (extra_batch.publication_prepare_sink) |sink| .{ .id = txn_id, .sink = sink } else null,
             .publication = .{ .source = extra_batch.replication_prepare, .input = extra_batch.publication_capture, .id = txn_id, .revision = record.intent_revision, .intents = intents },
@@ -2549,6 +2576,7 @@ pub const TxnManager = struct {
         extra_batch: ResolutionExtraBatch,
         legacy_terminal: ?LegacyTerminalResolution,
     ) !StagedResolutionOutcome {
+        if (extra_batch.timeline_decision != null and (extra_batch.external_decision_owner != null or legacy_terminal != null or extra_batch.source_retirement != null)) return error.InvalidTimelineDecision;
         if (legacy_terminal != null and (extra_batch.source_retirement != null or extra_batch.source_scope != null or extra_batch.source_purpose != null)) return error.InvalidSourceAdmission;
         if (extra_batch.source_retirement) |ordered| {
             const proof = try ordered.command.proof();
@@ -2678,6 +2706,11 @@ pub const TxnManager = struct {
             if (record.intent_revision != expected) return error.IntentSnapshotChanged;
         }
         const was_terminal = record.status != .pending;
+        const timeline_effect: ?TimelineEffect = if (extra_batch.timeline_decision) |decision| blk: {
+            if (status == .pending or (status == .committed) != (decision.commit != null) or
+                (was_terminal and record.intents_resolved_known and record.intents_resolved)) return error.InvalidTimelineDecision;
+            break :blk .{ .entry = decision.entry, .command = .{ .resolve = .{ .id = txn_id, .commit = decision.commit } } };
+        } else null;
         if (record.external_decision_owner) |owner| {
             if (extra_batch.external_decision_owner) |requested| {
                 try requested.validate();
@@ -2781,7 +2814,7 @@ pub const TxnManager = struct {
             try completion_deletes.append(self.alloc, &prepared_key);
             try completion_deletes.appendSlice(self.alloc, extra_batch.completion_deletes);
             const admission = try self.loadIntentAdmission(self.alloc, txn_id);
-            const ticket = try self.applyBatchStagedWithHistory(completion_writes.items, completion_deletes.items, null, .{ .previous = if (admission) |value| value.reservation() else 0, .next = 0, .dag_batch = dag_batch, .dag_source_resolution = .{ .id = txn_id, .status = status, .required = record.dag_source_required, .acceptances = extra_batch.dag_source_acceptances } }, null, extra_batch.source_scope_cut, extra_batch.source_retirement, legacy_terminal);
+            const ticket = try self.applyBatchStagedWithHistory(completion_writes.items, completion_deletes.items, null, .{ .previous = if (admission) |value| value.reservation() else 0, .timeline_id = txn_id, .timeline = timeline_effect, .next = 0, .dag_batch = dag_batch, .dag_source_resolution = .{ .id = txn_id, .status = status, .required = record.dag_source_required, .acceptances = extra_batch.dag_source_acceptances } }, null, extra_batch.source_scope_cut, extra_batch.source_retirement, legacy_terminal);
             return .{ .outcome = .{
                 .applied = false,
                 .replay_sequence = record.replay_sequence,
@@ -3006,6 +3039,8 @@ pub const TxnManager = struct {
         const admission = try self.loadIntentAdmission(self.alloc, txn_id);
         const ticket = try self.applyBatchStagedWithHistory(writes.items, deletes.items, extra_batch.replay, .{
             .previous = if (admission) |value| value.reservation() else 0,
+            .timeline_id = txn_id,
+            .timeline = timeline_effect,
             .next = 0,
             .dag_batch = dag_batch,
             .dag_source_resolution = .{
@@ -5486,6 +5521,8 @@ pub const TxnManager = struct {
 
     const Capture = struct { id: TxnId, sink: @import("publication_prepare_sink.zig").Sink };
     const ReservationChange = struct {
+        timeline_id: ?TxnId = null,
+        timeline: ?TimelineEffect = null,
         dag_batch: ?DagBatch = null,
         dag_source_resolution: ?struct {
             id: TxnId,
@@ -5568,6 +5605,13 @@ pub const TxnManager = struct {
             .maximum = capture.sink.max_bytes,
         } else {};
         const batch = if (recording) &recorder else &raw_batch;
+        if (reservation) |change| if (change.timeline == null) {
+            if (change.timeline_id) |id| try range_visibility.requireUnreserved(&raw_batch, id);
+        };
+        if (reservation) |change| if (change.timeline) |effect| {
+            if (recording) return error.InvalidTimelineRecord;
+            try effect.stage(&raw_batch, writes, deletes);
+        };
         if (reservation) |change| if (change.dag_source_resolution) |resolve| if (resolve.upload_completion) |generated| {
             const transport = @import("db/artifact_publication_transport.zig");
             const held = (try transport.DagCustody.read(batch, resolve.id)) orelse return error.GraphConstraintNotReady;
@@ -8844,13 +8888,17 @@ test "transaction point reads do not clone runtime lsm mutable state" {
     var intent_batch = try mgr.collectIntentBatch(alloc, txn_id);
     defer intent_batch.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), intent_batch.writes.len);
+    // The batch binds the header, membership and values to one immutable
+    // root. The backend counts that retain as a snapshot call even when it
+    // copies no entries. Point probes above must still take zero snapshots.
+    const reason = @backingInt(lsm_backend.MutableSnapshotReason.bound_read_txn);
+    const captured = backend.snapshotMaintenanceStats().mutable_snapshot_clone_by_reason[reason];
+    try std.testing.expectEqual(before.mutable_snapshot_clone_by_reason[reason].calls + 1, captured.calls);
     try mgr.resolveIntents(txn_id, .aborted, 2000);
     try std.testing.expect(!try mgr.hasIntents(txn_id));
     const after_lifecycle = backend.snapshotMaintenanceStats();
-    try std.testing.expectEqual(
-        before.mutable_snapshot_clone_by_reason[@backingInt(lsm_backend.MutableSnapshotReason.bound_read_txn)].calls,
-        after_lifecycle.mutable_snapshot_clone_by_reason[@backingInt(lsm_backend.MutableSnapshotReason.bound_read_txn)].calls,
-    );
+    try std.testing.expectEqual(captured.calls, after_lifecycle.mutable_snapshot_clone_by_reason[reason].calls);
+    try std.testing.expectEqual(before.mutable_snapshot_clone_by_reason[reason].bytes_total, after_lifecycle.mutable_snapshot_clone_by_reason[reason].bytes_total);
 }
 
 test "transaction intent manifest rolls forward legacy in-flight intents" {
@@ -9087,6 +9135,87 @@ test "recoverTransactions keeps recent pending transactions" {
     const intent_val = try store.get(alloc, intent_key);
     defer alloc.free(intent_val);
     try std.testing.expect(intent_val.len > 0);
+}
+
+test "docstore statement timeline reserves and resolves with real transaction intents" {
+    const a = std.testing.allocator;
+    const path = try tempTestPath(a, "ordered-visibility");
+    defer a.free(path);
+    cleanupTestDir(path);
+    defer cleanupTestDir(path);
+    const owner = range_visibility.Owner{ .lineage = @splat(21), .incarnation = @splat(22) };
+    const id: TxnId = @splat(7);
+    const T = @import("statement_timeline.zig").Time;
+    const entry = struct {
+        fn at(index: u64) range_visibility.Entry {
+            return .{ .owner = owner, .term = 5, .index = index, .predecessor = index - 1 };
+        }
+    }.at;
+    const key = "timeline:prepared";
+    const writes = [_]WriteIntent{.{ .key = key, .value = "installed" }};
+    {
+        var store = try DocStore.open(a, path, .{});
+        defer store.close();
+        {
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            _ = try visibility_receipts.stageVisibility(&txn, entry(1), .{ .baseline = T.tick(1) });
+            try txn.commit();
+        }
+        var mgr = try TxnManager.init(a, &store);
+        defer mgr.deinit();
+        try mgr.initTransaction(id, 100);
+        var prepare = MutationExtraBatch{ .timeline_vote = .{
+            .entry = entry(2),
+            .assignment = .{ .physical = 1, .dependency = T.tick(1), .proposed = T.tick(1) },
+        } };
+        try std.testing.expectError(error.StaleTimelineAssignment, mgr.writeIntentsExtraBatch(id, &writes, &.{}, prepare));
+        try std.testing.expect(!try mgr.hasIntents(id));
+        prepare.timeline_vote.?.assignment.proposed = T.tick(3);
+        try mgr.writeIntentsExtraBatch(id, &writes, &.{}, prepare);
+        try std.testing.expect(try mgr.hasIntents(id));
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        _ = try visibility_receipts.stageVisibility(&txn, entry(3), .{ .close = T.tick(9) });
+        try txn.commit();
+    }
+    {
+        var store = try DocStore.open(a, path, .{});
+        defer store.close();
+        var mgr = try TxnManager.init(a, &store);
+        defer mgr.deinit();
+        try std.testing.expectError(error.TimelineDecisionRequired, mgr.writeIntents(id, &writes, &.{}));
+        try std.testing.expectError(error.TimelineDecisionRequired, mgr.resolveIntents(id, .committed, 200));
+        try std.testing.expectError(error.TimelineDecisionRequired, mgr.resolveIntents(id, .aborted, 200));
+        try std.testing.expectError(error.InvalidTimelineDecision, mgr.resolveIntentsWithExtraBatch(id, .committed, 200, .{
+            .timeline_decision = .{ .entry = entry(4), .commit = T.tick(2) },
+        }));
+        try std.testing.expect(try mgr.hasIntents(id));
+        {
+            var read = try store.beginReadTxn();
+            defer read.abort();
+            const marker = (try visibility_receipts.readOrderedApplyReceiptTxn(&read)).?;
+            try std.testing.expectEqual(3, marker.index);
+            const observed = try range_visibility.component(&read, owner, marker, &.{});
+            try std.testing.expectEqual(@as(?T, T.tick(3)), observed.unresolved_min);
+        }
+        _ = try mgr.resolveIntentsWithExtraBatch(id, .committed, 200, .{
+            .timeline_decision = .{ .entry = entry(4), .commit = T.tick(5) },
+        });
+        try std.testing.expect(!try mgr.hasIntents(id));
+    }
+    var store = try DocStore.open(a, path, .{});
+    defer store.close();
+    const row = try getVisibleDoc(&store, a, key);
+    defer a.free(row);
+    try std.testing.expectEqualStrings("installed", row);
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    const marker = (try visibility_receipts.readOrderedApplyReceiptTxn(&read)).?;
+    try std.testing.expectEqual(4, marker.index);
+    const observed = try range_visibility.component(&read, owner, marker, &.{});
+    try std.testing.expectEqual(@as(?T, null), observed.unresolved_min);
+    try std.testing.expectEqual(T.tick(9), observed.closed);
 }
 
 test "recoverTransactions resolves committed orphaned intents and cleans old record" {
