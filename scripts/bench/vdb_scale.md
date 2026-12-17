@@ -2115,7 +2115,14 @@ the guest data disk to both trials. Compare using
 Here `$DEVICE` is the major and minor pair from the guest. Supply the
 device path to the driver and the numeric pair to the comparison.
 
-The candidate adds adaptive row idle scheduling to `row_inherit`. The
+The candidate adds adaptive row idle scheduling to `row_inherit`.
+After the initial server campaign at `1ccb16bd9a`, the resident
+maintenance sweep also revisits due row debt after the last write when
+adaptive scheduling and batch repacking are both enabled. It can stage a
+checkpoint on a resident base with only a WAL overlay. This is independent
+of space reclamation. The sweep skips cold owners, busy writers, foreground
+pressure, latency-sensitive replay and shutdown. An existing builder keeps
+its publication slot. Record the binary revision when comparing campaigns. The
 comparison requires actual WAL folding and published row manifests,
 unchanged serving order and identical replacement rankings before and
 after restart. It flags missing physical read savings or a write byte

@@ -12677,18 +12677,29 @@ pub const HBCIndex = struct {
             self.experimental_posting_maintenance_capture_active or self.generationRepairPending() or
             self.treeLinkRepairPending()) return false;
         const store = if (self.experimental_posting_write_store) |*active| active else return false;
-        if (store.poisoned or store.deltaSegmentCount() == 0 or postingCheckpointRunsInline(store.storage)) return false;
+        if (store.poisoned or postingCheckpointRunsInline(store.storage)) return false;
+        const manager = self.resource_manager orelse return false;
+        if (manager.shouldDeferSoftCompactionForDerivedReplay() or self.shouldDeferOptionalPostingMaintenance()) return false;
+        const depth = store.deltaSegmentCount();
         if (!self.experimental_posting_read_generation_mu.tryLock()) return false;
-        const eligible = blk: {
+        const trigger: CheckpointTrigger = blk: {
             defer self.experimental_posting_read_generation_mu.unlock();
             const generation = self.experimental_posting_read_generation orelse return false;
-            const root = experimentalPostingRootState(generation) orelse return false;
-            break :blk self.idleRowRewriteDue(root);
+            if (manager.dense_idle_row_gc and depth > 0) {
+                const root = experimentalPostingRootState(generation) orelse return false;
+                if (self.idleRowRewriteDue(root)) break :blk .row_space;
+            }
+            // The final writer may leave before its row debt matures.
+            // Retry on the resident sweep, including a base with only a
+            // WAL overlay. A conservative inherited deadline alone is not
+            // evidence of live fragments. Never open a cold store here.
+            if (!manager.dense_adaptive_row_idle or !manager.dense_batch_row_repack or
+                generation.row_debt_totals.leaves == 0) return false;
+            break :blk self.rowRepackTriggerForGeneration(generation, .idle, depth, store.wal_committed_bytes) orelse return false;
         };
-        if (!eligible) return false;
         // A rejected staging reservation must not cause a tight retry loop.
         errdefer self.row_checkpoint_schedule.last_checkpoint_activity.store(nowNs(), .release);
-        return self.startPostingCheckpointFor(store, .full, .row_space);
+        return self.startPostingCheckpointFor(store, if (trigger == .row_space) .full else null, trigger);
     }
 
     /// Starts or publishes opportunistic posting compaction at an explicit
@@ -21296,6 +21307,12 @@ pub const HBCIndex = struct {
     fn rowRepackTrigger(self: *const HBCIndex, phase: RowCheckpointSchedule.Phase, delta_count: usize, wal_bytes: u64) ?CheckpointTrigger {
         const generation = @constCast(self).retainCurrentExperimentalPostingReadGeneration() orelse return null;
         defer generation.release();
+        return self.rowRepackTriggerForGeneration(generation, phase, delta_count, wal_bytes);
+    }
+
+    // Caller holds the generation lock or a retained generation. Inspect
+    // counters only, without resolving a manifest or acquiring storage.
+    fn rowRepackTriggerForGeneration(self: *const HBCIndex, generation: *const ExperimentalPostingReadGeneration, phase: RowCheckpointSchedule.Phase, delta_count: usize, wal_bytes: u64) ?CheckpointTrigger {
         if (generation.row_debt_deadline_ns == std.math.maxInt(u64)) return null;
         const at = nowNs();
         const schedule = &self.row_checkpoint_schedule;
@@ -38369,9 +38386,49 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
                 debt.*.?.observed_ns = 0;
                 current.row_debt_deadline_ns = 0;
             }
-            try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, checkpoint_kind));
+            const saved_gc = manager.dense_idle_row_gc;
+            const saved_batch_repack = manager.dense_batch_row_repack;
+            const saved_adaptive = manager.dense_adaptive_row_idle;
+            if (checkpoint_kind == .delta) {
+                // No new commit or runUntilIdle call after the final deletion.
+                // The periodic maintenance path must revisit mature debt and
+                // stage a delta even with space reclamation disabled.
+                manager.dense_idle_row_gc = false;
+                manager.dense_batch_row_repack = true;
+                manager.dense_adaptive_row_idle = false;
+                try std.testing.expect(!try idx.startIdleRowReclamation());
+                manager.dense_adaptive_row_idle = true;
+                idx.row_checkpoint_schedule.last_commit.store(0, .release);
+                manager.beginForegroundQuery();
+                const blocked = idx.startIdleRowReclamation();
+                manager.finishForegroundQuery();
+                try std.testing.expect(!try blocked);
+                manager.foreground_query_quiet_until_ns.store(0, .release);
+                manager.foreground_write_quiet_until_ns.store(0, .release);
+                manager.beginLatencySensitiveDerivedReplay();
+                const replaying = idx.startIdleRowReclamation();
+                manager.finishLatencySensitiveDerivedReplay();
+                try std.testing.expect(!try replaying);
+                manager.latency_sensitive_derived_replay_quiet_until_ns.store(0, .release);
+                manager.physical_maintenance_stopping.store(true, .release);
+                try std.testing.expect(!try idx.startIdleRowReclamation());
+                manager.physical_maintenance_stopping.store(false, .release);
+                try std.testing.expect(try idx.startIdleRowReclamation());
+                try std.testing.expect(!try idx.startIdleRowReclamation());
+            } else {
+                try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, checkpoint_kind));
+            }
             const build = idx.experimental_posting_checkpoint_build.?;
+            try std.testing.expectEqual(checkpoint_kind, build.kind);
             build.awaitCompletion();
+            manager.dense_idle_row_gc = saved_gc;
+            manager.dense_batch_row_repack = saved_batch_repack;
+            manager.dense_adaptive_row_idle = saved_adaptive;
+            if (checkpoint_kind == .delta) {
+                if (build.build_error) |err| return err;
+                try std.testing.expect(build.idle_repack);
+                try std.testing.expect(build.result.?.repacked_leaves > 0);
+            }
             // Deterministically keep installation behind another source commit.
             build.completed.store(false, .release);
             var completion_gate = true;

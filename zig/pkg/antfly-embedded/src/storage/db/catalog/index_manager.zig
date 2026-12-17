@@ -12641,7 +12641,7 @@ pub const IndexManager = struct {
             // start new consolidation in the same turn.
             if (manager.dense_checkpoint_builders.load(.acquire) != 0) {
                 _ = try self.publishCompletedDensePostingCheckpoints();
-            } else if (manager.dense_idle_row_gc) {
+            } else if (manager.dense_idle_row_gc or (manager.dense_adaptive_row_idle and manager.dense_batch_row_repack)) {
                 for (self.dense_indexes.items) |*entry| {
                     if (!entry.native_physical_v2 or self.repairUnavailable(entry.config.name)) continue;
                     if (!self.native_backup_pin_mu.tryLock()) break;
