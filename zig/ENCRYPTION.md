@@ -10831,8 +10831,17 @@ durable abort decision and confirmed that the original capture remained
 unresolved by a terminal proof. It restored the signer without replaying
 the statement. The standalone test included a crash while the key was
 absent. The encrypted Raft test withheld all three data signers and checked
-the recovered rows on each voter. After a standalone read-index timeout,
-the isolated case and the complete three-case rerun passed.
+the recovered rows on each voter.
+
+During standalone restart, a historical Raft owner could block while
+joining its transaction recovery worker. The next committed entry needed
+that owner to close before it could open its own descriptor. Replay-only
+owners now leave participant recovery to the serving owner, which reopens
+against the current catalog. Six consecutive standalone hybrid runs
+recovered within the original deadline. Each read back both committed
+rows, excluded the aborted insert and checked that collection finished.
+The test retries reads only after restoring the signer. It never repeats
+the indeterminate rollback.
 
 At decoder 348 the packaged journal test enrolled
 a classical root, added its ML-DSA-87 verifier and confirmed activation of

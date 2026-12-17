@@ -551,7 +551,27 @@ def _check_collection_signer_recovery(server, sql, url, roots, insert, restart=N
         while time.monotonic() < until:
             assert blocked()
             time.sleep(0.4)
-    assert wait_until(lambda: record() is None and pending() is None, timeout_s=60), (
+    # HTTP health can precede owner replay, and native boot itself can
+    # require the withheld signer. Verify the restarted data path once keys
+    # are back, within the same recovery deadline as collection. Only retry
+    # reads. A successful read with a missing or aborted row is a failure.
+    replayed = restart is None
+    last_read_error = None
+
+    def recovered():
+        nonlocal replayed, last_read_error
+        if not replayed:
+            rows = sql("SELECT id FROM publication_probe ORDER BY id")
+            if rows.returncode:
+                last_read_error = rows.stderr
+                return False
+            assert rows.stdout.splitlines() == ["1", "2"], rows
+            replayed = True
+        return record() is None and pending() is None
+
+    assert wait_until(recovered, timeout_s=60), (
+        replayed,
+        last_read_error,
         record(),
         pending(),
         server.debug_logs(),

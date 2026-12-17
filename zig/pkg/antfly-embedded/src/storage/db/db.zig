@@ -7302,7 +7302,7 @@ pub const DB = struct {
     }
 
     fn traceClose(comptime phase: []const u8) void {
-        if (builtin.is_test and types.write_stall_trace.enabled())
+        if (types.write_stall_trace.enabled())
             std.log.info("antfly_close phase={s} at_ns={d}", .{ phase, monotonicTimeNs() });
     }
 
@@ -7322,6 +7322,7 @@ pub const DB = struct {
             // ordinary interval. Best-effort: close must proceed even if this
             // fails (the DB is going away either way; the next open recomputes
             // status from progress and catalog).
+            traceClose("flush_progress");
             if (executor_ready) self.flushAppliedSequencesForIdle() catch |err| {
                 std.log.warn("close-time applied-sequence flush failed err={s}", .{@errorName(err)});
             };
@@ -7334,6 +7335,7 @@ pub const DB = struct {
                     self.native_query_collector = null;
                 }
             }
+            traceClose("schema_stop");
             self.local_execution.schema_reconcile.stop();
             traceClose("repair_stop");
             self.stopArtifactRepairMetadataWorker();
@@ -7342,10 +7344,14 @@ pub const DB = struct {
             self.artifact_producer_scheduler.deinit(self.alloc);
             self.stopPortableActivationRetryWorker();
             self.stopQuarantineRetryWorker();
+            traceClose("source_stop");
             self.group_source_owner.stop(self.backend_runtime.io());
+            traceClose("graph_stop");
             self.stopGraphEndpointCleanupWorker();
+            traceClose("transaction_stop");
             self.transaction_owner.deinitRuntime(self.runtime_alloc);
             self.transaction_runtime = null;
+            traceClose("publication_stop");
             self.local_execution.source_publication.stop(self.backend_runtime.io() orelse std.Options.debug_io);
             self.local_execution.merge_artifact_layout.clear();
             self.local_execution.online_merge_reader.retire(self.backend_runtime.io() orelse std.Options.debug_io, null);

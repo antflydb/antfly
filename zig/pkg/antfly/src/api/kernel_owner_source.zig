@@ -2289,7 +2289,10 @@ pub const ProvisionedKernelOwnerSource = struct {
                         error.StorageKernelOwnerTransitionRequired,
                         error.StorageReadTemporarilyUnavailable,
                         error.StorageBusy,
-                        => request.retry_delay_ms = 2,
+                        => {
+                            self.traceApplyOpenRetry(request, err);
+                            request.retry_delay_ms = 2;
+                        },
                         error.Canceled => {},
                         else => {
                             const now_ns = platform_time.monotonicNs();
@@ -2347,6 +2350,57 @@ pub const ProvisionedKernelOwnerSource = struct {
             self.mutex.unlock();
             io.sleep(.fromMilliseconds(retry_delay_ms), .awake) catch {};
         }
+    }
+
+    // Snapshot under the registry lock. Logging must never hold up a lease
+    // release or prolong an owner transition.
+    fn traceApplyOpenRetry(self: *ProvisionedKernelOwnerSource, request: *ApplyOpen, err: anyerror) void {
+        if (!db_types.write_stall_trace.enabled()) return;
+        const now = platform_time.monotonicNs();
+        if (now < request.next_log_ns) return;
+        const first = request.next_log_ns == 0;
+        request.next_log_ns = now +| std.time.ns_per_s;
+        if (first) return;
+        var contended = true;
+        var reservation: ?u64 = null;
+        var same_group = false;
+        const state: ?struct {
+            users: usize,
+            releases: usize,
+            draining: bool,
+            exclusive: bool,
+            pending: bool,
+            retired: bool,
+            closing: bool,
+            handoff: []const u8,
+            graph_ready: bool,
+        } = blk: {
+            if (!self.mutex.state.tryLock()) break :blk null;
+            defer self.mutex.state.unlock();
+            contended = false;
+            if (self.mutex.reservations.first()) |slot| reservation = slot.group;
+            same_group = self.mutex.reservations.forGroup(request.group_id) != null;
+            for (self.entries.items) |entry| {
+                if (entry.group_id != request.group_id or !std.mem.eql(u8, entry.table_name, request.table_name)) continue;
+                break :blk .{
+                    .users = entry.active_users,
+                    .releases = entry.pending_apply_releases.load(.acquire),
+                    .draining = entry.catalog_drain_pending,
+                    .exclusive = entry.exclusive_active,
+                    .pending = entry.exclusive_pending,
+                    .retired = entry.retired,
+                    .closing = entry.closing,
+                    .handoff = @tagName(entry.startup_handoff),
+                    .graph_ready = entry.graph_replay_indexes_prepared,
+                };
+            }
+            break :blk null;
+        };
+        std.log.info("data raft owner retry group_id={} table={s} index={?} err={s} refresh={} contended={} reservation={?} same_group={} owner={any}", .{
+            request.group_id, request.table_name,              if (request.entry) |receipt| receipt.index else null,
+            @errorName(err),  request.refresh_serving_catalog, contended,
+            reservation,      same_group,                      state,
+        });
     }
 
     fn acquireApplyControlOwner(self: *ProvisionedKernelOwnerSource, request: *ApplyOpen, projection_failure: *?anyerror) !Lease {
@@ -5913,7 +5967,12 @@ pub const ProvisionedKernelOwnerSource = struct {
                     return false;
                 }
             };
-        } else entry.owner.deinit();
+        } else {
+            const trace_close = db_types.write_stall_trace.enabled();
+            if (trace_close) std.log.info("antfly_stall_owner_close group={d} phase=begin at_ns={d}", .{ entry.group_id, platform_time.monotonicNs() });
+            entry.owner.deinit();
+            if (trace_close) std.log.info("antfly_stall_owner_close group={d} phase=end at_ns={d}", .{ entry.group_id, platform_time.monotonicNs() });
+        }
         switch (resume_lock) {
             .state => lock(&self.mutex.state),
             .lifecycle => lock(&self.mutex),
@@ -7290,7 +7349,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         scope.close(scope);
     }
 
-    fn transactionRecoveryConfig(self: *ProvisionedKernelOwnerSource) abi.TransactionRecoveryConfig {
+    fn transactionRecoveryConfig(self: *ProvisionedKernelOwnerSource, controls: ReadControls) abi.TransactionRecoveryConfig {
+        // A replay-only owner is replaced before serving. Its close must not
+        // join a participant resolver waiting for progress on the very Raft
+        // group whose committed entries are being replayed. The next serving
+        // open recovers durable participants from the current catalog.
+        if (controls.historical_raft_apply) return .{};
         const source = if (self.transaction_recovery_source) |*value| value else return .{};
         const options = source.options();
         if (!options.enabled) return .{};
@@ -11364,7 +11428,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .notify = if (self.runtime_status_cache != null or self.runtime_status_change_hook != null) targetAdvanced else null,
                 .status_changed = if (self.runtime_status_change_hook != null) statusChanged else null,
             },
-            .transaction_recovery = self.transactionRecoveryConfig(),
+            .transaction_recovery = self.transactionRecoveryConfig(controls),
             .runtime_hooks = self.runtimeHooksConfig(),
             .has_initial_range = @intFromBool(controls.native_adoption == null and descriptor.initial_range != null),
             .initial_range_start = .fromSlice(if (controls.native_adoption != null) "" else if (descriptor.initial_range) |range| range.start else ""),
@@ -17270,7 +17334,11 @@ test "owner recovery bulk callback preserves bounded identities and uncertain st
     var owner = ProvisionedKernelOwnerSource.init(std.testing.allocator, "unused", undefined, read_gate.alreadyReadSafeBarrier());
     defer owner.deinit();
     owner.transaction_recovery_source = .{ .ptr = &recorder, .vtable = &.{ .options = Recorder.options, .owns = Recorder.owns, .resolve = Recorder.resolve, .acknowledge = Recorder.single, .acknowledge_many = Recorder.many, .cleanup = Recorder.cleanup } };
-    const config = owner.transactionRecoveryConfig();
+    const replay = owner.transactionRecoveryConfig(.{ .historical_raft_apply = true });
+    try std.testing.expectEqual(@as(u8, 0), replay.enabled);
+    try std.testing.expect(replay.callback_ctx == null and replay.open_scope_fn == null);
+    const config = owner.transactionRecoveryConfig(.{});
+    try std.testing.expectEqual(@as(u8, 1), config.enabled);
     const acknowledge = config.acknowledge_participants_fn orelse return error.MissingBulkCallback;
     const txn: abi.TxnId = .{ .bytes = @splat(4) };
     const participants = [_]abi.BorrowedBytes{ .fromSlice("first"), .fromSlice("second") };
@@ -17478,7 +17546,7 @@ test "raft batch round trips external transaction recovery authority through nat
     var probe: Probe = .{};
     var control: ProvisionedKernelOwnerSource = undefined;
     control.transaction_recovery_source = .{ .ptr = &probe, .vtable = &Probe.full };
-    var config = control.transactionRecoveryConfig();
+    var config = control.transactionRecoveryConfig(.{});
     const callback = @import("../storage/transaction_recovery_callback.zig").resolveExternal;
     try callback(config, @splat(4), "peer", .committed, 20, expected);
     for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.Timeout }) |err| {
