@@ -2371,6 +2371,7 @@ pub fn canonicalHierarchyChildrenRequestIsValid(req: SearchRequest) bool {
     @setEvalBranchQuota(100_000);
     comptime auditHierarchyChildrenSearchRequestFields();
     const children = req.hierarchy_children orelse return !req.hierarchy_parent_admitted;
+    if (children.unit_artifact_name) |name| if (name.len == 0 or children.artifact_name != null) return false;
     if (children.literal_hint) |hint| if (children.artifact_name == null or !hint.valid()) return false;
     if (req.hierarchy_parent_admitted and children.artifact_name == null) return false;
     if (children.parent_level != .source or children.level != .unit) return false;
@@ -2610,6 +2611,9 @@ pub const MemberLiteralHint = struct {
     }
 };
 pub const HierarchyChildrenRequest = struct {
+    /// Optional scope for ordered extraction units. artifact_name selects
+    /// the distinct member scan with its own cursor and admission rules.
+    unit_artifact_name: ?[]const u8 = null,
     literal_hint: ?MemberLiteralHint = null,
     artifact_name: ?[]const u8 = null,
     parent_id: []const u8 = "",
