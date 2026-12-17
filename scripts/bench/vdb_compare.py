@@ -912,15 +912,7 @@ def ingestion_windows(path, device, baseline, samples, initial_rows=0):
     return result
 
 
-def worker_windows(root, device, samples, *, terminal=None):
-    """Attribute only intervals bracketed by two guest monotonic observations."""
-    with (root / "progress.jsonl").open() as stream:
-        records = [r for r in map(json.loads, stream) if r["table"] == "replacement"]
-    if not any("monotonic_ns" in r["system"] for r in records):
-        return None
-    if terminal is not None:
-        # The failure sample brackets activity without implying a new frontier.
-        records.append(terminal)
+def checkpoint_intervals(root):
     # Queue, admission and worker times share the container's CLOCK_MONOTONIC.
     # Retain failed builds as real competing work. Never infer an end time
     # from the eventual publication or a sample of the searchable frontier.
@@ -937,6 +929,8 @@ def worker_windows(root, device, samples, *, terminal=None):
             if not key or not key[-1]:
                 return {"unavailable": "untimed checkpoint"}
             if start:
+                if key in starts:
+                    return {"unavailable": "ambiguous checkpoint"}
                 starts.add(key)
                 continue
             if key in workers:
@@ -959,6 +953,21 @@ def worker_windows(root, device, samples, *, terminal=None):
         else:
             merged.append((start, end))
 
+    return merged
+
+
+def worker_windows(root, device, samples, *, terminal=None):
+    """Attribute only intervals bracketed by two guest monotonic observations."""
+    with (root / "progress.jsonl").open() as stream:
+        records = [r for r in map(json.loads, stream) if r["table"] == "replacement"]
+    if not any("monotonic_ns" in r["system"] for r in records):
+        return None
+    if terminal is not None:
+        # The failure sample brackets activity without implying a new frontier.
+        records.append(terminal)
+    merged = checkpoint_intervals(root)
+    if isinstance(merged, dict):
+        return merged
     groups = {}
     ordered = sorted(samples, key=lambda x: x["i"])
     pos = worker = 0
@@ -1464,7 +1473,17 @@ def paired_scan_costs(waves, slots):
         diffs = [
             value(mid) - (value(pre) + value(post)) / 2 for pre, mid, post in triples
         ]
+        # A cold or interrupted trailing wave can invert the sign of the
+        # symmetric estimate. Keep both effects on the same matched rows.
         return {
+            "overlap_minus_before": math.fsum(
+                value(mid) - value(pre) for pre, mid, _ in triples
+            )
+            / len(triples),
+            "after_minus_before": math.fsum(
+                value(post) - value(pre) for pre, _, post in triples
+            )
+            / len(triples),
             "mean": math.fsum(diffs) / len(diffs),
             "slower": sum(x > 0 for x in diffs),
             "max": max(diffs),
@@ -1482,7 +1501,7 @@ def paired_scan_costs(waves, slots):
 
 
 def scan_comparison(receipts, device):
-    """Isolate a competing scan. No writes, consolidation or qualification verdict."""
+    """Compare competing scans. Restores may start background checkpoint work."""
     reports = {}
     reference = None
     receipts = tuple(receipts)
@@ -1530,7 +1549,26 @@ def scan_comparison(receipts, device):
         )
         reference = identity
         report = reports[arm] = {}
-        for name, wave in waves.items():
+        intervals = receipt.get("_checkpoint_intervals")
+        previous = 0
+        for name in ("before", "overlap", "after"):
+            wave = waves[name]
+            coverage = {"unavailable": "missing guest clock or worker log"}
+            if wave.get("guest_ns") is not None:
+                left, right = wave["guest_ns"]
+                check(
+                    type(left) is type(right) is int and previous < left < right,
+                    "invalid wave clock",
+                )
+                previous = right
+                if isinstance(intervals, list):
+                    overlap_ns = sum(
+                        max(0, min(end, right) - max(start, left))
+                        for start, end in intervals
+                    )
+                    coverage = {"window_ns": right - left, "worker_ns": overlap_ns}
+                elif isinstance(intervals, dict):
+                    coverage = intervals
             rows = wave["requests"]
             counts = serving_counts(rows, 16)
             check(
@@ -1558,6 +1596,7 @@ def scan_comparison(receipts, device):
             report[name] = {
                 **counts,
                 "completed": len(done),
+                "checkpoint": coverage,
                 "io": io,
                 "latency_ms": summary([r["ms"] for r in done])
                 if len(done) >= 20
@@ -2398,7 +2437,15 @@ if __name__ == "__main__":
         print(
             json.dumps(
                 scan_comparison(
-                    [json.loads((p / "summary.json").read_text()) for p in args.trials],
+                    [
+                        {
+                            **json.loads((p / "summary.json").read_text()),
+                            "_checkpoint_intervals": checkpoint_intervals(p)
+                            if (p / "server.log").is_file()
+                            else None,
+                        }
+                        for p in args.trials
+                    ],
                     args.device,
                 ),
                 indent=2,

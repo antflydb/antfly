@@ -888,6 +888,7 @@ def scan_interference(serve, samples, replacement, sample, timer=clock):
             raise ValueError("wrong diagnostic arrival count")
         finished = sample()
         wave["device"] = device_difference(first, finished)
+        wave["guest_ns"] = [first["monotonic_ns"], finished["monotonic_ns"]]
         wave["elapsed_s"] = timer() - start
         latencies = [r["ms"] for r in arrivals if "ms" in r]
         wave["completed"] = len(latencies)

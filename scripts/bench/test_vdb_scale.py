@@ -63,9 +63,14 @@ class ScaleTests(unittest.TestCase):
                 return next(orders)
 
             ticks = iter([0, 16, 16, 16.25, 16.25, 17.5, 32, 32, 48])
+            guest = iter(range(10, 70, 10))
             with patch("vdb_scale.time.sleep"):
                 return scan_interference(
-                    serve, arrivals, replacement, dict, lambda: next(ticks)
+                    serve,
+                    arrivals,
+                    replacement,
+                    lambda: {"monotonic_ns": next(guest)},
+                    lambda: next(ticks),
                 )
 
         waves = run([3, 5])
@@ -115,13 +120,31 @@ class ScaleTests(unittest.TestCase):
         probe["requests"][1]["ms"] += 8
         probe["requests"][1]["scan"]["hbc_scan_bandwidth_queue_ns"] = 6_000_000
         trial["scan_waves"]["before"]["requests"][1]["ms"] += 2
+        trial["_checkpoint_intervals"] = [(12, 41), (45, 52)]
         report = scan_comparison(trials, "8:0")["arms"]["timed_rotation"]
+        self.assertEqual(report["before"]["checkpoint"]["worker_ns"], 8)
+        self.assertEqual(report["overlap"]["checkpoint"]["worker_ns"], 10)
+        self.assertEqual(report["after"]["checkpoint"]["worker_ns"], 2)
+        with self.assertRaisesRegex(ValueError, "wave clock"):
+            broken = deepcopy(trials)
+            broken[-1]["scan_waves"]["after"]["guest_ns"] = [39, 60]
+            scan_comparison(broken, "8:0")
+        legacy = deepcopy(trials)
+        del legacy[-1]["scan_waves"]["after"]["guest_ns"]
+        self.assertIn(
+            "unavailable",
+            scan_comparison(legacy, "8:0")["arms"]["timed_rotation"]["after"][
+                "checkpoint"
+            ],
+        )
         self.assertTrue(report["all_slots_verified"])
         self.assertTrue(report["overlap"]["timed_probe_yielded"])
         self.assertEqual(report["overlap"]["overlapping_scan"]["queries"], 2)
         paired = report["overlap"]["paired_scheduled"]
         self.assertEqual((paired["positions"], paired["matched"]), (2, 2))
         self.assertEqual(paired["latency_ms"]["mean"], 3.5)
+        self.assertEqual(paired["latency_ms"]["overlap_minus_before"], 3)
+        self.assertEqual(paired["latency_ms"]["after_minus_before"], -1)
         self.assertIsNone(paired["latency_ms"]["p95"])
         self.assertEqual(paired["scan_ms"]["hbc_scan_bandwidth_queue_ns"]["mean"], 3)
         self.assertEqual(report["overlap"]["paired_all"]["matched"], 32)

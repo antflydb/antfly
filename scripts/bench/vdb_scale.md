@@ -2939,6 +2939,15 @@ Inspect skips and errors even when latency improves. A wave with zero
 overlapping completions or no timed probe yield cannot demonstrate that
 handoff improved serving. These diagnostics never qualify a configuration.
 
+Restoring a snapshot can trigger acceleration checkpoints even without
+client writes. Each wave records the guest monotonic interval spanning its
+device samples. `checkpoint.worker_ns` measures the union of logged worker
+lifetimes inside that interval, including pauses and unsuccessful work.
+This measures concurrent activity, not its share of device traffic. Missing
+clocks or incomplete logs leave overlap unknown. Check `overlap_minus_before`
+and `after_minus_before` on the same matched positions before interpreting
+the mean relative to both flanks. A slow final wave can reverse its sign.
+
 For a cross-policy comparison, use `common_slots.all` for the entire
 wave and `common_slots.shipping_exposure` for slots scheduled during
 the shipping probe. Each includes only query positions completed in
