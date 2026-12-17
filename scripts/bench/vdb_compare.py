@@ -716,6 +716,67 @@ def ingestion_windows(path, device, baseline, samples, initial_rows=0):
     return result
 
 
+def publication_windows(path, device, samples):
+    """Bracket observed frontier movement, without inferring worker runtime."""
+    from collections import Counter
+
+    arrivals = sorted(samples, key=lambda item: item["i"])
+    cursor = 0
+    groups = {}
+    latencies = {}
+    previous = None
+    with path.open() as stream:
+        for rec in map(json.loads, stream):
+            if rec["table"] != "replacement":
+                continue
+            prior, previous = previous, rec
+            if prior is None:
+                continue
+            begin, end = prior["elapsed"], rec["elapsed"]
+            check(0 <= begin < end and math.isfinite(end), "invalid publication window")
+            while cursor < len(arrivals) and arrivals[cursor]["i"] * 0.5 < begin:
+                cursor += 1
+            start = cursor
+            while cursor < len(arrivals) and arrivals[cursor]["i"] * 0.5 < end:
+                cursor += 1
+            slots = arrivals[start:cursor]
+            first, last = [
+                (r["dense"].get("dense_posting_frontier") or {}).get("consolidated")
+                for r in (prior, rec)
+            ]
+            if first is None or last is None:
+                state = "unknown"
+            elif last < first:
+                state = "regressed"
+            else:
+                state = "advanced" if last > first else "unchanged"
+            phase = "ingest"
+            if rec.get("phase") == "drain":
+                phase = "drain" if prior.get("phase") == "drain" else "transition"
+            name = f"{phase}_{state}"
+            delta = device_difference(prior["system"], rec["system"]).get(device)
+            group = groups.setdefault(name, Counter())
+            if delta is None:
+                group["missing_device_windows"] += 1
+            else:
+                group.update(delta)
+            group.update(
+                windows=1,
+                seconds=end - begin,
+                arrivals=len(slots),
+                skips=sum("skip" in s for s in slots),
+                errors=sum("error" in s for s in slots),
+            )
+            latencies.setdefault(name, []).extend(s["ms"] for s in slots if "ms" in s)
+    result = {}
+    for name, counts in groups.items():
+        if counts["missing_device_windows"]:
+            for key in ("rios", "wios", "rbytes", "wbytes"):
+                counts.pop(key, None)
+        result[name] = {**counts, "serving_ms": summary(latencies[name])}
+    return result
+
+
 def _schedule(root, r):
     def load(name):
         return json.loads((root / name).read_text())
@@ -802,6 +863,7 @@ def diagnose(root, device):
         "last_dense_projection_pending": dense.get("dense_vector_projection_pending"),
         "source_progress": progress,
         "io_through_last_sample": io[device],
+        "publication_windows": publication_windows(path, device, samples),
         "ingestion_windows": ingestion_windows(
             path, device, r["baseline"], samples, r.get("initial_rows", 0)
         ),
@@ -882,6 +944,9 @@ def read(root, device):
         "checkpoint_work": checkpoint_work(root / "server.log"),
         "checkpoint_bytes_per_row": checkpoints["written_bytes"] / rows,
         "guest_io": io[device],
+        "publication_windows": publication_windows(
+            root / "progress.jsonl", device, samples
+        ),
         "guest_read_bytes_per_row": io[device]["rbytes"] / rows,
         "guest_write_bytes_per_row": io[device]["wbytes"] / rows,
         "ingestion_windows": ingestion_windows(

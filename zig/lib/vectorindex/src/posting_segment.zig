@@ -576,7 +576,7 @@ pub const Reader = struct {
         return .{
             .reader = self,
             .posting_id = posting_id,
-            .index = self.lowerBound(posting_id, .delta, 0),
+            .index = self.keyBound(posting_id, .delta, .first),
         };
     }
 
@@ -587,14 +587,11 @@ pub const Reader = struct {
     }
 
     fn latestIndex(self: Reader, posting_id: PostingId, kind: EntryKind) !?usize {
-        var index = self.lowerBound(posting_id, kind, 0);
-        var latest: ?usize = null;
-        while (index < self.entry_count) : (index += 1) {
-            const entry = try self.indexEntry(index);
-            if (entry.posting_id != posting_id or entry.kind != kind) break;
-            latest = index;
-        }
-        return latest;
+        const end = self.keyBound(posting_id, kind, .past);
+        if (end == 0) return null;
+        const key = self.keyPrefix(end - 1);
+        if (readU64(key[0..8]) != posting_id or key[8] != @backingInt(kind)) return null;
+        return end - 1;
     }
 
     // Keys are ordered by (id, kind, sequence). Most IDs in a rerank
@@ -603,17 +600,7 @@ pub const Reader = struct {
     fn latestMetadataIndex(self: Reader, id: PostingId) !?usize {
         // init validated the entire sorted directory. Read only the
         // fixed-width key prefix on the search path, never payload offsets.
-        var i: usize = 0;
-        var hi = self.entry_count;
-        while (i < hi) {
-            const mid = i + (hi - i) / 2;
-            const key = self.data[self.index_offset + mid * index_entry_size ..][0..9];
-            const candidate = readU64(key[0..8]);
-            if (candidate < id or (candidate == id and key[8] < @backingInt(EntryKind.vector_metadata)))
-                i = mid + 1
-            else
-                hi = mid;
-        }
+        var i = self.keyBound(id, .vector_metadata, .first);
         if (i == self.entry_count) return null;
         const first = try self.indexEntry(i);
         if (first.posting_id != id) return null;
@@ -633,20 +620,23 @@ pub const Reader = struct {
         return i;
     }
 
-    fn lowerBound(self: Reader, posting_id: PostingId, kind: EntryKind, sequence: u64) usize {
+    // Reader.init authenticates the entire index and checks key order.
+    // Locate a family without decoding sequence, offset, length or CRC at
+    // every binary-search step. The selected record still goes through
+    // indexEntry and payload verification before its contents are returned.
+    fn keyPrefix(self: Reader, index: usize) *const [9]u8 {
+        return self.data[self.index_offset + index * index_entry_size ..][0..9];
+    }
+
+    fn keyBound(self: Reader, id: PostingId, kind: EntryKind, comptime bound: enum { first, past }) usize {
         var lo: usize = 0;
-        var hi: usize = self.entry_count;
+        var hi = self.entry_count;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            const entry = self.indexEntry(mid) catch {
-                hi = mid;
-                continue;
-            };
-            if (compareEntryKey(entry.posting_id, entry.kind, entry.sequence, posting_id, kind, sequence) == .lt) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
+            const key = self.keyPrefix(mid);
+            const candidate = readU64(key[0..8]);
+            const advance = if (bound == .first) key[8] < @backingInt(kind) else key[8] <= @backingInt(kind);
+            if (candidate < id or (candidate == id and advance)) lo = mid + 1 else hi = mid;
         }
         return lo;
     }
@@ -1244,6 +1234,40 @@ test "posting segment validates index and payload checksums" {
 
 test "posting segment verified reader memoizes payload status" {
     try testVerifiedReaderMemoizesPayloadStatus();
+}
+
+test "posting family bounds agree with decoded keys across versions and gaps" {
+    const alloc = std.testing.allocator;
+    var writer = Writer.init(alloc);
+    defer writer.deinit();
+    const last = std.math.maxInt(u64);
+    for ([_]u64{ last, 1, 0, 256 }) |id| {
+        for ([_]EntryKind{ .base, .posting_state, .quantized_checkpoint_patch }) |kind| {
+            try writer.appendValueAt(id, kind, last, "last");
+            try writer.appendValueAt(id, kind, 0, "first");
+        }
+    }
+    const bytes = try writer.build();
+    defer alloc.free(bytes);
+    var verified = try VerifiedReader.init(alloc, bytes);
+    defer verified.deinit();
+    const reader = verified.reader;
+    for ([_]u64{ 0, 1, 2, 255, 256, 257, last - 1, last }) |id| {
+        for (std.enums.values(EntryKind)) |kind| {
+            var first: usize = 0;
+            var past: usize = 0;
+            for (0..reader.entry_count) |i| {
+                const entry = try reader.indexEntry(i);
+                const order = compareEntryKey(entry.posting_id, entry.kind, 0, id, kind, 0);
+                first += @intFromBool(order == .lt);
+                past += @intFromBool(order != .gt);
+            }
+            try std.testing.expectEqual(first, reader.keyBound(id, kind, .first));
+            try std.testing.expectEqual(past, reader.keyBound(id, kind, .past));
+            const found = try verified.getValue(id, kind);
+            if (past == first) try std.testing.expect(found == null) else try std.testing.expectEqualStrings("last", found.?);
+        }
+    }
 }
 
 test "posting segment stores compact HBC derived families" {
