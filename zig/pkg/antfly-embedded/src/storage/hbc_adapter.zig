@@ -16757,7 +16757,13 @@ pub const HBCIndex = struct {
                 txn.cache_fill_epoch = admission.cache_fill_epoch;
                 return txn;
             }
+            // Search has already adopted the topology from this lease.
+            // Falling through would pair it with a different read view and
+            // leave generation_identity pointing at a released generation.
             generation.release();
+            admission.generation_identity = null;
+            admission.search_view = null;
+            return error.StalePublishedSnapshot;
         }
         return try self.beginRuntimeSearchTxnForCoverage(complete_snapshot);
     }
@@ -22890,12 +22896,20 @@ pub const HBCIndex = struct {
         probe: *vectorindex_search_types.FlatCentroidProbe,
         req: SearchRequest,
     ) !void {
-        if (!lease.progressive_tree_bandwidth) return;
+        // WAL-only trees and trees that transitioned during admission pay
+        // up front. They still need a fair turn at each leaf boundary.
+        // Compatibility readers may hold locks, so never requeue those.
+        if (!lease.progressive_tree_bandwidth) {
+            if (lease.generation_identity == null or lease.deferred_flat_bandwidth) return;
+            const manager = lease.bandwidth.manager orelse return;
+            if (!manager.dense_timed_scan_rotation and !manager.dense_scan_rotation and !manager.dense_scan_windows) return;
+        }
         try vectorindex_search_types.checkCancelled(req);
         const generation = experimentalPostingGenerationFromTxn(txn) orelse
             return error.PostingWalMutationStoreUnavailable;
         if (lease.generation_identity != generation) return error.StalePublishedSnapshot;
         _ = try self.rotateScanPermit(lease, req);
+        if (!lease.progressive_tree_bandwidth) return;
         if (vectorindex_search_types.requiresExhaustiveCoverage(req)) {
             // Exact scoring loads authoritative f32 vectors, not just codes.
             // Reserve the full scan once rather than upgrading every posting.
@@ -43126,6 +43140,8 @@ fn testQuerySnapshotPublication(directory_mode: HBCConfig.CentroidDirectoryMode,
             return a.dupe(f32, &.{ @floatFromInt(id), 1 });
         }
     };
+    var manager = resource_manager_mod.ResourceManager.init(.{ .dense_search_bandwidth_capacity_bytes = 1 });
+    defer manager.deinit(alloc);
     var context: u8 = 0;
     var idx = try HBCIndex.open(alloc, path, .{
         .dims = 2,
@@ -43137,6 +43153,10 @@ fn testQuerySnapshotPublication(directory_mode: HBCConfig.CentroidDirectoryMode,
     });
     defer idx.close();
     idx.setIo(runtime.io());
+    if (directory_mode == .hbc and !checkpoint) {
+        manager.dense_timed_scan_rotation = true;
+        idx.attachResourceManager(&manager);
+    }
     idx.setExternalVectorLoader(&context, Loader.load);
     idx.setExperimentalPostingAuthorityTransitionPermitted(true);
     try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
@@ -43177,7 +43197,46 @@ fn testQuerySnapshotPublication(directory_mode: HBCConfig.CentroidDirectoryMode,
                 try std.testing.expect(lease.estimated_scan_bytes > 0);
                 try std.testing.expectEqual(lease.estimated_scan_bytes, lease.scan_credit_bytes);
                 try std.testing.expectEqual(@as(u64, 1), lease.scan_reservations);
+                var txn = try idx.beginRuntimeSearchTxnForCoverageWithAdmission(&lease, false);
+                defer txn.abort();
+                const Worker = struct {
+                    fn run(m: *resource_manager_mod.ResourceManager, acquired: *std.atomic.Value(bool)) void {
+                        var permit = m.acquireDenseSearchBandwidth(1, null, null) catch return;
+                        defer permit.release();
+                        acquired.store(true, .release);
+                    }
+                };
+                var acquired = std.atomic.Value(bool).init(false);
+                const reader = try std.Thread.spawn(.{}, Worker.run, .{ &manager, &acquired });
+                defer {
+                    lease.bandwidth.release();
+                    reader.join();
+                }
+                const deadline = nowNs() +| 5 * std.time.ns_per_s;
+                while (manager.dense_search_queued_queries.load(.acquire) == 0) {
+                    if (nowNs() >= deadline) return error.TestUnexpectedResult;
+                    platform_time.yieldBriefly();
+                }
+                var probe = vectorindex_search_types.FlatCentroidProbe{ .posting_id = 1, .distance = 0, .error_bound = 0 };
+                const req = SearchRequest{ .query = &.{ 1, 1 }, .k = 64 };
+                try idx.admitTreeLeafScan(&lease, &txn, &probe, req);
+                try std.testing.expect(!acquired.load(.acquire));
+                platform.time.sleepNs(2 * std.time.ns_per_ms);
+                try idx.admitTreeLeafScan(&lease, &txn, &probe, req);
+                try std.testing.expect(acquired.load(.acquire));
+                try std.testing.expectEqual(1, lease.timed_scan_yields);
+                try std.testing.expectEqual(lease.estimated_scan_bytes, lease.scan_credit_bytes);
+                try std.testing.expectEqual(1, lease.bandwidth.bytes);
+                try std.testing.expect(HBCIndex.experimentalPostingGenerationFromTxn(&txn) == captured.generation);
             }
+        }
+        if (directory_mode == .hbc and !checkpoint) {
+            var stale = try idx.acquireSearchAdmission(62, 0, .{ .query = &.{ 1, 1 }, .k = 64 });
+            defer idx.releaseSearchAdmission(&stale);
+            idx.experimental_posting_wal_authoritative.store(false, .release);
+            defer idx.experimental_posting_wal_authoritative.store(true, .release);
+            try std.testing.expectError(error.StalePublishedSnapshot, idx.beginRuntimeSearchTxnForCoverageWithAdmission(&stale, false));
+            try std.testing.expect(stale.generation == null and stale.generation_identity == null and stale.search_view == null);
         }
         var results = try idx.search(&.{ 1, 1 }, 64);
         defer results.deinit();
