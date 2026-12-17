@@ -512,6 +512,31 @@ class Lifecycle(unittest.TestCase):
         )
         self.assertFalse(summarize(log)["steady_ok"])
 
+    def test_foreground_pacing(self):
+        log = (
+            "checkpoint_lifecycle rows_first=false calibration=false\n"
+            "checkpoint_request pinned=false foreground=true\n" + receipt()
+        )
+        with self.assertRaisesRegex(ValueError, "missing foreground pacing"):
+            summarize(log)
+        log = log.replace(
+            "checkpoint_idle turns=1",
+            "checkpoint_idle_turn kind=delta written=80 admission_pause_ns=500 pacing_wait_ns=100\ncheckpoint_idle turns=1 written=80",
+        )
+        result = summarize(log)
+        self.assertEqual(result["configuration"]["request"]["foreground"], "true")
+        self.assertEqual(result["rows"]["pacing_wait_s"], 1e-7)
+        self.assertEqual(result["rows"]["admission_pause_s"], 5e-7)
+        with self.assertRaisesRegex(ValueError, "missing admission counters"):
+            summarize(log.replace("admission_pause_ns=500", "", 1))
+        self.assertEqual(
+            result["defaults"]["window_costs"][0]["pacing_wait_ms"], 0.0001
+        )
+        with self.assertRaisesRegex(ValueError, "missing pacing counters"):
+            summarize(log.replace("pacing_wait_ns=100", "", 1))
+        with self.assertRaisesRegex(ValueError, "invalid worker pause"):
+            summarize(log.replace("pacing_wait_ns=100", "pacing_wait_ns=301", 1))
+
     def test_full_rewrite_coverage(self):
         log = receipt().replace(
             "checkpoint_idle turns=1",

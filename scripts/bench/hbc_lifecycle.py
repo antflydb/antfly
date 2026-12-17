@@ -366,6 +366,9 @@ def summarize(log, *, payload_only=False):
     reader_costs = {arm: [] for arm in drains}
     counters = ("captured_costs", "resolved_costs", "reader_scan_ns")
     traced = any(k == "idle_turn" and any(f in r for f in counters) for k, r in records)
+    pacing = any(k == "idle_turn" and "pacing_wait_ns" in r for k, r in records)
+    pauses = {arm: [] for arm in drains}
+    admission_pauses = {arm: [] for arm in drains}
     pending = []
     owner = None
     if any(k == "idle_turn" for k, _ in records):
@@ -405,6 +408,23 @@ def summarize(log, *, payload_only=False):
                     and sum(int(t["written"]) for t in pending) == int(row["written"]),
                     "incomplete turn accounting",
                 )
+                if pacing:
+                    require(
+                        all(t.get("pacing_wait_ns", "").isdecimal() for t in pending),
+                        "missing pacing counters",
+                    )
+                    pause = sum(int(t["pacing_wait_ns"]) for t in pending)
+                    require(pause <= int(row["worker_ns"]), "invalid worker pause")
+                    require(
+                        all(
+                            t.get("admission_pause_ns", "").isdecimal() for t in pending
+                        ),
+                        "missing admission counters",
+                    )
+                    admission_pauses[row["arm"]].append(
+                        sum(int(t["admission_pause_ns"]) for t in pending)
+                    )
+                    pauses[row["arm"]].append(pause)
                 drains[row["arm"]].append([t["kind"] for t in pending])
                 pending.clear()
             elif kind == "window":
@@ -436,6 +456,16 @@ def summarize(log, *, payload_only=False):
         first = next(r["arm"] for k, r in records if k == "window")
         require(first == ("rows" if order == "true" else "defaults"), "wrong arm order")
         result["first_arm"] = first
+        if any(k == "request" for k, _ in records):
+            request = get("request")[0]
+            require(
+                "pinned" in request
+                and all(v in ("true", "false") for v in request.values()),
+                "invalid request profile",
+            )
+            config["request"] = request
+            if request.get("foreground") == "true":
+                require(pacing, "missing foreground pacing trace")
         result["configuration"] = config
         if any(k == "fixture" for k, _ in records):
             result["fixture"] = get("fixture")[0]
@@ -645,6 +675,10 @@ def summarize(log, *, payload_only=False):
                 "chunks": int(loaded[i]["chunks"]),
                 "apply_rows_s": rows * 1e9 / elapsed,
                 "work_ms": int(idle[i]["work_ns"]) / 1e6,
+                "pacing_wait_ms": pauses[arm][i] / 1e6 if pacing else None,
+                "admission_pause_ms": admission_pauses[arm][i] / 1e6
+                if pacing
+                else None,
                 "wait_ms": int(idle[i]["wait_ns"]) / 1e6,
                 "logical_bytes_per_wal_byte": written / wal_bytes,
                 "device": {
@@ -718,6 +752,8 @@ def summarize(log, *, payload_only=False):
             "publish_s": total(idle, "publish_ns") / 1e9,
             "handoff_wait_s": total(idle, "handoff_wait_ns") / 1e9,
             "worker_s": total(idle, "worker_ns") / 1e9,
+            "pacing_wait_s": sum(pauses[arm]) / 1e9 if pacing else None,
+            "admission_pause_s": sum(admission_pauses[arm]) / 1e9 if pacing else None,
             "window_boundaries": through,
             "window_costs": costs,
             "non_drain_worker_probes": outside if builds else None,
