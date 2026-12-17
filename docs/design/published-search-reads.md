@@ -82,6 +82,16 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
   statement-admission-test -Dstrip=true -j1` passed 47 tests on main and
   46 on v0.3.x, zero skips or leaks. Includes native assignment recovery,
   idempotent replay, cross-incarnation rejection and a pending close.
+- [x] The local aggregation-only path selects the same logical instant
+  twice from two drained native stores without a history cache. Range
+  receipts end at 4 and 71. The common time is tick 7. Both runs release
+  their fences before returning. The ranked cohort target passed 38 tests
+  per branch, including this case. This exercises offline baseline and
+  close records, without a live Raft rollout.
+- [x] At main `aad5c5de94` all 18 selected HTTP cases passed, including
+  distributed minimum revisions. The 120,000-row case ran 60 writes and
+  28 reads with p99 of 296 ms and 3,015 ms respectively. The 11 selected
+  Lake, retention and finalization cases passed on both merge builds.
 - [ ] Repeat the 60-batch distributed run without build contention.
   On v0.3.x `18bfe75df9` the 120,000-row, 16-shard case completed all
   writes. One reader took 125.943 s and another exceeded 180 s. The

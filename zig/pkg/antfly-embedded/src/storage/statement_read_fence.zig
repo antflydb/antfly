@@ -36,6 +36,7 @@ pub const RankedInput = struct {
 };
 
 pub const timeline = @import("statement_timeline.zig");
+pub const test_receipts = if (@import("builtin").is_test) @import("db/apply_receipts.zig") else void;
 pub const max_statement_lag = types.max_statement_lag;
 pub const RankedRead = @import("ranked_read.zig").Read;
 

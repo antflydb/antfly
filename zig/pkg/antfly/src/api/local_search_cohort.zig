@@ -71,7 +71,8 @@ pub fn Group(comptime DB: type, comptime Request: type) type {
             const target = try self.db.statementFenceSequence(&self.held.?);
             self.target = target;
             const target_identity = try self.db.currentIdentityReadGenerationForRequest(null);
-            const statement = try self.db.captureRankedStatementAtFence(alloc, self.request.*, &self.held.?);
+            var statement = try self.db.captureRankedStatementAtFence(alloc, self.request.*, &self.held.?);
+            errdefer statement.deinit();
             return .{ .value = statement, .proof = .{
                 .table_id = self.table_id,
                 .group_id = self.group_id,
@@ -83,6 +84,7 @@ pub fn Group(comptime DB: type, comptime Request: type) type {
                 .target_identity_generation = target_identity,
                 .projection_ready = statement.projectionReady(),
                 .publication = statement.publicationId(),
+                .visibility_window = if (@hasDecl(Pin, "visibilityWindow")) try statement.visibilityWindow() else null,
                 .sequence_domain = if (@hasDecl(@TypeOf(statement), "sequenceDomain")) statement.sequenceDomain() else null,
                 .range_digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest(statement.owner_range.start, statement.owner_range.end),
             } };
