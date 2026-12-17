@@ -843,7 +843,7 @@ class CompareTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "server.log"
             log.write_text(
-                "dense checkpoint worker kind=delta queue_ns=2000000 build_thread_cpu_ns=null success=true\n"
+                "dense checkpoint worker kind=delta queue_ns=2000000 build_thread_cpu_ns=null success=true reader_open_ns=3000000 reader_scan_ns=2000000 reader_debt_ns=null reader_pause_ns=0\n"
                 "dense checkpoint worker kind=delta queue_ns=0 build_thread_cpu_ns=3000000 success=true\n"
                 "dense checkpoint worker kind=delta queue_ns=9000000 success=false\n"
                 "dense checkpoint completion blockers maintenance_capture_overlap_ns=7000000\n"
@@ -857,6 +857,10 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(stages["worker.delta.true.queue"]["total"], 2)
         self.assertEqual(stages["worker.delta.true.build_thread_cpu"]["samples"], 1)
         self.assertEqual(stages["worker.delta.false.queue"]["max"], 9)
+        self.assertEqual(stages["worker.delta.true.reader_open"]["total"], 3)
+        self.assertEqual(stages["worker.delta.true.reader_scan"]["total"], 2)
+        self.assertEqual(stages["worker.delta.true.reader_pause"]["samples"], 1)
+        self.assertNotIn("worker.delta.true.reader_debt", stages)
         self.assertEqual(
             stages["completion blockers.maintenance_capture_overlap"]["total"], 7
         )
@@ -1184,10 +1188,23 @@ class CompareTests(unittest.TestCase):
             arm_args("row_directory"),
             arm_args("row_cache") + ["-e", "ANTFLY_EXPERIMENT_DIRECTORY_CACHE=1"],
         )
-        for policy in ("row_edges", "row_io", "row_cache", "row_directory"):
-            parent = {"row_cache": "row_edges", "row_directory": "row_cache"}.get(
-                policy, "row_pack"
-            )
+        self.assertEqual(
+            arm_args("row_bounds"),
+            arm_args("row_directory")
+            + ["-e", "ANTFLY_EXPERIMENT_COUNT_RERANK_BOUNDS=1"],
+        )
+        for policy in (
+            "row_edges",
+            "row_io",
+            "row_cache",
+            "row_directory",
+            "row_bounds",
+        ):
+            parent = {
+                "row_cache": "row_edges",
+                "row_directory": "row_cache",
+                "row_bounds": "row_directory",
+            }.get(policy, "row_pack")
             arms = ("shipping", parent, policy)
             trials = {a: fixture(a) for a in arms}
 
@@ -1223,7 +1240,7 @@ class CompareTests(unittest.TestCase):
                     ]["total"],
                     512,
                 )
-                if policy in ("row_cache", "row_directory"):
+                if policy in ("row_cache", "row_directory", "row_bounds"):
                     self.assertIn("no_published_compact_hints", issues())
                     path.write_text(
                         prefix
@@ -1232,15 +1249,22 @@ class CompareTests(unittest.TestCase):
                         + " compact_hint_bytes=4096"
                     )
                     candidate["checkpoint_work"] = checkpoint_work(path)
-                if policy == "row_directory":
+                if policy in ("row_directory", "row_bounds"):
                     self.assertIn("no_published_directory_hints", issues())
                     path.write_text(
                         path.read_text()
                         + "\ndense posting checkpoint published kind=full edge_hint_bytes=4096 directory_hint_bytes=4096"
                     )
                     candidate["checkpoint_work"] = checkpoint_work(path)
+                if policy == "row_bounds":
+                    self.assertIn("no_reopened_warm_gain_vs_row_directory", issues())
+                    for phase in ("replacement_warm", "reopened_warm"):
+                        candidate[phase]["ms"]["p95"] = 18
+                    candidate["reads_per_row_through_validation"] = 3
                 self.assertEqual([], issues())
-                candidate["reads_per_row_through_validation"] = 3
+                candidate["reads_per_row_through_validation"] = (
+                    4 if policy == "row_bounds" else 3
+                )
                 self.assertIn(
                     f"no_saving_reads_per_row_through_validation_vs_{parent}", issues()
                 )

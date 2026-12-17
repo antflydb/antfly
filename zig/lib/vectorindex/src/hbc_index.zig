@@ -5414,6 +5414,10 @@ fn rerankResultsWithCachePolicy(
 
     var rerank_count = rerank_selection.rerank_candidate_count;
     var completing_promoted = false;
+    const count_bounds = if (comptime @hasDecl(childType(@TypeOf(self)), "nativeCountRerankBounds"))
+        self.nativeCountRerankBounds()
+    else
+        false;
     while (rerank_count > 0) {
         const select_start = now_fn_u64();
         var rerank_positions = selectedRerankCandidatePositionsInto(ranked_items, rerank_selection.flags, scratch.positions[0..rerank_count]);
@@ -5677,6 +5681,7 @@ fn rerankResultsWithCachePolicy(
                     score_count,
                     complete_scores,
                     scratch.distances,
+                    count_bounds,
                 )) {
                     profile.rerank_candidates_skipped_by_bound += rerank_positions.len - offset;
                     discardPendingRerankCandidates(ranked_items, rerank_selection.flags);
@@ -6159,6 +6164,7 @@ fn remainingRerankCandidatesCannotEnter(
     top_k: usize,
     require_source_witnesses: bool,
     upper_storage: []f32,
+    count_bounds: bool,
 ) bool {
     if (top_k == 0 or upper_storage.len < ranked_items.len) return false;
     var retained_count: usize = 0;
@@ -6177,12 +6183,40 @@ fn remainingRerankCandidatesCannotEnter(
         retained_count += 1;
     }
     if (retained_count < top_k or !std.math.isFinite(pending_lower)) return false;
+    if (count_bounds) {
+        // kth(upper) < min(pending) iff at least k retained witnesses
+        // strictly precede it. Equal distances can still change ID order.
+        // The existing scratch is contiguous and contains finite bounds only.
+        var witnesses: usize = 0;
+        for (upper_storage[0..retained_count]) |upper| witnesses += @intFromBool(upper < pending_lower);
+        return witnesses >= top_k;
+    }
     std.mem.sort(f32, upper_storage[0..retained_count], {}, struct {
         fn lessThan(_: void, lhs: f32, rhs: f32) bool {
             return lhs < rhs;
         }
     }.lessThan);
     return upper_storage[top_k - 1] < pending_lower;
+}
+
+test "progressive rerank witness counting agrees with sorted bounds at every cutoff" {
+    var items: [37]search_results.ApproxSearchResult = undefined;
+    var pending: [items.len]bool = undefined;
+    var storage: [items.len]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(593);
+    const random = prng.random();
+    for (0..48) |trial| {
+        for (&items, &pending, 0..) |*item, *flag, i| {
+            item.* = .{ .vector_id = i + 1, .distance = if (i == 0) std.math.inf(f32) else @as(f32, @floatFromInt(random.int(u4))) - 8, .error_bound = @floatFromInt(random.int(u2)), .source_scored = random.boolean() };
+            flag.* = trial == 0 or (trial > 1 and random.boolean());
+        }
+        for ([_]bool{ false, true }) |strict| {
+            for (0..items.len + 2) |k| {
+                const expected = remainingRerankCandidatesCannotEnter(&items, &pending, k, strict, &storage, false);
+                try std.testing.expectEqual(expected, remainingRerankCandidatesCannotEnter(&items, &pending, k, strict, &storage, true));
+            }
+        }
+    }
 }
 
 test "progressive rerank stops only beyond retained kth upper bound" {
@@ -6193,20 +6227,25 @@ test "progressive rerank stops only beyond retained kth upper bound" {
         .{ .vector_id = 4, .distance = 6.0, .error_bound = 0.5 },
     };
     var storage: [items.len]f32 = undefined;
-    try std.testing.expect(remainingRerankCandidatesCannotEnter(&items, &.{ false, false, true, true }, 2, false, &storage));
-    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&items, &.{ false, true, true, true }, 2, false, &storage));
+    try std.testing.expect(remainingRerankCandidatesCannotEnter(&items, &.{ false, false, true, true }, 2, false, &storage, true));
+    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&items, &.{ false, true, true, true }, 2, false, &storage, true));
 
-    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&items, &.{ false, false, true, true }, 2, true, &storage));
+    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&items, &.{ false, false, true, true }, 2, true, &storage, true));
     var verified = items;
     for (verified[0..2]) |*item| {
         item.source_scored = true;
         item.error_bound = 0;
     }
-    try std.testing.expect(remainingRerankCandidatesCannotEnter(&verified, &.{ false, false, true, true }, 2, true, &storage));
+    try std.testing.expect(remainingRerankCandidatesCannotEnter(&verified, &.{ false, false, true, true }, 2, true, &storage, true));
+    // An equal lower bound can still win the ID tie break.
+    verified[2].distance = 2;
+    verified[2].error_bound = 0;
+    verified[2].vector_id = 0;
+    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&verified, &.{ false, false, true, true }, 2, true, &storage, true));
     var overlapping = items;
     overlapping[2].distance = 2.0;
     overlapping[2].error_bound = 0.5;
-    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&overlapping, &.{ false, false, true, true }, 2, false, &storage));
+    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&overlapping, &.{ false, false, true, true }, 2, false, &storage, true));
 }
 
 fn selectedRerankCandidatePositions(

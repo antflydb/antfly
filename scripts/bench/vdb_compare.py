@@ -391,6 +391,11 @@ def checkpoint_work(path):
             "delta_append",
             "delta_finish",
             "readers_stage",
+            "reader_open",
+            "reader_blocks",
+            "reader_scan",
+            "reader_debt",
+            "reader_pause",
         ),
         "staging": ("overlay", "topology", "scans", "directory", "sync", "total"),
         "delta scan": ("discovery", "source_begin", "rebuild"),
@@ -1070,6 +1075,8 @@ def comparison_arms(checkpoint_policies, policy):
             not checkpoint_policies and (policy in POLICY_FLAGS or policy == "layouts"),
             "invalid policy selection",
         )
+        if policy == "row_bounds":
+            return ("shipping", "row_directory", policy)
         if policy == "row_directory":
             return ("shipping", "row_cache", policy)
         if policy == "row_cache":
@@ -1143,6 +1150,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             "row_io": "row_pack",
             "row_cache": "row_edges",
             "row_directory": "row_cache",
+            "row_bounds": "row_directory",
         }.get(arm)
         if parent in receipts:
             ref = receipts[parent][1]
@@ -1194,6 +1202,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 "row_io",
                 "row_cache",
                 "row_directory",
+                "row_bounds",
             ):
                 # Packing may remove the need for a wide idle repack.
                 # Require evidence of committed folds and matching orders.
@@ -1216,7 +1225,13 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                             0 < actual < baseline
                             or (
                                 k == parent
-                                and parent in ("row_pack", "row_edges", "row_cache")
+                                and parent
+                                in (
+                                    "row_pack",
+                                    "row_edges",
+                                    "row_cache",
+                                    "row_directory",
+                                )
                                 and actual == baseline > 0
                             )
                         ):
@@ -1229,7 +1244,13 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     and r["_ranking_proof"] != receipts[parent][0]["_ranking_proof"]
                 ):
                     report["review"].append(f"replacement_order_vs_{parent}")
-                if arm in ("row_edges", "row_io", "row_cache", "row_directory"):
+                if arm in (
+                    "row_edges",
+                    "row_io",
+                    "row_cache",
+                    "row_directory",
+                    "row_bounds",
+                ):
                     work = counters.get("work", {})
                     if not any(
                         work.get(f"published.{kind}.edge_hint_bytes", {}).get(
@@ -1238,11 +1259,11 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         for kind in ("delta", "compact_deltas")
                     ):
                         report["review"].append("no_published_edge_hints")
-                    if arm == "row_directory" and not work.get(
+                    if arm in ("row_directory", "row_bounds") and not work.get(
                         "published.full.directory_hint_bytes", {}
                     ).get("total", 0):
                         report["review"].append("no_published_directory_hints")
-                    if arm in ("row_cache", "row_directory") and not any(
+                    if arm in ("row_cache", "row_directory", "row_bounds") and not any(
                         work.get(f"published.{kind}.compact_hint_bytes", {}).get(
                             "total", 0
                         )
@@ -1261,8 +1282,29 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                             "guest_reads_per_row",
                             "reads_per_row_through_validation",
                         ):
-                            if not 0 < m.get(field, 0) < receipts[k][1].get(field, 0):
+                            actual = m.get(field, 0)
+                            baseline = receipts[k][1].get(field, 0)
+                            # Counting witnesses changes CPU work only.
+                            if (
+                                arm == "row_bounds"
+                                and k == parent
+                                and actual == baseline > 0
+                            ):
+                                continue
+                            if not 0 < actual < baseline:
                                 report["review"].append(f"no_saving_{field}_vs_{k}")
+                    if arm == "row_bounds":
+                        for phase in ("replacement_warm", "reopened_warm"):
+                            latency = (m.get(phase) or {}).get("ms", {}).get("p95", 0)
+                            prior = (
+                                (receipts["row_directory"][1].get(phase) or {})
+                                .get("ms", {})
+                                .get("p95", 0)
+                            )
+                            if not 0 < latency < prior:
+                                report["review"].append(
+                                    f"no_{phase}_gain_vs_row_directory"
+                                )
             elif arm in ("rows", "row_wal", "row_repack", "row_batch"):
                 # Clean appends can retain manifests with no discarded data.
                 # Require evidence in the installed prefix, not a build attempt.
@@ -1468,7 +1510,7 @@ if __name__ == "__main__":
     mode.add_argument(
         "--policy",
         choices=sorted([*POLICY_FLAGS, "layouts"]),
-        help="Compare shipping and one policy. layouts adds broad and rows. row_wal adds rows and row_wal. row_repack adds row_wal and row_repack. row_batch adds row_repack and row_batch. row_pack adds row_batch and row_pack. row_edges and row_io use row_pack as their second control. row_cache uses row_edges. row_directory uses row_cache.",
+        help="Compare shipping and one policy. layouts adds broad and rows. row_wal adds rows and row_wal. row_repack adds row_wal and row_repack. row_batch adds row_repack and row_batch. row_pack adds row_batch and row_pack. row_edges and row_io use row_pack as their second control. row_cache uses row_edges. row_directory uses row_cache. row_bounds uses row_directory.",
     )
     mode.add_argument(
         "--checkpoint-policies",

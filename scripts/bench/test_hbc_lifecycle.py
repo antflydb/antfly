@@ -249,6 +249,29 @@ class Lifecycle(unittest.TestCase):
             log = log.replace(marker, "\n".join(lines))
         result = summarize(log)["matched_idle"]
         self.assertEqual(result["matched"], 1)
+        self.assertIsNone(result["each_idle_ns"])
+        self.assertNotIn("excess_worker_ms", result)
+        paired = "ns=4000000000 each_idle_ns=2000000000"
+        slower = log.replace("ns=2500000000", paired).replace(
+            "arm=rows pos=1 alone_ns=1000000 worker_ns=2000000",
+            "arm=rows pos=1 alone_ns=1500000 worker_ns=4000000",
+        )
+        self.assertEqual(
+            summarize(slower)["matched_idle"]["excess_worker_ms"],
+            {"mean": 1.5, "p95": None, "positive_pairs": 1},
+        )
+        self.assertEqual(
+            summarize(log.replace("ns=2500000000", paired))["matched_idle"][
+                "each_idle_ns"
+            ],
+            2000000000,
+        )
+        with self.assertRaisesRegex(ValueError, "mixed idle schedules"):
+            summarize(log.replace("ns=2500000000", paired, 1))
+        with self.assertRaisesRegex(ValueError, "invalid idle pair"):
+            summarize(
+                log.replace("ns=2500000000", "ns=3500000000 each_idle_ns=2000000000")
+            )
         self.assertEqual([r["pos"] for r in result["rows"]["by_position"]], [1])
         self.assertEqual(result["defaults"]["by_position"][0]["worker"]["mean_ms"], 2)
         self.assertEqual(result["rows"]["mean_paired_delta_ms"], 1.0)

@@ -727,6 +727,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const calibration = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_DEFAULTS_PAIR");
     const reverse = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_ROWS_FIRST");
     const paired_windows = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_PAIR_WINDOWS");
+    const count_bounds = lifecycle and !calibration and platform.env.getenvBool("ANTFLY_EXPERIMENT_COUNT_RERANK_BOUNDS");
     const fused = lifecycle and !calibration and platform.env.getenvBool("ANTFLY_EXPERIMENT_FUSED_NO_COPY");
     if (reverse and calibration) return error.InvalidBenchmarkOrder;
     const pin_request = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_PIN_REQUEST");
@@ -735,7 +736,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const batch = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_BATCH_RERANK");
     if (distance and !batch) return error.DistanceRequiresLifecycleBatch;
     if (lifecycle) std.debug.print("checkpoint_loader mode={s}\n", .{if (distance) "distance" else if (batch) "batch" else "scalar"});
-    if (lifecycle) std.debug.print("checkpoint_lifecycle batch_rerank={} native_base={} calibration={} rows_first={} paired_windows={} fused={}\n", .{ batch, native_base, calibration, reverse, paired_windows, fused });
+    if (lifecycle) std.debug.print("checkpoint_lifecycle batch_rerank={} native_base={} calibration={} rows_first={} paired_windows={} fused={} count_bounds={}\n", .{ batch, native_base, calibration, reverse, paired_windows, fused, count_bounds });
     const measure_idle = lifecycle or platform.env.getenvBool("ANTFLY_BENCH_DRAIN_ROWS");
     const samples = try alloc.alloc(ServingProbe.Sample, if (lifecycle) ServingProbe.limit else 0);
     defer alloc.free(samples);
@@ -775,6 +776,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         if (pass == 0) {
             slot.dir = try Directory.init("checkpoint-layout");
             slot.resources = @import("resource_manager.zig").ResourceManager.init(.{});
+            if (lifecycle) resources.dense_count_rerank_bounds = row_arm and count_bounds;
             if (lifecycle) resources.dense_fused_no_copy = row_arm and fused;
             // Isolate process-wide experimental options from the PR control,
             // including the second defaults arm in calibration runs.

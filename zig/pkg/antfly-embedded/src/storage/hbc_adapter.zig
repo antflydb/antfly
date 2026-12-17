@@ -6345,6 +6345,12 @@ const ExperimentalPostingCheckpointBuild = struct {
     staged: ?posting_segment_store_mod.StagedCheckpointSegment = null,
     staged_readers: ?*ExperimentalPostingReadGeneration = null,
     readers_stage_ns: u64 = 0,
+    // Nested wall times. A missing sample denotes a stage that did not finish.
+    reader_open_ns: ?u64 = null,
+    reader_blocks_ns: ?u64 = null,
+    reader_scan_ns: ?u64 = null,
+    reader_debt_ns: ?u64 = null,
+    reader_pause_ns: ?u64 = null,
     delta_open_ns: u64 = 0,
     delta_append_ns: u64 = 0,
     delta_finish_ns: u64 = 0,
@@ -6381,13 +6387,14 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.completed_ns = nowNs();
             const cpu_end = platform.time.threadCpuNs();
             const cpu_ns: ?u64 = if (cpu_start != null and cpu_end != null and cpu_end.? >= cpu_start.?) cpu_end.? - cpu_start.? else null;
-            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{}", .{
+            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{} reader_open_ns={?} reader_blocks_ns={?} reader_scan_ns={?} reader_debt_ns={?} reader_pause_ns={?}", .{
                 self.segment_generation,      self.covered_source_sequence,                @tagName(self.kind),
                 started_ns -| self.queued_ns, admitted_ns -| started_ns,                   self.completed_ns -| admitted_ns,
                 cpu_ns,                       self.readers_stage_ns,                       self.build_error == null,
                 self.staged_readers != null,  self.pacing.waited_ns -| admission_pause_ns, self.delta_open_ns,
                 self.delta_append_ns,         self.delta_finish_ns,                        self.queued_ns,
-                self.attempt,
+                self.attempt,                 self.reader_open_ns,                         self.reader_blocks_ns,
+                self.reader_scan_ns,          self.reader_debt_ns,                         self.reader_pause_ns,
             });
             self.completed.store(true, .release);
             if (self.resource_manager) |manager| manager.dense_checkpoint_ready.notify();
@@ -6444,7 +6451,11 @@ const ExperimentalPostingCheckpointBuild = struct {
                 @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_REBASE"))
             {
                 const readers_started_ns = nowNs();
-                defer self.readers_stage_ns = nowNs() -| readers_started_ns;
+                const paused_before_readers = self.pacing.waited_ns;
+                defer {
+                    self.readers_stage_ns = nowNs() -| readers_started_ns;
+                    self.reader_pause_ns = self.pacing.waited_ns -| paused_before_readers;
+                }
                 // Worker readers outlive the build and may be released by a query.
                 const read_alloc = if (builtin.is_test) self.owner_alloc else allocator();
                 self.stageReaders(read_alloc) catch |err| {
@@ -6501,6 +6512,7 @@ const ExperimentalPostingCheckpointBuild = struct {
     fn openReaders(self: *ExperimentalPostingCheckpointBuild, read_alloc: Allocator) !*ExperimentalPostingReadGeneration {
         const staged = self.staged orelse return error.MissingPostingCheckpoint;
         const root = experimentalPostingRootState(self.source_generation) orelse return error.Corrupted;
+        const open_start = nowNs();
         var opened = try self.staging_store.openStagedReadersReusing(
             read_alloc,
             staged,
@@ -6513,6 +6525,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             root.retained_segments,
         );
         defer opened.store.deinit();
+        self.reader_open_ns = elapsedSince(open_start);
         const state = try HBCIndex.loadExperimentalPostingStateFromOpenedOptions(
             read_alloc,
             self.metadata,
@@ -15474,7 +15487,8 @@ pub const HBCIndex = struct {
         const activate_start = if (profile_open) nowNs() else 0;
         if (restart_trace) |*trace| trace.mark("dense_state");
         try state.materializeWal(&wal);
-        const wal_end = if (profile_open) nowNs() else 0;
+        const time_activation = profile_open or build != null;
+        const wal_end = if (time_activation) nowNs() else 0;
         if (restart_trace) |*trace| trace.mark("dense_wal");
         state.staging_build = build;
         defer state.staging_build = null;
@@ -15483,12 +15497,15 @@ pub const HBCIndex = struct {
         const track_rows = state.segments.len > 0 and state.retainedPrefix() == null and try state.hasValue(0, .row_chunk);
         const summary = if (track_rows) &row_summary else null;
         try state.loadDeltaScanBlocksTracked(metadata_config.dims, metadata_config.metric, summary);
-        const blocks_end = if (profile_open) nowNs() else 0;
+        const blocks_end = if (time_activation) nowNs() else 0;
+        if (build) |worker| worker.reader_blocks_ns = blocks_end -| wal_end;
         if (restart_trace) |*trace| trace.mark("dense_deltas");
         try state.rebuildScanAdmissionTracked(metadata_config.dims, scanQuantizationBits(metadata_config), summary);
-        const admission_end = if (profile_open) nowNs() else 0;
+        const admission_end = if (time_activation) nowNs() else 0;
+        if (build) |worker| worker.reader_scan_ns = admission_end -| blocks_end;
         if (restart_trace) |*trace| trace.mark("dense_admission");
         try state.rebuildRowDebt(summary);
+        if (build) |worker| worker.reader_debt_ns = elapsedSince(admission_end);
         if (resource_manager) |manager| {
             if (manager.dense_idle_row_gc and segments.len > 1 and state.row_space.stored > 0) {
                 var total: u64 = 0;
@@ -22734,6 +22751,10 @@ pub const HBCIndex = struct {
         else
             null;
         lease.rerank = try manager.dense_rerank_admission.acquire(self.runtimeIo(), cancellation);
+    }
+
+    pub fn nativeCountRerankBounds(self: *const HBCIndex) bool {
+        return if (self.resource_manager) |manager| manager.dense_count_rerank_bounds else false;
     }
 
     pub fn nativeFusedNoCopyEnabled(self: *const HBCIndex) bool {
@@ -42323,7 +42344,8 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 try idx.runtimeIo().sleep(std.Io.Duration.fromNanoseconds(RowCheckpointSchedule.quiet_ns), .awake);
                 probe.cursor = 0;
                 for (&baseline) |*sample| sample.* = try probe.run(idx);
-                try idx.runtimeIo().sleep(std.Io.Duration.fromNanoseconds(500 * std.time.ns_per_ms), .awake);
+                // A shorter second pause confounds worker cost with CPU wakeup.
+                try idx.runtimeIo().sleep(std.Io.Duration.fromNanoseconds(RowCheckpointSchedule.quiet_ns), .awake);
                 probe.cursor = 0;
                 pause_ns = elapsedSince(pause_start);
             }
@@ -42424,7 +42446,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 publish_ns += elapsedSince(publishing);
                 if (wake_control and turns == 0) {
                     if (age_wait_ns != 0) return error.UnmatchedIdleHistory;
-                    std.debug.print("checkpoint_pause arm={s} ns={}\n", .{ arm, pause_ns });
+                    std.debug.print("checkpoint_pause arm={s} ns={} each_idle_ns={}\n", .{ arm, pause_ns, RowCheckpointSchedule.quiet_ns });
                     // A short worker may finish mid-burst. Never fill the
                     // missing positions with requests made after it exited.
                     for (samples[0..@min(burst, n)], 0..) |sample, pos| {
