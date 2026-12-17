@@ -108,6 +108,27 @@ class CompareTests(unittest.TestCase):
                 total == 0,
             )
 
+    def test_apply_budget_needs_a_measured_yield(self):
+        self.assertEqual(
+            arm_args("apply"), ["-e", "ANTFLY_EXPERIMENT_DENSE_APPLY_BUDGET=1"]
+        )
+        inputs = {name: fixture(name) for name in ("shipping", "apply")}
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            for observed in (False, True):
+                log.write_text(
+                    "dense replay collection checkpoint_yield=true\n"
+                    + "dense replay apply yield apply_ns=3050000000 items=768 applied_windows=1 slices=32\n"
+                    * observed
+                )
+                inputs["apply"][1]["checkpoint_work"] = checkpoint_work(log)
+                result = compare(inputs, policy="apply")
+                self.assertEqual(
+                    "checkpoint_policy_not_exercised"
+                    in result["arms"]["apply"]["review"],
+                    not observed,
+                )
+
     def test_checkpoint_policy_isolation(self):
         from vdb_scale import parse_args
 

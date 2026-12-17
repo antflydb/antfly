@@ -52,6 +52,7 @@ const Worker = struct {
     stop: bool = false,
     // Accessed only by this worker's serial dispatch.
     dense_apply_budget: @import("replay_quantum.zig").DenseApplyBudget = .{},
+    test_dense_apply_ns: if (builtin.is_test) ?u64 else void = if (builtin.is_test) null else {},
     paused: bool = false,
     dispatch_active: bool = false,
     future: ?Scheduler.Handle = null,
@@ -1687,19 +1688,29 @@ fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplay
     const interactive = interactiveReplay(runtime, worker, window);
     const quantum = @import("replay_quantum.zig").quantum(policy.max_chunk_bytes, window.max_windows, interactive, window.forced);
     const deferred_capture = catch_up_policy.deferSourceCapture(worker.kind, runtime.backlog.resource_manager);
+    const test_limit: ?u64 = if (builtin.is_test) worker.test_dense_apply_ns else null;
     const adaptive = worker.kind.kind == .dense_vector and !window.forced and quantum.windows == 1 and
-        @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DENSE_APPLY_BUDGET");
+        (test_limit != null or @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DENSE_APPLY_BUDGET"));
     const item_limit = if (adaptive) worker.dense_apply_budget.limit(policy.max_items_per_window) else policy.max_items_per_window;
     // Checkpoint completion cannot invalidate the pinned mutation base
     // midway through an apply. Offer a fenced handoff between complete
     // chunks, sharing the same capture and sync when no builder finishes.
     // A notification from another index can only shorten the transaction.
-    const slices: usize = if (window.checkpoint_epoch != null and !window.forced and quantum.windows == 1 and
-        item_limit > 2048 and quantum.bytes >= 8 and
-        (policy.max_work_chunk_bytes == 0 or policy.max_work_chunk_bytes >= 8))
-        @min(8, 1 + (item_limit - 1) / 2048)
+    // The last completed batch cannot predict the first cold one. Poll
+    // cumulative apply time between complete slices even without a builder.
+    // Preserve the original item and byte envelopes and one capture per call.
+    const max_slices: usize = if (adaptive) 32 else 8;
+    const items_per_slice: usize = if (adaptive) 768 else 2048;
+    const slices: usize = if ((adaptive or window.checkpoint_epoch != null) and !window.forced and quantum.windows == 1 and
+        item_limit > 2048 and quantum.bytes >= max_slices and
+        (policy.max_work_chunk_bytes == 0 or policy.max_work_chunk_bytes >= max_slices))
+        @min(max_slices, 1 + (item_limit - 1) / items_per_slice)
     else
         1;
+    const apply_limit_ns: ?u64 = if (adaptive and slices > 1)
+        test_limit orelse @import("replay_quantum.zig").DenseApplyBudget.target
+    else
+        null;
     const ApplySession = struct {
         runtime: *DerivedRuntime,
         worker: *Worker,
@@ -1737,6 +1748,7 @@ fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplay
             .begin_window_fn = if (deferred_capture) beginCollectedWindowCapture else null,
             .max_windows_per_call = if (slices > 1) slices else quantum.windows,
             .dense_checkpoint_epoch = if (slices > 1) window.checkpoint_epoch else null,
+            .dense_apply_ns = apply_limit_ns,
             .max_call_ns = policy.max_call_ns,
             .max_call_bytes = if (slices > 1 and policy.max_call_bytes == 0) quantum.bytes else policy.max_call_bytes,
             .max_items_per_window = item_limit / slices,
@@ -1747,7 +1759,16 @@ fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplay
             .target_sequence = window.target,
         },
     );
-    if (adaptive) worker.dense_apply_budget.observe(policy.max_items_per_window, stats.applied_items, stats.apply_ns);
+    if (adaptive) {
+        worker.dense_apply_budget.observe(policy.max_items_per_window, stats.applied_items, stats.apply_ns);
+        if (apply_limit_ns != null and stats.apply_ns >= apply_limit_ns.? and !stats.checkpoint_yield and
+            stats.last_sequence < window.target and stats.applied_entries < slices)
+        {
+            index_manager_mod.IndexManager.logDenseBenchmark("dense replay apply yield apply_ns={} items={} applied_windows={} slices={}", .{
+                stats.apply_ns, stats.applied_items, stats.applied_entries, slices,
+            });
+        }
+    }
     if (worker.kind.kind == .dense_vector and @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CAPTURE_STAGES"))
         index_manager_mod.IndexManager.logDenseBenchmark("dense replay collection token={} sequence={} records={} applied_windows={} deferred_capture={} capture_before_collection={} collect_ns={} apply_ns={} items={} limit={} slices={} checkpoint_yield={}", .{
             worker.catch_up_token.value, stats.last_sequence,     stats.scanned_entries, stats.applied_entries, deferred_capture,
@@ -3458,12 +3479,14 @@ test "io threaded dense completion yields a durable prefix without breaking sour
         defer _ = closeWorkerCatchUpState(&runtime, &worker, null, false) catch {};
         capture.require_capture_worker = &worker;
         _ = workerStep(&worker);
-        const expected: u64 = if (enabled and notify) 12 else 48;
+        const adaptive = @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DENSE_APPLY_BUDGET");
+        const expected: u64 = if (enabled and notify) (if (adaptive) 3 else 12) else 48;
         try std.testing.expectEqual(expected, worker.applied_sequence);
         try std.testing.expectEqual(expected, worker.persisted_sequence);
         try std.testing.expectEqual(1, capture.begin_calls.load(.monotonic));
         try std.testing.expectEqual(1, capture.finish_calls.load(.monotonic));
-        try std.testing.expectEqual(@as(u64, if (enabled and !notify) 4 else 1), capture.apply_calls.load(.monotonic));
+        const calls: u64 = if (enabled and notify) 1 else if (adaptive) 16 else if (enabled) 4 else 1;
+        try std.testing.expectEqual(calls, capture.apply_calls.load(.monotonic));
         if (expected < 48) {
             _ = workerStep(&worker);
             try std.testing.expectEqual(48, worker.persisted_sequence);
@@ -3473,13 +3496,55 @@ test "io threaded dense completion yields a durable prefix without breaking sour
         _ = workerStep(&worker);
         // The first record may exceed a slice. Do not admit a second slice
         // after that exception, even without another checkpoint completion.
-        try std.testing.expectEqual(@as(u64, if (enabled) 49 else 50), worker.persisted_sequence);
-        if (enabled) {
+        try std.testing.expectEqual(@as(u64, if (enabled or adaptive) 49 else 50), worker.persisted_sequence);
+        if (enabled or adaptive) {
             _ = workerStep(&worker);
             try std.testing.expectEqual(50, worker.persisted_sequence);
         }
         try runtime.failIfUnhealthy();
     };
+}
+
+test "io threaded dense apply checks time before a full first capture with no checkpoint" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/first-apply", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var journal = try change_journal_mod.Journal.open(path, testThreadedRuntimeJournalOpenOptions());
+    defer journal.close();
+    const keys: [256][]const u8 = @splat("doc:a");
+    for (1..98) |sequence| try appendTestThreadedRuntimeRecord(&journal, alloc, .{
+        .sequence = sequence,
+        .changed_doc_keys = &keys,
+        .target_hints = &.{.dense_vector},
+    });
+    for ([_]bool{ false, true }) |slow| {
+        var manager = resource_manager_mod.ResourceManager.init(.{});
+        defer manager.deinit(alloc);
+        manager.dense_deferred_source_capture = true;
+        var capture: TestThreadedRuntimeCapture = .{};
+        var runtime = try DerivedRuntime.init(alloc, replay_source_mod.Source.fromJournal(&journal), &capture, testThreadedRuntimeApply, testThreadedRuntimePersist, testThreadedRuntimeTruncate, testThreadedRuntimeBeginCatchUp, testThreadedRuntimeFinishCatchUp, null, null, &manager);
+        defer runtime.deinit();
+        var name = "dense".*;
+        var worker: Worker = .{ .runtime = &runtime, .name = &name, .kind = .{ .name = &name, .kind = .dense_vector }, .applied_sequence = 0, .persisted_sequence = 0, .target_sequence = 97 };
+        defer _ = closeWorkerCatchUpState(&runtime, &worker, null, false) catch {};
+        capture.require_capture_worker = &worker;
+        // Force expiry after one group even on a coarse monotonic clock.
+        worker.test_dense_apply_ns = if (slow) 0 else std.math.maxInt(u64);
+        _ = workerStep(&worker);
+        // 32 slices of 781 items each fit 96 complete 256-item records.
+        if (slow and worker.persisted_sequence > 3) return error.UnboundedFirstCapture;
+        try std.testing.expectEqual(@as(u64, if (slow) 3 else 96), worker.persisted_sequence);
+        try std.testing.expectEqual(worker.persisted_sequence, worker.applied_sequence);
+        try std.testing.expectEqual(1, capture.begin_calls.load(.monotonic));
+        try std.testing.expectEqual(1, capture.finish_calls.load(.monotonic));
+        runtime.force_catch_up_sequence = 97;
+        _ = workerStep(&worker);
+        try std.testing.expectEqual(97, worker.persisted_sequence);
+        try std.testing.expectEqual(2, capture.finish_calls.load(.monotonic));
+        try runtime.failIfUnhealthy();
+    }
 }
 
 test "io threaded dense apply budget respects complete records and catches up" {

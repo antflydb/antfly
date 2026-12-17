@@ -4945,7 +4945,17 @@ started another dense apply. The revised worker abandons the unstarted
 window and a fresh worker can replay its record. In-flight applies still
 finish atomically. The historical watchdog did not log the blocking stage.
 
-The optional controller learns per worker from completed single-window
+The optional controller checks cumulative apply time between complete
+groups of journal records. For the default 25,000-item background window,
+32 groups of up to 781 items share one capture. A group can include one
+oversized first record. After three seconds of apply time the worker stops
+collecting more groups and publishes the completed prefix. This is a soft
+limit. It cannot interrupt an expensive group and excludes collection,
+publication and sync time. The journal regression simulates a first slow
+group with an immediately expired budget and verifies that a subsequent forced
+drain processes the remaining records. Fast groups share a single commit.
+
+The controller also learns per worker from completed single-window
 background applies. Above eight seconds, it scales the next item limit
 toward three seconds. It grows by a quarter after a fast, at least
 half-full apply. Forced drains, explicit unlimited item settings and

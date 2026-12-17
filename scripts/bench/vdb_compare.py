@@ -220,6 +220,8 @@ def checkpoint_work(path):
                 counts["broad_rewrite_started"] = (
                     counts.get("broad_rewrite_started", 0) + 1
                 )
+            if "dense replay apply yield " in line:
+                counts["apply_yields"] = counts.get("apply_yields", 0) + 1
             if "dense checkpoint replay headroom " in line:
                 counts["headroom_blocked_builds"] = (
                     counts.get("headroom_blocked_builds", 0) + 1
@@ -586,6 +588,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 )
             else:
                 effect = {
+                    "apply": "apply_yields",
                     "headroom": "headroom_blocked_builds",
                     "broad": "broad_rewrite_started",
                 }[arm]
