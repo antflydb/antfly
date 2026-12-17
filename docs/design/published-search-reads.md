@@ -112,7 +112,14 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
 
 ### December 17, sustained #2164 admission
 
-- [ ] From `zig/`, point `ANTFLY_BIN` at the freshly built server and run
+- [x] At `517ec1d6bd` / `82e191c893`, each branch passed all 18
+  selected HTTP cases (hourly statements and distributed minimum
+  revisions). A second 400-batch run completed 375 reads on main
+  and 442 on release, read p99 1336 and 2183 ms. Across both repetitions
+  and branches there were 1,633 checked reads with no HTTP failures
+  or histogram discrepancies. This local standalone exercise does
+  not establish remote coordinator or owner replacement safety.
+- [ ] For quiet-host release qualification, from `zig/`, point `ANTFLY_BIN` at the freshly built server and run
   `ANTFLY_HOURLY_BATCHES=400 python -m pytest -s e2e/antfly/test_hourly_statement.py -k distributed-120000`
   with no compiler running. Require all four readers to make progress,
   zero 503s or 504s, exact counts and hourly buckets, and identical
