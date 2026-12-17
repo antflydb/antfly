@@ -75,6 +75,57 @@ fn statsAllocationFailure(a: std.mem.Allocator) !void {
     return error.MissingStats;
 }
 
+test "retained read client search cohort intersects native primary pins after coordinator loss" {
+    const a = std.testing.allocator;
+    const native = @import("antfly_local_sources").storage_statement_read_fence;
+    const receipts = native.test_receipts;
+    const T = native.timeline.Time;
+    var l_path = try TestDirectory.init("cold-left");
+    defer l_path.cleanup();
+    var r_path = try TestDirectory.init("cold-right");
+    defer r_path.cleanup();
+    var left = try db_mod.DB.open(a, l_path.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer left.close();
+    var right = try db_mod.DB.open(a, r_path.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer right.close();
+    var request = db_mod.types.SearchRequest{};
+    request.limit = 0;
+    request.count_only = true;
+    request.aggregations_json =
+        \\{"total":{"type":"sum","field":"n"}}
+    ;
+    const shard = try @import("table_reads.zig").rankedShardRequest(a, request) orelse return error.ExpectedPrimaryReduction;
+    var l = Group{ .db = &left, .request = &shard, .group_id = 21, .table_id = 7, .topology_epoch = 5 };
+    var r = Group{ .db = &right, .request = &shard, .group_id = 34, .table_id = 7, .topology_epoch = 5 };
+    const parts = [_]sc.Participant(db_mod.DB.RankedStatement){ l.participant(), r.participant() };
+    const opts = sc.Options{ .table_id = 7, .topology_epoch = 5 };
+    const ids = [_]u64{ 21, 34 };
+    var domains: [2][16]u8 = undefined;
+    {
+        var legacy = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts);
+        defer legacy.deinit();
+        try std.testing.expect(legacy.read_time == null);
+        for (legacy.readers, 0..) |reader, i| domains[i] = reader.proof.sequence_domain orelse return error.MissingDomain;
+    }
+    // Offline migration of two drained databases. The only common time is
+    // tick 7. The independent receipt positions deliberately differ.
+    for ([_]*db_mod.DB{ &left, &right }, 0..) |database, i| {
+        const owner = receipts.visibility.Owner{ .lineage = @splat(11), .incarnation = domains[i] };
+        var txn = try database.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        const index: u64 = if (i == 0) 3 else 70;
+        _ = try receipts.stageVisibility(&txn, .{ .owner = owner, .term = 1, .index = index, .predecessor = 0 }, .{ .baseline = T.tick(if (i == 0) 4 else 7) });
+        _ = try receipts.stageVisibility(&txn, .{ .owner = owner, .term = 1, .index = index + 1, .predecessor = index }, .{ .close = T.tick(if (i == 0) 7 else 9) });
+        try txn.commit();
+    }
+    for (0..2) |_| {
+        var current = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts);
+        defer current.deinit();
+        try std.testing.expectEqual(T.tick(7), current.read_time orelse return error.MissingVisibility);
+        try std.testing.expect(l.held == null and r.held == null);
+    }
+}
+
 pub fn rankedAggregation(comptime Owner: type) !void {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, statsAllocationFailure, .{});
     try statsCancellation();
