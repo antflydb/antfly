@@ -169,6 +169,9 @@ could consume the next spare. Explicit reallocation remains available. Once all
 original voters and one successor are offline, the two remaining successors
 must serve strong reads, return the original receipt for a retried write,
 reject reuse with a different payload, and preserve a later update.
+The test then crashes both successors and reopens only those two disks.
+It checks the restored rows, retries the original request again, verifies
+the later update survived, and commits a new write.
 
 The shared host enrollment binds a fresh disk to an independently authorized
 successor configuration and sealed predecessor cut. Its directory claim and

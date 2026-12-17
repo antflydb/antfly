@@ -1327,6 +1327,7 @@ class ThreeByThreeBackupCluster:
         self.backend = backend
         self.data_backend = backend if data_backend is None else data_backend
         self.data_node_ids = range(4, 4 + data_voters)
+        self.additional_data_ports: dict[int, tuple[int, ...]] = {}
         self.metadata_auth_enabled = metadata_auth_enabled
         self.catalog_compact_after_entries = catalog_compact_after_entries
         self.repair_placements = repair_placements
@@ -1585,10 +1586,13 @@ class ThreeByThreeBackupCluster:
         # Start after placement so participant RPCs leave this process even
         # when the same three voters host every shard.
         node_id = self.data_node_ids.stop + offset
-        ports = self.port_reservations.reserve_many(2)
+        ports = self.additional_data_ports.get(node_id)
+        if ports is None:
+            ports = self.port_reservations.reserve_many(2)
+            self.additional_data_ports[node_id] = ports
         url = antfly_public_api_url(f"http://{self.host}:{ports[0]}")
         path = self.root / f"data-{node_id}.log"
-        with path.open("w") as log:
+        with path.open("a") as log:
             proc = self.port_reservations.handoff_to(
                 ports,
                 lambda: subprocess.Popen(
@@ -4796,8 +4800,10 @@ def _exercise_quepaxa_drain_and_cold_recovery(
     with ExitStack() as stack:
         base, _, first = replace_voter(stack, 0, max(cluster.data_node_ids))
         if disjoint:
+            successors = []
             for offset, draining in enumerate(reversed(cluster.data_node_ids[:-1]), 1):
-                base, _, _ = replace_voter(stack, offset, draining)
+                base, _, proc = replace_voter(stack, offset, draining)
+                successors.append(proc)
             assert survivors.isdisjoint(cluster.data_node_ids)
             # Remove every original process and one successor. Only the last
             # two replacements can now answer a quorum read or accept writes.
@@ -4828,6 +4834,27 @@ def _exercise_quepaxa_drain_and_cold_recovery(
                 assert (
                     conflict.status_code == 409 and "already used" in conflict.text
                 ), conflict.text
+                assert_workload_state(client, base, table, table_id, rows=later)
+                # No live copy can supply a missed handoff. Reopen just the
+                # final quorum at its enrolled addresses and replay again.
+                for proc in successors:
+                    proc.kill()
+                for proc in successors:
+                    proc.wait(timeout=10)
+                for offset in range(1, len(successors) + 1):
+                    base, _, _ = stack.enter_context(
+                        cluster.additional_data_frontend(offset=offset)
+                    )
+                assert_workload_state(client, base, table, table_id, rows=expected_rows)
+                replay = client.post(
+                    f"{base}/tables/{table}/batch",
+                    json=original,
+                    headers=headers,
+                    timeout=30,
+                )
+                assert replay.status_code == 201 and replay.json() == receipt, (
+                    replay.text
+                )
                 assert_workload_state(client, base, table, table_id, rows=later)
             response = client.post(
                 f"{base}/tables/{table}/batch",
