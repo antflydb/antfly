@@ -1267,14 +1267,47 @@ pub const StorageIo = struct {
         return lease;
     }
 
-    pub fn ingestDelayNs(self: *StorageIo) u64 {
+    pub fn ingestDelayNs(self: *const StorageIo) u64 {
         if (!self.enabled) return 0;
-        lockAtomic(&self.mutex);
-        defer self.mutex.unlock();
-        const replay = &self.lanes[@backingInt(Class.replay)];
-        return @as(u64, @min(10, 1 +| replay.queued)) * std.time.ns_per_ms;
+        // The caller already observed derived backlog above its watermark.
+        // A single replay worker can saturate storage without ever queuing
+        // behind another replay. Count queued searches too, excluding builders.
+        // This hint must not contend with the permit dispatch lock.
+        const queued = self.waiting_reads.load(.monotonic);
+        return @as(u64, @min(10, 1 +| queued)) * std.time.ns_per_ms;
     }
 };
+
+test "storage io reservations pace backlogged ingestion for queued searches without replay waiters" {
+    var budget: StorageIo = .{ .enabled = true };
+    var held: [6]StorageIo.Lease = undefined;
+    for (&held) |*lease| lease.* = try budget.acquire(.interactive, null, null);
+    defer for (&held) |*lease| lease.release();
+
+    // The cancellation hook runs after enqueue without the scheduling mutex.
+    // Observe pressure while the seventh search is actually waiting, then
+    // withdraw it without requiring a timer or a second replay worker.
+    const Probe = struct {
+        budget: *StorageIo,
+        sampled: u64 = 0,
+        enqueuing: bool = true,
+        fn stop(raw: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.enqueuing) {
+                self.enqueuing = false;
+                return false;
+            }
+            self.sampled = self.budget.ingestDelayNs();
+            return true;
+        }
+    };
+    var probe = Probe{ .budget = &budget };
+    try std.testing.expectEqual(std.time.ns_per_ms, budget.ingestDelayNs());
+    try std.testing.expectError(error.Canceled, budget.acquire(.interactive, std.testing.io, .{ .ptr = &probe, .is_cancelled = Probe.stop }));
+    try std.testing.expectEqual(2 * std.time.ns_per_ms, probe.sampled);
+    try std.testing.expectEqual(std.time.ns_per_ms, budget.ingestDelayNs());
+    try std.testing.expect(!budget.readPressure());
+}
 
 test "storage io reservations cancel queued search and return racing permits" {
     var manager = ResourceManager.init(.{});

@@ -31146,29 +31146,34 @@ test "background posting checkpoint preserves concurrent same-sequence WAL tail"
         try std.testing.expect(collapsed_generation.root == null);
         try std.testing.expect(collapsed_generation.parent.?.root != null);
 
-        var pinned_before_collapse = try idx.beginReadTxn();
-        try idx.beginExperimentalPostingMutationCapture();
-        try idx.insertWithMetadata(4, &[_]f32{ 0.2, 0.8 }, "doc:4");
-        try idx.persistExperimentalPostingSidecarAtAppliedSequence(4, .{});
-        // A pinned transaction also permits shared-blob consolidation without
-        // cloning posting payloads. The old view remains complete while the
-        // replacement bounds current lookup depth to one delta hop.
-        const pre_collapse_generation = idx.experimental_posting_read_generation.?;
-        const vector_four_key = experimentalPostingValueKey(4, .vector_metadata);
-        const vector_four_blob = pre_collapse_generation.values.get(vector_four_key).? orelse
-            return error.TestUnexpectedResult;
-        try std.testing.expect((try idx.collapseExperimentalPostingReadOverlays()) > 0);
-        const shared_collapsed_generation = idx.experimental_posting_read_generation.?;
-        try std.testing.expect(shared_collapsed_generation != pre_collapse_generation);
-        try std.testing.expectEqual(pre_collapse_generation.changed_scan_keys, shared_collapsed_generation.changed_scan_keys);
-        try std.testing.expectEqual(shared_collapsed_generation.leaf_scan_bytes.count(), shared_collapsed_generation.changed_scan_keys);
-        try std.testing.expect(shared_collapsed_generation.parent.?.root != null);
-        try std.testing.expectEqual(
-            vector_four_blob,
-            shared_collapsed_generation.values.get(vector_four_key).?,
-        );
-        try std.testing.expectEqual(@as(?[]const u8, null), try idx.getMetadataInTxn(&pinned_before_collapse, 4));
-        pinned_before_collapse.abort();
+        {
+            var pinned_before_collapse = try idx.beginReadTxn();
+            defer pinned_before_collapse.abort();
+            try idx.beginExperimentalPostingMutationCapture();
+            try idx.insertWithMetadata(4, &[_]f32{ 0.2, 0.8 }, "doc:4");
+            try idx.persistExperimentalPostingSidecarAtAppliedSequence(4, .{});
+            // A pinned transaction also permits shared-blob consolidation without
+            // cloning posting payloads. The old view remains complete while the
+            // replacement bounds current lookup depth to one delta hop.
+            const pre_collapse_generation = idx.experimental_posting_read_generation.?;
+            // The transaction pins the preceding view, not the new tip.
+            // Capture the count before the swap can retire that tip.
+            const changed_scan_keys = pre_collapse_generation.changed_scan_keys;
+            const vector_four_key = experimentalPostingValueKey(4, .vector_metadata);
+            const vector_four_blob = pre_collapse_generation.values.get(vector_four_key).? orelse
+                return error.TestUnexpectedResult;
+            try std.testing.expect((try idx.collapseExperimentalPostingReadOverlays()) > 0);
+            const shared_collapsed_generation = idx.experimental_posting_read_generation.?;
+            try std.testing.expect(shared_collapsed_generation != pre_collapse_generation);
+            try std.testing.expectEqual(changed_scan_keys, shared_collapsed_generation.changed_scan_keys);
+            try std.testing.expectEqual(shared_collapsed_generation.leaf_scan_bytes.count(), shared_collapsed_generation.changed_scan_keys);
+            try std.testing.expect(shared_collapsed_generation.parent.?.root != null);
+            try std.testing.expectEqual(
+                vector_four_blob,
+                shared_collapsed_generation.values.get(vector_four_key).?,
+            );
+            try std.testing.expectEqual(@as(?[]const u8, null), try idx.getMetadataInTxn(&pinned_before_collapse, 4));
+        }
         try std.testing.expect((try idx.collapseExperimentalPostingReadOverlays()) > 0);
         collapsed_generation = idx.experimental_posting_read_generation.?;
         try std.testing.expect(collapsed_generation.root == null);
