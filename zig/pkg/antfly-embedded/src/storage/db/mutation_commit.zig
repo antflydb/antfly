@@ -3476,7 +3476,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // document writes must not be replayed once its decision is terminal,
             // while the command receipt and participant acknowledgement still
             // must be completed. Keep those completion writes separate.
-            if (ordered_apply_receipt_write) |write| {
+            var timeline_receipt: @import("../statement_range.zig").MetadataReceipt = .{};
+            if (opts.timeline_assignment) |at| {
+                if (opts.transaction_resolution != null) return error.InvalidTimelinePosition;
+                const marker = opts.ordered_apply_receipt orelse return error.InvalidTimelinePosition;
+                const pair = (try timeline_receipt.prepareAt(S.ownerField(self, "core").*.store, marker, at)) orelse return error.InvalidTimelinePosition;
+                try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, pair);
+            } else if (ordered_apply_receipt_write) |write| {
                 if (opts.transaction_resolution == null) try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, write);
             }
             var split_range_value: ?[]u8 = null;
