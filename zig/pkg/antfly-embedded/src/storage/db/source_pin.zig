@@ -103,9 +103,10 @@ const PublicationReceipt = struct {
         if (!std.mem.eql(u8, &digest, bytes[body_size..])) return error.InvalidSourceSnapshot;
         return .{ .certificate = try snapshot.Certificate.decode(bytes[0..certificate_size]), .seal_digest = bytes[certificate_size..][0..32].*, .inode = std.mem.readInt(u64, bytes[certificate_size + 32 ..][0..8], .little), .size = std.mem.readInt(u64, bytes[certificate_size + 40 ..][0..8], .little), .mtime_ns = std.mem.readInt(i128, bytes[certificate_size + 48 ..][0..16], .little) };
     }
-    fn verifyFile(self: PublicationReceipt, io: std.Io, path: []const u8, digest: [32]u8) !void {
+    fn verifyFile(self: PublicationReceipt, db: *DB, scope: ledger.Scope, io: std.Io, path: []const u8, digest: [32]u8) !void {
         const stat = try backup.statRegularFile(io, path);
         if (!std.mem.eql(u8, &self.seal_digest, &digest) or self.inode != stat.inode or self.size != stat.size or self.mtime_ns != stat.mtime.toNanoseconds()) return error.BackupSealSourceChanged;
+        _ = try @import("source_artifact_file.zig").logicalSize(db.alloc, io, path, db.core.primary_store_owner.storageMount(), scope.pin());
     }
 };
 
@@ -256,7 +257,7 @@ pub fn publicationCertificateIfPresent(db: *DB, scope: ledger.Scope, cancellatio
     try verifyCut(scope, progress, receipt.certificate);
     const artifact_path = try std.fmt.allocPrint(alloc, "{s}/source.afb2", .{root});
     defer alloc.free(artifact_path);
-    try receipt.verifyFile(io, artifact_path, progress.local_seal_digest);
+    try receipt.verifyFile(db, scope, io, artifact_path, progress.local_seal_digest);
     try cancellation.check();
     if ((try db.onlineSourceStatus(scope)).phase == .released) return null;
     return receipt.certificate;
@@ -297,7 +298,7 @@ pub fn preparePublication(db: *DB, scope: ledger.Scope, cancellation: Cancellati
         defer alloc.free(receipt);
         const publication = try PublicationReceipt.decode(receipt);
         try verifyCut(scope, progress, publication.certificate);
-        try publication.verifyFile(io, artifact_path, progress.local_seal_digest);
+        try publication.verifyFile(db, scope, io, artifact_path, progress.local_seal_digest);
         try cancellation.check();
         if ((try db.onlineSourceStatus(scope)).phase == .released) return error.OnlineSourceScopeChanged;
         return publication.certificate;
@@ -319,15 +320,18 @@ pub fn preparePublication(db: *DB, scope: ledger.Scope, cancellation: Cancellati
     defer store.close();
     const file = try std.Io.Dir.cwd().createFile(io, artifact_path, .{ .read = true, .truncate = true });
     defer file.close(io);
-    var buffer: [256 * 1024]u8 = undefined;
-    var writer = file.writer(io, &buffer);
+    const storage = @import("source_artifact_file.zig");
+    var archive = try storage.Artifact.init(alloc, io, file, db.core.primary_store_owner.storageMount(), scope.pin(), .create);
+    defer archive.deinit();
+    var buffer: [64 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    var writer = storage.Writer.init(&archive, &buffer);
     var certificate: ?snapshot.Certificate = null;
-    try portable.exportPortableToWriterWithOptions(alloc, &store, &writer.interface, .{ .cancellation = cancellation, .source_copy = .{ .scope = scope, .applied_index = progress.admitted_applied_index, .retained_start = progress.start }, .source_certificate = .{ .cut = .{ .namespace = scope.fence.namespace, .applied_index = progress.admitted_applied_index, .retained_start = progress.start }, .output = &certificate } });
-    try writer.end();
-    try file.sync(io);
+    portable.exportPortableToWriterWithOptions(alloc, &store, &writer.interface, .{ .cancellation = cancellation, .source_copy = .{ .scope = scope, .applied_index = progress.admitted_applied_index, .retained_start = progress.start }, .source_certificate = .{ .cut = .{ .namespace = scope.fence.namespace, .applied_index = progress.admitted_applied_index, .retained_start = progress.start }, .output = &certificate } }) catch |err| return writer.failure orelse err;
+    try writer.finish();
     const result = certificate orelse return error.InvalidSourceSnapshot;
     try verifyCut(scope, progress, result);
-    try portable.verifySourceCertificateFile(alloc, io, file, (try file.stat(io)).size, result, cancellation);
+    try portable.verifySourceCertificateReader(alloc, archive.reader(), result, cancellation);
     try cancellation.check();
     const receipt_staging = try std.fmt.allocPrint(alloc, "{s}.staging", .{receipt_path});
     defer alloc.free(receipt_staging);

@@ -3742,9 +3742,18 @@ pub fn verifySourceCertificateFile(
     expected: source_snapshot.Certificate,
     cancellation: @import("antfly_cancellation").CancellationToken,
 ) !void {
+    return verifySourceCertificateReader(alloc, backup_codec.FileReader.init(io, file, file_size), expected, cancellation);
+}
+
+pub fn verifySourceCertificateReader(
+    alloc: Allocator,
+    source: backup_codec.FileReader,
+    expected: source_snapshot.Certificate,
+    cancellation: @import("antfly_cancellation").CancellationToken,
+) !void {
     try cancellation.check();
     _ = try expected.encode();
-    var raw = backup_codec.FileReader.init(io, file, file_size);
+    var raw = source;
     var reader = try PortableArchiveReader(backup_codec.FileReader).init(&raw);
     defer reader.deinit(alloc);
     const header = try reader.readHeader();

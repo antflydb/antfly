@@ -720,24 +720,34 @@ pub fn stepReader(alloc: Allocator, source: *const codec.FileReader, root: []con
 /// Callers hold the existing source slot lease for the reader lifetime.
 pub const ObjectReader = struct {
     io: std.Io,
-    file: std.Io.File,
+    source: codec.FileReader,
+    cipher: ?*const FileCipher,
     index: std.Io.File,
     state: State,
     pub const Object = struct { kind: codec.BlockType, size: u64, blob_index: u32, header_offset: u64, digest: [32]u8 };
     pub fn open(alloc: Allocator, io: std.Io, file: std.Io.File, root: []const u8, scope: [32]u8, expected: snapshot.Certificate) !ObjectReader {
+        return openReader(alloc, codec.FileReader.init(io, file, (try file.stat(io)).size), root, scope, expected, null);
+    }
+
+    /// Borrow both the authenticated source view and its verifier key for
+    /// the lifetime of the reader under the existing slot lease.
+    pub fn openReader(alloc: Allocator, source: codec.FileReader, root: []const u8, scope: [32]u8, expected: snapshot.Certificate, cipher: ?*const FileCipher) !ObjectReader {
+        const io = source.io;
+        const file = source.file;
+        const version: u8 = if (cipher == null) 2 else 3;
         const cursor_path = try std.fmt.allocPrint(alloc, "{s}/source.verify", .{root});
         defer alloc.free(cursor_path);
-        const state = (try load(alloc, io, cursor_path, scope, null)) orelse return error.SourceSnapshotIncomplete;
+        const state = (try load(alloc, io, cursor_path, scope, cipher)) orelse return error.SourceSnapshotIncomplete;
         const stat = try file.stat(io);
-        if (state.version != 2 or state.phase != .done or !std.mem.eql(u8, &state.scope, &scope) or !state.expected.eql(expected) or !state.content.eql(expected) or
-            state.inode != stat.inode or state.size != stat.size or state.mtime != stat.mtime.toNanoseconds()) return error.SourceFileChanged;
+        if (state.version != version or state.phase != .done or !std.mem.eql(u8, &state.scope, &scope) or !state.expected.eql(expected) or !state.content.eql(expected) or
+            state.inode != stat.inode or state.size != source.size or state.mtime != stat.mtime.toNanoseconds()) return error.SourceFileChanged;
         const index_path = try std.fmt.allocPrint(alloc, "{s}/source.verify.index", .{root});
         defer alloc.free(index_path);
         const index = try std.Io.Dir.cwd().openFile(io, index_path, .{});
         errdefer index.close(io);
         const index_stat = try index.stat(io);
-        if (index_stat.inode != state.index_inode or index_stat.size != @as(u64, state.blobs) * blob_record_size + @as(u64, state.objects) * object_record_size) return error.SourceFileChanged;
-        return .{ .io = io, .file = file, .index = index, .state = state };
+        if (index_stat.inode != state.index_inode or index_stat.size != Index.init(io, index, &state, cipher).size(state.objects)) return error.SourceFileChanged;
+        return .{ .io = io, .source = source, .cipher = cipher, .index = index, .state = state };
     }
     pub fn deinit(self: *ObjectReader) void {
         self.index.close(self.io);
@@ -748,11 +758,11 @@ pub const ObjectReader = struct {
     }
     pub fn object(self: ObjectReader, ordinal: u32) !Object {
         if (ordinal >= self.state.objects) return error.InvalidSourceSnapshot;
-        const index = Index.init(self.io, self.index, &self.state, null);
+        const index = Index.init(self.io, self.index, &self.state, self.cipher);
         const bytes = try index.readObject(ordinal);
         const blob_index = std.mem.readInt(u32, bytes[4..8], .little);
         if (blob_index >= self.state.blobs) return error.SourceSnapshotCorrupt;
-        const blob = try index.readBlob(blob_index);
+        const blob = try index.readLocatedBlob(&self.source, blob_index, self.state.footer_offset);
         if (blob.size != std.mem.readInt(u64, bytes[8..16], .little) or blob.footer_ordinal == no_ordinal) return error.SourceSnapshotCorrupt;
         const kind = std.enums.fromInt(codec.BlockType, bytes[0]) orelse return error.SourceSnapshotCorrupt;
         return .{ .kind = kind, .size = blob.size, .blob_index = blob_index, .header_offset = blob.offset, .digest = blob.digest };
@@ -762,7 +772,7 @@ pub const ObjectReader = struct {
         if (offset > entry.size) return error.InvalidSourceSnapshot;
         if (offset == entry.size or buffer.len == 0) return 0;
         var envelope: [6]u8 = undefined;
-        try readExact(self.io, self.file, &envelope, entry.header_offset);
+        try readSourceExact(&self.source, &envelope, entry.header_offset);
         if (envelope[0] != @backingInt(codec.BlockType.blob_header) or envelope[1] != 0) return error.SourceSnapshotCorrupt;
         const header_size = std.mem.readInt(u32, envelope[2..6], .little);
         if (header_size > 8192) return error.SourceSnapshotCorrupt;
@@ -771,7 +781,7 @@ pub const ObjectReader = struct {
         const physical = entry.header_offset + 10 + header_size + chunk * (bundle.native_chunk_target_bytes + 22) + 18 + inside;
         const size: usize = @intCast(@min(buffer.len, entry.size - offset, bundle.native_chunk_target_bytes - inside));
         if (physical + size > self.state.footer_offset) return error.SourceSnapshotCorrupt;
-        try readExact(self.io, self.file, buffer[0..size], physical);
+        try readSourceExact(&self.source, buffer[0..size], physical);
         return size;
     }
 };

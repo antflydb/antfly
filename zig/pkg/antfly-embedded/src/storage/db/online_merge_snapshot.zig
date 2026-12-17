@@ -173,9 +173,12 @@ pub fn executeJson(db: *DB, alloc: Allocator, scope: source.Scope, receipt: page
     defer file.close(io);
     // Original donor artifacts and transferred replica artifacts use the same
     // durable verifier. Each call performs at most one bounded verifier slice.
-    if (!(try verifier.step(alloc, io, file, root, scope.pin(), certificate, cancellation, .{})).complete)
+    var archive = try @import("source_artifact_file.zig").Artifact.init(alloc, io, file, db.core.primary_store_owner.storageMount(), scope.pin(), .read);
+    defer archive.deinit();
+    const source_view = archive.reader();
+    if (!(try verifier.stepReader(alloc, &source_view, root, scope.pin(), certificate, cancellation, .{}, archive.verifierKey())).complete)
         return output(alloc, scope, cache, receipt);
-    var reader = try verifier.ObjectReader.open(alloc, io, file, root, scope.pin(), certificate);
+    var reader = try verifier.ObjectReader.openReader(alloc, source_view, root, scope.pin(), certificate, archive.verifierKey());
     defer reader.deinit();
     if (cache.vector != null) return outputVector(alloc, scope, cache, receipt, &reader, cancellation);
     if (cache.proof != null) return outputProof(alloc, scope, cache, receipt, &reader, cancellation);
@@ -908,12 +911,25 @@ fn expectSparseSourceHits(db: *DB, stage: []const u8, expected: usize) !void {
 
 test "relational index system online snapshot locator resumes immutable rows and chunk receipts after owner reopen including time series" {
     const alloc = std.testing.allocator;
-    for ([_]bool{ false, true }) |relational| {
+    const io = std.testing.io;
+    for ([_]bool{ false, true, true }, 0..) |relational, trial| {
+        const protected = trial == 2;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/snapshot", .{tmp.sub_path});
         defer alloc.free(path);
-        const options: @import("antfly_source_root").antfly_sources.physical_db.OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false };
+        const donor_path = try std.fmt.allocPrint(alloc, "{s}-donor", .{path});
+        defer alloc.free(donor_path);
+        const ring_path = try std.fmt.allocPrint(alloc, "{s}-ring", .{path});
+        defer alloc.free(ring_path);
+        if (protected) try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ring_path, .data =
+            \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+        });
+        var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = alloc, .io = io, .path = ring_path };
+        var options: @import("antfly_source_root").antfly_sources.physical_db.OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false };
+        if (protected) options.primary_backend.lsm.directory_key = .{ .io = io, .owner = "source-replica", .provider = ring.provider(), .required_wal_cipher = .aes256_gcm };
+        var donor_options = options;
+        if (protected) donor_options.primary_backend.lsm.directory_key = .{ .io = io, .owner = "source-donor", .provider = ring.provider() };
         var large = try alloc.alloc(u8, 2 * pages.max_bytes + 16);
         defer alloc.free(large);
         @memset(large, 'x');
@@ -923,8 +939,10 @@ test "relational index system online snapshot locator resumes immutable rows and
         @memcpy(large[large.len - 2 ..], "\"}");
         var scope: source.Scope = undefined;
         var certificate: Certificate = undefined;
-        {
-            var db = try DB.open(alloc, path, options);
+        const owners: usize = if (protected) 2 else 1;
+        for (0..owners) |index| {
+            const donor = protected and index == 0;
+            var db = try DB.open(alloc, if (donor) donor_path else path, if (donor) donor_options else options);
             defer db.close();
             if (relational) try db.setSchemaJson(alloc,
                 \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"v":{"type":"string"}},"additionalProperties":false}}}}
@@ -934,12 +952,49 @@ test "relational index system online snapshot locator resumes immutable rows and
             const identity = try db.relationalTopologyIdentity();
             scope = .{ .fence = .{ .role = .merge_source, .transition_id = 77, .attempt = 1, .admission_epoch = identity.next_epoch, .peer_group_id = 3, .owner_group_id = 2, .namespace = identity.namespace, .catalog_digest = identity.catalog_digest }, .receiver_namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 3 }, .consumer_epoch = 1, .copy_attempt = .{ .donor_term = 1, .sequence = 1 } };
             try server_test_adapter.applyOrdered(&db, .{ .online_source = .{ .admit = .{ .scope = scope, .ttl_sources = !relational } } }, .{ .term = 1, .index = 2 });
-            certificate = try db.prepareOnlineSourcePublication(scope, .none);
+            if (index == 0) certificate = try db.prepareOnlineSourcePublication(scope, .none);
             try server_test_adapter.applyOrdered(&db, .{ .online_source = .{ .publish_certificate = .{ .scope = scope, .certificate = certificate } } }, .{ .term = 1, .index = 3 });
             try server_test_adapter.applyOrdered(&db, .{ .document_version_scheme = .revision_v1, .timestamp_ns = 222, .writes = &.{.{ .key = "a", .value = "{\"v\":\"changed\"}" }} }, .{ .term = 1, .index = 4 });
         }
         var db = try DB.open(alloc, path, options);
         defer db.close();
+        if (protected) {
+            // The independently keyed replica has the replicated certificate
+            // and no serialized artifact. Resume an interrupted transfer from
+            // its durable logical offset, then replay the receiver's own copy.
+            var donor = try DB.open(alloc, donor_path, donor_options);
+            defer donor.close();
+            const descriptor = try donor.describeOnlineSourceArtifact(scope, .none);
+            var offset: u64 = 0;
+            while (offset < descriptor.total_bytes) {
+                var chunk = try donor.readOnlineSourceArtifact(alloc, descriptor, offset, .none);
+                defer chunk.deinit(alloc);
+                const packet = @import("source_artifact_transfer.zig").Chunk{ .offset = offset, .data = chunk.data, .digest = chunk.digest };
+                const stored = try db.receiveOnlineSourceArtifact(descriptor, packet, .none);
+                try std.testing.expectEqual(offset + chunk.data.len, stored.next_offset);
+                if (offset == 0) {
+                    db.close();
+                    db = try DB.open(alloc, path, options);
+                    try std.testing.expectEqual(stored.next_offset, (try db.onlineSourceArtifactStatus(descriptor, .none)).next_offset);
+                    try std.testing.expectEqual(stored.next_offset, (try db.receiveOnlineSourceArtifact(descriptor, packet, .none)).next_offset);
+                }
+                offset = stored.next_offset;
+            }
+            for (0..128) |_| {
+                if ((try db.finishOnlineSourceArtifact(descriptor, .none)).complete) break;
+            } else return error.TestExpectedSourceImportCompletion;
+            try std.testing.expectEqual(descriptor.total_bytes, (try db.describeOnlineSourceArtifact(scope, .none)).total_bytes);
+            for ([_][]const u8{ donor_path, path }) |owner_path| {
+                const root = try @import("source_pin.zig").pathAlloc(alloc, owner_path, scope);
+                defer alloc.free(root);
+                const artifact_path = try std.fmt.allocPrint(alloc, "{s}/source.afb2", .{root});
+                defer alloc.free(artifact_path);
+                const stored = try @import("native_backup.zig").readFileAlloc(alloc, io, artifact_path, @intCast(descriptor.total_bytes * 2));
+                defer alloc.free(stored);
+                try std.testing.expect(stored.len > descriptor.total_bytes);
+                try std.testing.expect(std.mem.indexOf(u8, stored, large[128..192]) == null);
+            }
+        }
         var receipt: pages.Progress = .{ .version = 2, .transition_id = 77, .donor_group_id = 2, .receiver_group_id = 3, .receiver_namespace = scope.receiver_namespace, .attempt = scope.copy_attempt, .source = .{ .namespace = scope.fence.namespace, .pin_digest = try certificate.digest(), .applied_index = certificate.cut.applied_index, .retention = .{ .epoch = 1, .after_sequence = certificate.cut.retained_start } }, .phase = .rows, .tail_sequence = certificate.cut.retained_start };
         var receipt_arena = std.heap.ArenaAllocator.init(alloc);
         defer receipt_arena.deinit();
