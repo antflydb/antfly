@@ -1269,6 +1269,48 @@ Patch windows covered 127 records. Forced eviction makes old-base I/O
 a larger share here than in the server observation. These single runs
 do not establish a server speedup or qualify a change of defaults.
 
+Use `--policy reserve_scan_edges` with `shipping`, `scan_edges` and
+`reserve_scan_edges` to isolate contention within the existing 32 MiB
+writer allowance. The last arm adds `ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES=1`.
+In a classic delta, the writer sets aside up to two pages per estimated
+directory, capped by the remaining budget. The estimate uses the smaller
+of node count and suffix key count. The reservation ends before the
+directory stream. Native row indexes keep their node and manifest policy.
+This mechanism neither pins pages nor changes the stored representation.
+
+`scan_edge_bytes` counts additional pages in bytes excluded from discard
+during directory emission. A boundary sharing a page with an earlier
+record adds no new bytes. The comparator requires a higher share of
+advice spent on directories than `scan_edges`, reduced per-directory
+setup time, fewer reads through validation, and unchanged ordered
+results against both controls. A small fixture that fits both sets of
+hints cannot establish a gain.
+
+The bounded stream test models 7,470 directories with 64-byte alignment
+and a 52-byte trailer after an 8 KiB per-node stream. The unreserved
+plan exhausts its allowance before the first directory. The reserved
+plan covers all 14,940 boundary positions at 4 KiB page size. These
+are modeled hints, not observed device reads.
+
+The standalone Linux ReleaseFast cold patch fixture with 6,144 synthetic
+1,536-dimensional vectors, a 4,096-row prefix and four 512-row checkpoints
+issued 663 reads with either policy at 32 MiB. To force competition on
+this small fixture, set `ANTFLY_BENCH_TIGHT_SCAN_EDGES=1` alongside
+`ANTFLY_BENCH_COLD_PATCH_BASE=1`, DB policy, patch windows and scan
+edges. This caps advice at 384 KiB per checkpoint in tests only. With
+4 CPUs, 8 GiB and 300 read IOPS, running both orders gave these totals
+for the four classic deltas.
+
+| Policy | Physical reads | Bytes read | Checkpoint seconds | Reader block setup |
+|---|---:|---:|---:|---:|
+| First come | 895–896 | 16,982,016 | 2.71–2.73 | 641–714 ms |
+| Reserve directory boundaries | 671 | 16,068,608 | 1.86–1.94 | 0.50–0.53 ms |
+
+Both wrote 32,266,555 segment bytes for 8,123,200 WAL bytes and had
+503/800 recall hits. This isolates advice exhaustion. Qualification
+still requires ordered-result verification and concurrent lifecycle
+measurements with the normal allowance.
+
 Use `--policy metadata_pages` to compare shipping against only
 `ANTFLY_EXPERIMENT_DELTA_METADATA_PAGES=1` on Linux. The worker can hint
 the final index entry and the next directory header when their mapped

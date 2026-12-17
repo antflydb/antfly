@@ -666,11 +666,11 @@ class CompareTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "server.log"
 
-            def trial(arm, hints, ns, reads):
+            def trial(arm, hints, ns, reads, selected=0):
                 log.write_text(
                     "dense checkpoint worker kind=delta success=true reader_latest_rows=10 reader_prior_rows=0 "
                     f"reader_blocks_ns={ns + 200} reader_latest_ns={ns} reader_hint_bytes=0\n"
-                    f"dense posting checkpoint published kind=delta edge_hint_bytes={hints}\n"
+                    f"dense posting checkpoint published kind=delta edge_hint_bytes={hints} scan_edge_bytes={selected}\n"
                 )
                 trials[arm][1].update(
                     checkpoint_work=checkpoint_work(log),
@@ -692,6 +692,20 @@ class CompareTests(unittest.TestCase):
             self.assertIn("no_validation_read_saving", flags())
             trial("scan_edges", 8192, 10000, 3)
             self.assertEqual([], flags())
+
+            trials["reserve_scan_edges"] = fixture("reserve_scan_edges")
+
+            def reserved():
+                return compare(trials, policy="reserve_scan_edges")["arms"][
+                    "reserve_scan_edges"
+                ]["review"]
+
+            trial("reserve_scan_edges", 8192, 9000, 2)
+            self.assertIn("no_scan_edge_priority_gain", reserved())
+            trial("reserve_scan_edges", 8192, 12000, 2, 4096)
+            self.assertIn("no_latest_directory_saving", reserved())
+            trial("reserve_scan_edges", 8192, 9000, 2, 4096)
+            self.assertEqual([], reserved())
 
     def test_apply_budget_needs_a_measured_yield(self):
         self.assertEqual(

@@ -100,6 +100,22 @@ pub const AtomicWriteSink = struct {
             native.edges.note(native.allocator, native.bytes_written, size, edge, std.heap.pageSize());
     }
 
+    pub fn capEdgeBudgetForTest(self: *AtomicWriteSink, limit: usize) void {
+        if (!builtin.is_test) @compileError("test-only edge pressure");
+        if (builtin.os.tag != .linux or self.vtable != &native_atomic_write_sink_vtable) return;
+        const native: *NativeAtomicWriteSink = @ptrCast(@alignCast(self.ptr));
+        std.debug.assert(native.edges.advised == 0);
+        native.edges.remaining = @min(native.edges.remaining, limit);
+    }
+
+    /// Leave room for a later contiguous sequence of aligned header/footer
+    /// pairs. This is a floor on unused advice, not extra cache allocation.
+    pub fn reserveStreamEdges(self: *AtomicWriteSink, records: u64) void {
+        if (builtin.os.tag != .linux or self.vtable != &native_atomic_write_sink_vtable) return;
+        const native: *NativeAtomicWriteSink = @ptrCast(@alignCast(self.ptr));
+        native.edges.reserve(records, std.heap.pageSize());
+    }
+
     ptr: *anyopaque,
     vtable: *const VTable,
     boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
@@ -4314,8 +4330,17 @@ const StreamEdges = struct {
     cursor: usize = 0,
     drained: usize = 0,
 
+    reserved: usize = 0,
+
+    fn reserve(self: *StreamEdges, records: u64, page: usize) void {
+        // Two pages per record bounds a pair of aligned metadata fields.
+        // Adjacent fields often share a page. The caller releases the
+        // reservation before emitting those records.
+        self.reserved = @intCast(@min(self.remaining, records *| 2 *| page));
+    }
+
     fn note(self: *StreamEdges, alloc: Allocator, offset: usize, size: usize, edge: usize, page: usize) void {
-        if (size == 0 or edge == 0 or self.remaining < page) return;
+        if (size == 0 or edge == 0 or self.remaining -| self.reserved < page) return;
         const end = offset +| size;
         if (end > std.math.maxInt(usize) - page) return;
         const n = @min(edge, size);
@@ -4326,14 +4351,14 @@ const StreamEdges = struct {
                 const last = &self.keep.items[self.keep.items.len - 1];
                 if (start <= last.end) {
                     const extra = stop -| last.end;
-                    if (extra > self.remaining) return;
+                    if (extra > self.remaining -| self.reserved) return;
                     last.end += extra;
                     self.remaining -= extra;
                     self.advised += extra;
                     continue;
                 }
             }
-            if (stop - start > self.remaining) return;
+            if (stop - start > self.remaining -| self.reserved) return;
             self.keep.append(alloc, .{ .start = start, .end = stop }) catch {
                 self.remaining = 0;
                 return;
@@ -4360,6 +4385,47 @@ const StreamEdges = struct {
         return null;
     }
 };
+
+test "checkpoint patch window preserves singleton metadata after a large node stream" {
+    const alloc = std.testing.allocator;
+    const page = 4096;
+    const count = 7470;
+    for ([_]bool{ false, true }) |protect| {
+        var edges: StreamEdges = .{};
+        defer edges.keep.deinit(alloc);
+        const budget = edges.remaining;
+        if (protect) edges.reserve(count, page);
+        for (0..count) |i| edges.note(alloc, i * 8192, 8192, page, page);
+        const offset = count * 8192;
+        while (edges.nextDiscard(offset) != null) {}
+        if (!protect) try std.testing.expectEqual(budget, edges.advised);
+        edges.reserve(0, page);
+        // Model contiguous singleton directories with 64-byte alignment
+        // and a 52-byte index trailer. Never allocate the 1 GiB payload.
+        const stride = 32 * page + 64;
+        for (0..count) |i| edges.note(alloc, offset + i * stride, stride - 12, 64, page);
+        try std.testing.expect(edges.advised <= budget);
+        var covered: usize = 0;
+        var cursor: usize = edges.cursor;
+        for (0..count) |i| {
+            const first = offset + i * stride;
+            for ([_]usize{ first, first + stride - 13 }) |pos| {
+                while (cursor < edges.keep.items.len and edges.keep.items[cursor].end <= pos) cursor += 1;
+                if (cursor < edges.keep.items.len and edges.keep.items[cursor].start <= pos) covered += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, if (protect) 2 * count else 0), covered);
+    }
+    var small: StreamEdges = .{ .remaining = 4 * page };
+    defer small.keep.deinit(alloc);
+    small.reserve(1, page);
+    small.note(alloc, 0, page * 3, page * 3, page);
+    try std.testing.expectEqual(0, small.advised);
+    small.note(alloc, 0, 2 * page, page, page);
+    try std.testing.expectEqual(2 * page, small.advised);
+    small.reserve(std.math.maxInt(u64), page);
+    try std.testing.expectEqual(small.remaining, small.reserved);
+}
 
 test "checkpoint patch window retains bounded stream edges across drains" {
     var edges: StreamEdges = .{ .remaining = 4 * 4096 };
