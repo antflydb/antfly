@@ -77,6 +77,18 @@ class Lifecycle(unittest.TestCase):
             log = log.replace(marker, "\n".join(cycle))
         result = summarize(log)["worker_cycle"]
         self.assertEqual(result["matched"], 2)
+        self.assertEqual(result["matched_windows"], 1)
+        self.assertEqual(
+            result["paired_change_ms"], {"mean": 0, "p95": None, "slower": 0}
+        )
+        self.assertEqual(
+            result["rows"]["by_position"][0], {"pos": 0, "n": 1, "mean_ms": 3}
+        )
+        slower = summarize(
+            log.replace("pos=1 query=0 ns=1000000", "pos=1 query=0 ns=5000000")
+        )["worker_cycle"]
+        self.assertEqual(slower["paired_change_ms"]["mean"], 2)
+        self.assertEqual(slower["paired_change_ms"]["slower"], 1)
         self.assertEqual(result["same_position"], 0)
         self.assertIsNone(result["defaults"]["p95_ms"])
         self.assertEqual(result["defaults"]["latency_mean_ms"], 2)
@@ -110,6 +122,11 @@ class Lifecycle(unittest.TestCase):
             check_orders(a, dict(b, rows=b["defaults"]))
         with self.assertRaisesRegex(ValueError, "unmatched fixtures"):
             check_orders(a, dict(b, fixture={"dims": "768"}))
+        with self.assertRaisesRegex(ValueError, "unmatched fixtures"):
+            check_orders(
+                dict(a, fixture=dict(a["fixture"], query_hash="6c28de516e4f2407")),
+                dict(b, fixture=dict(b["fixture"], query_hash="different")),
+            )
         self.assertTrue(check_orders(a, b))
         with self.assertRaisesRegex(ValueError, "shifted worker queries"):
             check_orders(a, dict(b, worker_cycle={"matched": 4, "same_position": 3}))
@@ -123,6 +140,23 @@ class Lifecycle(unittest.TestCase):
             for name in ("defaults", "rows"):
                 r[name]["full_windows"] = [1]
         self.assertTrue(check_lifecycle(a, b, c, d))
+        for n, w in ((19, 1), (20, 0)):
+            with self.assertRaisesRegex(
+                ValueError, "insufficient paired worker coverage"
+            ):
+                check_lifecycle(
+                    a,
+                    b,
+                    c,
+                    dict(
+                        d,
+                        worker_cycle={
+                            "matched": n,
+                            "same_position": n,
+                            "matched_windows": w,
+                        },
+                    ),
+                )
         self.assertFalse(check_lifecycle(a, b, c, dict(d, steady_ok=False)))
         with self.assertRaisesRegex(ValueError, "different lifecycle configuration"):
             other = dict(a["configuration"], count_bounds="true")

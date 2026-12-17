@@ -663,11 +663,14 @@ receipts for committed bytes and guest device counters for physical I/O.
 query ID when both searches overlapped their first checkpoint worker.
 The fixture resets its query cursor at the first worker of each window
 so eligibility probes cannot shift the first query in one arm. Check
-that `same_position` equals `matched` before interpreting wakeup costs. Check scoring,
+that `same_position` equals `matched` before interpreting wakeup costs.
+Compare scoring,
 reranking, thread CPU and major faults for the intersection alongside
 pooled latency for all overlapping requests. Fewer than 20 matched
-requests leave the cycle p95 unavailable. The ordinary steady-state
-gate still applies to every window.
+requests leave the cycle p95 unavailable. For traces with cycle records,
+full qualification requires at least 20 pairs, the same query positions
+and overlap in every growth window. Historical logs lack this measurement.
+The ordinary steady-state gate still applies to every window.
 
 ### Diagnose intermittent search interference
 
@@ -690,9 +693,9 @@ the corresponding no-worker queries. The full worker distribution can
 be dominated by later requests when one layout has a longer build.
 Report both. Compare CPU and major faults before attributing an increase
 to storage. A short overlap says nothing about later unobserved probes.
-The two layouts have matched timing within each burst. The reference
-burst follows a longer pause than the worker burst. A difference between
-bursts cannot be attributed to the worker alone. Query position also
+For historical traces with a shorter second pause, a difference between
+bursts cannot be attributed to the worker alone. Equal idle intervals
+remove that timing difference, but the reference always runs first. Query position also
 determines which fixed query runs. Use `by_position` to compare like
 queries across layouts.
 
@@ -930,6 +933,100 @@ from 270 to 268 and guest write bytes per insert rose from 1,470 to
 1,486. Active work changed from 227 to 225 ms. Neither the small timing
 difference nor two saved reads establish a win. Keep the budget off
 pending a cold, larger comparison.
+
+### Aligned first-cycle measurements
+
+Commit `edf12d2bb3` reset the query cursor when each first worker began.
+The Linux ARM64 ReleaseFast fixture had SHA-256
+`ba216e1b2d7d701837e1443c6e565905d73257607efce416dcfe9eb2e605addc`.
+We ran the nine-window synthetic comparison above with witness counting
+enabled for incremental rows. The guest had 4 CPUs, 8 GiB and 300 read
+IOPS. Each profile ran once in each arm order. Each run paired 72/72
+first-cycle queries at identical positions. Both layouts preserved ordered
+results, recovered 549/800 exhaustive hits and rewrote the base in window
+nine. All 36 post-drain p95 comparisons favored incremental rows, as did
+the interleaved live and reopened checks. These ranges describe two to
+four runs, not confidence intervals.
+
+| Search p95 in ms | PR defaults | Incremental rows |
+|---|---:|---:|
+| Final window during ingestion | 3.20–3.28 | 1.54–1.68 |
+| Final window before consolidation | 1.68–1.76 | 1.29–3.22 |
+| Continuous, first worker cycle | 1.63–1.72 | 1.29–1.37 |
+| Continuous, all overlapping probes | 1.55–1.58 | 1.29–1.40 |
+| Intermittent, first worker cycle | 1.70–1.74 | 2.90–3.00 |
+| Intermittent, all overlapping probes | 1.54–1.57 | 2.57–2.66 |
+| Final window after consolidation | 1.30–1.87 | 1.19–1.38 |
+| Interleaved after restart | 1.29–1.49 | 1.19–1.42 |
+
+One intermittent run reached 3.22 ms before consolidation. Its slowest
+probe spent 3.83 ms on CPU with zero major faults. The other three
+pre-consolidation p95s were 1.29–1.40 ms. In the intermittent worker
+cycle, incremental rows were slower on 23 and 26 of 72 matched queries.
+The p95 of the paired time increases was 1.44 and 1.53 ms. Neither
+layout incurred a major fault in those cycles. The incremental arm had
+an eligibility wait before starting its worker. The default arm did
+not. Query alignment alone cannot isolate the cost of the worker.
+
+| Across nine windows | PR defaults | Incremental rows |
+|---|---:|---:|
+| Peak fragmented leaves / chunks | 0 / 0 | 228 / 990 |
+| Active consolidation seconds | 3.56–3.69 | 0.23–0.27 |
+| Eligibility wait seconds | 0 | 18.02–18.22 |
+| Apply rows/s | 6,442–6,796 | 28,126–28,876 |
+| Rows/s including active consolidation | 2,816–2,926 | 19,967–20,923 |
+| Rows/s including all forced drains | 2,816–2,926 | 963–975 |
+| Guest reads | 3,288–3,290 | 270 |
+| Guest write bytes | 26,910,720 | 27,090,944 |
+| Device write bytes per WAL byte | 2.666 | 2.300 |
+
+The device counters cover ingestion, published searches, drain and
+steady searches. Three runs lacked the first backend-open sample before
+window one. All measured windows had device counters in both arms.
+The WAL denominators differ. The incremental layout wrote 0.67% more
+device bytes for the same inserts despite a lower ratio. The fixture
+forces a drain after every window and cannot establish sustained database
+throughput. Keep the candidate opt-in pending the snapshot comparison.
+
+#### Equal-idle control and a shorter reproducer
+
+With equal two-second pauses, the first order paired 71/72 probes and
+the reverse order paired 72/72. Mean additional latency attributable
+to the worker burst relative to each layout's own reference burst was
+−0.143 and +0.006 ms for incremental rows versus defaults. The paired
+p95 differences were +1.37 and +0.99 ms. Neither burst comparison
+supports a consistent improvement. No matched worker probe recorded
+a major fault.
+
+Both diagnostic orders failed the strict steady-state gate in window
+three, after reaching 10,240 vectors. Post-consolidation p95 increased
+from 1.160 to 1.255 ms (+8.2%) and from 1.169 to 1.321 ms (+13.0%).
+The incremental worker finished in 17–20 ms versus 421–423 ms for
+defaults. Mean latency over the first 16 of the 64 timed searches
+was 1.18–1.21 ms for rows and 0.99–1.01 ms for defaults. Over the last
+16 it was 0.76–0.77 ms versus 0.95–1.01 ms. The two layouts enter
+the timed phase with different amounts of recent CPU activity. The
+cause of the early slowdown remains open. Keep all 64 samples.
+
+To replay only those three windows, keep the original prefix of 4,096,
+unset `ANTFLY_BENCH_SUSTAINED_DRAIN` and set the following variables
+alongside the nine-window candidate settings.
+
+```sh
+export ANTFLY_BENCH_MATCH_IDLE=1 ANTFLY_BENCH_WINDOWS=3
+export ANTFLY_BENCH_SYNTHETIC_ROWS=10240
+export ANTFLY_BENCH_SYNTHETIC_QUERY_OFFSET=22528
+```
+
+The offset advances the generator past the omitted training rows
+before drawing queries. It defaults to the training row count.
+The fixture recomputes exhaustive neighbors on the inserted prefix.
+Both orders reproduced the original full query hash
+`6c28de516e4f2407`, 3,464 consolidated row scans over 64 searches
+and 1,318,669 checkpoint bytes in window three. The short runs did
+not reproduce the latency regression. Their third-window p95s were
+0.925 and 1.208 ms versus 1.673 and 1.548 ms for defaults. This is a
+diagnostic, and both failures in the longer experiment still stand.
 
 ### Checkpoint isolation from the search cache
 
