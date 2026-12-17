@@ -2946,3 +2946,59 @@ with defaults first gave 1.531 ms versus 1.424 ms (+7.5%). The sample
 responsible for the candidate p95 spent 0.953 ms in scoring, recorded
 no major faults and used 1.533 ms of thread CPU. Keep this regression
 in the control record.
+
+#### Adaptive consolidation under foreground traffic
+
+Revision `9f7dddf6c2` charges elapsed time from queueing to publication
+when estimating the cost of the next optional checkpoint. It subtracts
+only the worker's measured voluntary pauses. Previously each pause was
+charged once when the worker yielded, then multiplied by four or eight
+in the next idle decision. Actual disk and handoff delays still count.
+The post-publication quiet period, four-commit requirement, chain and
+size limits, replay checks and forced checkpoints remain in force.
+
+The main-branch Linux ReleaseFast binary had SHA-256
+`16e91709249809315049a77da965b82a532daefdc6374201c338363d4ac95a9d`.
+Two matrices each ran both arm orders with continuous and intermittent
+readers. The guest limits and in-memory exact loader match the preceding
+22,528-vector fixture. Reopening measures HBC only. The table shows
+ranges across all eight runs. Ingestion, fragmented and drained search
+use the last window. Worker overlap uses all windows.
+
+| Measurement | PR defaults | Incremental candidate |
+|---|---:|---:|
+| Peak fragmented leaves / chunks | 0 / 0 | 228 / 990 |
+| Ingestion search p95, ms | 3.11–4.43 | 1.26–1.41 |
+| Warm search p95 before consolidation, ms | 1.64–1.76 | 1.04–1.17 |
+| Worker overlap search p95, ms | 1.51–1.56 | 0.99–1.08 |
+| Warm search p95 after consolidation, ms | 1.23–1.57 | 0.90–1.09 |
+| Paired reopened p95, ms | 1.26–1.33 | 0.95–1.03 |
+| HBC reopen time, ms | 1.07–1.26 | 1.43–1.71 |
+| Apply rows/s | 6,490–6,847 | 27,869–29,229 |
+| Apply and drain including waits, rows/s | 2,209–2,247 | 2,587–2,667 |
+| Active consolidation across nine windows, s | 5.50–5.53 | 1.78–1.92 |
+| Additional eligibility waits, s | 0 | 4.50–4.57 |
+| Guest reads | 3,289–3,290 | 270 |
+| Guest read bytes | 16,441,344 | 3,325,952 |
+| Guest writes | 106–120 | 111–116 |
+| Guest write bytes per insert | 1,460.00 | 1,469.78 |
+| Guest write bytes per WAL byte | 2.666 | 2.300 |
+
+Both matrices passed. Every ordered trace matched the control from
+`50eb39ff48`. Each layout recovered 549 of 800 exhaustive neighbors.
+All 72 drained windows and all live and reopened comparisons passed.
+The worst paired steady p95 increase was 2.6%. The pooled worker p95
+fell by 30.3–36.2% and throughput including waits rose by 15.6–19.7%.
+The incremental arm still took longer to drain when including eligibility
+waits. Faster application more than offset that difference. It wrote
+0.67% more device bytes per insert and took longer to reopen.
+
+An interrupted repeat lost its fourth log when the runner's header
+changed during execution. The table includes only complete matrices.
+One retained window from the interrupted set recorded a pre-drain p95
+of 3.217 ms versus 1.529 ms with no guest device reads in either arm.
+The cause is unresolved. Subsequent fixtures record the individual
+`published_tail` probe with scoring, reranking, CPU, faults and context
+switches alongside `steady_tail`. These are separate from the measured
+binary above. Keep incremental rows opt-in until the seeded ingestion
+test validates serving and convergence at scale.
