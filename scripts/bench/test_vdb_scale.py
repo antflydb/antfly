@@ -23,9 +23,11 @@ from vdb_scale import checkpoint_summary, dense_ready, progress_summary, row
 
 class ScaleTests(unittest.TestCase):
     def test_restored_interference_keeps_control_slots_and_rechecks_order(self):
+        from copy import deepcopy
         from unittest.mock import patch
 
-        from vdb_scale import parse_args, scan_interference
+        from vdb_compare import scan_comparison
+        from vdb_scale import SCAN_FIELDS, arm_args, parse_args, scan_interference
 
         args = parse_args(
             [
@@ -74,6 +76,63 @@ class ScaleTests(unittest.TestCase):
             self.assertEqual(wave["requests"][0]["i"], 0)
         with self.assertRaisesRegex(ValueError, "ranking changed"):
             run([5, 3])
+
+        counters = dict.fromkeys(SCAN_FIELDS, 0)
+        waves["overlap"]["probe_scan"] = counters.copy()
+        for wave in waves.values():
+            wave["device"] = {
+                "8:0": dict.fromkeys(["rios", "wios", "rbytes", "wbytes"], 0)
+            }
+            for slot in wave["requests"]:
+                slot["scan"] = counters.copy()
+        cap = {"device": "8:0", "path": "/dev/sda", "riops": 300}
+        trials = [
+            {
+                "arm": arm,
+                "flags": arm_args(arm),
+                "shutdown": [{"code": "0"}],
+                "diagnostic_only": True,
+                "complete": False,
+                "profile_scans": True,
+                "initial_rows": 1_000_000,
+                "rows": 1_000_000,
+                "acknowledged": 0,
+                "preload": 10000,
+                "batch": 128,
+                "read_cap": {"initial": cap, "pre_restart": cap},
+                "seed_sha256": "1" * 64,
+                "input_manifest_sha256": "2" * 64,
+                "binary_sha256": "3" * 64,
+                "driver_sha256": "4" * 64,
+                "ordered_sha256": "5" * 64,
+                "scan_waves": deepcopy(waves),
+            }
+            for arm in ("shipping", "rotation", "timed_rotation")
+        ]
+        trial = trials[-1]
+        probe = trial["scan_waves"]["overlap"]
+        probe["probe_scan"]["hbc_timed_scan_yields"] = 2
+        report = scan_comparison(trials, "8:0")["arms"]["timed_rotation"]
+        self.assertTrue(report["all_slots_verified"])
+        self.assertTrue(report["overlap"]["timed_probe_yielded"])
+        self.assertEqual(report["overlap"]["overlapping_scan"]["queries"], 2)
+        for key, value in (
+            ("ordered_sha256", "6" * 64),
+            ("read_cap", {"initial": cap}),
+            ("flags", []),
+        ):
+            with self.assertRaises(ValueError):
+                scan_comparison(trials[:2] + [{**trial, key: value}], "8:0")
+        probe["requests"][0] = {"i": 0, "skip": True}
+        probe.update(skips=1, completed=31)
+        self.assertFalse(
+            scan_comparison(trials, "8:0")["arms"]["timed_rotation"][
+                "all_slots_verified"
+            ]
+        )
+        probe["probe_order"] = "7" * 64
+        with self.assertRaisesRegex(ValueError, "unmatched"):
+            scan_comparison(trials, "8:0")
 
     def test_restart_open_profiles_keep_only_current_stage_times(self):
         from vdb_scale import restart_profiles

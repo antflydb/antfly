@@ -242,6 +242,7 @@ class Lifecycle(unittest.TestCase):
             for name in ("defaults", "rows"):
                 r[name]["full_windows"] = [1]
         self.assertTrue(check_lifecycle(a, b, c, d))
+        self.assertFalse(check_lifecycle(a, b, c, dict(d, drain_throughput_ok=False)))
         with self.assertRaisesRegex(ValueError, "different load-profile rankings"):
             check_lifecycle(
                 a,

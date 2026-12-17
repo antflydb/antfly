@@ -1189,12 +1189,15 @@ def validation_metrics(r, device, rows):
     }
 
 
-def verified_cap(receipt, device=None):
+def verified_cap(receipt, device=None, *, restart=True):
     if "read_cap" not in receipt:
         return None
     caps = receipt["read_cap"]
+    expected = {"initial", "pre_restart"}
+    if restart:
+        expected.add("reopened")
     check(
-        isinstance(caps, dict) and set(caps) == {"initial", "pre_restart", "reopened"},
+        isinstance(caps, dict) and set(caps) == expected,
         "incomplete read limit checks",
     )
     initial = caps["initial"]
@@ -1213,6 +1216,115 @@ def verified_cap(receipt, device=None):
         "wrong read limit accounting device",
     )
     return initial
+
+
+def scan_comparison(receipts, device):
+    """Isolate a competing scan. No writes, consolidation or qualification verdict."""
+    reports = {}
+    reference = None
+    for arm, receipt in zip(
+        ("shipping", "rotation", "timed_rotation"), receipts, strict=True
+    ):
+        check(
+            receipt["arm"] == arm and receipt["flags"] == arm_args(arm),
+            "wrong scan policy",
+        )
+        check(
+            receipt.get("diagnostic_only") is True
+            and receipt["profile_scans"] is True
+            and receipt["complete"] is False
+            and receipt["acknowledged"] == 0
+            and receipt["initial_rows"] == receipt["rows"] == 1_000_000
+            and [s["code"] for s in receipt["shutdown"]] == ["0"],
+            "invalid scan trial",
+        )
+        cap = verified_cap(receipt, device, restart=False)
+        check(cap is not None, "missing read limit")
+        waves = receipt["scan_waves"]
+        check(set(waves) == {"before", "overlap", "after"}, "incomplete waves")
+        probe = waves["overlap"]
+        hashes = [
+            receipt[k]
+            for k in (
+                "seed_sha256",
+                "input_manifest_sha256",
+                "binary_sha256",
+                "driver_sha256",
+                "ordered_sha256",
+            )
+        ] + [probe["probe_order"]]
+        check(
+            all(isinstance(v, str) and re.fullmatch("[a-f0-9]{64}", v) for v in hashes),
+            "missing digest",
+        )
+        identity = (hashes, cap, receipt["preload"], receipt["batch"])
+        check(
+            reference is None or identity == reference,
+            "unmatched inputs, limits or rankings",
+        )
+        reference = identity
+        report = reports[arm] = {}
+        for name, wave in waves.items():
+            rows = wave["requests"]
+            counts = serving_counts(rows, 16)
+            check(
+                len(rows) == 32 and all(wave[k] == v for k, v in counts.items()),
+                "incorrect slot counts",
+            )
+            done = [r for r in rows if "ms" in r]
+            check(
+                wave["completed"] == len(done)
+                and all(
+                    "scan" in r and 0 <= r["dispatch_ms"] <= r["ms"] < math.inf
+                    for r in done
+                ),
+                "missing scan timings",
+            )
+            io = wave["device"].get(device, {})
+            check(
+                all(
+                    type(io.get(k)) is int and io[k] >= 0
+                    for k in ("rios", "wios", "rbytes", "wbytes")
+                ),
+                "missing device counters",
+            )
+            report[name] = {
+                **counts,
+                "completed": len(done),
+                "io": io,
+                "latency_ms": summary([r["ms"] for r in done])
+                if len(done) >= 20
+                else None,
+                "scan": scan_costs(done),
+            }
+        begin, end = probe["probe_start_s"], probe["probe_end_s"]
+        check(
+            0 <= begin < end < math.inf
+            and math.isclose((end - begin) * 1000, probe["probe_ms"]),
+            "invalid probe interval",
+        )
+        overlap = [
+            r
+            for r in probe["requests"]
+            if "ms" in r
+            and r["i"] * 0.5 + r["dispatch_ms"] / 1000 < end
+            and r["i"] * 0.5 + r["ms"] / 1000 > begin
+        ]
+        check(
+            len(overlap) == probe["requests_overlapping_probe"], "invalid probe overlap"
+        )
+        cost = scan_costs([{"scan": probe["probe_scan"]}])
+        report["overlap"].update(
+            probe_ms=probe["probe_ms"],
+            probe_scan=cost,
+            overlapping=len(overlap),
+            overlapping_scan=scan_costs(overlap),
+            timed_probe_yielded=bool(cost["yielding"]),
+        )
+        report["all_slots_verified"] = all(
+            r["completed"] == 32 for r in report.values()
+        )
+    return {"diagnostic_only": True, "arms": reports}
 
 
 def read(root, device):
@@ -1857,7 +1969,26 @@ if __name__ == "__main__":
         help="Summarize one finalized load and drain, even if the lifecycle failed",
     )
     parser.add_argument("trials", type=Path, nargs="+")
+    mode.add_argument(
+        "--scan-interference",
+        action="store_true",
+        help="Compare profiled shipping, rotation and timed_rotation waves in order",
+    )
     args = parser.parse_args()
+    if args.scan_interference:
+        if len(args.trials) != 3:
+            parser.error("expected shipping, rotation and timed_rotation")
+        print(
+            json.dumps(
+                scan_comparison(
+                    [json.loads((p / "summary.json").read_text()) for p in args.trials],
+                    args.device,
+                ),
+                indent=2,
+                allow_nan=False,
+            )
+        )
+        parser.exit()
     if args.diagnostic:
         if len(args.trials) != 1:
             parser.error("diagnostics require one trial")
