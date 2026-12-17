@@ -13,5 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Qualified operation/layout schedule; historical device symbols are ABI adapters.
-pub const source_0 = @embedFile("cuda/rms_q8_1_register_rows.cu");
+//! The weighted RMS norm with a q8_1 epilogue (`lib/tile` `rms_q8_1`) for
+//! the Gemma 4 widths.
+
+const rms_q8_1 = @import("antfly_tile").rms_q8_1;
+
+pub const source_0 = rms_q8_1.renderCuda(&rms_q8_1.gemma4);
