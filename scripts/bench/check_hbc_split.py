@@ -45,6 +45,85 @@ def read(path, rows):
     return digest, scores, int(loads), reads
 
 
+def lifecycle(path, rows, arm):
+    text = path.read_text()
+    if not text.rstrip().endswith(f"\nlife_complete immediate={arm}"):
+        raise ValueError(f"{path} missing successful exit or wrong arm")
+    phases = {
+        "ingest_pinned": 4096,
+        "ingest_tip": 4096 + rows // 256 * 128,
+        **dict.fromkeys(
+            ("fragmented", "consolidating", "published", "settled", "reopened"),
+            4096 + rows,
+        ),
+    }
+    summaries = re.findall(
+        r"^life_recall phase=(\w+) rows=(\d+) queries=(\d+) hits=(\d+) possible=(\d+) ordered_hash=([a-f0-9]+)$",
+        text,
+        re.M,
+    )
+    if [s[0] for s in summaries] != list(phases):
+        raise ValueError(f"{path} incomplete lifecycle")
+    seq = 4096 + rows
+    proof = rf"^life_debt pass=\d+ durable={seq} applied={seq} searchable={seq} consolidated={seq} segments=1 overlays=0 debt_leaves=0 dirty=0$"
+    if len(re.findall(proof, text, re.M)) != 1:
+        raise ValueError(f"{path} missing settlement proof")
+    results = {}
+    for phase, visible, count, hits, possible, digest in summaries:
+        pairs = re.findall(
+            rf"^life_query phase={phase} query=(\d+) hits=(\d+)$", text, re.M
+        )
+        scores = [int(s) for _, s in pairs]
+        if (
+            int(visible) != phases[phase]
+            or not 0 < int(count) <= 256
+            or [int(i) for i, _ in pairs] != list(range(int(count)))
+            or max(scores) > 10
+            or sum(scores) != int(hits)
+            or int(possible) != 10 * len(scores)
+        ):
+            raise ValueError(f"{path} invalid {phase} sample")
+        if phase not in ("ingest_pinned", "consolidating") and len(scores) != 256:
+            raise ValueError(f"{path} short {phase} sample")
+        if (
+            phase == "consolidating"
+            and scores != results["fragmented"][0][: len(scores)]
+        ):
+            raise ValueError(f"{path} consolidation changed hits")
+        if (
+            phase in ("published", "settled", "reopened")
+            and (scores, digest) != results["fragmented"]
+        ):
+            raise ValueError(f"{path} changed {phase} results")
+        results[phase] = scores, digest
+    return text.splitlines()[0], results
+
+
+def compare_lifecycle(args):
+    header, control = lifecycle(args.control, args.rows, 0)
+    other, candidate = lifecycle(args.candidate, args.rows, 1)
+    if header != other or not header.startswith("revision="):
+        raise ValueError("mismatched driver, revision or benchmark configuration")
+    if args.rollback or not 0 <= args.budget_pp <= 100:
+        raise ValueError("use two lifecycle receipts and a valid budget")
+    failed = []
+    for phase in control:
+        a, b = control[phase][0], candidate[phase][0]
+        n = min(len(a), len(b))
+        left, right = (100 * sum(s[:n]) / (10 * n) for s in (a, b))
+        print(
+            f"{phase} paired_queries={n} control={left:.3f}% candidate={right:.3f}% delta_pp={right - left:+.3f}"
+        )
+        # The overlapping subsets depend on worker speed, so keep them diagnostic.
+        if (
+            phase not in ("ingest_pinned", "consolidating")
+            and (sum(a) - sum(b)) * 10 > args.budget_pp * n
+        ):
+            failed.append(phase)
+    if failed:
+        raise SystemExit(f"Outside recall budget in {', '.join(failed)}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rows", type=int)
@@ -52,7 +131,10 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--rollback", type=Path)
     parser.add_argument("--budget-pp", type=float, default=0.5)
+    parser.add_argument("--lifecycle", action="store_true")
     args = parser.parse_args()
+    if args.lifecycle:
+        return compare_lifecycle(args)
     control = read(args.control, args.rows)
     candidate = read(args.candidate, args.rows)
     if args.rollback and read(args.rollback, args.rows)[:3] != control[:3]:

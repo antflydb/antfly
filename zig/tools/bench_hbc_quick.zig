@@ -116,12 +116,24 @@ fn search(idx: *Index, i: usize) ![k]u64 {
 }
 // Score the deterministic synthetic corpus independently of HBC after all
 // timings. Compare cosine similarities at the exact cutoff to allow ties.
-fn checkRecall(idx: *Index, data: []const [dims]f32, alloc: std.mem.Allocator) !void {
+const oracle_count = 256;
+const Orders = [oracle_count][k]u64;
+
+fn collect(idx: *Index, through: usize) !Orders {
+    if (comptime !@hasDecl(Index, "postingFrontier")) return error.MissingFrontierSupport;
+    const frontier = idx.postingFrontier() orelse return error.NoFrontier;
+    if (frontier.durable < through or frontier.applied != through or frontier.searchable != through or idx.stats().active_count != through) return error.WrongSequence;
+    var ids: Orders = undefined;
+    for (&ids, 0..) |*row, i| row.* = try search(idx, i);
+    return ids;
+}
+
+fn reportRecall(phase: []const u8, data: []const [dims]f32, ids: []const [k]u64, alloc: std.mem.Allocator, legacy: bool) !void {
+    if (ids.len == 0) return error.NoOverlap;
     const scores = try alloc.alloc(f64, data.len);
     defer alloc.free(scores);
-    const count = 256;
     var total: usize = 0;
-    for (0..count) |i| {
+    for (ids, 0..) |row_ids, i| {
         const q = vector(1000000 + i);
         var top: [k]f64 = @splat(-std.math.inf(f64));
         for (data, scores) |*row, *score| {
@@ -139,16 +151,126 @@ fn checkRecall(idx: *Index, data: []const [dims]f32, alloc: std.mem.Allocator) !
             while (j > 0 and score.* > top[j - 1]) : (j -= 1) top[j] = top[j - 1];
             top[j] = score.*;
         }
-        const ids = try search(idx, i);
+
         var hits: usize = 0;
-        for (ids) |id| {
+        for (row_ids) |id| {
             if (id == 0 or id > data.len) return error.InvalidHit;
             if (scores[id - 1] >= top[k - 1]) hits += 1;
         }
         total += hits;
-        std.debug.print("quick_oracle query={} hits={}\n", .{ i, hits });
+        if (legacy) std.debug.print("quick_oracle query={} hits={}\n", .{ i, hits }) else std.debug.print("life_query phase={s} query={} hits={}\n", .{ phase, i, hits });
     }
-    std.debug.print("quick_recall k={} queries={} hits={} possible={}\n", .{ k, count, total, count * k });
+    if (legacy) {
+        std.debug.print("quick_recall k={} queries={} hits={} possible={}\n", .{ k, ids.len, total, ids.len * k });
+    } else {
+        std.debug.print("life_recall phase={s} rows={} queries={} hits={} possible={} ordered_hash={x}\n", .{ phase, data.len, ids.len, total, ids.len * k, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ids)) });
+    }
+}
+
+const PinnedProbe = struct {
+    snapshot: Index.QuerySnapshot,
+    orders: Orders = undefined,
+    count: usize = 0,
+    started: std.atomic.Value(bool) = .init(false),
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *@This()) anyerror!void {
+        self.snapshot.activate();
+        defer self.snapshot.deactivate();
+        self.started.store(true, .release);
+        while (!self.stop.load(.acquire) and self.count < oracle_count) {
+            const row = try search(self.snapshot.index, self.count);
+            if (self.stop.load(.acquire)) break;
+            self.orders[self.count] = row;
+            self.count += 1;
+        }
+    }
+};
+
+fn settle(idx: *Index, through: usize) !void {
+    if (comptime !@hasDecl(Index, "postingFrontier")) return error.MissingFrontierSupport;
+    for (0..16) |pass| {
+        if (idx.generationRepairPending() or idx.treeLinkRepairPending()) return error.StructuralRepairPending;
+        const backlog = try idx.postingBacklogStats();
+        // The numeric scan includes retired node IDs after leaf splits.
+        // Check reachable links and reverse memberships at the final cut.
+        std.debug.print("life_sweep pass={} retired_or_missing={} scanned={} dirty={}\n", .{ pass, backlog.skipped_missing, backlog.scanned_nodes, backlog.dirty_postings });
+        if (backlog.hasMaintenanceDebt()) {
+            const result = try idx.repairDirtyPostings();
+            if (result.repaired_postings == 0) return error.NoRepairProgress;
+            continue;
+        }
+        if (try idx.requestExperimentalPostingFullCheckpointForReadiness()) {
+            if (!try idx.finishExperimentalPostingCheckpointForReadiness()) return error.NotPublished;
+            continue;
+        }
+        if (idx.nativePostingAccelerationPending()) {
+            if (!try idx.requestNativePostingAcceleration()) return error.PendingAcceleration;
+            _ = try idx.finishExperimentalPostingCheckpointForReadiness();
+            continue;
+        }
+        if (try idx.requestExperimentalPostingCheckpointForIdle() or idx.experimentalPostingCheckpointBuildPresent()) {
+            _ = try idx.finishExperimentalPostingCheckpointForReadiness();
+            continue;
+        }
+        const tree = try idx.verifyTreeLinks();
+        if (!tree.consistent() or tree.nodes_visited == 0 or tree.nodes_visited != backlog.scanned_nodes) return error.InvalidPostingTree;
+        const f = idx.postingFrontier() orelse return error.NoFrontier;
+        std.debug.print("life_debt pass={} durable={} applied={} searchable={?} consolidated={?} segments={} overlays={} debt_leaves={} dirty={}\n", .{ pass, f.durable, f.applied, f.searchable, f.consolidated, f.segments, f.overlay_depth, f.debt.leaves, backlog.dirty_postings });
+        if (f.durable != through or f.applied != through or f.searchable != through or f.consolidated != through or f.segments != 1 or f.overlay_depth != 0 or f.debt.leaves != 0 or idx.experimentalPostingCheckpointBuildPresent()) return error.Unsettled;
+        return;
+    }
+    return error.Unsettled;
+}
+
+// Separate quality run. No latency samples from this path enter the timed series.
+fn lifecycle(idx: *Index, io: std.Io, items: []const hbc.BatchInsertItem, data: []const [dims]f32, alloc: std.mem.Allocator) !Orders {
+    if (items.len < prefix + 256) return error.ShortSuffix;
+    const mid = prefix + (items.len - prefix) / 256 * 128;
+    var probe = PinnedProbe{ .snapshot = idx.captureQuerySnapshot() orelse return error.MissingSnapshot };
+    {
+        defer probe.snapshot.deinit();
+        if (probe.snapshot.sourceSequence() != prefix) return error.InvalidBoundary;
+        var task = try io.concurrent(PinnedProbe.run, .{&probe});
+        var joined = false;
+        defer if (!joined) {
+            probe.stop.store(true, .release);
+            task.await(io) catch {};
+        };
+        while (!probe.started.load(.acquire)) std.atomic.spinLoopHint();
+        var off: usize = prefix;
+        while (off < mid) : (off += 128) try apply(idx, items[off..][0..128], off + 128, null);
+        probe.stop.store(true, .release);
+        joined = true;
+        try task.await(io);
+    }
+    try reportRecall("ingest_pinned", data[0..prefix], probe.orders[0..probe.count], alloc, false);
+    const midway = try collect(idx, mid);
+    try reportRecall("ingest_tip", data[0..mid], &midway, alloc, false);
+    var off = mid;
+    while (off < items.len) : (off += 128) try apply(idx, items[off..][0..128], off + 128, null);
+    const fragmented = try collect(idx, items.len);
+    try reportRecall("fragmented", data, &fragmented, alloc, false);
+    try hbc.quickStart(idx, false);
+    var overlap: Orders = undefined;
+    var n: usize = 0;
+    while (n < oracle_count and !idx.experimentalPostingCheckpointBuildCompleted()) {
+        const row = try search(idx, n);
+        if (idx.experimentalPostingCheckpointBuildCompleted()) break;
+        overlap[n] = row;
+        n += 1;
+    }
+    _ = try hbc.quickWait(idx);
+    if (!try idx.publishReadyExperimentalPostingCheckpointForRecovery()) return error.NotPublished;
+    try reportRecall("consolidating", data, overlap[0..n], alloc, false);
+    if (!std.mem.eql(u8, std.mem.sliceAsBytes(overlap[0..n]), std.mem.sliceAsBytes(fragmented[0..n]))) return error.BuildOrderChanged;
+    const published = try collect(idx, items.len);
+    try reportRecall("published", data, &published, alloc, false);
+    try settle(idx, items.len);
+    const settled = try collect(idx, items.len);
+    try reportRecall("settled", data, &settled, alloc, false);
+    if (!std.meta.eql(published, fragmented) or !std.meta.eql(settled, published)) return error.ChangedOrder;
+    return settled;
 }
 fn ranking(idx: *Index) !Order {
     var out: Order = undefined;
@@ -321,6 +443,9 @@ pub fn main(init: std.process.Init) !void {
     const config = hbc.HBCConfig{ .dims = dims, .metric = .cosine, .leaf_size = 64, .branching_factor = 32, .quantization_bits = 4, .use_random_ortho_trans = true, .storage_backend = .lsm };
     const times = try alloc.alloc(u64, 262144);
     defer alloc.free(times);
+    const quality = if (std.c.getenv("ANTFLY_BENCH_HBC_LIFECYCLE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    if (quality and !mixed) return error.ExpectedMixed;
+    var settled: Orders = undefined;
     var final: Order = undefined;
     {
         var idx = try Index.open(alloc, path, config);
@@ -333,65 +458,69 @@ pub fn main(init: std.process.Init) !void {
         try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
         try apply(&idx, items[0..prefix], prefix, null);
         try checkpoint(&idx, true, null, times);
-        const base = try ranking(&idx);
-        try src.probe(&idx, base, "before");
-        try steady(&idx, base, "before", times[0..samples]);
-        if (only_search) return;
-        const trace_enabled = if (@import("builtin").os.tag == .linux)
-            if (std.c.getenv("ANTFLY_BENCH_HBC_BATCH_TRACE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false
-        else
-            false;
-        const traces = try alloc.alloc(BatchTrace, if (trace_enabled) suffix / 128 else 0);
-        defer alloc.free(traces);
-        try src.drop();
-        const incoming = try src.sample();
-        const loads = src.loads.load(.monotonic);
-        const capture_start = now();
-        {
-            var reader: Reader = undefined;
-            if (mixed) reader = .{ .snapshot = idx.captureQuerySnapshot() orelse return error.MissingSnapshot, .expected = base, .latency = Latency.init(times) };
-            defer if (mixed) reader.snapshot.deinit();
-            if (mixed and reader.snapshot.sourceSequence() != prefix) return error.InvalidBoundary;
-            var task = if (mixed) try init.io.concurrent(Reader.run, .{&reader}) else null;
-            defer if (task) |*f| {
-                reader.stop.store(true, .release);
-                f.await(init.io) catch {};
-            };
-            if (mixed) while (!reader.started.load(.acquire)) {
-                std.atomic.spinLoopHint();
-            };
-            var batches: [65536 / 128]u64 = undefined;
-            const started = now();
-            var offset: usize = prefix;
-            while (offset < items.len) : (offset += 128) {
-                const batch_start = now();
-                try apply(&idx, items[offset..][0..128], offset + 128, if (trace_enabled) &traces[(offset - prefix) / 128] else null);
-                batches[(offset - prefix) / 128] = now() - batch_start;
+        if (quality) {
+            settled = try lifecycle(&idx, init.io, items, data, alloc);
+        } else {
+            const base = try ranking(&idx);
+            try src.probe(&idx, base, "before");
+            try steady(&idx, base, "before", times[0..samples]);
+            if (only_search) return;
+            const trace_enabled = if (@import("builtin").os.tag == .linux)
+                if (std.c.getenv("ANTFLY_BENCH_HBC_BATCH_TRACE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false
+            else
+                false;
+            const traces = try alloc.alloc(BatchTrace, if (trace_enabled) suffix / 128 else 0);
+            defer alloc.free(traces);
+            try src.drop();
+            const incoming = try src.sample();
+            const loads = src.loads.load(.monotonic);
+            const capture_start = now();
+            {
+                var reader: Reader = undefined;
+                if (mixed) reader = .{ .snapshot = idx.captureQuerySnapshot() orelse return error.MissingSnapshot, .expected = base, .latency = Latency.init(times) };
+                defer if (mixed) reader.snapshot.deinit();
+                if (mixed and reader.snapshot.sourceSequence() != prefix) return error.InvalidBoundary;
+                var task = if (mixed) try init.io.concurrent(Reader.run, .{&reader}) else null;
+                defer if (task) |*f| {
+                    reader.stop.store(true, .release);
+                    f.await(init.io) catch {};
+                };
+                if (mixed) while (!reader.started.load(.acquire)) {
+                    std.atomic.spinLoopHint();
+                };
+                var batches: [65536 / 128]u64 = undefined;
+                const started = now();
+                var offset: usize = prefix;
+                while (offset < items.len) : (offset += 128) {
+                    const batch_start = now();
+                    try apply(&idx, items[offset..][0..128], offset + 128, if (trace_enabled) &traces[(offset - prefix) / 128] else null);
+                    batches[(offset - prefix) / 128] = now() - batch_start;
+                }
+                const end = now();
+                if (task) |*f| {
+                    reader.stop.store(true, .release);
+                    const result = f.await(init.io);
+                    task = null;
+                    try result;
+                    if (reader.latency.n == 0) return error.NoOverlap;
+                    reader.latency.report("ingest");
+                }
+                stats("write_batch", batches[0 .. suffix / 128]);
+                std.debug.print("quick_ingest rows={} ns={} rows_s={}\n", .{ suffix, end - started, suffix * std.time.ns_per_s / @max(1, end - started) });
             }
-            const end = now();
-            if (task) |*f| {
-                reader.stop.store(true, .release);
-                const result = f.await(init.io);
-                task = null;
-                try result;
-                if (reader.latency.n == 0) return error.NoOverlap;
-                reader.latency.report("ingest");
-            }
-            stats("write_batch", batches[0 .. suffix / 128]);
-            std.debug.print("quick_ingest rows={} ns={} rows_s={}\n", .{ suffix, end - started, suffix * std.time.ns_per_s / @max(1, end - started) });
+            if (mapped) try src.report("capture", incoming, now() - capture_start, loads, false);
+            for (traces, 0..) |trace, i| trace.report(i);
+            final = try ranking(&idx);
+            try src.probe(&idx, final, "fragmented");
+            try steady(&idx, final, "fragmented", times[0..samples]);
+            const consolidation = try src.sample();
+            const prior_loads = src.loads.load(.monotonic);
+            const begin = now();
+            try checkpoint(&idx, false, if (mixed) final else null, times);
+            if (mapped) try src.report("checkpoint", consolidation, now() - begin, prior_loads, false);
+            try src.probe(&idx, final, "published");
+            try steady(&idx, final, "published", times[0..samples]);
         }
-        if (mapped) try src.report("capture", incoming, now() - capture_start, loads, false);
-        for (traces, 0..) |trace, i| trace.report(i);
-        final = try ranking(&idx);
-        try src.probe(&idx, final, "fragmented");
-        try steady(&idx, final, "fragmented", times[0..samples]);
-        const consolidation = try src.sample();
-        const prior_loads = src.loads.load(.monotonic);
-        const begin = now();
-        try checkpoint(&idx, false, if (mixed) final else null, times);
-        if (mapped) try src.report("checkpoint", consolidation, now() - begin, prior_loads, false);
-        try src.probe(&idx, final, "published");
-        try steady(&idx, final, "published", times[0..samples]);
     }
     const restart = now();
     var idx = try Index.open(alloc, path, config);
@@ -403,10 +532,20 @@ pub fn main(init: std.process.Init) !void {
     try idx.activateExperimentalPostingReads(items.len);
     if (idx.experimentalPostingDurableAppliedSequence() != items.len) return error.WrongSequence;
     if (idx.stats().active_count != items.len) return error.LostWrites;
+    if (quality) {
+        const reopened = try collect(&idx, items.len);
+        try reportRecall("reopened", data, &reopened, alloc, false);
+        if (!std.meta.eql(reopened, settled)) return error.ChangedOrder;
+        return;
+    }
     try steady(&idx, final, "reopened", times[0..64]);
     std.debug.print("quick_reopen_and_search_us={} ordered_hash={x}\n", .{ (now() - restart) / 1000, std.hash.Wyhash.hash(0, std.mem.asBytes(&final)) });
     if (std.c.getenv("ANTFLY_BENCH_HBC_RECALL")) |v| {
-        if (std.mem.eql(u8, std.mem.span(v), "1")) try checkRecall(&idx, data, alloc);
+        if (std.mem.eql(u8, std.mem.span(v), "1")) {
+            var ids: Orders = undefined;
+            for (&ids, 0..) |*row, i| row.* = try search(&idx, i);
+            try reportRecall("reopened", data, &ids, alloc, true);
+        }
     }
 }
 
