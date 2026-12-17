@@ -94614,7 +94614,15 @@ test "db dense default dynamic 0.2 percent numeric filter exact scores bounded c
     const path = path_tmp.path().ptr;
     defer cleanupTempDir(path);
 
-    var db = try DB.open(alloc, std.mem.span(path), .{});
+    // Snapshot admission reports the capture route instead of the scorer.
+    // Pin the live planner for its cold and measured route assertions, then
+    // repeat the selective query through the default scoped snapshot path.
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(alloc);
+    resources.dense_query_snapshot = false;
+    resources.dense_scoped_query_snapshot = false;
+    resources.dense_query_snapshot_native_only = false;
+    var db = try DB.open(alloc, std.mem.span(path), .{ .resource_manager = &resources });
     defer db.close();
 
     const default_schema_json =
@@ -94685,6 +94693,7 @@ test "db dense default dynamic 0.2 percent numeric filter exact scores bounded c
         expected_scored: usize = eligible_count,
         expected_route: []const u8 = "exact_native_filter",
         expected_route_reason: []const u8 = "",
+        scoped_snapshot: bool = false,
     }{
         .{ .filter_query_json = "{\"numeric_range\":{\"field\":\"id\",\"min\":9980,\"inclusive_min\":true}}" },
         .{ .filter_query_json = "{\"term\":{\"bucket\":\"selected\"}}" },
@@ -94730,8 +94739,14 @@ test "db dense default dynamic 0.2 percent numeric filter exact scores bounded c
             .exclusion_query_json = "{\"numeric_range\":{\"field\":\"id\",\"max\":9979,\"inclusive_max\":true}}",
             .expected_candidates = 4000,
         },
+        .{
+            .filter_query_json = "{\"numeric_range\":{\"field\":\"id\",\"min\":9980,\"inclusive_min\":true}}",
+            .scoped_snapshot = true,
+            .expected_route = "hbc_snapshot",
+        },
     };
     for (cases, 0..) |case, case_index| {
+        resources.dense_scoped_query_snapshot = case.scoped_snapshot;
         var profiled = try db.searchDenseProfiled(alloc, .{
             .index_name = "dv_v1",
             .primary_text_index_name = "ft_v1",
@@ -171845,15 +171860,19 @@ test "db graph fact neighbor context schedules qualified endpoints in both repla
                 defer decoded.deinit();
                 var sources: usize = 0;
                 var targets_count: usize = 0;
-                var owners: usize = 0;
                 for (decoded.record.changed_doc_keys) |key| {
                     sources += @intFromBool(std.mem.eql(u8, key, "alice"));
                     targets_count += @intFromBool(std.mem.eql(u8, key, "acme"));
-                    owners += @intFromBool(std.mem.eql(u8, key, "fact"));
                 }
                 try std.testing.expectEqual(@as(usize, @intFromBool(case.source and direction.out)), sources);
                 try std.testing.expectEqual(@as(usize, @intFromBool(case.target and direction.in)), targets_count);
-                try std.testing.expectEqual(@as(usize, 1), owners);
+                // Edge-only replay identifies the fact owner through the artifact.
+                // Only local neighbor notifications belong in the document list.
+                try std.testing.expectEqual(sources + targets_count, decoded.record.changed_doc_keys.len);
+                try std.testing.expectEqual(@as(usize, 0), decoded.record.deleted_doc_keys.len);
+                try std.testing.expectEqual(@as(usize, 1), decoded.record.changed_artifact_keys.len);
+                try std.testing.expectEqualStrings(artifact, decoded.record.changed_artifact_keys[0]);
+                try std.testing.expect(journalRecordHasHint(decoded.record, .graph));
                 try std.testing.expectEqual((case.source and direction.out) or (case.target and direction.in), journalRecordHasHint(decoded.record, .enrichment));
             };
         }
