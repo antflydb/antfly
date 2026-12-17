@@ -4299,7 +4299,15 @@ scripts/bench/run_hbc_quick.sh origin/main 4096 mixed
 scripts/bench/run_hbc_quick.sh origin/v0.3.x 4096 mixed
 scripts/bench/run_hbc_quick.sh HEAD 4096 mixed
 scripts/bench/run_hbc_quick.sh HEAD 16384 mixed
+scripts/bench/run_hbc_quick.sh HEAD 4096 ingest bypass
 ```
+
+The last argument defaults to `local`. Use `bypass` to disable HBC's
+local exact-vector cache, as the index manager does when a mapped
+vector generation is present. Both modes use the same memory-backed
+loader. The comparison isolates cache accounting and lookup overhead
+without simulating storage latency. Only compare revisions under the
+same policy. Both policies use the same binary.
 
 The fixture starts with 4,096 deterministic 128-dimensional cosine
 vectors and a four-bit index. Search alone measures the initial state.
