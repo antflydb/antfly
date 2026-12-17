@@ -41425,6 +41425,10 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 }
                 if (turns >= managedPostingMaxDeltaSegments + 1) return error.UnboundedIdleDebt;
                 const build = idx.experimental_posting_checkpoint_build orelse return error.BuildNotStarted;
+                // Eligibility waits consume a different number of probes in
+                // each arm. Start the first worker at the same query so CPU
+                // wakeup affects the same input in both layouts.
+                if (lifecycle and turns == 0) probe.cursor = 0;
                 var n: usize = 0;
                 while (!build.completed.load(.acquire)) {
                     if (submitted >= samples.len) {
@@ -41463,6 +41467,18 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 handoff_wait_ns += publishing - build.completed_ns;
                 if (!try idx.publishReadyExperimentalPostingCheckpointForRecovery()) return error.CheckpointNotPublished;
                 publish_ns += elapsedSince(publishing);
+                // Only record probes that actually overlapped the first
+                // worker. A short worker can finish before a cycle ends.
+                if (lifecycle and turns == 0) {
+                    std.debug.print("checkpoint_cycle arm={s} queries={}\n", .{ arm, probe.expected.len });
+                    for (samples[0..@min(n, probe.expected.len)], 0..) |s, pos| {
+                        if (@min(s.end, completed) <= @max(s.start, admitted)) continue;
+                        std.debug.print("checkpoint_cycle_sample arm={s} pos={} query={} ns={} score_ns={} rerank_ns={} cpu_ns={?} major={?}\n", .{
+                            arm,                                pos,                               pos, s.end - s.start, s.score, s.rerank,
+                            if (s.work) |w| w.cpu_ns else null, if (s.work) |w| w.major else null,
+                        });
+                    }
+                }
                 if (wake_control and turns == 0) {
                     if (age_wait_ns != 0) return error.UnmatchedIdleHistory;
                     std.debug.print("checkpoint_pause arm={s} ns={} each_idle_ns={}\n", .{ arm, pause_ns, RowCheckpointSchedule.quiet_ns });

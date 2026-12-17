@@ -657,6 +657,18 @@ quantized checkpoints separately, `_bases` counts resolved bases,
 corresponding lookup time. These are build attempts. Use publication
 receipts for committed bytes and guest device counters for physical I/O.
 
+### Compare searches at worker startup
+
+`worker_cycle` pairs the first cycle of probes by growth window and
+query ID when both searches overlapped their first checkpoint worker.
+The fixture resets its query cursor at the first worker of each window
+so eligibility probes cannot shift the first query in one arm. Check
+that `same_position` equals `matched` before interpreting wakeup costs. Check scoring,
+reranking, thread CPU and major faults for the intersection alongside
+pooled latency for all overlapping requests. Fewer than 20 matched
+requests leave the cycle p95 unavailable. The ordinary steady-state
+gate still applies to every window.
+
 ### Diagnose intermittent search interference
 
 For a diagnostic run use the same nine windows, unset
