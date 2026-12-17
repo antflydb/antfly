@@ -30,6 +30,7 @@ pub const Read = struct {
     schema_version: ?u32,
     identity_generation: u64,
     target_identity_generation: ?u64 = null,
+    projection_ready: ?bool = null,
     range_digest: [32]u8,
     /// Physical primary lineage. Only the complete tuple with read
     /// revision, schema, identity and range identifies a published view.
@@ -133,6 +134,7 @@ pub const Read = struct {
             .schema_version = schema,
             .identity_generation = owner.pin.identity(),
             .target_identity_generation = try db.currentIdentityReadGenerationForRequest(null),
+            .projection_ready = owner.pin.projectionReady(),
             .publication = owner.pin.publicationId(),
             .range_digest = rangeDigest(owner.pin.owner_range.start, owner.pin.owner_range.end),
         };

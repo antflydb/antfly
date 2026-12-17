@@ -135,6 +135,7 @@ pub const Client = struct {
             self.proof.target_revision = revision.target_revision;
             self.proof.identity_generation = revision.identity_generation;
             self.proof.target_identity_generation = revision.target_identity_generation;
+            self.proof.projection_ready = revision.projection_ready;
             self.proof.range_digest = revision.range_digest;
             self.proof.publication = revision.publication;
             self.pinned = true;

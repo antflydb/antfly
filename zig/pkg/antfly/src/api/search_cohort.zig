@@ -141,6 +141,7 @@ pub const Proof = struct {
     // The primary visible at the fence can have a different ordinal
     // generation from a previously published text cut.
     target_identity_generation: ?u64 = null,
+    projection_ready: ?bool = null,
     range_digest: ?[32]u8 = null,
     publication: ?[16]u8 = null,
 
@@ -187,6 +188,17 @@ pub fn Cohort(comptime Pin: type) type {
     return struct {
         alloc: std.mem.Allocator,
         readers: []Reader(Pin),
+
+        /// A partial accelerator cannot answer the statement. Wait only
+        /// when every range has a candidate and some are still replaying.
+        pub fn projectionPending(self: *const @This()) bool {
+            var pending = false;
+            for (self.readers) |entry| {
+                const ready = entry.proof.projection_ready orelse return false;
+                pending = pending or !ready;
+            }
+            return pending;
+        }
 
         /// Every phase must see the entire original cover exactly once.
         /// Validate it once before scoring, then use positional lookups.
@@ -535,6 +547,20 @@ test "retained read client search cohort releases every fence before executing o
         try std.testing.expectEqual(0, state.held);
         try std.testing.expectEqual(0, state.pinned);
     }
+}
+
+test "retained read client search cohort only waits for a recoverable projection" {
+    var state: Fixture = .{};
+    var left: Fixture.Owner = .{ .state = &state, .id = 1 };
+    var right: Fixture.Owner = .{ .state = &state, .id = 2 };
+    var cohort = try acquire(Fixture.Pin, std.testing.allocator, &.{ left.participant("", "m"), right.participant("m", null) }, Fixture.options);
+    defer cohort.deinit();
+    cohort.readers[0].proof.projection_ready = false;
+    try std.testing.expect(!cohort.projectionPending());
+    cohort.readers[1].proof.projection_ready = true;
+    try std.testing.expect(cohort.projectionPending());
+    cohort.readers[0].proof.projection_ready = true;
+    try std.testing.expect(!cohort.projectionPending());
 }
 
 test "retained read client search cohort rejects incomplete and duplicate routes before admission" {

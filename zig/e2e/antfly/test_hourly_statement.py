@@ -25,6 +25,70 @@ import requests
 from conftest import finish_create_table
 
 
+def confirm_batch(api, name, docs, *, indexed):
+    result = api.batch_write(name, inserts=docs, sync_level="full_index")
+    assert result["status"] in ("committed", "committed_pending"), result
+    assert result["inserted"] == len(docs) and not result.get("failure"), result
+    if result["status"] == "committed":
+        return
+    # A durable 202 cannot be retried. Check every affected primary before
+    # allowing a subsequent rotation to overwrite it. Readers keep running.
+    deadline = time.monotonic() + 60
+    for key, expected in docs.items():
+        while True:
+            try:
+                row = api.lookup_key(name, key)
+            except requests.HTTPError as exc:
+                if exc.response is None or exc.response.status_code != 404:
+                    raise
+                row = None
+            assert time.monotonic() < deadline, (key, row, expected)
+            if row == expected:
+                break
+            time.sleep(0.02)
+    if indexed:
+        while True:
+            status = api.get_index(name, "counts")["status"]
+            assert time.monotonic() < deadline and not status["repair_degraded"], status
+            if (
+                status["planner_lifecycle_ready"]
+                and not status["replay_catch_up_required"]
+                and status["replay_applied_sequence"]
+                >= status["replay_target_sequence"]
+            ):
+                break
+            time.sleep(0.02)
+
+
+def test_pending_rotation_observes_rows_and_replay_without_resubmitting():
+    class Pending:
+        writes = lookups = checks = 0
+
+        def batch_write(self, name, *, inserts, sync_level):
+            self.writes += 1
+            return {"status": "committed_pending", "inserted": len(inserts)}
+
+        def lookup_key(self, name, key):
+            self.lookups += 1
+            return {"at": "old" if self.lookups == 1 else key}
+
+        def get_index(self, name, index):
+            self.checks += 1
+            return {
+                "status": {
+                    "planner_lifecycle_ready": True,
+                    "repair_degraded": False,
+                    "replay_catch_up_required": False,
+                    "replay_applied_sequence": self.checks,
+                    "replay_target_sequence": 2,
+                }
+            }
+
+    api = Pending()
+    confirm_batch(api, "docs", {"a": {"at": "a"}, "b": {"at": "b"}}, indexed=True)
+    assert (api.writes, api.lookups, api.checks) == (1, 3, 2)
+
+
 def histogram_errors(key, buckets, expected):
     if sum(b["doc_count"] for b in buckets) != sum(expected.values()):
         yield f"{key}_wrong_mass"
@@ -67,13 +131,17 @@ def test_torn_rotation_preserves_mass_but_changes_hours():
 @pytest.mark.parametrize(
     "mode,n,shards,rounds",
     [
+        ("empty_ranges", 960, 4, 0),
         ("backfill", 8192, 1, 0),
         ("plain", 8192, 4, 40),
         ("bounded_scan", 8192, 4, 40),
         ("indexed", 8192, 4, 40),
         ("plain", 32000, 1, 80),
         ("indexed", 32000, 1, 80),
+        ("distributed_fallback", 960, 16, 20),
         ("distributed", 120000, 16, 20),
+        # Exceed the flat result budget without depending on a replay race.
+        ("bounded_scan", 120000, 16, 0),
     ],
 )
 def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
@@ -106,7 +174,13 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
     finish_create_table(api, name, api._request("POST", table, config))
     hours = [f"2026-12-01T{h:02}:00:00Z" for h in range(24)]
     prefixes = ["\x07", "\x1d", "*", "7", "K", "T", "m", "y", "Ö", "ѐ", "愛", "𐌰"]
+    if mode == "empty_ranges":
+        # A fresh shard has neither writes nor cached visibility metadata.
+        # Keep every key on one range. The others still owe a read proof.
+        prefixes = ["a"] * 12
     expected = Counter(hours[i % 24] for i in range(n))
+
+    fallback = mode == "distributed_fallback"
 
     def write(ids, shift):
         docs = {
@@ -116,13 +190,17 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             }
             for i in ids
         }
-        result = api.batch_write(name, inserts=docs, sync_level="full_index")
-        assert result["status"] == "committed" and result["inserted"] == len(docs)
+        confirm_batch(
+            api,
+            name,
+            docs,
+            indexed=fallback or mode in ("indexed", "distributed", "empty_ranges"),
+        )
 
     for start in range(0, n, 5000):
         write(range(start, min(n, start + 5000)), 0)
 
-    bounded = mode in ("distributed", "bounded_scan")
+    bounded = fallback or mode in ("distributed", "bounded_scan")
     if mode == "bounded_scan":
         # Fixed outliers must not influence the filtered total, even if
         # another shard has already exported partials when the scan begins.
@@ -130,10 +208,17 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             "a_before": {"at": "2026-11-30T23:59:59Z"},
             "z_end": {"at": "2026-12-02T00:00:00Z"},
         }
-        result = api.batch_write(name, inserts=outliers, sync_level="full_index")
-        assert result["status"] == "committed" and result["inserted"] == 2
+        confirm_batch(api, name, outliers, indexed=False)
 
-    def read(session, keys="h", restrict=bounded, *, compound=False, proof=None):
+    def read(
+        session,
+        keys="h",
+        restrict=bounded,
+        *,
+        compound=False,
+        proof=None,
+        writing=False,
+    ):
         payload = {
             "limit": 0,
             "count": True,
@@ -203,7 +288,19 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         elif restrict and mode == "bounded_scan":
             if route != "scan_missing_temporal_index":
                 errors.append(f"unexpected_{route}")
-        elif restrict and route != "materialized_temporal":
+        # Only the small replay fixture fits the bounded exact fallback.
+        # Keep the large indexed workload strict throughout. Both paths
+        # must prove complete shard coverage and every bin above.
+        elif (
+            restrict
+            and route != "materialized_temporal"
+            and not (
+                writing
+                and fallback
+                and route
+                in ("scan_stale_temporal_index", "scan_temporal_index_not_ready")
+            )
+        ):
             errors.append(f"unexpected_{route}")
         return tuple(errors) or (route,)
 
@@ -213,13 +310,17 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             or str(outcome[0]).startswith("scan_")
         )
 
-    if mode == "indexed" and shards > 1:
+    if (fallback or mode in ("indexed", "empty_ranges")) and shards > 1:
         accelerated, scanned = {}, {}
         indexed = read(api.s, restrict=True, proof=accelerated)
         assert indexed == ("materialized_temporal",), indexed
         exact = read(api.s, restrict=True, compound=True, proof=scanned)
         assert successful(exact), exact
         assert len(scanned) == shards and scanned == accelerated
+        if mode == "empty_ranges":
+            unbounded = read(api.s, restrict=False)
+            assert successful(unbounded), unbounded
+            return
     if mode == "distributed":
         control = read(api.s, restrict=False)
         assert control in (("http_422",), ("query_422",)) or successful(control), (
@@ -227,6 +328,9 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         )
     quiet = read(api.s)
     assert successful(quiet), quiet
+    if mode == "bounded_scan" and not rounds:
+        assert quiet == ("scan_missing_temporal_index",), quiet
+        return
     if mode == "backfill":
         api._request("POST", table + "/indexes/counts", recipe).raise_for_status()
         for _ in range(180):
@@ -255,7 +359,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             session.cookies.update(api.s.cookies)
             ready.wait()
             while True:
-                counts[read(session)] += 1
+                counts[read(session, writing=True)] += 1
                 if stop.is_set():
                     return counts
 
@@ -272,4 +376,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
     results = sum((job.result() for job in jobs), Counter())
     final = read(api.s)
     assert successful(final), final
+    if fallback:
+        assert results[("materialized_temporal",)] > 0, results
+        assert final == ("materialized_temporal",), final
     assert sum(results.values()) > 4 and all(map(successful, results)), results

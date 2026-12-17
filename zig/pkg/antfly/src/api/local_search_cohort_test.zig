@@ -232,6 +232,51 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
             \\{"version":1,"table":"docs","time_fields":[{"name":"at","path":"at","type":"timestamp"}],"materializations":[{"name":"h","op":"count","time":"at","bucket":"hour"}]}
         });
     }
+    const Native = @import("antfly_local_sources").storage_statement_read_fence;
+    const primary_routes = @import("table_reads.zig");
+    // The missing-index case excludes the last hour and includes the exact
+    // lower endpoint. Both owners must filter their original primary rows.
+    const end_time = if (missing_projection) "2026-12-01T03:00:00Z" else "2026-12-02T00:00:00Z";
+    const bounded_json = try std.mem.concat(alloc, u8, &.{
+        \\{"limit":0,"count":true,"profile":true,"query":{"bool":{"filter":[{"field":"at","start":"2026-12-01T01:00:00Z","end":"
+        ,
+        end_time,
+        \\","inclusive_start":true,"inclusive_end":false}]}},"aggregations":{"h":{"type":"date_histogram","field":"at","calendar_interval":"hour","min_doc_count":1}}}
+        ,
+    });
+    defer alloc.free(bounded_json);
+    var bounded = try query_api.parsePublicQueryRequest(alloc, null, "docs", bounded_json);
+    defer bounded.deinit(alloc);
+    // Follow the public HTTP planner through active-index selection before
+    // testing admission. A schema with a default text index must still
+    // select primary readers for this bounded hourly aggregation.
+    const routing = @import("tables.zig");
+    try routing.routeQueryRequestToActiveReadIndex(alloc, &.{
+        .table_id = 7,
+        .name = "docs",
+        .schema_json = "{\"version\":0}",
+        .indexes_json = routing.default_indexes_json,
+        .placement_role = "data",
+    }, &bounded.req);
+    bounded.req.prepared_read_table_id = 7;
+    bounded.req.response_table_name = "docs";
+    try std.testing.expect(bounded.req.primary_text_index_name == null);
+    try std.testing.expect(bounded.req.index_name == null);
+    const hour_req = try primary_routes.rankedShardRequest(alloc, bounded.req) orelse return error.ExpectedTemporalReduction;
+    // A newly allocated range has no identity summary yet. It must
+    // participate in the same fenced cohort as populated siblings.
+    {
+        var fence = (try left.tryStatementReadFence()) orelse return error.Backpressured;
+        var empty = blk: {
+            defer fence.release();
+            break :blk try left.captureRankedReadAtFence(alloc, &fence, .{ .table = "docs", .table_id = 7, .schema_version = null, .request = hour_req });
+        };
+        defer empty.deinit();
+        var rows = try empty.search(alloc, &.{});
+        defer rows.deinit();
+        try std.testing.expectEqual(0, rows.total_hits);
+        try std.testing.expectEqual(0, rows.hits.len);
+    }
     // Identical terms on shards with different document frequencies have
     // different shard-local BM25 scores, but the same global score.
     try left.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"archive\",\"n\":2,\"at\":\"2026-12-01T01:00:00Z\"}" }}, .sync_level = .full_index });
@@ -270,7 +315,6 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
         .exclude_doc_ids = &.{"y"},
         .aggregations_json = "",
     };
-    const Native = @import("antfly_local_sources").storage_statement_read_fence;
     var signal = std.atomic.Value(bool).init(false);
     var owned_req = shard;
     owned_req.cancellation = db_mod.types.CancellationToken.fromAtomic(&signal);
@@ -352,7 +396,6 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
     unranked.aggregations_json =
         \\{"total":{"type":"sum","field":"n"},"hours":{"type":"date_histogram","field":"at","calendar_interval":"hour","min_doc_count":1}}
     ;
-    const primary_routes = @import("table_reads.zig");
     const primary_request = try primary_routes.rankedShardRequest(alloc, unranked) orelse return error.ExpectedPrimaryReduction;
     var primary = try Owner.acquire(&coordinator, alloc, primary_request, false);
     var primary_live = true;
@@ -368,35 +411,6 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
     var scoped_rows = try Owner.acquire(&coordinator, alloc, filtered_req, true);
     var scoped_live = true;
     defer if (scoped_live) scoped_rows.deinit();
-    // The missing-index case excludes the last hour and includes the exact
-    // lower endpoint. Both owners must filter their original primary rows.
-    const end_time = if (missing_projection) "2026-12-01T03:00:00Z" else "2026-12-02T00:00:00Z";
-    const bounded_json = try std.mem.concat(alloc, u8, &.{
-        \\{"limit":0,"count":true,"profile":true,"query":{"bool":{"filter":[{"field":"at","start":"2026-12-01T01:00:00Z","end":"
-        ,
-        end_time,
-        \\","inclusive_start":true,"inclusive_end":false}]}},"aggregations":{"h":{"type":"date_histogram","field":"at","calendar_interval":"hour","min_doc_count":1}}}
-        ,
-    });
-    defer alloc.free(bounded_json);
-    var bounded = try query_api.parsePublicQueryRequest(alloc, null, "docs", bounded_json);
-    defer bounded.deinit(alloc);
-    // Follow the public HTTP planner through active-index selection before
-    // testing admission. A schema with a default text index must still
-    // select primary readers for this bounded hourly aggregation.
-    const routing = @import("tables.zig");
-    try routing.routeQueryRequestToActiveReadIndex(alloc, &.{
-        .table_id = 7,
-        .name = "docs",
-        .schema_json = "{\"version\":0}",
-        .indexes_json = routing.default_indexes_json,
-        .placement_role = "data",
-    }, &bounded.req);
-    bounded.req.prepared_read_table_id = 7;
-    bounded.req.response_table_name = "docs";
-    try std.testing.expect(bounded.req.primary_text_index_name == null);
-    try std.testing.expect(bounded.req.index_name == null);
-    const hour_req = try primary_routes.rankedShardRequest(alloc, bounded.req) orelse return error.ExpectedTemporalReduction;
     // Fold on the remote owner. Reopening a live primary here would lose
     // two cells after the writes below.
     var pinned_hours = try Owner.acquire(&coordinator, alloc, hour_req, true);

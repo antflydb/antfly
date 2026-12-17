@@ -32,6 +32,22 @@ requires both branches and recorded evidence.
   with positive and negative controls.
 
 
+### Reproduce the public acceptance runs
+
+Run in each branch's `zig/` directory with the E2E Python dependencies,
+including PyArrow. Unset external server overrides to exercise the local
+binary. Run each build serially.
+
+```sh
+unset ANTFLY_STATEFUL_URL ANTFLY_STATEFUL_API_ROOT
+zig build antfly-api-ranked-cohort-test -Dstrip=true -j1 --summary all
+zig build lake-native-source-test -Dstrip=true -j1 --summary all
+zig build antfly -Dstrip=true -j1 --summary all
+export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
+python -m pytest -q e2e/antfly/test_hourly_statement.py
+python -m pytest -q e2e/antfly/test_lake_sql.py -k native_remote_incremental_generations
+```
+
 ### Hourly publication gate
 
 #2165 (c3adfd92a1) is integrated with the native reader lifetime. Main
@@ -122,11 +138,51 @@ each of the two alternating write sizes on both branches.
   A wrong ID returns `CatalogGenerationChanged`. All 14 checks in
   `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1` passed on
   each branch with no skips or reported leaks.
-- [ ] Qualify all eight HTTP cases including the bounded unindexed control.
-  The older main binary returned correct counts but no shard evidence.
-  Require the same observed revision when switching plans. Preserve
-  predicate semantics for compound constraints, unavailable accelerators,
-  nested statistics and joins. Never weaken caller resource budgets.
+- [x] Exercise a never-written owner before seeding the native fixture.
+  A visibility summary proves when visibility checks can be skipped.
+  If absent, read visibility from the retained primary transaction.
+  A 960-row HTTP case populates only one of four ranges. Before the
+  change, both bounded and unbounded reductions returned HTTP 422.
+  Require a proof for every range, identical accelerated and exact
+  revisions on quiet data, and exact totals for every bucket.
+- [x] Carry optional projection readiness through local and remote pin
+  admission. A missing projection selects exact fallback immediately.
+  If every owner has a projection and one is pending, release the
+  unexecuted cohort and operation admission before backing off. The
+  deadline is half the available admission interval, with at most eight
+  additional attempts for pending projections. Then the selected cohort
+  must use its own pins even if replay is still behind. No execution
+  retries, delayed authorization decisions or changes to scan limits.
+  The earlier 100 ms cutoff allowed transient scans in three of five
+  short main runs. Include the 960-row 16-shard case in every run.
+- [x] Observe a durable `committed_pending` outcome without replaying a
+  batch. Check exact affected primary values and, for the indexed cases,
+  wait for healthy planner readiness and the replay target. Keep all
+  four independent readers active during a delayed rotation. Reject
+  terminal failures, timeouts, unexpected counts and repair requests.
+- [x] Verify the original pinned owner pair through a per-shard
+  reduction. For aligned temporal histograms with `min_doc_count=1`
+  and no explicit sort, a declined accelerator scans the pinned rows
+  of one range at a time. Release hits before the next range. Merge
+  validated UTC bin counts by instant, charge each unique output cell
+  and reject duplicate primary identities. Keep the per-owner page
+  limits, the explicit total candidate limit and the coordinator's
+  memory ceiling. Final validation covers all participating owners.
+  Both branches passed 15 coordinator and contract checks with no
+  skipped cases or reported leaks.
+- [x] Run the full public hourly suite on the stripped server from each
+  branch. All 12 cases passed in 375.26 seconds on main and 496.60
+  seconds on v0.3.x. The original 120,000-row indexed case requires
+  materialized execution during concurrent writes. A separate unindexed
+  control reproduced HTTP 422 before the shard fold and passed twice per
+  branch afterward. The small 16-shard replay case permits only a typed
+  busy or stale scan during writes and requires materialization before
+  and after, exact counts and complete proofs on every read.
+  The 120,000-row unbounded control still permits a budget rejection.
+  These durations include setup and teardown and are not benchmarks.
+- [ ] Verify nested statistics, joins, and hosted and provisioned
+  fallback paths outside the pinned reduction. Preserve explicit
+  caller limits. Qualify prolonged concurrent replacement and retention.
 - [x] Check distributed top-k over per-component windows. A local winner
   displaced by another shard must not hide a global winner. Run a mixed
   local and wire owner hybrid request twice after delete and replacement.
@@ -135,7 +191,7 @@ each of the two alternating write sizes on both branches.
   reductions to the bounded coordinator workspace.
 - [ ] Qualify hosted and provisioned parity, hybrid aggregation and
   hierarchy, scoped exclusions, deferred projections and highlighting,
-  and real Lake hybrid replacement on compatible native views.
+  and replacement during incompatible Lake recipe changes.
 - [ ] Qualify automatic publication under sustained writes and replacement.
   Measure page, segment, memory, disk and compaction retention through
   cancellation, release and eventual reclamation.
@@ -190,7 +246,7 @@ in `zig/`. The following passed on both branches with no skips or leaks.
   projected fields, the sum over all candidates, concurrent declaration,
   file updates, deletion and restart. Incompatible recipe replacement
   and prolonged retention pressure remain separate gates.
-- [ ] Qualify the complete HTTP binary. The v0.3.x storage client was
+- [x] Compile the complete HTTP binary. The v0.3.x storage client was
   missing the policy lease operation used by temporal reads. Match the
   versioned main contract and validate policy after releasing admission.
 
@@ -217,7 +273,7 @@ binds the default text index for match-all, which excludes the resulting
 request from primary reduction. Test shared admission through schema
 routing and require the full workload before closing this gate.
 
-- [ ] Verify standalone routing on both branches. A non-replicated local
+- [x] Verify standalone routing on both branches. A non-replicated local
   owner has no frozen Raft proof. Admit a local cohort only under explicit
   standalone ownership and validate every range. Keep remote admission
   dependent on the frozen proof. Require a publication and freshness
