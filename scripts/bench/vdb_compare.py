@@ -923,15 +923,27 @@ def ingestion_windows(path, device, baseline, samples, initial_rows=0):
     return result
 
 
-def checkpoint_intervals(root):
+def checkpoint_intervals(root, *, repacks=None):
     # Queue, admission and worker times share the container's CLOCK_MONOTONIC.
     # Retain failed builds as real competing work. Never infer an end time
     # from the eventual publication or a sample of the searchable frontier.
     intervals = []
     starts = set()
     workers = set()
+    published = {}
+    successful = {}
     with (root / "server.log").open(errors="replace") as stream:
         for line in stream:
+            if repacks is not None and "dense posting checkpoint published " in line:
+                event = dict(re.findall(r"\b(\w+)=(\w+)", line))
+                key = checkpoint_key(event)
+                if key and key[-1]:
+                    # Never credit an untagged retry or an ambiguous publication.
+                    count = event.get("repacked_leaves", "")
+                    published[key] = (
+                        int(count) if key not in published and count.isdecimal() else 0
+                    )
+                continue
             start = "dense posting checkpoint build started " in line
             if not start and "dense checkpoint worker " not in line:
                 continue
@@ -955,8 +967,18 @@ def checkpoint_intervals(root):
             queued = int(key[-1].split("_")[0])
             admitted = queued + int(event["queue_ns"]) + int(event["admission_ns"])
             intervals.append((admitted, admitted + int(event["build_wall_ns"])))
+            if repacks is not None and event.get("success") == "true":
+                successful[key] = intervals[-1]
     if starts - workers:
         return {"unavailable": "incomplete checkpoint"}
+    if repacks is not None:
+        repacks.extend(
+            sorted(
+                (*span, published[key])
+                for key, span in successful.items()
+                if key in starts and published.get(key, 0) > 0
+            )
+        )
     merged = []
     for start, end in sorted(intervals):
         if merged and start <= merged[-1][1]:
@@ -976,9 +998,25 @@ def worker_windows(root, device, samples, *, terminal=None):
     if terminal is not None:
         # The failure sample brackets activity without implying a new frontier.
         records.append(terminal)
-    merged = checkpoint_intervals(root)
+    repacks = []
+    merged = checkpoint_intervals(root, repacks=repacks)
     if isinstance(merged, dict):
         return merged
+    # A whole request must fit inside a single successful repacking
+    # worker. Never join adjacent workers to manufacture coverage.
+    repack_starts = []
+    repack_ends = []
+    for start, end, _ in repacks:
+        repack_starts.append(start)
+        repack_ends.append(max(end, repack_ends[-1] if repack_ends else 0))
+
+    def inside_repack(left, right):
+        i = bisect_right(repack_starts, left)
+        return i > 0 and right <= repack_ends[i - 1]
+
+    repack_io = Counter()
+    repack_ns = 0
+    repack_times = []
     groups = {}
     ordered = sorted(samples, key=lambda x: x["i"])
     pos = worker = 0
@@ -1058,6 +1096,12 @@ def worker_windows(root, device, samples, *, terminal=None):
             bucket["missing_io"] = True
         else:
             bucket["io"].update(delta)
+        if inside_repack(left, right):
+            repack_ns += right - left
+            if delta is None:
+                repack_io = None
+            elif repack_io is not None:
+                repack_io.update(delta)
         # Requests are grouped by scheduled arrival, including missed slots.
         # Never assign an arrival during a clock observation to either side.
         cut, cut_start, cut_stop = frontier_interval(a, b)
@@ -1095,6 +1139,8 @@ def worker_windows(root, device, samples, *, terminal=None):
             pos = bisect_right(starts_ns, a)
             if pos and b <= merged[pos - 1][1]:
                 state = "building"
+                if inside_repack(a, b):
+                    repack_times.append(item["ms"] - dispatch)
             elif (not pos or merged[pos - 1][1] <= a) and (
                 pos == len(merged) or b <= starts_ns[pos]
             ):
@@ -1108,6 +1154,22 @@ def worker_windows(root, device, samples, *, terminal=None):
                 "completed": len(values),
                 "request_ms": summary(values),
             }
+    if "building" in groups:
+        # Include only attempts fully observed in the measurement period.
+        observed = [
+            (end - start, leaves)
+            for start, end, leaves in repacks
+            if guest[0] <= start and end <= guest[-1]
+        ]
+        groups["building"]["published_repack"] = {
+            "whole_workers": len(observed),
+            "whole_worker_ns": sum(ns for ns, _ in observed),
+            "whole_worker_leaf_visits": sum(n for _, n in observed),
+            "guest_ns": repack_ns,
+            "io": repack_io if repack_ns else None,
+            "completed": len(repack_times),
+            "request_ms": summary(repack_times),
+        }
     for bucket in groups.values():
         items = bucket.pop("samples")
         if not bucket["windows"] or bucket.pop("missing_io", False):
@@ -1974,6 +2036,10 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         .get("completed")
                     ):
                         report["review"].append(f"missing_worker_search_{name}")
+                    if name == arm and not windows.get("building", {}).get(
+                        "published_repack", {}
+                    ).get("completed"):
+                        report["review"].append("missing_published_repack_search")
                     for phase in ("replacement_warm", "reopened_warm"):
                         wave = stats.get(phase)
                         if not wave:

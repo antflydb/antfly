@@ -2729,7 +2729,23 @@ inside those bounds means uncertain overlap (`transition`). Missing
 bounds count as `unbracketed`. Legacy requests without dispatch timings
 contribute only to scheduled arrivals. The lifecycle comparison flags
 either arm lacking a fully bracketed search during checkpoint work.
-The focused Zig fixture measures consolidation and fragmentation directly.
+For the incremental policy a worker alone cannot establish that any
+leaves were consolidated. The comparator also requires a completed
+search bracketed inside one successful worker whose published checkpoint
+reported a positive `repacked_leaves` count. The join requires a unique
+start, completion and publication with the same generation, sequence,
+kind and attempt. Two adjacent workers cannot jointly satisfy this gate.
+A full rewrite without a repack count remains general worker evidence.
+
+`building.published_repack` reports request latency excluding dispatch
+delay and device counters from complete observation intervals inside
+individual repacking workers. Device traffic includes other activity.
+`whole_worker_ns` sums entire builds completed within the sampled period,
+including any overlapping work. Leaf visits count repeated repacks.
+Partial workers can contribute bracketed requests and I/O, but stay out
+of the whole-worker totals. The worker can also perform other checkpoint
+tasks. The focused Zig fixture measures consolidation and fragmentation
+directly.
 
 Within each worker group, `frontier` subdivides scheduled searches on the
 serving table by the replacement's observed state. `searchable_ahead`
