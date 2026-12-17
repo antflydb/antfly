@@ -1773,8 +1773,12 @@ class ThreeByThreeBackupCluster:
         identity["root_incarnation"] = int(identity["root_incarnation"])
         identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
         proof["signature"] = list(bytes.fromhex(proof["signature"]))
+        deadline = time.monotonic() + 45
 
         def call(voter, query):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise requests.Timeout("store root enrollment deadline expired")
             body = json.dumps(query).encode()
             return requests.post(
                 f"{voter}/internal/v1/system-catalog",
@@ -1783,11 +1787,13 @@ class ThreeByThreeBackupCluster:
                     **internal_service_headers(),
                     **setting_authority_header(body, "admin"),
                     "Content-Type": "application/json",
-                    "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
+                    "X-Antfly-Raft-Mutation-Remaining-Ms": str(
+                        max(1, min(5000, int(remaining * 1000)))
+                    ),
                     "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
                     "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
                 },
-                timeout=6,
+                timeout=min(6, remaining),
             )
 
         def authorities():
@@ -1796,38 +1802,56 @@ class ThreeByThreeBackupCluster:
             leader = self.metadata_leader_id_once(request_timeout_s=1)
             return [] if leader is None else [self.metadata_admin_urls[leader - 1]]
 
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            voters = authorities()
-            if not voters:
-                time.sleep(0.2)
-                continue
-            try:
-                response = call(voters[0], {"store_root_enroll": proof})
-            except (requests.ConnectionError, requests.Timeout):
-                break
-            outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
-            if response.ok:
-                assert response.json() == identity
-                break
-            if outcome == "unknown-v1":
-                break
-            if outcome != "not-applied-v1" and response.status_code != 503:
-                _check_response(response)
-            time.sleep(0.2)
-
         def confirmed():
             voters = authorities()
             if not voters:
                 return False
             for voter in voters:
-                response = call(voter, {"store_root_enrollment_status": identity})
+                try:
+                    response = call(voter, {"store_root_enrollment_status": identity})
+                except (requests.ConnectionError, requests.Timeout):
+                    return False
                 if response.status_code in (404, 503):
                     return False
                 assert _check_response(response) == identity
             return True
 
-        assert wait_until(confirmed, timeout_s=20), self.debug_logs()
+        # Ordinary enrollment is idempotent for this signed root identity.
+        # After an ambiguous reply, first try to confirm the exact enrollment.
+        # Reuse the same proof if a fresh authority still cannot confirm it.
+        assert proof.get("replaces_root") is None
+        attempt = 0
+        while time.monotonic() < deadline:
+            voters = authorities()
+            if not voters:
+                time.sleep(0.2)
+                continue
+            voter = voters[attempt % len(voters)]
+            attempt += 1
+            try:
+                response = call(voter, {"store_root_enroll": proof})
+            except (requests.ConnectionError, requests.Timeout):
+                response = None
+            if response is not None:
+                outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
+                if response.ok:
+                    assert response.json() == identity
+                    assert wait_until(
+                        confirmed, timeout_s=max(0, deadline - time.monotonic())
+                    ), self.debug_logs()
+                    return
+                if (
+                    outcome not in ("not-applied-v1", "unknown-v1")
+                    and response.status_code != 503
+                ):
+                    _check_response(response)
+            if wait_until(
+                confirmed, timeout_s=max(0, min(2, deadline - time.monotonic()))
+            ):
+                return
+        pytest.fail(
+            f"store root enrollment {identity['store_id']} did not converge\n{self.debug_logs()}"
+        )
 
     def metadata_snapshot_response(
         self, index: int, *, request_timeout_s: float
@@ -2941,6 +2965,56 @@ def test_setup_batch_does_not_retry_ambiguous_outcomes(changes):
             timeout_s=0.05,
         )
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("first_applied", [False, True])
+def test_setup_root_enrollment_recovers_exact_identity(monkeypatch, first_applied):
+    from types import SimpleNamespace
+
+    proof = {
+        "identity": {
+            "metadata_incarnation": "e" * 32,
+            "node_id": 8,
+            "store_id": 8,
+            "root_incarnation": "317",
+            "public_key": "aa" * 32,
+        },
+        "signature": "bb" * 64,
+    }
+    applied = False
+    submissions = []
+
+    def post(url, *, data, **_):
+        nonlocal applied
+        request = json.loads(data)
+        response = requests.Response()
+        if "store_root_enroll" in request:
+            submissions.append((url, request))
+            if len(submissions) == 1:
+                applied = first_applied
+                response.status_code = 503
+                response.headers["X-Antfly-Raft-Mutation-Outcome"] = "unknown-v1"
+                return response
+            applied = True
+        response.status_code = 200 if applied else 404
+        response._content = json.dumps(proof["identity"]).encode()
+        return response
+
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setitem(globals(), "internal_service_headers", dict)
+    monkeypatch.setitem(globals(), "setting_authority_header", lambda *_: {})
+    monkeypatch.setitem(globals(), "wait_until", lambda observation, **_: observation())
+    cluster = SimpleNamespace(
+        backend="quepaxa",
+        metadata_admin_urls=["http://first", "http://second", "http://third"],
+    )
+
+    ThreeByThreeBackupCluster._enroll_root_internally(cluster, proof)
+
+    assert len(submissions) == (1 if first_applied else 2)
+    assert all(request == {"store_root_enroll": proof} for _, request in submissions)
+    if not first_applied:
+        assert submissions[0][0] != submissions[1][0]
 
 
 @pytest.mark.parametrize(
