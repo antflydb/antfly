@@ -1139,6 +1139,57 @@ def check_cycle_coverage(run):
     )
 
 
+def check_foreground(run):
+    """Reject an unexercised scheduler even if every latency gate passed."""
+    require(
+        run["configuration"].get("request", {}).get("foreground") == "true",
+        "foreground sessions required",
+    )
+    for arm in ("defaults", "rows"):
+        r = run[arm]
+        require(
+            r.get("pacing_wait_s") is not None
+            and r.get("admission_pause_s") is not None
+            and r["pacing_wait_s"] + r["admission_pause_s"] > 0,
+            "foreground pacing not exercised",
+        )
+
+
+def lifecycle_costs(run):
+    """Keep interference visible even when post-consolidation latency passes."""
+
+    def relative(metric):
+        before, after = (metric(run[arm]) for arm in ("defaults", "rows"))
+        return None if before == 0 else 100 * (after / before - 1)
+
+    steady = run["steady_p95_regression_pct"]
+    p95 = run["phase_p95_regression_pct"]
+    return {
+        "first_arm": run["first_arm"],
+        "sustained": run["sustained_drain"],
+        "worst_p95_change_pct": {
+            "ingestion": max(p95["ingest"]),
+            "fragmented": max(p95["published_warm"]),
+            "worker_pooled": p95["building_all"],
+            "worker_paired": 100
+            * (
+                run["worker_cycle"]["rows"]["p95_ms"]
+                / run["worker_cycle"]["defaults"]["p95_ms"]
+                - 1
+            ),
+            "steady": max(
+                *steady["windows"], steady["live_pair"], steady["interleaved"]
+            ),
+        },
+        "charged_rows_s_change_pct": relative(lambda a: a["apply_and_drain_rows_s"]),
+        "drain_wall_change_pct": relative(lambda a: sum(a["drain_s"])),
+        "device_write_bytes_per_insert_change_pct": relative(
+            lambda a: a["physical_bytes_per_insert"]
+        ),
+        "device_reads_change_pct": relative(lambda a: a["reads"]),
+    }
+
+
 def check_lifecycle(a, b, c, d):
     """Require opposite orders under both loads, including full compaction."""
     require(
@@ -1193,7 +1244,14 @@ if __name__ == "__main__":
         action="store_true",
         help="Inspect induced cold and warm waves without issuing a lifecycle verdict",
     )
+    parser.add_argument(
+        "--require-foreground",
+        action="store_true",
+        help="Require real foreground sessions and measured checkpoint yields in all four runs",
+    )
     args = parser.parse_args()
+    if args.require_foreground and not args.other_load:
+        parser.error("--require-foreground requires --other-load")
     if args.payload_only:
         if args.opposite_order or args.require_full or args.other_load:
             parser.error("payload diagnostics cannot qualify a layout")
@@ -1211,10 +1269,14 @@ if __name__ == "__main__":
                 *(summarize(path.read_text()) for path in args.other_load),
             ]
             passed = check_lifecycle(*runs)
+            if args.require_foreground:
+                for run in runs:
+                    check_foreground(run)
             print(
                 json.dumps(
                     {
                         "lifecycle_ok": passed,
+                        "costs": [lifecycle_costs(run) for run in runs],
                         "drain_throughput_ok": all(
                             r["drain_throughput_ok"] for r in runs
                         ),
