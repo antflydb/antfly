@@ -581,7 +581,7 @@ BASE_SCAN_FIELDS = (
     "hbc_rerank_admission_wait_ns",
     "hbc_admission_peak_reserved_bytes",
 )
-SCAN_FIELDS = BASE_SCAN_FIELDS + (
+TIMED_SCAN_FIELDS = BASE_SCAN_FIELDS + (
     "total_ns",
     "hbc_index_search_ns",
     "hbc_setup_ns",
@@ -596,14 +596,30 @@ SCAN_FIELDS = BASE_SCAN_FIELDS + (
 )
 
 
+RESIDENCY_FIELDS = ("hbc_native_leaf_scan_hits", "hbc_native_directory_reuses")
+SCAN_FIELDS = TIMED_SCAN_FIELDS + RESIDENCY_FIELDS
+SCAN_ARMS = ("shipping", "rotation", "timed_rotation")
+PROTECTED_ARMS = {"protected": "shipping", "timed_protected": "timed_rotation"}
+
+
 def scan_profile(response):
     profile = response.get("profile")
     dense = profile.get("dense_search") if isinstance(profile, dict) else None
+    fields = (
+        SCAN_FIELDS
+        if isinstance(dense, dict) and "hbc_native_directory_reuses" in dense
+        else TIMED_SCAN_FIELDS
+    )
     if not isinstance(dense, dict) or any(
-        type(dense.get(k)) is not int or dense[k] < 0 for k in SCAN_FIELDS
+        type(dense.get(k)) is not int or dense[k] < 0 for k in fields
     ):
         raise ValueError("missing or invalid scan profile")
-    return {k: dense[k] for k in SCAN_FIELDS}
+    if (
+        fields is SCAN_FIELDS
+        and dense["hbc_native_directory_reuses"] > dense["hbc_native_leaf_scan_hits"]
+    ):
+        raise ValueError("invalid scan residency")
+    return {k: dense[k] for k in fields}
 
 
 POLICY_FLAGS = {
@@ -646,6 +662,11 @@ POLICY_FLAGS["row_io"] = (*POLICY_FLAGS["row_edges"], "PATCH_WINDOW")
 
 
 def arm_args(arm):
+    if arm in PROTECTED_ARMS:
+        return arm_args(PROTECTED_ARMS[arm]) + [
+            "-e",
+            "ANTFLY_EXPERIMENT_HOT_POSTING_MIB=256",
+        ]
     if arm == "shipping":
         return []
     if arm in POLICY_FLAGS:
@@ -857,6 +878,25 @@ def collect_restart_profiles(name):
         return restart_profiles(stream, started)
 
 
+def scan_memory(first, last):
+    result = {
+        "start": first["memory"],
+        "end": last["memory"],
+        "peak_since_startup": last["peak"],
+    }
+    for field in ("anon", "file", "pgmajfault", "workingset_refault_file"):
+        values = [s.get("memory_stat", {}).get(field) for s in (first, last)]
+        if None in values:
+            continue
+        if field in ("anon", "file"):
+            result[field] = {"start": values[0], "end": values[1]}
+        elif values[1] < values[0]:
+            raise ValueError("memory counters reset during scan")
+        else:
+            result.setdefault("events", {})[field] = values[1] - values[0]
+    return result
+
+
 def scan_interference(serve, samples, replacement, sample, timer=clock):
     """Three identical schedules on the restored prefix. All activity joins between waves."""
     waves = {}
@@ -889,6 +929,7 @@ def scan_interference(serve, samples, replacement, sample, timer=clock):
         finished = sample()
         wave["device"] = device_difference(first, finished)
         wave["guest_ns"] = [first["monotonic_ns"], finished["monotonic_ns"]]
+        wave["memory"] = scan_memory(first, finished)
         wave["elapsed_s"] = timer() - start
         latencies = [r["ms"] for r in arrivals if "ms" in r]
         wave["completed"] = len(latencies)
@@ -1073,14 +1114,27 @@ def run(a):
             name,
             "sh",
             "-ec",
-            "python3 -S -c 'import time;print(time.monotonic_ns())'; cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak /proc/1/io; df -k /data|tail -1; echo DEVICES; if test -r /sys/fs/cgroup/io.stat; then cat /sys/fs/cgroup/io.stat; fi",
+            "python3 -S -c 'import time;print(time.monotonic_ns())'; cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak /proc/1/io; df -k /data|tail -1; echo DEVICES; if test -r /sys/fs/cgroup/io.stat; then cat /sys/fs/cgroup/io.stat; fi"
+            + (
+                "; echo MEMSTAT; cat /sys/fs/cgroup/memory.stat"
+                if a.scan_interference
+                else ""
+            ),
             timeout=timeout,
         )
+        raw, _, memstat = raw.partition("MEMSTAT")
         process, _, devices = raw.partition("DEVICES")
         guest_ns, *lines = process.splitlines()
         return {
             "monotonic_ns": int(guest_ns),
             "devices": device_counters(devices.splitlines()),
+            "memory_stat": {
+                k: int(v)
+                for k, v in (
+                    line.split() for line in memstat.splitlines() if line.strip()
+                )
+                if k in ("file", "anon", "pgmajfault", "workingset_refault_file")
+            },
             "memory": int(lines[0]),
             "peak": int(lines[1]),
             "io": {k: int(v) for k, v in (x.split(":") for x in lines[2:-1])},
@@ -1641,7 +1695,13 @@ def parse_args(argv=None):
         p.add_argument("--" + arg, type=Path, required=True)
     p.add_argument(
         "--arm",
-        choices=["shipping", "candidate", "incremental", *POLICY_FLAGS],
+        choices=[
+            "shipping",
+            "candidate",
+            "incremental",
+            *POLICY_FLAGS,
+            *PROTECTED_ARMS,
+        ],
         required=True,
     )
     p.add_argument("--rows", type=int, default=N)
@@ -1674,12 +1734,14 @@ def parse_args(argv=None):
             not a.snapshot
             or a.rows != 1_000_000
             or a.prefix_oracle
-            or a.arm not in ("shipping", "rotation", "timed_rotation")
+            or a.arm not in (*SCAN_ARMS, *PROTECTED_ARMS)
         ):
             p.error(
                 "scan interference requires --snapshot, --rows 1000000, no oracle and a scan policy"
             )
         a.profile_scans = True
+    elif a.arm in PROTECTED_ARMS:
+        p.error("protected posting controls require --scan-interference")
     elif a.snapshot and (a.rows != 1_250_000 or not a.prefix_oracle):
         p.error("snapshot trials require --rows 1250000 and a prefix oracle")
     if not (100 <= a.rows <= N and 100 <= a.preload <= N and a.batch > 0):

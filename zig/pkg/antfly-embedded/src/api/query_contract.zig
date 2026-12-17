@@ -571,6 +571,7 @@ pub const QueryResponseMeta = struct {
         hbc_leaf_payload_stale: u64 = 0,
         hbc_leaf_payload_missing: u64 = 0,
         hbc_native_leaf_scan_hits: u64 = 0,
+        hbc_native_directory_reuses: u64 = 0,
         hbc_native_adjacent_leaf_hints: u64 = 0,
         hbc_native_adjacent_leaf_hint_bytes: u64 = 0,
         hbc_subgroup_leaves_scored: u64 = 0,

@@ -185,6 +185,9 @@ pub const NativeLeafLease = struct {
 };
 
 pub const NativeLeafScanView = struct {
+    /// Borrowed a ready directory image before entering storage admission.
+    /// Excludes the scan that constructed it and independent row images.
+    directory_reused: bool = false,
     lease: NativeLeafLease = .{},
     member_ids: []const u64,
     quantized: QuantizedSet,

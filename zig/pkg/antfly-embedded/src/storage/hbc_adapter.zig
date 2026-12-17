@@ -20890,13 +20890,16 @@ pub const HBCIndex = struct {
         const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
         var lease: vectorindex_hbc_runtime.NativeLeafLease = .{};
         errdefer lease.release();
+        var reused = true;
         const raw = try directory.borrowResident(handle.entry_index, node_id, &lease) orelse cold: {
+            reused = false;
             var permit = try resource_manager_mod.StorageIo.acquireFor(self.resource_manager, resource_manager_mod.StorageIo.current, self.runtimeIo());
             defer permit.release();
             break :cold try directory.getSearchAt(handle.entry_index, node_id, &lease);
         };
         var view = try self.nativeLeafScanView(raw);
         view.lease = lease;
+        view.directory_reused = reused;
         if (builtin.is_test) if (test_rerank_capture_ordinal) |ordinal| {
             if (@import("antfly_vectorindex").hbc_index.refinement_trace_ordinal != null) {
                 const set = &view.quantized.rabit;
@@ -27683,6 +27686,11 @@ test "native flat admission sums authenticated selected leaf costs" {
         const promoted = (try idx.loadNativeLeafScanViewFromHandle(&txn, 11, handle)).?;
         defer promoted.lease.release();
         try std.testing.expect(scan.member_ids.ptr != promoted.member_ids.ptr);
+        try std.testing.expect(!scan.directory_reused and !promoted.directory_reused);
+        const reused = (try idx.loadNativeLeafScanViewFromHandle(&txn, 11, handle)).?;
+        defer reused.lease.release();
+        try std.testing.expect(reused.directory_reused);
+        try std.testing.expectEqual(promoted.member_ids.ptr, reused.member_ids.ptr);
         try std.testing.expectEqualSlices(u64, scan.member_ids, promoted.member_ids);
         try std.testing.expectError(error.InvalidQuantizedDirectory, idx.loadNativeLeafScanViewFromHandle(&txn, 22, handle));
         var foreign = handle;
@@ -42214,7 +42222,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
         // Only the standalone fixture owns these files exclusively. For a
         // growing row chain, evict every retained immutable segment. Keep
         // the captured WAL and application caches intact in both profiles.
-        fn coldBase(idx: *HBCIndex, through: usize, chain: bool) !device_io.Device {
+        pub fn coldBase(idx: *HBCIndex, through: usize, chain: bool) !device_io.Device {
             if (comptime builtin.os.tag != .linux) return error.RequiresLinux;
             const gen = idx.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoGeneration;
             defer gen.release();

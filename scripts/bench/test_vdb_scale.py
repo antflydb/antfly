@@ -69,7 +69,7 @@ class ScaleTests(unittest.TestCase):
                     serve,
                     arrivals,
                     replacement,
-                    lambda: {"monotonic_ns": next(guest)},
+                    lambda: {"monotonic_ns": next(guest), "memory": 100, "peak": 120},
                     lambda: next(ticks),
                 )
 
@@ -114,6 +114,30 @@ class ScaleTests(unittest.TestCase):
             }
             for arm in ("shipping", "rotation", "timed_rotation")
         ]
+        for ref, arm in ((trials[0], "protected"), (trials[-1], "timed_protected")):
+            target = deepcopy(ref)
+            target.update(arm=arm, flags=arm_args(arm))
+            self.assertEqual(
+                target["flags"],
+                ref["flags"] + ["-e", "ANTFLY_EXPERIMENT_HOT_POSTING_MIB=256"],
+            )
+            pair = [deepcopy(ref), target]
+            with self.assertRaisesRegex(ValueError, "unmatched scan policies"):
+                scan_comparison(pair[::-1], "8:0")
+            check_slot = target["scan_waves"]["after"]["requests"][0]["scan"]
+            check_slot.update(
+                hbc_native_directory_reuses=2, hbc_native_leaf_scan_hits=3
+            )
+            groups = scan_comparison(pair, "8:0")["arms"][arm]
+            self.assertTrue(groups["after"]["observed_reuse"])
+            self.assertFalse(groups["before"]["observed_reuse"])
+            check_slot["hbc_native_directory_reuses"] = 4
+            with self.assertRaisesRegex(ValueError, "invalid scan"):
+                scan_comparison(pair, "8:0")
+            check_slot["hbc_native_directory_reuses"] = 1
+            pair[0]["scan_waves"]["before"]["requests"][0]["scan"] = check_slot
+            with self.assertRaisesRegex(ValueError, "unexpected protected control"):
+                scan_comparison(pair, "8:0")
         trial = trials[-1]
         probe = trial["scan_waves"]["overlap"]
         probe["probe_scan"]["hbc_timed_scan_yields"] = 2
@@ -189,6 +213,29 @@ class ScaleTests(unittest.TestCase):
         probe["probe_order"] = "7" * 64
         with self.assertRaisesRegex(ValueError, "unmatched"):
             scan_comparison(trials, "8:0")
+
+    def test_scan_memory_gauges_and_event_deltas(self):
+        from vdb_scale import scan_memory
+
+        first = {
+            "memory": 200,
+            "peak": 250,
+            "memory_stat": {"file": 150, "pgmajfault": 100},
+        }
+        last = {
+            "memory": 100,
+            "peak": 260,
+            "memory_stat": {
+                "file": 20,
+                "pgmajfault": 111,
+                "workingset_refault_file": 30,
+            },
+        }
+        memory = scan_memory(first, last)
+        self.assertEqual(memory["file"], {"start": 150, "end": 20})
+        self.assertEqual(memory["events"], {"pgmajfault": 11})
+        with self.assertRaisesRegex(ValueError, "memory counters reset"):
+            scan_memory(last, first)
 
     def test_restart_open_profiles_keep_only_current_stage_times(self):
         from vdb_scale import restart_profiles

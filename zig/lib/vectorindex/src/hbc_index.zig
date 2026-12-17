@@ -4337,6 +4337,7 @@ fn scoreNativeLeafScan(
     now: fn () u64,
     elapsed: fn (u64) u64,
 ) !void {
+    profile.native_directory_reuses += @intFromBool(scan.directory_reused);
     if (scan.row_snapshot) |rows| {
         profile.native_row_scans += 1;
         profile.native_row_resident_hits += @intFromBool(scan.lease.ctx != null);

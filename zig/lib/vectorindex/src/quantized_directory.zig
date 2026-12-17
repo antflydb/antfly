@@ -1931,6 +1931,19 @@ const HotLeaves = struct {
         mutex: std.atomic.Mutex = .unlocked,
         first: ?*Slot = null,
         last: ?*Slot = null,
+        // Replacing a never-reused image under pressure turns a broad scan
+        // into allocation and copy work on every leaf. Sample replacement
+        // attempts until a victim has actually paid for its promotion.
+        bypass: std.atomic.Value(u8) = .init(0),
+
+        const retry_stride = 32;
+
+        fn permitReplacement(self: *@This()) bool {
+            const remaining = self.bypass.load(.monotonic);
+            if (remaining == 0) return true;
+            _ = self.bypass.cmpxchgStrong(remaining, remaining - 1, .monotonic, .monotonic);
+            return false;
+        }
 
         fn lock(self: *@This()) void {
             while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
@@ -1952,6 +1965,8 @@ const HotLeaves = struct {
                 return false;
             };
             self.unlink(slot);
+            if (!slot.reused) self.bypass.store(retry_stride - 1, .monotonic);
+            slot.reused = false;
             var owned = slot.value;
             slot.phase.store(.seen, .release);
             self.mutex.unlock();
@@ -1969,6 +1984,7 @@ const HotLeaves = struct {
         value: Payload = undefined,
         counter: *Counter,
         borrowers: usize = 0,
+        reused: bool = false, // protected by the counter lock
         next: ?*Slot = null,
         prev: ?*Slot = null,
 
@@ -1988,6 +2004,7 @@ const HotLeaves = struct {
             if (self.phase.load(.acquire) != .ready) return false;
             if (self.borrowers == 0) budget.unlink(self);
             self.borrowers += 1;
+            self.reused = true;
             lease.* = self.makeLease();
             return true;
         }
@@ -2030,7 +2047,11 @@ const HotLeaves = struct {
             if (charge <= self.limit -| n) {
                 n = self.counter.bytes.cmpxchgWeak(n, n + charge, .monotonic, .monotonic) orelse return true;
             } else {
-                if (!allow_eviction or victims >= 8 or !self.counter.evict()) return false;
+                if (!allow_eviction or victims >= 8) return false;
+                // Always allow a free-space fill. Once started, one bounded
+                // replacement may need multiple small victims to complete.
+                if (victims == 0 and !self.counter.permitReplacement()) return false;
+                if (!self.counter.evict()) return false;
                 victims += 1;
                 n = self.counter.bytes.load(.monotonic);
             }
@@ -3284,6 +3305,9 @@ test "hot posting copies share a hard budget across generations and refuse corru
             try std.testing.expect(newer.ensureSlot(1, 0) != null);
             try std.testing.expect(!successor.hotSearchReady(0));
             try std.testing.expectEqual(newer.limit, used.bytes.load(.acquire));
+            try std.testing.expectEqual(HotLeaves.Counter.retry_stride - 1, used.bypass.load(.monotonic));
+            for (1..HotLeaves.Counter.retry_stride) |_| try std.testing.expect(!newer.reserve(std.heap.pageSize(), true));
+            try std.testing.expect(used.permitReplacement());
         }
         try std.testing.expectEqual(std.heap.pageSize(), used.bytes.load(.acquire));
         // A promoted row snapshot must compete for the same pages as a
