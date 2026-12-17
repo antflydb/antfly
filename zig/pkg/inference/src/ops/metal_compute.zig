@@ -2026,6 +2026,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// F32 device copies of `gatedDeltaStep`'s side weights, by the model
     /// value's immutable identity: a step reads them every token.
     gated_delta_step_weights: std.AutoHashMapUnmanaged(u64, MetalTensor) = .empty,
+    /// Device copies of host-side embedding tables gathered at device token
+    /// ids, by the model value's identity: without one, every pipelined
+    /// decode step uploads the whole table.
+    device_embedding_tables: std.AutoHashMapUnmanaged(u64, MetalTensor) = .empty,
     lighton_shared_core_weight_bytes: usize = 0,
     lighton_shared_core_weight_hits: usize = 0,
     lighton_shared_core_weight_misses: usize = 0,
@@ -6760,6 +6764,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var step_weight_it = self.gated_delta_step_weights.valueIterator();
         while (step_weight_it.next()) |weight| weight.deinit();
         self.gated_delta_step_weights.deinit(self.allocator);
+        var table_it = self.device_embedding_tables.valueIterator();
+        while (table_it.next()) |table| table.deinit();
+        self.device_embedding_tables.deinit(self.allocator);
         self.deinitWeightCaches();
         var unit_it = self.unit_rms_weight_device_cache.iterator();
         // These are actual per-receiver tensors (the direct graph L2 tail may
@@ -21423,6 +21430,32 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return !buf.mutable_state and (buf.weight_handle_name != null or buf.lazy_entry != null or buf.boundary_immutable_f32);
     }
 
+    /// A device copy of an immutable host-side model table, made once (up to
+    /// 2 GiB). Null for anything else, which keeps the per-call upload.
+    fn deviceEmbeddingTable(self: *MetalCompute, weight: CT, rows: i64, dim: usize) !?CT {
+        const source = toBuf(weight);
+        if (source.mutable_state or source.owned) return null;
+        const entry = source.lazy_entry orelse return null;
+        if (getenvBool("ANTFLY_METAL_DISABLE_DEVICE_EMBEDDING_TABLE")) return null;
+        const count = std.math.mul(usize, @intCast(rows), dim) catch return null;
+        if (count > (2 << 30) / @sizeOf(f32)) return null;
+        const identity = immutableModelValueIdentity(entry);
+        if (self.device_embedding_tables.getPtr(identity) == null) {
+            const raw = self.provider_impl.raw_decode_runtime orelse return null;
+            const cb = self.computeBackend();
+            const host = try cb.toFloat32(weight, self.allocator);
+            defer self.allocator.free(host);
+            if (getenvBool("ANTFLY_METAL_TRACE_DEVICE_EMBEDDING_TABLE")) std.log.info("device embedding table: miss identity={d} rows={d} dim={d} host={d} cached={d}", .{ identity, rows, dim, host.len, self.device_embedding_tables.count() });
+            if (host.len != count) return null;
+            var device = try MetalTensor.deviceAllocateFreshWithAllocator(self.allocator, @ptrCast(raw), count * @sizeOf(f32), .private, &.{ @intCast(rows), @intCast(dim) });
+            errdefer device.deinit();
+            try device.uploadBytes(std.mem.sliceAsBytes(host));
+            try self.device_embedding_tables.put(self.allocator, identity, device);
+        }
+        const cached = self.device_embedding_tables.getPtr(identity).?;
+        return try self.ctFromOwnedMetalTensor(try cached.retainedCopy());
+    }
+
     fn embeddingLookupTensorOp(ctx: *anyopaque, weight: CT, indices: CT, total: usize, dim: usize) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const source = toBuf(weight);
@@ -21447,6 +21480,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const shape = [_]i64{ rows, @intCast(dim) };
         const stored = source.logical_shape orelse return null;
         if (!std.mem.eql(i64, stored, &shape)) return null;
+        if (host_table) if (try self.deviceEmbeddingTable(weight, rows, dim)) |table| {
+            defer freeTemporaryWorkspaceCtOp(self, table);
+            const gathered = try primGatherOp(self, table, indices, 0, &shape);
+            defer freeTemporaryWorkspaceCtOp(self, gathered);
+            return try primReshapeOp(self, gathered, &.{ @intCast(total), @intCast(dim) });
+        };
         const gathered = try primGatherOp(self, weight, indices, 0, &shape);
         defer freeTemporaryWorkspaceCtOp(self, gathered);
         return try primReshapeOp(self, gathered, &.{ @intCast(total), @intCast(dim) });
