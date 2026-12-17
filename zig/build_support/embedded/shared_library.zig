@@ -39,6 +39,11 @@ pub fn nativeInferenceCompileMaxRss(host: std.Target, target: std.Target, profil
     if (profile.inference_optimize == .fast and !profile.sanitize_thread and
         Arm64GnuRelease.matches(host, target, profile.optimize, profile.strip))
         return @max(fallback, Arm64GnuRelease.inference);
+    // Apple Silicon to ARM64 Linux musl peaked at 14,183,366,656 bytes.
+    if (host.os.tag == .macos and host.cpu.arch == .aarch64 and
+        target.os.tag == .linux and target.cpu.arch == .aarch64 and target.abi == .musl and
+        profile.strip and profile.optimize == .fast and profile.inference_optimize == .fast and !profile.sanitize_thread)
+        return @max(fallback, 17 * 1024 * 1024 * 1024);
     // Native x86_64 unstripped Debug peaked at 15,781,371,904 bytes.
     if (!profile.strip and nativeLinuxX86Debug(host, target, profile.optimize)) return @max(fallback, 17 * 1024 * 1024 * 1024);
     if (host.os.tag != .linux or host.cpu.arch != .aarch64 or
@@ -51,6 +56,17 @@ pub fn nativeInferenceCompileMaxRss(host: std.Target, target: std.Target, profil
         else => return fallback,
     };
     return @max(fallback, measured_gib * 1024 * 1024 * 1024);
+}
+
+test "Apple Silicon static Linux inference archive reserves measured peak" {
+    const host = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos });
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl });
+    const gib = 1024 * 1024 * 1024;
+    const peak = 14_183_366_656;
+    const claim = nativeInferenceCompileMaxRss(host, target, .{ .optimize = .fast, .inference_optimize = .fast, .strip = true }, 12 * gib);
+    try std.testing.expect(claim >= peak + peak / 4);
+    try std.testing.expectEqual(20 * gib, nativeInferenceCompileMaxRss(host, target, .{ .optimize = .fast, .inference_optimize = .fast, .strip = true }, 20 * gib));
+    try std.testing.expectEqual(12 * gib, nativeInferenceCompileMaxRss(host, target, .{ .optimize = .fast, .inference_optimize = .debug, .strip = true }, 12 * gib));
 }
 
 test "native ARM64 GNU release archives use the same defaults for both products" {
