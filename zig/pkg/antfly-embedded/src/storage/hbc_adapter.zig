@@ -3153,10 +3153,34 @@ const ExperimentalPostingReadState = struct {
         // mapped rows can use the same bounded checksum hints as the base.
         const mapped = self.retained_segments[index].isMapped();
         const hot_limit = hotPostingLimit();
-        for (pending) |item| {
+        const worker = self.staging_build;
+        const started = if (worker != null) nowNs() else 0;
+        defer if (worker) |build| {
+            if (index + 1 == self.segments.len) {
+                build.reader_latest_ns +|= elapsedSince(started);
+                build.reader_latest_rows +|= pending.len;
+            } else {
+                build.reader_prior_ns +|= elapsedSince(started);
+                build.reader_prior_rows +|= pending.len;
+            }
+        };
+        const hint_edges = builtin.os.tag == .linux and mapped and worker != null and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DELTA_METADATA_PAGES");
+        for (pending, 0..) |item, pos| {
             // Opening an individual mapped directory may fault. A batch
             // can contain thousands of them even after selection finished.
             try self.checkStage();
+            // Borrow only pages required by consecutive singleton directories.
+            // Never skip the mapped reader's normal index and CRC validation.
+            var hint: vectorindex_quantized_directory.ReadHint = .{};
+            defer hint.release();
+            if (hint_edges and pos + 1 < pending.len) {
+                const pages = vectorindex_quantized_directory.adjacentMetadataPages(self.retained_segments[index].bytes(), item.bytes, pending[pos + 1].bytes, std.heap.pageSize());
+                if (pages.len != 0) {
+                    hint = vectorindex_quantized_directory.adviseMetadataPages(pages);
+                    worker.?.reader_hint_bytes +|= hint.bytes;
+                }
+            }
             var directory = try vectorindex_quantized_directory.VerifiedReader.init(self.alloc, item.bytes);
             errdefer directory.deinit();
             directory.mapped_checksum_reads = mapped;
@@ -6511,6 +6535,11 @@ const ExperimentalPostingCheckpointBuild = struct {
     // Nested wall times. A missing sample denotes a stage that did not finish.
     reader_open_ns: ?u64 = null,
     reader_blocks_ns: ?u64 = null,
+    reader_latest_ns: u64 = 0,
+    reader_prior_ns: u64 = 0,
+    reader_latest_rows: usize = 0,
+    reader_prior_rows: usize = 0,
+    reader_hint_bytes: usize = 0,
     reader_scan_ns: ?u64 = null,
     reader_debt_ns: ?u64 = null,
     reader_pause_ns: ?u64 = null,
@@ -6553,7 +6582,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.completed_ns = nowNs();
             const cpu_end = platform.time.threadCpuNs();
             const cpu_ns: ?u64 = if (cpu_start != null and cpu_end != null and cpu_end.? >= cpu_start.?) cpu_end.? - cpu_start.? else null;
-            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{} reader_open_ns={?} reader_blocks_ns={?} reader_scan_ns={?} reader_debt_ns={?} reader_pause_ns={?} reader_captured_costs={} reader_resolved_costs={} reader_inherited_scans={}", .{
+            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{} reader_open_ns={?} reader_blocks_ns={?} reader_scan_ns={?} reader_debt_ns={?} reader_pause_ns={?} reader_captured_costs={} reader_resolved_costs={} reader_inherited_scans={} reader_latest_ns={} reader_prior_ns={} reader_latest_rows={} reader_prior_rows={} reader_hint_bytes={}", .{
                 self.segment_generation,      self.covered_source_sequence,                @tagName(self.kind),
                 started_ns -| self.queued_ns, admitted_ns -| started_ns,                   self.completed_ns -| admitted_ns,
                 cpu_ns,                       self.readers_stage_ns,                       self.build_error == null,
@@ -6562,6 +6591,8 @@ const ExperimentalPostingCheckpointBuild = struct {
                 self.attempt,                 self.reader_open_ns,                         self.reader_blocks_ns,
                 self.reader_scan_ns,          self.reader_debt_ns,                         self.reader_pause_ns,
                 self.reader_captured_costs,   self.reader_resolved_costs,                  self.reader_inherited_scans,
+                self.reader_latest_ns,        self.reader_prior_ns,                        self.reader_latest_rows,
+                self.reader_prior_rows,       self.reader_hint_bytes,
             });
             self.completed.store(true, .release);
             if (self.resource_manager) |manager| manager.dense_checkpoint_ready.notify();
@@ -29770,6 +29801,21 @@ test "posting locality streams sorted logical keys and folds legacy scattered va
             if (id == 23) try std.testing.expectEqualStrings("new", entry.value) else try std.testing.expectEqualSlices(u8, &.{@intCast(id)}, entry.value);
         }
     }
+}
+
+test "checkpoint patch window coalesces only touched directory metadata pages" {
+    const span = vectorindex_quantized_directory.adjacentMetadataPages;
+    const p = 4096;
+    const file: [8 * p]u8 align(p) = undefined;
+    // Header and trailer in adjacent pages, in the same page, and with a hole.
+    try std.testing.expectEqual(p + 64, span(&file, file[0..p], file[p..], p).len);
+    try std.testing.expectEqual(0, span(&file, file[0..256], file[512..], p).len);
+    try std.testing.expectEqual(0, span(&file, file[0..p], file[2 * p ..], p).len);
+    try std.testing.expectEqual(0, span(&file, file[0..p], file[p - 64 ..], p).len);
+    try std.testing.expectEqual(0, span(&file, file[0..8], file[p..], p).len);
+    try std.testing.expectEqual(0, span(file[0..p], file[0..p], file[p..], p).len);
+    // Both records straddle page boundaries. Include all four pages.
+    try std.testing.expectEqual(3 * p + 32, span(&file, file[0 .. p + 8], file[3 * p - 32 ..], p).len);
 }
 
 test "immutable posting delta embeds exact centroid replacements" {

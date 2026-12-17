@@ -534,6 +534,37 @@ class CompareTests(unittest.TestCase):
                 total == 0,
             )
 
+    def test_metadata_pages_require_observed_work_and_physical_savings(self):
+        trials = {arm: fixture(arm) for arm in ("shipping", "metadata_pages")}
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+
+            def set_trial(arm, latest, hinted, reads):
+                log.write_text(
+                    "dense checkpoint worker kind=delta success=true "
+                    f"reader_blocks_ns=100000 reader_latest_rows={latest} "
+                    f"reader_latest_ns=20000 reader_prior_ns=60000 reader_prior_rows=10 reader_hint_bytes={hinted}\n"
+                )
+                trial = trials[arm][1]
+                trial["checkpoint_work"] = checkpoint_work(log)
+                trial["guest_reads_per_row"] = reads
+
+            def flags():
+                return compare(trials, policy="metadata_pages")["arms"][
+                    "metadata_pages"
+                ]["review"]
+
+            set_trial("shipping", 10, 0, 2)
+            set_trial("metadata_pages", 10, 0, 2)
+            self.assertIn("no_physical_read_saving", flags())
+            self.assertIn("checkpoint_policy_not_exercised", flags())
+            self.assertIn("no_reader_blocks_saving_per_directory", flags())
+            set_trial("metadata_pages", 20, 8192, 1)
+            self.assertNotIn("no_reader_blocks_saving_per_directory", flags())
+            self.assertNotIn("checkpoint_policy_not_exercised", flags())
+            set_trial("shipping", 10, 8192, 2)
+            self.assertIn("metadata_hints_in_control", flags())
+
     def test_apply_budget_needs_a_measured_yield(self):
         self.assertEqual(
             arm_args("apply"), ["-e", "ANTFLY_EXPERIMENT_DENSE_APPLY_BUDGET=1"]

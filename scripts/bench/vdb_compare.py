@@ -491,6 +491,8 @@ def checkpoint_work(path):
             "readers_stage",
             "reader_open",
             "reader_blocks",
+            "reader_latest",
+            "reader_prior",
             "reader_scan",
             "reader_debt",
             "reader_pause",
@@ -515,6 +517,9 @@ def checkpoint_work(path):
             "reader_captured_costs",
             "reader_resolved_costs",
             "reader_inherited_scans",
+            "reader_latest_rows",
+            "reader_prior_rows",
+            "reader_hint_bytes",
         ),
         "staging": ("deferred_patches",),
         "completion blockers": (
@@ -1854,6 +1859,46 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 triggered = sum(c[trigger] for c in costs.values() if c)
                 if not r.get("profile_scans"):
                     report["review"].append("scan_contention_unverified")
+                if "_ranking_proof" not in base or "_ranking_proof" not in r:
+                    report["review"].append("missing_ordered_comparison")
+            elif arm == "metadata_pages":
+                prefix = "worker.delta.true."
+                rates = []
+                triggered = 0
+                for trial in (control, m):
+                    stats = trial.get("checkpoint_work", {})
+                    count = stats.get("events", {}).get("worker.delta.true", 0)
+                    values = [
+                        stats.get("work", {}).get(prefix + field, {})
+                        for field in (
+                            "reader_latest_rows",
+                            "reader_prior_rows",
+                            "reader_hint_bytes",
+                        )
+                    ]
+                    duration = stats.get("stages_ms", {}).get(
+                        prefix + "reader_blocks", {}
+                    )
+                    if not count or any(
+                        v.get("samples") != count for v in (*values, duration)
+                    ):
+                        break
+                    latest, prior, hinted = (v["total"] for v in values)
+                    if latest + prior <= 0 or duration["total"] <= 0:
+                        break
+                    if trial is control and hinted:
+                        report["review"].append("metadata_hints_in_control")
+                    if trial is m:
+                        triggered = hinted
+                    rates.append(duration["total"] / (latest + prior))
+                if len(rates) != 2 or rates[1] >= rates[0]:
+                    report["review"].append("no_reader_blocks_saving_per_directory")
+                if (
+                    not 0
+                    < m.get("guest_reads_per_row", 0)
+                    < control.get("guest_reads_per_row", 0)
+                ):
+                    report["review"].append("no_physical_read_saving")
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
                     report["review"].append("missing_ordered_comparison")
             elif arm == "capture":

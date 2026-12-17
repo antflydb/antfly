@@ -52,6 +52,27 @@ const entry_header_size: usize = 32;
 // two serving costs here so routing can charge exactly the selected postings
 // without touching one large payload page per leaf.
 const index_entry_size: usize = 52;
+
+/// A one-posting directory authenticates the final index entry against
+/// its header. Only combine the current trailer and next header if their
+/// pages touch. Both slices must belong to the same pinned segment.
+pub fn adjacentMetadataPages(segment: []const u8, left: []const u8, right: []const u8, page: usize) []const u8 {
+    if (left.len < header_size + index_entry_size or right.len < header_size + index_entry_size) return &.{};
+    const base = @intFromPtr(segment.ptr);
+    const a = @intFromPtr(left.ptr);
+    const b = @intFromPtr(right.ptr);
+    if (a < base or b < a or b - a < left.len or b - base > segment.len or right.len > segment.len - (b - base)) return &.{};
+    const end = a + left.len;
+    if ((end - 1) / page + 1 < b / page) return &.{};
+    const start = std.mem.alignBackward(usize, end - index_entry_size, page);
+    const limit = b + header_size;
+    if (limit - start <= page) return &.{};
+    return segment[@max(start, base) - base .. limit - base];
+}
+
+pub fn adviseMetadataPages(pages: []const u8) ReadHint {
+    return @import("mapped_checksum_read.zig").advise(pages);
+}
 const entry_alignment: usize = 64;
 const entry_flag_member_ids: u32 = 1 << 0;
 const entry_flag_projection_plane: u32 = 1 << 1;
