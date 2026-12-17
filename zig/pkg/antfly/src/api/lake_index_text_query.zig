@@ -238,6 +238,36 @@ pub const Scope = struct {
 };
 // The WAL position is independent of the immutable archive generation.
 // Only a managed owner with verified queue coverage can attest to it.
+// A published WAL receipt is a lower bound, not a retained reader.
+// Rebind only a definitively rejected first acquisition. The new table
+// must still pass identity, authority and receipt coverage checks.
+fn mayAdvanceBeforeLease(req: types.SearchRequest, scoped: bool) bool {
+    if (req.remote_snapshot != null) return false;
+    const read = req.lake_read orelse return true;
+    return req.minimum_revision != null or
+        (!scoped and req.native_query_cut == null and req.search_after.len == 0 and req.search_before.len == 0 and read.visibility == .published and read.through != null);
+}
+
+test "external lake bounded WAL published receipt can advance only before lease acquisition" {
+    var req = types.SearchRequest{ .lake_read = .{
+        .visibility = .published,
+        .through = .{ .table_id = 10, .object_generation = 20, .wal_lsn = 30 },
+    } };
+    try std.testing.expect(mayAdvanceBeforeLease(req, false));
+    try std.testing.expect(!mayAdvanceBeforeLease(req, true));
+    req.search_after = &.{.null};
+    try std.testing.expect(!mayAdvanceBeforeLease(req, false));
+    req.search_after = &.{};
+    req.remote_snapshot = "retained";
+    try std.testing.expect(!mayAdvanceBeforeLease(req, false));
+    req.remote_snapshot = null;
+    req.lake_read.?.visibility = .accepted;
+    try std.testing.expect(!mayAdvanceBeforeLease(req, false));
+    req.lake_read.?.visibility = .published;
+    req.lake_read.?.through = null;
+    try std.testing.expect(!mayAdvanceBeforeLease(req, false));
+}
+
 fn compatiblePublication(a: A, table: local.common_topology_records.TableRecord, previous: anytype, next: @TypeOf(previous)) !bool {
     return std.meta.eql(next.namespace, previous.namespace) and
         (std.meta.eql(next.signature.desired, previous.signature.desired) or std.meta.eql(next.signature.desired, try local.metadata_lake_index_catalog.desiredFingerprint(a, table))) and
@@ -582,7 +612,7 @@ fn prepareBounded(backing: A, server: *server_api.ApiHttpServer, current_table: 
         while (true) {
             const reader = server.lake_reader_leases.acquireRetained(server.embedding_provider_runtime.io, authority, table.table_id, publication.generation, context, if (retained) |cut| cut.reader_token else null) catch |err| {
                 if (err != error.ExternalLakeSnapshotMismatch or advances >= 3 or retained != null or
-                    req.remote_snapshot != null or (req.lake_read != null and req.minimum_revision == null) or prepared.native_cut != null) return err;
+                    !mayAdvanceBeforeLease(req, scope != null) or prepared.native_cut != null) return err;
                 try context.ensureActive();
                 const updated = try server.refreshLakePublication(a, table, request);
                 const json = updated.lake_index_catalog_json;
