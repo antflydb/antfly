@@ -4253,3 +4253,31 @@ earlier cutoff for equal scheduled positions. It retains overall skips and
 errors. An unconfirmed write may have committed. Neither convergence nor
 recovery can be inferred from that prefix. Run another control only when
 the comparison changes or requires evidence the saved control lacks.
+
+### Comparing a PR to its actual base
+
+Use one pinned driver and seed for all revisions. Build the base and PR
+with identical compiler, target and optimization settings. Record the full
+commit of the clean checkout that supplied each binary. Run shipping on
+the base, then shipping and the experimental arm on the PR. After each
+driver exits, archive the final receipts separately. Keep these files
+local to the benchmark host.
+
+```sh
+python vdb_revisions.py capture "$base_run" "$base_archive" "$base_sha" "$base_binary" "$driver"
+python vdb_revisions.py capture "$pr_run" "$pr_archive" "$pr_sha" "$pr_binary" "$driver"
+python vdb_revisions.py compare "$base_archive" "$base_sha" "$pr_archive" "$pr_sha"
+```
+
+Repeat for each target branch. Compare both PR arms with the same
+archived base. This command requires distinct binaries and checks the
+remaining workload identity and initial serving rankings. Use the existing
+same-binary comparison to isolate the effect of the flags alone.
+
+Ratios divide the PR measurement by its base. Higher throughput and lower
+latency are better. The steady-state gate requires less than 5% regression
+in each of the active, replacement and reopened p95 samples. Report skips,
+errors, ordering, restart and recall independently. A missing or failed
+lifecycle cannot establish a win. An interrupted ingestion produces only
+a matched prefix diagnostic. The comparison does not prove that the
+declared commit produced the binary. Retain build provenance separately.
