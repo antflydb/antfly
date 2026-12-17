@@ -422,16 +422,8 @@ test "retained read client search cohort queues busy captures until release or c
     try std.testing.expect(queue.pending.first == null);
 }
 
-pub const Publisher = struct {
-    ptr: *anyopaque,
-    prepare: *const fn (*anyopaque, u64, [32]u8, u64, []const u64, []Issuance.Range, RoutingBudget) anyerror!?Issuance,
-    offer: *const fn (*anyopaque, u64, []const u8) void,
-};
-
 pub const Options = struct {
-    publisher: ?Publisher = null,
     capture_turn: ?*CaptureQueue.Turn = null,
-    issuance: ?Issuance = null,
     /// Only the storage coordinator enables replay alignment. A null
     /// history is valid, including on the first query after failover.
     replay_budget: ?RoutingBudget = null,
@@ -538,41 +530,6 @@ pub fn Cohort(comptime Pin: type) type {
         alloc: std.mem.Allocator,
         readers: []Reader(Pin),
         revision_domain: ?[16]u8 = null,
-        // Owned until release. Requires a route-validated metadata CAS
-        // before it can serve as evidence for any subsequent statement.
-        candidate: ?[]u8 = null,
-        pending: ?struct {
-            issuer: Issuance,
-            publisher: Publisher,
-            table: u64,
-            group: u64,
-            incarnation: [32]u8,
-            epoch: u64,
-        } = null,
-
-        /// Only a completed statement may sample. A lost placement RPC
-        /// can still own the remote loan until the owner processes close.
-        /// No execution, validation or reuse may follow this operation.
-        pub fn finish(self: *@This(), deadline: ?u64, cancellation: ?CancellationToken) void {
-            defer self.releasePins();
-            const work = self.pending orelse return;
-            const now = time.monotonicNs();
-            if ((deadline orelse std.math.maxInt(u64)) -| now < 100 * std.time.ns_per_ms) return;
-            const until = now +| 25 * std.time.ns_per_ms;
-            const probe = Options{
-                .metadata_group_id = work.group,
-                .metadata_incarnation = work.incarnation,
-                .table_id = work.table,
-                .topology_epoch = work.epoch,
-                .deadline_ns = until,
-                .cancellation = cancellation,
-                .replay_budget = .init(until),
-            };
-            const bytes = (work.issuer.capture(self.alloc, self.readers, probe) catch null) orelse return;
-            defer self.alloc.free(bytes);
-            work.publisher.offer(work.publisher.ptr, work.table, bytes);
-        }
-
         /// A partial accelerator cannot answer the statement. Wait only
         /// when every range has a candidate and some are still replaying.
         pub fn projectionPending(self: *const @This()) bool {
@@ -602,10 +559,6 @@ pub fn Cohort(comptime Pin: type) type {
         /// The response owns its rows after reduction. Detach the readers
         /// before transport backpressure, leaving deferred cleanup harmless.
         pub fn releasePins(self: *@This()) void {
-            if (self.pending) |work| self.alloc.free(work.issuer.ranges);
-            self.pending = null;
-            if (self.candidate) |bytes| self.alloc.free(bytes);
-            self.candidate = null;
             const readers = self.readers;
             self.readers = &.{};
             releaseReaders(Pin, readers);
@@ -735,36 +688,9 @@ pub fn acquireRouted(comptime Pin: type, alloc: std.mem.Allocator, participants:
         try opts.check();
         if (group == 0 or group != participant.group_id or (try seen.getOrPut(alloc, group)).found_existing) return error.CatalogGenerationChanged;
     }
-    // Sampling belongs to the metadata owner. Only a full, currently
-    // searchable cohort can replace the last available cut. The catalog
-    // validates the base again at apply, including any concurrent split.
-    const publisher = opts.publisher orelse return acquireChecked(Pin, alloc, participants, opts);
-    const incarnation = opts.metadata_incarnation orelse return acquireChecked(Pin, alloc, participants, opts);
-    const budget = opts.replay_budget orelse return acquireChecked(Pin, alloc, participants, opts);
-    if (groups.len < 2 or groups.len > 4096)
-        return acquireChecked(Pin, alloc, participants, opts);
-    const ranges = alloc.alloc(Issuance.Range, groups.len) catch return acquireChecked(Pin, alloc, participants, opts);
-    var transferred = false;
-    defer if (!transferred) alloc.free(ranges);
-    var issuer = (publisher.prepare(publisher.ptr, opts.metadata_group_id, incarnation, opts.table_id, groups, ranges, budget) catch null) orelse
-        return acquireChecked(Pin, alloc, participants, opts);
-    var result = try acquireChecked(Pin, alloc, participants, opts);
-    for (result.readers) |entry| {
-        const original = entry.fenced orelse return result;
-        if (entry.proof.read_revision != original.revision or entry.proof.identity_generation != original.identity or
-            entry.proof.projection_ready == false) return result;
-    }
-    issuer.ranges = ranges;
-    result.pending = .{
-        .issuer = issuer,
-        .publisher = publisher,
-        .table = opts.table_id,
-        .group = opts.metadata_group_id,
-        .incarnation = incarnation,
-        .epoch = opts.topology_epoch,
-    };
-    transferred = true;
-    return result;
+    // Ordinary reads never propose metadata or sample owner placement
+    // for later readers. Only storage can advance durable visibility.
+    return acquireChecked(Pin, alloc, participants, opts);
 }
 
 fn releaseFences(fences: []Fence, held: *usize) void {
@@ -872,8 +798,6 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
         if (proof.target_revision < floor) return error.StatementFloorPending;
         if (proof.read_revision < floor) needs_target = true;
     }
-    const candidate = if (opts.issuance) |issuer| try issuer.capture(alloc, readers, opts) else null;
-    errdefer if (candidate) |bytes| alloc.free(bytes);
     const below_floor = needs_target;
     if (opts.frontier) |frontier| {
         // A complete one-owner partition has no cross-group decision
@@ -896,7 +820,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     }
     if (needs_target) try alignAtFence(Pin, alloc, participants, readers, opts);
     try opts.check();
-    return .{ .alloc = alloc, .readers = readers, .revision_domain = domain, .candidate = candidate };
+    return .{ .alloc = alloc, .readers = readers, .revision_domain = domain };
 }
 
 /// The validated, overlapping fences establish one exact primary vector.
@@ -1421,36 +1345,12 @@ test "retained read client search cohort transfers an issued asymmetric frontier
     opts.metadata_incarnation = @as([32]u8, @splat('a'));
     opts.replay_budget = .init(null);
     const bytes = capture: {
-        var issuer = opts;
-        const Owner = struct {
-            queue: durable.Pending = .{},
-            ranges: []const Issuance.Range,
-            fixture: *Fixture,
-            fn prepare(raw: *anyopaque, _: u64, _: [32]u8, _: u64, _: []const u64, ranges: []Issuance.Range, _: RoutingBudget) !?Issuance {
-                const self: *@This() = @ptrCast(@alignCast(raw));
-                try std.testing.expectEqual(0, self.fixture.held);
-                @memcpy(ranges, self.ranges);
-                return .{ .generation = 3, .definition = @splat(1), .predecessor = null, .ranges = ranges };
-            }
-            fn offer(raw: *anyopaque, table: u64, data: []const u8) void {
-                const self: *@This() = @ptrCast(@alignCast(raw));
-                std.debug.assert(self.fixture.held == 0);
-                self.queue.offer(std.testing.allocator, table, data);
-            }
-        };
-        var owner = Owner{ .ranges = &route, .fixture = &state };
-        defer owner.queue.deinit(a);
-        var frontier = Frontier.init(a);
-        defer frontier.deinit();
-        issuer.frontier = &frontier;
-        issuer.publisher = .{ .ptr = &owner, .prepare = Owner.prepare, .offer = Owner.offer };
-        var cohort = try acquireRouted(Fixture.Pin, a, &parts, &ids, issuer);
-        try std.testing.expectEqual(0, owner.queue.count);
-        cohort.finish(null, null);
-        try std.testing.expectEqual(0, state.pinned);
-        cohort.deinit();
-        try std.testing.expectEqual(0, state.pinned);
-        break :capture owner.queue.take() orelse return error.MissingStatementFrontier;
+        // Construct a legacy record explicitly. Routed acquisition and
+        // reader teardown have no callback for writing such records.
+        const legacy = Issuance{ .generation = 3, .definition = @splat(1), .predecessor = null, .ranges = &route };
+        var cohort = try acquireRouted(Fixture.Pin, a, &parts, &ids, opts);
+        defer cohort.deinit();
+        break :capture (try legacy.capture(a, cohort.readers, opts)) orelse return error.MissingStatementFrontier;
     };
     defer a.free(bytes);
     try std.testing.expectEqual(0, state.pinned);
@@ -1461,8 +1361,7 @@ test "retained read client search cohort transfers an issued asymmetric frontier
         range.previous = .{ .domain = @splat(@intCast(range.group)), .revision = revision, .identity = revision + 1000 };
     for (0..5) |trial| {
         state = .{ .width = 3, .alignment = .recover };
-        var issuer = opts;
-        issuer.issuance = .{ .generation = 3, .definition = @splat(1), .predecessor = durable.digest(bytes), .ranges = &route };
+        const issuer = Issuance{ .generation = 3, .definition = @splat(1), .predecessor = durable.digest(bytes), .ranges = &route };
         const saved = route[2];
         defer route[2] = saved;
         owners[0].initial = cut[0] + @as(u64, @intFromBool(trial != 0));
@@ -1472,9 +1371,11 @@ test "retained read client search cohort transfers an issued asymmetric frontier
             3 => route[2].previous.?.identity += 1,
             else => {},
         }
-        var cohort = try acquireRouted(Fixture.Pin, a, &parts, &ids, issuer);
+        var cohort = try acquireRouted(Fixture.Pin, a, &parts, &ids, opts);
         defer cohort.deinit();
-        try std.testing.expectEqual(trial == 4, cohort.candidate != null);
+        const candidate = try issuer.capture(a, cohort.readers, opts);
+        defer if (candidate) |data| a.free(data);
+        try std.testing.expectEqual(trial == 4, candidate != null);
     }
     try std.testing.expectEqual(0, state.pinned);
 
@@ -1540,7 +1441,7 @@ test "retained read client search cohort cold recovery checks the exact vector a
     };
     for (&route, vector) |*range, row|
         range.previous = .{ .domain = row.domain, .revision = row.revision, .identity = row.identity };
-    opts.issuance = .{ .generation = 3, .definition = @splat(1), .predecessor = @splat(17), .ranges = &route };
+    const issuer = Issuance{ .generation = 3, .definition = @splat(1), .predecessor = @splat(17), .ranges = &route };
     for (0..8) |trial| {
         route[1].bounds = @splat(if (trial == 6) 99 else 4);
         // The request policy controls recovery. A cacheless routing
@@ -1563,10 +1464,12 @@ test "retained read client search cohort cold recovery checks the exact vector a
         try std.testing.expectEqual(@as(u64, 1232), cohort.readers[0].fenced.?.revision);
         try std.testing.expectEqual(@as(u64, 2232), cohort.readers[0].fenced.?.identity);
         try std.testing.expectEqual(@as(u64, 493), cohort.readers[1].fenced.?.revision);
+        const candidate = try issuer.capture(std.testing.allocator, cohort.readers, opts);
+        defer if (candidate) |data| std.testing.allocator.free(data);
         if (trial == 6) {
-            try std.testing.expect(cohort.candidate == null);
+            try std.testing.expect(candidate == null);
         } else {
-            var captured = try durable.decode(std.testing.allocator, cohort.candidate.?);
+            var captured = try durable.decode(std.testing.allocator, candidate.?);
             defer captured.deinit();
             try std.testing.expectEqual(@as(u64, 1232), captured.value.participants[0].revision);
             try std.testing.expectEqual(@as(u64, 2232), captured.value.participants[0].identity);
@@ -1582,7 +1485,6 @@ test "retained read client search cohort cold recovery checks the exact vector a
     }
     try std.testing.expectEqual(6, lookup.calls);
     state = .{ .alignment = .recover, .drop_placement = true };
-    opts.issuance = null;
     var aligned = try acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
     try std.testing.expectEqual(@as(u64, 1232), aligned.readers[0].proof.read_revision);
     try std.testing.expectEqual(@as(u64, 493), aligned.readers[1].proof.read_revision);
@@ -1746,4 +1648,43 @@ test "retained read client search cohort one owner needs no coordinator history 
     try std.testing.expectEqual(105, page.readers[0].proof.target_revision);
     try std.testing.expectEqual(1, state.admitted);
     try std.testing.expectEqual(0, frontier.observations.count());
+}
+
+test "retained read client search cohort selects complete logical history without witnesses" {
+    const timeline = @import("antfly_local_sources").storage_statement_read_fence.timeline;
+    const T = timeline.Time;
+    const a = T.tick(103);
+    const b = try a.next();
+    const c = try b.next();
+    const zero = T.tick(0);
+    // Clock rollback cannot admit a new fast write below a replicated close.
+    try std.testing.expectEqual(c, try timeline.earliest(10, zero, a, b));
+    try std.testing.expectEqual(b, try timeline.decision(2, &.{ b, a }));
+    try std.testing.expectError(error.IncompletePrepare, timeline.decision(2, &.{a}));
+    const dense = [_]timeline.Interval{.{ .since = a, .upper = try c.next() }};
+    const sparse = [_]timeline.Interval{ try timeline.Interval.point(a), try timeline.Interval.point(c) };
+    const primary = timeline.Component{
+        .lineage = @splat(1),
+        .closed = c,
+        .close_position = 10,
+        .applied_position = 11,
+        .unresolved_min = null,
+        .history = &dense,
+    };
+    var sources = [_]timeline.Component{ primary, primary, primary };
+    var scratch: [sources.len]usize = undefined;
+    sources[0].history = &sparse;
+    sources[1].unresolved_min = b;
+    try std.testing.expectEqual(@as(?T, a), try timeline.select(&sources, zero, &scratch));
+    sources[1].unresolved_min = null;
+    sources[2].closed = b;
+    try std.testing.expectEqual(@as(?T, null), try timeline.select(&sources, b, &scratch));
+    try std.testing.expectEqual(@as(?T, a), try timeline.select(&sources, zero, &scratch));
+    sources[2].closed = c;
+    try std.testing.expectEqual(@as(?T, c), try timeline.select(&sources, b, &scratch));
+    sources[1].applied_position = 9;
+    try std.testing.expectError(error.CloseNotApplied, timeline.select(&sources, zero, &scratch));
+    sources[1] = primary;
+    sources[0].lineage = @splat(2);
+    try std.testing.expectError(error.IncompatibleTimeline, timeline.select(&sources, zero, &scratch));
 }

@@ -3888,7 +3888,7 @@ pub const ProvisionedTableReadSource = struct {
             }
             participant.* = state.participant();
         }
-        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .capture_turn = prepared.capture_turn, .minimums = prepared.statement_minimums, .floor_domain = prepared.statement_floor_domain, .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .publisher = if (prepared.allow_recovery) self.catalog.statementPublisher() else null, .recovery = if (prepared.allow_recovery) self.catalog.statementRecovery() else null, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation });
+        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .capture_turn = prepared.capture_turn, .minimums = prepared.statement_minimums, .floor_domain = prepared.statement_floor_domain, .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .recovery = if (prepared.allow_recovery) self.catalog.statementRecovery() else null, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation });
     }
 
     fn acquireLocalRankedCohort(
@@ -6107,7 +6107,7 @@ pub const ProvisionedTableReadSource = struct {
                 // The encoded plan owns its metadata and projected columns.
                 // Finalized source bytes belong to merged hits, which live
                 // through delivery. No operator may revisit an owner here.
-                state.cohort.finish(state.request.execution_deadline_ns, state.request.cancellation);
+                state.cohort.releasePins();
                 try checkQueryDeadline(state.request.*);
             }
         };

@@ -71,11 +71,6 @@ pub const CatalogSource = struct {
         return prepare(owner.ptr, group, incarnation, table, ids, ranges, request_budget);
     }
 
-    pub fn statementPublisher(self: CatalogSource) ?@import("search_cohort.zig").Publisher {
-        const owner = decisionCatalog(self);
-        return .{ .ptr = owner.ptr, .prepare = owner.vtable.statement_sample orelse return null, .offer = owner.vtable.statement_offer orelse return null };
-    }
-
     pub fn statementRecovery(self: CatalogSource) ?@import("search_cohort.zig").Recovery {
         const owner = decisionCatalog(self);
         return .{ .ptr = owner.ptr, .lookup = owner.vtable.statement_frontier orelse return null };
@@ -144,8 +139,6 @@ pub const CatalogSource = struct {
         linearizable_routing_snapshot: ?*const fn (ptr: *anyopaque, deadline_ns: ?u64) anyerror!metadata_api.CatalogRoutingSnapshot = null,
         linearizable_table_routing_snapshot: ?*const fn (ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) anyerror!metadata_api.CatalogRoutingSnapshot = null,
         /// Fresh metadata barrier with a fixed-size result, independent of jobs.
-        statement_offer: ?*const fn (*anyopaque, u64, []const u8) void = null,
-        statement_sample: ?*const fn (*anyopaque, u64, [32]u8, u64, []const u64, []Issuance.Range, RoutingBudget) anyerror!?Issuance = null,
         statement_base: ?*const fn (*anyopaque, u64, [32]u8, u64, []const u64, []Issuance.Range, RoutingBudget) anyerror!?Issuance = null,
         statement_frontier: ?*const fn (*anyopaque, std.mem.Allocator, u64, u64, RoutingBudget) anyerror!?[]u8 = null,
         owner_readiness: ?*const fn (*anyopaque, metadata_api.OwnerReadinessRequest, RoutingBudget) anyerror!metadata_api.OwnerReadiness = null,
@@ -403,8 +396,6 @@ pub const CatalogSource = struct {
                 .owner_readiness = metadataHttpServiceOwnerReadiness,
                 .statement_frontier = readStatementFrontier(metadata_service.MetadataHttpService).lookup,
                 .statement_base = readStatementFrontier(metadata_service.MetadataHttpService).prepare,
-                .statement_sample = readStatementFrontier(metadata_service.MetadataHttpService).sample,
-                .statement_offer = readStatementFrontier(metadata_service.MetadataHttpService).offer,
                 .decision_admission = metadataHttpServiceDecisionAdmission,
                 .privacy_policy_binding = metadataHttpServicePrivacyPolicyBinding,
                 .free_routing_snapshot = metadataHttpServiceFreeRoutingSnapshot,
@@ -437,8 +428,6 @@ pub const CatalogSource = struct {
                 .owner_readiness = metadataServerOwnerReadiness,
                 .statement_frontier = readStatementFrontier(metadata_server.MetadataServer).lookup,
                 .statement_base = readStatementFrontier(metadata_server.MetadataServer).prepare,
-                .statement_sample = readStatementFrontier(metadata_server.MetadataServer).sample,
-                .statement_offer = readStatementFrontier(metadata_server.MetadataServer).offer,
                 .decision_admission = metadataServerDecisionAdmission,
                 .privacy_policy_binding = metadataServerPrivacyPolicyBinding,
                 .free_routing_snapshot = metadataServerFreeRoutingSnapshot,
@@ -609,9 +598,6 @@ test "retained read client search cohort uses the serving metadata group for bot
         try std.testing.expectError(error.CatalogGenerationChanged, recovery.lookup(recovery.ptr, std.testing.allocator, 8, 2, .{}));
         try std.testing.expectError(error.CatalogGenerationChanged, source.statementIssuance(8, @splat(1), 2, &.{}, &.{}, .{}));
         const expired = RoutingBudget{ .deadline_ns = 0 };
-        const publisher = source.statementPublisher() orelse return error.MissingStatementFrontier;
-        try std.testing.expect(try publisher.prepare(publisher.ptr, 8, @splat(1), 2, &.{}, &.{}, .{}) == null);
-        try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, publisher.prepare(publisher.ptr, 9, @splat(1), 2, &.{}, &.{}, expired));
         try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, recovery.lookup(recovery.ptr, std.testing.allocator, 9, 2, expired));
         try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, source.statementIssuance(9, @splat(1), 2, &.{}, &.{}, expired));
     }
@@ -3568,26 +3554,6 @@ fn metadataServiceLinearizableTableRoutingSnapshot(ptr: *anyopaque, table_name: 
 
 fn readStatementFrontier(comptime Service: type) type {
     return struct {
-        fn offer(ptr: *anyopaque, table: u64, bytes: []const u8) void {
-            const owner: *Service = @ptrCast(@alignCast(ptr));
-            const svc = if (Service == metadata_server.MetadataServer) owner.svc else owner;
-            svc.statement_pending.offer(svc.alloc, table, bytes);
-        }
-
-        fn sample(ptr: *anyopaque, group: u64, incarnation: [32]u8, table: u64, ids: []const u64, ranges: []CatalogSource.Issuance.Range, budget: RoutingBudget) !?CatalogSource.Issuance {
-            const owner: *Service = @ptrCast(@alignCast(ptr));
-            const svc = if (Service == metadata_server.MetadataServer) owner.svc else owner;
-            try budget.checkpoint();
-            if (svc.metadata_group_id != group or !svc.statement_pending.sample(table, @import("antfly_platform").time.monotonicNs())) return null;
-            const store = svc.projectedStore() orelse return null;
-            const protocol = try store.statementProtocol(group, budget);
-            if (!protocol.activated or !std.meta.eql(protocol.incarnation, @as(?[32]u8, incarnation))) return null;
-            // A redundant local projection read avoids a network barrier on
-            // the query path. Only replicated apply may certify this base.
-            const base = try store.statementBase(group, incarnation, table, ids, ranges, budget) orelse return null;
-            return CatalogSource.Issuance.fromBase(base);
-        }
-
         fn prepare(ptr: *anyopaque, group: u64, incarnation: [32]u8, table: u64, ids: []const u64, ranges: []CatalogSource.Issuance.Range, budget: RoutingBudget) !?CatalogSource.Issuance {
             const owner: *Service = @ptrCast(@alignCast(ptr));
             const svc = if (Service == metadata_server.MetadataServer) owner.svc else owner;
