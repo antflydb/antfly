@@ -102,6 +102,39 @@ of at most 512 KiB. A positive bit still requires a full key comparison.
 Compare `encode_ns` and total build time. Run `zig build lib-vectorindex-test`
 to verify identical encoded patches, including deliberate bit collisions.
 
+### Iterate from one million indexed vectors
+
+Build one cleanly stopped four-bit seed. Keep its stopped container,
+anonymous data volume, ID bitmap and seed manifest together. Use a fresh
+output directory for every invocation and the same Docker context throughout.
+
+```sh
+cd scripts/bench
+python vdb_scale.py --dataset "$DATA" --binary "$BIN" --output seed \
+  --arm shipping --rows 1000000 --seed-only
+python vdb_prefix.py "$DATA" 1250000 oracle.json
+for arm in shipping broad
+do
+  python vdb_scale.py --dataset "$DATA" --binary "$BIN" --output "trial-$arm" \
+    --arm "$arm" --snapshot seed --rows 1250000 --prefix-oracle oracle.json
+done
+python vdb_compare.py --device "$DEVICE" --policy broad trial-shipping trial-broad
+```
+
+Each trial mounts the seed read-only in a helper, copies it into a new
+volume and verifies its contents before starting the server. Allow room
+for a full copy, growth and the 18 GiB reserve. Verify the guest device
+independently. Copying warms filesystem pages, so this tests sustained
+ingestion under concurrent serving. Measure cold search separately.
+
+The serving table stays fixed at 65,536 rows. The replacement starts at
+1M rows. The driver skips the first two verified Parquet shards, checks
+IDs against the saved bitmap and inserts the next 250K while serving.
+Throughput and bytes per inserted row use 250K. Replay, recovery and
+exhaustive recall use the entire 1.25M prefix. Require the same seed digest
+across arms. A seed is a setup artifact and cannot qualify an arm.
+Promote promising policies to 2M before final 5M and OfficeQA qualification.
+
 ### Isolate the cost of HBC construction
 
 Run `zig build antfly-segmented-hbc-test` from `zig/` for a deterministic
@@ -154,6 +187,12 @@ Compare modes only within a storage configuration.
 * `segmented` builds four trees in order on disjoint, contiguous quarters.
   Each tree remains unchanged after its build. Each query requests 100 hits
   per tree serially, orders the union by distance and row ID and takes 100.
+  Set `ANTFLY_SEGMENT_QUOTA` from 25 to 100 to change the hit count per
+  tree in this mode. At 25, the merge receives 100 hits in total. That
+  matches the single-tree output count while internal search work can
+  still differ. Divide `reachable_hits` by `recall_total` for the maximum
+  ID recall possible under the quota, even with exact local searches.
+  A concentrated neighbor distribution can make that ceiling low.
 
 The test checks each tree's active count after construction and after
 reopen. `first_batch_ns` measures time to finish the first construction unit, whose

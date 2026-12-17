@@ -424,6 +424,8 @@ class ScaleTests(unittest.TestCase):
                 dataset=root,
                 arm="shipping",
                 rows=vdb_scale.N,
+                snapshot=None,
+                seed_only=False,
                 preload=65536,
                 batch=128,
             )

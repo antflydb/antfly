@@ -67,12 +67,14 @@ def observe(rec, origin, name, operation, timer=clock):
         rec.setdefault("observation_s", {})[name] = [begin, timer() - origin]
 
 
-def training(root, count):
+def training(root, count, *, offset=0):
     import numpy as np
     import pyarrow.parquet as pq
 
-    remaining = count
-    for part in range(10):
+    if offset % 500_000 or not 0 <= offset < count <= N:
+        raise ValueError("expected a whole-shard snapshot prefix")
+    remaining = count - offset
+    for part in range(offset // 500_000, 10):
         if not remaining:
             return
         path = root / f"shuffle_train-{part:02}-of-10.parquet"
@@ -564,13 +566,16 @@ def run(a):
     name = "af-scale-" + hashlib.sha256(str(root).encode()).hexdigest()[:12]
     binary = a.binary.resolve(strict=True)
     from vdb_scale_inputs import MANIFEST, digest, stage
+    from vdb_snapshot import create_seed, load_seed, restore_seed
 
+    seed = load_seed(a.snapshot, a.preload, digest(MANIFEST)) if a.snapshot else None
+    offset = seed["rows"] if seed else 0
     oracle = getattr(a, "prefix_oracle", None)
     if a.rows == N:
         if oracle:
             raise ValueError("full run uses published neighbors")
         stage(a.dataset)
-    elif oracle:
+    elif oracle or a.seed_only:
         stage(a.dataset, max(a.preload, a.rows))
     q = queries(a.dataset)
     if oracle:
@@ -591,10 +596,14 @@ def run(a):
         "batch": a.batch,
         "complete": False,
         "full": a.rows == N,
-        "input_manifest_sha256": digest(MANIFEST) if a.rows == N or oracle else None,
+        "input_manifest_sha256": digest(MANIFEST)
+        if a.rows == N or oracle or a.seed_only
+        else None,
         "oracle_sha256": digest(oracle) if oracle else None,
         "driver_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "acknowledged": 0,
+        "initial_rows": offset,
+        "seed_sha256": digest(a.snapshot / "seed.json") if seed else None,
     }
 
     def save():
@@ -782,7 +791,7 @@ def run(a):
 
     def record(rec, origin):
         nonlocal sample_cursor, target_before_batch
-        if rec["table"] == "replacement":
+        if rec["table"] == "replacement" and not a.seed_only:
             # The scheduler only appends finished results. Outstanding slots
             # can still finish out of order, so validate continuity at drain.
             if worker.done():
@@ -836,12 +845,13 @@ def run(a):
             print(json.dumps(rec), file=f)
 
     def load(table, count, start_time=None):
-        seen = bytearray(N)
-        rows = 0
+        prefix = offset if table == "replacement" else 0
+        seen = seed_ids if prefix else bytearray(N)
+        rows = prefix
         batch = {}
         started = clock() if start_time is None else start_time
         previous_ack = mark = started
-        for key, v in training(a.dataset, count):
+        for key, v in training(a.dataset, count, offset=prefix):
             if not 0 <= key < N or seen[key]:
                 raise ValueError("duplicate ID")
             seen[key] = 1
@@ -853,24 +863,27 @@ def run(a):
             result = call(table + "/batch", {"inserts": batch, "sync_level": "write"})
             if result.get("status") != "committed" or result.get("errors"):
                 raise RuntimeError("batch errors")
-            if table == "replacement":
+            if table == "replacement" and not a.seed_only:
                 ack = clock()
                 writes.append((ack - t) * 1000)
-                if count > 250000 and rows - len(batch) <= count - 250000 < rows:
+                if (
+                    count - prefix > 250000
+                    and rows - len(batch) <= count - 250000 < rows
+                ):
                     # Start at the last complete batch boundary before the tail.
                     tail_begin = previous_ack
                     tail_rows = count - rows + len(batch)
                 previous_ack = ack
-                if count > 250000 and rows == count:
+                if count - prefix > 250000 and rows == count:
                     receipt["tail_rows"] = tail_rows
                     receipt["tail_rows_per_s"] = tail_rows / (ack - tail_begin)
-                receipt["acknowledged"] = rows
+                receipt["acknowledged"] = rows - prefix
                 if rows == count:
                     receipt["ingestion_s"] = ack - started
-                    receipt["rows_per_s"] = count / receipt["ingestion_s"]
+                    receipt["rows_per_s"] = (count - prefix) / receipt["ingestion_s"]
                 if (
                     rows == count
-                    or rows == a.batch
+                    or rows - prefix == a.batch
                     or rows // 8192 > (rows - len(batch)) // 8192
                 ):
                     witnesses[rows] = (key, v)
@@ -899,7 +912,7 @@ def run(a):
                 print(
                     table,
                     rows,
-                    round(rows / (mark - started), 1),
+                    round((rows - prefix) / (mark - started), 1),
                     rec["dense"].get("total_indexed"),
                     rec["text"].get("total_indexed"),
                     flush=True,
@@ -907,6 +920,8 @@ def run(a):
                 save()
                 if min(rec["host_free"], rec["system"]["disk_free"]) < 18 * 2**30:
                     raise OSError("disk reserve")
+        if table == "replacement" and a.seed_only:
+            (root / "ids.bin").write_bytes(seen)
         return key, v
 
     port = available_loopback_port()
@@ -937,10 +952,12 @@ def run(a):
         "/data/db",
     )
     try:
+        if seed:
+            seed_ids = restore_seed(a.snapshot, seed, name, N)
         run_cmd("cp", str(binary), name + ":/antfly")
         start()
         wait(lambda: call("") is not None, 60)
-        for table in TABLES:
+        for table in () if seed else TABLES:
             call(
                 table,
                 {
@@ -975,11 +992,18 @@ def run(a):
                     "type": "embeddings",
                     "external": True,
                     "dimension": D,
+                    **({"quantization_bits": 4} if a.seed_only else {}),
                     "distance_metric": "cosine",
                 },
             )
             wait(lambda table=table: ready(table, 0), 120)
-        witness, _ = load("serve", a.preload)
+        if seed:
+            witness = seed["serve_witness"]
+            wait(lambda: ready("replacement", offset), 1800)
+            if not lexical("replacement", seed["last_id"]):
+                raise ValueError("snapshot lexical witness")
+        else:
+            witness, _ = load("serve", a.preload)
         wait(lambda: ready("serve", a.preload), 1800)
         if not lexical("serve", witness):
             raise ValueError("lexical preload")
@@ -987,6 +1011,18 @@ def run(a):
         receipt["ordered_sha256"] = hashlib.sha256(
             json.dumps(expected).encode()
         ).hexdigest()
+        if a.seed_only:
+            last, packed = load("replacement", a.rows)
+            wait(lambda: ready("replacement", a.rows), 7200)
+            if not lexical("replacement", last) or last not in search(
+                "replacement", packed
+            ):
+                raise ValueError("snapshot replacement witness")
+            stop()
+            create_seed(root, receipt, witness, last)
+            return
+        if seed and receipt["ordered_sha256"] != seed["ordered_sha256"]:
+            raise ValueError("snapshot ordered serving rankings changed")
         receipt["warm_before"] = warm()
         target_before_batch = status("replacement").get("dense_replay_target_sequence")
         receipt["baseline"] = sample()
@@ -1161,7 +1197,14 @@ def parse_args(argv=None):
     p.add_argument("--prefix-oracle", type=Path)
     p.add_argument("--batch", type=int, default=128)
     p.add_argument("--skip-effort-sweep", action="store_true")
+    snapshots = p.add_mutually_exclusive_group()
+    snapshots.add_argument("--seed-only", action="store_true")
+    snapshots.add_argument("--snapshot", type=Path)
     a = p.parse_args(argv)
+    if a.seed_only and (a.rows != 1_000_000 or a.arm != "shipping" or a.prefix_oracle):
+        p.error("build a shipping seed with --rows 1000000 and no oracle")
+    if a.snapshot and (a.rows != 1_250_000 or not a.prefix_oracle):
+        p.error("snapshot trials require --rows 1250000 and a prefix oracle")
     if not (100 <= a.rows <= N and 100 <= a.preload <= N and a.batch > 0):
         p.error("invalid size")
     return a
