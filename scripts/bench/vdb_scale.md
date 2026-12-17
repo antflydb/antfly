@@ -196,6 +196,14 @@ Linux and macOS. Async writeback can cross phase boundaries. These are
 byte counts across all threads, not device operations. Missing counters
 require a separate storage measurement before qualification.
 
+Test idle batching with `ANTFLY_EXPERIMENT_BATCH_ROW_REPACK=1` and
+`ANTFLY_EXPERIMENT_DEFER_AGE_REPACK=1`. Batching delays optional work
+during ingestion. An idle delta can consider up to 256 due leaves under
+the same 64 MiB limit, falling back to the 64-entry plan if the workspace
+is unavailable or readers are queued. The `planned` count in the idle
+probe is a sample capped at 64 before each request. Compare actual
+publication counts and residual debt to measure progress.
+
 For separate candidate-only experiments add one of the following settings.
 
 * `ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES=1` collects the minimum and
