@@ -236,6 +236,7 @@ pub const SplitAcknowledgement = struct {
 };
 
 pub const SplitControlObservation = struct {
+    range_missing: bool = false,
     state: ?SplitState = null,
     terminal: ?SplitTerminal = null,
     acknowledgement: ?SplitAcknowledgement = null,
@@ -314,6 +315,7 @@ pub fn encodeSplitControlAlloc(alloc: std.mem.Allocator, observation: anytype) !
     if (observation.state != null) flags |= 1;
     if (observation.terminal != null) flags |= 2;
     if (observation.acknowledgement != null) flags |= 4;
+    if (observation.range_missing) flags |= 8;
     try writer.byte(flags);
     try writer.int(u64, observation.delta_sequence);
     if (observation.state) |state| try writeSplitState(&writer, state);
@@ -325,8 +327,8 @@ pub fn encodeSplitControlAlloc(alloc: std.mem.Allocator, observation: anytype) !
 pub fn decodeSplitControlAlloc(alloc: std.mem.Allocator, encoded: []const u8) !SplitControlObservation {
     var reader = try Reader.init(encoded, .split_control);
     const flags = try reader.byte();
-    if (flags & ~@as(u8, 7) != 0) return error.InvalidProjectionWire;
-    var result = SplitControlObservation{ .delta_sequence = try reader.int(u64) };
+    if (flags & ~@as(u8, 15) != 0) return error.InvalidProjectionWire;
+    var result = SplitControlObservation{ .range_missing = flags & 8 != 0, .delta_sequence = try reader.int(u64) };
     errdefer result.deinit(alloc);
     if (flags & 1 != 0) result.state = try readSplitState(&reader, alloc);
     if (flags & 2 != 0) result.terminal = try readSplitTerminal(&reader, alloc);
@@ -687,6 +689,7 @@ test "projection wire round trips split control and handoff" {
         .original_range_end = @constCast("z"),
     };
     const observation = .{
+        .range_missing = false,
         .state = @as(?SplitState, state),
         .terminal = @as(?SplitTerminal, null),
         .acknowledgement = @as(?SplitAcknowledgement, .{

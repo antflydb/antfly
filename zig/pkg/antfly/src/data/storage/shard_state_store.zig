@@ -111,6 +111,7 @@ pub const SplitTransition = struct {
     new_shard_id: u64,
     split_key: []u8,
     allow_unprepared: bool = false,
+    initial_range: ?AppliedDataRange = null,
 };
 
 pub const MergeSourceTransition = struct {
@@ -235,7 +236,7 @@ pub fn currentRange(store: *docstore.DocStore, alloc: std.mem.Allocator, group_i
     return try currentRangeTxn(&txn, alloc, group_id);
 }
 
-fn hasCurrentRange(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !bool {
+pub fn hasCurrentRange(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !bool {
     const key = try groupRangeKeyAlloc(alloc, group_id);
     defer alloc.free(key);
     const raw = store.get(alloc, key) catch |err| switch (err) {
@@ -282,7 +283,7 @@ pub fn snapshotRequiresNativePrimary(txn: *docstore.DocStore.Txn, alloc: std.mem
     return try snapshotProtocolVersion(txn, alloc, group_id) >= data_raft_protocol.batch_native_snapshot_protocol_version;
 }
 
-fn dupeRangeAlloc(alloc: std.mem.Allocator, byte_range: AppliedDataRange) !AppliedDataRange {
+pub fn dupeRangeAlloc(alloc: std.mem.Allocator, byte_range: AppliedDataRange) !AppliedDataRange {
     const start = try alloc.dupe(u8, byte_range.start);
     errdefer if (start.len > 0) alloc.free(start);
     const end = try alloc.dupe(u8, byte_range.end);
@@ -3228,6 +3229,19 @@ pub fn appendOperationEffects(
                     if (state.phase == .prepare or state.phase == .splitting or state.phase == .finalizing)
                         return error.ConflictingSplitTransition;
                 }
+                // The native owner can predate the projection's first range
+                // record. Bootstrap once from its ordered descriptor, after
+                // rejecting stale attempts and before capturing the old end.
+                if (!range_initialized and split_state == null and split_terminal == null and
+                    byte_range.start.len == 0 and byte_range.end.len == 0)
+                {
+                    if (prepare.initial_range) |bounds| {
+                        const initial = try dupeRangeAlloc(alloc, bounds);
+                        range_state.freeRange(alloc, byte_range);
+                        byte_range = initial;
+                        try appendGroupRangeWrite(alloc, group_id, byte_range, writes, deletes);
+                    }
+                }
                 const shard_split_state: ?shard_mod.SplitState = if (split_state) |state| .{
                     .phase = state.phase,
                     .split_key = state.split_key,
@@ -4385,6 +4399,47 @@ test "shard state store persists ranges and document state" {
     const snapshot = try buildSnapshot(&store, std.testing.allocator, 17);
     defer std.testing.allocator.free(snapshot);
     try std.testing.expect(snapshot.len > 0);
+}
+
+test "shard state store split prepare initializes only undeclared source bounds" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/split-bounds", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var store = try docstore.DocStore.open(a, path.ptr, .{});
+    defer store.close();
+
+    const Apply = struct {
+        fn run(db: *docstore.DocStore, group: u64, operation: DataOperation) !void {
+            var writes = std.ArrayListUnmanaged(docstore.OwnedKVPair).empty;
+            defer freeOwnedWrites(a, &writes);
+            var deletes = std.ArrayListUnmanaged([]u8).empty;
+            defer {
+                for (deletes.items) |key| a.free(key);
+                deletes.deinit(a);
+            }
+            try appendOperationEffects(db, a, group, &.{operation}, &writes, &deletes);
+            try putOwnedBatch(db, a, writes.items, deletes.items);
+        }
+    };
+    try Apply.run(&store, 24, .{ .set_range = .{ .start = @constCast(""), .end = @constCast("") } });
+    for ([_]u64{ 23, 24 }) |group| {
+        try Apply.run(&store, group, .{ .prepare_split = .{
+            .transition_id = 41,
+            .attempt_epoch = 1,
+            .new_shard_id = 42,
+            .split_key = @constCast("doc:m"),
+            .initial_range = .{ .start = "doc:a", .end = "doc:z" },
+        } });
+        const bounds = try currentRange(&store, a, group);
+        defer range_state.freeRange(a, bounds);
+        const state = (try currentSplitState(&store, a, group)).?;
+        defer freeSplitState(a, state);
+        try std.testing.expectEqualStrings(if (group == 23) "doc:a" else "", bounds.start);
+        try std.testing.expectEqualStrings(if (group == 23) "doc:z" else "", bounds.end);
+        try std.testing.expectEqualStrings(bounds.end, state.original_range_end);
+    }
 }
 
 test "shard state store persists split lifecycle and ownership" {

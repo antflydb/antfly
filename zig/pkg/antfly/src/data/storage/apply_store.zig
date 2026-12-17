@@ -98,6 +98,7 @@ pub const RowProjectionOutcome = struct {
 };
 
 pub const SplitControlObservation = struct {
+    range_missing: bool = false,
     state: ?AppliedSplitState = null,
     terminal: ?shard_state_store.AppliedSplitTerminal = null,
     acknowledgement: ?shard_state_store.SplitAcknowledgement = null,
@@ -1768,7 +1769,7 @@ pub const ApplyStore = struct {
         try self.requireTransitionReadyLocked(shard, group_id);
         const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return .{};
 
-        var observation = SplitControlObservation{};
+        var observation = SplitControlObservation{ .range_missing = !try shard_state_store.hasCurrentRange(&group_store.store, alloc, group_id) };
         errdefer observation.deinit(alloc);
         observation.state = try shard_state_store.currentSplitState(&group_store.store, alloc, group_id);
         observation.terminal = try shard_state_store.currentSplitTerminal(&group_store.store, alloc, group_id);
@@ -2776,7 +2777,10 @@ pub const ApplyStore = struct {
                 alloc.free(range.start);
                 alloc.free(range.end);
             },
-            .prepare_split, .start_split, .finalize_split, .rollback_split => |transition| alloc.free(transition.split_key),
+            .prepare_split, .start_split, .finalize_split, .rollback_split => |transition| {
+                alloc.free(transition.split_key);
+                if (transition.initial_range) |range| range_state.freeRange(alloc, range);
+            },
             .merge_receiver_checkpoint => |checkpoint| checkpoint.deinit(alloc),
             .merge_page_fence => |payload| alloc.free(payload),
             .acknowledge_split, .merge_source_transition, .merge_copy_fence, .set_raft_batch_protocol, .require_source_pin_protocol, .require_raft_batch_protocol, .require_batch_protocol, .topology_guard, .topology_end, .flush_split_delta => {},
@@ -2821,21 +2825,7 @@ pub const ApplyStore = struct {
             entry_identities.deinit(alloc);
         }
         errdefer {
-            for (operations.items) |op| switch (op) {
-                .put => |put| {
-                    alloc.free(put.key);
-                    alloc.free(put.value);
-                },
-                .delete => |key_to_delete| alloc.free(key_to_delete),
-                .set_range => |range| {
-                    alloc.free(range.start);
-                    alloc.free(range.end);
-                },
-                .prepare_split, .start_split, .finalize_split, .rollback_split => |transition| alloc.free(transition.split_key),
-                .merge_receiver_checkpoint => |checkpoint| checkpoint.deinit(alloc),
-                .merge_page_fence => |payload| alloc.free(payload),
-                .acknowledge_split, .merge_source_transition, .merge_copy_fence, .set_raft_batch_protocol, .require_source_pin_protocol, .require_raft_batch_protocol, .require_batch_protocol, .topology_guard, .topology_end, .flush_split_delta => {},
-            };
+            for (operations.items) |op| freeDataOperation(alloc, op);
             operations.deinit(alloc);
         }
         for (decoded) |entry| {
@@ -3375,7 +3365,11 @@ pub const ApplyStore = struct {
             .prepare => {
                 const split_key = try alloc.dupe(u8, transition.split_key);
                 errdefer alloc.free(split_key);
+                const bounds = if (decoded.storage_owner_descriptor) |owner| owner.descriptor.initial_range else null;
+                const initial = if (bounds) |range| try shard_state_store.dupeRangeAlloc(alloc, .{ .start = range.start, .end = range.end }) else null;
+                errdefer if (initial) |range| range_state.freeRange(alloc, range);
                 try operations.append(alloc, .{ .prepare_split = .{
+                    .initial_range = initial,
                     .transition_id = transition.transition_id,
                     .attempt_epoch = transition.attempt_epoch,
                     .new_shard_id = transition.destination_group_id,
