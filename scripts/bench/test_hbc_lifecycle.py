@@ -73,6 +73,47 @@ def receipt(arms=("defaults", "rows")):
 
 
 class Lifecycle(unittest.TestCase):
+    def test_mixed_checkpoint_boundaries(self):
+        from hbc_lifecycle import mixed_checkpoint
+
+        lines = [
+            "checkpoint_fixture rows=4",
+            "checkpoint_cold reads=999",
+            "checkpoint_rows promotion_limit=4",
+        ]
+        for i in range(1, 5):
+            lines.extend(
+                [
+                    f"checkpoint_evicted through={i} pages=1 segment=0",
+                    f"checkpoint_cold through={i} reads=2 writes=3 read_bytes=4 write_bytes=5 wall_ns=6",
+                    f"checkpoint_reader through={i} blocks_ns=1 scan_ns=2 debt_ns=3",
+                    f"checkpoint_layout layout=rows through={i} wal=1 written=1 manifests=1",
+                    f"checkpoint_component layout=rows kind=quantized_directory through={i} entries=1",
+                ]
+            )
+        lines.extend(
+            [
+                "passage_restart_stage phase=dense_row_debt elapsed_ns=2 reads=3 bytes=4096",
+                "checkpoint_suffix arm=rows recall_hits=1 recall_total=2 reopen_ns=3",
+                "checkpoint_order queries=1 boundaries=5 sha256=" + "a" * 64,
+                "1 passed; 0 skipped; 0 failed; 0 leaked.",
+            ]
+        )
+        log = "\n".join(lines)
+        self.assertEqual(mixed_checkpoint(log)["device"]["reads"], 8)
+        self.assertEqual(mixed_checkpoint(log)["reopen_debt"]["reads"], 3)
+        self.assertEqual(mixed_checkpoint(log)["reader"]["debt_ns"], 12)
+        for before, after in (
+            ("pages=1", "pages=0"),
+            ("segment=0", "segment=1"),
+            ("entries=1", "entries=0"),
+            ("manifests=1", "manifests=0"),
+            ("through=1", "through=5"),
+            ("boundaries=5", "boundaries=4"),
+        ):
+            with self.assertRaises(ValueError):
+                mixed_checkpoint(log.replace(before, after, 1))
+
     def test_transition_checks_reopen_and_order(self):
         from hbc_lifecycle import compare_transition, row_transition
 
@@ -398,6 +439,29 @@ class Lifecycle(unittest.TestCase):
         b = deepcopy(a)
         for arm in ("defaults", "rows"):
             self.assertTrue(compare_revision(a, b, arm)["steady_ok"])
+        b["rows"]["device"]["drain"]["reads"] += 10
+        b["rows"]["device"]["ingest"]["reads"] -= 10
+        b["rows"]["age_wait_s"] += 0.25
+        b["rows"]["device_write_bytes_per_wal_byte"] += 1
+        costs = compare_revision(a, b, "rows")
+        self.assertEqual(costs["read_change"], 0)
+        self.assertEqual(costs["device_change"]["drain"]["reads"], 10)
+        self.assertEqual(costs["device_change"]["ingest"]["reads"], -10)
+        self.assertAlmostEqual(costs["consolidation_change_s"]["age_wait_s"], 0.25)
+        self.assertAlmostEqual(
+            costs["write_amplification_change"]["device_write_bytes_per_wal_byte"], 1
+        )
+        for layout in (a["defaults"], b["defaults"]):
+            layout["window_boundaries"] = [1, 2]
+            layout["paired_window_p95_ms"] = [100 / 1e6, 100 / 1e6]
+        b["defaults"]["paired_window_p95_ms"][0] = 105 / 1e6
+        self.assertFalse(compare_revision(a, b, "defaults")["steady_ok"])
+        b["defaults"]["paired_window_p95_ms"][0] = 104 / 1e6
+        self.assertTrue(compare_revision(a, b, "defaults")["steady_ok"])
+        b["defaults"]["paired_window_p95_ms"].pop()
+        with self.assertRaisesRegex(ValueError, "different revision paired windows"):
+            compare_revision(a, b, "defaults")
+        b["defaults"]["paired_window_p95_ms"].append(100 / 1e6)
         a["defaults"]["window_mean_ms"]["drained_warm"][0]["score"] = 0.25
         b["defaults"]["window_mean_ms"]["drained_warm"][0]["score"] = 0.50
         self.assertEqual(
