@@ -1261,7 +1261,12 @@ pub fn Replica(comptime voters: usize) type {
             if (history.epoch != input.plan.predecessor_epoch or history.application != config.application or
                 !std.meta.eql(history.anchor, input.cut) or !std.meta.eql(history.snapshot_base, config.snapshot_base))
                 return error.WrongPredecessorHistory;
-            const required = input.compacted_history or history.compacted_through != 0;
+            // A new root cannot replay private initial-FK activation without
+            // the retired bootstrap authority. Transfer its released image
+            // with the certified cut, then apply only the committed suffix.
+            const needs_published_image = input.plan.fk_reservation != null and
+                input.retained == null and input.retained_root == null;
+            const required = input.compacted_history or history.compacted_through != 0 or needs_published_image;
             if (input.compacted_history) {
                 const capability = try donor.compactedHistoryEntry(a, input.cut.index);
                 capability.deinit(a);

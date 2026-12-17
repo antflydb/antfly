@@ -270,10 +270,14 @@ pub const Binding = struct {
     pub fn applicationId(self: Binding) !u64 {
         const identity = @import("../replication/quepaxa_table_identity.zig");
         if (linked_storage and self.native_first) return error.StorageKernelOwnerUnavailable;
-        const domain = if (self.split_binding != null) "antfly-quepaxa-split-destination-v1" else if (self.restore_binding != null) "antfly-quepaxa-restore-table-v1" else if (self.fk_reservation != null) "antfly-quepaxa-initial-fk-table-v1" else if (self.native_first) "antfly-quepaxa-native-first-table-v1" else identity.routed_domain;
+        if (self.fk_reservation) |proof| {
+            if (self.native_first or self.restore_binding != null or self.split_binding != null) return error.InvalidTableBinding;
+            return identity.initialForeignKey(self.metadata_group, self.metadata_incarnation, self.table_id, self.table, proof);
+        }
+        const domain = if (self.split_binding != null) "antfly-quepaxa-split-destination-v1" else if (self.restore_binding != null) "antfly-quepaxa-restore-table-v1" else if (self.native_first) "antfly-quepaxa-native-first-table-v1" else identity.routed_domain;
         var hash = try identity.start(domain, self.metadata_group, self.metadata_incarnation, self.table_id);
         if (self.split_binding) |binding| {
-            if (self.native_first or self.fk_reservation != null or self.restore_binding != null) return error.InvalidTableBinding;
+            if (self.native_first or self.restore_binding != null) return error.InvalidTableBinding;
             try binding.validate();
             const numbers = [_]u64{ binding.reservation.transition_id, binding.reservation.attempt_epoch, binding.reservation.source_group_id, binding.destination_group };
             for (numbers) |value| {
@@ -283,23 +287,13 @@ pub const Binding = struct {
             }
         }
         if (self.restore_binding) |binding| {
-            if (self.native_first or self.fk_reservation != null or self.table_id != binding.target.table_id or
+            if (self.native_first or self.table_id != binding.target.table_id or
                 binding.target.shard_id == 0 or binding.target.range_id == 0 or std.mem.allEqual(u8, &binding.scope_digest, 0) or
                 std.mem.allEqual(u8, &binding.reservation.plan_id, 0) or
                 std.mem.allEqual(u8, &binding.reservation.plan_digest, 0)) return error.InvalidTableBinding;
             hash.update(&binding.scope_digest);
             hash.update(&binding.reservation.plan_id);
             hash.update(&binding.reservation.plan_digest);
-        }
-        if (self.fk_reservation) |proof| {
-            if (self.native_first or proof.child_table_id != self.table_id or proof.range_id == 0 or
-                std.mem.allEqual(u8, &proof.plan_id, 0) or std.mem.allEqual(u8, &proof.plan_digest, 0))
-                return error.InvalidTableBinding;
-            hash.update(&proof.plan_id);
-            hash.update(&proof.plan_digest);
-            var range: [8]u8 = undefined;
-            std.mem.writeInt(u64, &range, proof.range_id, .big);
-            hash.update(&range);
         }
         return identity.finish(&hash, self.table);
     }

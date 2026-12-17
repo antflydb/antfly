@@ -32855,7 +32855,7 @@ pub const DataServer = struct {
             if (Replica.openSuccessor(table_host, &host.router, staging, successor)) |opened| {
                 return @unionInit(@import("quepaxa_shards.zig").Host.MountedReplica, tag, opened);
             } else |err| switch (err) {
-                error.HandoffUnavailable, error.UnknownPeer, error.IncompleteHandoff => continue,
+                error.HandoffUnavailable, error.UnknownPeer, error.IncompleteHandoff, error.ApplicationSnapshotRecoveryRequired => continue,
                 error.DeadlineExceeded => break,
                 else => if (isRetryableControlPlaneTransportError(err)) continue else return err,
             }
@@ -32900,7 +32900,7 @@ pub const DataServer = struct {
             if (Replica.openSuccessor(table_host, &host.router, staging, successor)) |opened| {
                 return @unionInit(@import("quepaxa_shards.zig").Host.MountedReplica, tag, opened);
             } else |err| switch (err) {
-                error.HandoffUnavailable, error.UnknownPeer, error.IncompleteHandoff => continue,
+                error.HandoffUnavailable, error.UnknownPeer, error.IncompleteHandoff, error.ApplicationSnapshotRecoveryRequired => continue,
                 else => if (isRetryableControlPlaneTransportError(err)) continue else return err,
             }
         }
@@ -32947,10 +32947,10 @@ pub const DataServer = struct {
         const decoded = try successor.Plan.decode(tmp, plan_json);
         defer decoded.deinit();
         const plan = decoded.value;
-        const identity = @import("../replication/quepaxa_table_identity.zig");
         if (plan.group != group or plan.predecessor_epoch != command.predecessor_epoch or plan.table_id != table.table_id or
             plan.metadata_group != catalog.metadata_group_id or !std.meta.eql(plan.metadata_incarnation, catalog.metadata_incarnation) or
-            plan.application != try identity.routed(plan.metadata_group, plan.metadata_incarnation, table.table_id, table.name) or
+            plan.application != try plan.applicationFor(table.name) or
+            (plan.fk_reservation != null and plan.fk_reservation.?.range_id != range.range_id) or
             !std.meta.eql(command.plan_digest, try plan.digest())) return error.WrongReplicaPlacement;
         const active = try remote.readSystemCatalogAtIdentity(tmp, request, .{ .quepaxa_successor_ready_cut = .{
             .group = group,
@@ -33006,7 +33006,7 @@ pub const DataServer = struct {
             .root_incarnation = signer.root_incarnation,
             .root_public_key = signer.public_key,
         };
-        const predecessor_genesis: placement.Genesis = .{ .group_id = group, .table_id = plan.table_id, .members = plan.predecessor };
+        const predecessor_genesis = plan.assignment(plan.predecessor);
         var old_nodes: [Replica.voter_count]u64 = undefined;
         var new_nodes: [Replica.voter_count]u64 = undefined;
         var eligible_destinations: usize = 0;
@@ -33125,15 +33125,16 @@ pub const DataServer = struct {
                 .catalog = catalog,
                 .local_root = local_root,
                 .assignment = .{
-                    .genesis = .{ .group_id = group, .table_id = plan.table_id, .members = plan.successor },
+                    .genesis = plan.assignment(plan.successor),
                     .intent = .{
-                        .record = .{ .group_id = group, .local_node_id = local_root.node_id, .replica_id = @intCast(ordinal), .metadata_version = 1, .bootstrap_mode = .quepaxa_genesis },
+                        .record = .{ .group_id = group, .local_node_id = local_root.node_id, .replica_id = @intCast(ordinal), .metadata_version = 2, .bootstrap_mode = .quepaxa_genesis },
                         .store_id = local_root.store_id,
                         .peer_node_ids = &new_nodes,
                     },
+                    .successor = .{ .plan = plan, .ready = ready },
                 },
             },
-            .binding = .{ .table = command.table, .table_id = plan.table_id, .metadata_group = catalog.metadata_group_id, .metadata_incarnation = catalog.metadata_incarnation },
+            .binding = .{ .table = command.table, .table_id = plan.table_id, .metadata_group = catalog.metadata_group_id, .metadata_incarnation = catalog.metadata_incarnation, .fk_reservation = plan.fk_reservation },
             .executor = host.executor.executor(),
             .peer = peer,
             .apply = apply,

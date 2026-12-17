@@ -1303,6 +1303,8 @@ class ThreeByThreeBackupCluster:
         auth_enabled: bool | None = None,
         metadata_auth_enabled: bool = True,
         catalog_compact_after_entries: int | None = None,
+        repair_placements: bool = False,
+        default_shards_per_table: int = 3,
         data_voters: int = 3,
         document_artifacts=None,
     ):
@@ -1317,6 +1319,8 @@ class ThreeByThreeBackupCluster:
         self.data_node_ids = range(4, 4 + data_voters)
         self.metadata_auth_enabled = metadata_auth_enabled
         self.catalog_compact_after_entries = catalog_compact_after_entries
+        self.repair_placements = repair_placements
+        self.default_shards_per_table = default_shards_per_table
         self.document_artifacts = document_artifacts
         if auth_enabled is not None:
             self.auth_enabled = auth_enabled
@@ -1441,7 +1445,7 @@ class ThreeByThreeBackupCluster:
                 }
             },
             "replication_factor": 3,
-            "default_shards_per_table": 3,
+            "default_shards_per_table": self.default_shards_per_table,
             **shard_allocation,
         }
         if self.document_artifacts is not None:
@@ -1498,6 +1502,7 @@ class ThreeByThreeBackupCluster:
                         "mode": "recover" if recover else "provision",
                         "initial_placement": True,
                         "initial_placement_backend": self.data_backend,
+                        "repair_placements": self.repair_placements,
                         **(
                             {
                                 "compact_after_entries": self.catalog_compact_after_entries
@@ -1705,7 +1710,7 @@ class ThreeByThreeBackupCluster:
     def metadata_ready_path(self) -> str:
         return "/readyz" if self.backend == "quepaxa" else "/metadata/v1/status"
 
-    def _enroll_store_roots(self) -> None:
+    def _enroll_store_roots(self, node_ids: tuple[int, ...] | None = None) -> None:
         target = 0
         if self.backend == "raft":
             leader = self.metadata_stable_leader_id(timeout_s=30)
@@ -1718,7 +1723,7 @@ class ThreeByThreeBackupCluster:
             current = self.metadata_leader_id_once(request_timeout_s=min(1, remaining))
             return None if current is None else self.metadata_public_urls[current - 1]
 
-        for node_id in self.data_node_ids:
+        for node_id in self.data_node_ids if node_ids is None else node_ids:
             proof = subprocess.run(
                 [
                     self.cli_binary,

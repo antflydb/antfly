@@ -56271,11 +56271,25 @@ pub const ApplyStore = struct {
         return std.json.Stringify.valueAlloc(alloc, plan, .{});
     }
 
+    fn successorApplicationTxn(txn: *docstore.DocStore.Txn, metadata_group: u64, incarnation: [32]u8, genesis: initial_placement.Genesis, table: metadata.TableRecord, range: metadata.RangeRecord) !?u64 {
+        if (genesis.restore_reservation != null or genesis.split_reservation != null) return null;
+        const identity = @import("../../replication/quepaxa_table_identity.zig");
+        if (genesis.fk_reservation) |proof| {
+            if (range.table_id != proof.child_table_id or range.range_id != proof.range_id) return null;
+            var key: [192]u8 = undefined;
+            // Only the published application can move. Release clears this
+            // private reservation in the same transaction that creates the range.
+            if (try stagingGet(txn, try fk_generation_publication.initialGroupKey(&key, metadata_group, genesis.group_id)) != null) return null;
+            return try identity.initialForeignKey(metadata_group, incarnation, table.table_id, table.name, proof);
+        }
+        if (!initial_placement.eligible(table, range)) return null;
+        return try identity.routed(metadata_group, incarnation, table.table_id, table.name);
+    }
+
     fn quepaxaReplacementCandidateTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, group: u64, unreserved_only: bool, failures: []const successor_plan.StoreObservation, loads: ?*const std.AutoHashMapUnmanaged(u64, usize)) !?successor_plan.Plan {
         var key: [256]u8 = undefined;
         if (try stagingGet(txn, try nativeReturnCutoverKey(&key, metadata_group, group)) != null) return null;
         const genesis = (try loadQuePaxaPlacementGenesisTxn(a, txn, metadata_group, group)) orelse return null;
-        if (genesis.value.fk_reservation != null or genesis.value.restore_reservation != null) return null;
         const active = try self.latestQuePaxaSuccessorCutTxn(txn, metadata_group, group);
         const epoch = if (active) |cut| cut.predecessor_epoch + 1 else 1;
         if (epoch == std.math.maxInt(u64)) return null;
@@ -56290,19 +56304,19 @@ pub const ApplyStore = struct {
             return (try successor_plan.Plan.decode(a, raw)).value;
         }
 
-        if (!initial_placement.eligible(table, range) or !initial_placement.supportsHostedVoterCount(table.desired_replica_count) or
+        if (!initial_placement.supportsHostedVoterCount(table.desired_replica_count) or
             (try self.loadTableTransitionFenceTxn(txn, metadata_group, table.table_id)).active()) return null;
         const raw_incarnation = (try stagingGet(txn, try metadataIncarnationKeyForGroup(&key, metadata_group))) orelse return null;
         const incarnation = (try decodeMetadataIncarnationRecord(raw_incarnation)).incarnation;
-        const identity = @import("../../replication/quepaxa_table_identity.zig");
-        const application = try identity.routed(metadata_group, incarnation, table.table_id, table.name);
+        const application = (try successorApplicationTxn(txn, metadata_group, incarnation, genesis.value, table, range)) orelse return null;
         const current = if (active) |cut| assignment: {
             const raw = (try stagingGet(txn, try quepaxaSuccessorPlanKey(&key, metadata_group, group, cut.predecessor_epoch))) orelse
                 return error.InvalidSuccessorReadiness;
             const prior = (try successor_plan.Plan.decode(a, raw)).value;
             const serving: successor_plan.Serving = .{ .plan = prior, .ready = cut };
             try serving.validate();
-            if (prior.application != application or !std.meta.eql(prior.metadata_incarnation, incarnation)) return null;
+            if (prior.application != application or !std.meta.eql(prior.metadata_incarnation, incarnation) or
+                !std.meta.eql(prior.fk_reservation, genesis.value.fk_reservation)) return null;
             break :assignment serving.genesis();
         } else genesis.value;
         if (current.members.len != table.desired_replica_count) return null;
@@ -56441,6 +56455,7 @@ pub const ApplyStore = struct {
             .predecessor_epoch = epoch,
             .predecessor = current.members,
             .successor = next,
+            .fk_reservation = genesis.value.fk_reservation,
         };
         try plan.validate();
         if (try self.successorPlacementVersionsTxn(txn, metadata_group, plan, .reserve) == null) return null;
@@ -56636,6 +56651,7 @@ pub const ApplyStore = struct {
         if (try stagingGet(txn, try nativeReturnCutoverKey(&key, metadata_group, plan.group)) != null) return null;
         var genesis = (try loadQuePaxaPlacementGenesisTxn(self.alloc, txn, metadata_group, plan.group)) orelse return null;
         defer genesis.deinit();
+        if (!std.meta.eql(plan.fk_reservation, genesis.value.fk_reservation)) return null;
         const active = try self.latestQuePaxaSuccessorCutTxn(txn, metadata_group, plan.group);
         const prior = if (active) |cut| parsed: {
             if (plan.predecessor_epoch != cut.predecessor_epoch + 1) return null;
@@ -56666,10 +56682,10 @@ pub const ApplyStore = struct {
         if (range.table_id != plan.table_id) return null;
         const table_bytes = (try stagingGet(txn, try tableKeyForGroup(&key, metadata_group, plan.table_id))) orelse return null;
         const table = try decodeTableRecord(a, table_bytes);
-        if (!initial_placement.eligible(table, range) or table.desired_replica_count != plan.successor.len or
+        if (table.desired_replica_count != plan.successor.len or
             (try self.loadTableTransitionFenceTxn(txn, metadata_group, plan.table_id)).active()) return null;
-        const identity = @import("../../replication/quepaxa_table_identity.zig");
-        if ((identity.routed(metadata_group, plan.metadata_incarnation, table.table_id, table.name) catch return null) != plan.application) return null;
+        const application = (try successorApplicationTxn(txn, metadata_group, plan.metadata_incarnation, genesis.value, table, range)) orelse return null;
+        if (application != plan.application) return null;
 
         const prefix = try std.fmt.bufPrint(&key, "\x00\x00__metadata__:metadata_placement:{d}:{d}:", .{ metadata_group, plan.group });
         if (try txn.countPrefix(prefix) != plan.predecessor.len) return null;
@@ -56934,7 +56950,8 @@ pub const ApplyStore = struct {
         const result: QuePaxaServingSuccessor = .{ .ready = active, .parsed_plan = plan };
         const serving = result.serving();
         try serving.validate();
-        if (serving.plan.metadata_group != group or serving.plan.group != genesis.group_id or serving.plan.table_id != genesis.table_id)
+        if (serving.plan.metadata_group != group or serving.plan.group != genesis.group_id or serving.plan.table_id != genesis.table_id or
+            !std.meta.eql(serving.plan.fk_reservation, genesis.fk_reservation))
             return error.InvalidInitialPlacement;
         return result;
     }
