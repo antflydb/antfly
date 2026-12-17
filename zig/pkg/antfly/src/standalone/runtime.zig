@@ -8353,7 +8353,7 @@ pub fn runFromIterator(
         // tokenizer reservations while DataServer's ResourceManager is valid.
         // The earlier data_server.deinit defer performs final storage teardown.
         supervisor.enterShutdownStage(.provider_drain);
-        data_server.quiesceExternalProviderUsersWithDeadline(supervisor.deadline()) catch |err| {
+        data_server.quiesceProviderTracked(supervisor.deadline(), &supervisor) catch |err| {
             std.log.err("standalone provider shutdown barrier failed err={s}", .{@errorName(err)});
             @panic("standalone provider shutdown barrier failed");
         };
