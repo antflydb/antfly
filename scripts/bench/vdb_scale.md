@@ -2434,6 +2434,26 @@ publication, not durable commits. Check elapsed time through catch-up,
 checkpoint bytes per row, scheduled reads, and ranking changes. Smaller
 apply groups can change batching and the resulting ANN tree.
 
+### Interrupted replacement loads
+
+For a stopped trial with acknowledged batches and a complete scheduled-read
+log, use `python vdb_compare.py --partial-ingestion --device "$DEVICE" "$TRIAL"`.
+The command validates the observed prefix and never issues a qualification
+verdict. A client transport error leaves the batch's commit status unknown.
+New receipts time that request separately. Older receipts include the
+unconfirmed interval in residual driver time. The last guest I/O sample
+can precede the failure by minutes. Do not report it as whole-trial I/O.
+
+The capped shipping trial at e5f8158aa4 acknowledged 9,344 inserts, then
+timed out in a batch request. It skipped 97/890 scheduled arrivals and
+recorded no search errors. Of those skips, 24/263 occurred inside vector
+witness intervals and 73/627 outside. The last recorded dense count was
+1,002,304. The 189 s delta worker ended around second 93 relative to the
+guest baseline. A 120 s witness began around second 144. The write timeout
+followed that probe. The log contains no completed handoff for that worker.
+It does not establish where publication waited. The shutdown watchdog
+subsequently expired in provider drain. Treat this as a failed control.
+
 To isolate publication during a source mutation capture, run the same
 driver with `--arm capture` and compare with a matched shipping run using
 `python vdb_compare.py --policy capture --device "$DEVICE" "$OUT/shipping" "$OUT/capture"`.

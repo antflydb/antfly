@@ -1214,7 +1214,21 @@ def run(a):
             if len(batch) < a.batch and rows < count:
                 continue
             t = clock()
-            result = call(table + "/batch", {"inserts": batch, "sync_level": "write"})
+            try:
+                result = call(
+                    table + "/batch", {"inserts": batch, "sync_level": "write"}
+                )
+            except httpx.HTTPError as exc:
+                if table == "replacement" and not a.seed_only:
+                    # A transport timeout says nothing about commit. Record the
+                    # request interval without adding it to acknowledged writes.
+                    receipt["unconfirmed_batch"] = {
+                        "begin_s": t - started,
+                        "end_s": clock() - started,
+                        "rows": len(batch),
+                        "error": type(exc).__name__,
+                    }
+                raise
             if result.get("status") != "committed" or result.get("errors"):
                 raise RuntimeError("batch errors")
             if table == "replacement" and not a.seed_only:
