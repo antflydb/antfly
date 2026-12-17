@@ -1257,6 +1257,8 @@ class CompareTests(unittest.TestCase):
             "row_bounds",
             "row_overflow",
             "row_sort",
+            "row_nodes",
+            "row_inherit",
         ):
             parent = {
                 "row_cache": "row_edges",
@@ -1264,6 +1266,8 @@ class CompareTests(unittest.TestCase):
                 "row_bounds": "row_directory",
                 "row_overflow": "row_bounds",
                 "row_sort": "row_overflow",
+                "row_nodes": "row_sort",
+                "row_inherit": "row_nodes",
             }.get(policy, "row_pack")
             arms = ("shipping", parent, policy)
             trials = {a: fixture(a) for a in arms}
@@ -1306,6 +1310,8 @@ class CompareTests(unittest.TestCase):
                     "row_bounds",
                     "row_overflow",
                     "row_sort",
+                    "row_nodes",
+                    "row_inherit",
                 ):
                     self.assertIn("no_published_compact_hints", issues())
                     path.write_text(
@@ -1320,6 +1326,8 @@ class CompareTests(unittest.TestCase):
                     "row_bounds",
                     "row_overflow",
                     "row_sort",
+                    "row_nodes",
+                    "row_inherit",
                 ):
                     self.assertIn("no_published_directory_hints", issues())
                     path.write_text(
@@ -1327,6 +1335,44 @@ class CompareTests(unittest.TestCase):
                         + "\ndense posting checkpoint published kind=full edge_hint_bytes=4096 directory_hint_bytes=4096"
                     )
                     candidate["checkpoint_work"] = checkpoint_work(path)
+                if policy == "row_inherit":
+                    self.assertEqual(
+                        arm_args(policy),
+                        arm_args(parent)
+                        + ["-e", "ANTFLY_EXPERIMENT_INHERIT_DELTA_SCANS=1"],
+                    )
+                    self.assertIn("no_inherited_scans", issues())
+                    worker = "\ndense checkpoint worker kind=delta success=true reader_inherited_scans=2 reader_blocks_ns="
+                    path.write_text(path.read_text() + worker + "1000000\n")
+                    candidate["checkpoint_work"] = checkpoint_work(path)
+                    self.assertIn("no_reader_blocks_saving", issues())
+                    path.write_text(
+                        "dense checkpoint worker kind=delta success=true reader_inherited_scans=0 reader_blocks_ns=2000000\n"
+                    )
+                    trials[parent][1]["checkpoint_work"] = checkpoint_work(path)
+                if policy == "row_nodes":
+                    self.assertEqual(
+                        arm_args(policy),
+                        arm_args(parent)
+                        + ["-e", "ANTFLY_EXPERIMENT_CACHE_WAL_NODES=1"],
+                    )
+                    self.assertIn("no_extra_node_hits", issues())
+                    self.assertIn("no_node_lookup_saving", issues())
+                    prefix_cost = (
+                        "\ndense checkpoint patch costs node_hits=2 node_lookup_ns="
+                    )
+                    path.write_text(path.read_text() + prefix_cost + "1000000\n")
+                    candidate["checkpoint_work"] = checkpoint_work(path)
+                    self.assertIn("no_node_lookup_saving", issues())
+                    path.write_text(
+                        "dense checkpoint patch costs node_lookup_ns=2000000\n"
+                    )
+                    trials[parent][1]["checkpoint_work"] = checkpoint_work(path)
+                    self.assertIn("no_extra_node_hits", issues())
+                    path.write_text(
+                        "dense checkpoint patch costs node_hits=1 node_lookup_ns=2000000\n"
+                    )
+                    trials[parent][1]["checkpoint_work"] = checkpoint_work(path)
                 if policy in ("row_bounds", "row_overflow", "row_sort"):
                     self.assertIn(f"no_reopened_warm_gain_vs_{parent}", issues())
                     for phase in ("replacement_warm", "reopened_warm"):
@@ -1392,6 +1438,28 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(result["outside"]["arrivals"], 2)
             self.assertEqual(result["unbracketed"]["arrivals"], 6)
             self.assertEqual(sum(r["arrivals"] for r in result.values()), 11)
+            for i, rec in enumerate(records):
+                rec["observation_s"]["dense"] = [i - 0.1, i]
+                rec["dense"] = {
+                    "dense_posting_frontier": {
+                        "searchable": 9,
+                        "consolidated": 4 if i < 3 else 9,
+                    }
+                }
+            save()
+            timed = worker_windows(root, "x", samples)
+            self.assertEqual(
+                timed["building"]["frontier"]["searchable_ahead"]["skips"], 1
+            )
+            self.assertEqual(timed["building"]["frontier"]["transition"]["errors"], 1)
+            self.assertEqual(
+                timed["outside"]["frontier"]["stable_consolidated"]["arrivals"], 2
+            )
+            records[5]["observation_s"]["dense"] = [4.4, 4.6]
+            save()
+            gap = worker_windows(root, "x", samples)["outside"]["frontier"]
+            self.assertEqual(gap["unknown"]["arrivals"], 1)
+            self.assertEqual(gap["stable_consolidated"]["arrivals"], 1)
             records[2]["system"]["monotonic_ns"] = 90
             save()
             with self.assertRaisesRegex(ValueError, "invalid worker clock"):

@@ -864,7 +864,11 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     defer for (slots) |*slot| slot.close(alloc);
     var live_ok = true;
     var ingest_ns: [2]u64 = .{ 0, 0 };
-    const layouts: []const Layout = if (lifecycle) &.{ .defaults, .rows } else &.{ .full, .delta, .rows };
+    const cold_rows = platform.env.getenvBool("ANTFLY_BENCH_COLD_ROW_CHAIN");
+    if (cold_rows and (lifecycle or !native_base or measure_idle or platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE"))) return error.InvalidColdRowProfile;
+    // Retain an independent full publication for every boundary. A warm
+    // ordinary delta arm would add no reference coverage for this profile.
+    const layouts: []const Layout = if (lifecycle) &.{ .defaults, .rows } else if (cold_rows) &.{ .full, .rows } else &.{ .full, .delta, .rows };
     // In diagnostic mode only, advance the two live indexes in lockstep.
     // Each arm keeps its own worker distribution and cumulative accounting.
     var totals = [_]struct { bytes: u64 = 0, apply: u64 = 0, pooled: ServingProbe.Summary = .{} }{ .{}, .{} };
@@ -891,6 +895,8 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             // Isolate process-wide experimental options from the PR control,
             // including the second defaults arm in calibration runs.
             if (lifecycle and !row_arm) {
+                resources.dense_inherit_delta_scans = false;
+                resources.dense_cache_wal_nodes = false;
                 resources.dense_node_patch_budget = false;
                 resources.dense_patch_window = false;
                 resources.dense_scan_edges = false;
@@ -904,8 +910,8 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             resources.dense_stage_hot_rows = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_STAGE_HOT_ROWS");
             resources.dense_delta_metadata_ranges = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES");
             if (lifecycle and row_arm) {
-                std.debug.print("checkpoint_policy window={} nodes={} edges={} repack_cache={} directory_cache={} batch_repack={} defer_age={} packed_wal={} ingest_repack={}\n", .{
-                    resources.dense_patch_window,                              resources.dense_node_patch_budget,                              resources.dense_scan_edges, resources.dense_repack_cache, resources.dense_directory_cache, resources.dense_batch_row_repack, resources.dense_defer_age_repack,
+                std.debug.print("checkpoint_policy inherit_scans={} cached_nodes={} window={} nodes={} edges={} repack_cache={} directory_cache={} batch_repack={} defer_age={} packed_wal={} ingest_repack={}\n", .{
+                    resources.dense_inherit_delta_scans,                       resources.dense_cache_wal_nodes,                                resources.dense_patch_window, resources.dense_node_patch_budget, resources.dense_scan_edges, resources.dense_repack_cache, resources.dense_directory_cache, resources.dense_batch_row_repack, resources.dense_defer_age_repack,
                     platform.env.getenvBool("ANTFLY_EXPERIMENT_PACK_ROW_WAL"), platform.env.getenvBool("ANTFLY_EXPERIMENT_INGEST_ROW_REPACK"),
                 });
             }

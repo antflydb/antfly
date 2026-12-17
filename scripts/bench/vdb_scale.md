@@ -161,6 +161,93 @@ These profiles intentionally replay a newly evicted matrix. They do
 not measure the scheduled OfficeQA wave or establish that a particular
 operation evicted live data.
 
+### Reproduce cold incremental checkpoint chains
+
+The `row_nodes` scale policy adds `ANTFLY_EXPERIMENT_CACHE_WAL_NODES=1`
+to `row_sort`. The WAL encoder already resolves each previous packed node.
+For a node of at most 16 KiB from the immutable root, retain a private
+copy in that generation's reclaimable patch cache. Admission stops at
+16 MiB of existing patch allocations per generation and also respects
+the shared resource manager. An optional fill cannot initiate reclamation.
+A lease keeps the entry charged until the final reader releases it.
+Overlay values, tombstones and materialized WAL entries cannot populate
+the cache. Compaction still resolves the original base directly.
+
+The `row_inherit` policy adds `ANTFLY_EXPERIMENT_INHERIT_DELTA_SCANS=1`
+to `row_nodes`. Only an identical retained prefix can reuse validated scan
+directories. Run each policy against shipping and its immediate parent.
+Require additional node cache hits and lower node lookup time for
+`row_nodes`, and more inherited directories and lower reader block time
+for `row_inherit`. Both need fewer device reads through catch-up and
+validation, matching ordered results and the existing performance gates.
+Do not compare binaries that lack the counters on the parent.
+
+For the small Linux test, use the device setup in the following section.
+Start with no experimental variables and use a fresh directory per run.
+Run with node reuse and inheritance set to (0,0), (1,0) and (1,1).
+
+```sh
+ANTFLY_BENCH_COLD_ROW_CHAIN=1 ANTFLY_BENCH_ROW_BASE=1 \
+ANTFLY_BENCH_SYNTHETIC_ROWS=5120 ANTFLY_CHECKPOINT_PREFIX=4096 \
+ANTFLY_BENCH_SYNTHETIC_DIMS=768 ANTFLY_BENCH_DB_POLICY=1 \
+ANTFLY_BENCH_RESTART_PATH=fixture ANTFLY_BENCH_DENSE_IO_DEVICE="$device" \
+ANTFLY_EXPERIMENT_TRIM_ROW_WAL=1 ANTFLY_EXPERIMENT_PACK_ROW_WAL=1 \
+ANTFLY_EXPERIMENT_INGEST_ROW_REPACK=1 ANTFLY_EXPERIMENT_BATCH_ROW_REPACK=1 \
+ANTFLY_EXPERIMENT_DEFER_AGE_REPACK=1 ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES=1 \
+ANTFLY_EXPERIMENT_DIRECTORY_CACHE=1 ANTFLY_EXPERIMENT_REPACK_CACHE=1 \
+ANTFLY_EXPERIMENT_SCAN_EDGES=1 ANTFLY_EXPERIMENT_CACHE_WAL_NODES="$nodes" \
+ANTFLY_EXPERIMENT_INHERIT_DELTA_SCANS="$inherit" \
+"$fixture" --suite-filter "segmented HBC compares checkpoint layouts"
+```
+
+Before each publication the fixture syncs and verifies eviction of the
+base and every retained delta, leaving the captured WAL and application
+caches intact. Expect 1, 2, 3 and 4 evictions respectively. Each arm
+checks the ordered top 100 against a separate full rewrite at every
+boundary and again after reopening. Sum the four `checkpoint_cold`
+records for device I/O and elapsed time. Eviction and post-publication
+probes fall outside this interval. Application cache hits here cannot
+establish the effect of real memory pressure.
+
+Linux ARM64 ReleaseFast on four CPUs, 8 GiB and 300 read IOPS, using
+binary `f7837a607b2aeb1a3704638948c3a287fafa2417f64dbb23691a88f034dd2d62`
+before adding production telemetry and isolating the lifecycle control.
+The 64-dimensional variant used 16,384 rows with a 13,108-row prefix.
+
+| Dimensions and variant | Device reads | Read bytes | Publication time including build | Suffix apply |
+|---|---:|---:|---:|---:|
+| 64 control | 1,095 | 4,890,624 | 3.312 s | 106 ms |
+| 64 node reuse | 244 | 1,404,928 | 0.583 s | 108 ms |
+| 64 node and scan reuse | 124 | 913,408 | 0.071 s | 103 ms |
+| 768 control | 857 | 4,403,200 | 2.526 s | 99 ms |
+| 768 node reuse | 254 | 1,933,312 | 0.641 s | 101 ms |
+| 768 node and scan reuse | 209 | 1,748,992 | 0.524 s | 106 ms |
+
+Each 768-dimensional arm wrote 3,217,768 WAL bytes and 4,046,655
+segment bytes and recovered 497/800 exhaustive neighbors. The analogous
+64-dimensional counts were 1,808,399 and 1,929,498 bytes and 508/800.
+Short I/O bursts can consume throttle credits. The 768-dimensional
+combined arm lost about 6.6% apply throughput in this single observation.
+These are diagnostics, insufficient to enable either setting by default.
+
+A repeat with the final control isolation and counters used main binary
+`ffe1a4f70340e74684ac08797d946b225c15f3cdcb6c26f294d0b8d3d1f21c67`.
+With the control first at 768 dimensions, reads again fell from 857 to
+209 and elapsed time from 2.501 to 0.509 s. Both wrote 4,091,904
+device bytes. Apply took 119 versus 127 ms, a 6.1% throughput loss.
+Keep this regression open. Each arm timed only four batches of 256 rows.
+
+On that binary the separate nine-window lifecycle gate used the compact
+sort recipe below, both reuse flags enabled on the candidate, and patch
+windows and direct node fallback disabled. Both traffic profiles passed
+in both orders with the same ordered digest, 549/800 recovered hits and
+one full rewrite per arm. The largest post-drain regression was 3.21%.
+Continuous worker p95 fell from 1.51–1.52 ms to 1.11–1.12 ms.
+Intermittent worker p95 rose from 1.60–1.67 ms to 1.69–2.23 ms.
+The incremental layout still accumulated 18.01–18.24 s of policy waits
+over the nine drains. This comparison includes other optimizations
+relative to PR defaults. It cannot isolate the cost of either reuse flag.
+
 ### Isolate cold checkpoint reads
 
 Build just the checkpoint test with `zig build install-checkpoint-layout-bench`
@@ -2321,6 +2408,16 @@ benchmark container. They cannot identify which worker issued an operation.
 This sampled comparison can miss short builds and groups by scheduled
 arrival, even when a request finishes in another phase. The focused Zig
 fixture measures actual search overlap and fragmentation directly.
+
+Within each worker group, `frontier` subdivides scheduled searches on the
+serving table by the replacement's observed state. `searchable_ahead`
+requires the earlier searchable sequence to exceed even the later
+consolidated sequence. `stable_consolidated` requires both sequences to
+match and remain unchanged at both observations. Other changes are
+transitions. Missing or regressing cuts and arrivals outside the dense
+observation brackets remain unknown. These counts assume monotone
+frontiers during the same-process trial. They measure interference on
+the active table. The next probe measures the replacement directly.
 
 ### Replacement search after catch-up
 

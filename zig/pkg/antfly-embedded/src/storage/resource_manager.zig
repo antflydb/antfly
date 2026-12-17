@@ -1468,6 +1468,7 @@ pub const ResourceManager = struct {
     dense_ingest_row_repack: bool = false,
     dense_inherit_delta_scans: bool = false,
     dense_delta_metadata_ranges: bool = false,
+    dense_cache_wal_nodes: bool = false,
     dense_node_patch_budget: bool = false,
     dense_patch_window: bool = false,
     dense_scan_edges: bool = false,
@@ -1613,6 +1614,7 @@ pub const ResourceManager = struct {
             .dense_ingest_row_repack = dense_perf.enabled("ANTFLY_EXPERIMENT_INGEST_ROW_REPACK"),
             .dense_inherit_delta_scans = dense_perf.enabled("ANTFLY_EXPERIMENT_INHERIT_DELTA_SCANS"),
             .dense_delta_metadata_ranges = dense_perf.enabled("ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES"),
+            .dense_cache_wal_nodes = dense_perf.enabled("ANTFLY_EXPERIMENT_CACHE_WAL_NODES"),
             .dense_node_patch_budget = dense_perf.enabled("ANTFLY_EXPERIMENT_NODE_PATCH_BUDGET"),
             .dense_patch_window = dense_perf.enabled("ANTFLY_EXPERIMENT_PATCH_WINDOW"),
             .dense_scan_edges = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_EDGES"),
@@ -3709,7 +3711,9 @@ pub const ResourceManager = struct {
         self.pressure_change.advance();
     }
 
-    fn adjustUsageOnce(self: *ResourceManager, slice: Slice, current: *u64, next: u64) !void {
+    /// A speculative cache fill must not evict other users or invoke a
+    /// reclaim callback while its accounting lock is held.
+    pub fn adjustUsageOnce(self: *ResourceManager, slice: Slice, current: *u64, next: u64) !void {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
         try self.reconcileUsageLocked(slice, @intFromPtr(current), current.*, next, true);
