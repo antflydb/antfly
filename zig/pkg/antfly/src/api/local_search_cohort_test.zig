@@ -754,6 +754,22 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
         // range must remove it from statistics and scoring on a fresh cut.
         try left.updateRange(.{ .start = "", .end = "x" });
         try right.updateRange(.{ .start = "x", .end = "" });
+        if (!missing_projection) {
+            // The right owner still physically stores w at 02:00, below
+            // its new lower bound. Only y and z have timestamps in range.
+            // A range digest alone cannot qualify whole-store cells.
+            var narrowed = try Owner.acquire(&coordinator, alloc, hour_req, false);
+            defer narrowed.deinit();
+            var counts = query_api.QueryResponseMeta{};
+            defer counts.deinit(alloc);
+            var bins = try routes.executeRankedCohort(alloc, &ids, bounded.req, &narrowed, &counts);
+            defer bins.deinit();
+            try std.testing.expectEqual(2, bins.total_hits);
+            const hours = counts.aggregation_results[0].buckets;
+            try std.testing.expectEqual(2, hours.len);
+            try std.testing.expectEqualStrings("\"2026-12-01T01:00:00Z\"", hours[0].key_json);
+            try std.testing.expectEqualStrings("\"2026-12-01T03:00:00Z\"", hours[1].key_json);
+        }
         // A reader acquired before the split still sees both copies.
         try std.testing.expectError(error.CatalogGenerationChanged, routes.executeRankedCohort(alloc, &ids, shard, &overlap, &ambiguous));
         var split = try Owner.acquire(&coordinator, alloc, shard, false);
