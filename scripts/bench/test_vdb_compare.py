@@ -599,6 +599,44 @@ class CompareTests(unittest.TestCase):
         arm = compare(trials, policy="row_batch")["arms"]["row_batch"]
         self.assertIn("missing_ordered_comparison", arm["review"])
 
+    def test_capture_packing_needs_committed_folds_and_lower_physical_writes(self):
+        self.assertEqual(
+            arm_args("row_pack"),
+            arm_args("row_batch") + ["-e", "ANTFLY_EXPERIMENT_PACK_ROW_WAL=1"],
+        )
+        trials = {a: fixture(a) for a in ("shipping", "row_batch", "row_pack")}
+        for _, metrics in trials.values():
+            metrics["guest_write_bytes_per_row"] = 900
+            metrics["write_bytes_per_row_through_validation"] = 1200
+        candidate = trials["row_pack"][1]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            for folded in (0, 45):
+                path.write_text(
+                    "dense posting WAL omitted superseded rows sequence=12 "
+                    f"payload_bytes=3456 folded_runs={folded}\n"
+                )
+                candidate["checkpoint_work"] = checkpoint_work(path)
+                report = compare(trials, policy="row_pack")["arms"]["row_pack"]
+                self.assertIn("percent_vs_row_batch", report)
+                self.assertEqual(
+                    "checkpoint_policy_not_exercised" in report["review"], folded == 0
+                )
+                self.assertIn("no_write_saving_vs_shipping", report["review"])
+                self.assertIn("no_write_saving_vs_row_batch", report["review"])
+        candidate["guest_write_bytes_per_row"] = 800
+        report = compare(trials, policy="row_pack")["arms"]["row_pack"]
+        self.assertIn("no_write_saving_vs_shipping", report["review"])
+        candidate["write_bytes_per_row_through_validation"] = 1050
+        trials["row_batch"][0]["_ranking_proof"]["after"].reverse()
+        report = compare(trials, policy="row_pack")["arms"]["row_pack"]
+        self.assertIn("replacement_order_vs_row_batch", report["review"])
+        self.assertNotIn("no_write_saving_vs_shipping", report["review"])
+        self.assertNotIn("no_write_saving_vs_row_batch", report["review"])
+        del trials["row_batch"][0]["_ranking_proof"]
+        report = compare(trials, policy="row_pack")["arms"]["row_pack"]
+        self.assertIn("missing_ordered_comparison", report["review"])
+
     def test_row_wal_policy_requires_a_real_saving(self):
         self.assertEqual(
             arm_args("row_wal"),

@@ -4240,17 +4240,26 @@ const NativePostingRowDebtPlan = struct {
         }
 
         fn finish(self: *const @This(), plan: *NativePostingRowDebtPlan) void {
+            self.finishWithWal(plan, 0);
+        }
+
+        fn finishWithWal(self: *const @This(), plan: *NativePostingRowDebtPlan, captured_bytes: u64) void {
             const buffer = plan.workspace orelse return;
             // Leaf work is indivisible. Nine due leaves plus two tiny
             // fragments otherwise pay another full age window and publish
             // a second reader. Never round up the actual byte allowance.
-            if (plan.ingest or self.overflow or self.len == 0 or self.len > (plan.len + 7) / 8 or
+            if (plan.ingest or plan.len == 0 or self.overflow or self.len == 0 or
                 self.len > buffer.len - plan.len) return;
             var due_bytes: u64 = 0;
             var extra: u64 = 0;
             for (plan.selected()) |item| due_bytes +|= item.stats.physical_bytes;
             for (self.entries[0..self.len]) |item| extra +|= item.stats.physical_bytes;
-            if (extra > due_bytes / 8 or extra +| due_bytes > posting_rows.Policy.hard_bytes) return;
+            // Packing can leave one or two tiny younger fragments after
+            // an idle checkpoint. Bound the exception by the actual sealed
+            // WAL prefix, never the size of a concurrently growing tail.
+            const tiny = self.len <= 2 and extra <= @min(16 * 1024, captured_bytes / 8);
+            if (!tiny and (self.len > (plan.len + 7) / 8 or extra > due_bytes / 8)) return;
+            if (extra +| due_bytes > posting_rows.Policy.hard_bytes) return;
             for (self.entries[0..self.len]) |item| plan.consider(item, std.math.maxInt(u64));
         }
     };
@@ -4942,10 +4951,10 @@ const ExperimentalPostingReadGeneration = struct {
     }
 
     fn rowDebtPlan(self: *@This(), at_ns: u64, ingest: bool) NativePostingRowDebtPlan {
-        return self.planRows(at_ns, ingest, null);
+        return self.planRows(at_ns, ingest, null, 0);
     }
 
-    fn planRows(self: *@This(), at_ns: u64, ingest: bool, workspace: ?[]NativePostingRowDebt) NativePostingRowDebtPlan {
+    fn planRows(self: *@This(), at_ns: u64, ingest: bool, workspace: ?[]NativePostingRowDebt, captured_bytes: u64) NativePostingRowDebtPlan {
         var result = NativePostingRowDebtPlan{ .ingest = ingest, .workspace = workspace };
         var tail = NativePostingRowDebtPlan.IdleTail{};
         var current: ?*@This() = self;
@@ -4959,7 +4968,7 @@ const ExperimentalPostingReadGeneration = struct {
         }
         const planned = result.len;
         result.boundBytes();
-        if (result.len == planned) tail.finish(&result);
+        if (result.len == planned) tail.finishWithWal(&result, captured_bytes);
         return result;
     }
 
@@ -6182,7 +6191,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.projection_source,
             &writer,
             self.kind == .compact_deltas,
-            if (self.scan_only) null else .{ .generation = self.segment_generation, .ingest = self.ingest_repack, .idle = self.idle_repack },
+            if (self.scan_only) null else .{ .generation = self.segment_generation, .ingest = self.ingest_repack, .idle = self.idle_repack, .wal_bytes = self.flattened_wal_bytes },
         );
         self.delta_append_ns = elapsedSince(append_start);
         // Report completed scan work even when no rows can be published.
@@ -6610,6 +6619,7 @@ pub const HBCIndex = struct {
     lifecycle_test: if (builtin.is_test) struct {
         wal: u64 = 0,
         segments: u64 = 0,
+        folded: usize = 0,
         disk: ?platform.process_memory.DiskBytes = null,
     } else void = if (builtin.is_test) .{} else {},
     manual_checkpoint_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
@@ -12708,6 +12718,39 @@ pub const HBCIndex = struct {
         };
     }
 
+    // The captured row cache lives only until finish returns. Fold complete
+    // append runs once, after the final mutation, before building the WAL
+    // and its matching immutable overlay. Keep both original blobs on OOM.
+    fn packCapturedRow(self: *HBCIndex, snapshot: *const posting_rows.Snapshot, first: posting_rows.Allocation, budget: *usize, packed_runs: *usize) !void {
+        if (snapshot.runs.len < 2) return;
+        const values = &self.experimental_posting_captured_values;
+        const manifest_slot = values.getPtr(experimentalPostingValueKey(snapshot.identity.leaf, .quantized_checkpoint)) orelse return;
+        const manifest = manifest_slot.* orelse return;
+        if (!posting_rows.isManifest(manifest.bytes())) return;
+        const last = snapshot.runs[snapshot.runs.len - 1].chunk;
+        const frame_slot = values.getPtr(experimentalPostingValueKey(last.serial, .row_chunk)) orelse return;
+        const frame = frame_slot.* orelse return;
+        // A fallback write may have replaced the captured payload. Never
+        // supersede a different manifest or an already-published serial.
+        if (last.serial < first.serial or !std.mem.eql(u8, frame.bytes(), last.bytes)) return;
+        var packed_rows = try snapshot.packPrivateTail(first, budget) orelse return;
+        defer packed_rows.deinit();
+        const original = try snapshot.encode();
+        defer snapshot.alloc.free(original);
+        if (!std.mem.eql(u8, manifest.bytes(), original)) return;
+        const encoded = try packed_rows.encode();
+        defer packed_rows.alloc.free(encoded);
+        const chunk = packed_rows.runs[packed_rows.runs.len - 1].chunk;
+        const new_frame = try ExperimentalPostingValueBlob.createCopy(self.alloc, chunk.bytes);
+        errdefer new_frame.release();
+        const new_manifest = try ExperimentalPostingValueBlob.createCopy(self.alloc, encoded);
+        packed_runs.* += snapshot.runs.len - packed_rows.runs.len;
+        frame_slot.* = new_frame;
+        manifest_slot.* = new_manifest;
+        frame.release();
+        manifest.release();
+    }
+
     /// Must be called only after the authoritative HBC/source transaction has
     /// committed. It snapshots exactly the postings touched while capture was
     /// active into one committed derived-WAL batch.
@@ -12789,6 +12832,20 @@ pub const HBCIndex = struct {
         try commit_workspace.owned_patches.ensureTotalCapacity(self.alloc, touched_keys.len);
         self.observeApplyWorkspaceBytes();
 
+        var packed_runs: usize = 0;
+        if (self.first_captured_row) |first| if (self.resource_manager) |manager| {
+            if (manager.dense_trim_row_wal and manager.dense_pack_row_wal) {
+                var budget: usize = 8 * 1024 * 1024;
+                var rows = self.experimental_posting_captured_rows.valueIterator();
+                while (rows.next()) |row| {
+                    if (budget == 0 or self.postingMaintenanceStopping()) break;
+                    self.packCapturedRow(&row.*.snapshot, first, &budget, &packed_runs) catch |err| switch (err) {
+                        error.OutOfMemory => break,
+                        else => return err,
+                    };
+                }
+            }
+        };
         var skipped_row_payload: u64 = 0;
         var private_refs = if (self.first_captured_row != null and
             self.resource_manager != null and self.resource_manager.?.dense_trim_row_wal)
@@ -12926,8 +12983,9 @@ pub const HBCIndex = struct {
         if (source_commit and touched_keys.len != 0)
             self.row_checkpoint_schedule.last_commit.store(nowNs(), .release);
         if (trace_capture) publication_finished = nowNs();
+        if (builtin.is_test) self.lifecycle_test.folded += packed_runs;
         if (skipped_row_payload > 0) {
-            std.log.info("dense posting WAL omitted superseded rows sequence={} payload_bytes={}", .{ covered_source_sequence, skipped_row_payload });
+            std.log.info("dense posting WAL omitted superseded rows sequence={} payload_bytes={} folded_runs={}", .{ covered_source_sequence, skipped_row_payload, packed_runs });
         }
         const posting_store = &self.experimental_posting_write_store.?;
         const append_stats: PostingWalAppendStats = .{
@@ -13941,7 +13999,7 @@ pub const HBCIndex = struct {
         projection_source: ?vectorindex_hbc_runtime.NativeProjectionBuildSource,
         writer: anytype,
         compact_deltas: bool,
-        row_repack: ?struct { generation: u64, ingest: bool = false, idle: bool = false },
+        row_repack: ?struct { generation: u64, ingest: bool = false, idle: bool = false, wal_bytes: u64 = 0 },
     ) !ExperimentalPostingCheckpointBuildResult {
         var scan: PostingCheckpointScan = .{ .manager = foreground_manager, .pacing = pacing };
         const filter_anchors = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CHECKPOINT_ANCHOR_FILTER");
@@ -13984,7 +14042,7 @@ pub const HBCIndex = struct {
         else
             null;
         defer if (workspace) |buffer| alloc.free(buffer);
-        const row_plan = if (row_repack) |policy| generation.planRows(repack_at_ns, policy.ingest, workspace) else NativePostingRowDebtPlan{};
+        const row_plan = if (row_repack) |policy| generation.planRows(repack_at_ns, policy.ingest, workspace, if (foreground_manager != null and foreground_manager.?.dense_pack_row_wal) policy.wal_bytes else 0) else NativePostingRowDebtPlan{};
         // Bounded, oldest-first per-leaf work; no broad scan of every segment
         // and no global age that makes an unrelated new leaf immediately due.
         for (row_plan.selected()) |debt| {
@@ -36133,6 +36191,19 @@ test "native posting row debt is revision scoped oldest first and bounded" {
     young_pair.finish(&small);
     try std.testing.expectEqual(11, small.len);
 
+    var tiny = NativePostingRowDebtPlan{ .workspace = &small_buffer };
+    young_pair.finishWithWal(&tiny, 1024 * 1024);
+    try std.testing.expectEqual(0, tiny.len);
+    tiny.consider(early, 101);
+    young_pair.finishWithWal(&tiny, 4608 * 8 - 1);
+    try std.testing.expectEqual(1, tiny.len);
+    tiny.ingest = true;
+    young_pair.finishWithWal(&tiny, 4608 * 8);
+    try std.testing.expectEqual(1, tiny.len);
+    tiny.ingest = false;
+    young_pair.finishWithWal(&tiny, 4608 * 8);
+    try std.testing.expectEqual(3, tiny.len);
+
     const old = NativePostingRowDebt.observe(stats, null, 100);
     var later = stats;
     later.revision = 10;
@@ -36171,6 +36242,80 @@ test "native posting row debt is revision scoped oldest first and bounded" {
     for (plan.entries[0..plan.len]) |*entry| entry.stats.physical_bytes = 40 * 1024 * 1024;
     plan.boundBytes();
     try std.testing.expectEqual(@as(usize, 1), plan.len);
+}
+
+test "native posting row capture packs unpublished appends and reopens the WAL with packing disabled" {
+    var state: @import("test_allocator.zig").TestAllocator = .{};
+    defer state.deinit();
+    const alloc = state.allocator();
+    var runtime = std.Io.Threaded.init(alloc, .{});
+    defer runtime.deinit();
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(alloc);
+    manager.dense_posting_row_deltas = true;
+    manager.dense_trim_row_wal = true;
+    var tp: TestPath = .{};
+    const path = tp.init();
+    defer tp.cleanup();
+    const Fixture = struct {
+        fn vector(id: u64) [4]f32 {
+            return .{ @floatFromInt(id), 1, @floatFromInt(id % 7), @floatFromInt(id % 3) };
+        }
+        fn load(_: *anyopaque, a: Allocator, id: u64, _: []const u8) ![]f32 {
+            return a.dupe(f32, &vector(id));
+        }
+        fn ranking(idx: *HBCIndex) ![32]u64 {
+            var hits = try idx.searchWithRequest(.{ .query = &vector(80), .k = 32, .filter_prefix = "member" });
+            defer hits.deinit();
+            try std.testing.expectEqual(32, hits.getHits().len);
+            var ids: [32]u64 = undefined;
+            for (&ids, hits.getHits()) |*id, hit| id.* = hit.vector_id;
+            return ids;
+        }
+    };
+    var context: u8 = 0;
+    const config = HBCConfig{ .dims = 4, .leaf_size = 32, .branching_factor = 4, .metric = .cosine, .quantization_bits = 4, .use_random_ortho_trans = true, .search_width = 128, .max_cached_vectors = 0, .stable_posting_origin_max_mutations = std.math.maxInt(u32), .storage_backend = .lsm };
+    var expected: [32]u64 = undefined;
+    {
+        var idx = try HBCIndex.open(alloc, path, config);
+        defer idx.close();
+        idx.setIo(runtime.io());
+        idx.resource_manager = &manager;
+        idx.manual_checkpoint_test = true;
+        idx.setExternalVectorLoader(&context, Fixture.load);
+        idx.setExperimentalPostingAuthorityTransitionPermitted(true);
+        try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
+        manager.dense_pack_row_wal = false;
+        try idx.beginExperimentalPostingMutationCapture();
+        for (1..65) |id| try idx.batchInsertWithMetadataOptions(&.{.{ .vector_id = id, .vector = &Fixture.vector(id), .metadata = "member" }}, .{ .skip_vector_store = true });
+        try idx.persistExperimentalPostingSidecarAtAppliedSequence(64, .{});
+        const before = try Fixture.ranking(&idx);
+        var pin = idx.captureQuerySnapshot() orelse return error.NoGeneration;
+        defer pin.deinit();
+        manager.dense_pack_row_wal = true;
+        try idx.beginExperimentalPostingMutationCapture();
+        for (65..129) |id| try idx.batchInsertWithMetadataOptions(&.{.{ .vector_id = id, .vector = &Fixture.vector(id), .metadata = "member" }}, .{ .skip_vector_store = true });
+        try idx.persistExperimentalPostingSidecarAtAppliedSequence(128, .{});
+        try std.testing.expect(idx.lifecycle_test.folded > 0);
+        try std.testing.expect(idx.experimental_posting_write_store.?.wal_committed_bytes > 0);
+        expected = try Fixture.ranking(&idx);
+        try std.testing.expect(!std.mem.eql(u64, &before, &expected));
+        pin.activate();
+        defer pin.deactivate();
+        try std.testing.expectEqualDeep(before, try Fixture.ranking(pin.index));
+    }
+    manager.dense_pack_row_wal = false;
+    var reopened = try HBCIndex.open(alloc, path, config);
+    defer reopened.close();
+    reopened.setIo(runtime.io());
+    reopened.resource_manager = &manager;
+    reopened.setExternalVectorLoader(&context, Fixture.load);
+    try reopened.activateExperimentalPostingReads(128);
+    try std.testing.expectEqualDeep(expected, try Fixture.ranking(&reopened));
+    try reopened.beginExperimentalPostingMutationCapture();
+    try reopened.batchApplyOptions(&.{}, &.{expected[0]}, .{ .preserve_delete_rows = true, .skip_vector_store = true });
+    try reopened.persistExperimentalPostingSidecarAtAppliedSequence(129, .{});
+    try std.testing.expect(std.mem.indexOfScalar(u64, &try Fixture.ranking(&reopened), expected[0]) == null);
 }
 
 test "native posting row integration survives mutation checkpoint and reopen" {
@@ -41354,7 +41499,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
 
         pub fn endSuffix(idx: *HBCIndex, arm: []const u8, inserted: usize, ns: u64) !void {
             fixture.reportIo(arm, "ingest", idx.lifecycle_test.disk);
-            std.debug.print("checkpoint_rate arm={s} inserted={} apply_ns={}\n", .{ arm, inserted, ns });
+            std.debug.print("checkpoint_rate arm={s} inserted={} apply_ns={} folded_runs={}\n", .{ arm, inserted, ns, idx.lifecycle_test.folded });
             try fragmentation(idx, arm, "loaded");
         }
 

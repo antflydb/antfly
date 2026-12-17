@@ -597,6 +597,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         resources.dense_posting_row_deltas = false;
         resources.dense_trim_row_delta = false;
         resources.dense_trim_row_wal = false;
+        resources.dense_pack_row_wal = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_PACK_ROW_WAL");
         resources.dense_ingest_row_repack = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_INGEST_ROW_REPACK");
         slot.source = .{ .items = items, .first_id = 1, .visible = .init(0) };
         const source = &slot.source;
