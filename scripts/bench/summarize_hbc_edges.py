@@ -16,6 +16,7 @@
 import hashlib
 from pathlib import Path
 import re
+from random import Random
 from statistics import median
 import sys
 
@@ -39,7 +40,7 @@ def parse(path, flag):
 
     match(r"^quick_reopen_and_search_us=\d+ ordered_hash=e7906771abc533b0$")
     match(r"^oom_kill 0$")
-    raw = bool(lines and re.match(r"^\d+:\d+ .*riops=300 ", lines[0]))
+    raw = len(lines) >= 3 and bool(re.fullmatch(r"\d+ \d+", lines[1]))
     if raw:
         # Direct container receipts concatenate io.max, cpu.max, memory.max,
         # the driver output, memory.peak and memory.events, in that order.
@@ -52,7 +53,7 @@ def parse(path, flag):
         cpu = match(r"^quota=(\d+) period=(\d+)$")
         limit = int(match(rf"^memory_limit=(\d+) edges={flag}$")[1])
         peak = int(match(r"^peak_bytes=(\d+)$")[1])
-    if int(cpu[1]) != 4 * int(cpu[2]):
+    if not int(cpu[2]) or int(cpu[1]) != 4 * int(cpu[2]):
         raise ValueError(f"{path}: expected four CPUs")
     match(r"^\d+:\d+ .*riops=300 ")
     samples = int(match(r"^quick phase=published queries=(2048|16384) ")[1])
@@ -73,6 +74,7 @@ def parse(path, flag):
     if bool(hints) != bool(flag):
         raise ValueError(f"{path}: expected retention policy was not exercised")
     metrics = {
+        "before p95 us": field(r"^quick phase=before .*", "p95_us"),
         "rows/s": field(r"^quick_ingest .*", "rows_s"),
         "write p99 us": field(r"^quick phase=write_batch .*", "p99_us"),
         "write p95 us": field(r"^quick phase=write_batch .*", "p95_us"),
@@ -123,16 +125,80 @@ def within_budget(off, on):
     return off > 0 and on * 100 < off * 105
 
 
+def paired_order(text):
+    order = tuple(map(int, text.split()))
+    if (
+        len(order) != 40
+        or order[::2].count(1) != 10
+        or any({a, b} != {0, 1} for a, b in zip(order[::2], order[1::2]))
+    ):
+        raise ValueError("Expected 20 adjacent pairs, ten in each direction")
+    return order
+
+
+def paired_interval(values, order):
+    """Resample whole trials in pairs within each randomized order stratum."""
+    if len(values) != len(order) or any(v <= 0 for v in values):
+        raise ValueError("Invalid observations")
+    strata = [[], []]
+    for i in range(0, len(values), 2):
+        first = order[i]
+        strata[first].append((values[i + first], values[i + 1 - first]))
+    rng = Random(20261217)
+    ratios = []
+    for _ in range(10000):
+        pairs = [pair for group in strata for pair in rng.choices(group, k=len(group))]
+        off, on = zip(*pairs)
+        ratios.append(median(on) / median(off) - 1)
+    ratios.sort()
+    return ratios[249], ratios[9749]
+
+
+def validate_trial(text, flag):
+    lines = text.splitlines()
+    if lines.count("benchmark_exit=0") != 1 or any(
+        line.startswith(("quick_live ", "quick_edges ")) for line in lines
+    ):
+        raise ValueError("Incomplete or instrumented timing trial")
+    full = re.findall(
+        r"^info: dense posting checkpoint published .*kind=full .* edge_hint_bytes=(\d+) ",
+        text,
+        re.M,
+    )
+    if len(full) != 1 or bool(int(full[0])) != bool(flag):
+        raise ValueError("Wrong seed retention policy")
+
+
 def summarize(folder):
     checksums = {}
     for line in (folder / "SHA256SUMS").read_text().splitlines():
         digest, name = line.split(None, 1)
         checksums[name] = digest
+    order = ORDER
+    if "order" in checksums:
+        schedule = (folder / "order").read_bytes()
+        if hashlib.sha256(schedule).hexdigest() != checksums["order"]:
+            raise ValueError("Order checksum mismatch")
+        if tuple(map(int, schedule.split())) != ORDER:
+            order = paired_order(schedule.decode())
+    elif (folder / "order").exists():
+        raise ValueError("Missing order checksum")
+    paired = order != ORDER
+    if paired:
+        binary = folder / "binary.sha256"
+        if hashlib.sha256(binary.read_bytes()).hexdigest() != checksums.get(
+            binary.name
+        ):
+            raise ValueError("Binary identity checksum mismatch")
+        if not re.fullmatch(r"[a-f0-9]{64}  .+", binary.read_text().strip()):
+            raise ValueError("Malformed binary identity")
     policies = set()
-    for i, flag in enumerate(ORDER, 1):
+    for i, flag in enumerate(order, 1):
         path = folder / f"{i}-{flag}.log"
         if hashlib.sha256(path.read_bytes()).hexdigest() != checksums.get(path.name):
             raise ValueError(f"{path}: missing or invalid checksum")
+        if paired:
+            validate_trial(path.read_text(), flag)
         policy = re.findall(
             r"^quick_allocator process=(true|false)$", path.read_text(), re.M
         )
@@ -142,25 +208,48 @@ def summarize(folder):
     if len(policies) != 1:
         raise ValueError("mixed allocator policies")
     series = [
-        parse(folder / f"{i}-{flag}.log", flag) for i, flag in enumerate(ORDER, 1)
+        parse(folder / f"{i}-{flag}.log", flag) for i, flag in enumerate(order, 1)
     ]
     if len({(limit, size) for limit, size, _ in series}) != 1:
         raise ValueError("Mixed limits or unequal segment sizes")
     if any(row.keys() != series[0][2].keys() for _, _, row in series):
         raise ValueError("mixed instrumentation")
+    if paired and (
+        policies != {"true"}
+        or "ingest p95 us" in series[0][2]
+        or series[0][0] != 8 * 2**30
+        or "published CPU us/query" not in series[0][2]
+    ):
+        raise ValueError(
+            "Expected steady process-allocator trials with CPU metrics at 8 GiB"
+        )
     print("process allocator", policies.pop())
     print(folder, "limit bytes", series[0][0], "segment bytes", series[0][1])
     print("metric                     off         on     change")
     passed = True
     for key in series[0][2]:
         off, on = (
-            median(row[key] for (_, _, row), arm in zip(series, ORDER) if arm == flag)
+            median(row[key] for (_, _, row), arm in zip(series, order) if arm == flag)
             for flag in (0, 1)
         )
         delta = f"{(on / off - 1):+.1%}" if off else "n/a"
         print(f"{key:24} {off:9.2f} {on:9.2f} {delta:>9}")
         if key == "published p95 us":
             passed = within_budget(off, on)
+    if paired:
+        for metric in (
+            "before p95 us",
+            "fragmented p95 us",
+            "before CPU us/query",
+            "fragmented CPU us/query",
+            "published CPU us/query",
+            "published p95 us",
+            "rows/s",
+        ):
+            low, high = paired_interval([row[metric] for _, _, row in series], order)
+            print(f"{metric} paired 95% [{low:+.2%}, {high:+.2%}]")
+            if metric == "published p95 us":
+                passed = passed and high < 0.05
     print("published search p95 regression <5%", "PASS" if passed else "FAIL")
     return passed
 

@@ -529,6 +529,18 @@ pub fn main(init: std.process.Init) !void {
     defer alloc.free(times);
     const quality = if (std.c.getenv("ANTFLY_BENCH_HBC_LIFECYCLE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
     if (quality and !mixed) return error.ExpectedMixed;
+    // Isolate the initial full checkpoint from the measured delta. Change
+    // the manager only before attaching it or after joining the full job.
+    const normal_edges = resources.dense_scan_edges;
+    const seed_override = std.c.getenv("ANTFLY_BENCH_HBC_SEED_EDGES");
+    if (seed_override) |raw| {
+        if (quality or only_search) return error.ExpectedCheckpointComparison;
+        const value = std.mem.span(raw);
+        if (!std.mem.eql(u8, value, "0") and !std.mem.eql(u8, value, "1"))
+            return error.InvalidSeedEdges;
+        resources.dense_scan_edges = value[0] == '1';
+        std.debug.print("quick_edges seed={} delta={}\n", .{ resources.dense_scan_edges, normal_edges });
+    }
     var settled: Orders = undefined;
     var final: Order = undefined;
     {
@@ -542,6 +554,7 @@ pub fn main(init: std.process.Init) !void {
         try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
         try apply(&idx, items[0..prefix], prefix, null);
         try checkpoint(&idx, true, null, times);
+        if (seed_override != null) resources.dense_scan_edges = normal_edges;
         if (quality) {
             settled = try lifecycle(&idx, init.io, items, data, alloc);
         } else {
@@ -597,9 +610,12 @@ pub fn main(init: std.process.Init) !void {
             }
             if (mapped) try src.report("capture", incoming, now() - capture_start, loads, false);
             for (traces, 0..) |trace, i| trace.report(i);
+            if (track) meter.sample("inserted");
+            try memory(init.io, "inserted");
             final = try ranking(&idx);
             try src.probe(&idx, final, "fragmented");
             try steady(&idx, final, "fragmented", times[0..samples]);
+            if (track) meter.sample("fragmented");
             try memory(init.io, "fragmented");
             const consolidation = try src.sample();
             const prior_loads = src.loads.load(.monotonic);
@@ -608,6 +624,7 @@ pub fn main(init: std.process.Init) !void {
             if (mapped) try src.report("checkpoint", consolidation, now() - begin, prior_loads, false);
             try src.probe(&idx, final, "published");
             try steady(&idx, final, "published", times[0..samples]);
+            if (track) meter.sample("published");
             try memory(init.io, "published");
         }
     }
