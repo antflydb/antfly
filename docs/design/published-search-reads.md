@@ -62,6 +62,135 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
 
 ### December 17, owner execution and recovery
 
+- [x] Main `b4858c39b8` and release `9ad43ab17b` passed 29 cases
+  each in `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1`.
+  Two owners returned private afterimages for global winner selection.
+  Only projected fields and the scalar result reached the client.
+  Hosted and provisioned cases checked revocation before handoff,
+  response cleanup and exact aggregate totals with a paged result.
+- [x] Main `cb909bfba2` and release `ac1db14030` passed four
+  direct frontier tests and two selected compiled owner tests each.
+  `statementProtocol` returns activation, identity and checkpoint from
+  one read transaction. An empty application store requires an absent
+  checkpoint, install receipt and all registered projections. A populated
+  store without identity is unidentified. Retirement and replacement
+  preserve the decoder requirement at checkpoint 2. The initial test
+  checked for 2 before installing the replacement and correctly saw 1.
+  The regression now checks both positions.
+
+- [x] Main `3da10a5142` and release `cd43a91a06` each passed 52 tests
+  with zero skips or reported leaks in
+  `zig build antfly-storage-db-text-query-test -Dstrip=true -j1`.
+  The second numeric bucket exceeds the significant-term candidate
+  budget after the first finishes. A cancellation sweep then interrupts
+  successive checkpoints before a successful two-bucket reduction.
+- [x] The same command passed 53 tests per branch on `fb86400a24` and
+  `79634319f3`, with no skips or reported leaks. The additional sweep
+  injects allocation failures at successive points of numeric histogram,
+  simple and composite terms, numeric range and geohash grid reductions.
+  Each fixture has two parent buckets with nested terms. The release
+  parser now propagates memory exhaustion separately from malformed JSON.
+- [x] Both rebuilt servers passed 17 HTTP cases in 399 s on main
+  and 501 s on release, before the later metadata observation and select
+  changes. In `zig`, run `pytest -q -s e2e/antfly/test_hourly_statement.py
+  e2e/antfly/test_aggregations.py -k "hourly_statement or distributed_minimum_revisions"`
+  with `ANTFLY_BIN` set to the built server. Four readers, 16 shards,
+  120,000 rows and 20 write batches produced 14 and 11 reads respectively
+  with exact hourly bins and no mixed versions or 503s. The small samples
+  do not establish tail latency under sustained load.
+- [x] Debug runtime allocator comparison using the storage test
+  `published text query pins one document generation under continuous replay`
+  with `ANTFLY_BENCH_STATEMENT=1 ANTFLY_STATEMENT_WRITES_PER_SECOND=200
+  ANTFLY_STATEMENT_BUCKETS=1 ANTFLY_STATEMENT_RUNTIME_ALLOCATOR=1`.
+  Columns show locked baseline → native in QPS and p99 microseconds.
+  Each pair ran a fixed query count, so mixed runs completed different
+  numbers of writes. All native runs had zero mismatches and no leaks.
+  Recheck the main LSM read-only slowdown and large baseline variation
+  on an isolated host before drawing performance conclusions.
+
+  | Branch and store | Read QPS | Read p99 | Mixed QPS | Mixed p99 | Mixed mismatches |
+  |---|---:|---:|---:|---:|---:|
+  | Main LSM | 18028 → 16319 | 71 → 79 | 5690 → 8743 | 799 → 491 | 1143 → 0 |
+  | Main Lite | 16715 → 16395 | 92 → 84 | 3366 → 5619 | 538 → 343 | 885 → 0 |
+  | Release LSM | 6372 → 16347 | 266 → 79 | 2370 → 9385 | 1137 → 527 | 1534 → 0 |
+  | Release Lite | 6145 → 15742 | 213 → 83 | 2178 → 8257 | 1330 → 761 | 1429 → 0 |
+
+- [x] Colony `0a590b7cb` and `21f444a29` passed 48 Go tests
+  (294 including subtests) against disposable PostgreSQL 18 and 66
+  dashboard tests. Missing legacy scheduled deliveries reuse the
+  unattempted run. Slack eligibility is per grant.
+- [x] Cloud CLI `6719a86` passed both CLI and SDK suites. Its read-only
+  `antfly-cloud sources schedules --json` confirmed all three personal
+  jobs were paused after partial or failed runs. Automatic pause on
+  incomplete acquisition is consistent with the evidence. The API does
+  not attribute the pause. Scheduler logs showed 89 successful ticks
+  in 90 minutes. Recovery of missing deliveries does not apply to these
+  completed runs. The managed source returned a hit with unretained
+  consistency. Slack had an installation and no discoverable delegated
+  grant. No production state was changed.
+- [ ] Before enabling distributed issuance, prove decoder admission for
+  same-ID replacement, fresh learner and promotion after compaction.
+  An empty application store cannot attest the binary on a future session.
+- [x] Both branch-matched command-line clients passed complete, changed
+  and failed catalog traversal. Use `GREPAF_TEST_BINARY` with main's
+  `grepaf` and `ANTFLY_GREP_TEST_BINARY` with release's `antfly-grep`.
+  Using main's binary with the old fixture produced a 403 because the
+  fixture configured only the old token variable. Main also passed
+  `TestGrepafDistributedPublishedRead`.
+- [x] Colony `00a782f9c` passed both Go advisory checks and 223 dashboard
+  tests. Both API paths derive the reconnect action from the stored
+  binding. The UI preserves disconnect and blocks a direct reconnect
+  link when identity review is required.
+- [x] After integrating main `603c8a2671` and release `fcc509d49b`,
+  a server build found missing compiled storage methods that the 29
+  direct cohort tests did not cover. Main `43e91b4fb8` and release
+  `f7f370322f` passed both selected cases in
+  `zig build antfly-storage-owner-test -Dstrip=true -j1
+  "-Dstorage-owner-test-filter=selected owner readiness compiled"`.
+  A complete ordered two-range preflight survived arena teardown.
+  Partial and reversed routes, an absent head, an expired lookup and
+  incompatible query controls exercised the failure paths.
+- [x] Main `31034933de` and release `bb4dba76a7` passed 38 and 36
+  tests respectively in `zig build antfly-metadata-relational-topology-test
+  -Dstrip=true -j1`. A forced metadata projection failure must retain
+  current Raft diagnostics and discard a poisoned cached incarnation
+  before decoder admission.
+- [x] Both rebuilt servers passed the seven native Sources cases in
+  `python3 scripts/ci/check_source_native.py --no-build` with the
+  matching CLI, including migration, streaming, PDF, transcript and
+  restart coverage. These fixtures do not verify live provider grants.
+- [x] Main `4b9fc4f69c` and release `e176b23ac8` each passed the
+  29 ranked cases again with a 64 MiB workspace for scalar selection.
+  Hybrid tests used primary and vector-store embeddings, two owners,
+  pagination, a full-domain sum, forced budget failure and revocation.
+  The direct test initially failed on full-keyspace databases routed as
+  half-ranges. It passes after persisting the matching boundaries on
+  each owner and retains the route checks on every read.
+- [x] Main `2b50c4d9ae` and release `b7da5926e6` each passed all
+  three selected compiled storage tests. A registered node and enrolled
+  store applied two version-zero placement requests, advanced both
+  fences to one and stored a [105, 207] head. The test compares exact
+  bytes before and after closing and reopening the owner and checks
+  the predecessor digest used by the next CAS.
+- [ ] Repeat through actual Raft publication and coordinator process
+  replacement. Standalone apply tests only the compiled store boundary.
+- [x] Main `08da4bdb6f` and release `5b2d09e0c9` passed four cases
+  each in `zig build antfly-statement-frontier-test -Dstrip=true -j1`.
+  Metadata append rejects a forwarded publication, a mixed membership
+  and publication batch in either order, and conflicts with unapplied
+  entries inherited from an earlier term. Release now propagates the
+  proposal origin. Once the log entry applies the pending-entry guard
+  no longer covers it. The durable membership check below is separate.
+- [ ] Check decoder capability at the final Raft admission boundary for
+  new voters, learners and promotions, including unapplied frontier
+  commands and forwarded proposals. Check same-ID receiver replacement
+  separately. Preserve removals and joint exit without requiring a
+  response from a departing node. Keep activation gated until proven.
+- [x] Colony `1934b2d6a` passed 23 local connector tests with disposable
+  PostgreSQL. Nectar `5aa6df3` passed 42 hosted/private tests and type
+  checking. A conflict with the immutable Slack account binding blocks
+  reconnect for that account only. It does not decide search visibility.
+  The live test skipped for lack of delegated authorization.
 - [x] `ea98a2f908` / `bc79a0214a` check activity before projection,
   before and after loading deferred columns, and while streaming. In
   the 65-row regression cancellation after 64 releases left exactly one
