@@ -63,7 +63,7 @@ fn open(allocator: std.mem.Allocator, io: std.Io, gguf_path: []const u8, backend
             store.tensor_store = tensor_store;
             tensor_store = null;
             errdefer store.deinitOwned();
-            for (parsed.tensors) |t| try registerTensor(allocator, &store.lazy_weights, store.tensor_store.?, t.name);
+            for (parsed.tensors) |t| try registerTensor(allocator, &store.lazy_weights, store.tensor_store.?, t.name, false);
             const cb = try compute_factory.createNative(allocator, store, null, io, .{ .prepare_native_weight_matrices = false });
             return .{ .cb = cb, .native_store = store };
         },
@@ -75,7 +75,7 @@ fn open(allocator: std.mem.Allocator, io: std.Io, gguf_path: []const u8, backend
             const source = tensor_store.?;
             tensor_store = null;
             errdefer compute_factory.closeMetalWeights(allocator, store);
-            for (parsed.tensors) |t| try registerTensor(allocator, &store.lazy_weights, source, t.name);
+            for (parsed.tensors) |t| try registerTensor(allocator, &store.lazy_weights, source, t.name, true);
             try compute_factory.initializeMetalWeightPrefetch(allocator, store, false);
             const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{});
             return .{ .cb = cb, .metal_store = store };
@@ -83,12 +83,18 @@ fn open(allocator: std.mem.Allocator, io: std.Io, gguf_path: []const u8, backend
     }
 }
 
-fn registerTensor(allocator: std.mem.Allocator, lazy_weights: anytype, source: tensor_store_mod.TensorStore, name: []const u8) !void {
+/// With `packed_view`, a packed tensor's own key is a packed-expert view
+/// over the mapped checkpoint (what Metal's `mulMatId` binds without a copy).
+fn registerTensor(allocator: std.mem.Allocator, lazy_weights: anytype, source: tensor_store_mod.TensorStore, name: []const u8, packed_view: bool) !void {
     var ref = try source.describeTensor(allocator, name);
     errdefer ref.deinit(allocator);
     const key = try allocator.dupe(u8, name);
     errdefer allocator.free(key);
     if (std.mem.endsWith(u8, name, "_exps.weight")) {
+        if (packed_view) {
+            if (ref.source_name == null) ref.source_name = try allocator.dupe(u8, ref.name);
+            ref.packed_expert_count = qwen4.experts;
+        }
         for (0..qwen4.experts) |expert| {
             const expert_key = try std.fmt.allocPrint(allocator, "{s}#{d}", .{ name, expert });
             errdefer allocator.free(expert_key);
@@ -200,6 +206,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         std.log.err("qwen4 ops: sequence state failed: {s}", .{@errorName(err)});
         return err;
     };
+    seq.packed_experts = backend == .metal and !@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_PER_EXPERT");
     defer seq.deinit(cb);
 
     const now = @import("antfly_platform").time.monotonicNs;

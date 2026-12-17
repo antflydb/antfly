@@ -1875,6 +1875,9 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLCommandQueue> queue;
     id<MTLLibrary> library;
     id<MTLComputePipelineState> gated_delta_step_pipeline;
+    // Routed row GEMV over packed Q4_K / Q6_K experts, made on first use.
+    id<MTLComputePipelineState> routed_row_gemv_q4_k_pipeline;
+    id<MTLComputePipelineState> routed_row_gemv_q6_k_pipeline;
     id<MTLLibrary> precise_library;
     id<MTLComputePipelineState> moe_slot_activation_pack_f32_pipeline;
     // The legacy precise slot may contain a fast fallback. Strict consumers
@@ -18853,6 +18856,20 @@ static NSString *antfly_metal_shader_source(void) {
            "        if (lane == 0u && first + r < out_dim) { ya[first + r] = total_a; yb[first + r] = total_b; }\n"
            "    }\n"
            "}\n"
+           "\n"
+           "// Route `route` of a routed projection: expert `ids[route]`'s rows from\n"
+           "// `row_offset` of its `source_out_dim`, against input row `route`, into\n"
+           "// output row `route`. Each output is the plain schedule's arithmetic on\n"
+           "// that expert's 2D slice. A route id past `expert_count` writes zeros.\n"
+           "template<typename D, uint Rows> __attribute__((always_inline)) inline void antfly_quant_row_gemv_routed(device const float *x, device const uchar *w, device float *y, device const uint *ids, uint row_blocks, uint out_dim, uint source_out_dim, uint row_offset, uint expert_count, uint group, uint route, uint lane) {\n"
+           "    const uint expert = ids[route]; device float *yr = y + (ulong)route * out_dim;\n"
+           "    if (expert >= expert_count) {\n"
+           "        if (lane == 0u) for (uint r = 0u; r < Rows; ++r) if (group * Rows + r < out_dim) yr[group * Rows + r] = 0.0f;\n"
+           "        return;\n"
+           "    }\n"
+           "    const ulong first_row = (ulong)expert * source_out_dim + row_offset;\n"
+           "    antfly_quant_row_gemv<D, Rows>(x + (ulong)route * row_blocks * D::block_values, w + first_row * row_blocks * D::block_bytes, yr, row_blocks, out_dim, group, lane);\n"
+           "}\n"
            "kernel void antfly_q4_k_row_gemv_rows2(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_linear_params &p [[buffer(3)]], ushort lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
            "    antfly_quant_row_gemv<antfly_row_q4_k, 2u>(input, weight, output, p.row_blocks, p.out_dim, tg.x, uint(lane));\n"
            "}\n"
@@ -18867,6 +18884,12 @@ static NSString *antfly_metal_shader_source(void) {
            "}\n"
            "kernel void antfly_q4_k_pair_row_gemv_rows2(device const float *input [[buffer(0)]], device const uchar *weight_a [[buffer(1)]], device const uchar *weight_b [[buffer(2)]], device float *output_a [[buffer(3)]], device float *output_b [[buffer(4)]], constant antfly_metal_linear_params &p [[buffer(5)]], ushort lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
            "    antfly_quant_row_gemv_pair<antfly_row_q4_k, 2u>(input, weight_a, weight_b, output_a, output_b, p.row_blocks, p.out_dim, tg.x, uint(lane));\n"
+           "}\n"
+           "kernel void antfly_q4_k_routed_row_gemv_rows2(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *expert_ids [[buffer(3)]], constant antfly_metal_linear_id_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    antfly_quant_row_gemv_routed<antfly_row_q4_k, 2u>(input, weight, output, expert_ids, p.row_blocks, p.out_dim, p.source_out_dim, p.row_offset, p.expert_count, tg.x, tg.y, uint(lane));\n"
+           "}\n"
+           "kernel void antfly_q6_k_routed_row_gemv_rows2(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *expert_ids [[buffer(3)]], constant antfly_metal_linear_id_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    antfly_quant_row_gemv_routed<antfly_row_q6_k, 2u>(input, weight, output, expert_ids, p.row_blocks, p.out_dim, p.source_out_dim, p.row_offset, p.expert_count, tg.x, tg.y, uint(lane));\n"
            "}\n"
            // tile-codegen:end quant_metal.row_gemv family
            "// q6_k mmv with TWO input rows sharing one weight stream (the MTP verify\n"
@@ -54147,6 +54170,69 @@ static int antfly_metal_encode_indexed_weight_views(
     return 1;
 }
 
+// Each row of `input` through expert `expert_ids[row]` of a packed Q4_K or
+// Q6_K slot (the generated routed row GEMV: one route per grid row, two
+// outputs per simdgroup), into row `row` of `output`.
+static int antfly_metal_apply_routed_row_gemv_slot(
+    antfly_metal_decode_runtime *runtime, uint32_t format, size_t slot,
+    void *input_handle, size_t input_offset, const uint32_t *expert_ids, size_t rows,
+    size_t in_dim, size_t out_dim, size_t source_out_dim, size_t row_offset, size_t expert_count,
+    void *output_handle, size_t output_offset
+) {
+    const bool q4_k = format == ANTFLY_METAL_QUANT_FORMAT_Q4_K;
+    const size_t block_bytes = q4_k ? 144u : 210u;
+    if ((in_dim % 256u) != 0u || rows > 64u) return -3;
+    if (antfly_metal_quant_linear_slot_prepared(runtime, slot) == 0 ||
+        runtime->quant_linear_formats[slot] != format ||
+        runtime->quant_linear_in_dims[slot] != in_dim ||
+        runtime->quant_linear_out_dims[slot] != source_out_dim * expert_count) return -7;
+    @autoreleasepool {
+        id<MTLComputePipelineState> __strong *pipeline = q4_k ? &runtime->routed_row_gemv_q4_k_pipeline : &runtime->routed_row_gemv_q6_k_pipeline;
+        if (*pipeline == nil) {
+            if (runtime->device == nil || runtime->library == nil) return -9;
+            *pipeline = antfly_metal_make_pipeline(runtime->device, runtime->library,
+                q4_k ? @"antfly_q4_k_routed_row_gemv_rows2" : @"antfly_q6_k_routed_row_gemv_rows2");
+            if (*pipeline == nil || (*pipeline).threadExecutionWidth != 32u) { *pipeline = nil; return -9; }
+        }
+        id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
+        id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
+        id<MTLBuffer> weight_buffer = runtime->quant_linear_weight_buffers[slot];
+        const size_t weight_offset = runtime->quant_linear_weight_offsets[slot];
+        const size_t weight_bytes = source_out_dim * expert_count * (in_dim / 256u) * block_bytes;
+        if (input_buffer == nil || output_buffer == nil || weight_buffer == nil) return -10;
+        if (weight_offset > weight_buffer.length || weight_bytes > weight_buffer.length - weight_offset) return -10;
+        const size_t input_bytes = rows * in_dim * sizeof(float);
+        const size_t output_bytes = rows * out_dim * sizeof(float);
+        if (input_offset > input_buffer.length || input_bytes > input_buffer.length - input_offset ||
+            output_offset > output_buffer.length || output_bytes > output_buffer.length - output_offset) return -11;
+        bool frame_owned = true;
+        id<MTLCommandBuffer> cb = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
+        if (cb == nil) return -13;
+        if (!frame_owned && (antfly_metal_decode_runtime_retain_frame_resource(runtime, input_buffer) != 0 ||
+            antfly_metal_decode_runtime_retain_frame_resource(runtime, output_buffer) != 0 ||
+            antfly_metal_decode_runtime_retain_frame_resource(runtime, weight_buffer) != 0)) return -13;
+        id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
+        const BOOL planned_encoder = encoder != nil;
+        if (!planned_encoder) encoder = antfly_metal_tracked_compute_command_encoder_for(cb, ANTFLY_METAL_COMPUTE_SOURCE_QUANT_LINEAR);
+        if (encoder == nil) return -14;
+        antfly_metal_linear_id_params params = {
+            .rows = (uint32_t)rows, .in_dim = (uint32_t)in_dim, .out_dim = (uint32_t)out_dim,
+            .row_blocks = (uint32_t)(in_dim / 256u), .source_out_dim = (uint32_t)source_out_dim,
+            .row_offset = (uint32_t)row_offset, .expert_count = (uint32_t)expert_count,
+        };
+        antfly_metal_set_compute_pipeline(encoder, *pipeline);
+        [encoder setBuffer:input_buffer offset:input_offset atIndex:0];
+        [encoder setBuffer:weight_buffer offset:weight_offset atIndex:1];
+        [encoder setBuffer:output_buffer offset:output_offset atIndex:2];
+        [encoder setBytes:expert_ids length:rows * sizeof(uint32_t) atIndex:3];
+        [encoder setBytes:&params length:sizeof(params) atIndex:4];
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((out_dim + 1u) / 2u, rows, 1), MTLSizeMake(32, 1, 1));
+        if (planned_encoder) return 0;
+        [encoder endEncoding];
+        return antfly_metal_decode_runtime_finish_command_buffer(cb, frame_owned, -16);
+    }
+}
+
 int antfly_metal_decode_runtime_apply_quantized_linear_id_slot_device(
     antfly_metal_decode_runtime *runtime,
     uint32_t format,
@@ -54164,6 +54250,13 @@ int antfly_metal_decode_runtime_apply_quantized_linear_id_slot_device(
     size_t output_offset
 ) {
     if (runtime == NULL || input_handle == NULL || output_handle == NULL || expert_ids == NULL) return -1;
+    if (slot < ANTFLY_METAL_LINEAR_SLOT_CAPACITY && rows != 0 && out_dim != 0 && expert_count != 0 &&
+        rows <= UINT32_MAX && in_dim <= UINT32_MAX && out_dim <= UINT32_MAX && source_out_dim <= UINT32_MAX &&
+        expert_count <= UINT32_MAX && row_offset <= source_out_dim && out_dim <= source_out_dim - row_offset &&
+        source_out_dim <= SIZE_MAX / expert_count &&
+        (format == ANTFLY_METAL_QUANT_FORMAT_Q4_K || format == ANTFLY_METAL_QUANT_FORMAT_Q6_K))
+        return antfly_metal_apply_routed_row_gemv_slot(runtime, format, slot, input_handle, input_offset, expert_ids,
+            rows, in_dim, out_dim, source_out_dim, row_offset, expert_count, output_handle, output_offset);
     if (slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || format != ANTFLY_METAL_QUANT_FORMAT_Q4_0) return -2;
     if (rows == 0 || in_dim == 0 || out_dim == 0 || source_out_dim == 0 || expert_count == 0 || (in_dim % 32u) != 0u) return -3;
     if (rows > UINT32_MAX || in_dim > UINT32_MAX || out_dim > UINT32_MAX ||

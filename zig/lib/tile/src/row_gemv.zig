@@ -90,6 +90,10 @@ pub const RowGemv = struct {
     rows: u32 = 2,
     /// Two weight matrices against one staged input.
     pair: bool = false,
+    /// One projection per route through its expert's rows of a stacked
+    /// `[experts * source_out_dim, in]` matrix (the grid's second axis is
+    /// the route); each route reads its own input row.
+    routed: bool = false,
 };
 
 /// Dialect words the shared source is written in.
@@ -100,6 +104,7 @@ fn dialect(comptime lang: Lang) type {
         const uchar = if (lang == .metal) "uchar" else "unsigned char";
         const ushort = if (lang == .metal) "ushort" else "unsigned short";
         const uint = if (lang == .metal) "uint" else "unsigned int";
+        const ulong = if (lang == .metal) "ulong" else "unsigned long long";
         const schar = if (lang == .metal) "char" else "signed char";
         const func = if (lang == .metal) "static inline" else "static __device__ __forceinline__";
         const inl = if (lang == .metal) "__attribute__((always_inline)) inline" else "static __device__ __forceinline__";
@@ -260,8 +265,23 @@ fn schedules(comptime lang: Lang) []const u8 {
         \\    }
         \\}
         \\
+        \\// Route `route` of a routed projection: expert `ids[route]`'s rows from
+        \\// `row_offset` of its `source_out_dim`, against input row `route`, into
+        \\// output row `route`. Each output is the plain schedule's arithmetic on
+        \\// that expert's 2D slice. A route id past `expert_count` writes zeros.
+        \\template<typename D, {{uint}} Rows> {{inl}} void antfly_quant_row_gemv_routed({{dev}}const float *x, {{dev}}const {{uchar}} *w, {{dev}}float *y, {{dev}}const {{uint}} *ids, {{uint}} row_blocks, {{uint}} out_dim, {{uint}} source_out_dim, {{uint}} row_offset, {{uint}} expert_count, {{uint}} group, {{uint}} route, {{uint}} lane) {
+        \\    const {{uint}} expert = ids[route]; {{dev}}float *yr = y + ({{ulong}})route * out_dim;
+        \\    if (expert >= expert_count) {
+        \\        if (lane == 0u) for ({{uint}} r = 0u; r < Rows; ++r) if (group * Rows + r < out_dim) yr[group * Rows + r] = 0.0f;
+        \\        return;
+        \\    }
+        \\    const {{ulong}} first_row = ({{ulong}})expert * source_out_dim + row_offset;
+        \\    antfly_quant_row_gemv<D, Rows>(x + ({{ulong}})route * row_blocks * D::block_values, w + first_row * row_blocks * D::block_bytes, yr, row_blocks, out_dim, group, lane);
+        \\}
+        \\
     , .{
         .uint = w.uint,
+        .ulong = w.ulong,
         .uchar = w.uchar,
         .inl = w.inl,
         .dev = w.dev,
@@ -281,6 +301,20 @@ pub fn renderEntry(comptime desc: RowGemv, comptime lang: Lang) []const u8 {
     comptime {
         const decoder = desc.format.decoder();
         const rows = fmt("{d}u", .{desc.rows});
+        if (desc.routed) return switch (lang) {
+            .metal => fmt(
+                \\kernel void {0s}(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *expert_ids [[buffer(3)]], constant antfly_metal_linear_id_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {{
+                \\    antfly_quant_row_gemv_routed<{1s}, {2s}>(input, weight, output, expert_ids, p.row_blocks, p.out_dim, p.source_out_dim, p.row_offset, p.expert_count, tg.x, tg.y, uint(lane));
+                \\}}
+                \\
+            , .{ desc.name, decoder, rows }),
+            .cuda => fmt(
+                \\extern "C" __global__ void {0s}(const float *input, const unsigned char *weight, float *output, const unsigned int *expert_ids, unsigned int row_blocks, unsigned int out_dim, unsigned int source_out_dim, unsigned int row_offset, unsigned int expert_count) {{
+                \\    antfly_quant_row_gemv_routed<{1s}, {2s}>(input, weight, output, expert_ids, row_blocks, out_dim, source_out_dim, row_offset, expert_count, blockIdx.x, blockIdx.y, threadIdx.x);
+                \\}}
+                \\
+            , .{ desc.name, decoder, rows }),
+        };
         return switch (lang) {
             .metal => if (desc.pair) fmt(
                 \\kernel void {0s}(device const float *input [[buffer(0)]], device const uchar *weight_a [[buffer(1)]], device const uchar *weight_b [[buffer(2)]], device float *output_a [[buffer(3)]], device float *output_b [[buffer(4)]], constant antfly_metal_linear_params &p [[buffer(5)]], ushort lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {{
@@ -320,7 +354,7 @@ pub fn renderFamily(comptime descs: []const RowGemv, comptime lang: Lang) []cons
 /// A standalone source for compiling outside the runtime library.
 pub fn renderSource(comptime descs: []const RowGemv, comptime lang: Lang) []const u8 {
     const header = switch (lang) {
-        .metal => "#include <metal_stdlib>\nusing namespace metal;\nstruct antfly_metal_linear_params { uint rows, in_dim, out_dim, row_blocks, weight_offset, second_weight_offset; };\n",
+        .metal => "#include <metal_stdlib>\nusing namespace metal;\nstruct antfly_metal_linear_params { uint rows, in_dim, out_dim, row_blocks, weight_offset, second_weight_offset; };\nstruct antfly_metal_linear_id_params { uint rows, in_dim, out_dim, row_blocks, source_out_dim, row_offset, expert_count, reserved; };\n",
         .cuda => "#include <cuda_fp16.h>\n",
     };
     return header ++ renderFamily(descs, lang);
@@ -410,10 +444,12 @@ test "row GEMV renders both dialects" {
     const descs = [_]RowGemv{
         .{ .name = "antfly_q4_0_row_gemv_rows4", .format = .q4_0, .rows = 4 },
         .{ .name = "antfly_q4_k_pair_row_gemv_rows2", .format = .q4_k, .pair = true },
+        .{ .name = "antfly_q6_k_routed_row_gemv_rows2", .format = .q6_k, .routed = true },
     };
     inline for (.{ Lang.metal, Lang.cuda }) |lang| {
         const source = comptime renderSource(&descs, lang);
         try std.testing.expect(std.mem.indexOf(u8, source, "antfly_q4_0_row_gemv_rows4") != null);
         try std.testing.expect(std.mem.indexOf(u8, source, "antfly_quant_row_gemv_pair<antfly_row_q4_k, 2u>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, source, "antfly_quant_row_gemv_routed<antfly_row_q6_k, 2u>") != null);
     }
 }

@@ -27126,7 +27126,8 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     if (row_offset > meta.source_out_dim or out_dim > meta.source_out_dim - row_offset) return null;
     const flat_out_dim = std.math.mul(usize, meta.source_out_dim, expert_count) catch return null;
     const kind = quantizedRuntimeLinearKind(storage);
-    if (kind != .q4_0) return null;
+    // Q4_0 takes the routed-expert kernels; Q4_K and Q6_K the routed row GEMV.
+    if (kind != .q4_0 and kind != .q4_k and kind != .q6_k) return null;
     const format = metalQuantFormatForKind(kind);
     const descriptor: PackedMoeLinearDescriptor = .{
         .slot = slot,
@@ -27366,7 +27367,8 @@ pub fn decoderRuntimeApplyPackedMoeLinear(
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice()) return null;
-    if (descriptor.format != .q4_0 or expert_ids.len == 0 or input.ndim() != 2) return null;
+    if ((descriptor.format != .q4_0 and descriptor.format != .q4_k and descriptor.format != .q6_k) or
+        expert_ids.len == 0 or input.ndim() != 2) return null;
     for (expert_ids) |expert_id| if (expert_id >= descriptor.expert_count) return null;
     const rows = expert_ids.len;
     if (@as(usize, @intCast(input.dim(0))) != rows or @as(usize, @intCast(input.dim(1))) != in_dim) return null;

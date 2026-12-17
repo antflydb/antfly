@@ -206,6 +206,10 @@ pub const Sequence = struct {
     /// The PLE conv input of the last ten positions, row `p % 10`.
     ple_ring: CT,
     tokens: std.ArrayList(i64) = .empty,
+    /// Whether routed experts go through `mulMatId` on the packed tensors
+    /// (the backend's weights carry packed-expert views over the mapped
+    /// checkpoint); cleared when the backend declines one.
+    packed_experts: bool = false,
 
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, capacity: usize) !Sequence {
         var self: Sequence = .{ .allocator = allocator, .capacity = capacity, .k_cache = undefined, .v_cache = undefined, .conv = undefined, .recurrent = undefined, .ple_ring = undefined };
@@ -272,8 +276,6 @@ const Step = struct {
     constants: *const Constants,
     seq: *Sequence,
     pos: usize,
-    /// Whether the backend's `mulMatId` takes the packed expert tensors.
-    packed_experts: bool = true,
     name_buf: [128]u8 = undefined,
 
     fn weight(self: *Step, layer: ?usize, name: []const u8) !CT {
@@ -617,7 +619,7 @@ const Step = struct {
         }
         for (&weights) |*w| w.* /= total;
 
-        if (!self.packed_experts) return self.moePerExpert(layer, mixed, &ids, &weights);
+        if (!self.seq.packed_experts) return self.moePerExpert(layer, mixed, &ids, &weights);
         const repeated = blk: {
             var rows = try self.cb.concat(mixed, mixed, 1, hidden, hidden);
             errdefer self.cb.free(rows);
@@ -639,7 +641,7 @@ const Step = struct {
         const down_w = try self.weight(layer, "ffn_down_exps.weight");
         defer self.cb.free(down_w);
         const gate = (try self.cb.mulMatId(&.{ .input = repeated, .expert_ids = &ids, .weight = gate_w, .rows = top_k, .in_dim = hidden, .out_dim = expert_width })) orelse {
-            self.packed_experts = false;
+            self.seq.packed_experts = false;
             return self.moePerExpert(layer, mixed, &ids, &weights);
         };
         defer self.cb.free(gate);
@@ -649,6 +651,14 @@ const Step = struct {
         defer self.cb.free(activated);
         const down = (try self.cb.mulMatId(&.{ .input = activated, .expert_ids = &ids, .weight = down_w, .rows = top_k, .in_dim = expert_width, .out_dim = hidden })) orelse return error.UnsupportedOperation;
         defer self.cb.free(down);
+        // The shared expert plus the route-weighted rows in one scatter-add
+        // where the backend has it.
+        {
+            const shared = try self.sharedExpert(layer, mixed);
+            defer self.cb.free(shared);
+            const zero_rows: [top_k]u32 = @splat(0);
+            if (try self.cb.moeScatterAdd(shared, &zero_rows, &weights, down, top_k, hidden)) |combined| return combined;
+        }
         // The route-weighted sum of the eight expert rows.
         var routed: ?CT = null;
         errdefer if (routed) |tensor| self.cb.free(tensor);
@@ -695,6 +705,13 @@ const Step = struct {
 
     /// `routed + shared_expert(mixed) * sigmoid(shared_gate(mixed))`.
     fn addShared(self: *Step, layer: usize, mixed: CT, routed: CT) !CT {
+        const shared_scaled = try self.sharedExpert(layer, mixed);
+        defer self.cb.free(shared_scaled);
+        return self.cb.add(shared_scaled, routed);
+    }
+
+    /// `shared_expert(mixed) * sigmoid(shared_gate(mixed))`.
+    fn sharedExpert(self: *Step, layer: usize, mixed: CT) !CT {
         const shared_gate_proj = try self.project(mixed, layer, "ffn_gate_shexp.weight", hidden, expert_width);
         defer self.cb.free(shared_gate_proj);
         const shared_up = try self.project(mixed, layer, "ffn_up_shexp.weight", hidden, expert_width);
@@ -709,9 +726,7 @@ const Step = struct {
         defer self.cb.free(shared_scale);
         const scale_row = try self.cb.linearNoBias(shared_scale, self.constants.ones_column, 1, 1, hidden);
         defer self.cb.free(scale_row);
-        const shared_scaled = try self.cb.multiply(shared, scale_row);
-        defer self.cb.free(shared_scaled);
-        return self.cb.add(shared_scaled, routed);
+        return self.cb.multiply(shared, scale_row);
     }
 
     /// `g * sigmoid(g) * u`.
@@ -774,10 +789,7 @@ pub fn step(cb: *const ComputeBackend, allocator: std.mem.Allocator, constants: 
     if (seq.position() >= seq.capacity) return error.SequenceTooLong;
     try seq.tokens.append(seq.allocator, token);
     errdefer _ = seq.tokens.pop();
-    // Routed experts go through per-expert views: no backend's mulMatId
-    // takes the packed 3D Q4_K/Q6_K tensors, and touching one on a GPU
-    // backend would make all 256 experts of that projection resident.
-    var state: Step = .{ .cb = cb, .allocator = allocator, .constants = constants, .seq = seq, .pos = seq.position() - 1, .packed_experts = false };
+    var state: Step = .{ .cb = cb, .allocator = allocator, .constants = constants, .seq = seq, .pos = seq.position() - 1 };
     return state.run();
 }
 
