@@ -4473,3 +4473,45 @@ hit counts and loader count. Use identical order for storage-only changes.
 The random vectors stress routing and cannot establish real-world recall.
 For physical reads use the Linux cold fixture above with the same flags.
 Mapped runs alone cannot establish cold I/O savings.
+
+### Check recall across the posting lifecycle
+
+Run `scripts/bench/run_hbc_recall.sh /tmp/hbc-quality-01 4096` from the
+repository root. Use a fresh output directory. The optional third argument
+pins an engine revision with HBC posting frontier support. The wrapper
+builds the standalone driver once and runs two fresh indexes. Both use
+four-bit cosine search at effort 0.50. Only the second enables immediate
+split reuse. The receipt header records the engine commit and driver hash.
+Keep these runs separate from latency measurements because the exhaustive
+oracle and additional probes change cache residency.
+
+Each probe uses up to 256 fixed random queries and counts distinct IDs
+meeting the exhaustive cosine cutoff at rank ten. The synthetic vectors
+are independent random points. Use the deltas for routing diagnostics,
+not as estimates of retrieval quality on a real corpus.
+
+| Phase | Corpus used by the oracle |
+|---|---|
+| ingest_pinned | The initial 4,096 rows pinned by the concurrent reader |
+| ingest_tip | The published prefix plus the first half of insert batches, rounded down |
+| fragmented | All inserts searchable before the delta checkpoint |
+| consolidating | Same rows, only probes completed before the checkpoint worker finished |
+| published | Same rows immediately after the delta is installed |
+| settled | Same rows after an explicit full checkpoint and idle maintenance |
+| reopened | Same rows after closing and reopening the settled index |
+
+The HBC settlement check walks the live tree and reverse mappings, checks
+for dirty postings and pending repairs, and requires one segment with
+no overlays, outstanding row debt or active builder. Durable, applied,
+searchable and consolidated sequences must all equal the final row count.
+The driver fails if the maintenance loop cannot converge in 16 passes.
+This is a forced HBC maintenance boundary. The test does not exercise
+server scheduling, text maintenance or the time to automatic convergence.
+
+Within each run the driver checks exact ordered IDs against the fragmented
+results through consolidation, publication, settlement and reopen. Across
+runs the checker compares common query IDs. Concurrent sample sizes depend
+on worker speed, so those rows are diagnostic and zero overlap fails.
+A loss above 0.5 percentage points on any fully sampled stage returns a
+nonzero exit and preserves both logs. Recheck with
+`python3 scripts/bench/check_hbc_split.py --lifecycle 4096 /tmp/hbc-quality-01/{0,1}.log`.
