@@ -73,12 +73,15 @@ pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProf
         if (unit == .api_kernel) return Arm64GnuRelease.api;
         if (unit == .distributed) return Arm64GnuRelease.distributed;
     }
-    // On Apple Silicon the stripped static Linux distributed archive
-    // peaked at 14,389,723,136 bytes. Leave 25% compiler headroom.
-    if (unit == .distributed and profile.host.os.tag == .macos and profile.host.cpu.arch == .aarch64 and
+    // Stripped ARM64 musl builds on Apple Silicon peaked at 14.39 GB
+    // for distributed and 19.48 GB for API. Reserve 25% headroom.
+    if (profile.host.os.tag == .macos and profile.host.cpu.arch == .aarch64 and
         profile.target.os.tag == .linux and profile.target.cpu.arch == .aarch64 and profile.target.abi == .musl and
         profile.optimize == .fast and profile.strip)
-        return 17 * 1024 * 1024 * 1024;
+    {
+        if (unit == .distributed) return 17 * 1024 * 1024 * 1024;
+        if (unit == .api_kernel) return 23 * 1024 * 1024 * 1024;
+    }
     // New operation owner: retain conservative admission until matched profiles
     // measure it. Historical seven-unit samples do not qualify this archive.
     if (unit == .local_query) return @as(usize, if (profile.optimize == .debug) 8 else 12) * 1024 * 1024 * 1024;
@@ -558,17 +561,20 @@ test "macOS default API admission covers the native lake peak within the local c
     try std.testing.expect(claim + runtimeCompileMaxRss(.distributed, profile) > budget);
 }
 
-test "Apple Silicon static Linux distributed compilation fits measured peak" {
+test "Apple Silicon static Linux compilation fits measured peaks" {
     const host = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos });
     const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl });
-    const peak = 14_389_723_136;
-    try std.testing.expect(runtimeCompileMaxRss(.distributed, .{
+    const profile: CompileMemoryProfile = .{
         .host = host,
         .target = target,
         .optimize = .fast,
         .strip = true,
         .cpu_inference = false,
-    }) >= peak + peak / 4);
+    };
+    const distributed_peak = 14_389_723_136;
+    const api_peak = 19_482_738_688;
+    try std.testing.expect(runtimeCompileMaxRss(.distributed, profile) >= distributed_peak + distributed_peak / 4);
+    try std.testing.expect(runtimeCompileMaxRss(.api_kernel, profile) >= api_peak + api_peak / 4);
 }
 
 test "measured release reservations admit storage with inference and preserve unmeasured profiles" {
