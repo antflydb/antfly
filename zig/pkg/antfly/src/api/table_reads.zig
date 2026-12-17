@@ -5487,9 +5487,9 @@ pub const ProvisionedTableReadSource = struct {
         const local = origin.local_read_source orelse return null;
         if ((!local.remote_statement_fences_safe and !local.standalone_statement_owner) or (span.group_ids.len < 2 and !local.remote_statement_fences_safe and req.minimum_shard_revisions.len == 0) or
             req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or
-            req.field_projection_json.len != 0 or
-            req.include_stored != (req.include_all_fields or req.fields.len != 0)) return null;
-        const shard = (try ownerRankedShardRequest(alloc, req)) orelse return null;
+            (req.field_projection_json.len != 0 and !query_contract.fieldProjectionStorageEligible(req)) or
+            req.include_stored != (req.include_all_fields or req.fields.len != 0 or req.field_projection_json.len != 0)) return null;
+        const shard = (try ownerRankedShardRequest(alloc, statementProjectionInput(req))) orelse return null;
         var adapter: ProvisionedTableReadSource = undefined;
         var borrowed: PreparedSpanRead = undefined;
         const hosted = @TypeOf(origin) == *HostedProvisionedTableReadSource;
@@ -5518,9 +5518,10 @@ pub const ProvisionedTableReadSource = struct {
         var pins = try coordinator.acquireStatement(false, alloc, table, if (comptime hosted) &borrowed else span, shard, req.minimum_shard_revisions, consistency);
         defer pins.deinit();
         try requireRankedRanges(&pins, ranges);
-        // Local hydration and remote encoding already projected each row.
+        // Ordinary field lists are already projected. Scalar dependencies
+        // still need the full winner until the public encoder runs.
         var output = req;
-        output.defer_stored_projection = false;
+        output.defer_stored_projection = req.field_projection_json.len != 0;
         return try finishRankedQuery(origin, alloc, table, output, span.group_ids, &pins, start_ns, delivery);
     }
 
@@ -5577,7 +5578,7 @@ pub const ProvisionedTableReadSource = struct {
         const pins = if (direct) &handle.pins else handle;
         var meta: query_api.QueryResponseMeta = .{ .shard_count = @intCast(groups.len), .merged = true };
         defer meta.deinit(alloc);
-        var merged = try executeRankedCohort(alloc, groups, req, pins, &meta);
+        var merged = try executeRankedCohort(alloc, groups, statementProjectionInput(req), pins, &meta);
         defer merged.deinit();
         try applyQueryPostProcessing(alloc, req, &merged, &meta, self.managedReadRuntimeConfig().forTable(table));
         const Handoff = struct {
@@ -10323,6 +10324,22 @@ fn reducePinnedBackground(
     var all: std.ArrayListUnmanaged(aggregation_contract.DistributedBackgroundTextStats) = .empty;
     try collectPinnedBackground(a, alloc, req, readers, shapes, domain.hits, &analysis, &all);
     try applyAggregationResults(alloc, req, domain, .{ .text_analysis = &analysis, .statement_background = true, .distributed_background_text_stats = all.items }, meta);
+}
+
+// Admission and ranking must agree on the exact private row shape. Keep
+// output expressions off the worker wire and evaluate only global winners
+// from retained afterimages, including fields hidden by the public mask.
+fn statementProjectionInput(req: db_mod.types.SearchRequest) db_mod.types.SearchRequest {
+    if (req.field_projection_json.len == 0) return req;
+    var input = req;
+    input.field_projection_json = "";
+    input.field_projection_plan = null;
+    input.field_projection_transport = false;
+    input.fields = &.{};
+    input.include_all_fields = true;
+    input.include_stored = true;
+    input.defer_stored_projection = false;
+    return input;
 }
 
 fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
@@ -33218,11 +33235,11 @@ fn implementationTests() type {
                         try std.testing.expect(!started);
                         revoke.* = false;
                         if (req.aggregations_json.len != 0) {
-                            const collect = (try ownerRankedShardRequest(a, req)).?;
+                            const collect = (try ownerRankedShardRequest(a, statementProjectionInput(req))).?;
                             var pins = try acquire(source, a, collect, false);
                             defer pins.deinit();
                             var output = req;
-                            output.defer_stored_projection = false;
+                            output.defer_stored_projection = req.field_projection_json.len != 0;
                             var workspace = ProvisionedTableReadSource.RankedWorkspace{ .backing = a, .limit = 1 };
                             try std.testing.expectError(error.QueryCandidateBudgetExceeded, ProvisionedTableReadSource.reduceRankedPage(reader, &workspace, "docs", output, &ids, &pins, reader.monotonicNs(), null));
                             try std.testing.expectEqual(0, workspace.live);
@@ -33257,6 +33274,10 @@ fn implementationTests() type {
                             if (req.include_stored) {
                                 try std.testing.expectEqual(1, row.object.count());
                                 try std.testing.expect(row.object.contains("n"));
+                                if (req.field_projection_json.len != 0) {
+                                    const computed = hit.object.get("_computed") orelse return error.MissingComputedField;
+                                    try std.testing.expectEqualStrings("archive", computed.object.get("label").?.string);
+                                }
                             } else try std.testing.expect(row == .null);
                         }
                     }

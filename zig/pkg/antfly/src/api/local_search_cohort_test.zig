@@ -399,6 +399,19 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
         reduced.offset = 1;
         reduced.limit = 1;
         try Owner.verifyDelivery(&peer.revoke_at_delivery, &coordinator, alloc, reduced);
+        if (include) {
+            var parsed = try query_api.parsePublicQueryRequest(alloc, null, "docs",
+                \\{"fields":["n"],"select":{"label":{"field":"body"}}}
+            );
+            defer parsed.deinit(alloc);
+            try std.testing.expect(parsed.req.field_projection_json.len > 0);
+            for ([_]db_mod.types.SearchRequest{ narrow, reduced }) |base| {
+                var selected = base;
+                selected.field_projection_json = parsed.req.field_projection_json;
+                selected.field_projection_plan = parsed.req.field_projection_plan;
+                try Owner.verifyDelivery(&peer.revoke_at_delivery, &coordinator, alloc, selected);
+            }
+        }
         var view = try Owner.acquire(&coordinator, alloc, narrow, false);
         defer view.deinit();
         var meta_fields = query_api.QueryResponseMeta{};
