@@ -745,6 +745,9 @@ class CompareTests(unittest.TestCase):
             stats["worker_windows"] = {
                 "building": {"request_interval": {"completed": 1}}
             }
+        self.assertIn("missing_published_repack_search", result()["review"])
+        m["worker_windows"]["building"]["published_repack"] = {"completed": 1}
+        self.assertNotIn("missing_published_repack_search", result()["review"])
         m["progress"]["peak_layout"] = dict(
             clean, debt_leaves=5, debt_chunks=13, debt_runs=18
         )
@@ -1704,6 +1707,65 @@ class CompareTests(unittest.TestCase):
                 for _, m in trials.values():
                     del m["reopened_warm"]
                 self.assertIn("missing_reopened_warm", issues())
+
+    def test_repack_worker_requires_same_successful_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "progress.jsonl").write_text(
+                "".join(
+                    json.dumps(
+                        {
+                            "table": "replacement",
+                            "system": {
+                                "monotonic_ns": 100 + i * 10,
+                                "devices": {"x": {"rios": i}},
+                            },
+                            "observation_s": {"system": [i, i + 0.1]},
+                        }
+                    )
+                    + "\n"
+                    for i in range(5)
+                )
+            )
+            samples = [
+                {"i": 1, "dispatch_ms": 1, "ms": 51},
+                {"i": 3, "dispatch_ms": 1, "ms": 1500},
+            ]
+
+            def trial(status="true", attempt="100_1", leaves=7, duplicates=1):
+                key = "generation=2 sequence=8 kind=delta attempt="
+                lines = []
+                for tag in ("100_1", "120_2"):
+                    lines.extend(
+                        [
+                            f"dense posting checkpoint build started {key}{tag}",
+                            f"dense checkpoint worker {key}{tag} queue_ns=0 admission_ns=0 build_wall_ns=20 success={status}",
+                        ]
+                    )
+                lines += [
+                    f"dense posting checkpoint published {key}{attempt} repacked_leaves={leaves}"
+                ] * duplicates
+                lines.append(
+                    f"dense posting checkpoint published {key}120_2 repacked_leaves=3"
+                )
+                (root / "server.log").write_text("\n".join(lines))
+                return worker_windows(root, "x", samples)["building"]
+
+            group = trial()
+            self.assertEqual(group["request_interval"]["completed"], 2)
+            stats = group["published_repack"]
+            self.assertEqual(stats["completed"], 1)
+            self.assertEqual(stats["request_ms"]["p95"], 50)
+            self.assertEqual(stats["whole_worker_leaf_visits"], 10)
+            self.assertEqual(stats["whole_worker_ns"], 40)
+            self.assertEqual(stats["io"]["rios"], 4)
+            for result in (
+                trial(status="false"),
+                trial(attempt="100_3"),
+                trial(leaves=0),
+                trial(duplicates=2),
+            ):
+                self.assertEqual(result["published_repack"]["completed"], 0)
 
     def test_guest_worker_windows(self):
         with tempfile.TemporaryDirectory() as tmp:
