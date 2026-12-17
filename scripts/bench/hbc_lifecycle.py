@@ -1160,6 +1160,19 @@ def check_foreground(run):
         )
 
 
+def lifecycle_failures(run):
+    """Distinguish absent full-rewrite coverage from a measured regression."""
+    failed = [
+        "missing_full_rewrite_" + arm
+        for arm in ("defaults", "rows")
+        if not run[arm]["full_windows"]
+    ]
+    for gate in ("steady", "throughput", "drain_throughput"):
+        if not run[gate + "_ok"]:
+            failed.append(gate)
+    return failed
+
+
 def lifecycle_costs(run):
     """Keep interference visible even when post-consolidation latency passes."""
 
@@ -1172,6 +1185,7 @@ def lifecycle_costs(run):
     return {
         "first_arm": run["first_arm"],
         "sustained": run["sustained_drain"],
+        "failed_checks": lifecycle_failures(run),
         "worst_p95_change_pct": {
             "ingestion": max(p95["ingest"]),
             "fragmented": max(p95["published_warm"]),
@@ -1201,8 +1215,9 @@ def check_lifecycle(a, b, c, d):
         a.get("ranking_trace") == c.get("ranking_trace"),
         "different load-profile rankings",
     )
-    first = check_orders(a, b)
-    second = check_orders(c, d)
+    # Validate both pairs even when one fails a performance gate.
+    check_orders(a, b)
+    check_orders(c, d)
     require(a["sustained_drain"] != c["sustained_drain"], "missing load profile")
     for run in (a, b, c, d):
         check_cycle_coverage(run)
@@ -1214,16 +1229,7 @@ def check_lifecycle(a, b, c, d):
         require(
             a["defaults"][field] == c["defaults"][field], "different lifecycle workload"
         )
-    return (
-        first
-        and second
-        and all(run["drain_throughput_ok"] for run in (a, b, c, d))
-        and all(
-            run[arm]["full_windows"]
-            for run in (a, b, c, d)
-            for arm in ("defaults", "rows")
-        )
-    )
+    return not any(lifecycle_failures(run) for run in (a, b, c, d))
 
 
 if __name__ == "__main__":

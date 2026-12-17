@@ -20,6 +20,7 @@ from hbc_lifecycle import (
     check_lifecycle,
     check_orders,
     lifecycle_costs,
+    lifecycle_failures,
     summarize,
 )
 
@@ -316,10 +317,19 @@ class Lifecycle(unittest.TestCase):
                 "matched_windows": 1,
             }
         self.assertFalse(check_lifecycle(a, b, c, d))
+        self.assertEqual(
+            lifecycle_failures(a),
+            ["missing_full_rewrite_defaults", "missing_full_rewrite_rows"],
+        )
         for r in (a, b):
             for name in ("defaults", "rows"):
                 r[name]["full_windows"] = [1]
         self.assertTrue(check_lifecycle(a, b, c, d))
+        self.assertEqual(lifecycle_failures(a), [])
+        self.assertEqual(
+            lifecycle_failures(dict(a, steady_ok=False, drain_throughput_ok=False)),
+            ["steady", "drain_throughput"],
+        )
         self.assertFalse(check_lifecycle(a, b, c, dict(d, drain_throughput_ok=False)))
         with self.assertRaisesRegex(ValueError, "different load-profile rankings"):
             check_lifecycle(
