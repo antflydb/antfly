@@ -104,6 +104,41 @@ or preparing the WAL suffix, and the next attempt must retain coverage.
 These checks isolate cooperative cancellation. A retained-corpus shutdown
 still has to verify the process watchdog deadline.
 
+### Check directory emission without building the server
+
+From `zig/` run
+
+```sh
+zig test --dep antfly_hash -Mroot=lib/vectorindex/src/posting_segment.zig \
+  -Mantfly_hash=lib/hash/src/mod.zig --test-filter "posting segment" \
+  --test-filter "immutable metadata overlays"
+```
+
+The directory regression uses 4,097 entries. One append per 37-byte
+entry plus the footer required 4,098 sink calls. Batching 128 entries
+per append uses 34 calls including the footer. The test verifies the
+entire segment against the non-streaming writer. This counts calls at
+the sink boundary. Device write counts and latency require a matched
+storage trial. A stop before sealing aborts the temporary output. The
+final sync and publication retain their existing durability contract.
+
+For the standalone positional-write measurement on a native filesystem,
+run this command from the same directory.
+
+```sh
+zig test -j2 -OReleaseFast --dep antfly_hash \
+  -Mroot=lib/vectorindex/src/posting_directory_bench.zig \
+  -Mantfly_hash=lib/hash/src/mod.zig --test-filter "measure posting directory"
+```
+
+The benchmark uses 200,000 tombstones to isolate index sorting, encoding,
+checksumming and emission. Each trial syncs the file and validates its
+size, entry count and admission checksum on readback. Compare `write_ns`
+and `sync_ns` separately. To reproduce the control, copy just the benchmark
+source into a checkout of the previous codec revision. The test uses the
+same public writer API on both revisions. It excludes payload reads, WAL
+reconstruction, publication and concurrent load.
+
 ### Inspect checkpoint costs
 
 For existing logs, recompute the stage breakdown with the same parser across
