@@ -1201,6 +1201,22 @@ and reopened warm p95 than the parent, with identical ordered results.
 Counting changes CPU work, so equal device traffic versus the parent
 is acceptable. The existing shipping comparison still requires savings.
 
+Use `--policy metadata_pages` to compare shipping against only
+`ANTFLY_EXPERIMENT_DELTA_METADATA_PAGES=1` on Linux. The worker can hint
+the final index entry and the next directory header when their mapped
+pages touch. The existing checksum hint budget bounds the requests.
+`reader_hint_bytes` counts accepted advice, including repeated pages.
+Use guest reads per inserted row to measure physical savings. The gate
+requires fewer reads and less block preparation time per opened directory.
+Check the latest/prior mix, foreground latency and total time separately.
+
+`reader_latest_ns` and `reader_prior_ns` time batches of directory opens
+in the newest segment and earlier retained segments respectively. Their
+row counters count selected directories in those batches. These intervals
+are nested in `reader_blocks_ns`, which also includes key discovery,
+sorting and inheritance. A canceled batch can be partially processed.
+Only compare successful workers with observed block times.
+
 To diagnose slow checkpoint preparation, read `reader_open`,
 `reader_blocks`, `reader_scan` and `reader_debt` in the worker stage
 report. They measure opening staged files, discovering delta scans,
