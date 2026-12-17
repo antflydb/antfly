@@ -22,6 +22,25 @@ from vdb_scale import checkpoint_summary, dense_ready, progress_summary, row
 
 
 class ScaleTests(unittest.TestCase):
+    def test_long_diagnostic_does_not_retrigger_every_batch(self):
+        from vdb_scale import sample_load
+
+        observed = []
+        now = 0.0
+
+        def cold_probe(rows):
+            nonlocal now
+            observed.append(rows)
+            now += 33
+
+        mark = 0
+        for now, rows in ((29, 128), (30, 256), (64, 384), (92, 512), (93, 640)):
+            mark = sample_load(mark, False, lambda: now, cold_probe, rows)
+        self.assertEqual(observed, [256, 640])
+        self.assertEqual(mark, 126)
+        sample_load(mark, True, lambda: now, cold_probe, 768)
+        self.assertEqual(observed, [256, 640, 768])
+
     def test_seed_drain_records_backlog_and_final_readiness(self):
         from unittest.mock import patch
 

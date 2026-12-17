@@ -1045,6 +1045,13 @@ and drain. Peak cgroup usage includes preload and filesystem cache.
 These diagnostics cannot authorize a default change or replace the
 separate cold, recovery and tenant-isolation qualification.
 
+During loading, wait for at least 30 seconds of insertion work after
+each diagnostic finishes before sampling again. Always sample the final
+batch. A cold replacement probe can take longer than the interval.
+Starting the timer before the probe caused the next probe to run after
+one batch. Diagnostics remain in elapsed ingestion time up to the last
+acknowledgement. Keep driver digests identical across comparison arms.
+
 The offline `ingestion_windows` analysis groups insertion intervals with
 a skip or error separately from intervals with all arrivals served.
 Each interval includes its starting slot and excludes its end. A slow

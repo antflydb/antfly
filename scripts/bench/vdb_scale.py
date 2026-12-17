@@ -422,6 +422,15 @@ def device_difference(first, last):
     return result
 
 
+def sample_load(last_finished, final, now, observe, *args):
+    # A cold diagnostic can exceed the whole interval. Charge its wall
+    # time to ingestion, but never let it consume the following interval.
+    if not final and now() - last_finished < 30:
+        return last_finished
+    observe(*args)
+    return now()
+
+
 def skip_reason(lag_s, pending):
     if lag_s >= 0.5:
         return "scheduler_late"
@@ -952,9 +961,9 @@ def run(a):
             if table == "replacement" and a.seed_only:
                 receipt["acknowledged"] = rows
             batch.clear()
-            if clock() - mark >= 30 or rows == count:
-                mark = clock()
-                record_load(table, rows, prefix, started)
+            mark = sample_load(
+                mark, rows == count, clock, record_load, table, rows, prefix, started
+            )
         if table == "replacement" and a.seed_only:
             (root / "ids.bin").write_bytes(seen)
         return key, v
