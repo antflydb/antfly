@@ -1237,6 +1237,38 @@ and reopened warm p95 than the parent, with identical ordered results.
 Counting changes CPU work, so equal device traffic versus the parent
 is acceptable. The existing shipping comparison still requires savings.
 
+Use `--policy scan_edges` to isolate writer-side retention of directory
+metadata on ordinary delta checkpoints. Run `shipping` and `scan_edges`
+from the same stopped snapshot. The comparison requires observed
+published delta hints, zero hints in the control, no experimental reader
+hints, lower reader setup time per directory both overall and in the
+newest segment, and fewer physical reads per row through catch-up and
+through validation. It retains the ordered-result and latency gates.
+
+The first published delta in the `1ccb16bd9a` public shipping trial wrote
+1,050,236,932 bytes for a 130,949,883-byte WAL prefix. The worker took
+183.64 s, including 152.20 s opening 7,470 new directories. Installation
+took 155 ms. This observation describes one worker during ingestion.
+
+To reproduce both sources of cold reads independently, use the cold
+patch-base recipe above with 6,144 rows, prefix 4,096 and
+`ANTFLY_BENCH_SYNTHETIC_DIMS=1536`. Linux fixture SHA-256
+`8437f1f18f8a3f4f751523f003bc1d633c962f8d3f3a7543823ab29b15432df2`
+gave the following totals over four checkpoints per setting at 300 IOPS.
+
+| Patch window | Retain edges | Reads | Device read bytes | Directory setup, ms | Checkpoint wall, s |
+|---|---|---:|---:|---:|---:|
+| Off | Off | 4,042 | 16,805,888 | 852.14 | 13.41 |
+| Off | On | 3,801 | 15,777,792 | 0.82 | 12.41 |
+| On | Off | 904 | 17,039,360 | 591.82 | 3.08 |
+| On | On | 663 | 16,011,264 | 0.50 | 2.10 |
+
+Each delta arm wrote 32,266,555 segment bytes and recovered 503 of 800
+exhaustive neighbors on reopen. Retention requested 3,391,488 bytes.
+Patch windows covered 127 records. Forced eviction makes old-base I/O
+a larger share here than in the server observation. These single runs
+do not establish a server speedup or qualify a change of defaults.
+
 Use `--policy metadata_pages` to compare shipping against only
 `ANTFLY_EXPERIMENT_DELTA_METADATA_PAGES=1` on Linux. The worker can hint
 the final index entry and the next directory header when their mapped
