@@ -1237,6 +1237,17 @@ grouped heads with a sigmoid gate. `antfly-inference-dev qwen4-ops
 <model dir> <prompt> --backend native|metal` decodes greedily and prints
 the ids and text for comparison with the CUDA session's `chat`.
 
+On a GB10, native against the CUDA session's uncaptured prefill
+(`ANTFLY_QWEN4_DUMP=1`): per-stage statistics agree to about 1e-3 at
+positions 0 and 4, and within 1-2% in L2 through all 40 layers (CUDA
+quantizes activations to int8). "What is the capital of France?" decodes
+to "The capital of France is **Paris**." on native and Metal (the same
+ids) against CUDA's "The capital of France is Paris.". On a 36 GB M4 Max,
+Metal decodes at 1.5 tokens per second (1.1 with the step on the host):
+the 40 router readbacks a token and first-touch expert loads remain.
+Device routing needs a Q4_K/Q6_K routed `mulMatId` over the expert slot
+arena.
+
 ## Not done
 
 - **Decoders beyond the plain step.** A planned decode step serves the
