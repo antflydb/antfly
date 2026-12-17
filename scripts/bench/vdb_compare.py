@@ -915,6 +915,32 @@ def validation_metrics(r, device, rows):
     }
 
 
+def verified_cap(receipt, device=None):
+    if "read_cap" not in receipt:
+        return None
+    caps = receipt["read_cap"]
+    check(
+        isinstance(caps, dict) and set(caps) == {"initial", "pre_restart", "reopened"},
+        "incomplete read limit checks",
+    )
+    initial = caps["initial"]
+    check(
+        isinstance(initial, dict)
+        and initial.get("riops") == 300
+        and isinstance(initial.get("device"), str)
+        and isinstance(initial.get("path"), str)
+        and re.fullmatch(r"[0-9]+:[0-9]+", initial.get("device", ""))
+        and re.fullmatch(r"/dev/[A-Za-z0-9][A-Za-z0-9_.-]*", initial.get("path", ""))
+        and all(value == initial for value in caps.values()),
+        "inconsistent read limit",
+    )
+    check(
+        device is None or device == initial["device"],
+        "wrong read limit accounting device",
+    )
+    return initial
+
+
 def read(root, device):
     def load(name):
         return json.loads((root / name).read_text())
@@ -932,6 +958,7 @@ def read(root, device):
         "unfinished lifecycle",
     )
     check(0 <= r["recall_at_100"] <= 1 and r["catchup_s"] >= 0, "invalid measurements")
+    verified_cap(r, device)
     samples, writes, checkpoints = _schedule(root, r)
     io = device_difference(r["baseline"], r["before_restart"])
     check(
@@ -1050,7 +1077,9 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
     arms = comparison_arms(checkpoint_policies, policy)
     check(set(receipts) == set(arms), "unmatched comparison arms")
     base = receipts["shipping"][0]
+    cap = verified_cap(base)
     for receipt, _ in receipts.values():
+        check(verified_cap(receipt) == cap, "unmatched read limits")
         check(
             inserted(receipt) == inserted(base)
             and receipt.get("seed_sha256") == base.get("seed_sha256"),
@@ -1274,6 +1303,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             report["review"].append("missing_shipping_rankings")
         result[arm] = report
     matched = {k: base[k] for k in MATCH}
+    matched["read_cap"] = cap
     if base.get("seed_sha256"):
         matched.update(
             seed_sha256=base["seed_sha256"],

@@ -249,6 +249,28 @@ def fixture(arm):
 
 
 class CompareTests(unittest.TestCase):
+    def test_compare_enforces_same_disk_limit_across_restart_and_arms(self):
+        from vdb_compare import verified_cap
+
+        trials = {a: fixture(a) for a in ARMS}
+        cap = {"device": "253:16", "path": "/dev/vdb", "riops": 300}
+        checks = {k: cap.copy() for k in ("initial", "pre_restart", "reopened")}
+        base = trials["shipping"][0]
+        base["read_cap"] = checks
+        with self.assertRaisesRegex(ValueError, "unmatched read limits"):
+            compare(trials)
+        with self.assertRaisesRegex(ValueError, "accounting device"):
+            verified_cap(base, "253:17")
+        for r, _ in trials.values():
+            r["read_cap"] = checks
+        self.assertEqual(compare(trials)["matched"]["read_cap"], cap)
+        checks["reopened"]["riops"] = 301
+        with self.assertRaisesRegex(ValueError, "inconsistent read limit"):
+            compare(trials)
+        del checks["reopened"]
+        with self.assertRaisesRegex(ValueError, "incomplete read limit"):
+            compare(trials)
+
     def test_checkpoint_attempts_disambiguate_retries_and_restarts(self):
         from vdb_scale import checkpoint_summary
 
