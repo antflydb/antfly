@@ -52,11 +52,98 @@ requires both branches and recorded evidence.
   with positive and negative controls.
 
 
-### Verification ledger for #2172
+The checklist above is authoritative for both branches. A release
+requires all gates on the same candidate, including the complete hourly
+suite, competing transaction recovery, and browser checks for two
+employees. Repeat the v0.3.x Cypher catalog retirement case under load
+and investigate any recurrence of `RaftApplyWriterUnavailable`.
 
-This release checklist is authoritative. The v0.3.x copy mirrors main.
-Historical task lists below describe individual experiments only.
+## Verification ledger for #2172
 
+The following entries record evidence at particular revisions. Earlier
+failures and unchecked experiments are preserved for reproduction.
+
+- [x] At main `3af00c600a` and v0.3.x `e7ddc0436a`, the final stripped
+  server builds passed the focused Lake, hybrid, hourly and distributed
+  HTTP matrix (25 and 24 tests), the complete `test_aggregations.py`
+  file (16 and 11 tests, overlapping the matrix), and seven native
+  Go Sources checks per branch including restart. Five more runs of
+  the tagged, restart and histogram latency tests on each final build
+  passed the stricter per-tag shard version check. The 162 tagged reads
+  on main and 292 on v0.3.x had no HTTP errors or mixed batches.
+  Per-run tagged p99 ranged from 1774 to 2170 ms and 1129 to 1704 ms
+  respectively. No tail-latency guarantee is inferred. Use an isolated
+  standalone server for `ANTFLY_SOURCES_E2E_URL` and persist
+  `ANTFLY_SOURCES_KNOWLEDGE_RESTART_STATE` across its restart.
+- [x] Main `zig build grepaf -Dstrip=true -j1` replaced a stale binary
+  that omitted the distributed lag warning on every run. From
+  `go/pkg/sources`, set `GREPAF_TEST_BINARY` to that binary. Three runs
+  of the five federation, inference, collaboration, distributed read
+  and delivery revocation cases passed. This CLI suite is main-only.
+  Nectar `2921af2` passed all 31 checks in `npm run test:hosted`.
+- [x] The full 15-case hourly suite passed in 373.39 s on main and
+  530.63 s on v0.3.x before final deadline tightening. The distributed
+  120,000-row control used 16 shards, four readers and 20 batches.
+  Main completed 12 reads with p99 2679 ms. The release branch completed
+  10 with p99 3284 ms. Concurrent compilation makes these correctness
+  observations unsuitable as comparative throughput benchmarks.
+  An additional tagged run on each branch checked that every changed
+  shard advanced strictly between distinct observed batch IDs.
+- [x] With the shared native admission deadline, the ranked suite passed
+  19 cases per branch. The retained suite passed 22 on main and 25
+  on v0.3.x, including cold metadata validation without a witness ring.
+  Main also verified signed temporary-relation close after request
+  allocator exhaustion. Both suites reported zero skips and leaks.
+- [x] Cloud CLI and SDK at `8157429` passed 60 tests filtered with
+  `Source|Personal|Slack`. Nectar `2921af2` passed 20 source tests and
+  TypeScript checking. Mixed access changes refresh both catalog and
+  connections without query replay. Discard generated answers and
+  require an unchanged catalog revision before retaining unaffected hits.
+- [x] After bounding admission, 30 consecutive rounds of the compiled
+  ranked cohort suite subset passed on both branches (13 cases per
+  round including two-owner statistics, no skips or reported leaks).
+  With `ANTFLY_RUN_PROFILE_BENCH_TESTS=1`, pass both suite filters
+  `retained read client search cohort` and `aggregation completeness preserves global ranked scores and metrics after writes to two fenced owners`.
+  This subset does not exercise the retained transport allocator.
+- [x] The restart and distributed minimum tests passed on both local
+  HTTP builds. A same-name, same-shard-count recreation rejects the
+  original floor for text, hybrid and terms requests before returning
+  any hits, buckets or owner proofs. The new floor succeeds. Normal
+  table restore derives new physical groups from the incarnation
+  generation while retaining document identity. A restore that rewinds
+  the entire deployment at unchanged lineage is a separate open case.
+- [x] Local HTTP builds after the contention pacing change passed 23
+  selected cases on main and 22 on v0.3.x, plus seven native Go Sources
+  tests on each including restart. Five repeats per branch of
+  `pytest -qs e2e/antfly/test_hourly_statement.py -k 'tagged or restart_indexed or latency_bins'`
+  passed. With four concurrent readers, four shards and ten tagged
+  960-row replacements per run, main returned 157 reads and v0.3.x
+  returned 287. No mixed versions, bad buckets or HTTP failures.
+  Per-run p99 ranged from 1741 to 3934 ms on main and 1124 to 1749 ms
+  on v0.3.x. Before pacing, two main runs hit HTTP 504. This is a
+  regression check, not latency qualification. Repeat after tightening
+  admission deadlines and test scans exceeding the candidate budget.
+- [x] Colony `1df707ac9` passed PostgreSQL recovery after a simulated
+  final permission audit 429. Same-run target proofs avoided duplicate
+  reads and merges. A revoked grant blocked publication. A missing row,
+  changed projection or new run forced fresh reads. Colony `6febcafd7`
+  excluded missing credentials from live discovery while retaining
+  owner repair. Nectar `cd5c9ea` passed 19 source tests and type checking
+  including suppression of disabled grants in stale catalog results.
+- [ ] Live Nectar still lists only Engineering as searchable with
+  unknown consistency. Personal Drive and Gmail are partial, Calendar
+  failed, and no Slack live target was listed. No link between these
+  historical failures and the local reproductions has been established.
+  The rebuilt grepaf returned one Engineering hit with partial false,
+  unretained consistency and no freshness or shard observations.
+  Verify fresh live consent and two employees before rollout.
+
+- [x] At main `9a8ab83222` and v0.3.x `e916363222`, the retained
+  snapshot suites passed 21 and 24 cases respectively, including
+  cleanup after cancellation with an exhausted request allocator.
+  The client uses a separate 1 MiB cleanup budget and keeps the
+  transport's 100 ms cleanup timeout and current authorization.
+  Unreachable owners must still expire abandoned leases.
 - [x] Colony `b596517d6` passed the PostgreSQL route test with a
   simulated older catalog writer replacing the digest under the same
   version. The replacement stayed unqualified until separately bound.
@@ -84,6 +171,18 @@ Historical task lists below describe individual experiments only.
   and reader versions. A volatile owner lease still guards delivery.
   Persisting the coordinator ring or comparing Raft indexes cannot
   substitute for this proof.
+
+  For a durable head, check the existing TableTransitionFence inside
+  metadata replicated apply, in the same transaction as the head
+  update. Require the expected incarnation, generation, zero active
+  transitions and exact ordered range descriptors including effective
+  identity namespace. Membership alone authenticates only the group set.
+  Compare the previous head and require non-regression per owner within
+  the same lineage. Discard proposals from replaced routes. Persist
+  only after releasing owner fences. A coordinator must reacquire
+  independent matching readers and recheck current access. A head
+  record alone cannot make a retired generation readable. This transition
+  and the matching storage retention protocol remain unimplemented.
 
 - [x] Nectar `cb1f9ac` passed 17 source tests and TypeScript checking.
   The personal account ID joins the live catalog entry. Workspace labels
@@ -139,9 +238,9 @@ Historical task lists below describe individual experiments only.
   No deployed digest was qualified. Production still reports Engineering
   searchable with unknown consistency, partial Gmail and Drive imports,
   failed Calendar and no discoverable live Slack source.
-- [ ] Qualify direct provisioned owner replacement during scoring.
-  The original root generations must remain valid at response handoff.
-  Revalidate the topology when structural admission has been released.
+- [ ] Repeat the provisioned root swap with actual remote owner
+  replacement. The in-process generation check above exercises only
+  one part of the delivery fence.
 - [x] Raw read-only Parquet append and concurrent index replacement.
   Run `python -m pytest e2e/antfly/test_lake_sql.py -k native_remote_incremental_generations`
   from `zig` with PyArrow and `ANTFLY_BIN` set to the stripped server.
@@ -369,7 +468,7 @@ request deadline or five seconds. Execution is never retried. The Python
 negative control checks all 4,094 proper nonempty prefix subsets for
 each of the two alternating write sizes on both branches.
 
-### Cross-shard acceptance checklist
+### Cross-shard experiment history
 
 - [ ] Qualify cold acquisition under load. After admission, the coordinator
   freezes the vector from the overlapping validated primary fences. It
@@ -682,19 +781,23 @@ Pass the previous result's opaque `revision_token` back in
 The token retains no readers. It names a lower bound, never an exact
 snapshot, authorization or proof of atomic visibility.
 
-The first format checks table name and payload integrity. Distributed
-reads also bind the table incarnation from the pinned cohort and check
-it against the prepared route before admission and again at delivery.
-Database lineage binding for scalar reads and issuance on write
-receipts remain open.
+When the metadata authority supplies an incarnation, distributed tokens
+use the rev2 domain derived from that incarnation, metadata group, table
+ID and topology epoch. Admission and response encoding check all shard
+floors. Reject a missing domain on a bound route, malformed incarnation,
+or changed route. A checksum detects corruption. It conveys no privilege.
+Legacy rev1 remains unscoped on scalar and unbound routes. Same-cluster
+restore with unchanged routing metadata still requires a durable reset
+lineage. Scalar lineage and write receipt issuance are also open.
 The coordinator validates the exact group set and checks each pinned
 reader independently. Workers never wait for an individual floor under
 the acquisition fence. Release insufficient cohorts before waiting.
 
 - [ ] Verify opaque bounds, malformed inputs, timeouts, writer progress,
   text, hybrid and terms on both branches.
-- [ ] Reuse an observed token for accelerated hourly and exact scan reads.
-  Require identical quiet revisions and buckets including empty ranges.
+- [x] The 12-case hourly runs above reuse an observed token in both
+  accelerated and exact compound scan paths. The quiet responses have
+  identical per-owner revisions, token and buckets, including empty ranges.
 
 ### Fenced primary history
 
