@@ -126,6 +126,8 @@ func TestMigrationCutover(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				path := strings.TrimPrefix(r.URL.Path, "/tables/grepstein_corpus")
 				switch {
+				case path == "":
+					fmt.Fprint(w, `{"indexes":{"full_text_index_v1":{"type":"full_text"},"document_text":{"type":"full_text","sources":[{"artifact":"document_chunks_v1"}]}}}`)
 				case path == "/artifacts":
 					source := "document_units_v2"
 					if problem == "miswired" {
@@ -137,7 +139,7 @@ func TestMigrationCutover(t *testing.T) {
 				case path == "/documents/doc/artifacts/document_units_v2":
 					json.NewEncoder(w).Encode(map[string]any{"source_url": doc["url"], "generation": 1, "unit_count": 1, "ocr_attempted_count": 1, "ocr_failed_count": 0, "route_type": "pdf", "merge_status": "converged", "manifest_json": `{"ocr_attempted_count":1,"ocr_failed_count":0,"incomplete_unit_count":0,"retryable_incomplete_unit_count":0}`})
 				case strings.HasPrefix(path, "/indexes/"):
-					if problem == "attach" && path != "/indexes/full_text_index_v0" {
+					if problem == "attach" && path != "/indexes/full_text_index_v1" {
 						if r.Method == "GET" {
 							http.NotFound(w, r)
 							return
@@ -233,5 +235,19 @@ func TestVersionedTableSelection(t *testing.T) {
 	}
 	if err := migrateCmd([]string{"--action", "promote", "--pipeline", "v2", "--table", table, "--idempotency-key", "switch"}); err == nil || !strings.Contains(err.Error(), "configure PDF text_index") {
 		t.Fatal("promoted unused alias", err)
+	}
+}
+
+func TestMigrationSourceIndex(t *testing.T) {
+	for _, version := range []string{"full_text_index_v0", "full_text_index_v1"} {
+		got, err := migrationSourceIndex([]byte(fmt.Sprintf(`{"indexes":{"%s":{"type":"full_text","sources":[]}}}`, version)))
+		if err != nil || got != version {
+			t.Fatal(got, err)
+		}
+	}
+	for _, raw := range []string{`{}`, `{"indexes":{"full_text_index_v0":{"type":"full_text","sources":[{"artifact":"chunks"}]}}}`, `{"indexes":{"full_text_index_v1":{"type":"full_text","artifact_name":"chunks"}}}`, `{"indexes":{"full_text_index_v0":{"type":"full_text"},"full_text_index_v1":{"type":"full_text"}}}`} {
+		if _, err := migrationSourceIndex([]byte(raw)); err == nil {
+			t.Fatal("accepted", raw)
+		}
 	}
 }
