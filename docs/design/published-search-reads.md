@@ -62,6 +62,43 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
 
 ### December 17, owner execution and recovery
 
+- [x] `4b9611fca9` / `4458070d49` passed four frontier, 30 ranked
+  and three selected compiled owner cases per branch. The metadata
+  transaction supplies each previous revision, sequence domain and
+  document identity with the predecessor digest. A duplicate cut,
+  a rewind, or equal revision with different identity produces no
+  candidate. One changed owner cannot compensate for another owner's
+  reset. Committed apply still verifies placement and predecessor.
+  This suppresses redundant proposals after a head exists. Concurrent
+  issuers of the same initial cut still need a shared admission policy.
+- [x] Before that issuance change, `dfaf843bac` / `7b6f4e9e73` built
+  with `zig build antfly -Dstrip=true -j1` (86 and 84 steps).
+  Both passed seven cases in `python3 scripts/ci/check_source_native.py
+  --no-build` and complete, changed and failed catalog pagination
+  with their branch-specific CLI. Main also passed the grepaf
+  distributed published-read test.
+- [x] The same two binaries passed all 18 selected HTTP cases with
+  `1fd3ea1f32` / `a93095417e` as test inputs. Four shards and 8,192
+  rows now exercise creation, drop and recreation. Each stable domain
+  compares its materialized hourly result against exact scans with
+  both field orders and identical observed revisions. Under 20 writes
+  and four readers the 120,000-row 16-shard case completed 19 reads
+  on main and 10 on v0.3.x with zero mixed bins or spurious 503s.
+  Read p99 was 1,727 and 3,689 ms respectively. The small samples and
+  concurrent compilation make these correctness runs unsuitable for
+  release latency comparisons. Repeat on a quiet host.
+
+
+- [x] `655201cdc7` / `91780d66a7` passed 30 tests per branch in
+  `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1`. A fresh
+  coordinator with no witness cache reads the first coordinator’s
+  serialized candidate via a fixture lookup. It serves exactly
+  `[103, 206, 305]` at targets `[105, 207, 309]`. Advancing any one
+  reader disqualifies that cut. When reacquisition loses authority,
+  the statement fails as a whole and releases all pins and fences.
+  This exercises the handoff contract. A live owner issuing the record
+  through consensus and replacing a replica remains a release gate.
+
 - [x] `d800bcc392` / `6af2b71fa3` passed 29 tests per branch in
   `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1`. The
   hosted and provisioned full-route checks classify the worker input
@@ -86,8 +123,22 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
   members, custom builders and externally supplied apply queues before
   enabling it. Test same-ID process replacement before startup and on
   the transport session. A prior status probe cannot certify a later
-  process. Include an actual stalled apply queue and a snapshot-only
-  replacement in the restart suite.
+  process. Exercise the full replacement sequence in a mixed cluster.
+- [x] `dfaf843bac` / `7b6f4e9e73` passed
+  `zig build antfly-system-catalog-host-test -Dstrip=true -j1`
+  and the selected compiled storage owner suite on both branches.
+  The original catalog host target matched no named tests. The restore
+  root now runs the default owner, restart and custom builder fixtures.
+  The builder binds its own guard at startup. A preinstalled queue
+  cannot borrow a checkpoint from an inactive builder. Without an
+  admission hook a managed host rejects new frontier commands.
+- [x] Both direct frontier suites passed four tests with the real
+  queued metadata apply worker. With log index 1 already restored,
+  a proposed learner is fenced while the application checkpoint is 0.
+  After draining the queue the checkpoint reaches 1 and the durable
+  decoder requirement still fences that learner. A failed observation
+  stays closed until the next successful read. A checkpoint from a
+  different metadata group cannot advance this guard.
 - [x] Colony `8a72339a1` passed 49 focused tests (299 with subtests)
   against disposable PostgreSQL 18. Transient SQL lookup failures retry
   within the same run. Revocation before retry prevents provider I/O.
@@ -880,12 +931,16 @@ binary. Run each build serially.
 ```sh
 unset ANTFLY_STATEFUL_URL ANTFLY_STATEFUL_API_ROOT
 zig build antfly-api-ranked-cohort-test -Dstrip=true -j1 --summary all
+zig build antfly-statement-frontier-test -Dstrip=true -j1 --summary all
+zig build antfly-raft-restore-test -Dstrip=true -j1 --summary all
+zig build antfly-system-catalog-host-test -Dstrip=true -j1 --summary all
+zig build antfly-storage-owner-test '-Dstorage-owner-test-filter=selected owner readiness compiled' -Dstrip=true -j1 --summary all
 zig build antfly-storage-db-txn-test -Dstrip=true -j1 --summary all
 zig build antfly-api-retained-snapshot-test -Dstrip=true -j1 --summary all
 zig build lake-native-source-test -Dstrip=true -j1 --summary all
 zig build antfly -Dstrip=true -j1 --summary all
 export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
-python -m pytest -q e2e/antfly/test_hourly_statement.py
+python -m pytest -q -s -rs --tb=short e2e/antfly/test_hourly_statement.py e2e/antfly/test_aggregations.py -k "hourly_statement or distributed_minimum_revisions"
 python -m pytest -q e2e/antfly/test_lake_sql.py -k native_remote_incremental_generations
 ```
 
