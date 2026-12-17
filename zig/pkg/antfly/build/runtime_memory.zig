@@ -47,6 +47,12 @@ pub const CompileMemoryProfile = struct {
 };
 
 pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProfile) usize {
+    // On Apple Silicon the stripped static Linux distributed archive
+    // peaked at 14,389,723,136 bytes. Leave 25% compiler headroom.
+    if (unit == .distributed and profile.host.os.tag == .macos and profile.host.cpu.arch == .aarch64 and
+        profile.target.os.tag == .linux and profile.target.cpu.arch == .aarch64 and profile.target.abi == .musl and
+        profile.optimize == .fast and profile.strip)
+        return 17 * 1024 * 1024 * 1024;
     // New operation owner: retain conservative admission until matched profiles
     // measure it. Historical seven-unit samples do not qualify this archive.
     if (unit == .local_query) return @as(usize, if (profile.optimize == .debug) 8 else 12) * 1024 * 1024 * 1024;
@@ -457,6 +463,19 @@ test "macOS default API admission covers the native lake peak within the local c
     try std.testing.expect(claim >= peak + peak / 10);
     try std.testing.expect(claim <= budget);
     try std.testing.expect(claim + runtimeCompileMaxRss(.distributed, profile) > budget);
+}
+
+test "Apple Silicon static Linux distributed compilation fits measured peak" {
+    const host = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos });
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl });
+    const peak = 14_389_723_136;
+    try std.testing.expect(runtimeCompileMaxRss(.distributed, .{
+        .host = host,
+        .target = target,
+        .optimize = .fast,
+        .strip = true,
+        .cpu_inference = false,
+    }) >= peak + peak / 4);
 }
 
 test "measured release reservations admit storage with inference and preserve unmeasured profiles" {
