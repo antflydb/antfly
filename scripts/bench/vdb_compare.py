@@ -216,10 +216,32 @@ def checkpoint_layouts(attempts, *, broad_only=False):
         prefix, build, wait, written = map(int, values)
         if not prefix:
             continue
+        if broad_only:
+            # Independently check the threshold used for this comparison.
+            # IDs can be retired within the prefix, so the ratio may exceed 1.
+            counts = (start.get("changed_scan_keys"), start.get("node_count"))
+            if not all(v and v.isdecimal() for v in counts):
+                continue
+            keys, nodes = map(int, counts)
+            if (
+                start.get("trigger") != "wal"
+                or prefix < 128 * 2**20
+                or nodes <= 1
+                or keys < nodes - nodes // 4
+            ):
+                continue
         row = totals.setdefault(
             kind, dict(count=0, prefix_bytes=0, build_ns=0, wait_ns=0, written_bytes=0)
         )
         row["count"] += 1
+        if broad_only:
+            ratio = keys / nodes
+            row["min_changed_per_node"] = min(
+                row.get("min_changed_per_node", ratio), ratio
+            )
+            row["max_changed_per_node"] = max(
+                row.get("max_changed_per_node", ratio), ratio
+            )
         row["prefix_bytes"] += prefix
         row["build_ns"] += build
         row["wait_ns"] += wait

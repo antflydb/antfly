@@ -244,10 +244,12 @@ Each experimental arm changes one setting from shipping.
   owns the publication fence, retry without opening a mutation capture.
   The 512 MiB append limit remains authoritative.
 * **broad** enables `ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE`. Compare a
-  full native rewrite with patch reconstruction when one overlay touches
-  at least three quarters of the published node count. Only WAL-triggered
-  builds with at least 128 MiB of committed WAL and a native vector
-  directory qualify. Incremental row mode retains its existing policy.
+  full native rewrite with patch reconstruction when distinct scan keys
+  changed across the uncheckpointed prefix reach three quarters of the
+  published node count. Repeated changes count once across replay windows.
+  A collapse retains the union and a new checkpoint starts a fresh count
+  with only the rebased suffix. Only WAL-triggered builds with at least
+  128 MiB of committed WAL and a native vector directory qualify. Incremental row mode retains its existing policy.
 
 Inspect `checkpoint_work.events` for `headroom_blocked_builds` (once per
 deferred builder), `headroom_rejected` (a hard rejection preceded that
@@ -261,8 +263,11 @@ larger full checkpoint may save random reads at the cost of more writes.
 For the broad policy, compare `checkpoint_work.broad_eligible_layouts`
 across arms. The same eligibility check runs on shipping. Require a
 published eligible delta in shipping and an eligible full rewrite in
-the broad arm. Older logs without the eligibility field cannot pass
-this check. A worker start alone cannot demonstrate publication. These
+the broad arm. The report checks the WAL trigger, prefix size and count
+of distinct changed scan keys against the node count. It includes the minimum and
+maximum changed keys per node across those publications. Retired keys
+can make this ratio exceed one. Older logs without those fields cannot
+pass this check. A worker start alone cannot demonstrate publication. These
 cohorts control for the policy threshold, but may cover different WAL
 prefixes. Compare whole-run costs through catch-up as well.
 Use `handoff.full`, `handoff.delta` and `handoff.compact_deltas` to compare
@@ -287,6 +292,17 @@ waiting for a capture to finish does not establish that the policy ran.
 Require at least one completed handoff with `during_source_capture=1`.
 Compare publication wait, installation time and replay progress separately.
 The two-arm comparator also accepts `--policy headroom` or `--policy broad`.
+
+The `independent maintenance broad checkpoint selection` regression
+uses nine nodes. Two batches both change keys 1 through 6. Summing
+batch sizes would incorrectly select a full rewrite. A third batch
+changes key 7, crossing the threshold even though no individual batch
+reaches it. The previous largest-batch rule misses that transition.
+Selection uses a counter carried by each pinned generation. Building
+that counter requires probes of earlier in-memory overlays on the first
+change to a key in a batch. Include this cost when comparing ingestion
+throughput against a revision without the counter. The shipping and
+broad arms of the same binary both pay it.
 
 To decide whether incremental blocks earn their additional complexity,
 use the same workload with `--arm rows`. This enables only

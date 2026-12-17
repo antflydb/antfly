@@ -4365,6 +4365,9 @@ const ExperimentalPostingReadGeneration = struct {
     /// bounded by allocation-free ownership transfer when no query lease is
     /// active; foreground readers never trigger a cloned aggregate.
     overlay_depth: u32 = 0,
+    // Distinct changed scan keys since the pinned base. Only unpublished
+    // overlays mutate this counter. The immutable base itself starts at zero.
+    changed_scan_keys: u64 = 0,
     root: ?*ExperimentalPostingReadState = null,
     parent: ?*ExperimentalPostingReadGeneration = null,
     values: ExperimentalPostingGenerationValues = .empty,
@@ -4422,6 +4425,7 @@ const ExperimentalPostingReadGeneration = struct {
             .row_ingest_deadline_ns = parent.row_ingest_deadline_ns,
             .row_urgent = parent.row_urgent,
             .overlay_depth = parent.overlay_depth +| 1,
+            .changed_scan_keys = parent.changed_scan_keys,
             .parent = parent,
         };
         if (experimentalPostingRootState(parent)) |state| {
@@ -4708,7 +4712,20 @@ const ExperimentalPostingReadGeneration = struct {
     }
 
     fn recordChangedLeafAdmission(self: *@This(), posting_id: u64, cost: ExperimentalPostingLeafScan) !void {
-        try self.leaf_scan_bytes.put(self.alloc, posting_id, cost);
+        const slot = try self.leaf_scan_bytes.getOrPut(self.alloc, posting_id);
+        slot.value_ptr.* = cost;
+        if (!slot.found_existing) {
+            // Only inspect in-memory maps. Never resolve values or traverse
+            // the immutable base directory to make a layout decision.
+            var ancestor = self.parent;
+            while (ancestor) |prior| : (ancestor = prior.parent) {
+                if (prior.root != null) {
+                    self.changed_scan_keys += 1;
+                    break;
+                }
+                if (prior.leaf_scan_bytes.contains(posting_id)) break;
+            }
+        }
         self.scan_admission.observeLeaf(cost.vector_count, cost.bytes);
         if (self.values.get(experimentalPostingValueKey(posting_id, .quantized_checkpoint))) |stored| {
             const stats = if (stored) |blob| if (posting_rows.isManifest(blob.bytes()))
@@ -6128,21 +6145,12 @@ fn shouldFoldPostingSuffix(state: ?*const ExperimentalPostingReadState, delta_co
     return suffix_bytes <= limit;
 }
 
-/// A classic delta rebuilds a complete serving row for each affected
-/// leaf in addition to reconstructing and patching its old encoded value.
-/// Count one overlay at a time: the largest map is a lower bound on the
-/// distinct touched IDs, even if every child updates the same leaves.
-/// Never walk the leaf maps or fault payloads under checkpoint admission.
+/// Check breadth across the complete uncheckpointed prefix. Counting
+/// each touched scan key once avoids overestimating repeated hot writes.
+/// This decision runs under admission, so it must not walk maps or do I/O.
 fn broadPostingOverlay(generation: *const ExperimentalPostingReadGeneration) bool {
     const nodes = generation.search_view.node_count;
-    if (nodes <= 1) return false;
-    const floor = nodes - nodes / 4;
-    var cursor: ?*const ExperimentalPostingReadGeneration = generation;
-    while (cursor) |current| : (cursor = current.parent) {
-        if (current.root != null) break;
-        if (current.leaf_scan_bytes.count() >= floor) return true;
-    }
-    return false;
+    return nodes > 1 and generation.changed_scan_keys >= nodes - nodes / 4;
 }
 
 fn shouldStartExperimentalPostingCheckpoint(wal_bytes: u64, delta_segment_count: usize) bool {
@@ -10348,6 +10356,9 @@ pub const HBCIndex = struct {
         replacement.values = merged;
         merged_owned = false;
         replacement.leaf_scan_bytes = merged_leaf_scan_bytes;
+        // Collapse preserves the union, even when the merge stops at a
+        // retained preparation boundary instead of the immutable root.
+        replacement.changed_scan_keys = newest.changed_scan_keys;
         merged_leaf_scan_bytes_owned = false;
         replacement.scan_admission = newest.scan_admission;
         replacement.row_debts = merged_row_debts;
@@ -11143,7 +11154,7 @@ pub const HBCIndex = struct {
         // successful publication should restart the row quiet period.
         if (!scan_only) self.row_checkpoint_schedule.last_checkpoint_activity.store(nowNs(), .release);
         build.lock_deferrals_at_start = self.posting_publication_lock_deferrals.load(.monotonic);
-        std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s} broad_rewrite={} broad_eligible={}", .{
+        std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s} broad_rewrite={} broad_eligible={} changed_scan_keys={} node_count={}", .{
             build.segment_generation,
             build.covered_source_sequence,
             build.flattened_wal_bytes,
@@ -11153,6 +11164,8 @@ pub const HBCIndex = struct {
             @tagName(trigger),
             broad,
             broad_eligible,
+            source_generation.changed_scan_keys,
+            source_generation.search_view.node_count,
         });
         return true;
     }
@@ -30840,6 +30853,8 @@ test "independent maintenance rebases admitted WAL leaves without rereading a co
     const successor = try live.rebaseOnto(original, staged, 2, 1, 100, 2, 1);
     defer successor.release();
     try std.testing.expectEqualDeep(live.scan_admission, successor.scan_admission);
+    try std.testing.expectEqual(1, successor.changed_scan_keys);
+    try std.testing.expectEqual(0, staged.changed_scan_keys);
     try std.testing.expectEqual(try live.leafScanBytes(11, true), try successor.leafScanBytes(11, true));
     try std.testing.expectEqual(0, verification.load(.acquire));
     // A newer tombstone must supersede the older cost. Without an
@@ -30862,16 +30877,29 @@ test "independent maintenance broad checkpoint selection never sums repeated ove
     defer root.release();
     const first = try ExperimentalPostingReadGeneration.createOverlay(alloc, root, 2, 0, 0);
     defer first.release();
+    const cost: ExperimentalPostingLeafScan = .{ .bytes = .{ .filtered = 10, .unfiltered = 20 } };
+    first.search_view.node_count = 9;
+    for (1..7) |id| try first.recordChangedLeafAdmission(id, cost);
     const second = try ExperimentalPostingReadGeneration.createOverlay(alloc, first, 3, 0, 0);
     defer second.release();
     second.search_view.node_count = 9;
-    for (1..7) |id| {
-        try first.leaf_scan_bytes.put(alloc, id, .{ .bytes = .{ .filtered = 10, .unfiltered = 20 } });
-        try second.leaf_scan_bytes.put(alloc, id, .{ .bytes = .{ .filtered = 10, .unfiltered = 20 } });
-    }
+    for (1..7) |id| try second.recordChangedLeafAdmission(id, cost);
+    try second.recordChangedLeafAdmission(6, cost);
     try std.testing.expect(!broadPostingOverlay(second));
-    try first.leaf_scan_bytes.put(alloc, 7, .{ .bytes = .{ .filtered = 10, .unfiltered = 20 } });
-    try std.testing.expect(broadPostingOverlay(second));
+    const third = try ExperimentalPostingReadGeneration.createOverlay(alloc, second, 4, 0, 0);
+    defer third.release();
+    third.search_view.node_count = 9;
+    try third.recordChangedLeafAdmission(7, cost);
+    // The threshold is reached across three windows, never in one.
+    try std.testing.expect(broadPostingOverlay(third));
+    try std.testing.expect(!broadPostingOverlay(second));
+    const sibling = try ExperimentalPostingReadGeneration.createOverlay(alloc, first, 4, 0, 0);
+    defer sibling.release();
+    sibling.search_view.node_count = 9;
+    try sibling.recordChangedLeafAdmission(1, cost);
+    try std.testing.expect(!broadPostingOverlay(sibling));
+    try std.testing.expectEqual(6, sibling.changed_scan_keys);
+    try std.testing.expectEqual(7, third.changed_scan_keys);
     try std.testing.expect(!broadPostingOverlay(root));
 }
 
@@ -31054,6 +31082,8 @@ test "background posting checkpoint preserves concurrent same-sequence WAL tail"
         try std.testing.expect((try idx.collapseExperimentalPostingReadOverlays()) > 0);
         const shared_collapsed_generation = idx.experimental_posting_read_generation.?;
         try std.testing.expect(shared_collapsed_generation != pre_collapse_generation);
+        try std.testing.expectEqual(pre_collapse_generation.changed_scan_keys, shared_collapsed_generation.changed_scan_keys);
+        try std.testing.expectEqual(shared_collapsed_generation.leaf_scan_bytes.count(), shared_collapsed_generation.changed_scan_keys);
         try std.testing.expect(shared_collapsed_generation.parent.?.root != null);
         try std.testing.expectEqual(
             vector_four_blob,
