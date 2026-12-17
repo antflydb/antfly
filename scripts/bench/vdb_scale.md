@@ -99,6 +99,14 @@ as well. Before each checkpoint the fixture requires the new suffix to be
 searchable while consolidation remains at the previous boundary.
 `external_fetches` counts calls during apply, excluding the ranking checks.
 
+`checkpoint_suffix` summarizes the four updates per arm. Divide inserts
+by the sum of apply, build and publish seconds for a serial rate excluding
+validation. `bytes_per_row` includes logical WAL and segment output.
+Probe p95 covers sequential searches before each publication. Recall
+uses the same queries against the final fixture oracle after clean reopen.
+Use these as fast diagnostics. The sustained driver measures concurrent
+latency, process restart, device traffic and the complete query set.
+
 With `ANTFLY_BENCH_RESIDENT_PATCH=1`, the test writer constructs optional
 patches only when the base already resides in the decoded patch cache.
 On misses it writes complete values. Compare `patch_savings`, `written`,
@@ -114,6 +122,20 @@ fragmented replacement with at least 4 KiB on both sides and a base
 of at most 512 KiB. A positive bit still requires a full key comparison.
 Compare `encode_ns` and total build time. Run `zig build lib-vectorindex-test`
 to verify identical encoded patches, including deliberate bit collisions.
+
+### Isolate conversion cost
+
+For the rows arm, set `ANTFLY_BENCH_ROW_PROMOTIONS` to limit conversion
+attempts on existing classic leaves per mutation capture. Compare zero,
+12 and an unset limit. New leaf IDs remain eligible and existing native
+leaves keep their normal update path. Report actual attempts from
+`promotions` and compare WAL plus checkpoint bytes over all four updates.
+A smaller first WAL can hide larger subsequent checkpoint writes.
+
+Separately set `ANTFLY_BENCH_ROW_BASE=1` to enable native rows during
+the initial capture. Report the initial build cost separately since
+this changes the starting representation. Both switches are test-only.
+The full and delta controls always start with classic leaves.
 
 ### Test WAL pruning independently
 

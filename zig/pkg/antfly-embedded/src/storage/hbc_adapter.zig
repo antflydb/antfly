@@ -2696,9 +2696,10 @@ const ExperimentalPostingReadState = struct {
     obsolete_delta_scan_bytes: u64 = 0,
     compact_obsolete_scans: bool = false,
     row_debts: std.AutoHashMapUnmanaged(u64, NativePostingRowDebt) = .empty,
-    // Format hints for optional delta scan construction only. This set
+    // Only a completed catalog can rule out the row format. Membership
     // never proves query visibility, chunk integrity, or readiness.
     row_manifests: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    row_manifests_ready: bool = false,
     row_space: RowSpace = .{},
     row_observed_ns: u64 = 0,
     row_layouts: std.AutoHashMapUnmanaged(u64, posting_rows.ManifestStats.Layout) = .empty,
@@ -3297,6 +3298,7 @@ const ExperimentalPostingReadState = struct {
     }
 
     fn rebuildRowDebt(self: *ExperimentalPostingReadState) !void {
+        self.row_manifests_ready = false;
         self.row_space = .{};
         self.row_observed_ns = nowNs();
         if (!try self.hasValue(0, .row_chunk)) return;
@@ -3304,7 +3306,7 @@ const ExperimentalPostingReadState = struct {
         defer ids.deinit(self.alloc);
         var skip: usize = 0;
         if (self.retainedPrefix()) |previous| {
-            if (try previous.hasValue(0, .row_chunk)) {
+            if (previous.row_manifests_ready and try previous.hasValue(0, .row_chunk)) {
                 skip = previous.segments.len;
                 self.row_layouts = try previous.row_layouts.clone(self.alloc);
                 self.row_debts = try previous.row_debts.clone(self.alloc);
@@ -3370,6 +3372,7 @@ const ExperimentalPostingReadState = struct {
                 self.row_urgent = self.row_urgent or debt.urgent();
             }
         }
+        self.row_manifests_ready = true;
     }
 
     fn inheritRowDebt(self: *@This(), source: *ExperimentalPostingReadGeneration) void {
@@ -4481,6 +4484,29 @@ const ExperimentalPostingReadGeneration = struct {
         return root.row_manifests.contains(id) and try self.leafScanEntryUnmodified(id);
     }
 
+    // A row cursor applies to the entire index, including unconverted
+    // classic leaves. Avoid reconstructing a protobuf from a scan block
+    // or a patch chain just to reject it as a row manifest. The first
+    // overlay value (including a tombstone) wins over the pinned root.
+    // Unknown roots still require the normal storage lookup.
+    fn rowManifestKnown(self: *const @This(), id: u64) ?bool {
+        const key = experimentalPostingValueKey(id, .quantized_checkpoint);
+        var current: ?*const @This() = self;
+        while (current) |generation| : (current = generation.parent) {
+            if (generation.values.get(key)) |stored| {
+                return if (stored) |blob| posting_rows.isManifest(blob.bytes()) else false;
+            }
+            if (generation.root) |state| {
+                if (state.materialized.get(key)) |stored| {
+                    return if (stored.bytes) |bytes| posting_rows.isManifest(bytes) else false;
+                }
+                if (!state.row_manifests_ready) return null;
+                return state.row_manifests.contains(id);
+            }
+        }
+        return null;
+    }
+
     fn rowView(self: *ExperimentalPostingReadGeneration, posting_id: u64) !?*NativePostingRows {
         return self.readRows(posting_id, null);
     }
@@ -4505,6 +4531,7 @@ const ExperimentalPostingReadGeneration = struct {
         // cursor against this immutable owner. Avoid probing mapped segments
         // again, including when a later overlay inherits the same leaf.
         if (self.cachedRows(posting_id)) |rows| return rows;
+        if (self.rowManifestKnown(posting_id) == false) return null;
         // Only cold scoring misses enter the storage queue. Mutation and
         // checkpoint callers may already own admission. Never wait under
         // row_mu, and recheck the cache after another reader gets ahead.
@@ -6406,6 +6433,8 @@ pub const HBCIndex = struct {
     idle_row_sample_test: if (builtin.is_test) ?struct { now: u64, total: u64, excess: u64 } else void = if (builtin.is_test) null else {},
     pause_checkpoint_for_close_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     manual_checkpoint_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+    test_row_promotion_limit: if (builtin.is_test) ?usize else void = if (builtin.is_test) null else {},
+    test_row_promotions: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     /// Serializes ownership transfer of the asynchronous checkpoint build.
     /// Write, idle-maintenance, and recovery lanes can all observe one
     /// completed build; only one may detach and destroy it.
@@ -12178,6 +12207,7 @@ pub const HBCIndex = struct {
         self.experimental_posting_capture_max_mutation_sequence = self.experimental_posting_capture_base_source_sequence;
         self.experimental_posting_cache_capture_active.store(true, .release);
         self.experimental_posting_capture_enabled = true;
+        if (builtin.is_test) self.test_row_promotions = 0;
         self.experimental_posting_capture_owner = owner;
         self.experimental_posting_capture_started_ns = nowNs();
     }
@@ -20011,8 +20041,14 @@ pub const HBCIndex = struct {
         // it remains a valid maintenance input; never protobuf-decode AFRM.
         const immutable = experimentalPostingGenerationFromTxn(txn);
         const generation = immutable orelse self.experimental_posting_mutation_base_generation orelse return null;
+        if (immutable == null) {
+            if (self.experimental_posting_captured_values.get(experimentalPostingValueKey(node_id, .quantized_checkpoint))) |staged| {
+                if (staged == null or !posting_rows.isManifest(staged.?.bytes())) return null;
+            } else if (generation.rowManifestKnown(node_id) == false) return null;
+        } else if (generation.rowManifestKnown(node_id) == false) return null;
+        // A pinned reader must never consult an in-flight writer's cursor.
         if (!try generation.hasValue(0, .row_chunk) and
-            !self.experimental_posting_captured_values.contains(experimentalPostingValueKey(0, .row_chunk))) return null;
+            (immutable != null or !self.experimental_posting_captured_values.contains(experimentalPostingValueKey(0, .row_chunk)))) return null;
         var key: [10]u8 = undefined;
         const encoded = self.getNamespaced(txn, .quant, encodeQuantKey(&key, node_id)) catch |err| switch (err) {
             error.NotFound => return null,
@@ -20054,6 +20090,15 @@ pub const HBCIndex = struct {
         };
         const node = try vectorindex_hbc.decodePackedNodeValue(bytes);
         if (!node.header.is_leaf or node.header.parent == 0 or node.ids_bytes.len != qs.getCount() * 8) return false;
+        if (builtin.is_test) if (self.test_row_promotion_limit) |limit| {
+            const generation = self.experimental_posting_mutation_base_generation.?;
+            if (node_id <= generation.search_view.node_count and !self.experimental_posting_captured_rows.contains(node_id) and
+                generation.rowManifestKnown(node_id) != true)
+            {
+                if (self.test_row_promotions >= limit) return false;
+                self.test_row_promotions += 1;
+            }
+        };
         const ids = try self.alloc.alloc(u64, qs.getCount());
         defer self.alloc.free(ids);
         for (ids, 0..) |*id, i| id.* = std.mem.readInt(u64, node.ids_bytes[i * 8 ..][0..8], .little);
@@ -36176,6 +36221,19 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
                     manager.storage_io.enabled = enabled;
                 }
                 try std.testing.expect((try overlay.readRows(leaf, &idx)).? == old_rows);
+                try std.testing.expect(pinned.rowManifestKnown(leaf) == true);
+                try std.testing.expect(overlay.rowManifestKnown(leaf) == true);
+                // A classic replacement or tombstone hides the inherited
+                // manifest without acquiring a cold I/O permit. An AFRM
+                // replacement below must still acquire one and validate.
+                for ([_]?[]const u8{ "classic", null }) |replacement_payload| {
+                    const shadow = try ExperimentalPostingReadGeneration.createOverlay(alloc, pinned, 65, pinned.wal_generation.load(.acquire), pinned.wal_committed_bytes.load(.acquire));
+                    defer shadow.release();
+                    try shadow.set(leaf, .quantized_checkpoint, replacement_payload);
+                    try std.testing.expect(shadow.rowManifestKnown(leaf) == false);
+                    try std.testing.expect(try shadow.readRows(leaf, &idx) == null);
+                    try std.testing.expect((try pinned.readRows(leaf, &idx)).? == old_rows);
+                }
                 const manifest = try old_rows.snapshot.encode();
                 defer old_rows.snapshot.alloc.free(manifest);
                 try overlay.set(leaf, .quantized_checkpoint, manifest);
@@ -40842,7 +40900,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
     const fixture = @import("segmented_hbc_bench.zig");
     const Layout = enum { full, delta, rows };
     const F = struct {
-        pub fn publish(idx: *HBCIndex, layout: Layout, through: usize) !void {
+        pub fn publish(idx: *HBCIndex, layout: Layout, through: usize) !fixture.CheckpointCost {
             const kind: ExperimentalPostingCheckpointKind = if (layout == .full) .full else .delta;
             const started = nowNs();
             if (!try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, kind)) return error.BuildNotStarted;
@@ -40867,6 +40925,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 @tagName(layout),       through,                     broad,             wal,                          result.segment_len,               prepared - started, installed - prepared, readers,            append,
                 patches.node_lookup_ns, patches.quantized_lookup_ns, patches.encode_ns, result.scan_build.rebuild_ns, gen.root.?.row_manifests.count(), patches.attempts,   patches.hits,         result.patch_count, result.patched_value_bytes - result.encoded_patch_bytes,
             });
+            return .{ .wal = wal, .segment = result.segment_len, .build_ns = prepared - started, .publish_ns = installed - prepared };
         }
     };
     try fixture.checkpoints(Layout, F);
