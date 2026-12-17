@@ -121,3 +121,58 @@ func TestCompareOCR(t *testing.T) {
 		t.Fatalf("%+v %v", diff, err)
 	}
 }
+
+func TestLegacyOCRBaseline(t *testing.T) {
+	const digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const locator = "gs://bucket/objects/sha256/" + digest + ".pdf?generation=23"
+	snapshot := func(name, url, hash string, legacy bool) ocrSnapshot {
+		n := 1
+		zero := 0
+		m := ocrInventory{Name: name, URL: url, ID: "doc", Generation: 1, Fingerprint: "fp", Count: 1, Route: "pdf", Failed: &zero, Attempted: &n, Incomplete: &zero, PDFDigest: hash}
+		refresh := &extractionRefresh{"published", 1}
+		if legacy {
+			refresh.Status = "unverified"
+			m.Incomplete = nil
+		}
+		b, _ := json.Marshal(m)
+		return ocrSnapshot{ID: "doc", Name: name, URL: url, Generation: 1, Fingerprint: "fp", Count: 1, Merge: "converged", Refresh: refresh, Raw: string(b)}
+	}
+	old := snapshot(corpusUnits, locator, "", true)
+	next := snapshot("document_units_v2", locator, digest, false)
+	diff, err := compareOCR(old, next)
+	if err != nil || !diff.BaselineUnverified || !diff.BaselineCoverageUnknown || !diff.BaselineDigestFromLocator {
+		t.Fatalf("%+v %v", diff, err)
+	}
+	if _, err := old.inventory(); err == nil {
+		t.Fatal("qualified legacy baseline")
+	}
+	for _, invalid := range []ocrSnapshot{
+		snapshot(next.Name, locator, "b"+digest[1:], false),
+		snapshot(next.Name, locator, "", false),
+		snapshot(next.Name, locator+"1", digest, false),
+		snapshot(next.Name, locator, digest, true),
+	} {
+		if _, err := compareOCR(old, invalid); err == nil {
+			t.Fatal("accepted invalid candidate")
+		}
+	}
+	for _, url := range []string{"gs://bucket/objects/sha256/" + digest + ".pdf", locator + "&generation=24"} {
+		if _, err := compareOCR(snapshot(old.Name, url, "", true), snapshot(next.Name, url, digest, false)); err == nil {
+			t.Fatal("accepted unpinned baseline")
+		}
+	}
+}
+
+func TestPageQualityInventory(t *testing.T) {
+	var legacy *pageQualitySummary
+	if q, err := legacy.counts(3); err != nil || q.Unknown != 3 {
+		t.Fatal(q, err)
+	}
+	evidence := pageQualitySummary{Version: 1, Accepted: 1, NeedsReview: 1}
+	if q, err := evidence.counts(3); err != nil || q.Unknown != 1 || q.NeedsReview != 1 {
+		t.Fatal(q, err)
+	}
+	if _, err := evidence.counts(1); err == nil {
+		t.Fatal("overlapping inventory accepted")
+	}
+}

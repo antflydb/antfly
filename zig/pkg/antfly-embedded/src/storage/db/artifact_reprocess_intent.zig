@@ -55,6 +55,20 @@ pub fn newReceipt(intent: *const [encoded_len]u8) [receipt_len]u8 {
 // honor the publication fence, retry reason and deadline, and safely do
 // a full reprocess when they don't recognize the selection.
 const incomplete_bit: u8 = 0x80;
+const quality_bit: u8 = 0x40;
+// Review receipts reserve the final byte of the fixed diagnostic area.
+pub fn reviewMask(raw: []const u8) u8 {
+    return if (reviewOnly(raw)) raw[diagnostic_receipt_len - 1] else 0;
+}
+pub fn reviewReceipt(intent: *const [encoded_len]u8, bits: u8) [diagnostic_receipt_len]u8 {
+    var receipt = incompleteReceipt(intent);
+    receipt[receipt_len] |= quality_bit;
+    receipt[diagnostic_receipt_len - 1] = bits;
+    return receipt;
+}
+pub fn reviewOnly(raw: []const u8) bool {
+    return incompleteOnly(raw) and raw[receipt_len] & quality_bit != 0;
+}
 pub fn incompleteReceipt(intent: *const [encoded_len]u8) [diagnostic_receipt_len]u8 {
     var result: [diagnostic_receipt_len]u8 = @splat(0);
     @memcpy(result[0..receipt_len], &newReceipt(intent));
@@ -100,8 +114,8 @@ pub fn observeRetry(raw: []const u8) ?RetryObservation {
     if (retry_at_ms == 0) return null;
     var observation: RetryObservation = .{ .reason = reason, .retry_at_ms = retry_at_ms };
     if (raw.len == diagnostic_receipt_len) {
-        observation.stage = std.enums.fromInt(RetryStage, raw[receipt_len] & ~incomplete_bit);
-        const code = std.mem.sliceTo(raw[receipt_len + 1 ..], 0);
+        observation.stage = std.enums.fromInt(RetryStage, raw[receipt_len] & ~(incomplete_bit | quality_bit));
+        const code = std.mem.sliceTo(raw[receipt_len + 1 .. raw.len - @as(usize, @intFromBool(reviewOnly(raw)))], 0);
         if (code.len != 0 and std.unicode.utf8ValidateSlice(code)) observation.error_code = RetryErrorCode.init(code);
     }
     return observation;
@@ -116,8 +130,12 @@ pub fn withRetry(raw: []const u8, accepted_sequence: u64, retry: RetryObservatio
     std.mem.writeInt(u64, revised[44..52], retry.retry_at_ms, .little);
     revised[52] = @backingInt(retry.reason);
     if (retry.stage) |stage| revised[receipt_len] = @backingInt(stage);
-    if (incompleteOnly(raw)) revised[receipt_len] |= incomplete_bit;
+    if (incompleteOnly(raw)) revised[receipt_len] |= raw[receipt_len] & (incomplete_bit | quality_bit);
     if (retry.error_code) |code| @memcpy(revised[receipt_len + 1 ..][0..code.len], code.slice());
+    if (reviewOnly(raw)) {
+        revised[diagnostic_receipt_len - 2] = 0;
+        revised[diagnostic_receipt_len - 1] = reviewMask(raw);
+    }
     return revised;
 }
 
@@ -283,8 +301,14 @@ test "extraction receipt publication fence accepts diagnostics and rejects a rep
     try std.testing.expectError(error.EnrichmentSourceChanged, requireSequence(View{ .receipt = null }, "receipt", 100));
 }
 
-test "incomplete selection survives retries without changing full reprocess" {
+test "extraction receipt requires its own publication witness and incomplete selection survives retries without changing full reprocess" {
     const target = encode("same recipe", 3);
+    var review = reviewReceipt(&target, 5);
+    try stampReceipt(&review, 89);
+    const retried = withRetry(&review, 89, .{ .reason = .transient, .stage = .ocr, .retry_at_ms = 42 }).?;
+    try std.testing.expect(reviewOnly(&retried));
+    try std.testing.expectEqual(5, reviewMask(&retried));
+    try std.testing.expectEqual(RetryStage.ocr, observeRetry(&retried).?.stage.?);
     var receipt = incompleteReceipt(&target);
     try stampReceipt(&receipt, 90);
     try std.testing.expect(!incompleteOnly(&newReceipt(&target)));
