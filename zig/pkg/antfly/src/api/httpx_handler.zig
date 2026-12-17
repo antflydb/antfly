@@ -11007,7 +11007,12 @@ pub const AntflyApiHandler = struct {
         defer alloc.free(decoded_artifact_name);
         if (try self.privacyCatalogMutationBlocked(ctx, decoded_table_name, decoded_artifact_name)) |response| return response;
         const body_data = (try ctx.body()) orelse "";
-        var resp = try public_table_http.handlePutArtifactEnrichment(alloc, decoded_table_name, decoded_artifact_name, body_data, self.api_server.tableApi(operationContext(ctx, authenticated_identity)));
+        var mutation = operationContext(ctx, authenticated_identity);
+        if (ctx.header("if-none-match")) |condition| {
+            if (!std.mem.eql(u8, std.mem.trim(u8, condition, " \t"), "*")) return jsonErrorResponse(ctx, 400, "artifact creation expects If-None-Match: *");
+            mutation.create_artifact_only = true;
+        }
+        var resp = try public_table_http.handlePutArtifactEnrichment(alloc, decoded_table_name, decoded_artifact_name, body_data, self.api_server.tableApi(mutation));
         return respondOwnedApiResponse(ctx, &resp);
     }
 

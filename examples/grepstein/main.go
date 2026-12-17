@@ -22,11 +22,13 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: grepstein stage-originals|fetch|fetch-archive|prepare-small|prepare|publish|load|plan-search|enrich|wait|qualify|compare-ocr|graph|grep|repair-grep-metadata|cloud-jobs|stats|explore|datasets")
+		fmt.Fprintln(os.Stderr, "usage: grepstein stage-originals|fetch|fetch-archive|prepare-small|prepare|migrate|publish|load|plan-search|enrich|wait|qualify|compare-ocr|graph|grep|repair-grep-metadata|cloud-jobs|stats|explore|datasets")
 		os.Exit(2)
 	}
 	var err error
 	switch os.Args[1] {
+	case "migrate":
+		err = migrateCmd(os.Args[2:])
 	case "stage-originals":
 		err = stageOriginalsCmd(os.Args[2:])
 	case "fetch-archive":
