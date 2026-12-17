@@ -11959,6 +11959,9 @@ pub const MetadataHttpService = struct {
         var current_status = snapshotStatus(self.alloc, self.metadata_group_id, self, self.metrics()) catch |err| blk: {
             std.log.warn("metadata status refresh failed err={s}", .{@errorName(err)});
             var fallback = self.loadMetadataStatusCache() orelse self.fallbackStatus();
+            // Cached diagnostics may outlive a remount. A live Raft node
+            // paired with a cached cluster ID cannot attest decoder support.
+            fallback.metadata_incarnation = null;
             // Projection/catalog status is intentionally cacheable, but Raft
             // leadership and membership are live safety signals consumed by the
             // operator. Refresh only those cheap in-memory fields so a snapshot
@@ -23048,6 +23051,7 @@ test "metadata http service catalog cache is independent from volatile projectio
     const live_raft = serviceGroupRaftTopologyObservation(&svc, 2900);
     try std.testing.expect(live_raft.voter_set_fingerprint != null);
     var stale_status = try svc.status();
+    stale_status.metadata_incarnation = "12345678123456781234567812345678".*;
     stale_status.metadata_raft_local_node_id = 99;
     stale_status.metadata_raft_role = "leader";
     stale_status.metadata_raft_leader_id = 99;
@@ -23071,6 +23075,8 @@ test "metadata http service catalog cache is independent from volatile projectio
         defer svc.raft.host.owned_metadata_store = projected_store;
         break :blk try svc.status();
     };
+    try std.testing.expect(fallback_status.metadata_incarnation == null);
+    try std.testing.expect(!tableTopologyProtocolCompatible(fallback_status, 2900, live_raft.local_node_id, stale_status.metadata_incarnation.?, 1));
     try std.testing.expectEqual(live_raft.local_node_id, fallback_status.metadata_raft_local_node_id);
     try std.testing.expectEqualStrings(live_raft.role, fallback_status.metadata_raft_role);
     try std.testing.expectEqual(live_raft.leader_id, fallback_status.metadata_raft_leader_id);
