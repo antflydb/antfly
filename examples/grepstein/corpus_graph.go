@@ -56,10 +56,15 @@ type corpusGraphProgress struct {
 
 func corpusGraphCmd(args []string) error {
 	flags := flag.NewFlagSet("corpus graph", flag.ContinueOnError)
+	suffix := flags.String("pipeline", "", "Versioned extraction producer for graph materialization")
 	state := flags.String("state", "./grepstein-corpus", "Prepared corpus state directory")
 	endpoint := flags.String("url", DefaultAntflyURL, "Antfly API URL")
-	table := flags.String("table", "grepstein_corpus", "Corpus table created with corpus load --graph")
+	table := flags.String("table", "", "Required with --pipeline. Corpus table created with corpus load --graph")
 	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	pipeline, err := publicationPipeline(*endpoint, table, *suffix, *state)
+	if err != nil {
 		return err
 	}
 	unlock, err := corpusLock(*state)
@@ -97,6 +102,9 @@ func corpusGraphCmd(args []string) error {
 	}
 	binding := sha256.Sum256([]byte(*endpoint + "\x00" + identity.TableID + "\x00" + hex.EncodeToString(digest.Sum(nil))))
 	checkpoint := filepath.Join(*state, "graph.json")
+	if pipeline != originalPipeline {
+		checkpoint = filepath.Join(*state, "graph-"+*suffix+".json")
+	}
 	var previous corpusProgress
 	if err = readCorpusJSON(checkpoint, &previous); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -124,6 +132,7 @@ func corpusGraphCmd(args []string) error {
 		if e != nil {
 			return e
 		}
+		record.unitsArtifact = pipeline.units
 		submitted, deleted, unchanged, e := reconcileCorpusGraphSourceWithRetry(client, tableURL, record)
 		if e != nil {
 			return fmt.Errorf("source %s: %w", record.ID, e)
@@ -189,12 +198,21 @@ func corpusGraphRetryableError(err error) bool {
 
 func readCorpusGraphManifest(client *http.Client, tableURL string, record corpusRecord) (corpusGraphManifest, error) {
 	var manifest corpusGraphManifest
-	raw, err := corpusRequest(client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"/artifacts/"+corpusUnits, nil)
+	endpoint := tableURL + "/documents/" + url.PathEscape(record.ID) + "/artifacts/" + record.unitProducer()
+	if record.unitProducer() != corpusUnits {
+		endpoint += "?detail=raw"
+	}
+	raw, err := corpusRequest(client, "GET", endpoint, nil)
 	if err != nil {
 		return manifest, fmt.Errorf("not ready; retry after enrichment: %w", err)
 	}
 	if err = json.Unmarshal(raw, &manifest); err != nil {
 		return manifest, err
+	}
+	if record.unitProducer() != corpusUnits {
+		if err = validateCandidatePDF(raw, record); err != nil {
+			return manifest, err
+		}
 	}
 	if manifest.Units < 1 || manifest.Generation == 0 || manifest.Fingerprint == "" {
 		return manifest, fmt.Errorf("missing extracted units or artifact revision")
@@ -208,18 +226,42 @@ func corpusGraphRevision(record corpusRecord, manifest corpusGraphManifest) stri
 		Record   corpusRecord
 		Manifest corpusGraphManifest
 	}{corpusGraphVersion, record, manifest})
+	if record.unitProducer() != corpusUnits {
+		data = append(data, "\x00"+record.unitProducer()...)
+	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
 
 func reconcileCorpusGraphSource(client *http.Client, tableURL string, record corpusRecord) (submitted, deleted int, unchanged bool, err error) {
-	source, sourceVersion, err := lookupCorpusGraphVersion(client, tableURL, record.ID, "title,mime_type,original_url,metadata")
+	fields := "title,mime_type,original_url,metadata"
+	if record.unitProducer() != corpusUnits {
+		fields += ",url,version"
+	}
+	source, sourceVersion, err := lookupCorpusGraphVersion(client, tableURL, record.ID, fields)
 	if err != nil {
 		return 0, 0, false, err
 	}
+	sealed := record.Document
 	record.Document = nil
 	if err = json.Unmarshal(source, &record.Document); err != nil {
 		return 0, 0, false, err
+	}
+	if record.unitProducer() != corpusUnits {
+		for _, field := range []string{"url", "version"} {
+			value, ok := sealed[field].(string)
+			if !ok || value == "" || record.Document[field] != value {
+				return 0, 0, false, fmt.Errorf("source differs from sealed publication")
+			}
+		}
+		for _, field := range []string{"page_start", "page_end"} {
+			publication, _ := sealed["metadata"].(map[string]any)
+			current, _ := record.Document["metadata"].(map[string]any)
+			expected, ok := corpusMetadataNumber(publication[field])
+			if !ok || current[field] != expected {
+				return 0, 0, false, fmt.Errorf("page inventory differs from sealed publication")
+			}
+		}
 	}
 	manifest, err := readCorpusGraphManifest(client, tableURL, record)
 	if err != nil {
@@ -261,7 +303,7 @@ func reconcileCorpusGraphSource(client *http.Client, tableURL string, record cor
 	units := 0
 	var cursor []any
 	for {
-		payload := map[string]any{"fields": []string{"unit_id", "unit_type", "text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "parent": map[string]any{"level": "source", "id": record.ID}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position"}}, "limit": 50}
+		payload := map[string]any{"fields": []string{"unit_id", "unit_type", "text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": record.unitProducer(), "parent": map[string]any{"level": "source", "id": record.ID}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position"}}, "limit": 50}
 		if cursor != nil {
 			payload["search_after"] = cursor
 		}
@@ -417,7 +459,7 @@ func reconcileCorpusGraphSource(client *http.Client, tableURL string, record cor
 	if err = checkCorpusGraphRevision(client, tableURL, record, revision); err != nil {
 		return submitted, deleted, false, err
 	}
-	markerDoc := map[string]any{"metadata": map[string]any{"source_record_id": record.ID, "corpus_graph_revision": revision, "corpus_graph_materialization_version": corpusGraphVersion, "corpus_graph_unit_count": len(desired)}}
+	markerDoc := map[string]any{"metadata": map[string]any{"source_record_id": record.ID, "corpus_graph_revision": revision, "corpus_graph_units_artifact": record.unitProducer(), "corpus_graph_materialization_version": corpusGraphVersion, "corpus_graph_unit_count": len(desired)}}
 	if err = writer.commit(map[string]any{"inserts": map[string]any{markerKey: markerDoc}}); err != nil {
 		return submitted, deleted, false, err
 	}

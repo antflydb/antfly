@@ -217,9 +217,9 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
     var roots: std.StringArrayHashMapUnmanaged(void) = .empty;
     var scans_all_children = false;
     if (request.hierarchy_children) |children| {
-        // A member scan can name a historical producer even after its
-        // declaration is removed. Check the recorded audience by name.
-        if (children.artifact_name) |name| {
+        // Scoped member and unit scans both name the physical producer
+        // after alias resolution. Retain its audience even after removal.
+        if (children.artifact_name orelse children.unit_artifact_name) |name| {
             try roots.put(a, name, {});
         } else scans_all_children = true;
     }
@@ -598,6 +598,25 @@ test "auth row filter search scopes pin member hint indexes and keep historical 
         const historical = try selectAlloc(a, empty, request);
         try std.testing.expectEqualDeep(@as([]const []const u8, &.{"chunks"}), historical.roots);
     }
+}
+
+test "auth row filter search scopes isolate ordered units by their bound producer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const catalog =
+        \\{"enrichments":[{"name":"old_units","kind":"asset","field":"legacy"},{"name":"new_units","kind":"asset","field":"body"}]}
+    ;
+    var request: db.SearchRequest = .{ .hierarchy_children = .{ .parent_id = "parent", .unit_artifact_name = "new_units" } };
+    for ([_][]const u8{ catalog, "{}", "" }) |indexes_json| {
+        const selected = try selectAlloc(a, indexes_json, request);
+        try std.testing.expect(!selected.all_artifacts);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{"new_units"}), selected.roots);
+    }
+    request.hierarchy_children.?.unit_artifact_name = null;
+    const all = try selectAlloc(a, catalog, request);
+    try std.testing.expect(all.all_artifacts);
+    try std.testing.expectEqual(@as(usize, 2), all.roots.len);
 }
 
 test "auth row filter wildcard reads cover historical producers without declarations" {

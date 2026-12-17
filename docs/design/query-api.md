@@ -145,6 +145,12 @@ and equal weights (`docs/plans/composed-query-sources.md`).
 
 ### Hierarchy children
 
+Unit navigation can pin `artifact` or follow `index_alias` to the selected
+extraction root. Preserve that constraint when lowering to navigation. A filter
+after pagination cannot recover skipped rows. The virtual hierarchy graph
+exposes the physical producer as `c.artifact` on a containment edge. Use a
+physical name for comparisons. See [pipeline migrations](artifact-pipeline-migrations.md).
+
 `hierarchy.children` is already a separate operation that shares the `/query` route:
 
 - The parser applies its own top-level allowlist (`applyPublicHierarchyControls` in

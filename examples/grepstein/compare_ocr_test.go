@@ -52,6 +52,31 @@ func TestCompareOCR(t *testing.T) {
 			t.Fatalf("accepted invalid evidence %+v", invalid)
 		}
 	}
+	candidate := snapshot(1)
+	candidate.Name = "document_units_v2"
+	if _, err := compareOCR(before, candidate); err == nil {
+		t.Fatal("accepted unverified content across producers")
+	}
+	prior := before
+	for _, item := range []*ocrSnapshot{&prior, &candidate} {
+		var inventory ocrInventory
+		if err := json.Unmarshal([]byte(item.Raw), &inventory); err != nil {
+			t.Fatal(err)
+		}
+		inventory.Name = item.Name
+		inventory.URL = item.URL
+		inventory.PDFDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		data, _ := json.Marshal(inventory)
+		item.Raw = string(data)
+	}
+	if _, err := compareOCR(prior, candidate); err != nil {
+		t.Fatal(err)
+	}
+	forged := candidate
+	forged.Name = "document_units_v3"
+	if _, err := compareOCR(prior, forged); err == nil {
+		t.Fatal("accepted mismatched artifact identity")
+	}
 	changed := snapshot(3)
 	var inventory ocrInventory
 	if err := json.Unmarshal([]byte(changed.Raw), &inventory); err != nil {
