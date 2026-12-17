@@ -60,6 +60,47 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
 
 ## Verification ledger for #2172
 
+### December 17, concurrent histograms and revocation
+
+- [x] At 892261fba8 and ef205c859b the distributed 120,000-row case
+  in `zig/e2e/antfly/test_hourly_statement.py` ran 400 concurrent
+  batches with four readers and 16 shards per branch. No mixed batches,
+  hourly mismatches or 503s in 860 reads. Both passed the tagged,
+  restart_indexed, distributed_fallback and 120,000-row bounded_scan
+  cases and the one- and three-owner distributed minimum revision tests.
+
+  | Branch | Reads | Seconds | Reads/s | Read p99 ms | Batch p99 ms |
+  |---|---:|---:|---:|---:|---:|
+  | main | 383 | 50.260 | 7.62 | 1291 | 175 |
+  | v0.3.x | 477 | 48.447 | 9.85 | 2199 | 206 |
+
+- [ ] Three v0.3.x exact fallback reads took 6.03–6.67 seconds. Determine
+  the source of the tail under replacement and compare to baseline.
+  These runs do not qualify sustained replay or real owner failover.
+- [x] At 6428482bc2 and 7302e894e3 the serial command
+  `zig build antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test -Dstrip=true -j1 --summary all`
+  passed 85/85 and 110/110 steps. No skips or leaks. The synthetic
+  unreachable-owner test apportions 512 ms across 128 remote closes.
+  Each cleanup pass releases local resources first and gives every
+  remaining remote handle a close attempt even after cancellation.
+- [ ] Measure writer progress after lost closes on real remotes. The
+  allocation is per pass. It excludes transport and scheduling overhead
+  and allows a minimum 1 ms attempt after exhaustion. Owner expiry and
+  final borrower release still determine actual reclamation.
+- [x] Colony 39892bd1b reproduced two cases where the latest successful
+  generation remained searchable and renewable after a managed account
+  reconnect or a Gmail label change. Activation, discovery and renewal
+  now check the same Workspace authority. All 484 top-level import
+  tests passed with disposable PostgreSQL. The 177 gated SSO subtests
+  passed separately after migrations. Both server binaries passed
+  staging retry. Nectar a67df0b passed 34 shared source tests, including
+  removal of Slack hits, timestamps and generated answers while keeping
+  the authorized indexed result after grant loss.
+- [ ] A read-only production check still shows one Engineering match,
+  unretained consistency, three paused personal schedules and only a
+  managed Slack installation. Require fresh successful private imports,
+  personal Slack consent and isolation tests before closing this gate.
+
 ### December 17, publication and permission recovery
 
 - [x] Serial server builds succeeded on main (152/152 steps) and
