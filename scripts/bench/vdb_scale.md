@@ -119,6 +119,15 @@ The experiment requires a staged delta with identical pinned prefix
 mappings and no materialized WAL overrides in either root. A cold reopen
 or a consolidated segment always rebuilds the directory map.
 
+To isolate duplicate patch reconstruction on full checkpoints, enable
+`ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES=1` only on the treatment.
+The root and generations with native row storage retain their existing
+path. The scan pass still authenticates each deferred non-root patch.
+Compare `staging.topology`, `staging.scans` and `staging.total` together
+to detect a transfer of work between phases. Report deferred patch counts,
+published patch bytes and the logical bytes they replace separately.
+Older binaries omit the deferral counter. An absent counter is unknown.
+
 ### Prefix comparisons
 
 Run the same three arms on the first 2,000,000 shuffled rows before
