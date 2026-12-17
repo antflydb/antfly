@@ -89,3 +89,31 @@
            ANTFLY_MSL_MOE_ROUTE_SELECT
            ANTFLY_MSL_MOE_ROUTE_PUBLISH
            "}\n"
+// Top-k routes of one row per SIMD group, for any expert count up to 1024
+// (32 per lane): each round takes the largest remaining logit, the lowest id
+// on ties, and the weights are the softmax over the selected logits.
+// native-program:entry antfly_moe_route_select_simd
+           ANTFLY_MSL_ABI_MOE_ROUTE(antfly_moe_route_select_simd) "\n"
+           "    const uint row = tg.x;\n"
+           "    if (row >= p.rows || p.num_experts == 0u || p.num_experts > 1024u || p.top_k == 0u || p.top_k > 8u) return;\n"
+           "    device const float *l = logits + row * p.num_experts;\n"
+           "    uint taken = 0u; float chosen[8]; uint ids[8];\n"
+           "    for (uint slot = 0u; slot < p.top_k; ++slot) {\n"
+           "        float best = -INFINITY; uint best_id = 0xffffffffu;\n"
+           "        uint i = 0u;\n"
+           "        for (uint e = uint(lane); e < p.num_experts; e += 32u, ++i) {\n"
+           "            if ((taken >> i) & 1u) continue;\n"
+           "            const float v = l[e] * p.logit_scale;\n"
+           "            if (v > best || best_id == 0xffffffffu) { best = v; best_id = e; }\n"
+           "        }\n"
+           "        const float top = simd_max(best);\n"
+           "        const uint winner = simd_min(best == top ? best_id : 0xffffffffu);\n"
+           "        if (winner != 0xffffffffu && (winner & 31u) == uint(lane)) taken |= 1u << (winner >> 5);\n"
+           "        chosen[slot] = top; ids[slot] = winner;\n"
+           "    }\n"
+           "    if (lane != 0u) return;\n"
+           "    float total = 0.0f; float e[8];\n"
+           "    for (uint slot = 0u; slot < p.top_k; ++slot) { e[slot] = exp(chosen[slot] - chosen[0]); total += e[slot]; }\n"
+           "    const uint base = row * p.top_k;\n"
+           "    for (uint slot = 0u; slot < p.top_k; ++slot) { route_ids[base + slot] = ids[slot]; route_weights[base + slot] = e[slot] / total; }\n"
+           "}\n"
