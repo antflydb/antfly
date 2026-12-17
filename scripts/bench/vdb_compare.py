@@ -134,6 +134,7 @@ def checkpoint_work(path):
             "delta_finish",
             "readers_stage",
         ),
+        "staging": ("overlay", "topology", "scans", "directory", "sync", "total"),
         "delta scan": ("discovery", "source_begin", "rebuild"),
         "completion blockers": (
             "source_capture_overlap",
@@ -145,12 +146,28 @@ def checkpoint_work(path):
     }
     counts = {}
     stages = {}
+    work = {}
+    counted = {
+        "staging": ("deferred_patches",),
+        "published": (
+            "bytes",
+            "patches",
+            "patched_value_bytes",
+            "encoded_patch_bytes",
+            "trimmed_row_bytes",
+        ),
+        "delta scan": ("changed_leaves", "written_rows", "retained_manifests"),
+    }
     with path.open(errors="replace") as lines:
         for line in lines:
             _, marker, body = line.partition("dense checkpoint ")
             if not marker:
-                continue
-            name = next((k for k in events if body.startswith(k + " ")), None)
+                _, marker, body = line.partition("dense posting checkpoint ")
+                if not marker:
+                    continue
+            name = next(
+                (k for k in (*events, "published") if body.startswith(k + " ")), None
+            )
             if not name:
                 continue
             fields = dict(re.findall(r"\b(\w+)=(\w+)", body))
@@ -162,12 +179,18 @@ def checkpoint_work(path):
                         fields.get("success", "unknown"),
                     )
                 )
-            elif name == "install" and fields.get("sequence") == "0":
-                name_key = "install.sequence_zero"
+            elif name == "published":
+                name_key = name + "." + fields.get("kind", "unknown")
+            elif name in ("install", "staging") and fields.get("sequence") == "0":
+                name_key = name + ".sequence_zero"
             else:
                 name_key = name
             counts[name_key] = counts.get(name_key, 0) + 1
-            for stage in events[name]:
+            for field in counted.get(name, ()):
+                value = fields.get(field, "")
+                if value.isdecimal():
+                    work.setdefault(name_key + "." + field, []).append(int(value))
+            for stage in events.get(name, ()):
                 value = fields.get(stage + "_ns", "")
                 if value.isdecimal():
                     stages.setdefault(name_key + "." + stage, []).append(
@@ -175,6 +198,9 @@ def checkpoint_work(path):
                     )
     return {
         "events": counts,
+        "work": {
+            k: dict(samples=len(v), total=sum(v), **summary(v)) for k, v in work.items()
+        },
         "stages_ms": {
             k: dict(samples=len(v), total=sum(v), **summary(v))
             for k, v in stages.items()

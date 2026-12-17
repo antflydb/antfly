@@ -105,6 +105,26 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(stages["install.readers"]["total"], 4)
         self.assertEqual(stages["handoff.install"]["total"], 5)
 
+    def test_checkpoint_patch_and_full_rewrite_costs_are_independent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            log.write_text(
+                "dense posting checkpoint staging sequence=0 topology_ns=1000000\n"
+                "dense posting checkpoint staging sequence=6 topology_ns=314000000000 deferred_patches=17\n"
+                "dense posting checkpoint published kind=delta bytes=82 patched_value_bytes=100 encoded_patch_bytes=14\n"
+                "dense posting checkpoint published kind=full bytes=800 patched_value_bytes=0 encoded_patch_bytes=0\n"
+                "dense checkpoint delta scan changed_leaves=19 written_rows=7 retained_manifests=12\n"
+            )
+            result = checkpoint_work(log)
+        self.assertEqual(result["stages_ms"]["staging.topology"]["total"], 314000)
+        work = result["work"]
+        self.assertEqual(work["published.delta.patched_value_bytes"]["total"], 100)
+        self.assertEqual(work["published.delta.encoded_patch_bytes"]["total"], 14)
+        self.assertEqual(work["published.full.bytes"]["total"], 800)
+        self.assertEqual(work["delta scan.retained_manifests"]["total"], 12)
+        self.assertEqual(work["staging.deferred_patches"]["total"], 17)
+        self.assertNotIn("staging.sequence_zero.deferred_patches", work)
+
     def test_resample_paired_questions(self):
         raw = {
             "0.50": [[5, 3, 60], [9, 7, 80]],
