@@ -113,6 +113,47 @@ class DiagnosticTests(unittest.TestCase):
         )
         self.save()
 
+    def test_unconfirmed_worker_overlap_requires_bracketed_attempts(self):
+        from vdb_compare import failed_write_overlap
+
+        def anchor(t, guest):
+            return {
+                "system": {"monotonic_ns": guest},
+                "observation_s": {"system": [t, t + 0.125]},
+            }
+
+        def report():
+            return failed_write_overlap(
+                self.root,
+                anchor(1, 2000000000),
+                anchor(4, 5000000000),
+                {"begin_s": 2, "end_s": 4},
+            )
+
+        key = "generation=2 sequence=10 kind=full attempt=2400000000_1"
+        start = f"dense posting checkpoint build started {key} trigger=obsolete wal_prefix_bytes=111\n"
+        worker = f"dense checkpoint worker {key} queue_ns=100000000 admission_ns=0 build_wall_ns=3000000000 success=false\n"
+        path = self.root / "server.log"
+        path.write_text(start)
+        self.assertIn("unavailable", report())
+        path.write_text(start + worker)
+        (row,) = report()["workers"]
+        self.assertEqual(row["trigger"], "obsolete")
+        self.assertTrue(row["started_before_write"])
+        self.assertTrue(row["running_at_observation"])
+        self.assertFalse(row["eventual_worker_success"])
+        self.assertEqual(row["overlap_lower_s"], 1.875)
+        self.assertEqual(row["overlap_upper_s"], 2)
+        incompatible = failed_write_overlap(
+            self.root,
+            anchor(1, 2000000000),
+            anchor(4, 5400000000),
+            {"begin_s": 2, "end_s": 4},
+        )
+        self.assertEqual(incompatible, {"unavailable": "incompatible clock anchors"})
+        path.write_text(start + worker + worker)
+        self.assertIn("unavailable", report())
+
     def test_publication_windows_separate_boundary_and_missing_samples(self):
         path = self.root / "progress.jsonl"
 

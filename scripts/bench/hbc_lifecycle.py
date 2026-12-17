@@ -1018,6 +1018,24 @@ def summarize(log, *, payload_only=False):
                     "wrong percentile quarter",
                 )
                 sample["quarter_mean_ms"] = [x * 4 / size / 1e6 for x in totals]
+                if "width" in sample:
+                    width = sample["width"]
+                    repeats = 8 if phase == "drained_warm" else 4
+                    require(
+                        width
+                        and width * repeats == size
+                        and sample.get("peers_ns", 0) > 0
+                        and 0 <= sample.get("peers_score_ns", -1)
+                        and 0 <= sample.get("changed_work", -1) < repeats
+                        and sample.get("candidates", -1) >= 0
+                        and sample.get("row_scans", -1) >= 0,
+                        "inconsistent repeated query trace",
+                    )
+                    sample["query_position"] = sample["pos"] % width
+                    sample["peer_mean_ms"] = sample["peers_ns"] / (repeats - 1) / 1e6
+                    sample["peer_mean_score_ms"] = (
+                        sample["peers_score_ns"] / (repeats - 1) / 1e6
+                    )
                 result[arm][trace].append(sample)
         hints = [
             r

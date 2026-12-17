@@ -994,12 +994,12 @@ def ingestion_windows(path, device, baseline, samples, initial_rows=0):
     return result
 
 
-def checkpoint_intervals(root, *, repacks=None):
+def checkpoint_intervals(root, *, repacks=None, attempts=None):
     # Queue, admission and worker times share the container's CLOCK_MONOTONIC.
     # Retain failed builds as real competing work. Never infer an end time
     # from the eventual publication or a sample of the searchable frontier.
     intervals = []
-    starts = set()
+    starts = {}
     workers = set()
     published = {}
     successful = {}
@@ -1025,7 +1025,7 @@ def checkpoint_intervals(root, *, repacks=None):
             if start:
                 if key in starts:
                     return {"unavailable": "ambiguous checkpoint"}
-                starts.add(key)
+                starts[key] = event
                 continue
             if key in workers:
                 return {"unavailable": "ambiguous checkpoint"}
@@ -1038,9 +1038,13 @@ def checkpoint_intervals(root, *, repacks=None):
             queued = int(key[-1].split("_")[0])
             admitted = queued + int(event["queue_ns"]) + int(event["admission_ns"])
             intervals.append((admitted, admitted + int(event["build_wall_ns"])))
+            if attempts is not None:
+                if key not in starts:
+                    return {"unavailable": "unmatched worker"}
+                attempts.append((*intervals[-1], starts[key], event.get("success")))
             if repacks is not None and event.get("success") == "true":
                 successful[key] = intervals[-1]
-    if starts - workers:
+    if starts.keys() - workers:
         return {"unavailable": "incomplete checkpoint"}
     if repacks is not None:
         repacks.extend(
@@ -1429,6 +1433,62 @@ def _schedule(root, r, *, partial=False):
     return samples, writes, checkpoints
 
 
+def failed_write_overlap(root, last, terminal, interval):
+    """Bound worker overlap, assuming a stable guest/driver monotonic offset."""
+    if not interval or not terminal:
+        return None
+    low, high = -math.inf, math.inf
+    for record in (last, terminal):
+        guest = record["system"].get("monotonic_ns")
+        bracket = record.get("observation_s", {}).get("system")
+        if not guest or not bracket:
+            return {"unavailable": "missing clock anchor"}
+        low = max(low, guest - math.ceil(bracket[1] * 1e9))
+        high = min(high, guest - math.floor(bracket[0] * 1e9))
+    if low > high:
+        return {"unavailable": "incompatible clock anchors"}
+    attempts = []
+    spans = checkpoint_intervals(root, attempts=attempts)
+    if isinstance(spans, dict):
+        return spans
+    begin = interval["begin_s"] * 1e9
+    end = interval["end_s"] * 1e9
+    observation = terminal["system"]["monotonic_ns"]
+    workers = []
+    for start, stop, event, success in sorted(attempts, key=lambda a: a[0]):
+        # Count only the inner intersection as certain. A build may still
+        # be active at observation even when shutdown later cancels it.
+        outer = min(stop, math.ceil(end) + high) - max(start, math.floor(begin) + low)
+        if outer <= 0:
+            continue
+        inner = min(stop, math.floor(end) + low) - max(start, math.ceil(begin) + high)
+        workers.append(
+            {
+                "kind": event.get("kind"),
+                "trigger": event.get("trigger"),
+                **{
+                    field: int(event[field])
+                    for field in (
+                        "wal_prefix_bytes",
+                        "chain_deltas",
+                        "obsolete_scan_bytes",
+                        "changed_scan_keys",
+                        "node_count",
+                    )
+                    if event.get(field, "").isdecimal()
+                },
+                "overlap_lower_s": max(0, inner) / 1e9,
+                "overlap_upper_s": min(outer, math.ceil(end) - math.floor(begin)) / 1e9,
+                "started_before_write": True
+                if start < math.floor(begin) + low
+                else (False if start >= math.ceil(begin) + high else None),
+                "running_at_observation": start <= observation < stop,
+                "eventual_worker_success": {"true": True, "false": False}.get(success),
+            }
+        )
+    return {"clock_uncertainty_ns": high - low, "workers": workers}
+
+
 def partial_ingestion(root, device):
     """A stopped prefix cannot demonstrate convergence, recovery or throughput."""
     r = json.loads((root / "summary.json").read_text())
@@ -1503,6 +1563,9 @@ def partial_ingestion(root, device):
         "acknowledged_writes_ms": summary(writes),
         "unconfirmed_batch": interval,
         "scheduled_reads_by_unconfirmed_batch": exposure,
+        "unconfirmed_write_checkpoint_overlap": failed_write_overlap(
+            root, last, terminal, interval
+        ),
         "failure_observation": r.get("failure_observation"),
         "io_last_sample_to_failure_observation": failure_io,
         "serving": serving_phases(samples, end)["ingestion"],

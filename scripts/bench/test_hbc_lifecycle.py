@@ -536,6 +536,15 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(summarize(published)["rows"]["published_tail"][0]["ns"], 100)
         tail = summarize(log)["rows"]["steady_tail"][0]
         self.assertEqual(tail["quarter_mean_ms"][2], 78 / 1e6)
+        repeated = published.replace(
+            " q3_ns=350",
+            " q3_ns=350 width=5 peers_ns=270 peers_score_ns=135 changed_work=0 candidates=100 row_scans=0",
+        )
+        sample = summarize(repeated)["rows"]["published_tail"][0]
+        self.assertEqual(sample["query_position"], 2)
+        self.assertEqual(sample["peer_mean_score_ms"], 45 / 1e6)
+        with self.assertRaisesRegex(ValueError, "inconsistent repeated query"):
+            summarize(repeated.replace("width=5", "width=4"))
         with self.assertRaisesRegex(ValueError, "wrong percentile quarter"):
             summarize(log.replace("q2_ns=390", "q2_ns=90", 1))
         with self.assertRaisesRegex(ValueError, "mismatched steady percentile"):

@@ -611,7 +611,7 @@ pub const ServingProbe = struct {
 
     // Inspect the original issue order only after the timed wave. Retain
     // all equal-duration ranks in the tie count and report the earliest.
-    fn reportTail(comptime phase: []const u8, arm: []const u8, window: usize, samples: []const Sample, p95: u64) !void {
+    fn reportTail(comptime phase: []const u8, arm: []const u8, window: usize, width: usize, samples: []const Sample, p95: u64) !void {
         var quarters: [4]u64 = @splat(0);
         var first: ?usize = null;
         var ties: usize = 0;
@@ -625,9 +625,24 @@ pub const ServingProbe = struct {
         const pos = first orelse return error.UnmatchedPercentile;
         const s = samples[pos];
         const w = s.work;
-        std.debug.print("checkpoint_" ++ phase ++ "_tail arm={s} window={} pos={} ties={} probes={} ns={} cpu_ns={?} major={?} voluntary={?} involuntary={?} lookup_ns={} score_ns={} rerank_ns={} metadata_ns={} vector_load_ns={} q0_ns={} q1_ns={} q2_ns={} q3_ns={}\n", .{
-            arm,      window,  pos,      ties,       samples.len,   p95,         if (w) |v| v.cpu_ns else null, if (w) |v| v.major else null, if (w) |v| v.voluntary else null, if (w) |v| v.involuntary else null,
-            s.lookup, s.score, s.rerank, s.metadata, s.vector_load, quarters[0], quarters[1],                   quarters[2],                  quarters[3],
+        // Compare the percentile probe with repetitions of the same query
+        // on the same published generation, outside the timed search loop.
+        if (width == 0 or samples.len % width != 0 or samples.len <= width) return error.InvalidProbeWidth;
+        var other_ns: u64 = 0;
+        var other_score: u64 = 0;
+        var changed: usize = 0;
+        var i = pos % width;
+        while (i < samples.len) : (i += width) {
+            if (i == pos) continue;
+            const peer = samples[i];
+            other_ns += peer.end - peer.start;
+            other_score += peer.score;
+            if (peer.candidates != s.candidates or peer.scans != s.scans) changed += 1;
+        }
+        std.debug.print("checkpoint_" ++ phase ++ "_tail arm={s} window={} pos={} ties={} probes={} ns={} cpu_ns={?} major={?} voluntary={?} involuntary={?} lookup_ns={} score_ns={} rerank_ns={} metadata_ns={} vector_load_ns={} q0_ns={} q1_ns={} q2_ns={} q3_ns={} width={} peers_ns={} peers_score_ns={} changed_work={} candidates={} row_scans={}\n", .{
+            arm,      window,      pos,      ties,         samples.len,   p95,         if (w) |v| v.cpu_ns else null, if (w) |v| v.major else null, if (w) |v| v.voluntary else null, if (w) |v| v.involuntary else null,
+            s.lookup, s.score,     s.rerank, s.metadata,   s.vector_load, quarters[0], quarters[1],                   quarters[2],                  quarters[3],                      width,
+            other_ns, other_score, changed,  s.candidates, s.scans,
         });
     }
 
@@ -1103,7 +1118,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                         try reportIo(label, "published", before_probes);
                         if (lifecycle) {
                             if (probe.last_p95_ns) |p95|
-                                try ServingProbe.reportTail("published", label, window + 1, samples[0 .. count * 4], p95);
+                                try ServingProbe.reportTail("published", label, window + 1, count, samples[0 .. count * 4], p95);
                         }
                         if (slot.payload) |*payload| try payload.measure(alloc, &probe, idx, label, window + 1, "published");
                         continue;
@@ -1126,7 +1141,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                     if (lifecycle) {
                         steady[arm] = probe.last_p95_ns orelse return error.InsufficientSteadySamples;
                         window_p95[arm][window] = steady[arm];
-                        try ServingProbe.reportTail("steady", label, window + 1, samples[0 .. count * 8], steady[arm]);
+                        try ServingProbe.reportTail("steady", label, window + 1, count, samples[0 .. count * 8], steady[arm]);
                         counters.apply += apply_ns;
                         ingest_ns[arm] = counters.apply;
                         counters.bytes += idx.lifecycle_test.wal + idx.lifecycle_test.segments;
