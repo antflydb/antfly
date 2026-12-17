@@ -68,8 +68,68 @@ class Lifecycle(unittest.TestCase):
         rows = summarize(receipt())["rows"]
         self.assertEqual(rows["physical_bytes_per_insert"], 20)
         self.assertEqual(rows["apply_rows_s"], 1000)
+        self.assertAlmostEqual(rows["apply_and_work_rows_s"], 10 / 1.01)
+        self.assertAlmostEqual(rows["apply_and_drain_rows_s"], 10 / 3.01)
+        self.assertAlmostEqual(
+            summarize(receipt())["steady_p95_regression_pct"]["windows"][0], 4
+        )
+
         self.assertEqual(rows["work_s"], 1)
         self.assertEqual(rows["age_wait_s"], 2)
+
+    def test_negative_drain_time(self):
+        with self.assertRaisesRegex(ValueError, "negative drain duration"):
+            summarize(receipt().replace("wait_ns=2000000000", "wait_ns=-1"))
+
+    def test_only_label_the_matching_maximum(self):
+        lines = []
+        for line in receipt().splitlines():
+            if line.startswith("checkpoint_search "):
+                labels = " ".join(line.split()[1:3])
+                lines.append(f"checkpoint_slowest {labels} ns=109 cpu_ns=95 major=1")
+            lines.append(line)
+        logged = "\n".join(lines)
+        tails = summarize(logged)["rows"]["slowest_by_phase"]
+        self.assertEqual(tails["ingest"]["major"], 1)
+        with self.assertRaisesRegex(ValueError, "mismatched slow-query"):
+            summarize(logged.replace("ns=109 cpu_ns", "ns=108 cpu_ns", 1))
+        with self.assertRaisesRegex(ValueError, "partial slow-query"):
+            summarize(logged.replace("checkpoint_slowest", "omitted", 1))
+
+    def test_identify_loader_and_repack_coverage(self):
+        log = (
+            "checkpoint_loader mode=distance\ncheckpoint_hints arm=rows phase=drained compact_hint_bytes=4096 edge_hint_bytes=8192\n"
+            + receipt()
+        )
+        result = summarize(log)
+        self.assertEqual(result["loader"], "distance")
+        self.assertEqual(result["rows"]["compact_hint_bytes"], 4096)
+        with self.assertRaises(ValueError):
+            summarize(log.replace("4096", "16384"))
+
+    def test_sustained_load_and_directory_coverage(self):
+        headers = "checkpoint_wait_load arm=defaults sustained=1\ncheckpoint_wait_load arm=rows sustained=1\ncheckpoint_hints arm=rows phase=drained compact_hint_bytes=4096 directory_hint_bytes=4096 edge_hint_bytes=8192\n"
+        result = summarize(headers + receipt())
+        self.assertTrue(result["sustained_drain"])
+        self.assertEqual(4096, result["rows"]["directory_hint_bytes"])
+        for old, new in [
+            ("directory_hint_bytes=4096", "directory_hint_bytes=8192"),
+            ("arm=rows sustained=1", "arm=rows sustained=0"),
+        ]:
+            with self.assertRaises(ValueError):
+                summarize(headers.replace(old, new) + receipt())
+
+    def test_paired_failure_after_passing_windows(self):
+        log = (
+            receipt()
+            .replace("103", "105")
+            .replace("throughput_ok=true", "throughput_ok=true steady_ok=true")
+            .replace(
+                "1 passed; 0 skipped; 0 failed; 0 leaked.",
+                "error: SteadySearchRegression",
+            )
+        )
+        self.assertFalse(summarize(log)["steady_ok"])
 
     def test_boundary(self):
         failed = (
@@ -86,6 +146,14 @@ class Lifecycle(unittest.TestCase):
         for old, new in (
             ("ordered=true", "ordered=false"),
             ("chunks=0", "chunks=3"),
+            (
+                "ordered=true throughput_ok=true",
+                "ordered=true throughput_ok=true steady_ok=false",
+            ),
+            (
+                "phase=ingest probes=20 p95_ns=100 overlap_ns=400",
+                "phase=ingest probes=20 p95_ns=100 overlap_ns=0",
+            ),
             ("searchable=14", "searchable=13"),
             ("candidate_ns=103", "candidate_ns=102"),
             (

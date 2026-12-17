@@ -251,9 +251,9 @@ After folding, the planner can reapply the ordinary one-eighth budget to
 the remaining young leaves. The first scan can end at 256 changed entries
 because several generations can name the same leaf. The residual check
 allows up to 1,024 debt entries, including repeated keys, and never reads
-scoring data to choose candidates. If the census is incomplete or more
-than 16 different young leaves remain, it leaves that tail for a later
-checkpoint. It cannot initiate a new checkpoint or displace due leaves.
+scoring data to choose candidates. An incomplete census defers the tail.
+The ordinary allowance covers up to 16 young leaves. A captured WAL
+can fund a larger remainder under the additional limits below. It cannot initiate a new checkpoint or displace due leaves.
 
 Measure migration from a classic base and a native base separately. Compare
 the initial checkpoint WAL and segment cost as well as the incremental
@@ -274,6 +274,17 @@ The last arm adds only `ANTFLY_EXPERIMENT_SCAN_EDGES=1` to packing.
 For mixed layouts try `--policy row_io` with row_io as the third arm.
 It also enables grouped quantized patch reads. A fully native workload
 can bypass those lookups entirely. Report that as an unexercised policy.
+
+For a separate cache experiment compare shipping, row_edges and row_cache
+with `--policy row_cache`. The last arm adds
+`ANTFLY_EXPERIMENT_REPACK_CACHE=1`. A streaming checkpoint can exclude
+up to 8 MiB of newly repacked scoring chunks from clean-page discard,
+within the same 32 MiB per-file edge budget. This is reclaimable page
+cache. The cap applies to each sink and does not reserve memory across
+concurrent checkpoints. Redirects, source runs and metadata have separate
+lifetimes. Require nonzero `compact_hint_bytes` on a published checkpoint.
+Look for fewer guest reads than both controls through validation. The
+candidate must preserve write bytes or improve them against row_edges.
 
 Require committed WAL folds, published edge hints, ordered agreement,
 warm replacement timings before and after restart, and fewer physical
@@ -337,6 +348,21 @@ epsilon and rerank factor from the database policy and request exact result
 scores. The ingestion stream uses its pinned generation's topology. This
 does not exercise the database router or filtering. Keep policy settings
 identical across arms and label the selected mode in results.
+
+Use `ANTFLY_BENCH_BATCH_RERANK=1` with
+`ANTFLY_BENCH_DISTANCE_RERANK=1` to exercise the exact distance callback
+on both arms. The callback uses the same in-memory vector source and checks
+each reference before scoring. The fixture rejects probes that bypass
+distance metadata lookup. This models the database scoring interface.
+Filesystem payload resolution, filters and RPC overhead still require the
+larger database test. Keep the loader mode fixed across comparisons.
+
+For the batch scratch fallback alone, test
+`ANTFLY_EXPERIMENT_LEASE_BATCH_METADATA=1` separately. Native transaction
+leases already retain metadata until the callback finishes. This flag
+skips heap cache insertion when external payload caching is bypassed and
+the transaction holds a posting generation. The primary exact distance
+reranker already uses this approach. Report its results separately.
 
 Set `ANTFLY_BENCH_RECALL_SWEEP=1` to compare the reopened arms after
 all timing gates. Each effort (0.50, 0.55, 0.75, 1.0) must yield the
@@ -434,6 +460,91 @@ export ANTFLY_EXPERIMENT_DEFER_AGE_REPACK=1 ANTFLY_EXPERIMENT_SCAN_EDGES=1
 export ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES=1 ANTFLY_EXPERIMENT_PATCH_WINDOW=0
 export ANTFLY_BENCH_RESTART_PATH=fixture
 ```
+
+For a separate distance-scoring run set
+`ANTFLY_BENCH_DISTANCE_RERANK=1` and `ANTFLY_EXPERIMENT_REPACK_CACHE=1`.
+Add `ANTFLY_EXPERIMENT_DIRECTORY_CACHE=1` to spend the remainder of the
+same 8 MiB allowance on the vector directory during a full rewrite.
+Use `--policy row_directory` to compare shipping, row_cache and
+row_directory on the database. Check `directory_hint_bytes` to confirm coverage. A run without a full
+rewrite can report zero. Hints affect clean-page discard on Linux and
+provide no guarantee of continued residency.
+
+Use `ANTFLY_BENCH_SUSTAINED_DRAIN=1` for a separate diagnostic with
+continuous searches between scheduler checks. Both modes check for work
+every 500 ms when waiting on fragment age. By default the reader runs one
+search per check. Keep time waiting for eligibility separate from worker
+time. The worker p95 pools probes that overlap real builds, so report
+their sample count and the overlap duration. The fixture uses closed-loop
+traffic and cannot measure skipped scheduled arrivals.
+
+Report `apply_rows_s` for the indexing path, `apply_and_work_rows_s`
+including active drain, and `apply_and_drain_rows_s` including quiet
+and age waits. The latter two charge each window separately and exclude
+the dedicated read-only probes between phases. They measure the cost
+of repeatedly requiring consolidation. Searchability is checked after
+every append. Use `steady_p95_regression_pct` to identify failing windows.
+Every window and both interleaved checks must stay strictly below 5%.
+
+### Focused distance-scoring results
+
+On Linux arm64 with 4 CPUs, 8 GiB and a 300 read IOPS cap, the eight
+windows above produced 473/800 exhaustive hits with identical ordered
+IDs at effort 0.50. The synthetic payloads were in memory. The following
+runs used the earlier 32-leaf idle allowance. The p95s cover the final
+window except worker latency, pooled across the whole run. Reads are
+guest operations across all eight windows, excluding reopen.
+
+| Policy | Ingest p95 ms | Before drain ms | Worker overlap p95 ms | Drained p95 ms | Reads | Worst steady window vs paired control |
+|---|---:|---:|---:|---:|---:|---:|
+| PR defaults, first pair | 2.87 | 1.47 | 1.46 | 1.53 | 2,823 | reference |
+| Packed rows and repack cache | 1.51 | 1.48 | 3.21 | 1.39 | 422 | +4.58% |
+| Add directory hints | 1.42 | 1.25 | 2.95 | 1.53 | 419 | +15.74% |
+| Add directory hints and continuous traffic | 1.55 | 1.39 | 1.30 | 1.26 | 304 | +5.14% |
+
+Each candidate had a separate defaults run. The last two failed the
+steady gate. With continuous traffic, 94 probes overlapped candidate
+builds versus 2,939 for defaults. Fragmentation peaked at 206 leaves
+and 885 chunks. The candidate spent 0.202 s in active drain and 72.077 s
+waiting for eligibility across eight forced drains. Defaults spent
+3.644 s in active drain and zero waiting. Physical write bytes per
+insert increased from 1,405 to 1,448. Treat the traffic change as a
+diagnostic. It changes cache and CPU activity as well as probe count.
+
+Raising the leaf cap alone to 64 with the quarter-share budget still
+left 47 leaves in window seven. Their later checkpoint wrote 377,720
+bytes and filled the eighth delta slot. Window eight then required a
+full rewrite. The following results used continuous traffic and fresh
+volumes in opposite arm orders. Both orders passed every steady gate.
+
+| Metric | Defaults | Packed rows with both cache hints |
+|---|---:|---:|
+| Ingestion search p95 in window eight | 2.84–2.86 ms | 1.77–1.84 ms |
+| Before consolidation p95 in window eight | 1.50–1.63 ms | 1.29–1.51 ms |
+| Pooled worker overlap p95 | 1.49 ms | 1.33–1.41 ms |
+| Worker probes | 2,859–3,009 | 96–98 |
+| After consolidation p95 in window eight | 1.44–1.57 ms | 1.20–1.42 ms |
+| Interleaved p95 after reopen | 1.64–1.65 ms | 1.33–1.46 ms |
+| Guest reads | 2,823–2,824 | 307 |
+| Guest writes | 92 | 95–105 |
+| Guest write bytes per insert | 1,405 | 1,448 |
+| Logical bytes per WAL byte | 2.60 | 2.31 |
+| Apply rows/s | 6,527–6,544 | 29,869–30,122 |
+| Active consolidation | 3.52–3.72 s | 0.20 s |
+| Eligibility waits | 0 s | 72.08 s |
+| Rows/s charging all eight drains | 2,633–2,718 | 225 |
+
+Both arms retained identical order and recall. All 16,384 inserts were
+searchable at the checked boundaries. A higher apply rate alone cannot
+establish a sustained throughput gain when consolidation falls behind.
+
+Linux builds also print `checkpoint_slowest` for the slowest probe in
+each measured phase. These thread counters cover CPU time, major faults
+and voluntary and involuntary context switches. The report associates
+them with the maximum elapsed time in the same phase. CPU and wall
+clocks are sampled separately and can differ by the sampling overhead.
+A page fault may wait for a read already in flight. Use the cgroup
+counters for actual guest operations.
 
 The first wave after publication can pay for cold scoring blocks even when
 metadata is resident. Inspect `first_wave_max_ms` and `age_wait_max_ms`
@@ -708,9 +819,9 @@ the same 64 MiB limit, falling back to the 64-entry plan if the workspace
 is unavailable or readers are queued. If the entire young remainder
 fits within 16 leaves, one eighth of due leaves rounded up to a whole
 leaf and one eighth of due bytes rounded down, the idle batch can absorb it under the same aggregate cap.
-With packed WAL capture, the planner can take up to 32 young leaves
-when they fit in one quarter of the due count, one quarter of due bytes,
-one quarter of captured bytes and 256 KiB. This second allowance applies
+With packed WAL capture, the planner can take up to 64 young leaves
+when they fit in one third of the resulting batch by count and bytes,
+one third of captured bytes and 512 KiB. This second allowance applies
 only to an entire remainder. Larger remainders retain their normal deadlines.
 Young fragments alone never trigger this optimization. The `planned` count in the idle
 probe is a sample capped at 64 before each request. Compare actual
