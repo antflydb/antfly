@@ -883,12 +883,15 @@ def ingestion_windows(path, device, baseline, samples, initial_rows=0):
     return result
 
 
-def worker_windows(root, device, samples):
+def worker_windows(root, device, samples, *, terminal=None):
     """Attribute only intervals bracketed by two guest monotonic observations."""
     with (root / "progress.jsonl").open() as stream:
         records = [r for r in map(json.loads, stream) if r["table"] == "replacement"]
     if not any("monotonic_ns" in r["system"] for r in records):
         return None
+    if terminal is not None:
+        # The failure sample brackets activity without implying a new frontier.
+        records.append(terminal)
     # Queue, admission and worker times share the container's CLOCK_MONOTONIC.
     # Retain failed builds as real competing work. Never infer an end time
     # from the eventual publication or a sample of the searchable frontier.
@@ -1172,6 +1175,34 @@ def partial_ingestion(root, device):
             and interval["rows"] == min(r["batch"], r["rows"] - limit),
             "invalid unconfirmed batch",
         )
+    terminal = r.get("failure_observation")
+    exposure = None
+    if interval:
+        begin, stop = interval["begin_s"], interval["end_s"]
+        exposure = {}
+        for name, left, right in (
+            ("before", 0, begin),
+            ("during", begin, stop),
+            ("after", stop, math.inf),
+        ):
+            group = [s for s in samples if left <= s["i"] * 0.5 < right]
+            exposure[name] = serving_phases(group, math.inf)["ingestion"]
+    failure_io = None
+    if terminal is not None:
+        start, finish = terminal["observation_s"]["system"]
+        check(
+            interval
+            and end <= start <= finish
+            and math.isfinite(finish)
+            and (("system" in terminal) != ("error" in terminal)),
+            "invalid failure observation",
+        )
+        if "system" in terminal:
+            failure_io = device_difference(last["system"], terminal["system"]).get(
+                device
+            )
+        else:
+            terminal = None
     # Exclude any known failed request from time attributed to the driver.
     cutoff = interval["begin_s"] if interval else end
     return {
@@ -1183,6 +1214,9 @@ def partial_ingestion(root, device):
         "scheduled_seconds": end,
         "acknowledged_writes_ms": summary(writes),
         "unconfirmed_batch": interval,
+        "scheduled_reads_by_unconfirmed_batch": exposure,
+        "failure_observation": r.get("failure_observation"),
+        "io_last_sample_to_failure_observation": failure_io,
         "serving": serving_phases(samples, end)["ingestion"],
         "timing_through_cutoff_s": cutoff,
         "driver_timing": driver_timing(records, cutoff, writes, samples),
@@ -1195,7 +1229,7 @@ def partial_ingestion(root, device):
         "last_dense_rows": last["dense"].get("total_indexed"),
         "io_through_last_sample": io[device],
         "checkpoint_work": checkpoint_work(root / "server.log"),
-        "worker_windows": worker_windows(root, device, samples),
+        "worker_windows": worker_windows(root, device, samples, terminal=terminal),
     }
 
 

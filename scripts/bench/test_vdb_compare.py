@@ -182,6 +182,48 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(
             partial_ingestion(self.root, "253:16")["timing_through_cutoff_s"], 1.2
         )
+        import subprocess
+
+        from vdb_scale import failure_observation
+
+        def failed(*, timeout):
+            self.assertEqual(timeout, 3)
+            raise subprocess.TimeoutExpired("docker", timeout)
+
+        self.receipt["failure_observation"] = failure_observation(
+            failed, 10, iter([12, 15]).__next__
+        )
+        self.save()
+        report = partial_ingestion(self.root, "253:16")
+        self.assertIsNone(report["io_last_sample_to_failure_observation"])
+        self.assertEqual(report["failure_observation"]["error"], "TimeoutExpired")
+        self.records[0]["system"]["monotonic_ns"] = 10
+        self.records[0]["observation_s"] = {
+            k: [1, 1] for k in ("dense", "text", "system", "serving")
+        }
+        self.receipt["failure_observation"] = failure_observation(
+            lambda **_: {
+                "monotonic_ns": 20,
+                "devices": {"253:16": {"rios": 9, "wios": 2, "rbytes": 2, "wbytes": 2}},
+            },
+            10,
+            iter([12, 12.1]).__next__,
+        )
+        self.receipt["unconfirmed_batch"]["begin_s"] = 1.5
+        self.save()
+        report = partial_ingestion(self.root, "253:16")
+        groups = report["scheduled_reads_by_unconfirmed_batch"]
+        self.assertEqual(groups["before"]["skips"], 1)
+        self.assertEqual(groups["during"]["arrivals"], 1)
+        self.assertEqual(groups["after"]["arrivals"], 0)
+        self.assertEqual(report["io_last_sample_to_failure_observation"]["rios"], 7)
+        self.assertEqual(
+            report["worker_windows"]["outside"]["frontier"]["unknown"]["arrivals"], 2
+        )
+        self.receipt["failure_observation"]["observation_s"]["system"][0] = 1.8
+        self.save()
+        with self.assertRaisesRegex(ValueError, "invalid failure observation"):
+            partial_ingestion(self.root, "253:16")
         self.receipt["unconfirmed_batch"]["end_s"] = 3
         self.save()
         with self.assertRaisesRegex(ValueError, "invalid unconfirmed batch"):

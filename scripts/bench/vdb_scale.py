@@ -67,6 +67,18 @@ def observe(rec, origin, name, operation, timer=clock):
         rec.setdefault("observation_s", {})[name] = [begin, timer() - origin]
 
 
+def failure_observation(sample, origin, timer=clock):
+    # Never query a blocked index or obscure the original transport failure.
+    observation = {}
+    try:
+        observation["system"] = observe(
+            observation, origin, "system", lambda: sample(timeout=3), timer
+        )
+    except (subprocess.SubprocessError, OSError, ValueError, IndexError) as exc:
+        observation["error"] = type(exc).__name__
+    return observation
+
+
 def training(root, count, *, offset=0):
     import numpy as np
     import pyarrow.parquet as pq
@@ -124,8 +136,8 @@ def queries(root):
     return [(q[i], truth[i]) for i in sorted(q)]
 
 
-def run_cmd(*cmd):
-    return subprocess.check_output(["docker", *cmd], text=True, timeout=180).strip()
+def run_cmd(*cmd, timeout=180):
+    return subprocess.check_output(["docker", *cmd], text=True, timeout=timeout).strip()
 
 
 def read_cap_args(device):
@@ -1020,13 +1032,14 @@ def run(a):
         if code != "0":
             raise RuntimeError("unclean shutdown")
 
-    def sample():
+    def sample(*, timeout=180):
         raw = run_cmd(
             "exec",
             name,
             "sh",
             "-ec",
             "python3 -S -c 'import time;print(time.monotonic_ns())'; cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak /proc/1/io; df -k /data|tail -1; echo DEVICES; if test -r /sys/fs/cgroup/io.stat; then cat /sys/fs/cgroup/io.stat; fi",
+            timeout=timeout,
         )
         process, _, devices = raw.partition("DEVICES")
         guest_ns, *lines = process.splitlines()
@@ -1451,6 +1464,8 @@ def run(a):
         finally:
             ended = clock()
             stop_read.set()
+            if "unconfirmed_batch" in receipt:
+                receipt["failure_observation"] = failure_observation(sample, t)
             scheduler.shutdown(wait=True)
             receipt["writes_ms"] = summary(writes)
             receipt["measured_read_rate"] = sum("ms" in s for s in samples) / (

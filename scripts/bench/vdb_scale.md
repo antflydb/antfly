@@ -2762,6 +2762,15 @@ work. Final post-acknowledgement probes are excluded. Reported throughput
 still includes all driver time. Older receipts identify only time inside
 and outside batch requests.
 
+After a transport failure on a replacement batch, the driver stops
+scheduling reads and attempts one device sample with a three-second
+timeout. The partial report groups reads by scheduled arrival before,
+during and after that request. The I/O delta starts at the last ordinary
+device sample and can include probes and other work outside the request.
+The terminal observation contains no new indexing frontier. A missing
+sample leaves that interval unmeasured. An unconfirmed write contributes
+neither acknowledged rows nor a claim about whether the server committed it.
+
 For repeated indexed counts with a backlog, `longest_flat_lower_bound_s`
 measures the separation between the first request's end and the last
 request's start for a contiguous series of timed samples. Missing timing
