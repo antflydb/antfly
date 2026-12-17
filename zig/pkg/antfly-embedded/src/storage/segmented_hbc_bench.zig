@@ -910,6 +910,9 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     var live_ok = true;
     var ingest_ns: [2]u64 = .{ 0, 0 };
     const cold_rows = platform.env.getenvBool("ANTFLY_BENCH_COLD_ROW_CHAIN");
+    const cold_chain = platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN");
+    if (cold_chain and (lifecycle or cold_rows or native_base or measure_idle or windows != 1 or
+        platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE") or platform.env.getenvBool("ANTFLY_BENCH_TIGHT_SCAN_EDGES"))) return error.InvalidColdChainProfile;
     if (cold_rows and (lifecycle or !native_base or measure_idle or platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE"))) return error.InvalidColdRowProfile;
     // Retain an independent full publication for every boundary. A warm
     // ordinary delta arm would add no reference coverage for this profile.
@@ -1178,13 +1181,15 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             });
         }
     }
-    if (lifecycle) {
-        // Both layouts already compare every ordered hit against this trace.
+    if (lifecycle or cold_chain) {
+        // All layouts already compare every ordered hit against this trace.
         // Hash only initialized query slots, outside the measured loops, so
         // independently executed load profiles can also verify their order.
         var digest = std.crypto.hash.sha2.Sha256.init(.{});
         for (reference) |*boundary| digest.update(std.mem.sliceAsBytes(boundary[0..count]));
         std.debug.print("checkpoint_order queries={} boundaries={} sha256={s}\n", .{ count, rounds + 1, std.fmt.bytesToHex(digest.finalResult(), .lower) });
+    }
+    if (lifecycle) {
         var search_ok = true;
         for (0..windows) |w| {
             const pass = steadyPass(window_p95[0][w], window_p95[1][w]);

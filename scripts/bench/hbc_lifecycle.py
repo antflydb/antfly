@@ -325,13 +325,7 @@ def payload_diagnostics(records, windows, enabled):
     return result
 
 
-def summarize(log, *, payload_only=False):
-    require(
-        "1 passed; 0 skipped; 0 failed; 0 leaked." in log
-        or "SteadySearchRegression" in log
-        or "IngestThroughputRegression" in log,
-        "incomplete lifecycle run",
-    )
+def checkpoint_records(log):
     records = []
     for line in log.splitlines():
         # The Zig runner may prepend its test name to the first record.
@@ -346,6 +340,114 @@ def summarize(log, *, payload_only=False):
                     dict(x.split("=", 1) for x in items if "=" in x),
                 )
             )
+
+    return records
+
+
+def cold_chain(log):
+    """Validate four classic deltas on a cold, growing immutable chain."""
+    require(
+        log.count("1 passed; 0 skipped; 0 failed; 0 leaked.") == 1, "incomplete chain"
+    )
+    records = checkpoint_records(log)
+
+    def select(name, **fields):
+        return [
+            r
+            for k, r in records
+            if k == name and all(r.get(f) == v for f, v in fields.items())
+        ]
+
+    (fixture,) = select("fixture")
+    (order,) = select("order")
+    require(
+        int(order["boundaries"]) == 5
+        and int(order["queries"]) > 0
+        and len(bytes.fromhex(order["sha256"])) == 32,
+        "missing order proof",
+    )
+    # The fixture also builds a native row arm. Ignore its hints, even
+    # when it publishes at the same source sequences.
+    hints = {}
+    active = None
+    for kind, r in records:
+        if kind == "apply":
+            active = r["through"] if r["arm"] == "delta" else None
+        if kind == "prime" and active is not None:
+            require(
+                active == r["through"] and active not in hints,
+                "misattributed delta hint",
+            )
+            count, size = int(r["calls"]), int(r["bytes"])
+            require(
+                count == size == 0 or 0 < count <= size <= count * 256 * 1024,
+                "invalid delta hints",
+            )
+            hints[active] = (count, size)
+    layouts = select("layout", layout="delta")
+    require(
+        len(layouts) == len(select("cold")) == 4
+        and len(select("chain")) == 16
+        and len(select("evicted")) == 10,
+        "incomplete four-delta profile",
+    )
+    phases = ("patch", "scan_and_seal", "readers", "publish")
+    fields = ("reads", "read_bytes", "writes", "write_bytes")
+    totals = {stage: dict.fromkeys(fields, 0) for stage in phases}
+    boundaries = []
+    wall = 0
+    for n, layout in enumerate(layouts, 1):
+        cut = layout["through"]
+        boundaries.append(int(cut))
+        evicted = select("evicted", through=cut)
+        require(
+            [int(r["segment"]) for r in evicted] == list(range(n))
+            and all(int(r["pages"]) > 0 for r in evicted),
+            "incomplete eviction",
+        )
+        (cold,) = select("cold", through=cut)
+        require(
+            int(cold["wall_ns"]) > 0
+            and int(cold["reads"]) > 0
+            and int(cold["read_bytes"]) > 0,
+            "no measured cold reads",
+        )
+        wall += int(cold["wall_ns"])
+        intervals = select("chain", through=cut)
+        require(tuple(r["phase"] for r in intervals) == phases, "missing phase")
+        for key in fields:
+            values = [int(r[key]) for r in intervals]
+            require(
+                min(values) >= 0 and sum(values) == int(cold[key]),
+                "phase accounting mismatch",
+            )
+            for i, stage in enumerate(phases):
+                totals[stage][key] += values[i]
+    require(
+        boundaries == sorted(set(boundaries))
+        and boundaries[-1] == int(fixture["rows"]),
+        "wrong chain boundaries",
+    )
+    return {
+        "fixture": fixture,
+        "order": order,
+        "boundaries": boundaries,
+        "phases": totals,
+        "hint_calls": sum(pair[0] for pair in hints.values()),
+        "hint_bytes": sum(pair[1] for pair in hints.values()),
+        "wall_ns": wall,
+        "segment_bytes": sum(int(row["written"]) for row in layouts),
+    }
+
+
+def summarize(log, *, payload_only=False):
+    require(
+        "1 passed; 0 skipped; 0 failed; 0 leaked." in log
+        or "SteadySearchRegression" in log
+        or "IngestThroughputRegression" in log,
+        "incomplete lifecycle run",
+    )
+    records = checkpoint_records(log)
 
     def get(kind, arm=None, phase=None, count=1):
         result = [
@@ -1273,7 +1375,32 @@ if __name__ == "__main__":
         action="store_true",
         help="Require real foreground sessions and measured checkpoint yields in all four runs",
     )
+    parser.add_argument(
+        "--cold-chain",
+        type=Path,
+        metavar="CANDIDATE",
+        help="Compare matched cold delta chains without issuing a lifecycle verdict",
+    )
     args = parser.parse_args()
+    if args.cold_chain:
+        if (
+            args.opposite_order
+            or args.require_full
+            or args.other_load
+            or args.payload_only
+            or args.require_foreground
+        ):
+            parser.error("cold chain diagnostics cannot qualify a layout")
+        a, b = (cold_chain(path.read_text()) for path in (args.log, args.cold_chain))
+        for key in ("fixture", "boundaries", "order"):
+            require(a[key] == b[key], "unmatched cold chain " + key)
+        require(a["segment_bytes"] == b["segment_bytes"], "unmatched segment bytes")
+        require(
+            not a["hint_calls"] and b["hint_calls"] > 0,
+            "missing unprimed and primed controls",
+        )
+        print(json.dumps({"control": a, "candidate": b}, indent=2))
+        raise SystemExit(0)
     if args.require_foreground and not args.other_load:
         parser.error("--require-foreground requires --other-load")
     if args.payload_only:

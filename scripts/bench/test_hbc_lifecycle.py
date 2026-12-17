@@ -19,6 +19,7 @@ from hbc_lifecycle import (
     check_foreground,
     check_lifecycle,
     check_orders,
+    cold_chain,
     lifecycle_costs,
     lifecycle_failures,
     summarize,
@@ -71,6 +72,43 @@ def receipt(arms=("defaults", "rows")):
 
 
 class Lifecycle(unittest.TestCase):
+    def test_cold_chain_accounting(self):
+        lines = [
+            "checkpoint_fixture rows=20",
+            "checkpoint_order boundaries=5 queries=8 sha256=" + "af" * 32,
+        ]
+        for n in range(1, 5):
+            cut = 4 + 4 * n
+            lines.extend(
+                f"checkpoint_evicted through={cut} segment={i} pages=10"
+                for i in range(n)
+            )
+            lines.extend(
+                f"checkpoint_chain through={cut} phase={phase} reads=1 read_bytes=4096 writes=0 write_bytes=0"
+                for phase in ("patch", "scan_and_seal", "readers", "publish")
+            )
+            lines.extend(
+                [
+                    f"checkpoint_cold through={cut} wall_ns=10 reads=4 read_bytes=16384 writes=0 write_bytes=0",
+                    f"checkpoint_layout layout=delta through={cut} written=64",
+                ]
+            )
+        lines.append("1 passed; 0 skipped; 0 failed; 0 leaked.")
+        log = "\n".join(lines)
+        self.assertEqual(cold_chain(log)["phases"]["patch"]["read_bytes"], 16384)
+        hints = "checkpoint_apply arm=delta through=8\ncheckpoint_prime through=8 calls=1 bytes=4100\ncheckpoint_apply arm=rows through=8\ncheckpoint_prime through=8 calls=8 bytes=65536\n"
+        self.assertEqual(cold_chain(hints + log)["hint_calls"], 1)
+        with self.assertRaisesRegex(ValueError, "invalid delta hints"):
+            cold_chain(hints.replace("bytes=4100", "bytes=262145") + log)
+        for old, new, reason in (
+            ("segment=3", "segment=2", "eviction"),
+            ("phase=patch", "phase=publish", "missing phase"),
+            ("reads=4", "reads=5", "accounting"),
+            ("boundaries=5", "boundaries=4", "order proof"),
+        ):
+            with self.assertRaisesRegex(ValueError, reason):
+                cold_chain(log.replace(old, new, 1))
+
     def test_worker_costs_follow_fragmentation_window(self):
         log = receipt()
         for arm in ("rows", "defaults"):

@@ -808,6 +808,17 @@ pub const VerifiedReader = struct {
         return if (result) |found| found.value else null;
     }
 
+    /// Prime the pages of the selected version before checksum or patch
+    /// processing. The hint cannot supply replacement bytes or bypass normal
+    /// validation. The returned slice always belongs to this segment.
+    pub fn getValueWithReadHint(self: *VerifiedReader, id: PostingId, kind: EntryKind, hint: anytype) !?[]const u8 {
+        const index = (try self.reader.latestIndex(id, kind)) orelse return null;
+        const entry = try self.reader.indexEntry(index);
+        const bytes = try entry.rawValue(self.reader.data);
+        try hint.prime(bytes);
+        return try self.verifiedValue(index, entry);
+    }
+
     pub fn entries(self: *VerifiedReader) VerifiedEntryIterator {
         return .{ .reader = self };
     }

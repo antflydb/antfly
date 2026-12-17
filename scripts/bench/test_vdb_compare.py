@@ -1992,6 +1992,51 @@ class CompareTests(unittest.TestCase):
             candidate["reads_per_row_through_validation"] = 2
             self.assertIn("no_saving_reads_per_row_through_validation", issues(100))
 
+    def test_delta_reads_require_matching_chain_and_io_savings(self):
+        self.assertEqual(
+            arm_args("delta_patch_reads"),
+            arm_args("patch_window") + ["-e", "ANTFLY_EXPERIMENT_DELTA_PATCH_READS=1"],
+        )
+        trials = {
+            arm: fixture(arm)
+            for arm in ("shipping", "patch_window", "delta_patch_reads")
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            for i, (_, m) in enumerate(trials.values()):
+                m["guest_reads_per_row"] = m["reads_per_row_through_validation"] = 3 - i
+                m["guest_read_bytes_per_row"] = m[
+                    "read_bytes_per_row_through_validation"
+                ] = 100
+                calls = int(i == 2)
+                path.write_text(
+                    f"dense posting checkpoint published generation=4 sequence=9 kind=delta window_calls=1 window_entries=3 window_bytes=85000 delta_prime_calls={calls} delta_prime_bytes={calls * 16384}"
+                )
+                m["checkpoint_work"] = checkpoint_work(path)
+
+        def issues():
+            return compare(trials, policy="delta_patch_reads")["arms"][
+                "delta_patch_reads"
+            ]["review"]
+
+        self.assertEqual(issues(), [])
+        candidate = trials["delta_patch_reads"][1]
+        candidate["guest_reads_per_row"] = 2
+        self.assertIn("no_saving_guest_reads_per_row_vs_patch_window", issues())
+        candidate["guest_read_bytes_per_row"] = 106
+        self.assertIn("excess_delta_prime_read_bytes", issues())
+        candidate["guest_read_bytes_per_row"] = 100
+        del candidate["read_bytes_per_row_through_validation"]
+        self.assertIn("excess_delta_prime_read_bytes", issues())
+        trials["patch_window"][1]["checkpoint_work"]["work"][
+            "published.delta.delta_prime_calls"
+        ]["total"] = 1
+        self.assertIn("primed_delta_control", issues())
+        candidate["checkpoint_work"]["work"]["published.delta.delta_prime_bytes"][
+            "total"
+        ] = 262145
+        self.assertIn("invalid_delta_prime_counters", issues())
+
     def test_patch_window_requires_committed_group_reads(self):
         self.assertEqual(
             arm_args("patch_window"), ["-e", "ANTFLY_EXPERIMENT_PATCH_WINDOW=1"]
