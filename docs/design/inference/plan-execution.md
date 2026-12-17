@@ -1261,11 +1261,20 @@ Metal, release, a 36 GB M4 Max (the 34 GB checkpoint is not resident):
 | Per-expert lazy weights, host routing | 1.5 | |
 | Packed routed row GEMV, host routing | 2.6 | 19.7 s |
 | + backend frames per step | 13.3 | 2.7 s |
+| + SIMD-group route selection, parallel row norms, reduced few-output linears | 30.6 | 1.25 s |
 | llama.cpp (tg64, pp512) | 68 | 921 tok/s |
 
-The rest is per-op encoding: a step is about 2,800 eagerly encoded ops.
-A planned Qwen4 step would replay them, which needs the PLE rows gathered
-on the device (the table is 14 GB, past 32-bit offsets).
+The per-kernel GPU trace (`ANTFLY_METAL_TRACE_ENCODER_TIMING=1
+ANTFLY_METAL_DISABLE_PLANNED_ENCODER_COALESCING=1`) found the last row's
+three outliers: the plain route selector (one thread per row over 256
+experts, 437 us a layer), stream RMS norms with a thread per row (222 us)
+and dense linears with a thread per output over 2048 inputs (139 us for
+the shared-expert gate). What remains is projection bandwidth: the BF16
+hyper-connection projections (8192 to 260 and 256 to 8192, four a layer)
+at about 100 GB/s, then the Q4_K/Q6_K projections. A planned Qwen4 step
+would also replay its 2,800 ops instead of encoding them, which needs the
+PLE rows gathered on the device (the table is 14 GB, past 32-bit
+offsets).
 
 ## Not done
 
