@@ -2235,6 +2235,16 @@ backlogs every 30 seconds and at readiness. Check `progress.jsonl` for
 drain records and `summary.json` for the drain outcome and elapsed
 `seed_drain_s`. Acknowledgement alone cannot certify the snapshot.
 
+For checkpoint publication under sustained ingestion, run `shipping`,
+`capture` and `replay_handoff` against separate copies of one stopped seed.
+Compare with `--policy replay_handoff`. The final arm enables checkpoint
+yield at replay boundaries in addition to publication during capture.
+Require identical ordered results and a lower maximum completed-to-install
+wait than both controls. Report installation time separately. A published
+checkpoint marked `replay_prepared=1` had its WAL tail prepared by a worker
+scheduled from replay. `replay_install=1` records who installed the result.
+Another worker may install it. Neither count by itself proves faster serving.
+
 For the end-to-end comparison of the focused lifecycle candidate, use
 the same binary and seed for both arms. In the loop above use
 `for arm in shipping row_lifecycle` and pass `--read-iops-device` with
@@ -2258,6 +2268,15 @@ increase of at least 5% through catch-up or validation. The write check
 is a diagnostic budget for this candidate. Report any increase alongside
 the measured benefit. Both throughput and steady search retain their
 independent limits.
+
+Require a complete serving request outside checkpoint work on a stable
+fragmented replacement before a confirmed repack, and another wholly
+inside a successful repacking worker. Check `outside.before_repack` and
+`building.published_repack` under `worker_windows`. Require duration and
+physical I/O observations. These requests measure interference with
+the active serving index. Use the focused Zig fixture for direct searches
+of the fragmented replacement itself. Neither timing includes client
+queue delay. Scheduled arrivals and skips remain separate.
 
 Inspect `lifecycle_publications` for peak staged manifest and debt counts.
 A matched publication requires a positive WAL prefix and one start,
