@@ -60,6 +60,42 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
 
 ## Verification ledger for #2172
 
+### December 17, statement retention and source scope
+
+- [x] At 08863841da and 9b3ebf3eb5 the Lake regression requires complete
+  batch prefixes throughout ingestion, then exact convergence and the
+  original retained cursor after restart. The initial two runs recorded
+  240 complete observations. Distributed finalization changes, deletes
+  and inserts matching documents after acquisition. Three repetitions
+  each on one and two shards passed on both branches (12 cases).
+- [x] Both Sources module suites passed with a short Gmail deadline,
+  provider cooldown, repeated pagination token and wrong-account cases.
+  These tests use fixtures and do not establish live renewal.
+
+- [x] Before the fix, a fully indexed three-row sort returned HTTP 422
+  on v0.3.x. The statement cell had lost its typed-column directory.
+  At ea84daef3a and 8f4bb17dc6, readers share physical metadata and
+  compute eligibility under their own frozen masks. The serial command
+  `zig build antfly-storage-db-text-query-test antfly -Dstrip=true -j1`
+  passed 54 embedded tests per branch. The native retention, concurrent
+  local Lake and distributed finalization selection passed 9/9 each.
+  Whole-batch observations were 115 on main and 113 on v0.3.x with
+  zero binding conflicts. The release rerun followed cleanup of stale
+  compiler archives after the fixture rejected low disk headroom.
+- [x] At 069a538173 and a5bbc15b2a the text query suite passed 56/56
+  per branch without leaks or skips. It covers sparse present and missing
+  membership, writer destruction before first use, late accounting,
+  budget rejection and recovery. This second run exercised embedded
+  tests only. Repeat server qualification on the final candidate.
+- [ ] A separate failure after implicit first-page capture can retain
+  capacity until expiry. Prove cancellation and pre-delivery abandonment
+  with capacity one, late remote publication and a live sibling alias.
+  Preserve caller-owned continuations and any possibly delivered token.
+- [ ] Recover an older compatible searchable cut after a newer primary
+  aggregation supersedes the durable head. Require a cold coordinator,
+  exact participant identity, independent transaction evidence and a
+  verified decoder floor. A matching ordinal alone proves nothing.
+
 ### December 17, concurrent histograms and revocation
 
 - [x] At 892261fba8 and ef205c859b the distributed 120,000-row case
@@ -96,10 +132,16 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
   staging retry. Nectar a67df0b passed 34 shared source tests, including
   removal of Slack hits, timestamps and generated answers while keeping
   the authorized indexed result after grant loss.
-- [ ] A read-only production check still shows one Engineering match,
-  unretained consistency, three paused personal schedules and only a
-  managed Slack installation. Require fresh successful private imports,
-  personal Slack consent and isolation tests before closing this gate.
+- [x] After personal consent, production discovery listed the delegated
+  Slack source. A live query returned ten hits without partial results
+  and a no-match control returned zero. A combined request completed
+  for both providers with one Engineering match.
+- [ ] Another query returned Slack HTTP 503, also reproduced as partial
+  results alongside Engineering. Colony 9a2c4aa2a adds bounded rejection
+  counters with no provider payload. Local Slack validation tests passed.
+  Production cause remains unknown. Engineering is still unretained.
+  Verify all three paused personal sources after recovery and check
+  isolation with a second employee before closing the product gate.
 
 ### December 17, publication and permission recovery
 
