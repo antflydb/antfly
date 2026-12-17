@@ -23,6 +23,7 @@ from vdb_compare import (
     MATCH,
     checkpoint_work,
     compare,
+    ingestion_windows,
     paired_effort,
     source_progress,
     tail_window,
@@ -258,6 +259,60 @@ class CompareTests(unittest.TestCase):
         self.inputs["candidate"][1]["writes_ms"]["p95"] = 315
         arm = compare(self.inputs)["arms"]["candidate"]
         self.assertEqual(arm["review"], ["write_p95"])
+
+    def test_io_windows_use_arrival_time_and_exclude_drain(self):
+        def system(n):
+            return {
+                "devices": {
+                    "disk": dict(rios=n, rbytes=n * 512, wios=1, wbytes=n * 100)
+                }
+            }
+
+        def sample(t, n, io):
+            return dict(table="replacement", elapsed=t, rows=n, system=system(io))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ticks"
+            samples = [
+                dict(i=2, skip=True, reason="client_limit"),
+                dict(i=1, ms=2),
+                dict(i=0, ms=3000),
+                dict(i=3, error="timeout"),
+                dict(i=4, ms=1),
+                dict(i=5, skip=True, reason="scheduler_late"),
+                dict(i=6, ms=9),
+                dict(i=7, ms=1),
+                dict(i=8, skip=True, reason="client_limit"),
+            ]
+            records = [
+                {"table": "serve"},
+                sample(1, 10, 4),
+                sample(3, 14, 24),
+                sample(4, 18, 24),
+                dict(sample(7, 18, 300), phase="drain"),
+            ]
+
+            def summarize():
+                path.write_text("".join(json.dumps(r) + "\n" for r in records))
+                return ingestion_windows(path, "disk", system(2), samples)
+
+            result = summarize()
+            good, bad = result["served"], result["interrupted"]
+            self.assertEqual(good["windows"], 2)
+            self.assertEqual(good["read_iops"], 1)
+            self.assertEqual(good["serving_ms"]["max"], 3000)
+            self.assertEqual(good["rows_per_s"], 7)
+            self.assertEqual(bad["client_limit"], 1)
+            self.assertEqual(bad["scheduler_late"], 1)
+            self.assertEqual(bad["errors"], 1)
+            self.assertEqual(bad["read_iops"], 10)
+            self.assertEqual(bad["bytes_per_read"], 512)
+            self.assertEqual(bad["written_bytes_per_row"], 500)
+            records[2]["system"] = system(1)
+            with self.assertRaisesRegex(ValueError, "reset"):
+                summarize()
+            records[2]["system"] = {}
+            self.assertIsNone(summarize())
 
     def test_threshold(self):
         m = self.inputs["incremental"][1]

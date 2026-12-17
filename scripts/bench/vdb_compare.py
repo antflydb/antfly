@@ -295,6 +295,70 @@ def tail_window(r, samples, writes):
     }
 
 
+def ingestion_windows(path, device, baseline, samples):
+    """Associate guest counters with scheduled arrivals, never completion order."""
+    from collections import Counter
+
+    by_slot = sorted(samples, key=lambda r: r["i"])
+    windows = {}
+    latencies = {}
+    previous = baseline
+    begin = 0.0
+    rows = cursor = 0
+    with path.open() as stream:
+        for rec in map(json.loads, stream):
+            if rec["table"] != "replacement" or rec.get("phase") == "drain":
+                continue
+            end = rec["elapsed"]
+            check(
+                math.isfinite(end) and end > begin and rec["rows"] > rows,
+                "nonmonotonic ingestion sample",
+            )
+            delta = device_difference(previous, rec["system"]).get(device)
+            if delta is None:
+                # Never attribute a multi-interval delta to only one window.
+                return None
+            start = cursor
+            while cursor < len(by_slot) and by_slot[cursor]["i"] * 0.5 < end:
+                cursor += 1
+            arrivals = by_slot[start:cursor]
+            missed = Counter(
+                s.get("reason", "unknown") for s in arrivals if "skip" in s
+            )
+            errors = sum("error" in s for s in arrivals)
+            group = "interrupted" if errors or missed else "served"
+            stats = windows.setdefault(group, Counter())
+            stats.update(delta)
+            stats.update(
+                windows=1,
+                seconds=end - begin,
+                inserted=rec["rows"] - rows,
+                arrivals=len(arrivals),
+                errors=errors,
+                skips=sum(missed.values()),
+                client_limit=missed["client_limit"],
+                scheduler_late=missed["scheduler_late"],
+            )
+            latencies.setdefault(group, []).extend(
+                s["ms"] for s in arrivals if "ms" in s
+            )
+            previous, begin, rows = rec["system"], end, rec["rows"]
+    result = {}
+    for group, stats in windows.items():
+        result[group] = {
+            **stats,
+            "serving_ms": summary(latencies[group]),
+            "rows_per_s": stats["inserted"] / stats["seconds"],
+            "read_iops": stats["rios"] / stats["seconds"],
+            "write_iops": stats["wios"] / stats["seconds"],
+            "bytes_per_read": stats["rbytes"] / stats["rios"]
+            if stats["rios"]
+            else None,
+            "written_bytes_per_row": stats["wbytes"] / stats["inserted"],
+        }
+    return result
+
+
 def read(root, device):
     def load(name):
         return json.loads((root / name).read_text())
@@ -344,6 +408,9 @@ def read(root, device):
         "checkpoint_work": checkpoint_work(root / "server.log"),
         "checkpoint_bytes_per_row": checkpoints["written_bytes"] / rows,
         "guest_io": io[device],
+        "ingestion_windows": ingestion_windows(
+            root / "progress.jsonl", device, r["baseline"], samples
+        ),
         "peak_cgroup_bytes": r["before_restart"]["peak"],
         "disk_growth_bytes": r["baseline"]["disk_free"]
         - r["before_restart"]["disk_free"],

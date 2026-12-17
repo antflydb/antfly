@@ -254,6 +254,16 @@ and drain. Peak cgroup usage includes preload and filesystem cache.
 These diagnostics cannot authorize a default change or replace the
 separate cold, recovery and tenant-isolation qualification.
 
+The offline `ingestion_windows` analysis groups insertion intervals with
+a skip or error separately from intervals with all arrivals served.
+Each interval includes its starting slot and excludes its end. A slow
+response belongs to the interval where it was scheduled. The counters
+cover all guest workload I/O on the selected device. Status calls between
+the interval timestamp and the device sample introduce boundary skew.
+Use these time-weighted rates to locate contention, without attributing
+reads to a particular file or claiming the interruption caused the I/O.
+Drain traffic is excluded. Missing counters leave the analysis unavailable.
+
 Distinguish two sequence gaps. The posting frontier reports durability
 inside the vector index. A zero gap between its durable and searchable
 positions can coexist with a large backlog in the primary replay queue.
