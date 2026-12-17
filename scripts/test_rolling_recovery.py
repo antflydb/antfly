@@ -87,3 +87,78 @@ def test_retry_preserves_verified_cut_across_reencoding():
     require_continuation(previous, current, RECOVERY)
     current["report_sha256"] = digest("reformatted voter report")
     require_continuation(previous, current, RECOVERY)
+
+
+def test_retry_checkpoint_revalidates_ambiguous_publication(
+    tmp_path, monkeypatch, capsys
+):
+    import verify_key_retirement_evidence as cli
+    from recovery import rolling
+
+    path = tmp_path / "progress"
+    current = checkpoint(2)
+    args = ["--rotation-progress", "--checkpoint-out", str(path), "plan"]
+    monkeypatch.setattr(cli, "reconcile", lambda *a, **kw: current)
+
+    sync = rolling.os.fsync
+    synced = []
+
+    def fail_directory(fd):
+        if synced:
+            raise OSError("directory sync failed")
+        sync(fd)
+        synced.append(fd)
+
+    with monkeypatch.context() as faults:
+        faults.setattr(rolling.os, "fsync", fail_directory)
+        assert cli.main(args) == 2
+    original = path.stat()
+    capsys.readouterr()
+
+    assert cli.main(["--retry-checkpoint", *args]) == 3
+    assert capsys.readouterr().out == path.read_text()
+    assert original.st_ino == path.stat().st_ino
+    assert cli.main(args) == 2
+    assert cli.main(["--retry-checkpoint", "--resume-from", str(path), *args]) == 2
+    assert cli.main(["--rotation-progress", "--retry-checkpoint", "plan"]) == 2
+    current = checkpoint(3)
+    assert cli.main(["--retry-checkpoint", *args]) == 2
+    assert path.stat().st_ino == original.st_ino
+
+
+@pytest.mark.parametrize(
+    "fault", ["changed", "perms", "symlink", "alias", "directory", "swap"]
+)
+def test_retry_rejects_untrusted_or_changed_checkpoint(tmp_path, monkeypatch, fault):
+    from recovery import rolling
+
+    output = tmp_path / "checkpoint"
+    peer = tmp_path / "other"
+    current = checkpoint(1)
+    rolling.publish_checkpoint(output, current, retry=True)
+    if fault == "changed":
+        output.write_bytes(output.read_bytes().replace(b"successor", b"different"))
+    elif fault == "perms":
+        output.chmod(0o644)
+    elif fault == "symlink":
+        output.rename(peer)
+        output.symlink_to(peer)
+    elif fault == "alias":
+        peer.hardlink_to(output)
+    elif fault == "directory":
+        output.unlink()
+        output.mkdir()
+    elif fault == "swap":
+        rolling.publish_checkpoint(peer, checkpoint(2))
+        sync = rolling.os.fsync
+
+        def replace(fd):
+            sync(fd)
+            if peer.exists():
+                peer.replace(output)
+
+        monkeypatch.setattr(rolling.os, "fsync", replace)
+
+    with pytest.raises(ValueError, match="checkpoint"):
+        rolling.publish_checkpoint(output, current, retry=True)
+    assert not list(tmp_path.glob(".rotation-*"))

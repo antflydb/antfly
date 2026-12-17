@@ -765,8 +765,14 @@ supporting hard links and directory sync. It creates a private file,
 syncs its contents, publishes the new name without replacing any existing
 file and syncs the directory. The JSON on stdout remains available.
 If the process is interrupted or the final sync fails, the new name may
-already exist. Continue from the last acknowledged checkpoint and choose
-a fresh output name. Only accept a checkpoint after exit 3. Operators
+already exist. Continue from the last acknowledged checkpoint. Choose
+a fresh output name or repeat the same command with `--retry-checkpoint`.
+A retry checks the plan and current evidence again. It accepts an existing
+output only if it is a private, single-link file owned by the operator
+and its bytes match the recomputed progress exactly. It syncs the file
+and directory again and checks that the file did not change. A mismatch
+leaves the existing file untouched. The output must always be distinct
+from the resume input. Only accept a checkpoint after exit 3. Operators
 using a separate durable store can omit the flag and persist stdout
 after checking the exit status.
 

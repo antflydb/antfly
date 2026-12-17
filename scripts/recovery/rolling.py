@@ -20,8 +20,9 @@ import json
 import os
 import re
 import secrets
+import stat
 
-from recovery.evidence import string_set, timestamp
+from recovery.evidence import file_generation, string_set, timestamp
 from recovery.retirement_targets import RetirementTargets
 
 
@@ -33,7 +34,43 @@ def digest(value):
     ).hexdigest()
 
 
-def publish_checkpoint(path, progress):
+def _confirm_checkpoint(directory, name, progress, resume_from):
+    """Retry the sync after an uncertain publication, never replace an existing cut."""
+    # Reconcile the plan and all evidence before calling this. An existing
+    # output is never itself trusted as input to the resumed operation.
+    expected = (json.dumps(progress, sort_keys=True, allow_nan=False) + "\n").encode()
+    try:
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_mode & 0o077
+        or info.st_uid != os.geteuid()
+        or info.st_nlink != 1
+        or info.st_size != len(expected)
+        or (resume_from is not None and os.path.samestat(info, resume_from.stat()))
+    ):
+        raise ValueError("expected distinct private rotation checkpoint")
+    generation = file_generation(info)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as existing:
+        if (
+            file_generation(os.fstat(fd)) != generation
+            or existing.read(len(expected) + 1) != expected
+        ):
+            raise ValueError("checkpoint differs from verified rotation progress")
+        os.fsync(fd)
+        os.fsync(directory)
+        if (
+            file_generation(os.stat(name, dir_fd=directory, follow_symlinks=False))
+            != generation
+        ):
+            raise ValueError("checkpoint changed during sync")
+    return True
+
+
+def publish_checkpoint(path, progress, *, retry=False, resume_from=None):
     """Durably publish one complete progress record without replacing a prior cut."""
     if progress["status"] != "rotation_progress":
         raise ValueError("only verified progress can be checkpointed")
@@ -41,6 +78,8 @@ def publish_checkpoint(path, progress):
         raise OSError("checkpoint publication requires directory sync support")
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
+        if retry and _confirm_checkpoint(directory, path.name, progress, resume_from):
+            return
         # A same-directory hard link gives atomic create-if-absent semantics,
         # including when a concurrent operator publishes to the same name.
         name = ".rotation-" + secrets.token_hex(16)

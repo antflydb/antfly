@@ -2605,8 +2605,15 @@ def main(argv=None):
         type=Path,
         help="durably publish verified rotation progress to a new file in trusted operator storage",
     )
+    parser.add_argument(
+        "--retry-checkpoint",
+        action="store_true",
+        help="retry --checkpoint-out after an interrupted sync, accepting only identical verified private output",
+    )
     args = parser.parse_args(argv)
     try:
+        if args.retry_checkpoint and args.checkpoint_out is None:
+            raise ValueError("--retry-checkpoint requires --checkpoint-out")
         if args.checkpoint_out is not None and not args.rotation_progress:
             raise ValueError("--checkpoint-out requires --rotation-progress")
         report = reconcile(
@@ -2617,7 +2624,12 @@ def main(argv=None):
             resume_from=args.resume_from,
         )
         if args.checkpoint_out is not None and report["status"] == PROGRESS:
-            publish_checkpoint(args.checkpoint_out, report)
+            publish_checkpoint(
+                args.checkpoint_out,
+                report,
+                retry=args.retry_checkpoint,
+                resume_from=args.resume_from,
+            )
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
         report = {"status": UNVERIFIED, "reason": str(error)}
     json.dump(report, sys.stdout, sort_keys=True)
