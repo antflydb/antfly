@@ -18570,6 +18570,13 @@ pub const DataServer = struct {
     }
 
     fn recoverRestoreDescriptorWithProgress(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, scope: [32]u8, plan_id: [16]u8, use: antfly.public_api.ProvisionedKernelOwnerSource.RestoreDescriptorUse, context: antfly.public_api.operation.RequestContext, progress: ?*?@import("../metadata/restore_staging.zig").Progress) !antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor {
+        return recoverRestoreDescriptorAtPlacement(ptr, alloc, group_id, table_name, scope, plan_id, use, context, progress, null);
+    }
+
+    // A published voter can reopen after a split or merge. Bind its original
+    // bootstrap to the current placement and recheck that placement against
+    // the authoritative route. Restore controls still require the plan bounds.
+    fn recoverRestoreDescriptorAtPlacement(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, scope: [32]u8, plan_id: [16]u8, use: antfly.public_api.ProvisionedKernelOwnerSource.RestoreDescriptorUse, context: antfly.public_api.operation.RequestContext, progress: ?*?@import("../metadata/restore_staging.zig").Progress, placement_range: ?antfly.metadata.RangeRecord) !antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try context.ensureActive();
         const stages = @import("../metadata/restore_staging.zig");
@@ -18605,10 +18612,16 @@ pub const DataServer = struct {
             const range = for (target.ranges) |candidate| {
                 if (candidate.group_id == group_id) break candidate;
             } else return error.RestoreStagingScopeChanged;
+            if (placement_range) |live| {
+                if (live.group_id != group_id or live.table_id != range.table_id or
+                    antfly.metadata.table_manager.rangeDocIdentityShardId(live) != descriptor.descriptor.identity.shard_id or
+                    antfly.metadata.table_manager.rangeDocIdentityRangeId(live) != descriptor.descriptor.identity.range_id)
+                    return error.RestoreStagingScopeChanged;
+            }
             var expected = target.table;
             expected.restore_backup_id = "";
             expected.restore_location = "";
-            try self.requirePublishedRestorePosition(alloc, table_name, group_id, .{ .table_id = descriptor.descriptor.identity.table_id, .shard_id = descriptor.descriptor.identity.shard_id, .range_id = descriptor.descriptor.identity.range_id }, expected, range, context);
+            try self.requirePublishedRestorePosition(alloc, table_name, group_id, .{ .table_id = descriptor.descriptor.identity.table_id, .shard_id = descriptor.descriptor.identity.shard_id, .range_id = descriptor.descriptor.identity.range_id }, expected, placement_range orelse range, context);
         }
         // Confirm current authority after decoding the immutable plan. A
         // cancellation/publication racing this read cannot reopen admission.
@@ -32583,7 +32596,7 @@ pub const DataServer = struct {
                 restore_binding = try mounted_table.RestoreBinding.fromScope(restored.scope);
                 if (!std.meta.eql(proof, restore_binding.?.reservation)) return error.WrongReplicaPlacement;
                 if (admission.successor == null) {
-                    restore_descriptor = recoverRestoreDescriptorWithProgress(self, a, id.*, restored.table_name, restore_binding.?.scope_digest, proof.plan_id, if (restored.published) .published_control else .resolve, .{}, null) catch |err| switch (err) {
+                    restore_descriptor = recoverRestoreDescriptorAtPlacement(self, a, id.*, restored.table_name, restore_binding.?.scope_digest, proof.plan_id, if (restored.published) .published_control else .resolve, .{}, null, original_range) catch |err| switch (err) {
                         error.RestoreStagingProgressChanged, error.RestoreStagingInProgress, error.RestoreStagingScopeChanged, error.RestoreStagingCanceled => continue,
                         else => return err,
                     };

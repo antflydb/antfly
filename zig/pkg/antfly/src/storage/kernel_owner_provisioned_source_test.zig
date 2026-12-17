@@ -2838,6 +2838,19 @@ test "restore publication recovers a cold compiled owner between preparation and
     const published = try owners.restoreOwnerControl(alloc, 7196, "hidden", descriptor, .{ .scope = scope, .action = .publish }, .{ .ptr = &publication, .propose = Publication.propose }, .{}, .{});
     try std.testing.expectEqual(staging.Phase.published, published.phase);
     try std.testing.expectEqual(@as(usize, 1), authority.reads);
+
+    // A later split can change the serving range, but cannot authorize a
+    // replacement bootstrap with a different original range and the same scope.
+    owners.deinit();
+    owners = Source.init(alloc, root, table_catalog.emptyCatalogSource(), barrier);
+    var changed = bootstrap;
+    changed.byte_range.end = "k";
+    const changed_json = try std.json.Stringify.valueAlloc(alloc, changed, .{});
+    defer alloc.free(changed_json);
+    var forged = descriptor;
+    forged.restore_bootstrap_json = changed_json;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, owners.primeRestoreOwner(7196, "hidden", forged));
+    try owners.primeRestoreOwner(7196, "hidden", descriptor);
 }
 
 test "transition lease reads unpublished owner metadata without admitting document reads" {

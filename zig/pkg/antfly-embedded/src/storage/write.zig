@@ -455,7 +455,15 @@ pub fn configureRestoreOwnerDb(alloc: std.mem.Allocator, db: *db_mod.DB, bootstr
         }
         if (progress.value.phase == .published) {
             if (allow_canceled) return error.RestoreStagingScopeChanged;
-            try db.installRestoreStagingBootstrap(alloc, bootstrap);
+            // A published owner can split, merge or evolve its schema. Its
+            // immutable bootstrap authenticates the original reservation.
+            // Never reinstall those historical bounds over the live owner.
+            const staging_contract = @import("db/restore_staging_contract.zig");
+            const stored = (try db.core.getStoreValue(alloc, staging_contract.bootstrap_key)) orelse return error.RestoreStagingScopeChanged;
+            defer alloc.free(stored);
+            const expected = try bootstrap.encode(alloc);
+            defer alloc.free(expected);
+            if (!std.mem.eql(u8, stored, expected)) return error.RestoreStagingScopeChanged;
             return;
         }
     } else {

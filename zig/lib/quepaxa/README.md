@@ -790,14 +790,21 @@ A published restore retains its bootstrap identity. Split planning checks
 the published owner against the current placement. The first split prepare
 can initialize missing projection bounds from the ordered owner descriptor.
 An explicitly stored range, including a full-keyspace range, takes precedence.
+On cold reopen the storage owner authenticates the original bootstrap against
+the bytes on disk. The published voter checks its current placement bounds
+against the live catalog route. This preserves a narrower split source or
+a wider merge receiver while rejecting a replacement bootstrap under the
+same restore scope. Restore controls continue to check the plan bounds.
 Overwrite publication retires the replaced table's QuePaxa placements in
 the catalog transaction that removes its ranges. A pending voter replacement
 and an overwrite reservation exclude each other.
 
 The [restore scenarios](../../e2e/antfly/test_backup_restore.py) exercise
 online merge and automatic split on restored three-range tables with both
-engines. The split case reads the restored documents and all 96 later writes
-through every data endpoint. The five-voter QuePaxa overwrite case checks
+engines. The split cases read the restored documents and all 96 later writes
+through every data endpoint. The bounded middle-range split and the merge
+then reopen cold catalog and data majorities and issue cross-range writes
+with both minorities offline. The five-voter QuePaxa overwrite case checks
 that the old physical owner has no remaining placement intents.
 
 The hosted outage-replacement case stops a voter, allows metadata to reserve and

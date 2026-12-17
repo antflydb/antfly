@@ -2367,7 +2367,7 @@ class ThreeByThreeBackupCluster:
         for attribute in ("data_procs", "metadata_procs"):
             try:
                 stop_processes(list(reversed(getattr(self, attribute))))
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - drain both roles before reporting shutdown failures
                 failures.append(error)
             else:
                 setattr(self, attribute, [])
@@ -3471,6 +3471,33 @@ def _exercise_online_document_merge(
             assert matches, (
                 f"restored online row mismatch {key!r}: {observations}\n{cluster.debug_logs()}"
             )
+    if restore_before_merge:
+        # The receiver now owns a wider range than its restore reservation.
+        # Recover only a quorum, then write through both sides of that boundary.
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False, voters=(0, 1))
+        for endpoint in cluster.data_api_urls[:2]:
+            assert_workload_state(
+                session, endpoint, table_name, table_id, rows=documents
+            )
+        updates = {
+            key: {**documents[key], "after_merge_restart": True}
+            for key in ("0:small", "8:base", "z:untouched")
+        }
+        counts = _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table_name,
+            inserts=updates,
+            offline_data=(2,),
+            offline_metadata=0,
+        )
+        assert counts is not None and counts["inserted"] == len(updates)
+        documents.update(updates)
+        for endpoint in cluster.data_api_urls[:2]:
+            assert_workload_state(
+                session, endpoint, table_name, table_id, rows=documents
+            )
     if timings:
         timings.mark("verify.parent_rows")
     session.close()
@@ -3674,6 +3701,7 @@ def _prepare_oversized_split(
     table: str,
     *,
     restored: bool = False,
+    prefix: str = "doc",
 ) -> tuple[tuple[int, set[int]], dict]:
     if not restored:
         _create_full_roster_table(cluster, session, table, {"num_shards": 1})
@@ -3686,7 +3714,7 @@ def _prepare_oversized_split(
     assert initial is not None, cluster.debug_logs()
 
     rows = {
-        f"doc:{index:03d}": {
+        f"{prefix}:{index:03d}": {
             "rank": index,
             "payload": hashlib.shake_256(str(index).encode()).hexdigest(1024),
         }
@@ -3718,10 +3746,27 @@ def _exercise_cold_split_writes(
     *,
     write_before_restart: bool,
     cold_catalog: bool = False,
+    restored: bool = False,
 ) -> None:
-    table = f"size_split_{time.time_ns()}"
     with requests.Session() as session:
-        split, rows = _prepare_oversized_split(cluster, session, table)
+        if restored:
+            table, table_id = _three_by_three_cluster_backup_restore(
+                cluster, session=session
+            )
+        else:
+            table = f"size_split_{time.time_ns()}"
+        split, rows = _prepare_oversized_split(
+            cluster,
+            session,
+            table,
+            restored=restored,
+            prefix="8" if restored else "doc",
+        )
+        if restored:
+            assert split[0] == table_id
+            expected = {**_backup_source_docs(), **rows}
+            for endpoint in cluster.data_api_urls:
+                assert_workload_state(session, endpoint, table, table_id, rows=expected)
         snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
         ranges = {
             int(entry["group_id"]): entry
@@ -3738,10 +3783,18 @@ def _exercise_cold_split_writes(
                 if key >= entry["start_key"]
                 and (entry["end_key"] is None or key < entry["end_key"])
             ]
+            if restored and not shard_keys:
+                continue
+            if restored:
+                # Both split children must stay within the bounded middle shard.
+                assert entry["start_key"] and entry["end_key"], entry
             assert len(shard_keys) >= 2, entry
             update_key, delete_key = shard_keys[:2]
             update_keys.append(update_key)
             deletes.append(delete_key)
+        assert len(update_keys) == 2
+        if restored:
+            rows.update(_backup_source_docs())
 
         if write_before_restart:
             # Activate cross-shard admission while every voter is reachable
@@ -3770,7 +3823,7 @@ def _exercise_cold_split_writes(
         if cold_catalog:
             for voter in (1, 2):
 
-                def recovered_catalog():
+                def recovered_catalog(voter=voter):
                     observed = cluster.metadata_snapshot(voter, request_timeout_s=5)
                     if observed is None:
                         return False
@@ -4063,6 +4116,18 @@ def test_published_restore_splits_under_write_load(three_by_three_backup_cluster
         expected = {**_backup_source_docs(), **rows}
         for endpoint in cluster.data_api_urls:
             assert_workload_state(session, endpoint, table, table_id, rows=expected)
+
+
+@_replication_backends(automatic_split_bytes=32 * 1024, shard_limits=(3, 4))
+def test_published_restore_splits_middle_range_and_recovers_cold_quorums(
+    three_by_three_backup_cluster,
+):
+    _exercise_cold_split_writes(
+        three_by_three_backup_cluster,
+        write_before_restart=False,
+        cold_catalog=True,
+        restored=True,
+    )
 
 
 def _three_by_three_cluster_backup_restore(
