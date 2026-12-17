@@ -25,6 +25,7 @@ from vdb_scale import (
     N,
     POLICY_FLAGS,
     arm_args,
+    checkpoint_key,
     checkpoint_summary,
     dense_ready,
     effort_summary,
@@ -272,7 +273,7 @@ def source_progress(
 def checkpoint_layouts(attempts, *, broad_only=False):
     """Account only for unambiguous, successful positive-prefix publications."""
     totals = {}
-    for (_, _, kind), events in attempts.items():
+    for (_, _, kind, _), events in attempts.items():
         if any(
             len(events.get(name, ())) != 1 for name in ("start", "worker", "handoff")
         ):
@@ -422,8 +423,8 @@ def checkpoint_work(path):
                 continue
             fields = dict(re.findall(r"\b(\w+)=(\w+)", body))
             if name in ("start", "worker", "handoff"):
-                key = tuple(fields.get(k) for k in ("generation", "sequence", "kind"))
-                if None not in key:
+                key = checkpoint_key(fields)
+                if key is not None:
                     attempts.setdefault(key, {}).setdefault(name, []).append(fields)
             if name == "start":
                 continue

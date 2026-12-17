@@ -249,6 +249,19 @@ def progress_summary(path):
     }
 
 
+def checkpoint_key(record):
+    # Retain the old triple for historical receipts. Never join a tagged
+    # worker with an untagged event or a different retry of the same prefix.
+    key = tuple(record.get(k) for k in ("generation", "sequence", "kind"))
+    if None in key:
+        return None
+    if "attempt" in record and not re.fullmatch(
+        r"[0-9]+_[1-9][0-9]*", record["attempt"]
+    ):
+        return None
+    return (*key, record.get("attempt"))
+
+
 def checkpoint_summary(path):
     waits = []
     installs = []
@@ -271,8 +284,8 @@ def checkpoint_summary(path):
         for line in lines:
             if build_marker in line or handoff_marker in line:
                 record = dict(re.findall(r"(\w+)=(\w+)", line))
-                key = tuple(record.get(k) for k in ("generation", "sequence", "kind"))
-                if None not in key:
+                key = checkpoint_key(record)
+                if key is not None:
                     if build_marker in line:
                         starts.setdefault(key, []).append(
                             int(record["wal_prefix_bytes"])
