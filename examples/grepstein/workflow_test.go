@@ -39,7 +39,7 @@ type roundTrip func(*http.Request) (*http.Response, error)
 func TestExplorerRejectsConcurrentExpensiveWork(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	handler := boundExplorerRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/api/health" {
 			w.WriteHeader(200)
 			return
 		}
@@ -65,10 +65,12 @@ func TestExplorerRejectsConcurrentExpensiveWork(t *testing.T) {
 			t.Fatalf("%s: %d", path, response.Code)
 		}
 	}
-	health := httptest.NewRecorder()
-	handler.ServeHTTP(health, httptest.NewRequest("GET", "/healthz", nil))
-	if health.Code != 200 {
-		t.Fatal("saturation blocked liveness")
+	for _, route := range []string{"/healthz", "/api/health"} {
+		health := httptest.NewRecorder()
+		handler.ServeHTTP(health, httptest.NewRequest("GET", route, nil))
+		if health.Code != 200 {
+			t.Fatalf("saturation blocked liveness at %s", route)
+		}
 	}
 }
 
