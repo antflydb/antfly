@@ -62,6 +62,40 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
 
 ### December 17, owner execution and recovery
 
+- [x] `d800bcc392` / `6af2b71fa3` passed 29 tests per branch in
+  `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1`. The
+  hosted and provisioned full-route checks classify the worker input
+  after removing coordinator-only projections. Dense search with and
+  without a scalar select accepts contiguous ranges and rejects gaps,
+  overlaps and premature open ends before any shard capture.
+
+- [x] `09f773b3ef` / `5d5c079e90` passed four cases per branch in
+  `zig build antfly-statement-frontier-test -Dstrip=true -j1` and
+  three per branch in `zig build antfly-storage-owner-test
+  '-Dstorage-owner-test-filter=selected owner readiness compiled'
+  -Dstrip=true -j1`. Raft advances its log before the application queue
+  drains. Admission for the managed metadata store now checks both the
+  log and the durable application checkpoint. A queued publication or
+  missing prefix fences membership growth. Successful apply, snapshot
+  installation and cold open recover the decoder requirement. Pure
+  removals and joint exit still go through normal Raft policy.
+  With the projected dense change above, `zig build antfly-raft-restore-test
+  -Dstrip=true -j1` passed 48 cases on main and 36 on v0.3.x.
+- [ ] This blocks additions after activation, including compatible ones.
+  Keep automatic issuance off. Require a proven decoder for prospective
+  members, custom builders and externally supplied apply queues before
+  enabling it. Test same-ID process replacement before startup and on
+  the transport session. A prior status probe cannot certify a later
+  process. Include an actual stalled apply queue and a snapshot-only
+  replacement in the restart suite.
+- [x] Colony `8a72339a1` passed 49 focused tests (299 with subtests)
+  against disposable PostgreSQL 18. Transient SQL lookup failures retry
+  within the same run. Revocation before retry prevents provider I/O.
+  Nectar `c4b900a` passed 45 hosted tests, TypeScript and Biome error
+  checks. A negative eligibility observation suppresses the affected
+  Slack workspace even if a concurrent catalog result is older.
+  These regressions do not establish the cause of any live pause.
+
 - [x] Main `b4858c39b8` and release `9ad43ab17b` passed 29 cases
   each in `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1`.
   Two owners returned private afterimages for global winner selection.
