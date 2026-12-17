@@ -1579,12 +1579,12 @@ class ThreeByThreeBackupCluster:
         return command
 
     @contextmanager
-    def additional_data_frontend(self):
+    def additional_data_frontend(self, *, offset=0):
         from process_lifecycle import stop_processes
 
         # Start after placement so participant RPCs leave this process even
         # when the same three voters host every shard.
-        node_id = self.data_node_ids.stop
+        node_id = self.data_node_ids.stop + offset
         ports = self.port_reservations.reserve_many(2)
         url = antfly_public_api_url(f"http://{self.host}:{ports[0]}")
         path = self.root / f"data-{node_id}.log"
@@ -4626,11 +4626,7 @@ def test_quepaxa_drain_relocates_published_restore(three_by_three_backup_cluster
         cluster,
         table,
         topology,
-        {
-            "0:backup": {"title": "Three by Three Alpha"},
-            "8:backup": {"title": "Three by Three Middle"},
-            "z:backup": {"title": "Three by Three Omega"},
-        },
+        _backup_source_docs(),
     )
 
 
@@ -4670,7 +4666,8 @@ def test_quepaxa_drain_relocates_published_split(three_by_three_backup_cluster):
     ],
     indirect=True,
 )
-def test_quepaxa_drain_relocates_split_restore(three_by_three_backup_cluster):
+@pytest.mark.parametrize("disjoint", [False, True], ids=["single", "disjoint"])
+def test_quepaxa_drain_relocates_split_restore(three_by_three_backup_cluster, disjoint):
     cluster = three_by_three_backup_cluster
     cluster._enroll_store_roots()
     with requests.Session() as session:
@@ -4682,7 +4679,7 @@ def test_quepaxa_drain_relocates_split_restore(three_by_three_backup_cluster):
         )
     assert topology[0] == table_id
     _exercise_quepaxa_drain_and_cold_recovery(
-        cluster, table, topology, {**_backup_source_docs(), **rows}
+        cluster, table, topology, {**_backup_source_docs(), **rows}, disjoint=disjoint
     )
 
 
@@ -4691,6 +4688,8 @@ def _exercise_quepaxa_drain_and_cold_recovery(
     table: str,
     topology: tuple[int, set[int]],
     expected_rows: dict[str, dict],
+    *,
+    disjoint: bool = False,
 ) -> None:
     from test_scaling import (
         _metadata_mutation_once,
@@ -4698,15 +4697,38 @@ def _exercise_quepaxa_drain_and_cold_recovery(
     )
 
     table_id, groups = topology
-    draining = max(cluster.data_node_ids)
-    replacement = cluster.data_node_ids.stop
-    survivors = set(cluster.data_node_ids) - {draining} | {replacement}
+    survivors = set(cluster.data_node_ids)
+    logs = []
 
-    with cluster.additional_data_frontend() as (base, new_log, _):
+    def diagnostics():
+        return cluster.debug_logs() + "".join(
+            "\n" + _read_log_tail(path) for path in logs
+        )
 
-        def diagnostics():
-            return cluster.debug_logs() + "\n" + _read_log_tail(new_log)
+    def replace_voter(stack, offset, draining):
+        replacement = cluster.data_node_ids.stop + offset
+        shutdown = f"/internal/v1/nodes/{draining}/shutdown"
 
+        def request_drain():
+            _retry_metadata_mutation_until_admitted(
+                lambda: _metadata_mutation_once(
+                    cluster.metadata_admin_urls,
+                    "PUT",
+                    shutdown,
+                    operation="drain a voter after a topology change",
+                    json_body={"type": "remove", "reason": "topology recovery e2e"},
+                )
+            )
+
+        # An earlier shutdown can still be balancing placements when
+        # safe_to_terminate becomes true. Declare the next drain before
+        # exposing its spare so that the planner has the requested target.
+        if offset:
+            request_drain()
+        frontend = stack.enter_context(cluster.additional_data_frontend(offset=offset))
+        logs.append(frontend[1])
+        survivors.remove(draining)
+        survivors.add(replacement)
         assert wait_until(
             lambda: any(
                 int(store["node_id"]) == replacement
@@ -4715,17 +4737,8 @@ def _exercise_quepaxa_drain_and_cold_recovery(
             timeout_s=30,
         ), diagnostics()
         cluster._enroll_store_roots((replacement,))
-        shutdown = f"/internal/v1/nodes/{draining}/shutdown"
-        _retry_metadata_mutation_until_admitted(
-            lambda: _metadata_mutation_once(
-                cluster.metadata_admin_urls,
-                "PUT",
-                shutdown,
-                operation="drain a voter after a topology change",
-                json_body={"type": "remove", "reason": "topology recovery e2e"},
-            )
-        )
-
+        if not offset:
+            request_drain()
         observations = {}
 
         def drained():
@@ -4759,18 +4772,69 @@ def _exercise_quepaxa_drain_and_cold_recovery(
             pytest.fail(
                 f"voter drain did not converge: {observations!r}\n{diagnostics()}"
             )
-        cluster.restart_cold_majority(metadata=False, voters=(1,))
+        return frontend
+
+    if disjoint:
+        # Capture the receipt before replacing any voter. A later update
+        # makes replay distinguishable from returning the original outcome.
+        key = "8:000"
+        snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+        (group,) = (
+            int(entry["group_id"])
+            for entry in snapshot["ranges"]
+            if int(entry["table_id"]) == table_id
+            and entry["start_key"] <= key
+            and (entry["end_key"] is None or key < entry["end_key"])
+        )
+        assert group in groups
+        headers = {"Idempotency-Key": f"{group}:before-serial-drain"}
+        original = {"inserts": {key: {"title": "original"}}, "sync_level": "write"}
+        endpoint = f"{cluster.data_api_urls[0]}/tables/{table}/batch"
+        admitted = requests.post(endpoint, json=original, headers=headers, timeout=30)
+        assert admitted.status_code == 201, admitted.text
+        receipt = admitted.json()
+        assert receipt["status"] == "committed", receipt
+        later = {key: {"title": "later update"}}
+        with requests.Session() as session:
+            _batch_cluster_docs_when_writable(cluster, session, table, inserts=later)
+        expected_rows = {**expected_rows, **later}
+
+    with ExitStack() as stack:
+        base, _, first = replace_voter(stack, 0, max(cluster.data_node_ids))
+        if disjoint:
+            for offset, draining in enumerate(reversed(cluster.data_node_ids[:-1]), 1):
+                base, _, _ = replace_voter(stack, offset, draining)
+            assert survivors.isdisjoint(cluster.data_node_ids)
+            # Remove every original process and one successor. Only the last
+            # two replacements can now answer a quorum read or accept writes.
+            for proc in [*cluster.data_procs, first]:
+                proc.kill()
+                proc.wait(timeout=10)
+        else:
+            cluster.restart_cold_majority(metadata=False, voters=(1,))
         with requests.Session() as client:
-            for key, expected_fields in expected_rows.items():
-                row = wait_until(
-                    lambda key=key: _lookup_doc_from_url(
-                        client, base, table, key, timeout_s=5
-                    ),
-                    timeout_s=30,
+            try:
+                assert_workload_state(client, base, table, table_id, rows=expected_rows)
+            except AssertionError as error:
+                raise AssertionError(f"{error}\n{diagnostics()}") from error
+            if disjoint:
+                endpoint = f"{base}/tables/{table}/batch"
+                replay = client.post(
+                    endpoint, json=original, headers=headers, timeout=30
                 )
-                assert row and all(
-                    row.get(field) == value for field, value in expected_fields.items()
-                ), (row, diagnostics())
+                assert replay.status_code == 201 and replay.json() == receipt, (
+                    replay.text
+                )
+                conflict = client.post(
+                    endpoint,
+                    json={"deletes": list(later), "sync_level": "write"},
+                    headers=headers,
+                    timeout=30,
+                )
+                assert (
+                    conflict.status_code == 409 and "already used" in conflict.text
+                ), conflict.text
+                assert_workload_state(client, base, table, table_id, rows=later)
             response = client.post(
                 f"{base}/tables/{table}/batch",
                 json={

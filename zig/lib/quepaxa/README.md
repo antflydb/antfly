@@ -157,8 +157,17 @@ grant, and an `X-Antfly-Timeout-Ms` request deadline. Staging a retained voter d
 application route, keeps its history route available, and preserves the
 applied cursor and application results. A new voter imports and applies
 the sealed history. The stage response is the physical root's signed
-readiness receipt. The production process suite exercises staging, cold quorum recovery,
-and automatic voter replacement through the public data API.
+readiness receipt. The reconciler finishes a staging pass across the roster
+before activating a majority. It retries explicit provisioning-lock contention
+with bounded backoff. An unavailable minority can still catch up after activation.
+
+The [distributed recovery suite](../../e2e/antfly/test_backup_restore.py)
+replaces voters after a restore and a split. In the serial drain scenario,
+the operator declares each subsequent drain before enrolling its spare so
+that a previous balancing pass cannot consume that spare first. Once all
+original voters and one successor are offline, the two remaining successors
+must serve strong reads, return the original receipt for a retried write,
+reject reuse with a different payload, and preserve a later update.
 
 The shared host enrollment binds a fresh disk to an independently authorized
 successor configuration and sealed predecessor cut. Its directory claim and

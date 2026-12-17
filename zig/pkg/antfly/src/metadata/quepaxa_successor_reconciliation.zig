@@ -24,6 +24,7 @@ const http = @import("../common/http/mod.zig");
 const time = @import("antfly_platform").time;
 
 pub const Client = struct {
+    io: std.Io,
     executor: http.RequestExecutor,
     service: auth.Config,
     setting_secret: []const u8,
@@ -48,15 +49,30 @@ pub const Client = struct {
             .body = body,
         }, self.service);
         defer response.deinit(a);
+        if (response.status == 503 and std.mem.eql(u8, response.body, "TransitionDestinationProvisioningBusy"))
+            return error.TransitionDestinationProvisioningBusy;
         if (response.status != 200) return error.SuccessorControlUnavailable;
         return std.json.parseFromSliceLeaky(T, a, response.body, .{});
     }
 
     fn attempt(self: Client, comptime T: type, a: std.mem.Allocator, endpoint: []const u8, path: []const u8, command: control.Command) !?T {
-        return self.execute(T, a, endpoint, path, command) catch |err| switch (err) {
-            error.Canceled, error.Cancelled, error.OutOfMemory => return err,
-            else => return null,
-        };
+        // A normal inventory refresh shares the data server's admission
+        // mutex with staging. A busy reply is a pre-admission rejection.
+        // Give it a bounded chance to clear before skipping a healthy voter.
+        const delays = [_]u64{ 10, 25, 50, 100, 200 };
+        var retry: usize = 0;
+        while (true) {
+            return self.execute(T, a, endpoint, path, command) catch |err| switch (err) {
+                error.Canceled, error.Cancelled, error.OutOfMemory => return err,
+                error.TransitionDestinationProvisioningBusy => {
+                    if (retry == delays.len) return null;
+                    try self.io.sleep(.fromMilliseconds(@intCast(delays[retry])), .awake);
+                    retry += 1;
+                    continue;
+                },
+                else => return null,
+            };
+        }
     }
     // Any HTTP response proves the address is reachable. Local resource
     // errors, DNS failures, and certificate errors do not prove a store died.
@@ -303,12 +319,16 @@ pub const Reconciler = struct {
                     staged[ordinal] = true;
                     receipts[count] = receipt;
                     count += 1;
-                    if (count == majority) {
-                        _ = try group.recordSuccessorReadinessWithWork(.{ .ready = ready, .receipts = receipts[0..count] }, work);
-                        _ = try group.activateSuccessorWithWork(ready, work);
-                        return true;
-                    }
                 }
+            }
+            // Finish this donor's pass before activation. Stopping at the
+            // first majority leaves a healthy retained voter dependent on
+            // a predecessor that may disappear immediately after drain.
+            // An unreachable minority must not prevent quorum cutover.
+            if (count >= majority) {
+                _ = try group.recordSuccessorReadinessWithWork(.{ .ready = ready, .receipts = receipts[0..count] }, work);
+                _ = try group.activateSuccessorWithWork(ready, work);
+                return true;
             }
         }
         if (sealed == null) return error.SuccessorControlUnavailable;
@@ -387,6 +407,7 @@ test "metadata QuePaxa learner pre-copy tries another donor after a failed trans
         const urls = [_][]const u8{ "http://first", "http://second", "http://third", "http://learner" };
         const calls = [_]struct { uri: []const u8, action: @FieldType(control.Command, "action"), status: u16, body: []const u8 }{
             .{ .uri = "http://first/internal/v1/test", .action = .{ .prepare_learner = {} }, .status = 200, .body = "{\"index\":12}" },
+            .{ .uri = "http://learner/internal/v1/test", .action = .{ .copy_learner = .{ .donor_node = 1, .index = 12 } }, .status = 503, .body = "TransitionDestinationProvisioningBusy" },
             .{ .uri = "http://learner/internal/v1/test", .action = .{ .copy_learner = .{ .donor_node = 1, .index = 12 } }, .status = 503, .body = "" },
             .{ .uri = "http://second/internal/v1/test", .action = .{ .prepare_learner = {} }, .status = 200, .body = "{\"index\":14}" },
             .{ .uri = "http://learner/internal/v1/test", .action = .{ .copy_learner = .{ .donor_node = 2, .index = 14 } }, .status = 200, .body = "{\"index\":14}" },
@@ -422,6 +443,7 @@ test "metadata QuePaxa learner pre-copy tries another donor after a failed trans
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     try precopyLearners(arena.allocator(), &fixture, plan, .{
+        .io = std.testing.io,
         .executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } },
         .service = .{ .secret = secret, .issuer = "test" },
         .setting_secret = secret,

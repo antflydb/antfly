@@ -755,6 +755,7 @@ pub fn Server(comptime voters: usize) type {
         pub fn runSuccessorReconciliation(self: *Self, io: std.Io) void {
             const catalog = &self.host.voter.catalog;
             const client: successor_reconciliation.Client = .{
+                .io = io,
                 .executor = catalog.peer.transport,
                 .service = self.service_auth.primary,
                 .setting_secret = self.service_auth.setting_authority_secret.?,
