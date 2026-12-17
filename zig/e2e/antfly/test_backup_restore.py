@@ -8610,7 +8610,7 @@ def test_encrypted_quepaxa_restore_reopens_after_index_change(tmp_path, monkeypa
     )
 
 
-def _assert_released_recovery_refuses_wrong_keys(cluster):
+def _assert_released_recovery_refuses_wrong_keys(cluster, *, protect_data):
     """Reject same-ID, wrong-material keys before retrying the exact cut."""
     from test_encrypted_volume_recovery import keyring
 
@@ -8650,7 +8650,10 @@ def _assert_released_recovery_refuses_wrong_keys(cluster):
                 cluster._metadata_command(1, recover=True),
                 cluster._metadata_listener_ports(0),
             )
-    reject("DATA", cluster._data_command(0), cluster._data_listener_ports(0))
+    if protect_data:
+        reject("DATA", cluster._data_command(0), cluster._data_listener_ports(0))
+    reject("PRIMARY", cluster._data_command(0), cluster._data_listener_ports(0))
+    return before
 
 
 def _cross_backend_table_recovery(
@@ -8876,7 +8879,12 @@ def _cross_backend_table_recovery(
 
                 def restore_owner():
                     for index, base in enumerate(target.metadata_public_urls):
-                        response = session.get(f"{base}/restore/jobs", timeout=3)
+                        # A cold follower can stall during leader election.
+                        # Only retry discovery, never the restore submission.
+                        try:
+                            response = session.get(f"{base}/restore/jobs", timeout=3)
+                        except (requests.ConnectionError, requests.Timeout):
+                            continue
                         if _is_metadata_not_leader_response(response):
                             continue
                         response.raise_for_status()
@@ -9108,10 +9116,12 @@ def _cross_backend_table_recovery(
                     for index, path in enumerate(paths):
                         logs[index] = path.open("a")
 
-            if released_raft_binary is not None and (
-                target_backend == "quepaxa" or protect_raft_replica
-            ):
-                _assert_released_recovery_refuses_wrong_keys(target)
+            recovery_envelopes = {}
+            if released_raft_binary is not None:
+                recovery_envelopes = _assert_released_recovery_refuses_wrong_keys(
+                    target,
+                    protect_data=target_backend == "quepaxa" or protect_raft_replica,
+                )
 
             if plaintext_migration:
                 target.restart_crashed_nodes(metadata=True, indices=range(3))
@@ -9201,6 +9211,10 @@ def _cross_backend_table_recovery(
                         )
                         == expected
                     ), target.debug_logs()
+            # The correct keys must reopen the same encrypted generations.
+            # Allow new artifacts created by index repair during recovery.
+            for path, digest in recovery_envelopes.items():
+                assert hashlib.sha256(path.read_bytes()).digest() == digest, path
         except requests.RequestException as exc:
             exc.add_note(target.debug_logs())
             raise

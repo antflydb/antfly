@@ -4578,6 +4578,18 @@ on encrypted APFS. The remaining context fixture passed on its second
 isolated rerun after two Raft write preflight timeouts.
 [Source authorization tests](e2e/antfly/test_context_sources_auth.py)
 
+The [standby authorization tests](e2e/antfly/test_standby.py) also
+exercise a reader who fetched a generated artifact before losing the
+input-table grant. The grant is revoked before capturing the base backup.
+After streaming more publications, restart and fenced promotion, the
+reader retained public document bodies but lost generated projections,
+chunks, embeddings, vector and ranked results, highlights, graph traversal,
+MATCH, computed results and counts. Both tests passed with the stripped
+Debug build from `67b453295b`. An attempted regrant on the promoted
+server returned `ha_mutation_not_replicated` and the same reads stayed
+restricted. This verifies revocation carried in the seed. Replication
+of permission edits during active HA remains outside this coverage.
+
 The standby promotion test on stripped Debug CLI `790008af0fd5` carried
 users, policies and generated artifacts in a portable seed. The primary
 then changed a source field outside the projection and moved a second
@@ -9239,6 +9251,19 @@ keyring. The test checks that the failed opens leave the directory key
 envelopes unchanged. It exercises the data key for protected Raft recipients
 and the WAL, metadata and data keys for QuePaxa. Eight direct transfer
 cases passed with stripped Debug builds `07c499b5f570` and `ae6c7afebada`.
+
+The stripped Debug build from `67b453295b` passed four metadata-first
+rolling transfers from v0.3.10 (document and indexed relational tables
+to Raft and QuePaxa) on encrypted APFS. A subsequent check also rejected
+incorrect primary key material on a data voter, including Raft recipients
+with only primary protection. After cold restart with the correct keys
+and indexed reads, the test rehashed every original directory envelope
+at its original path. All six direct native transfers and five of six
+direct encrypted portable transfers passed together within their
+respective suites. The remaining portable Raft document case passed
+on a focused rerun after a read-only leader discovery timeout. Discovery
+now tries the next metadata voter on a connection timeout before the
+single restore submission.
 
 With `ae6c7afebada`, all 16 rolling cases had a passing run across four
 upgrade orders, two table models and both destinations. Two overlapping
