@@ -3044,21 +3044,40 @@ pub const TxnManager = struct {
     }
 
     pub fn collectIntentBatch(self: *TxnManager, alloc: Allocator, txn_id: TxnId) !IntentBatch {
-        // Read the revision before scanning. Intent writes publish the record
-        // revision and intent rows in one backend batch, so validation under
-        // the DB apply lock detects any prepare that raced with this snapshot.
-        const record = try self.loadTransactionRecord(txn_id);
-        const schema_binding = try self.loadSchemaBinding(alloc, txn_id);
-        const prepared_key = makeSidecarKey(prepared_enrichments_prefix, txn_id);
-        const prepared_json = self.getAlloc(alloc, &prepared_key) catch |err| if (err == error.NotFound) null else return err;
-        errdefer if (prepared_json) |bytes| alloc.free(bytes);
-        var intent_prefix_buf: [intents_prefix.len + 17]u8 = undefined;
-        @memcpy(intent_prefix_buf[0..intents_prefix.len], intents_prefix);
-        @memcpy(intent_prefix_buf[intents_prefix.len..][0..16], &txn_id);
-        intent_prefix_buf[intents_prefix.len + 16] = ':';
-        const scan_prefix = intent_prefix_buf[0 .. intents_prefix.len + 17];
+        return self.collectIntentBatchAt(alloc, txn_id, null);
+    }
 
-        const intent_entries = try self.loadIntentEntries(alloc, txn_id, scan_prefix);
+    // Recovery and normal commit can resolve the same prepare concurrently.
+    // Bind the record, sidecars, member manifest and values to one primary
+    // version. The apply path must still validate the revision before use.
+    fn collectIntentBatchAt(self: *TxnManager, alloc: Allocator, txn_id: TxnId, borrowed: ?*backend_erased.ReadTxn) !IntentBatch {
+        // Release the native pin before decoding the owned intent payloads.
+        const record, const schema_binding, const prepared_json, const intent_entries = capture: {
+            var local: backend_erased.ReadTxn = undefined;
+            const read = borrowed orelse blk: {
+                local = try self.store.beginRead();
+                break :blk &local;
+            };
+            defer if (borrowed == null) local.abort();
+            const raw = read.get(&makeRecordKey(txn_id)) catch |err| return if (err == error.NotFound) TxnError.TxnNotFound else err;
+            const header = try self.decodeOwnedRecord(raw);
+            const binding = if (read.get(&makeSidecarKey(schema_leases_prefix, txn_id))) |bytes|
+                try decodeSchemaBinding(bytes)
+            else |err| if (err == error.NotFound) null else return err;
+            const enrichments = if (read.get(&makeSidecarKey(prepared_enrichments_prefix, txn_id))) |bytes|
+                try alloc.dupe(u8, bytes)
+            else |err| if (err == error.NotFound) null else return err;
+            errdefer if (enrichments) |bytes| alloc.free(bytes);
+            var intent_prefix_buf: [intents_prefix.len + 17]u8 = undefined;
+            @memcpy(intent_prefix_buf[0..intents_prefix.len], intents_prefix);
+            @memcpy(intent_prefix_buf[intents_prefix.len..][0..16], &txn_id);
+            intent_prefix_buf[intents_prefix.len + 16] = ':';
+            const scan_prefix = intent_prefix_buf[0 .. intents_prefix.len + 17];
+
+            const entries = try self.loadIntentEntriesAt(alloc, txn_id, scan_prefix, read);
+            break :capture .{ header, binding, enrichments, entries };
+        };
+        errdefer if (prepared_json) |bytes| alloc.free(bytes);
         errdefer backend_scan.freeResults(alloc, intent_entries);
 
         var has_graph_effects = false;
@@ -3234,6 +3253,10 @@ pub const TxnManager = struct {
             else => return err,
         };
         defer alloc.free(raw);
+        return decodeSchemaBinding(raw);
+    }
+
+    fn decodeSchemaBinding(raw: []const u8) !?SchemaBinding {
         if (raw.len != 5 or raw[0] > 1) return error.InvalidTxnRecord;
         if (raw[0] == 0 and std.mem.readInt(u32, raw[1..5], .little) != 0) return error.InvalidTxnRecord;
         return .{ .version = if (raw[0] == 1) std.mem.readInt(u32, raw[1..5], .little) else null };
@@ -4884,6 +4907,10 @@ pub const TxnManager = struct {
             else => return err,
         };
         defer self.alloc.free(val);
+        return self.decodeOwnedRecord(val);
+    }
+
+    fn decodeOwnedRecord(self: *TxnManager, val: []const u8) !TxnRecord {
         const record = try decodeRecord(val);
         if (self.native_relation_pin) |actual| {
             if (record.external_decision_owner != null) {
@@ -5113,7 +5140,16 @@ pub const TxnManager = struct {
     }
 
     fn loadIntentKeysOptional(self: *TxnManager, alloc: Allocator, txn_id: TxnId) !?[][]u8 {
-        if (try self.loadIntentAdmission(alloc, txn_id)) |admission| {
+        var read = try self.store.beginRead();
+        defer read.abort();
+        return loadIntentKeysAt(alloc, txn_id, &read);
+    }
+
+    fn loadIntentKeysAt(alloc: Allocator, txn_id: TxnId, read: *backend_erased.ReadTxn) !?[][]u8 {
+        const manifest = if (read.get(&makeSidecarKey(intent_admission_prefix, txn_id))) |raw|
+            try decodeIntentAdmission(raw)
+        else |err| if (err == error.NotFound) null else return err;
+        if (manifest) |admission| {
             const prefix = try makeIntentMemberKey(alloc, txn_id, "");
             defer alloc.free(prefix);
             // Admission already owns the exact member count. Allocate once,
@@ -5125,27 +5161,24 @@ pub const TxnManager = struct {
                 for (keys[0..initialized]) |key| alloc.free(key);
                 alloc.free(keys);
             }
-            var scan = try self.store.beginCurrentScan();
-            defer scan.abort();
-            var cursor = try scan.openCursor();
+            var cursor = try read.openCursor();
             defer cursor.close();
             var entry = try cursor.seekAtOrAfter(prefix);
             while (entry) |item| {
                 if (!std.mem.startsWith(u8, item.key, prefix)) break;
-                if (initialized == keys.len) return error.IntentSnapshotChanged;
+                if (initialized == keys.len) return error.Corrupted;
                 keys[initialized] = try alloc.dupe(u8, item.key[prefix.len..]);
                 initialized += 1;
                 entry = try cursor.next();
             }
-            if (initialized != keys.len) return error.IntentSnapshotChanged;
+            if (initialized != keys.len) return error.Corrupted;
             return keys;
         }
         const key = makeSidecarKey(intent_keys_prefix, txn_id);
-        const raw = self.getAlloc(alloc, &key) catch |err| switch (err) {
+        const raw = read.get(&key) catch |err| switch (err) {
             error.NotFound => return null,
             else => return err,
         };
-        defer alloc.free(raw);
         return try decodeParticipantList(alloc, raw);
     }
 
@@ -5156,6 +5189,10 @@ pub const TxnManager = struct {
             else => return err,
         };
         defer alloc.free(raw);
+        return decodeIntentAdmission(raw);
+    }
+
+    fn decodeIntentAdmission(raw: []const u8) !?IntentAdmission {
         if (raw.len != 16 and raw.len != 32) return error.InvalidTxnRecord;
         return .{ .count = std.mem.readInt(u64, raw[0..8], .little), .bytes = std.mem.readInt(u64, raw[8..16], .little), .retained_bytes = if (raw.len == 32) std.mem.readInt(u64, raw[16..24], .little) else 0, .retained_keys = if (raw.len == 32) std.mem.readInt(u64, raw[24..32], .little) else 0, .retention_tracked = raw.len == 32 };
     }
@@ -5170,10 +5207,19 @@ pub const TxnManager = struct {
         txn_id: TxnId,
         scan_prefix: []const u8,
     ) ![]backend_scan.OwnedKVPair {
-        const intent_keys = (try self.loadIntentKeysOptional(alloc, txn_id)) orelse
-            return try self.scanPrefix(alloc, scan_prefix);
+        var read = try self.store.beginRead();
+        defer read.abort();
+        return self.loadIntentEntriesAt(alloc, txn_id, scan_prefix, &read);
+    }
+
+    fn loadIntentEntriesAt(_: *TxnManager, alloc: Allocator, txn_id: TxnId, scan_prefix: []const u8, read: *backend_erased.ReadTxn) ![]backend_scan.OwnedKVPair {
+        const intent_keys = (try loadIntentKeysAt(alloc, txn_id, read)) orelse {
+            var cursor = try read.openCursor();
+            defer cursor.close();
+            return backend_scan.scanPrefixCursor(alloc, &cursor, scan_prefix);
+        };
         defer freeParticipantList(alloc, intent_keys);
-        return try self.loadIntentEntriesByKeys(alloc, scan_prefix, intent_keys);
+        return loadIntentValues(read, alloc, scan_prefix, intent_keys);
     }
 
     fn loadIntentRetirementEntries(self: *TxnManager, alloc: Allocator, txn_id: TxnId, prefix: []const u8) ![]backend_scan.OwnedKVPair {
@@ -5190,6 +5236,12 @@ pub const TxnManager = struct {
         scan_prefix: []const u8,
         user_keys: []const []const u8,
     ) ![]backend_scan.OwnedKVPair {
+        var probe = try self.store.beginProbe();
+        defer probe.abort();
+        return loadIntentValues(&probe, alloc, scan_prefix, user_keys);
+    }
+
+    fn loadIntentValues(probe: anytype, alloc: Allocator, scan_prefix: []const u8, user_keys: []const []const u8) ![]backend_scan.OwnedKVPair {
         if (user_keys.len == 0) return try alloc.alloc(backend_scan.OwnedKVPair, 0);
 
         const full_keys = try alloc.alloc([]u8, user_keys.len);
@@ -5214,8 +5266,6 @@ pub const TxnManager = struct {
         const values = try alloc.alloc(?[]const u8, full_keys.len);
         defer alloc.free(values);
         @memset(values, null);
-        var probe = try self.store.beginProbe();
-        defer probe.abort();
         try probe.getManySorted(key_refs, values);
 
         const entries = try alloc.alloc(backend_scan.OwnedKVPair, full_keys.len);
@@ -5228,7 +5278,12 @@ pub const TxnManager = struct {
             alloc.free(entries);
         }
         for (values, 0..) |maybe_value, i| {
-            const value = maybe_value orelse return error.IntentSnapshotChanged;
+            // Only externally supplied keys can be stale. A member
+            // missing from its own immutable view is inconsistent storage.
+            const value = maybe_value orelse return if (@TypeOf(probe) == *backend_erased.ReadTxn)
+                error.Corrupted
+            else
+                error.IntentSnapshotChanged;
             const owned_key = try alloc.dupe(u8, key_refs[i]);
             errdefer alloc.free(owned_key);
             const owned_value = try alloc.dupe(u8, value);
@@ -8144,13 +8199,30 @@ test "transaction protocol fences begin prepare snapshot and idempotent resoluti
     const alloc = std.testing.allocator;
     const path = try tempTestPath(alloc, "txn-protocol-fencing");
     defer alloc.free(path);
-    cleanupTestDir(path);
+    defer cleanupTestDir(path);
     var store = try DocStore.open(alloc, path, .{});
     defer store.close();
-    defer cleanupTestDir(path);
+    var manager = try TxnManager.init(alloc, &store);
+    defer manager.deinit();
+    try verifyIntentRetirement(&manager);
+}
 
-    var mgr = try TxnManager.init(alloc, &store);
-    defer mgr.deinit();
+test "transaction protocol fences begin prepare snapshot and idempotent resolution on Lite" {
+    const alloc = std.testing.allocator;
+    const path = try tempTestPath(alloc, "txn-protocol-lite");
+    defer alloc.free(path);
+    defer cleanupTestDir(path);
+    var store = try @import("lite/docstore.zig").Store.create(alloc, path, true);
+    defer store.close();
+    var runtime = try store.runtimeStore(alloc);
+    defer runtime.deinit();
+    var manager = try TxnManager.init(alloc, &runtime);
+    defer manager.deinit();
+    try verifyIntentRetirement(&manager);
+}
+
+fn verifyIntentRetirement(mgr: *TxnManager) !void {
+    const alloc = std.testing.allocator;
     const txn_id: TxnId = .{ 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6 };
 
     try mgr.initTransactionWithParticipants(txn_id, 10_000, &.{ "docs:1", "docs:2" });
@@ -8158,9 +8230,17 @@ test "transaction protocol fences begin prepare snapshot and idempotent resoluti
     try std.testing.expectError(TxnError.DecisionConflict, mgr.initTransactionWithParticipants(txn_id, 10_000, &.{"docs:1"}));
 
     try mgr.writeIntents(txn_id, &.{.{ .key = "doc:a", .value = "a" }}, &.{});
+    var initial = try mgr.store.beginRead();
+    defer initial.abort();
     var first_snapshot = try mgr.collectIntentBatch(alloc, txn_id);
     defer first_snapshot.deinit(alloc);
     try mgr.writeIntents(txn_id, &.{.{ .key = "doc:b", .value = "b" }}, &.{});
+    try std.testing.expectError(error.Corrupted, TxnManager.loadIntentValues(&initial, alloc, "missing:", &.{"absent"}));
+    var earlier = try mgr.collectIntentBatchAt(alloc, txn_id, &initial);
+    defer earlier.deinit(alloc);
+    try std.testing.expectEqual(first_snapshot.revision, earlier.revision);
+    try std.testing.expectEqual(1, earlier.writes.len);
+    try std.testing.expectEqualStrings("doc:a", earlier.writes[0].key);
     try std.testing.expectError(error.IntentSnapshotChanged, mgr.validateIntentSnapshot(txn_id, first_snapshot.revision));
     try std.testing.expectError(error.IntentSnapshotChanged, mgr.resolveIntentsWithExtraBatch(
         txn_id,
@@ -8169,12 +8249,28 @@ test "transaction protocol fences begin prepare snapshot and idempotent resoluti
         .{ .expected_intent_revision = first_snapshot.revision },
     ));
 
+    var held = try mgr.store.beginRead();
+    defer held.abort();
     var final_snapshot = try mgr.collectIntentBatch(alloc, txn_id);
     defer final_snapshot.deinit(alloc);
     const committed = try mgr.resolveIntentsWithExtraBatch(txn_id, .committed, 11_000, .{
         .expected_intent_revision = final_snapshot.revision,
         .replay = .{ .sequence = 7, .payload = "opaque" },
     });
+    // A resolver that started before retirement must see all original
+    // members even after a competing resolver has removed them.
+    var prior = try mgr.collectIntentBatchAt(alloc, txn_id, &held);
+    defer prior.deinit(alloc);
+    try std.testing.expectEqual(final_snapshot.revision, prior.revision);
+    try std.testing.expectEqual(2, prior.writes.len);
+    for (final_snapshot.writes, prior.writes) |expected, actual| {
+        try std.testing.expectEqualStrings(expected.key, actual.key);
+        try std.testing.expectEqualStrings(expected.value, actual.value);
+    }
+    var current = try mgr.collectIntentBatch(alloc, txn_id);
+    defer current.deinit(alloc);
+    try std.testing.expectEqual(0, current.writes.len);
+    try std.testing.expectEqual(0, current.deletes.len);
     try std.testing.expect(committed.applied);
     try std.testing.expectEqual(@as(u64, 7), committed.replay_sequence);
 
