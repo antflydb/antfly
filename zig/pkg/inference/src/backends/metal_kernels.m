@@ -5258,10 +5258,38 @@ typedef struct antfly_metal_debug_dispatch_profile_entry {
     char label[ANTFLY_METAL_DEBUG_DISPATCH_PROFILE_LABEL_BYTES];
 } antfly_metal_debug_dispatch_profile_entry;
 
-static _Thread_local antfly_metal_debug_dispatch_profile_entry
-    antfly_metal_debug_dispatch_profile_active[ANTFLY_METAL_DEBUG_DISPATCH_PROFILE_CAPACITY];
-static _Thread_local antfly_metal_debug_dispatch_profile_entry
-    antfly_metal_debug_dispatch_profile_submitted[ANTFLY_METAL_DEBUG_DISPATCH_PROFILE_CAPACITY];
+typedef struct antfly_metal_debug_dispatch_profile_buffers {
+    antfly_metal_debug_dispatch_profile_entry active[ANTFLY_METAL_DEBUG_DISPATCH_PROFILE_CAPACITY];
+    antfly_metal_debug_dispatch_profile_entry submitted[ANTFLY_METAL_DEBUG_DISPATCH_PROFILE_CAPACITY];
+} antfly_metal_debug_dispatch_profile_buffers;
+
+// A linked server's thread-local storage is initialized even on threads
+// that never run Metal. Allocate the trace arrays only for profiling threads.
+static _Thread_local antfly_metal_debug_dispatch_profile_buffers *antfly_metal_debug_dispatch_profile = NULL;
+static pthread_once_t antfly_metal_debug_dispatch_profile_key_once = PTHREAD_ONCE_INIT;
+static pthread_key_t antfly_metal_debug_dispatch_profile_key;
+static bool antfly_metal_debug_dispatch_profile_key_ready = false;
+
+static void antfly_metal_debug_dispatch_profile_create_key(void) {
+    antfly_metal_debug_dispatch_profile_key_ready =
+        pthread_key_create(&antfly_metal_debug_dispatch_profile_key, free) == 0;
+}
+
+static bool antfly_metal_debug_dispatch_profile_prepare_buffers(void) {
+    if (antfly_metal_debug_dispatch_profile != NULL) return true;
+    if (pthread_once(&antfly_metal_debug_dispatch_profile_key_once,
+                    antfly_metal_debug_dispatch_profile_create_key) != 0 ||
+        !antfly_metal_debug_dispatch_profile_key_ready) return false;
+    antfly_metal_debug_dispatch_profile_buffers *buffers = malloc(sizeof(*buffers));
+    if (buffers == NULL) return false;
+    if (pthread_setspecific(antfly_metal_debug_dispatch_profile_key, buffers) != 0) {
+        free(buffers);
+        return false;
+    }
+    antfly_metal_debug_dispatch_profile = buffers;
+    return true;
+}
+
 static _Thread_local size_t antfly_metal_debug_dispatch_profile_active_count = 0;
 static _Thread_local size_t antfly_metal_debug_dispatch_profile_submitted_count = 0;
 static _Thread_local __unsafe_unretained id<MTLComputePipelineState>
@@ -5332,7 +5360,8 @@ static uint64_t antfly_metal_debug_dispatch_profile_grid_items(MTLSize grid) {
 static void antfly_metal_debug_dispatch_profile_begin(void) {
     antfly_metal_debug_dispatch_profile_active_count = 0;
     antfly_metal_debug_dispatch_profile_current_pipeline = nil;
-    antfly_metal_debug_dispatch_profile_recording = antfly_metal_debug_dispatch_profile_enabled();
+    antfly_metal_debug_dispatch_profile_recording =
+        antfly_metal_debug_dispatch_profile_enabled() && antfly_metal_debug_dispatch_profile_prepare_buffers();
 }
 
 static void antfly_metal_debug_dispatch_profile_cancel(void) {
@@ -5347,9 +5376,9 @@ static void antfly_metal_debug_dispatch_profile_submit(void) {
     antfly_metal_debug_dispatch_profile_submitted_count = antfly_metal_debug_dispatch_profile_active_count;
     if (antfly_metal_debug_dispatch_profile_submitted_count != 0) {
         memcpy(
-            antfly_metal_debug_dispatch_profile_submitted,
-            antfly_metal_debug_dispatch_profile_active,
-            antfly_metal_debug_dispatch_profile_submitted_count * sizeof(antfly_metal_debug_dispatch_profile_active[0])
+            antfly_metal_debug_dispatch_profile->submitted,
+            antfly_metal_debug_dispatch_profile->active,
+            antfly_metal_debug_dispatch_profile_submitted_count * sizeof(antfly_metal_debug_dispatch_profile->active[0])
         );
     }
     antfly_metal_debug_dispatch_profile_active_count = 0;
@@ -5361,12 +5390,12 @@ static void antfly_metal_debug_dispatch_profile_record(MTLSize grid, bool thread
     const void *pipeline_key = (__bridge const void *)antfly_metal_debug_dispatch_profile_current_pipeline;
     size_t entry_index = 0;
     for (; entry_index < antfly_metal_debug_dispatch_profile_active_count; ++entry_index) {
-        if (antfly_metal_debug_dispatch_profile_active[entry_index].pipeline == pipeline_key) break;
+        if (antfly_metal_debug_dispatch_profile->active[entry_index].pipeline == pipeline_key) break;
     }
     if (entry_index == antfly_metal_debug_dispatch_profile_active_count) {
         if (entry_index >= ANTFLY_METAL_DEBUG_DISPATCH_PROFILE_CAPACITY) return;
         antfly_metal_debug_dispatch_profile_entry *entry =
-            &antfly_metal_debug_dispatch_profile_active[entry_index];
+            &antfly_metal_debug_dispatch_profile->active[entry_index];
         memset(entry, 0, sizeof(*entry));
         entry->pipeline = pipeline_key;
         const char *registered_label = antfly_metal_debug_dispatch_profile_pipeline_label(
@@ -5387,7 +5416,7 @@ static void antfly_metal_debug_dispatch_profile_record(MTLSize grid, bool thread
         antfly_metal_debug_dispatch_profile_active_count += 1;
     }
     antfly_metal_debug_dispatch_profile_entry *entry =
-        &antfly_metal_debug_dispatch_profile_active[entry_index];
+        &antfly_metal_debug_dispatch_profile->active[entry_index];
     entry->dispatches = antfly_metal_u64_saturating_add(entry->dispatches, 1);
     if (threadgroups) {
         entry->threadgroup_dispatches = antfly_metal_u64_saturating_add(entry->threadgroup_dispatches, 1);
@@ -5412,16 +5441,16 @@ static void antfly_metal_debug_dispatch_profile_print_submitted(void) {
     if (!antfly_metal_debug_dispatch_profile_enabled() ||
         antfly_metal_debug_dispatch_profile_submitted_count == 0) return;
     qsort(
-        antfly_metal_debug_dispatch_profile_submitted,
+        antfly_metal_debug_dispatch_profile->submitted,
         antfly_metal_debug_dispatch_profile_submitted_count,
-        sizeof(antfly_metal_debug_dispatch_profile_submitted[0]),
+        sizeof(antfly_metal_debug_dispatch_profile->submitted[0]),
         antfly_metal_debug_dispatch_profile_compare
     );
     uint64_t total_dispatches = 0;
     for (size_t index = 0; index < antfly_metal_debug_dispatch_profile_submitted_count; ++index) {
         total_dispatches = antfly_metal_u64_saturating_add(
             total_dispatches,
-            antfly_metal_debug_dispatch_profile_submitted[index].dispatches
+            antfly_metal_debug_dispatch_profile->submitted[index].dispatches
         );
     }
     fprintf(
@@ -5432,7 +5461,7 @@ static void antfly_metal_debug_dispatch_profile_print_submitted(void) {
     );
     for (size_t index = 0; index < antfly_metal_debug_dispatch_profile_submitted_count; ++index) {
         const antfly_metal_debug_dispatch_profile_entry *entry =
-            &antfly_metal_debug_dispatch_profile_submitted[index];
+            &antfly_metal_debug_dispatch_profile->submitted[index];
         fprintf(
             stderr,
             "metal_dispatch_profile_pipeline: rank=%zu dispatches=%llu threadgroups=%llu threads=%llu grid_items=%llu label=%s\n",
