@@ -74,8 +74,10 @@ pub fn main(init: std.process.Init) !void {
         const policy = std.meta.stringToEnum(pdf.ImageSamplingPolicy, args.next() orelse "auto") orelse return BenchError.InvalidArguments;
         const limit = try parseIterations(args.next(), 8 * 1024 * 1024);
         const attempts = std.math.cast(u8, try parseIterations(args.next(), 1)) orelse return BenchError.InvalidArguments;
-        if (limit == 0 or attempts == 0 or args.next() != null) return BenchError.InvalidArguments;
-        return benchOcrWindow(alloc, path, policy, limit, attempts);
+        const dimension = std.math.cast(u32, try parseIterations(args.next(), 0)) orelse return BenchError.InvalidArguments;
+        const pages = try parseIterations(args.next(), 1);
+        if (limit == 0 or attempts == 0 or pages == 0 or args.next() != null) return BenchError.InvalidArguments;
+        return benchOcrWindow(alloc, path, policy, limit, attempts, dimension, pages);
     }
     if (std.mem.eql(u8, subcommand, "render-window") or std.mem.eql(u8, subcommand, "render-compare")) {
         const path = args.next() orelse return BenchError.InvalidArguments;
@@ -154,7 +156,7 @@ fn printUsage(argv0: []const u8) void {
         \\  {s} sampling-report <pdf-path> [dpi=150] [iterations=3] [output-prefix]
         \\  {s} render-first-page <pdf-path> [iterations]
         \\  {s} render-pages <pdf-path> [dpi]
-        \\  {s} render-ocr-window <pdf-path> [auto|pdf|smooth] [output-bytes=8388608] [attempts=1]
+        \\  {s} render-ocr-window <pdf-path> [auto|pdf|smooth] [output-bytes=8388608] [attempts=1] [model-dimension=0] [pages=1]
         \\  {s} render-window <pdf-path> [model-image-dimension (0=requested DPI)] [scratch-bytes (0=estimate)]
         \\  {s} dump-text <pdf-path> <output-path> [source|page|visible]
         \\  {s} dump-analysis <pdf-path> <output-json-path> [source|page|visible]
@@ -207,31 +209,41 @@ const InlineExecutor = struct {
     }
 };
 
-fn benchOcrWindow(alloc: std.mem.Allocator, path: []const u8, policy: pdf.ImageSamplingPolicy, limit: usize, attempts: u8) !void {
+fn benchOcrWindow(alloc: std.mem.Allocator, path: []const u8, policy: pdf.ImageSamplingPolicy, limit: usize, attempts: u8, dimension: u32, pages: usize) !void {
     var threaded = std.Io.Threaded.init(alloc, .{});
     defer threaded.deinit();
     const bytes = try std.Io.Dir.cwd().readFileAlloc(threaded.io(), path, alloc, .limited(max_pdf_input_bytes));
     defer alloc.free(bytes);
     var parsed = try pdf.reader.Reader.init(alloc, bytes);
     defer parsed.deinit();
-    var batch = try pdf.renderParsedPagesBatchAlloc(alloc, &parsed, &.{.{
-        .page_number = 1,
-        .requested_dpi = 150,
-        .sampling = policy,
-        .max_output_bytes = limit,
-        .min_output_dimension = 512,
-        .max_output_attempts = attempts,
-    }}, .{
-        .max_inflight_bytes = 256 * 1024 * 1024,
-        .max_retained_png_bytes = limit,
-        .executor = .{ .ptr = &parsed, .concurrent_capacity = 1, .run_batch_fn = InlineExecutor.run },
-        .concurrent_output_allocator = alloc,
-        .profile = .ocr,
-    });
-    defer batch.deinit(alloc);
-    if (batch.results[0].failure) |err| return err;
-    const page = batch.results[0].rendered.?;
-    std.debug.print("ocr-window sampling={s} dpi={d} width={d} height={d} bytes={d}\n", .{ @tagName(policy), page.effective_dpi, page.width, page.height, page.encoded.len });
+    if (pages > try parsed.pageCount()) return BenchError.InvalidArguments;
+    // Reuse the parsed source, releasing retained bytes after each page.
+    for (0..pages) |index| {
+        var batch = try pdf.renderParsedPagesBatchAlloc(alloc, &parsed, &.{.{
+            .page_number = index + 1,
+            .preferred_width = if (dimension == 0) null else dimension,
+            .preferred_height = if (dimension == 0) null else dimension,
+            .resolution_policy = if (dimension == 0) .requested_dpi else .model_input,
+            .requested_dpi = 150,
+            .sampling = policy,
+            .max_output_bytes = limit,
+            .min_output_dimension = 512,
+            .max_output_attempts = attempts,
+        }}, .{
+            .max_inflight_bytes = 256 * 1024 * 1024,
+            .max_retained_png_bytes = limit,
+            .executor = .{ .ptr = &parsed, .concurrent_capacity = 1, .run_batch_fn = InlineExecutor.run },
+            .concurrent_output_allocator = alloc,
+            .profile = .ocr,
+        });
+        defer batch.deinit(alloc);
+        if (batch.results[0].failure) |err| {
+            std.debug.print("page={d} failure={s} denial={any} scratch_peak={d}\n", .{ index + 1, @errorName(err), batch.results[0].denial, batch.peak_worker_scratch_bytes });
+            return err;
+        }
+        const page = batch.results[0].rendered.?;
+        std.debug.print("ocr-window sampling={s} dpi={d} width={d} height={d} bytes={d} page={d} scratch_peak={d} elapsed_ns={d}\n", .{ @tagName(policy), page.effective_dpi, page.width, page.height, page.encoded.len, index + 1, batch.peak_worker_scratch_bytes, batch.results[0].render_elapsed_ns });
+    }
 }
 
 /// Exercise one prepared, directly retained raster using the same estimated

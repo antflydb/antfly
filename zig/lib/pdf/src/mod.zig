@@ -1090,6 +1090,19 @@ const RenderWorkerBudgetAllocator = struct {
     peak_live_bytes: usize = 0,
     max_live_bytes: usize,
     limit_exceeded: bool = false,
+    first_denied: usize = 0,
+    denied_live: usize = 0,
+    denied_limit: usize = 0,
+    shared_denial: bool = false,
+
+    fn deny(self: *@This(), requested: usize, shared: ?*RenderBatchBudget) void {
+        if (self.limit_exceeded) return;
+        self.limit_exceeded = true;
+        self.first_denied = requested;
+        self.shared_denial = shared != null;
+        self.denied_live = if (shared) |budget| budget.live_bytes.load(.acquire) else self.live_bytes;
+        self.denied_limit = if (shared) |budget| budget.limit() else self.max_live_bytes;
+    }
 
     fn allocator(self: *RenderWorkerBudgetAllocator) Allocator {
         return .{
@@ -1106,11 +1119,11 @@ const RenderWorkerBudgetAllocator = struct {
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *RenderWorkerBudgetAllocator = @ptrCast(@alignCast(ctx));
         if (len > self.max_live_bytes -| self.live_bytes) {
-            self.limit_exceeded = true;
+            self.deny(len, null);
             return null;
         }
         if (self.shared) |shared| if (!shared.reserve(len)) {
-            self.limit_exceeded = true;
+            self.deny(len, shared);
             return null;
         };
         const ptr = self.backing.rawAlloc(len, alignment, ret_addr) orelse {
@@ -1126,11 +1139,11 @@ const RenderWorkerBudgetAllocator = struct {
         const self: *RenderWorkerBudgetAllocator = @ptrCast(@alignCast(ctx));
         const growth = new_len -| memory.len;
         if (growth > self.max_live_bytes -| self.live_bytes) {
-            self.limit_exceeded = true;
+            self.deny(growth, null);
             return false;
         }
         if (growth > 0) if (self.shared) |shared| if (!shared.reserve(growth)) {
-            self.limit_exceeded = true;
+            self.deny(growth, shared);
             return false;
         };
         if (!self.backing.rawResize(memory, alignment, new_len, ret_addr)) {
@@ -1151,11 +1164,11 @@ const RenderWorkerBudgetAllocator = struct {
         const self: *RenderWorkerBudgetAllocator = @ptrCast(@alignCast(ctx));
         const growth = new_len -| memory.len;
         if (growth > self.max_live_bytes -| self.live_bytes) {
-            self.limit_exceeded = true;
+            self.deny(growth, null);
             return null;
         }
         if (growth > 0) if (self.shared) |shared| if (!shared.reserve(growth)) {
-            self.limit_exceeded = true;
+            self.deny(growth, shared);
             return null;
         };
         const ptr = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse {
@@ -1434,6 +1447,7 @@ const PageRenderWorker = struct {
     failure_identity: ?image.work_control.Failure = null,
     image_control: image.work_control.Control = .{},
     render_elapsed_ns: u64 = 0,
+    denial: ?@import("pdf_values").RenderDenial = null,
     thread: ?std.Thread = null,
     wave_control: *RenderWaveControl = undefined,
     planned_geometry: AdaptiveRenderGeometry = undefined,
@@ -1487,6 +1501,7 @@ const PageRenderWorker = struct {
         self.failure_identity = null;
         self.image_control = image.work_control.current();
         self.render_elapsed_ns = 0;
+        self.denial = null;
         self.task_configured = true;
     }
 
@@ -1586,11 +1601,12 @@ const PageRenderWorker = struct {
     }
 
     fn recordRenderFailure(self: *PageRenderWorker, err: anyerror) void {
-        if (err == error.OutOfMemory and (self.scratch_budget.limit_exceeded or self.output_budget.limit_exceeded))
-            std.log.warn("PDF render budget exhausted page={d} scratch_limit_exceeded={} scratch_limit={d} output_limit_exceeded={} output_limit={d}", .{
-                self.request.page_number,          self.scratch_budget.limit_exceeded, self.scratch_budget.max_live_bytes,
-                self.output_budget.limit_exceeded, self.output_budget.max_live_bytes,
-            });
+        if (err == error.OutOfMemory and (self.scratch_budget.limit_exceeded or self.output_budget.limit_exceeded)) {
+            const output = self.output_budget.limit_exceeded;
+            const denied = if (output) &self.output_budget else &self.scratch_budget;
+            self.denial = .{ .kind = if (denied.shared_denial) .shared else if (output) .output else .scratch, .width = self.planned_geometry.width, .height = self.planned_geometry.height, .requested = denied.first_denied, .live = denied.denied_live, .limit = denied.denied_limit };
+            std.log.warn("PDF render budget exhausted page={d} denial={any}", .{ self.request.page_number, self.denial });
+        }
         self.failure = if (err == error.OutOfMemory and
             (self.scratch_budget.limit_exceeded or self.output_budget.limit_exceeded))
             error.RenderWorkerMemoryLimitExceeded
@@ -1987,6 +2003,7 @@ fn renderParsedPageWorkBatchAlloc(
 
         for (wave[0..wave_len], workers[0..wave_len]) |candidate, *worker| {
             results[candidate.request_index].render_elapsed_ns = worker.render_elapsed_ns;
+            results[candidate.request_index].denial = worker.denial;
             if (worker.failure) |err| {
                 if (err == error.OutOfMemory or err == error.Canceled) {
                     if (options.failure_identity_out) |identity| {
@@ -5853,4 +5870,15 @@ test "table stream hybrid and incremental xrefs resolve identical current text a
             try std.testing.expectError(error.ObjectNotInUse, parsed.readIndirectObject(.{ .id = 10, .gen = 1 }));
         }
     }
+}
+
+test "render denial preserves first allocation and distinguishes shared pressure" {
+    var shared = RenderBatchBudget{ .max_live_bytes = 8 };
+    var lane = RenderWorkerBudgetAllocator{ .backing = std.testing.allocator, .shared = &shared, .max_live_bytes = 16 };
+    try std.testing.expectError(error.OutOfMemory, lane.allocator().alloc(u8, 9));
+    try std.testing.expectError(error.OutOfMemory, lane.allocator().alloc(u8, 17));
+    try std.testing.expect(lane.shared_denial and lane.first_denied == 9 and lane.denied_limit == 8);
+    lane.limit_exceeded = false;
+    try std.testing.expectError(error.OutOfMemory, lane.allocator().alloc(u8, 17));
+    try std.testing.expect(!lane.shared_denial and lane.first_denied == 17 and lane.denied_limit == 16);
 }

@@ -16,10 +16,16 @@
 import hashlib
 import unittest
 
-from check_ocr_pilot import ALIAS, ROLES, audit, check, compare
+from check_ocr_pilot import ALIAS, ROLES, audit, check, compare, score_grid
 
 
 class PilotEvidence(unittest.TestCase):
+    def test_repetitive_tail_is_diagnostic_only_on_truncation(self):
+        item = {"status": "truncated", "text": "abc" * 200}
+        self.assertIn("repeating", next(iter(audit({"data": [item]})))["reason"])
+        item["status"] = "complete"
+        self.assertEqual(list(audit({"data": [item]})), [])
+
     def setUp(self):
         self.result = {
             "model": "antfly/grepstein-ocr",
@@ -57,6 +63,73 @@ class PilotEvidence(unittest.TestCase):
 
     def verify(self):
         return check(b"image", self.result, ["footer"], 1, 1)
+
+    def test_reviewed_grid_checks_positions_blanks_and_image_identity(self):
+        ref = {
+            "image_sha256": hashlib.sha256(b"image").hexdigest(),
+            "cells": [["A", "B"], ["", "42"]],
+        }
+        for text in (
+            "<table><tr><th>A</th><th>B</th></tr><tr><td></td><td>42</td></tr></table>",
+            "|A|B|\n|---|---|\n| |42|",
+        ):
+            self.result["data"][0]["text"] = text
+            self.assertTrue(score_grid(b"image", self.result, ref)["exact"])
+            with self.assertRaises(ValueError):
+                score_grid(b"other", self.result, ref)
+        self.result["data"][0]["text"] = "|A|B|\n|---|---|\n|42| |"
+        self.assertEqual(score_grid(b"image", self.result, ref)["mismatches"], 2)
+        self.result["data"][0]["text"] = "|A|\n|---|\n|42|"
+        with self.assertRaises(ValueError):
+            score_grid(b"image", self.result, ref)
+
+    def test_partial_or_unbound_grid_never_qualifies(self):
+        ref = {"image_sha256": hashlib.sha256(b"image").hexdigest(), "cells": [["42"]]}
+        del self.result["document"]
+        self.assertFalse(score_grid(b"image", self.result, ref)["exact"])
+        ref["cells"] = [[None]]
+        with self.assertRaises(ValueError):
+            score_grid(b"image", self.result, ref)
+
+    def test_two_reader_retry(self):
+        self.result["document"]["models"] = self.result["document"]["models"][:2]
+        with self.assertRaisesRegex(ValueError, "missing table retry"):
+            self.verify()
+        self.result["usage"]["physical_model_calls"] = 2
+        self.result["data"][0]["model"] = ALIAS + "accurate"
+        self.result["events"][1:1] = [
+            {"phase": "decision", "action": "accurate"},
+            {"phase": "reading", "model": ALIAS + "accurate"},
+        ]
+        check(b"image", self.result, ["footer"])
+        del self.result["events"][2]
+        with self.assertRaises(ValueError):
+            check(b"image", self.result, ["footer"])
+
+    def test_two_reader_page_completion(self):
+        doc = self.result["document"]
+        doc["models"] = doc["models"][:2]
+        doc["sources"][0]["id"] = "image-0"
+        self.result["data"][0]["text"] = "footer"
+        events = self.result["events"]
+        events[-1].update(source_id="image-0", page_number=1)
+        completion = dict(events[-1], status="complete")
+        events.extend([completion, {"phase": "complete", "status": "complete"}])
+        self.assertEqual(check(b"image", self.result, ["footer"])["calls"], 1)
+        for field, value in (
+            ("source_id", "image-1"),
+            ("page_number", 2),
+            ("status", None),
+            ("status", "unresolved"),
+            ("action", "accept"),
+        ):
+            with self.subTest(field=field, value=value):
+                events[-2] = {**completion, field: value}
+                with self.assertRaisesRegex(ValueError, "invalid page completion"):
+                    check(b"image", self.result, ["footer"])
+        events[-2:] = [completion]
+        with self.assertRaisesRegex(ValueError, "invalid full-page selection"):
+            check(b"image", self.result, ["footer"])
 
     def test_fast(self):
         self.assertEqual(self.verify()["calls"], 1)
