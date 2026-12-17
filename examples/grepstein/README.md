@@ -1488,8 +1488,9 @@ advance the **new** job through the corpus. Accepted complete pages from the
 pilot can be reused. Job success alone does not prove coverage.
 
 Freeze source writes and catalog changes for the final inventory and cutover.
-Attach checks all sealed records and the source count before creating physical
-indexes. If an index is pending, wait for publication. A partial stage requires
+Attach discovers the single versioned document index (for example,
+`full_text_index_v1`) and verifies its count and the sealed records before
+creating physical indexes. Missing or ambiguous source indexes block cutover. If an index is pending, wait for publication. A partial stage requires
 manual inspection. An interrupted attach can be rerun.
 
 ```bash

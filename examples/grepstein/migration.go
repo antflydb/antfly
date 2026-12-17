@@ -190,7 +190,15 @@ func migrateCmd(args []string) error {
 			}
 			// A successfully qualified pilot manifest may cover only a subset
 			// of the live table. Fail closed on additional or unobserved rows.
-			raw, e := request("GET", "/indexes/full_text_index_v0", nil)
+			tableInfo, e := request("GET", "", nil)
+			if e != nil {
+				return e
+			}
+			sourceIndex, e := migrationSourceIndex(tableInfo)
+			if e != nil {
+				return e
+			}
+			raw, e := request("GET", "/indexes/"+sourceIndex, nil)
 			if e != nil {
 				return e
 			}
@@ -318,4 +326,34 @@ func pipelineForTable(endpoint string, table *string, suffix string) (corpusPipe
 		}
 	}
 	return selectPipeline(suffix)
+}
+
+// Existing tables may have a different generation of the built-in document
+// index. Never use an artifact index count as evidence of source coverage.
+func migrationSourceIndex(raw []byte) (string, error) {
+	var table struct {
+		Indexes map[string]struct {
+			Type         string
+			Sources      []json.RawMessage
+			ArtifactName string `json:"artifact_name"`
+		}
+	}
+	if err := json.Unmarshal(raw, &table); err != nil {
+		return "", err
+	}
+	versioned := regexp.MustCompile(`^full_text_index_v[0-9]+$`)
+	var selected string
+	for name, idx := range table.Indexes {
+		if !versioned.MatchString(name) || idx.Type != "full_text" || len(idx.Sources) != 0 || idx.ArtifactName != "" {
+			continue
+		}
+		if selected != "" {
+			return "", fmt.Errorf("ambiguous document indexes, verify the source inventory before migrating")
+		}
+		selected = name
+	}
+	if selected == "" {
+		return "", fmt.Errorf("no versioned document index for source coverage")
+	}
+	return selected, nil
 }
