@@ -183,6 +183,10 @@ def checkpoint_work(path):
                 counts["headroom_blocked_builds"] = (
                     counts.get("headroom_blocked_builds", 0) + 1
                 )
+                for key in ("rejected", "completed"):
+                    if f"{key}=true" in line.split():
+                        event = "headroom_" + key
+                        counts[event] = counts.get(event, 0) + 1
             _, marker, body = line.partition("dense checkpoint ")
             if not marker:
                 _, marker, body = line.partition("dense posting checkpoint ")
@@ -209,6 +213,21 @@ def checkpoint_work(path):
             else:
                 name_key = name
             counts[name_key] = counts.get(name_key, 0) + 1
+            # Keep aggregate handoff timings for older comparisons. A single
+            # handoff carries its own kind, wait and bytes, so concurrent
+            # indexes need no log joins on non-unique generation numbers.
+            handoff = None
+            if name == "handoff" and fields.get("kind") in (
+                "full",
+                "delta",
+                "compact_deltas",
+            ):
+                handoff = "handoff." + fields["kind"]
+                counts[handoff] = counts.get(handoff, 0) + 1
+                for field in ("written_bytes", "retained_bytes"):
+                    value = fields.get(field, "")
+                    if value.isdecimal():
+                        work.setdefault(handoff + "." + field, []).append(int(value))
             for field in counted.get(name, ()):
                 value = fields.get(field, "")
                 if value.isdecimal():
@@ -216,9 +235,10 @@ def checkpoint_work(path):
             for stage in events.get(name, ()):
                 value = fields.get(stage + "_ns", "")
                 if value.isdecimal():
-                    stages.setdefault(name_key + "." + stage, []).append(
-                        int(value) / 1e6
-                    )
+                    ms = int(value) / 1e6
+                    stages.setdefault(name_key + "." + stage, []).append(ms)
+                    if handoff:
+                        stages.setdefault(handoff + "." + stage, []).append(ms)
     return {
         "events": counts,
         "work": {

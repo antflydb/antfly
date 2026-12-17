@@ -5617,7 +5617,10 @@ const ExperimentalPostingCheckpointBuild = struct {
     /// opportunistic build to mandatory progress so foreground queries cannot
     /// indefinitely hold durability/shutdown behind the soft-priority gate.
     pacing: PostingCheckpointPacing = .{},
-    replay_deferred: bool = false, // Protected by checkpoint build mutex.
+    // Protected by checkpoint build mutex. Record the hard rejection
+    // separately so a blocked replay is counted only if it actually arrives.
+    wal_rejected: bool = false,
+    replay_deferred: bool = false,
     future: ?std.Io.Future(void) = null,
     completed: std.atomic.Value(bool) = .init(false),
     queued_ns: u64 = 0,
@@ -10628,7 +10631,7 @@ pub const HBCIndex = struct {
         const interruptible = if (self.resource_manager) |manager| manager.storage_io.enabled else false;
         if (!interruptible and !(builtin.is_test and (self.pause_checkpoint_for_close_test or
             platform.env.getenvBool("ANTFLY_BENCH_DEFER_CLOSE_CHECKPOINT"))))
-            return self.forceExperimentalPostingCheckpointBuild(true);
+            return self.forceExperimentalPostingCheckpointBuild(.join);
         lockAtomic(&self.experimental_posting_checkpoint_build_mu);
         defer self.experimental_posting_checkpoint_build_mu.unlock();
         const build = self.experimental_posting_checkpoint_build orelse return false;
@@ -10652,12 +10655,22 @@ pub const HBCIndex = struct {
         return true;
     }
 
-    fn forceExperimentalPostingCheckpointBuild(self: *HBCIndex, await_completion: bool) bool {
+    fn forceExperimentalPostingCheckpointBuild(self: *HBCIndex, mode: enum { promote, join, wal_rejected }) bool {
         lockAtomic(&self.experimental_posting_checkpoint_build_mu);
         defer self.experimental_posting_checkpoint_build_mu.unlock();
         const build = self.experimental_posting_checkpoint_build orelse return false;
         build.pacing.forced.store(true, .release);
-        if (await_completion) build.awaitCompletion();
+        switch (mode) {
+            .promote => {},
+            .join => build.awaitCompletion(),
+            .wal_rejected => {
+                // Even when the last batch was tiny or the writer just
+                // reopened, we now know replay ran out of space. Keep that
+                // evidence on this builder only. Admission still checks
+                // the opt-in, WAL identity and reclaimable prefix.
+                build.wal_rejected = true;
+            },
+        }
         return true;
     }
 
@@ -11188,7 +11201,7 @@ pub const HBCIndex = struct {
         if (posting_store.wal_committed_bytes >= managedPostingCheckpointHardWalBytes and
             !self.experimentalPostingCheckpointBuildCompleted())
         {
-            _ = self.forceExperimentalPostingCheckpointBuild(false);
+            _ = self.forceExperimentalPostingCheckpointBuild(.promote);
         }
         _ = try self.publishCompletedExperimentalPostingCheckpointBuild(posting_store);
         const next_overlay_collapse = std.math.add(
@@ -11407,7 +11420,7 @@ pub const HBCIndex = struct {
     /// lifecycle fence; ordinary background checkpoints remain preemptible by
     /// foreground queries.
     pub fn finishExperimentalPostingCheckpointForReadiness(self: *HBCIndex) !bool {
-        const joined = self.forceExperimentalPostingCheckpointBuild(true);
+        const joined = self.forceExperimentalPostingCheckpointBuild(.join);
         if (self.experimental_posting_write_store == null) {
             if (!joined) return false;
             self.experimental_posting_write_store = try self.openExperimentalPostingStore();
@@ -11419,7 +11432,7 @@ pub const HBCIndex = struct {
         // the explicit flatten if that handoff left immutable deltas. A tail
         // committed after a full build's cut stays in its WAL.
         if (posting_store.deltaSegmentCount() == 0 or !try self.requestExperimentalPostingFullCheckpointForReadiness()) return published;
-        _ = self.forceExperimentalPostingCheckpointBuild(true);
+        _ = self.forceExperimentalPostingCheckpointBuild(.join);
         return try self.publishCompletedExperimentalPostingCheckpointBuild(posting_store) or published;
     }
 
@@ -11583,7 +11596,7 @@ pub const HBCIndex = struct {
                         });
                     };
                 }
-                if (wal_authoritative) _ = self.forceExperimentalPostingCheckpointBuild(false);
+                if (wal_authoritative) _ = self.forceExperimentalPostingCheckpointBuild(.wal_rejected);
                 return first_err;
             }
             if (!self.experimental_posting_write_store.?.poisoned) {
@@ -11791,16 +11804,17 @@ pub const HBCIndex = struct {
         // Keep a deferral attached to this builder across coverage-only
         // commits. A scan-only or obsolete build cannot free this WAL.
         if (build.wal_generation != store.wal_generation or build.flattened_wal_bytes == 0 or
-            (!build.replay_deferred and !store.replayNeedsHeadroom())) return .capture;
-        if (build.completed.load(.acquire))
-            return if (build.build_error == null and build.staged != null) .publish else .capture;
-        build.pacing.forced.store(true, .release);
+            (!build.replay_deferred and !build.wal_rejected and !store.replayNeedsHeadroom())) return .capture;
+        const completed = build.completed.load(.acquire);
+        if (completed and (build.build_error != null or build.staged == null)) return .capture;
         if (!build.replay_deferred) {
             build.replay_deferred = true;
-            std.log.info("dense checkpoint replay headroom sequence={} wal_bytes={} last_batch_bytes={}", .{
-                build.covered_source_sequence, store.wal_committed_bytes, store.last_state_batch_bytes,
+            std.log.info("dense checkpoint replay headroom sequence={} wal_bytes={} last_batch_bytes={} rejected={} completed={}", .{
+                build.covered_source_sequence, store.wal_committed_bytes, store.last_state_batch_bytes, build.wal_rejected, completed,
             });
         }
+        if (completed) return .publish;
+        build.pacing.forced.store(true, .release);
         return .retry;
     }
 
@@ -14432,7 +14446,7 @@ pub const HBCIndex = struct {
         // Initial acceleration is finite publication work, not optional
         // reclustering. It must make progress even if fallback queries keep
         // arriving before accelerated readiness; memory admission still holds.
-        _ = self.forceExperimentalPostingCheckpointBuild(false);
+        _ = self.forceExperimentalPostingCheckpointBuild(.promote);
         return requested;
     }
 
@@ -29190,6 +29204,34 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
                 try std.testing.expect(idx.postingReplayAdmission() == .retry);
                 try std.testing.expect(build.pacing.forced.load(.acquire));
                 try std.testing.expect(!idx.experimentalPostingMutationCaptureActive());
+
+                // On reopen there is no last-batch estimate. A hard rejection
+                // must still prevent repeating the same expensive capture.
+                build.replay_deferred = false;
+                const sample = store.last_state_batch_bytes;
+                defer store.last_state_batch_bytes = sample;
+                store.last_state_batch_bytes = 0;
+                store.wal_committed_bytes = posting_segment_store_mod.max_wal_bytes;
+                try std.testing.expect(idx.postingReplayAdmission() == .capture);
+                const coverage = [_]posting_segment_store_mod.BatchRecord{.{
+                    .kind = .coverage,
+                    .posting_id = 0,
+                    .source_sequence = store.covered_source_sequence,
+                    .payload = &.{},
+                }};
+                try std.testing.expectError(error.PostingWalTooLarge, idx.appendExperimentalPostingBatchDurably(
+                    try store.nextBatchId(),
+                    &coverage,
+                    store.covered_source_sequence,
+                    .{},
+                    null,
+                ));
+                try std.testing.expect(!build.replay_deferred);
+                resources.dense_replay_headroom = false;
+                try std.testing.expect(idx.postingReplayAdmission() == .capture);
+                resources.dense_replay_headroom = true;
+                if (idx.postingReplayAdmission() != .retry) return error.RepeatedCaptureAfterWalRejection;
+                try std.testing.expect(build.replay_deferred);
                 build.completed.store(true, .release);
                 try std.testing.expect(idx.postingReplayAdmission() == .publish);
             }
