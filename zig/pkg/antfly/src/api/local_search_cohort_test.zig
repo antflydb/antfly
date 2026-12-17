@@ -143,6 +143,34 @@ test "retained read client search cohort intersects native primary pins after co
         try std.testing.expectEqual(T.tick(7), current.read_time orelse return error.MissingVisibility);
         try std.testing.expect(l.held == null and r.held == null);
     }
+
+    // The previous cut cannot certify these unseen combinations. The idle
+    // owner advances by close alone while the other replaces a document.
+    const idle = receipts.visibility.Owner{ .lineage = @splat(11), .incarnation = domains[1] };
+    try left.applyOrderedCommittedMutation(.{ .timestamp_ns = 12, .writes = &.{.{ .key = "a", .value = "{\"n\":17}" }} }, .{ .term = 2, .index = 8 }, false);
+    // A newer left row and the unadvanced idle owner have no common
+    // instant, although both are at their respective primary targets.
+    try std.testing.expectError(error.IndexRebuilding, sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts));
+    try std.testing.expect(l.held == null and r.held == null);
+    try right.applyOrderedTimelineClose(.{ .term = 3, .index = 95 }, idle, T.tick(15));
+    for (0..2) |round| {
+        var current = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts);
+        defer current.deinit();
+        try std.testing.expectEqual(T.tick(if (round == 0) 12 else 21), current.read_time orelse return error.MissingVisibility);
+        try std.testing.expect(l.held == null and r.held == null);
+        if (round == 0) {
+            try left.applyOrderedCommittedMutation(.{ .timestamp_ns = 21, .writes = &.{.{ .key = "a", .value = "{\"n\":38}" }} }, .{ .term = 2, .index = 10 }, false);
+            try right.applyOrderedTimelineClose(.{ .term = 4, .index = 109 }, idle, T.tick(23));
+        }
+        var totals = query_api.QueryResponseMeta{};
+        defer totals.deinit(a);
+        var result = try @import("table_reads.zig").executeRankedCohort(a, &ids, request, &current, &totals);
+        defer result.deinit();
+        try std.testing.expectEqual(1, result.total_hits);
+        try std.testing.expectEqual(0, result.hits.len);
+        try std.testing.expectEqual(1, totals.aggregation_results.len);
+        try std.testing.expectEqualStrings(if (round == 0) "17" else "38", totals.aggregation_results[0].value_json.?);
+    }
 }
 
 pub fn rankedAggregation(comptime Owner: type) !void {

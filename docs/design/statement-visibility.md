@@ -104,6 +104,31 @@ release on cancellation, timeout or last reference. Sparse points alone
 may have empty intersection even on healthy shards. Before activation,
 prove overlapping retention under skew or provide exact reconstruction.
 
+### First-page failure and durable cursor ownership
+
+An ordinary statement releases its native readers on unwind. A sorted
+first page can also create a durable continuation before reranking or
+final authorization. The following ownership protocol is required before
+that path qualifies for release.
+
+1. Track every newly minted descriptor at the outer operation, including
+   all composed leaves. Record the original namespace, physical generation
+   ID and expiry per range before dispatch. Exclude borrowed tokens.
+2. At the last authorization check, transfer only the tokens selected
+   for delivery. Treat uncertain delivery as exposure. Preserve those
+   generations through expiry, including after transport failure.
+3. On failure before handoff, fence late publishers and reuse. Under
+   the namespace guard, check aliases and active readers before retiring
+   a physical generation. Equal expiry does not imply shared ownership.
+   Object storage requires conditional retirement of the exact manifest.
+4. Reclaim within a separate cleanup budget. Compare the inventory and
+   expiry when releasing the matching ledger entry. On uncertainty,
+   preserve the charge and let bounded recovery finish after restart.
+
+A one-slot test must admit an unrelated first page immediately after a
+failed rerank, preserve an exposed cursor through another failure, and
+deny a competing allocation while that cursor remains usable.
+
 ### Permission changes and field projection
 
 A statement owns its data history. Each delivery still requires current
@@ -226,8 +251,10 @@ remain activation prerequisites.
 For readers already bound to the exact primary revision by native
 statement admission, carry the owner's closed suffix in the internal
 ranked-read reply. The prepare response advertises support and the pin
-request echoes the capability. Otherwise omit the field entirely for
-strict legacy decoders. Encode endpoints as fixed-width, big-endian logical
+request echoes the capability. An unmigrated owner omits the field for strict
+legacy decoders. A migrated owner declines a pin from a coordinator
+that did not negotiate the window, including when the history is empty.
+Encode endpoints as fixed-width, big-endian logical
 instants. Bind the reply to the range incarnation, routing and table
 lineage. An absent field denotes legacy capability. An empty suffix
 denotes a migrated owner without admissible history. Neither permits
@@ -236,12 +263,14 @@ delta evaluation must first prove complete coverage at that revision.
 
 After releasing acquisition fences, intersect the pinned intervals.
 A nonempty intersection supplies the latest common instant. Preserve
-each owner's independent revision and target for freshness. When a
-requested minimum excludes a reader, or the intersection is empty,
-the cohort must align to the original fenced targets within budget or
-release all pins. Never certify a versioned cohort from a previous
-observation. Legacy fenced acquisition remains necessary during the
-transition. The logical instant stays internal until the write protocol
+each owner's independent revision and target for freshness. When any
+participant advertises a logical window, require one from every owner.
+Validate lineage, incarnation and applied close positions even for empty
+histories. Equal read and target revisions on every owner do not prove
+atomic decision visibility. If the intervals are disjoint or empty, or
+a minimum excludes a reader, release every pin before bounded admission
+retries. Only an entirely legacy cohort may align to physical fences or
+use previously witnessed cuts. The logical instant stays internal until the write protocol
 and every participating operator negotiate the same timeline.
 
 ## Migration and failure tests
