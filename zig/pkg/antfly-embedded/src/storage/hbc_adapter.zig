@@ -5056,15 +5056,10 @@ const ExperimentalPostingReadGeneration = struct {
     }
 
     fn resolveRows(self: *@This(), posting_id: u64, search: ?*HBCIndex, comptime check_only: bool) !?(if (check_only) void else *NativePostingRows) {
-        // Unchanged leaves share the parent view. Any membership/state change
-        // requires validation against this exact publication, even if the
-        // scoring origin and quantized manifest did not change.
-        if (self.parent) |parent| {
-            var changed = false;
-            inline for (.{ vectorindex_posting_wal.RecordKind.base, .posting_state, .quantized_checkpoint }) |kind|
-                changed = changed or self.values.contains(experimentalPostingValueKey(posting_id, kind));
-            if (!changed) return parent.resolveRows(posting_id, search, check_only);
-        }
+        return self.leafOwner(posting_id).generation.resolveOwnedRows(posting_id, search, check_only);
+    }
+
+    fn resolveOwnedRows(self: *@This(), posting_id: u64, search: ?*HBCIndex, comptime check_only: bool) !?(if (check_only) void else *NativePostingRows) {
         // A published view already proved membership and the allocation
         // cursor against this immutable owner. Avoid probing mapped segments
         // again, including when a later overlay inherits the same leaf.
@@ -5577,45 +5572,54 @@ const ExperimentalPostingReadGeneration = struct {
         return self.leafScanViewDiagnosed(posting_id, &reason);
     }
 
+    // Resolve the authority for both representations in one walk. A
+    // membership or state-only change shadows an older directory too.
+    // The transaction pins the owner through the entire parent chain.
+    const LeafOwner = struct {
+        generation: *ExperimentalPostingReadGeneration,
+        shadowed: bool,
+
+        fn directoryView(owner: LeafOwner, id: u64, reason: *vectorindex_search_types.NativeLeafMiss) !?vectorindex_quantized_directory.View {
+            if (owner.shadowed) {
+                reason.* = .overlay;
+                return null;
+            }
+            const state = owner.generation.root orelse return error.Corrupted;
+            return state.leafScanViewDiagnosed(id, reason);
+        }
+    };
+
+    fn leafOwner(self: *ExperimentalPostingReadGeneration, id: u64) LeafOwner {
+        var current = self;
+        while (true) {
+            if (current.values.count() != 0) {
+                inline for (.{ vectorindex_posting_wal.RecordKind.base, .posting_state, .quantized_checkpoint }) |kind| {
+                    if (current.values.contains(experimentalPostingValueKey(id, kind)))
+                        return .{ .generation = current, .shadowed = true };
+                }
+            }
+            if (current.root != null) break;
+            current = current.parent orelse break;
+        }
+        return .{ .generation = current, .shadowed = false };
+    }
+
     fn leafScanViewDiagnosed(self: *ExperimentalPostingReadGeneration, posting_id: u64, reason: *vectorindex_search_types.NativeLeafMiss) !?vectorindex_quantized_directory.View {
-        if (!try self.leafScanEntryUnmodified(posting_id)) {
-            reason.* = .overlay;
-            return null;
-        }
-        var generation: ?*ExperimentalPostingReadGeneration = self;
-        while (generation) |current| : (generation = current.parent) {
-            if (current.root) |state| return try state.leafScanViewDiagnosed(posting_id, reason);
-        }
-        return error.Corrupted;
+        return self.leafOwner(posting_id).directoryView(posting_id, reason);
     }
 
     fn resolveLeafScanHandle(self: *ExperimentalPostingReadGeneration, posting_id: u64) !?vectorindex_search_types.NativeLeafScanHandle {
-        if (!try self.leafScanEntryUnmodified(posting_id)) return null;
-        var generation: ?*ExperimentalPostingReadGeneration = self;
-        while (generation) |current| : (generation = current.parent) {
-            if (current.root) |state| {
-                var reason: vectorindex_search_types.NativeLeafMiss = undefined;
-                const directory = (try state.resolveLeafScanDirectory(posting_id, &reason)) orelse return null;
-                return .{ .generation = self, .directory = directory, .entry_index = directory.resolveIndex(posting_id) orelse return null };
-            }
-        }
-        return error.Corrupted;
+        const owner = self.leafOwner(posting_id);
+        if (owner.shadowed) return null;
+        const state = owner.generation.root orelse return error.Corrupted;
+        var reason: vectorindex_search_types.NativeLeafMiss = undefined;
+        const directory = (try state.resolveLeafScanDirectory(posting_id, &reason)) orelse return null;
+        // Keep the handle bound to the query tip, even for an inherited row.
+        return .{ .generation = self, .directory = directory, .entry_index = directory.resolveIndex(posting_id) orelse return null };
     }
 
     fn leafScanEntryUnmodified(self: *ExperimentalPostingReadGeneration, posting_id: u64) !bool {
-        inline for (.{
-            vectorindex_posting_wal.RecordKind.base,
-            vectorindex_posting_wal.RecordKind.posting_state,
-            vectorindex_posting_wal.RecordKind.quantized_checkpoint,
-        }) |kind| {
-            const key = experimentalPostingValueKey(posting_id, kind);
-            var generation: ?*ExperimentalPostingReadGeneration = self;
-            while (generation) |current| : (generation = current.parent) {
-                if (current.values.contains(key)) return false;
-                if (current.root != null) break;
-            }
-        }
-        return true;
+        return !self.leafOwner(posting_id).shadowed;
     }
 
     fn leafScanBytes(
@@ -21574,9 +21578,10 @@ pub const HBCIndex = struct {
                 }
             }
         }
-        if (try generation.leafScanViewDiagnosed(node_id, reason)) |view| return try self.nativeLeafScanView(view);
+        const owner = generation.leafOwner(node_id);
+        if (try owner.directoryView(node_id, reason)) |view| return try self.nativeLeafScanView(view);
         const scoring_snapshot = scoring and immutable_generation != null;
-        if (try generation.readRows(node_id, if (scoring_snapshot) self else null)) |rows| {
+        if (try owner.generation.resolveOwnedRows(node_id, if (scoring_snapshot) self else null, false)) |rows| {
             if (scoring_snapshot) {
                 if (try rows.hot.borrow(&rows.snapshot)) |resident| return resident;
             }
@@ -38049,7 +38054,23 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
                     Io.request = saved;
                     manager.storage_io.enabled = enabled;
                 }
+                try std.testing.expect(overlay.leafOwner(leaf).generation == pinned.leafOwner(leaf).generation);
                 try std.testing.expect((try overlay.readRows(leaf, &idx)).? == old_rows);
+                // Newer metadata unrelated to the leaf must not mask the
+                // first shadow, even when its value is a tombstone.
+                for ([_]vectorindex_posting_wal.RecordKind{ .base, .posting_state, .quantized_checkpoint }) |kind| {
+                    const mid = try ExperimentalPostingReadGeneration.createOverlay(alloc, pinned, 65, pinned.wal_generation.load(.acquire), pinned.wal_committed_bytes.load(.acquire));
+                    defer mid.release();
+                    try mid.set(leaf, kind, null);
+                    const tip = try ExperimentalPostingReadGeneration.createOverlay(alloc, mid, 66, pinned.wal_generation.load(.acquire), pinned.wal_committed_bytes.load(.acquire));
+                    defer tip.release();
+                    try tip.set(leaf, .vector_metadata, null);
+                    const owner = tip.leafOwner(leaf);
+                    try std.testing.expect(owner.shadowed and owner.generation == mid);
+                    try std.testing.expect(try tip.resolveLeafScanHandle(leaf) == null);
+                    try tip.set(leaf, .posting_state, null);
+                    try std.testing.expect(tip.leafOwner(leaf).generation == tip);
+                }
                 try std.testing.expect(pinned.rowManifestKnown(leaf) == true);
                 var single = NativePostingRowResolver{ .alloc = alloc, .generation = pinned };
                 defer single.deinit();
