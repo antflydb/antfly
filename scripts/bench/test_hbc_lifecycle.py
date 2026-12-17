@@ -171,6 +171,42 @@ class Lifecycle(unittest.TestCase):
                 )
             )
 
+    def test_full_lookup_requires_exercised_verified_values(self):
+        from hbc_lifecycle import check_cycle_coverage
+
+        header = "checkpoint_lifecycle rows_first=false calibration=false\ncheckpoint_policy row_lookup=true\n"
+        line = "checkpoint_row_lookup generation=2 leaves=7 hits=15 base_reads=1\n"
+        log = (
+            receipt()
+            .replace(
+                "checkpoint_idle turns=1 arm=rows",
+                "checkpoint_idle_turn kind=full written=80\ncheckpoint_idle turns=1 arm=rows",
+            )
+            .replace(
+                "checkpoint_idle turns=1 arm=defaults",
+                "checkpoint_idle_turn kind=full written=80\ncheckpoint_idle turns=1 arm=defaults",
+            )
+        )
+        log = log.replace(
+            "checkpoint_window arm=rows window=1 through=20\n",
+            "checkpoint_window arm=rows window=1 through=20\n" + line,
+        )
+        log = log.replace(
+            "checkpoint_idle turns=1 arm=", "checkpoint_idle turns=1 written=80 arm="
+        )
+        run = summarize(header + log)
+        self.assertEqual(run["row_lookup"], {"leaves": 7, "hits": 15, "base_reads": 1})
+        with self.assertRaisesRegex(ValueError, "unrequested checkpoint lookup"):
+            summarize(header.replace("lookup=true", "lookup=false") + log)
+        with self.assertRaisesRegex(ValueError, "no verified checkpoint lookup hits"):
+            check_cycle_coverage(summarize(header + receipt()))
+        with self.assertRaisesRegex(ValueError, "no verified checkpoint lookup hits"):
+            check_cycle_coverage(
+                summarize(header + log.replace("kind=full", "kind=delta"))
+            )
+        with self.assertRaisesRegex(ValueError, "invalid checkpoint lookup"):
+            summarize(header + log.replace("hits=15", "hits=-1"))
+
     def test_opposite_orders(self):
         headers = "1/1 test...checkpoint_fixture dims=64\ncheckpoint_loader mode=distance\ncheckpoint_lifecycle rows_first=false calibration=false\n"
 
