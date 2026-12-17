@@ -7272,6 +7272,22 @@ discard the disposable trial. Restart checks run separately after
 same-process convergence. These helpers do not establish that the
 retained qualification ran.
 
+Run `restart_window(read, rows, absent, started)` from `passage_frozen`
+on a separate restart trial. Supply the monotonic process launch time,
+two acknowledged rows from distinct tenants and a known absent key.
+Bind `read(identity_index, mode, key, timeout_s)` to the public document
+endpoint with the corresponding tenant credential and requested default
+or stale consistency. Return the HTTP status and decoded document and
+honor the per-request deadline. Keep credentials and row data private.
+
+The probe distinguishes launch-time connection failures and 503s from
+failures after a correct response. It requires both default reads before
+two seconds. It checks contents, foreign denial and absent-key 404s in
+both modes, repeating complete rounds for at least six seconds after all
+four own-document probes have succeeded. A later success cannot erase a
+failure. The result describes sampled availability during that window.
+Keep the restart probes out of the timed cold and ingestion schedules.
+
 ### HBC delta locality and checkpoint amplification
 
 Use a disposable, offline AFPS v4 delta on a Linux block filesystem. Stop the

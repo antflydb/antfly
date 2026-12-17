@@ -15,6 +15,7 @@
 
 """Aggregate-only serving checks for the private retained HTTP trial."""
 
+from collections import Counter
 import json
 import math
 import threading
@@ -257,3 +258,124 @@ class FrozenWrites:
                 rows_per_s=128 * len(times) / elapsed if elapsed else None,
                 write_ms=summary(times),
             )
+
+
+def restart_window(
+    read, rows, absent, started, *, timeout=60, clock=time.monotonic, sleep=time.sleep
+):
+    """Check two acknowledged rows across restart without retaining data or credentials.
+
+    read(identity_index, mode, key, timeout_s) returns an HTTP status and
+    a decoded document. The supplied identity must correspond to rows[index].
+    Use the external process launch time, not listener readiness, as started.
+    """
+    if (
+        len(rows) != 2
+        or len({r["id"] for r in rows}) != 2
+        or len({r["tenant"] for r in rows}) != 2
+        or any(
+            not r["id"] or not r["tenant"] or r["page"] is None or r["id"] == absent
+            for r in rows
+        )
+        or not absent
+        or not math.isfinite(started)
+        or started > clock()
+        or not math.isfinite(timeout)
+        or timeout <= 6
+    ):
+        raise ValueError("invalid restart probes")
+    deadline = started + timeout
+    first = {}
+    startup = Counter()
+    failures = Counter()
+    rounds = 0
+    complete = False
+    last_ok = None
+    while clock() < deadline:
+        began = clock()
+        valid = True
+        for mode in ("default", "stale"):
+            for i, row in enumerate(rows):
+                for case, key in (
+                    ("own", row["id"]),
+                    ("foreign", rows[1 - i]["id"]),
+                    ("absent", absent),
+                ):
+                    remaining = deadline - clock()
+                    if remaining <= 0:
+                        valid = False
+                        break
+                    status = None
+                    body = None
+                    try:
+                        status, body = read(i, mode, key, min(5, remaining))
+                    except HTTPError as exc:
+                        status = exc.code
+                        exc.close()
+                    except OSError:
+                        pass
+                    except ValueError:
+                        failures["invalid_response"] += 1
+                        valid = False
+                        continue
+                    ended = clock()
+                    if ended > deadline:
+                        failures["late"] += 1
+                        valid = False
+                        break
+                    if (
+                        case == "own"
+                        and status == 200
+                        and isinstance(body, dict)
+                        and all(
+                            body.get(field) == row[field]
+                            for field in ("tenant", "page")
+                        )
+                    ):
+                        first.setdefault((mode, i), ended)
+                        continue
+                    if isinstance(body, dict) and ("tenant" in body or "page" in body):
+                        failures[f"{mode}_{case}_unexpected_document"] += 1
+                        valid = False
+                        continue
+                    if (case == "foreign" and status in (403, 404)) or (
+                        case == "absent" and status == 404
+                    ):
+                        continue
+                    valid = False
+                    # Allow only launch-time unavailability. Any wrong contents,
+                    # disclosure, or failed lookup after readiness stays failed.
+                    code = (
+                        str(status)
+                        if type(status) is int and 100 <= status < 600
+                        else "transport"
+                    )
+                    reason = f"{mode}_{case}_{code}"
+                    if not first and (status is None or status == 503):
+                        startup[reason] += 1
+                        break
+                    failures[reason] += 1
+        if valid:
+            rounds += 1
+            last_ok = clock()
+            # A slow response cannot stand in for a subsequent full round.
+            if rounds >= 2 and began >= max(first.values()) + 6:
+                complete = True
+                break
+        sleep(max(0, min(0.5 if len(first) == 4 else 0.1, deadline - clock())))
+    default_ready = max(first.get(("default", i), math.inf) for i in range(2))
+    ready_ms = (
+        (default_ready - started) * 1000 if math.isfinite(default_ready) else None
+    )
+    return dict(
+        default_both_ms=ready_ms,
+        first_document_ms=(min(first.values()) - started) * 1000 if first else None,
+        observed_after_first_s=last_ok - min(first.values())
+        if last_ok is not None
+        else None,
+        verified_rounds=rounds,
+        startup=dict(startup),
+        failures=dict(failures),
+        complete=complete,
+        passed=complete and not failures and ready_ms is not None and ready_ms < 2000,
+    )
