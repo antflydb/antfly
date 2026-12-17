@@ -4369,6 +4369,9 @@ def assert_public_sql_recovery(
 
 
 SCRATCH_VOLUME_BYTES = 256 * 1024 * 1024
+# tmpfs can use its remaining blocks directly. Keep room for small control
+# records while leaving less than one of the large fixture WAL writes.
+LINUX_SCRATCH_RESERVE_BYTES = 512 * 1024
 
 
 @contextmanager
@@ -5415,7 +5418,10 @@ def assert_initial_placement(
         full_log_offset = logs[full].stat().st_size
         # Leave reported free space so the test can detect a reopen based
         # solely on the logical record size while the volume is still full.
-        filler = exhaust_scratch_volume(pressure_volume, reserve=4 * 1024 * 1024)
+        reserve = (
+            LINUX_SCRATCH_RESERVE_BYTES if sys.platform == "linux" else 4 * 1024 * 1024
+        )
+        filler = exhaust_scratch_volume(pressure_volume, reserve=reserve)
         payload = base64.b64encode(os.urandom(704 * 1024)).decode()
         increment = {
             "transforms": [
@@ -10151,16 +10157,17 @@ class SqlCatalogFixture:
     def read_sql_catalog(self, voter, query, *, retry_errors=()):
         deadline = time.monotonic() + 15
         while True:
-            status, body, _ = self.sql_catalog(voter, query)
+            status, body, headers = self.sql_catalog(voter, query)
             if status == 200:
                 return json.loads(body)
             assert (
-                status == 503 and body in retry_errors and time.monotonic() < deadline
-            ), (
-                voter,
-                status,
-                body[:300],
-            )
+                status == 503
+                and (
+                    body in retry_errors
+                    or headers.get("X-Antfly-Raft-Mutation-Outcome") == "not-applied-v1"
+                )
+                and time.monotonic() < deadline
+            ), (voter, status, body[:300])
             time.sleep(0.1)
 
     def submit(self, voter, command):
@@ -10431,7 +10438,10 @@ def exercise_catalog_disk_full(
         # Pressure only the mounted filesystem. In the projection case the
         # consensus journal remains writable on the parent filesystem.
         offset = cluster.logs[full].stat().st_size
-        filler = exhaust_scratch_volume(pressure_volume, reserve=6 * 1024 * 1024)
+        reserve = (
+            LINUX_SCRATCH_RESERVE_BYTES if sys.platform == "linux" else 6 * 1024 * 1024
+        )
+        filler = exhaust_scratch_volume(pressure_volume, reserve=reserve)
         assert cluster.processes[full].poll() is None, cluster.logs[full].read_text()
 
         status, body, headers = submit(writer, pending)
@@ -10466,16 +10476,25 @@ def exercise_catalog_disk_full(
                 body,
             )
 
-        with cluster.logs[full].open("rb") as log:
-            log.seek(offset)
-            fault_log = log.read()
-        durable_failures = [
-            line
-            for line in fault_log.splitlines()
-            if b"lsm appendFileAbsolute" in line
-            and b"/wal/" in line
-            and b"err=NoSpaceLeft" in line
-        ]
+        deadline = time.monotonic() + 15
+        while True:
+            with cluster.logs[full].open("rb") as log:
+                log.seek(offset)
+                fault_log = log.read()
+            durable_failures = [
+                line
+                for line in fault_log.splitlines()
+                if b"lsm appendFileAbsolute" in line
+                and b"/wal/" in line
+                and b"err=NoSpaceLeft" in line
+            ]
+            if durable_failures or not projection_only or time.monotonic() >= deadline:
+                break
+            # A projection-only fault can commit on the healthy pair before
+            # the affected voter reaches its own apply attempt.
+            time.sleep(0.1)
+            status, body = request(cluster, full, "POST", snapshot_path, {})
+            assert status == 503, (status, body[:300])
         assert durable_failures and all(
             (b"/metadata-apply-store/" in line) == projection_only
             for line in durable_failures
