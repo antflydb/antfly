@@ -107,7 +107,14 @@ On both branches `zig build antfly-statement-apply-test -Dstrip=true -j1`
 passed a DocStore rollback/reopen test and a TxnManager intent test.
 They cover lower-bound rejection, a delayed commit after a close, abort,
 owner mismatch, a missing oldest vote, and rejection of unstamped
-mutation or resolution. The ordered storage primitive remains opt-in.
+mutation or resolution. At main `56db561cef` and release `5a52167`,
+`zig build docstore-test -Dstrip=true -j1` passed 201 and 125 tests
+respectively. The point probe test distinguishes an immutable root
+retain during intent capture from copied bytes (zero). The original
+release transaction module reproduced the old counter mismatch.
+Both focused suites subsequently verified lost-response recovery
+across reopen, including conflicting and unstamped terminal retries.
+The ordered storage primitive remains opt-in.
 Replicated negotiation, coordinator decision persistence, all-writer
 coverage and a real multi-owner restart test remain activation blockers.
 

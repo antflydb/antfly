@@ -128,6 +128,15 @@ no-op at the dispatcher. A discontinuity with the previous timeline
 receipt invalidates the range until recovery. A dropped acknowledgment
 must never generate another decision time.
 
+The participant stores the chosen logical instant with its terminal
+record. Zero represents a recorded abort. Absence represents no evidence.
+The value is checksummed with the transaction ID. A retry at a later log
+position verifies the outcome and advances the ordered receipt without
+reinstalling data or consuming a second reservation. Metadata cleanup
+retires the outcome with the transaction. The sidecar answers a decision
+recovery question only. It cannot certify a read frontier or substitute
+for the coordinator's immutable roster and decision.
+
 Until the replicated command and decision formats are negotiated, keep
 the new entry points internal. Do not derive a vote from a recovery
 timestamp or silently bootstrap a range on a read. Enabling the protocol

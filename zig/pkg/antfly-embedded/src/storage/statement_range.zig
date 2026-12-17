@@ -26,7 +26,34 @@ const prefix = keys.globalReplayPrefix(.statement_timeline);
 const state_key = prefix ++ [_]u8{0};
 const intent_prefix = prefix ++ [_]u8{1};
 const debt_prefix = prefix ++ [_]u8{2};
+const decision_prefix = prefix ++ [_]u8{3};
 const Id = [16]u8;
+
+pub fn decisionKey(id: Id) [decision_prefix.len + 16]u8 {
+    return decision_prefix ++ id;
+}
+
+// Retained only for the transaction metadata lifetime. A terminal abort
+// must remain distinguishable from a missing or legacy decision.
+pub const Outcome = struct {
+    commit: ?Time,
+
+    fn encode(self: Outcome, id: Id) [24]u8 {
+        var bytes: [24]u8 = undefined;
+        std.mem.writeInt(u128, bytes[0..16], if (self.commit) |t| @backingInt(t) else 0, .big);
+        std.mem.writeInt(u64, bytes[16..24], std.hash.XxHash64.hash(0, &(id ++ bytes[0..16].*)), .big);
+        return bytes;
+    }
+};
+
+pub fn outcome(txn: anytype, id: Id) !?Outcome {
+    const bytes = (try raw(txn, &decisionKey(id))) orelse return null;
+    if (bytes.len != 24) return error.InvalidTimelineRecord;
+    const t = try decodeTime(bytes[0..16]);
+    const value = Outcome{ .commit = if (@backingInt(t) == 0) null else t };
+    if (!std.mem.eql(u8, bytes, &value.encode(id))) return error.InvalidTimelineRecord;
+    return value;
+}
 
 pub fn reserved(key: []const u8) bool {
     return std.mem.startsWith(u8, key, &prefix) or std.mem.eql(u8, key, &keys.ordered_document_applied_entry_key);
@@ -63,6 +90,7 @@ pub const Command = union(enum) {
     commit: Assignment,
     prepare: struct { id: Id, vote: Assignment },
     resolve: struct { id: Id, commit: ?Time },
+    confirm: struct { id: Id, commit: ?Time },
     close: Time,
 };
 
@@ -203,7 +231,7 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
             if (s.debts >= 65536) return error.TimelineCapacityExceeded;
             try s.assign(p.vote);
             const key = intent_prefix ++ p.id;
-            if (try raw(txn, &key) != null) return error.DuplicateTimelineVote;
+            if (try raw(txn, &key) != null or try outcome(txn, p.id) != null) return error.DuplicateTimelineVote;
             const ordered = orderedKey(s.last, p.id);
             if (s.debts == 0) s.oldest = s.last;
             s.debts = try std.math.add(u64, s.debts, 1);
@@ -211,6 +239,7 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
             try txn.put(&ordered, &p.id);
         },
         .resolve => |r| {
+            if (try outcome(txn, r.id) != null) return error.InvalidTimelineDecision;
             const t = try reservation(txn, r.id);
             const key = orderedKey(t, r.id);
             if (s.debts == 0 or !std.mem.eql(u8, (try raw(txn, &key)) orelse return error.MissingTimelineVote, &r.id))
@@ -243,6 +272,15 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
             s.debts -= 1;
             try txn.delete(&key);
             try txn.delete(&(intent_prefix ++ r.id));
+            const terminal = Outcome{ .commit = r.commit };
+            try txn.put(&decisionKey(r.id), &terminal.encode(r.id));
+        },
+        .confirm => |r| {
+            // A new log position can repeat a lost phase-two response.
+            // Advance the receipt without touching documents or voting again.
+            const prior = (try outcome(txn, r.id)) orelse return error.MissingTimelineDecision;
+            if (prior.commit != r.commit or try raw(txn, &intentKey(r.id)) != null)
+                return error.InvalidTimelineDecision;
         },
         .close => |through| {
             if (!valid(through) or @backingInt(through) < @backingInt(s.closed)) return error.StaleTimelineClose;

@@ -2707,8 +2707,12 @@ pub const TxnManager = struct {
         }
         const was_terminal = record.status != .pending;
         const timeline_effect: ?TimelineEffect = if (extra_batch.timeline_decision) |decision| blk: {
-            if (status == .pending or (status == .committed) != (decision.commit != null) or
-                (was_terminal and record.intents_resolved_known and record.intents_resolved)) return error.InvalidTimelineDecision;
+            if (status == .pending or (status == .committed) != (decision.commit != null)) return error.InvalidTimelineDecision;
+            if (was_terminal and record.intents_resolved_known and record.intents_resolved) {
+                if (record.status != status or (status == .committed and record.commit_version != timestamp))
+                    return error.InvalidTimelineDecision;
+                break :blk .{ .entry = decision.entry, .command = .{ .confirm = .{ .id = txn_id, .commit = decision.commit } } };
+            }
             break :blk .{ .entry = decision.entry, .command = .{ .resolve = .{ .id = txn_id, .commit = decision.commit } } };
         } else null;
         if (record.external_decision_owner) |owner| {
@@ -2734,6 +2738,12 @@ pub const TxnManager = struct {
             return err;
         };
         if (was_terminal and record.intents_resolved_known and record.intents_resolved) {
+            const confirmation: ?ReservationChange = if (timeline_effect) |effect|
+                .{ .previous = 0, .next = 0, .timeline = effect }
+            else if (try self.keyExists(&range_visibility.decisionKey(txn_id)))
+                return error.TimelineDecisionRequired
+            else
+                null;
             var completion_writes = std.ArrayListUnmanaged(docstore.KVPair).empty;
             defer completion_writes.deinit(self.alloc);
             try completion_writes.appendSlice(self.alloc, extra_batch.completion_writes);
@@ -2741,8 +2751,8 @@ pub const TxnManager = struct {
             if (!retain_metadata_ack) if (resolved_participant_value) |value| {
                 try completion_writes.append(self.alloc, .{ .key = &resolved_participant_key, .value = value });
             };
-            const ticket: ?backend_erased.Ticket = if (completion_writes.items.len != 0 or extra_batch.completion_deletes.len != 0 or extra_batch.source_retirement != null or legacy_terminal != null)
-                try self.applyBatchStagedWithHistory(completion_writes.items, extra_batch.completion_deletes, null, null, null, null, extra_batch.source_retirement, legacy_terminal)
+            const ticket: ?backend_erased.Ticket = if (confirmation != null or completion_writes.items.len != 0 or extra_batch.completion_deletes.len != 0 or extra_batch.source_retirement != null or legacy_terminal != null)
+                try self.applyBatchStagedWithHistory(completion_writes.items, extra_batch.completion_deletes, null, confirmation, null, null, extra_batch.source_retirement, legacy_terminal)
             else
                 null;
             return .{ .outcome = .{
@@ -5395,6 +5405,8 @@ pub const TxnManager = struct {
         try deletes.append(self.alloc, &admission_key);
         const completion_admission_key = makeSidecarKey(completion_admission_prefix, txn_id);
         try deletes.append(self.alloc, &completion_admission_key);
+        const decision_key = range_visibility.decisionKey(txn_id);
+        if (try self.keyExists(&decision_key)) try deletes.append(self.alloc, &decision_key);
         try deletes.appendSlice(self.alloc, &.{ &record_key, &participant_key, &resolved_key, &hot_standby_batch_key, &hot_standby_replay_key, &intent_keys_key, &schema_lease_key });
         try deletes.appendSlice(self.alloc, extra_batch.deletes);
         const accepted_prefix = dag.TransactionParticipant.accepted_prefix.* ++ txn_id;
@@ -5667,7 +5679,7 @@ pub const TxnManager = struct {
         var capture_scratch = if (recording) {} else std.heap.ArenaAllocator.init(self.alloc);
         defer if (!recording) capture_scratch.deinit();
         if (reservation) |change| {
-            if (change.source_ack == null) try retained_effects.replaceReservation(batch, change.previous, change.next);
+            if (change.source_ack == null and (change.timeline == null or change.timeline.?.command != .confirm)) try retained_effects.replaceReservation(batch, change.previous, change.next);
             if (change.publication) |publication| {
                 const outbox = @import("db/logical_replication_outbox.zig");
                 if (publication.input) |input| {
@@ -9209,10 +9221,21 @@ test "docstore statement timeline reserves and resolves with real transaction in
     const row = try getVisibleDoc(&store, a, key);
     defer a.free(row);
     try std.testing.expectEqualStrings("installed", row);
+    var mgr = try TxnManager.init(a, &store);
+    defer mgr.deinit();
+    try std.testing.expectError(error.TimelineDecisionRequired, mgr.resolveIntents(id, .committed, 200));
+    try std.testing.expectError(error.InvalidTimelineDecision, mgr.resolveIntentsWithExtraBatch(id, .committed, 200, .{
+        .timeline_decision = .{ .entry = entry(5), .commit = T.tick(6) },
+    }));
+    const retry = try mgr.resolveIntentsWithExtraBatch(id, .committed, 200, .{
+        .timeline_decision = .{ .entry = entry(5), .commit = T.tick(5) },
+    });
+    try std.testing.expect(!retry.applied);
     var read = try store.beginReadTxn();
     defer read.abort();
+    try std.testing.expectEqual(@as(?T, T.tick(5)), (try range_visibility.outcome(&read, id)).?.commit);
     const marker = (try visibility_receipts.readOrderedApplyReceiptTxn(&read)).?;
-    try std.testing.expectEqual(4, marker.index);
+    try std.testing.expectEqual(5, marker.index);
     const observed = try range_visibility.component(&read, owner, marker, &.{});
     try std.testing.expectEqual(@as(?T, null), observed.unresolved_min);
     try std.testing.expectEqual(T.tick(9), observed.closed);
