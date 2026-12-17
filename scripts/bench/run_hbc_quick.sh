@@ -17,18 +17,20 @@
 # Build a common HBC-only driver on a clean copy of the requested revision.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-rev=$(git rev-parse --verify "${1:?usage: run_hbc_quick.sh REV [INSERTS] [MODE]}^{commit}")
+rev=$(git rev-parse --verify "${1:?usage: run_hbc_quick.sh REV [INSERTS] [MODE] [local|bypass]}^{commit}")
 size=${2:-4096}
 mode=${3:-mixed}
+policy=${4:-local}
+case "$policy" in local|bypass) ;; *) exit 2;; esac
 case "$mode" in mixed|ingest|search) ;; *) exit 2;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/hbc-quick.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 opt=${OPTIMIZE:-Debug}
 driver=$(cat "$0" zig/tools/bench_hbc_quick.zig | shasum -a 256 | cut -d" " -f1)
 cache="$PWD/zig/zig-out/quick/$rev-$driver-$(zig version)-$(uname -sm | tr " " _)-$opt"
-echo "revision=$rev zig=$(zig version) optimize=$opt driver=$driver mode=$mode suffix=$size"
+echo "revision=$rev zig=$(zig version) optimize=$opt driver=$driver mode=$mode suffix=$size cache=$policy"
 if test -x "$cache"; then
-  "$cache" "$work/index" "$size" "$mode"
+  "$cache" "$work/index" "$size" "$mode" "$policy"
   exit
 fi
 mkdir -p "$(dirname "$cache")"
@@ -60,4 +62,4 @@ ZIG
 zig build bench-hbc-publication -j3 -Doptimize="$opt"
 cp zig-out/bin/bench_hbc_publication "$cache.$$"
 mv "$cache.$$" "$cache"
-"$cache" "$work/index" "$size" "$mode"
+"$cache" "$work/index" "$size" "$mode" "$policy"

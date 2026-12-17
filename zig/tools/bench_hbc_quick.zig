@@ -125,7 +125,9 @@ fn checkpoint(idx: *Index, full: bool, expected: ?Order, times: []u64) !void {
 pub fn main(init: std.process.Init) !void {
     const alloc = std.heap.smp_allocator;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 4) return error.ExpectedPathSizeMode;
+    if (args.len != 5) return error.ExpectedPathSizeModeAndCache;
+    const bypass = std.mem.eql(u8, args[4], "bypass");
+    if (!bypass and !std.mem.eql(u8, args[4], "local")) return error.InvalidCacheMode;
     const path = try init.arena.allocator().dupeSentinel(u8, args[1], 0);
     const suffix = try std.fmt.parseInt(usize, args[2], 10);
     if (suffix == 0 or suffix > 65536 or suffix % 128 != 0) return error.InvalidSuffix;
@@ -154,6 +156,7 @@ pub fn main(init: std.process.Init) !void {
         idx.setIo(init.io);
         idx.attachResourceManager(&resources);
         idx.setExternalVectorLoader(&src, Source.load);
+        idx.setBypassExternalVectorCache(bypass);
         idx.setExperimentalPostingAuthorityTransitionPermitted(true);
         try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
         try apply(&idx, items[0..prefix], prefix);
@@ -199,6 +202,7 @@ pub fn main(init: std.process.Init) !void {
     idx.setIo(init.io);
     idx.attachResourceManager(&resources);
     idx.setExternalVectorLoader(&src, Source.load);
+    idx.setBypassExternalVectorCache(bypass);
     try idx.activateExperimentalPostingReads(items.len);
     if (idx.experimentalPostingDurableAppliedSequence() != items.len) return error.WrongSequence;
     if (idx.stats().active_count != items.len) return error.LostWrites;
