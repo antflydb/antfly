@@ -172,6 +172,18 @@ already funded checkpoint may include up to two additional young fragments
 within 16 KiB and one eighth of the captured WAL, subject to the same
 aggregate cap. This never initiates a checkpoint.
 
+With delta trimming and batched idle repacking enabled, that same checkpoint
+can consolidate new leaves whose origin and every referenced chunk are
+already present in the captured WAL. It checks up to 256 changed entries
+and uses only spare slots and bytes in the bounded idle plan. Existing
+debt keeps priority. This avoids writing the young chunks and rewriting
+them again when they age. The optimization does not apply during ingestion,
+delta-chain folding, or when the builder lacks its optional workspace.
+
+Measure migration from a classic base and a native base separately. Compare
+the initial checkpoint WAL and segment cost as well as the incremental
+window. A native base can shift conversion work into initial construction.
+
 At server scale compare `--policy row_pack` with shipping, row_batch and
 row_pack receipts. Require folded runs in a durable commit, matching
 ordered results and fewer guest device write bytes per inserted row

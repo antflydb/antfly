@@ -4264,6 +4264,48 @@ const NativePostingRowDebtPlan = struct {
         }
     };
 
+    // An idle delta already has to stream every byte of a newly created
+    // leaf. Fold it before emission when the entire origin and all chunks
+    // belong to this WAL. Never fetch an old chunk to fill the batch.
+    fn foldCaptured(self: *@This(), generation: *ExperimentalPostingReadGeneration, latest: *const ExperimentalPostingLatestValues, refs: *const DeltaRowReferences, at: u64, scan: *PostingCheckpointScan) !void {
+        const buffer = self.workspace orelse return;
+        if (self.ingest or self.len == 0 or self.len == buffer.len) return;
+        var remaining: u64 = posting_rows.Policy.hard_bytes;
+        for (self.selected()) |item| remaining -|= item.stats.physical_bytes;
+        var cursor: ?*ExperimentalPostingReadGeneration = generation;
+        var checked: usize = 0;
+        while (cursor) |gen| : (cursor = gen.parent) {
+            var changed = gen.row_debts.keyIterator();
+            while (changed.next()) |id| {
+                if (checked == buffer.len or self.len == buffer.len or remaining == 0) return;
+                checked += 1;
+                try scan.visit();
+                const debt = generation.rowDebt(id.*) orelse continue;
+                if (debt.deadline() <= at or debt.stats.physical_bytes > remaining or
+                    debt.stats.identity.incarnation != refs.incarnation or debt.stats.identity.origin < refs.first) continue;
+                const manifest = (latest.get(experimentalPostingValueKey(id.*, .quantized_checkpoint)) orelse continue) orelse continue;
+                if (!posting_rows.isManifest(manifest)) continue;
+                var visitor = CapturedReferences{ .latest = latest, .first = refs.first };
+                try posting_rows.ManifestStats.visitReferences(manifest, &visitor);
+                if (!visitor.complete) continue;
+                const before = self.len;
+                self.consider(debt, std.math.maxInt(u64));
+                if (self.len > before) remaining -= debt.stats.physical_bytes;
+            }
+        }
+    }
+
+    const CapturedReferences = struct {
+        latest: *const ExperimentalPostingLatestValues,
+        first: u64,
+        complete: bool = true,
+
+        pub fn mark(self: *@This(), serial: u64) void {
+            if (serial < self.first or (self.latest.get(experimentalPostingValueKey(serial, .row_chunk)) orelse null) == null)
+                self.complete = false;
+        }
+    };
+
     fn selected(self: *const @This()) []const NativePostingRowDebt {
         const entries: []const NativePostingRowDebt = self.workspace orelse &self.entries;
         return entries[0..self.len];
@@ -14033,7 +14075,10 @@ pub const HBCIndex = struct {
         else
             null;
         defer if (workspace) |buffer| alloc.free(buffer);
-        const row_plan = if (row_repack) |policy| generation.planRows(repack_at_ns, policy.ingest, workspace, if (foreground_manager != null and foreground_manager.?.dense_pack_row_wal) policy.wal_bytes else 0) else NativePostingRowDebtPlan{};
+        var row_plan = if (row_repack) |policy| generation.planRows(repack_at_ns, policy.ingest, workspace, if (foreground_manager != null and foreground_manager.?.dense_pack_row_wal) policy.wal_bytes else 0) else NativePostingRowDebtPlan{};
+        if (workspace != null and foreground_manager.?.dense_pack_row_wal) {
+            if (refs) |*plan| try row_plan.foldCaptured(generation, &latest, plan, repack_at_ns, &scan);
+        }
         // Bounded, oldest-first per-leaf work; no broad scan of every segment
         // and no global age that makes an unrelated new leaf immediately due.
         for (row_plan.selected()) |debt| {
@@ -36186,6 +36231,21 @@ test "native posting row debt is revision scoped oldest first and bounded" {
     young_pair.finish(&small);
     try std.testing.expectEqual(11, small.len);
 
+    var captured = ExperimentalPostingLatestValues.empty;
+    defer captured.deinit(std.testing.allocator);
+    try captured.put(std.testing.allocator, experimentalPostingValueKey(7, .row_chunk), "origin");
+    try captured.put(std.testing.allocator, experimentalPostingValueKey(8, .row_chunk), "chunk");
+    try captured.put(std.testing.allocator, experimentalPostingValueKey(9, .row_chunk), null);
+    var visitor = NativePostingRowDebtPlan.CapturedReferences{ .latest = &captured, .first = 7 };
+    visitor.mark(7);
+    visitor.mark(8);
+    try std.testing.expect(visitor.complete);
+    for ([_]u64{ 6, 9, 10 }) |serial| {
+        visitor.complete = true;
+        visitor.mark(serial);
+        visitor.mark(8);
+        try std.testing.expect(!visitor.complete);
+    }
     var tiny = NativePostingRowDebtPlan{ .workspace = &small_buffer };
     young_pair.finishWithWal(&tiny, 1024 * 1024);
     try std.testing.expectEqual(0, tiny.len);
