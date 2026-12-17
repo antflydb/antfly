@@ -5396,6 +5396,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{ "segmented HBC compares checkpoint layouts", "checkpoint patch window", "independent maintenance compares full delta", "posting capacity rejection preserves exact", "posting WAL capacity recovery checkpoints", "posting WAL pre-write descriptor pressure", "independent maintenance lifecycle gate", "native posting row debt is revision scoped", "native posting row capture packs", "native posting row integration survives", "hbc local cache", "hbc cache reports", "hbc cache shrinks", "hbc resource manager reattachment", "spooled bulk local cache clocks" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
+    @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, checkpoint_layout_tests, "install-checkpoint-layout-bench", "Install the checkpoint layout and lifecycle fixture for isolated device tests", "checkpoint-layout-bench");
     b.step("antfly-checkpoint-layout-test", "Compare full, delta and native row checkpoints at equal boundaries")
         .dependOn(&addFilteredTestRunArtifact(b, checkpoint_layout_tests).step);
     const cold_split_tests = b.addTest(.{

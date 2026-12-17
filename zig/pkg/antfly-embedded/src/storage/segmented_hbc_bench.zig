@@ -319,6 +319,39 @@ pub fn run() !void {
 
 // Keep samples in dispatch order until the builder publishes its timestamps.
 // Only the intersection with actual worker execution counts as overlap.
+// The fixture is the only publisher. A worker may finish while ingestion
+// or the pre-drain ranking probes are in progress, before drain sees it.
+pub const BuildPeriods = struct {
+    spans: [64][2]u64 = undefined,
+    n: usize = 0,
+    overflow: bool = false,
+
+    pub fn record(self: *@This(), start: u64, end: u64) void {
+        if (self.n == self.spans.len) {
+            self.overflow = true;
+            return;
+        }
+        self.spans[self.n] = .{ start, end };
+        self.n += 1;
+    }
+
+    pub fn collect(self: *const @This(), samples: []const ServingProbe.Sample, pooled: *ServingProbe.Summary) !void {
+        if (self.overflow) return error.IncompletePhaseSampling;
+        for (samples) |sample| {
+            var overlap: u64 = 0;
+            var cursor = sample.start;
+            for (self.spans[0..self.n]) |span| {
+                overlap += @min(sample.end, span[1]) -| @max(cursor, span[0]);
+                cursor = @max(cursor, span[1]);
+            }
+            if (overlap == 0) continue;
+            if (pooled.remaining().len == 0) return error.IncompletePhaseSampling;
+            pooled.add(sample);
+            pooled.overlap_ns += overlap;
+        }
+    }
+};
+
 pub const ServingProbe = struct {
     data: *const Data,
     expected: []const Top,
@@ -426,10 +459,14 @@ pub const ServingProbe = struct {
         }
     };
 
-    fn wave(self: *@This(), idx: *hbc.HBCIndex, arm: []const u8, phase: []const u8, repeats: usize) !void {
+    fn wave(self: *@This(), idx: *hbc.HBCIndex, arm: []const u8, phase: []const u8, repeats: usize, out: ?[]Sample) !void {
         self.cursor = 0;
         var stats = Summary{};
-        for (0..self.expected.len * repeats) |_| stats.add(try self.run(idx));
+        for (0..self.expected.len * repeats) |i| {
+            const sample = try self.run(idx);
+            stats.add(sample);
+            if (out) |buffer| buffer[i] = sample;
+        }
         stats.report(arm, phase);
         // report() sorts the complete observed sample.
         self.last_p95_ns = if (stats.n >= 20) stats.times[(stats.n * 95 - 1) / 100] else null;
@@ -503,6 +540,13 @@ pub fn checkLifecycleGate() !void {
     try std.testing.expect(!steadyPass(100, 0));
     var stats = ServingProbe.Summary{};
     const sample: ServingProbe.Sample = .{ .start = 10, .end = 20, .lookup = 0, .score = 0, .rerank = 0, .scans = 0, .metadata = 0, .candidates = 0, .vector_load = 0 };
+    var periods = BuildPeriods{};
+    periods.record(0, 13);
+    periods.record(16, 18);
+    var multi = ServingProbe.Summary{};
+    try periods.collect(&.{sample}, &multi);
+    try std.testing.expectEqual(1, multi.n);
+    try std.testing.expectEqual(5, multi.overlap_ns);
     stats.intersect(sample, 0, 10);
     stats.intersect(sample, 20, 30);
     stats.intersect(sample, 15, 25);
@@ -647,6 +691,12 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         slot.dir = try Directory.init("checkpoint-layout");
         slot.resources = @import("resource_manager.zig").ResourceManager.init(.{});
         const resources = &slot.resources;
+        // Isolate process-wide experimental options from the PR control,
+        // including the second defaults arm in calibration runs.
+        if (lifecycle and !row_arm) {
+            resources.dense_patch_window = false;
+            resources.dense_scan_edges = false;
+        }
         resources.dense_batch_row_repack = row_arm and resources.dense_batch_row_repack;
         resources.dense_defer_age_repack = row_arm and resources.dense_defer_age_repack;
         resources.dense_batch_scalar_metadata = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_BATCH_SCALAR_METADATA");
@@ -681,6 +731,8 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                     ingest = .{ .extended = times };
                     apply_ns = 0;
                 }
+                var periods = BuildPeriods{};
+                defer idx.lifecycle_test.periods = null;
                 var probe = ServingProbe{ .data = &data, .expected = reference[last][0..count], .pin_request = pin_request };
                 for ((if (window == 0) @as(usize, 0) else window * 4 + 1)..last + 1) |round| {
                     if (row_arm and round == @as(usize, if (native_base) 0 else 1)) {
@@ -692,7 +744,10 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                         resources.dense_trim_row_wal = platform.env.getenvBool("ANTFLY_EXPERIMENT_TRIM_ROW_WAL");
                     }
                     const concurrent = lifecycle and round > 0;
-                    if (concurrent) idx.manual_checkpoint_test = false;
+                    if (concurrent) {
+                        idx.manual_checkpoint_test = false;
+                        idx.lifecycle_test.periods = &periods;
+                    }
                     var reader: IngestReader = undefined;
                     var task: ?std.Io.Future(anyerror!void) = null;
                     if (concurrent) {
@@ -731,6 +786,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                         const outcome = pending.await(runtime.io());
                         task = null;
                         try outcome;
+                        try Driver.collect(idx, reader.samples[0..reader.n], &pooled);
                         const previous = ingest.n;
                         for (reader.samples[0..reader.n]) |sample| try ingest.recordOverlap(sample, start, end_apply);
                         if (ingest.n == previous) return error.NoIngestionOverlap;
@@ -763,8 +819,10 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                             try Driver.endSuffix(idx, label, step * 4, apply_ns);
                         }
                         const before_probes = try IoStart.capture();
-                        try probe.wave(idx, label, "published_first", 1);
-                        try probe.wave(idx, label, "published_warm", 4);
+                        try probe.wave(idx, label, "published_first", 1, if (lifecycle) samples else null);
+                        if (lifecycle) try Driver.collect(idx, samples[0 .. count * 1], &pooled);
+                        try probe.wave(idx, label, "published_warm", 4, if (lifecycle) samples else null);
+                        if (lifecycle) try Driver.collect(idx, samples[0 .. count * 4], &pooled);
                         try reportIo(label, "published", before_probes);
                         continue;
                     }
@@ -774,12 +832,13 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                     }
                 }
                 if (measure_idle and (row_arm or lifecycle)) {
+                    idx.lifecycle_test.periods = null;
                     const before_drain = try IoStart.capture();
                     try Driver.drain(idx, boundary, &probe, label, if (lifecycle) &pooled else null);
                     try reportIo(label, "drain", before_drain);
                     const before_search = try IoStart.capture();
-                    try probe.wave(idx, label, "drained_first", 1);
-                    try probe.wave(idx, label, "drained_warm", 8);
+                    try probe.wave(idx, label, "drained_first", 1, null);
+                    try probe.wave(idx, label, "drained_warm", 8, null);
                     try reportIo(label, "steady", before_search);
                     if (lifecycle) {
                         steady[arm] = probe.last_p95_ns orelse return error.InsufficientSteadySamples;
