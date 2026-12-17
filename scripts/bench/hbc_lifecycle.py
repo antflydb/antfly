@@ -173,6 +173,9 @@ def summarize(log):
     # Turn records precede the owning idle summary, even in reverse order.
     # Check totals so partial traces cannot establish full-rewrite coverage.
     drains = {"defaults": [], "rows": []}
+    reader_costs = {arm: [] for arm in drains}
+    counters = ("captured_costs", "resolved_costs", "reader_scan_ns")
+    traced = any(k == "idle_turn" and any(f in r for f in counters) for k, r in records)
     pending = []
     owner = None
     if any(k == "idle_turn" for k, _ in records):
@@ -184,6 +187,25 @@ def summarize(log):
                     and int(row["written"]) > 0,
                     "invalid checkpoint turn",
                 )
+                if traced:
+                    require(
+                        all(row.get(k, "").isdecimal() for k in counters[:2])
+                        and (
+                            row.get("reader_scan_ns") == "null"
+                            or row.get("reader_scan_ns", "").isdecimal()
+                        ),
+                        "incomplete reader cost counters",
+                    )
+                    reader_costs[owner].append(
+                        {
+                            "window": len(drains[owner]) + 1,
+                            "kind": row["kind"],
+                            **{
+                                k: int(row[k]) if row[k] != "null" else None
+                                for k in counters
+                            },
+                        }
+                    )
                 pending.append(row)
             elif kind == "idle":
                 require(owner == row["arm"], "wrong drain owner")
@@ -394,6 +416,7 @@ def summarize(log):
             "debt_leaves": [int(r["debt_leaves"]) for r in loaded],
             "chunks": [int(r["chunks"]) for r in loaded],
             "turn_kinds": drains[arm],
+            "reader_costs": reader_costs[arm] if traced else None,
             "full_windows": [
                 i for i, kinds in enumerate(drains[arm], start=1) if "full" in kinds
             ],
@@ -452,6 +475,14 @@ def summarize(log):
             for k, r in records
             if k == "hints" and r["arm"] == arm and r["phase"] == "drained"
         ]
+        if any("direct_node_bytes" in r for r in hints):
+            require(
+                len(hints) == n
+                and all(r.get("direct_node_bytes", "").isdecimal() for r in hints)
+                and total(hints, "direct_node_bytes") <= wal // 16,
+                "invalid direct node coverage",
+            )
+            result[arm]["direct_node_bytes"] = total(hints, "direct_node_bytes")
         if hints and any("compact_hint_bytes" in r for r in hints):
             require(
                 len(hints) == n

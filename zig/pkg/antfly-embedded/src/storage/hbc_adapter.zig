@@ -3550,6 +3550,18 @@ const ExperimentalPostingReadState = struct {
             if (experimentalPostingKindAffectsLeafScan(kind))
                 try changed.put(self.alloc, experimentalPostingValueKeyId(key.*), {});
         }
+        // Only a single new delta over the identical physical prefix can
+        // borrow logical scan costs. No reuse on WAL replay, suffix folds,
+        // reopen or a changed quantizer. The new reader still validates
+        // its own directories, manifests and row membership on access.
+        const capture = if (prefix) |previous| capture: {
+            const worker = self.staging_build.?;
+            if (previous.segments.len + 1 != self.segments.len or
+                worker.metadata.dims != dims or scanQuantizationBits(worker.metadata) != bits or
+                worker.resource_manager == null or !worker.resource_manager.?.dense_posting_row_deltas)
+                break :capture null;
+            break :capture worker;
+        } else null;
         var ids = changed.keyIterator();
         while (ids.next()) |posting_id| {
             try self.checkStage();
@@ -3600,6 +3612,15 @@ const ExperimentalPostingReadState = struct {
                         if (previous.leaf_scan_bytes.get(posting_id.*)) |cached| break :cost cached;
                     }
                 }
+                if (capture) |worker| {
+                    if (self.latest_leaf_delta.get(posting_id.*) == self.segments.len - 1) {
+                        if (worker.source_generation.capturedLeafScan(posting_id.*)) |cached| {
+                            worker.reader_captured_costs += 1;
+                            break :cost cached;
+                        }
+                    }
+                }
+                if (self.staging_build) |worker| worker.reader_resolved_costs += 1;
                 break :cost try resolvedExperimentalPostingLeafScan(self, posting_id.*, dims, bits);
             };
             try self.leaf_scan_bytes.put(self.alloc, posting_id.*, cost);
@@ -5168,6 +5189,21 @@ const ExperimentalPostingReadGeneration = struct {
         return result;
     }
 
+    // The overlay that last changed any scan input owns the logical cost.
+    // Never walk past a missing summary (including a tombstone). A root's
+    // physical scan planes may have different costs from the delta layout.
+    fn capturedLeafScan(self: *const ExperimentalPostingReadGeneration, id: u64) ?ExperimentalPostingLeafScan {
+        var cursor: ?*const ExperimentalPostingReadGeneration = self;
+        while (cursor) |gen| : (cursor = gen.parent) {
+            if (gen.root != null) return null;
+            inline for (.{ vectorindex_posting_wal.RecordKind.base, .posting_state, .quantized_checkpoint }) |kind| {
+                if (gen.values.contains(experimentalPostingValueKey(id, kind)))
+                    return gen.leaf_scan_bytes.get(id);
+            }
+        }
+        return null;
+    }
+
     fn overlayValue(self: *const ExperimentalPostingReadGeneration, key: u128) ?*const ?*ExperimentalPostingValueBlob {
         var current: ?*const ExperimentalPostingReadGeneration = self;
         while (current) |generation| : (current = generation.parent) {
@@ -6351,6 +6387,8 @@ const ExperimentalPostingCheckpointBuild = struct {
     reader_scan_ns: ?u64 = null,
     reader_debt_ns: ?u64 = null,
     reader_pause_ns: ?u64 = null,
+    reader_captured_costs: usize = 0,
+    reader_resolved_costs: usize = 0,
     delta_open_ns: u64 = 0,
     delta_append_ns: u64 = 0,
     delta_finish_ns: u64 = 0,
@@ -6387,7 +6425,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.completed_ns = nowNs();
             const cpu_end = platform.time.threadCpuNs();
             const cpu_ns: ?u64 = if (cpu_start != null and cpu_end != null and cpu_end.? >= cpu_start.?) cpu_end.? - cpu_start.? else null;
-            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{} reader_open_ns={?} reader_blocks_ns={?} reader_scan_ns={?} reader_debt_ns={?} reader_pause_ns={?}", .{
+            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{} reader_open_ns={?} reader_blocks_ns={?} reader_scan_ns={?} reader_debt_ns={?} reader_pause_ns={?} reader_captured_costs={} reader_resolved_costs={}", .{
                 self.segment_generation,      self.covered_source_sequence,                @tagName(self.kind),
                 started_ns -| self.queued_ns, admitted_ns -| started_ns,                   self.completed_ns -| admitted_ns,
                 cpu_ns,                       self.readers_stage_ns,                       self.build_error == null,
@@ -6395,6 +6433,7 @@ const ExperimentalPostingCheckpointBuild = struct {
                 self.delta_append_ns,         self.delta_finish_ns,                        self.queued_ns,
                 self.attempt,                 self.reader_open_ns,                         self.reader_blocks_ns,
                 self.reader_scan_ns,          self.reader_debt_ns,                         self.reader_pause_ns,
+                self.reader_captured_costs,   self.reader_resolved_costs,
             });
             self.completed.store(true, .release);
             if (self.resource_manager) |manager| manager.dense_checkpoint_ready.notify();
@@ -32024,6 +32063,30 @@ test "independent maintenance rebases admitted WAL leaves without rereading a co
     try std.testing.expectEqual(@as(?u64, 16), try fallback.leafScanBytes(11, false));
 }
 
+test "native posting row integration survives a newer shadow without admission metadata" {
+    const alloc = std.testing.allocator;
+    const bytes = try buildTestExperimentalPostingSegment(alloc, 41, .base, 1, "base");
+    defer alloc.free(bytes);
+    const state = try createTestExperimentalPostingReadState(alloc, &.{bytes});
+    const root = try ExperimentalPostingReadGeneration.createRoot(alloc, state);
+    defer root.release();
+    const prior = try ExperimentalPostingReadGeneration.createOverlay(alloc, root, 2, 0, 0);
+    defer prior.release();
+    const cost = ExperimentalPostingLeafScan{ .vector_count = 7, .bytes = .{ .filtered = 28, .unfiltered = 28 } };
+    try prior.values.put(alloc, experimentalPostingValueKey(41, .posting_state), null);
+    try prior.recordChangedLeafAdmission(41, cost);
+    inline for (.{ vectorindex_posting_wal.RecordKind.base, .posting_state, .quantized_checkpoint }) |kind| {
+        const next = try ExperimentalPostingReadGeneration.createOverlay(alloc, prior, 2, 0, 0);
+        defer next.release();
+        try std.testing.expectEqualDeep(cost, next.capturedLeafScan(41).?);
+        try next.values.put(alloc, experimentalPostingValueKey(41, kind), null);
+        try std.testing.expect(next.capturedLeafScan(41) == null);
+        try next.recordChangedLeafAdmission(41, .{});
+        try std.testing.expectEqual(0, next.capturedLeafScan(41).?.vector_count);
+        try std.testing.expectEqualDeep(cost, prior.capturedLeafScan(41).?);
+    }
+}
+
 test "independent maintenance broad checkpoint selection never sums repeated overlay keys" {
     const alloc = std.testing.allocator;
     const bytes = try buildTestExperimentalPostingSegment(alloc, 41, .base, 1, "base");
@@ -37106,6 +37169,7 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
             if (kind == .delta) {
                 const build = idx.experimental_posting_checkpoint_build.?;
                 const staged = build.staged_readers.?.root.?;
+                try std.testing.expect(build.reader_captured_costs > 0);
                 try expectSameDeltaScansAsReopen(staged, idx.metadata);
                 const incremental = staged.scan_admission;
                 var costs = staged.leaf_scan_bytes;
@@ -42437,7 +42501,10 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                         result.deferred_append_repack))) return error.WrongCheckpointBoundary;
                 const kind = build.kind;
                 const warmed = build.heated_test;
-                // Publication retires the build. Retain only the timestamps.
+                // Publication retires the build. Copy only scalar diagnostics.
+                const captured_costs = build.reader_captured_costs;
+                const resolved_costs = build.reader_resolved_costs;
+                const reader_scan_ns = build.reader_scan_ns;
                 const admitted = build.admitted_test_ns;
                 const completed = build.completed_ns;
                 const publishing = nowNs();
@@ -42461,7 +42528,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 if (lifecycle) turn.report(arm, "worker_turn");
                 written += result.segment_len;
                 turns += 1;
-                std.debug.print("checkpoint_idle_turn kind={s} planned={} written={} warmed={}\n", .{ @tagName(kind), pending, result.segment_len, warmed });
+                std.debug.print("checkpoint_idle_turn kind={s} planned={} written={} warmed={} captured_costs={} resolved_costs={} reader_scan_ns={?}\n", .{ @tagName(kind), pending, result.segment_len, warmed, captured_costs, resolved_costs, reader_scan_ns });
             }
             const frontier = idx.postingFrontier() orelse return error.NoFrontier;
             if (frontier.durable < through or frontier.applied != through or frontier.searchable != through or frontier.consolidated != through)

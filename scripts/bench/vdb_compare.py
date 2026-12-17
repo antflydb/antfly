@@ -413,6 +413,7 @@ def checkpoint_work(path):
     stages = {}
     work = {}
     counted = {
+        "worker": ("reader_captured_costs", "reader_resolved_costs"),
         "staging": ("deferred_patches",),
         "completion blockers": (
             "lock_deferrals",
@@ -519,6 +520,18 @@ def checkpoint_work(path):
                     attempts.setdefault(key, {}).setdefault(name, []).append(fields)
             if name == "start":
                 continue
+            if name == "published" and fields.get("direct_node_bytes", "0") != "0":
+                direct = fields["direct_node_bytes"]
+                wal = fields.get("wal_prefix_bytes", "")
+                if not (
+                    fields.get("kind") == "delta"
+                    and direct.isdecimal()
+                    and wal.isdecimal()
+                    and 0 < int(direct) <= min(64 * 1024 * 1024, int(wal) // 16)
+                ):
+                    counts["invalid_node_budget"] = (
+                        counts.get("invalid_node_budget", 0) + 1
+                    )
             if name == "worker":
                 name_key = ".".join(
                     (
@@ -1335,9 +1348,38 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     "events", {}
                 ).get("omitted_row_payload_bytes"):
                     report["review"].append("no_wal_rows_pruned")
-            elif arm == "patch_window":
+            elif arm in ("patch_window", "node_budget"):
                 work = counters.get("work", {})
-                triggered = grouped_reads(work)
+                if arm == "node_budget":
+                    triggered = work.get("published.delta.direct_node_bytes", {}).get(
+                        "total", 0
+                    )
+                    if counters.get("events", {}).get("invalid_node_budget"):
+                        report["review"].append("invalid_node_budget")
+                    for field in (
+                        "guest_write_bytes_per_row",
+                        "write_bytes_per_row_through_validation",
+                    ):
+                        if not 0 < m.get(field, 0) < control.get(field, 0) * 1.05:
+                            report["review"].append("write_amplification_" + field)
+                    stage = "patch costs.node_lookup"
+                    candidate_ms = (
+                        counters.get("stages_ms", {}).get(stage, {}).get("total")
+                    )
+                    control_ms = (
+                        control.get("checkpoint_work", {})
+                        .get("stages_ms", {})
+                        .get(stage, {})
+                        .get("total")
+                    )
+                    if (
+                        candidate_ms is None
+                        or not control_ms
+                        or candidate_ms >= control_ms
+                    ):
+                        report["review"].append("no_node_lookup_saving")
+                else:
+                    triggered = grouped_reads(work)
                 if (
                     not control.get("checkpoint_work", {})
                     .get("events", {})

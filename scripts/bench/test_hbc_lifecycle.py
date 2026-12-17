@@ -217,6 +217,14 @@ class Lifecycle(unittest.TestCase):
         result = summarize(headers + receipt())
         self.assertTrue(result["sustained_drain"])
         self.assertEqual(4096, result["rows"]["directory_hint_bytes"])
+        direct = headers.replace(
+            "edge_hint_bytes=8192", "edge_hint_bytes=8192 direct_node_bytes=7"
+        )
+        self.assertEqual(summarize(direct + receipt())["rows"]["direct_node_bytes"], 7)
+        with self.assertRaisesRegex(ValueError, "invalid direct node coverage"):
+            summarize(
+                direct.replace("direct_node_bytes=7", "direct_node_bytes=8") + receipt()
+            )
         for old, new in [
             ("directory_hint_bytes=4096", "directory_hint_bytes=8192"),
             ("arm=rows sustained=1", "arm=rows sustained=0"),
@@ -244,6 +252,28 @@ class Lifecycle(unittest.TestCase):
         report = summarize(log)
         self.assertEqual(report["rows"]["full_windows"], [1])
         self.assertEqual(report["defaults"]["turn_kinds"], [["full", "delta"]])
+        self.assertIsNone(report["rows"]["reader_costs"])
+        traced = log.replace(
+            "kind=full",
+            "kind=full captured_costs=0 resolved_costs=10 reader_scan_ns=null",
+        ).replace(
+            "kind=delta",
+            "kind=delta captured_costs=4 resolved_costs=2 reader_scan_ns=500",
+        )
+        turns = summarize(traced)["rows"]["reader_costs"]
+        self.assertIsNone(turns[0]["reader_scan_ns"])
+        self.assertEqual(
+            turns[1],
+            {
+                "window": 1,
+                "kind": "delta",
+                "captured_costs": 4,
+                "resolved_costs": 2,
+                "reader_scan_ns": 500,
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "incomplete reader cost counters"):
+            summarize(traced.replace("captured_costs=4", "", 1))
         with self.assertRaisesRegex(ValueError, "wrong drain owner"):
             summarize(log.replace("arm=defaults work_ns", "arm=rows work_ns", 1))
         with self.assertRaisesRegex(ValueError, "invalid checkpoint turn"):

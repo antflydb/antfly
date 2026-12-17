@@ -519,6 +519,7 @@ POLICY_FLAGS = {
     "headroom": ("REPLAY_HEADROOM",),
     "broad": ("BROAD_POSTING_REWRITE",),
     "patch_window": ("PATCH_WINDOW",),
+    "node_budget": ("NODE_PATCH_BUDGET",),
     "rows": ROW_STORAGE,
     "row_wal": (*ROW_STORAGE, "TRIM_ROW_WAL"),
     "row_repack": (*ROW_STORAGE, "TRIM_ROW_WAL", "INGEST_ROW_REPACK"),
