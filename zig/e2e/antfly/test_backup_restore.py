@@ -1019,6 +1019,7 @@ def _batch_cluster_docs_when_writable(
     deletes: tuple[str, ...] = (),
     timeout_s=30.0,
     sync_level="write",
+    idempotency_key: str | None = None,
     offline_data: tuple[int, ...] = (),
     offline_metadata: int | None = None,
 ) -> dict | None:
@@ -1054,6 +1055,9 @@ def _batch_cluster_docs_when_writable(
         try:
             last_response = session.post(
                 f"{api_url}/tables/{table_name}/batch",
+                headers={"Idempotency-Key": idempotency_key}
+                if idempotency_key
+                else None,
                 json=mutation,
                 timeout=max(0.001, deadline - time.monotonic()),
             )
@@ -1089,6 +1093,8 @@ def _batch_cluster_docs_when_writable(
                 and payload.get("retryable") is False
             ):
                 return "outcome_unknown"
+        if idempotency_key:
+            assert last_response.status_code == 201, last_response.text
         return _check_response(last_response)
 
     try:
@@ -2933,6 +2939,34 @@ def test_setup_batch_retries_explicit_precommit_rejection(
     assert health_checks == (
         [{"offline_data": offline_data}] * 2 if offline_data else [{}] * 2
     )
+
+
+def test_setup_batch_preserves_identity_after_split_conflict():
+    from types import SimpleNamespace
+
+    responses = iter(
+        ((409, b"batch transaction conflicted"), (201, b'{"status":"committed"}'))
+    )
+    calls = []
+
+    def post(url, *, headers, json, timeout):
+        calls.append((url, headers, json))
+        response = requests.Response()
+        response.status_code, response._content = next(responses)
+        return response
+
+    result = _batch_cluster_docs_when_writable(
+        SimpleNamespace(
+            assert_processes_alive=lambda: None, data_api_urls=["http://fixture"]
+        ),
+        SimpleNamespace(post=post),
+        "rows",
+        inserts={"a": {"value": 1}},
+        idempotency_key="7:before-serial-drain",
+    )
+    assert result == {"status": "committed"}
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert calls[0][1] == {"Idempotency-Key": "7:before-serial-drain"}
 
 
 @pytest.mark.parametrize(
@@ -4786,12 +4820,18 @@ def _exercise_quepaxa_drain_and_cold_recovery(
         )
         assert group in groups
         headers = {"Idempotency-Key": f"{group}:before-serial-drain"}
-        original = {"inserts": {key: {"title": "original"}}, "sync_level": "write"}
-        endpoint = f"{cluster.data_api_urls[0]}/tables/{table}/batch"
-        admitted = requests.post(endpoint, json=original, headers=headers, timeout=30)
-        assert admitted.status_code == 201, admitted.text
-        receipt = admitted.json()
-        assert receipt["status"] == "committed", receipt
+        original = {"sync_level": "write", "inserts": {key: {"title": "original"}}}
+        # Split activation can explicitly abort a conflicting attempt.
+        # Use the shared admission rules and keep the same request identity.
+        with requests.Session() as session:
+            receipt = _batch_cluster_docs_when_writable(
+                cluster,
+                session,
+                table,
+                inserts=original["inserts"],
+                idempotency_key=headers["Idempotency-Key"],
+            )
+        assert receipt is not None and receipt["status"] == "committed", receipt
         later = {key: {"title": "later update"}}
         with requests.Session() as session:
             _batch_cluster_docs_when_writable(cluster, session, table, inserts=later)
