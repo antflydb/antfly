@@ -308,6 +308,21 @@ pub const StagedCheckpointSegment = struct {
     admission_checksum: u32,
 };
 
+// Reader staging immediately consumes a small, freshly published segment.
+// Keep this below the smallest native writeback window (16 MiB) so a
+// qualifying stream has no earlier drains. Pages remain freely reclaimable.
+fn keepSmallPostingOutput(bytes: u64, enabled: bool) bool {
+    return enabled and bytes != 0 and bytes <= 8 * 1024 * 1024;
+}
+
+test "posting output cache advice is opt-in and bounded by completed size" {
+    const cap = 8 * 1024 * 1024;
+    try std.testing.expect(!keepSmallPostingOutput(1, false));
+    try std.testing.expect(!keepSmallPostingOutput(0, true));
+    try std.testing.expect(keepSmallPostingOutput(cap, true));
+    try std.testing.expect(!keepSmallPostingOutput(cap + 1, true));
+}
+
 /// Crash-safe file-backed checkpoint construction. The temporary sibling is
 /// invisible until `finish`, and the finished generation remains an orphan
 /// until CURRENT is published. `deinit` aborts any unfinished write.
@@ -329,6 +344,10 @@ pub const StagedCheckpointWriter = struct {
             try sink.crc32Prefix(sink.len())
         else
             0;
+        // Decide only once the actual encoded size is known. The usual
+        // fsync, rename, parent sync and publication fences still apply.
+        if (builtin.os.tag == .linux and keepSmallPostingOutput(bytes, @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_KEEP_SMALL_POSTINGS")))
+            sink.setCacheIntent(.cached_sequential);
         sink.finish() catch |err| {
             self.output_sink = null;
             return err;
