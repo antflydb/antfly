@@ -14711,8 +14711,10 @@ export interface components {
              * @enum {string}
              */
             level: "unit" | "member";
-            /** @description Producer name; required for member traversal and omitted for unit traversal. */
+            /** @description Producer name. Required for members. For units, select one extraction producer before paging. */
             artifact?: string;
+            /** @description For unit traversal, follow the unique extraction producer of this index alias. Mutually exclusive with artifact. */
+            index_alias?: string;
             /** @description Optional case-sensitive necessary literal for member traversal. The server may omit members only when their published text cannot contain it at the retained cut. Callers verify returned members. Unsupported or unproven plans may return the full traversal. */
             literal_hint?: {
                 index: string;

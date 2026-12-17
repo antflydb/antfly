@@ -1,0 +1,280 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// Keep the serving alias separate from the physical names used to qualify
+// each candidate. An operator can switch the alias back during rollback.
+type corpusPipeline struct{ units, chunks, text, pages string }
+
+var pinnedReader = regexp.MustCompile(`^[^@[:space:]]+@[0-9a-fA-F]{40}$`)
+var originalPipeline = corpusPipeline{corpusUnits, corpusChunks, corpusTextIndex, corpusUnitsIndex}
+
+func selectPipeline(suffix string) (corpusPipeline, error) {
+	if suffix == "" || suffix == "v1" {
+		return originalPipeline, nil
+	}
+	if !regexp.MustCompile(`^[a-z][a-z0-9_]{0,47}$`).MatchString(suffix) {
+		return corpusPipeline{}, fmt.Errorf("invalid pipeline suffix %q", suffix)
+	}
+	return corpusPipeline{"document_units_" + suffix, "document_chunks_" + suffix, corpusTextIndex + "_" + suffix, corpusUnitsIndex + "_" + suffix}, nil
+}
+
+func migrateCmd(args []string) error {
+	f := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	endpoint := f.String("url", DefaultAntflyURL, "Antfly API root")
+	table := f.String("table", "grepstein_corpus", "Existing corpus table")
+	suffix := f.String("pipeline", "", "Required physical pipeline suffix")
+	action := f.String("action", "plan", "plan, stage, start, advance, status, cancel, attach, promote or restore")
+	state := f.String("state", "./grepstein-corpus", "Sealed publication for coverage checks")
+	reader := f.String("reader-config", "", "Primary reader configuration")
+	recovery := f.String("recovery-model", "", "Pinned alternate OCR reader")
+	connection := f.String("source-connection", "", "Source connection")
+	inference := f.String("inference-url", "", "Inference endpoint")
+	secret := f.String("inference-secret", "", "Server secret reference name")
+	limit := f.Int("batch-size", 25, "Records per shard and advance")
+	job := f.Uint64("job", 0, "Existing reprocess job ID")
+	from := f.String("from-key", "", "Exclusive lower bound")
+	to := f.String("to-key", "", "Inclusive upper bound")
+	alias := f.String("alias", "document_search", "Serving index alias")
+	expected := f.String("expected-index", "", "Exact previous target, empty for first creation")
+	key := f.String("idempotency-key", "", "Unique promotion request identifier")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 || *suffix == "" || *table == "" {
+		return fmt.Errorf("provide --pipeline and --table without positional arguments")
+	}
+	p, err := selectPipeline(*suffix)
+	if err != nil {
+		return err
+	}
+	if *action == "plan" {
+		return printCorpusJSON(map[string]string{"table": *table, "units": p.units, "chunks": p.chunks, "text": p.text, "pages": p.pages, "alias": *alias})
+	}
+	if p == originalPipeline && *action != "restore" {
+		return fmt.Errorf("use restore for the original v1 pipeline")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	client := &http.Client{Timeout: 5 * time.Minute}
+	base := strings.TrimRight(*endpoint, "/") + "/tables/" + url.PathEscape(*table)
+	request := func(method, path string, body any) (json.RawMessage, error) {
+		return corpusRequestWithContext(ctx, client, method, base+path, body)
+	}
+	inventory := func() (map[string]pipelineArtifact, error) {
+		raw, e := request("GET", "/artifacts", nil)
+		if e != nil {
+			return nil, e
+		}
+		var catalog struct{ Artifacts []pipelineArtifact }
+		if e = json.Unmarshal(raw, &catalog); e != nil {
+			return nil, e
+		}
+		if catalog.Artifacts == nil {
+			return nil, fmt.Errorf("missing artifact inventory")
+		}
+		byName := make(map[string]pipelineArtifact, len(catalog.Artifacts))
+		for _, a := range catalog.Artifacts {
+			byName[a.Name] = a
+		}
+		return byName, nil
+	}
+	jobs := "/artifacts/" + p.units + "/reprocess-jobs"
+	var result json.RawMessage
+	switch *action {
+	case "stage":
+		if *reader == "" || *recovery == "" {
+			return fmt.Errorf("stage requires --reader-config and --recovery-model")
+		}
+		indexes, e := corpusIndexes("", "", *inference, *reader, false, false, corpusIndexOptions{InferenceSecret: *secret, SourceConnection: *connection, RecoveryModel: *recovery})
+		if e != nil {
+			return e
+		}
+		defs := indexes[corpusTextIndex].(map[string]any)["enrichments"].([]any)
+		units, chunks := defs[0].(map[string]any), defs[1].(map[string]any)
+		delete(units, "name")
+		delete(chunks, "name")
+		chunks["source_artifact_name"] = p.units
+		catalog, e := inventory()
+		if e != nil {
+			return e
+		}
+		for _, name := range []string{p.units, p.chunks} {
+			if _, exists := catalog[name]; exists {
+				return fmt.Errorf("artifact %s already exists, inspect the existing stage before continuing", name)
+			}
+		}
+		if _, e = request("PUT", "/artifacts/"+p.units+"/enrichment", units); e != nil {
+			return e
+		}
+		if _, e = request("PUT", "/artifacts/"+p.chunks+"/enrichment", chunks); e != nil {
+			return fmt.Errorf("registered %s but failed to register %s: %w", p.units, p.chunks, e)
+		}
+		return printCorpusJSON(map[string]string{"units": p.units, "chunks": p.chunks})
+	case "start":
+		if *job != 0 || *limit < 1 || *limit > 1000 || (*to != "" && *from >= *to) {
+			return fmt.Errorf("start requires a new job, ordered key range and batch-size 1..1000")
+		}
+		result, err = request("POST", jobs, map[string]any{"advance": false, "selection": "incomplete", "limit": *limit, "from_key": *from, "to_key": *to})
+	case "advance", "status", "cancel":
+		if *job == 0 {
+			return fmt.Errorf("provide --job")
+		}
+		path := fmt.Sprintf("%s/%d", jobs, *job)
+		if *action == "status" {
+			result, err = request("GET", path, nil)
+		} else {
+			result, err = request("POST", path+"/"+*action, map[string]any{})
+		}
+	case "attach", "promote", "restore":
+		restore := *action == "restore"
+		if restore && p != originalPipeline {
+			return fmt.Errorf("restore is reserved for the original v1 index")
+		}
+		if *action != "attach" && (*key == "" || len(*key) > 256 || !regexp.MustCompile(`^[a-zA-Z0-9_-]+$`).MatchString(*alias)) {
+			return fmt.Errorf("alias change needs --alias and --idempotency-key")
+		}
+		var q extractionQualification
+		if !restore {
+			unlock, e := corpusLock(*state)
+			if e != nil {
+				return e
+			}
+			defer unlock()
+			catalog, e := inventory()
+			if e != nil {
+				return e
+			}
+			if catalog[p.units].Kind != "asset" || catalog[p.chunks].Kind != "chunk" || catalog[p.chunks].Source != p.units {
+				return fmt.Errorf("expected %s to consume %s", p.chunks, p.units)
+			}
+			// A successfully qualified pilot manifest may cover only a subset
+			// of the live table. Fail closed on additional or unobserved rows.
+			raw, e := request("GET", "/indexes/full_text_index_v0", nil)
+			if e != nil {
+				return e
+			}
+			var inventory struct {
+				Status struct {
+					Count int `json:"doc_count"`
+				}
+			}
+			if e = json.Unmarshal(raw, &inventory); e != nil {
+				return e
+			}
+			var receipt struct {
+				Records int `json:"records"`
+			}
+			if e = readCorpusJSON(filepath.Join(*state, "publication.json"), &receipt); e != nil {
+				return e
+			}
+			ready, e := indexComplete(raw)
+			if e != nil {
+				return e
+			}
+			if !ready || inventory.Status.Count != receipt.Records {
+				return fmt.Errorf("expected a complete source index with %d records, observed %d (ready=%t). Use a sealed source-only table for migration", receipt.Records, inventory.Status.Count, ready)
+			}
+
+			q, e = qualifyPipeline(ctx, client, base, *state, 4, p, false)
+			if e != nil {
+				return e
+			}
+			if !q.Complete || q.Records != receipt.Records || q.Profile != "pdf" {
+				return fmt.Errorf("expected a qualified PDF publication")
+			}
+
+		}
+		for _, target := range []struct{ name, artifact string }{{p.pages, p.units}, {p.text, p.chunks}} {
+			if p == originalPipeline && target.name == p.pages {
+				continue
+			}
+			path := "/indexes/" + target.name
+			raw, e := request("GET", path, nil)
+			var httpErr *corpusHTTPError
+			if *action == "attach" && errors.As(e, &httpErr) && httpErr.StatusCode == 404 {
+				_, e = request("POST", path, map[string]any{"type": "full_text", "field": "text", "sources": []any{map[string]string{"artifact": target.artifact}}})
+				if e != nil {
+					return e
+				}
+				continue
+			}
+			if e != nil {
+				return e
+			}
+			var idx struct {
+				Config struct {
+					Type    string
+					Sources []struct{ Artifact string }
+				}
+			}
+			if e = json.Unmarshal(raw, &idx); e != nil {
+				return e
+			}
+			if idx.Config.Type != "full_text" || len(idx.Config.Sources) != 1 || idx.Config.Sources[0].Artifact != target.artifact {
+				return fmt.Errorf("unexpected source for %s", target.name)
+			}
+			if *action == "promote" {
+				ready, e := indexComplete(raw)
+				if e != nil {
+					return e
+				}
+				if !ready {
+					return fmt.Errorf("%s has not reached complete coverage", target.name)
+				}
+			}
+		}
+		if *action == "attach" {
+			return printCorpusJSON(q)
+		}
+		require := "complete"
+		if restore {
+			require = "queryable"
+		}
+		body := map[string]any{"index": p.text, "require": require, "idempotency_key": *key}
+		if *expected != "" {
+			body["expected_index"] = *expected
+		}
+		result, err = request("PUT", "/index-aliases/"+*alias, body)
+	default:
+		return fmt.Errorf("unknown migration action %q", *action)
+	}
+	if err != nil {
+		return err
+	}
+	return printCorpusJSON(result)
+}
+
+type pipelineArtifact struct {
+	Name, Kind string
+	Source     string `json:"source_artifact_name"`
+}

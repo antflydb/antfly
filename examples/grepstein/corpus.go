@@ -463,6 +463,7 @@ func printCorpusJSON(value any) error {
 }
 
 type corpusIndexOptions struct {
+	RecoveryModel     string
 	Embedder          map[string]any
 	InferenceSecret   string
 	SourceConnection  string
@@ -543,6 +544,19 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 			delete(reader, "max_tokens")
 		}
 		ocr = map[string]any{"mode": "auto", "render": map[string]any{"dpi": 150, "resolution": "model_input"}, "reader": reader}
+		if options.RecoveryModel != "" {
+			primary, _ := reader["model"].(string)
+			if profile.Name != "pdf" || reader["provider"] != "antfly" || !pinnedReader.MatchString(primary) || !pinnedReader.MatchString(options.RecoveryModel) {
+				return nil, fmt.Errorf("PDF recovery requires pinned Antfly primary and recovery readers")
+			}
+			ocr["recovery_model"] = options.RecoveryModel
+			ocr["render"] = map[string]any{"dpi": 150, "resolution": "model_input", "max_dimension": 1600, "max_pixels": 2000000}
+			if execution == nil {
+				execution = map[string]any{"max_output_tokens_per_item": 8192}
+			}
+			execution["max_ocr_recovery_regions"] = 4
+			execution["batch_items"] = 1
+		}
 		if profile.Name == "images" {
 			if reader["provider"] != "antfly" {
 				return nil, fmt.Errorf("images requires an Antfly LightOnOCR-3 reader")

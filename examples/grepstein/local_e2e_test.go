@@ -409,7 +409,7 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 		// Verify partial-corpus grep before recovering only incomplete work.
 		testNativeExecutionPolicyRetry(t, ctx, client, tableURL, document, &ocrCalls)
 	} else {
-		query := map[string]any{"fields": []string{"text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "parent": map[string]any{"level": "source", "id": "evidence"}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position"}}, "limit": 2}
+		query := map[string]any{"fields": []string{"text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": corpusUnits, "parent": map[string]any{"level": "source", "id": "evidence"}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position"}}, "limit": 2}
 		data, err := corpusRequestWithContext(ctx, client, "POST", tableURL+"/query", query)
 		if err != nil {
 			t.Fatal(err)

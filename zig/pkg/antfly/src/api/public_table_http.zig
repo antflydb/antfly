@@ -400,6 +400,7 @@ pub const TableApi = struct {
     pub const ExecuteIndexMaintenanceError = error{ Canceled, DeadlineExceeded, NotLeader, Conflict, Backpressured, InvalidIndexMaintenance, NotFound, MethodNotAllowed, Unavailable, InternalFailure };
 
     pub const ExecutePutArtifactEnrichmentError = error{
+        DependencyConflict,
         Canceled,
         DeadlineExceeded,
         NotLeader,
@@ -2834,6 +2835,12 @@ pub fn handlePutArtifactEnrichment(
         error.Canceled, error.DeadlineExceeded => return err,
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "not found") },
+        error.DependencyConflict => return .{ .status = 409, .body = try std.json.Stringify.valueAlloc(alloc, .{
+            .@"error" = "artifact_producer_in_use",
+            .artifact = artifact_name,
+            .message = "A physical index depends on this producer. Create a separate producer and replacement index, or change execution settings only.",
+            .retryable = false,
+        }, .{}), .json = true },
         error.Conflict => return .{ .status = 409, .body = try alloc.dupe(u8, "table mutation conflict; retry request") },
         error.MethodNotAllowed => return .{ .status = 405, .body = try alloc.dupe(u8, "method not allowed") },
         error.ResourceLimitExceeded, error.MemoryBudgetExceeded => return embeddingValidationFailureResponse(alloc, err),

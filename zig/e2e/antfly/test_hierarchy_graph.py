@@ -206,6 +206,7 @@ def test_hierarchy_graph_and_cypher_read_units_in_order(storage_engine, num_shar
                 {
                     "query": "MATCH (d:Doc)-[c:CONTAINS]->(u:Unit) "
                     f"WHERE antfly.documentKey(d) = '{source}' "
+                    "AND c.artifact = 'document_units_v1' "
                     "RETURN u.provenance.page_number, c.revision ORDER BY c.position"
                 },
             )
