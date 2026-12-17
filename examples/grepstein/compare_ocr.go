@@ -18,8 +18,11 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"path"
 	"regexp"
 	"slices"
+	"strings"
 )
 
 type ocrSnapshot struct {
@@ -56,6 +59,10 @@ var pdfDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var pipelineUnitsName = regexp.MustCompile(`^document_units_[a-z][a-z0-9_]{0,47}$`)
 
 func (s ocrSnapshot) inventory() (ocrInventory, error) {
+	return s.readInventory(false)
+}
+
+func (s ocrSnapshot) readInventory(historical bool) (ocrInventory, error) {
 	var m ocrInventory
 	if err := s.Refresh.check(s.ID, s.Generation); err != nil {
 		return m, err
@@ -69,7 +76,7 @@ func (s ocrSnapshot) inventory() (ocrInventory, error) {
 	if (m.Name != "" && m.Name != s.Name) || (m.URL != "" && m.URL != s.URL) || m.ID != s.ID || m.Generation != s.Generation || m.Fingerprint != s.Fingerprint || m.Count != s.Count || m.Route != "pdf" {
 		return m, fmt.Errorf("manifest does not match the PDF artifact")
 	}
-	if m.Truncated || m.Failed == nil || *m.Failed != len(m.Pages) || m.Attempted == nil || *m.Attempted < *m.Failed || *m.Attempted > s.Count || m.Incomplete == nil || *m.Incomplete < *m.Failed || *m.Incomplete > s.Count {
+	if m.Truncated || m.Failed == nil || *m.Failed != len(m.Pages) || m.Attempted == nil || *m.Attempted < *m.Failed || *m.Attempted > s.Count || (m.Incomplete == nil && !historical) || (m.Incomplete != nil && (*m.Incomplete < *m.Failed || *m.Incomplete > s.Count)) {
 		return m, fmt.Errorf("incomplete or invalid OCR page inventory")
 	}
 	slices.Sort(m.Pages)
@@ -81,19 +88,39 @@ func (s ocrSnapshot) inventory() (ocrInventory, error) {
 	return m, nil
 }
 
+// Historical evidence describes visible failures only. Never use this
+// relaxation for qualification or to verify the result of a retry.
+func (s ocrSnapshot) baseline() (ocrInventory, error) {
+	if s.Refresh != nil && s.Refresh.Status == "unverified" && s.Refresh.Requested > 0 && s.Generation >= s.Refresh.Requested {
+		s.Refresh = nil
+	}
+	return s.readInventory(true)
+}
+
+func (s ocrSnapshot) pinnedPDFDigest() string {
+	u, err := url.Parse(s.URL)
+	if err != nil || !validProcessingLocator(u) || u.RawPath != "" || path.Ext(u.Path) != ".pdf" {
+		return ""
+	}
+	return strings.TrimSuffix(path.Base(u.Path), ".pdf")
+}
+
 type ocrComparison struct {
-	AttemptedBefore    int   `json:"attempted_before"`
-	AttemptedAfter     int   `json:"attempted_after"`
-	FingerprintChanged bool  `json:"fingerprint_changed"`
-	NoLongerFailed     []int `json:"no_longer_failed"`
-	StillFailed        []int `json:"still_failed"`
-	NewlyFailed        []int `json:"newly_failed"`
-	Incomplete         int   `json:"incomplete_units"`
+	BaselineUnverified        bool  `json:"baseline_refresh_unverified,omitempty"`
+	BaselineCoverageUnknown   bool  `json:"baseline_incomplete_count_unknown,omitempty"`
+	BaselineDigestFromLocator bool  `json:"baseline_digest_from_locator,omitempty"`
+	AttemptedBefore           int   `json:"attempted_before"`
+	AttemptedAfter            int   `json:"attempted_after"`
+	FingerprintChanged        bool  `json:"fingerprint_changed"`
+	NoLongerFailed            []int `json:"no_longer_failed"`
+	StillFailed               []int `json:"still_failed"`
+	NewlyFailed               []int `json:"newly_failed"`
+	Incomplete                int   `json:"incomplete_units"`
 }
 
 func compareOCR(before, after ocrSnapshot) (ocrComparison, error) {
 	var result ocrComparison
-	old, err := before.inventory()
+	old, err := before.baseline()
 	if err != nil {
 		return result, fmt.Errorf("before: %w", err)
 	}
@@ -107,8 +134,16 @@ func compareOCR(before, after ocrSnapshot) (ocrComparison, error) {
 	if old.PDFDigest != "" && old.PDFDigest != next.PDFDigest {
 		return result, fmt.Errorf("PDF content changed or digest missing after retry")
 	}
-	// Separate producers have independent generation counters. Require the
-	// content digest on both sides before comparing across those namespaces.
+	// Legacy manifests predate PDF digests. For the same immutable object
+	// generation, require the new reader to corroborate the object name.
+	fromLocator := false
+	if digest := before.pinnedPDFDigest(); digest != "" && old.PDFDigest == "" && next.PDFDigest != "" {
+		old.PDFDigest = digest
+		if old.PDFDigest != next.PDFDigest {
+			return result, fmt.Errorf("PDF digest disagrees with pinned object")
+		}
+		fromLocator = true
+	}
 	if before.Name != after.Name {
 		if old.Name != before.Name || next.Name != after.Name || old.URL != before.URL || next.URL != after.URL || !pdfDigestPattern.MatchString(old.PDFDigest) {
 			return result, fmt.Errorf("cross-producer comparison requires matching PDF digests")
@@ -118,10 +153,13 @@ func compareOCR(before, after ocrSnapshot) (ocrComparison, error) {
 	}
 
 	result = ocrComparison{
-		AttemptedBefore:    *old.Attempted,
-		AttemptedAfter:     *next.Attempted,
-		FingerprintChanged: before.Fingerprint != after.Fingerprint,
-		NoLongerFailed:     []int{}, StillFailed: []int{}, NewlyFailed: []int{},
+		BaselineUnverified:        before.Refresh != nil && before.Refresh.Status == "unverified",
+		BaselineCoverageUnknown:   old.Incomplete == nil,
+		BaselineDigestFromLocator: fromLocator,
+		AttemptedBefore:           *old.Attempted,
+		AttemptedAfter:            *next.Attempted,
+		FingerprintChanged:        before.Fingerprint != after.Fingerprint,
+		NoLongerFailed:            []int{}, StillFailed: []int{}, NewlyFailed: []int{},
 		Incomplete: *next.Incomplete,
 	}
 	for _, p := range old.Pages {
@@ -157,7 +195,7 @@ func compareOCRCmd(args []string) error {
 	if err := printCorpusJSON(result); err != nil {
 		return err
 	}
-	if result.Incomplete > 0 || result.FingerprintChanged || result.AttemptedBefore != result.AttemptedAfter {
+	if result.BaselineCoverageUnknown || result.BaselineUnverified || result.Incomplete > 0 || result.FingerprintChanged || result.AttemptedBefore != result.AttemptedAfter {
 		return fmt.Errorf("review extraction changes before continuing")
 	}
 	return nil

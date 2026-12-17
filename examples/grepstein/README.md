@@ -298,6 +298,12 @@ omissions and punctuation before accepting any text.
 Save the single-document `document_units_v1?detail=raw` responses privately
 before submitting a retry and after publication. Compare them locally with
 `grepstein compare-ocr before.json after.json`. This command makes no requests.
+An old `unverified` refresh or missing incomplete count is flagged in the
+baseline. Only the recorded failure list can be compared in that case. The
+new result still needs complete coverage evidence and a same-producer retry
+needs a fresh publication receipt. A legacy baseline without a PDF digest
+can be compared across producers only when both reference the exact same
+generation-pinned GCS object and the new PDF digest matches its SHA-256 name.
 It reports pages no longer marked failed, still failed and newly failed. It
 shows both attempt counts and exits nonzero for changed attempt counts,
 incomplete coverage, a changed extraction fingerprint or
@@ -800,6 +806,10 @@ if enabled. Test broad expensive grep and concurrent requests, query/result
 budgets, named-table scope, and denial of writes, private tables, and inference.
 Budget exhaustion must reject/throttle or report incomplete results, never a
 false complete no-match. Explorer validation alone is not this qualification.
+For authenticated Cloud Run liveness checks, use `GET /api/health` (200, `ok`).
+The proxy can intercept the local `/healthz` route. Check `/api/status?collection=pdf`
+and `/api/status?collection=audio` separately for upstream availability.
+
 The explorer rejects excess search/status/PDF requests with HTTP 429 and
 `Retry-After` once four requests are active per process; its health route remains
 available. Browser cancellation and request deadlines propagate to upstream

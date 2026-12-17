@@ -182,8 +182,8 @@ pub fn snapshot(alloc: std.mem.Allocator, manifest: []const u8) !Snapshot {
     var parsed = try parseHeader(alloc, manifest);
     defer parsed.deinit();
     const h = parsed.value;
-    const partial = h.ocr_failed_count != 0 and h.mergeState() == .complete and std.mem.eql(u8, h.route_type orelse "", "pdf");
-    const retained: ?u64 = if (!partial) 0 else if (h.ocr_attempted_count) |attempts|
+    const converged_pdf = (h.ocr_failed_count != 0 or (h.ocr_attempted_count orelse 0) != 0) and h.mergeState() == .complete and std.mem.eql(u8, h.route_type orelse "", "pdf");
+    const retained: ?u64 = if (!converged_pdf) 0 else if (h.ocr_attempted_count) |attempts|
         std.math.sub(u64, attempts, h.ocr_failed_count) catch null
     else
         null;
@@ -329,11 +329,21 @@ pub fn canResumePdf(a: std.mem.Allocator, manifest: []const u8, fingerprint: []c
     var parsed = try parseHeader(a, manifest);
     defer parsed.deinit();
     const m = parsed.value;
-    return m.ocr_failed_count > 0 and m.generation > 0 and m.mergeState() == .complete and
+    return (m.ocr_failed_count > 0 or (m.ocr_attempted_count orelse 0) > 0) and m.generation > 0 and m.mergeState() == .complete and
         std.mem.eql(u8, m.route_type orelse "", "pdf") and std.mem.eql(u8, m.source_fingerprint, fingerprint);
 }
 
-test "incomplete PDF resume requires converged merge with OCR failures" {
+test "index repair retains successful OCR on a complete publication" {
+    const a = std.testing.allocator;
+    const manifest =
+        \\{"route_type":"pdf","generation":2,"source_fingerprint":"source","merge_status":"converged","ocr_attempted_count":3,"ocr_failed_count":0,"unit_count":3,"chunk_count":3}
+    ;
+    try std.testing.expectEqual(@as(?u64, 3), (try snapshot(a, manifest)).retained_ocr);
+    try std.testing.expect(try canResumePdf(a, manifest, "source"));
+    try std.testing.expect(!try canResumePdf(a, manifest, "other"));
+}
+
+test "incomplete PDF resume requires converged merge with OCR attempts" {
     const timeout =
         \\{"route_type":"pdf","merge_status":"failed","ocr_attempted_count":0}
     ;
