@@ -531,6 +531,55 @@ pub const ApiHttpClient = struct {
         privacy_original: bool,
         privacy_policy_version: ?[64]u8,
     ) !LookupResponse {
+        return self.fetchGroupLookupWithFilter(
+            base_uri,
+            group_id,
+            table_name,
+            key,
+            fields,
+            read_consistency,
+            timeout_ms,
+            cancellation,
+            relational_integrity_catalog,
+            relational_integrity_action,
+            relational_integrity_jobs_json,
+            relational_activation_json,
+            relational_index_status_json,
+            relational_topology_json,
+            group_source_query_json,
+            restore_staging_scope,
+            restore_staging_plan_id,
+            include_primary_digest,
+            privacy_original,
+            privacy_policy_version,
+            "",
+        );
+    }
+
+    pub fn fetchGroupLookupWithFilter(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        key: []const u8,
+        fields: ?[]const u8,
+        read_consistency: []const u8,
+        timeout_ms: ?u32,
+        cancellation: ?*const http_common.RequestCancellation,
+        relational_integrity_catalog: bool,
+        relational_integrity_action: bool,
+        relational_integrity_jobs_json: []const u8,
+        relational_activation_json: []const u8,
+        relational_index_status_json: []const u8,
+        relational_topology_json: []const u8,
+        group_source_query_json: []const u8,
+        restore_staging_scope: ?[32]u8,
+        restore_staging_plan_id: ?[16]u8,
+        include_primary_digest: bool,
+        privacy_original: bool,
+        privacy_policy_version: ?[64]u8,
+        credential_filter_json: []const u8,
+    ) !LookupResponse {
         // Group lookups are also used for routed derived-artifact hydration.
         // Those storage keys are binary and contain namespace bytes and NUL
         // component terminators, so every externally represented component
@@ -542,7 +591,7 @@ pub const ApiHttpClient = struct {
         const special = group_source_query_json.len != 0 or relational_integrity_catalog or relational_integrity_action or relational_integrity_jobs_json.len != 0 or relational_activation_json.len != 0 or relational_topology_json.len != 0 or relational_index_status_json.len != 0;
         // Routing uses the actual logical key, including empty first-range
         // boundaries. Only the already-routed HTTP path needs a placeholder.
-        const key_in_body = documentKeyNeedsBody(key);
+        const key_in_body = credential_filter_json.len != 0 or documentKeyNeedsBody(key);
         const encoded_key = try percentEncodePathComponent(self.alloc, if (key_in_body) "" else if (special and key.len == 0) "\x00relational_control" else key);
         defer self.alloc.free(encoded_key);
         const encoded_consistency = try percentEncodePathComponent(self.alloc, read_consistency);
@@ -603,7 +652,7 @@ pub const ApiHttpClient = struct {
         const policy_path = if (privacy_policy_version) |version| try std.fmt.allocPrint(self.alloc, "{s}&_privacy_policy_version={s}", .{ privacy_path orelse ordinary_path, if (std.mem.allEqual(u8, &version, 0)) "none" else &version }) else null;
         defer if (policy_path) |value| self.alloc.free(value);
         const legacy_path = policy_path orelse privacy_path orelse ordinary_path;
-        const body = if (key_in_body) try @import("http_routes.zig").DocumentReadRequest.encode(self.alloc, .lookup, key, legacy_path[(std.mem.indexOfScalar(u8, legacy_path, '?') orelse return error.InvalidArgument) + 1 ..], "") else null;
+        const body = if (key_in_body) try @import("http_routes.zig").DocumentReadRequest.encodeWithFilter(self.alloc, .lookup, key, legacy_path[(std.mem.indexOfScalar(u8, legacy_path, '?') orelse return error.InvalidArgument) + 1 ..], "", credential_filter_json) else null;
         defer if (body) |value| self.alloc.free(value);
         const target = if (key_in_body) try std.fmt.allocPrint(self.alloc, "{s}{d}{s}{s}/document-read", .{ routes.Routes.internal_groups_prefix, group_id, routes.Routes.tables_prefix, encoded_table_name }) else null;
         defer if (target) |value| self.alloc.free(value);
@@ -631,6 +680,7 @@ pub const ApiHttpClient = struct {
             503 => return remoteStorageReadUnavailableError(resp.body),
             else => return error.UnexpectedHttpStatus,
         }
+        if (credential_filter_json.len != 0 and !std.mem.eql(u8, resp.header("X-Antfly-Credential-Filter-Applied") orelse "", "1")) return error.InvalidResponse;
         const version = for (resp.headers) |header| {
             if (std.ascii.eqlIgnoreCase(header.name, "X-Antfly-Version")) break try self.alloc.dupe(u8, header.value);
         } else null;
@@ -4966,6 +5016,42 @@ fn consumerTests() type {
             defer response.deinit(std.testing.allocator);
             try std.testing.expectEqual(@as(u16, 202), response.status);
             try std.testing.expect(std.mem.indexOf(u8, response.body, "\"status\":\"committed_pending\"") != null);
+        }
+
+        test "remote credential-filtered lookup requires owner acknowledgement" {
+            const filter = "{\"term\":{\"tenant\":\"sample\"}}";
+            const Fixture = struct {
+                acknowledge: bool = false,
+
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqual(http_common.Method.POST, req.method);
+                    try std.testing.expect(std.mem.endsWith(u8, req.uri, "/internal/v1/groups/7/tables/docs/document-read"));
+                    const request = try std.json.parseFromSlice(@import("http_routes.zig").DocumentReadRequest, alloc, req.body, .{});
+                    defer request.deinit();
+                    try request.value.requireShape();
+                    try std.testing.expectEqualStrings(filter, request.value.credential_filter_json.?);
+                    const key = try request.value.decodeKey(alloc);
+                    defer alloc.free(key);
+                    try std.testing.expectEqualStrings("a", key);
+                    var res: http_common.HttpResponse = .{ .status = 200, .body = try alloc.dupe(u8, "{}") };
+                    if (self.acknowledge) {
+                        const headers = try alloc.alloc(http_common.Header, 1);
+                        headers[0] = .{ .name = try alloc.dupe(u8, "X-Antfly-Credential-Filter-Applied"), .value = try alloc.dupe(u8, "1") };
+                        res.headers = headers;
+                    }
+                    return res;
+                }
+            };
+
+            var fixture: Fixture = .{};
+            const a = std.testing.allocator;
+            var client = ApiHttpClient.init(a, .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } });
+            try std.testing.expectError(error.InvalidResponse, client.fetchGroupLookupWithFilter("http://worker", 7, "docs", "a", "_chunks", "read_index", null, null, false, false, "", "", "", "", "", null, null, false, false, null, filter));
+            fixture.acknowledge = true;
+            var result = try client.fetchGroupLookupWithFilter("http://worker", 7, "docs", "a", "_chunks", "read_index", null, null, false, false, "", "", "", "", "", null, null, false, false, null, filter);
+            defer result.deinit(a);
+            try std.testing.expectEqualStrings("{}", result.body);
         }
 
         test "api http client encodes lookup route and query components" {

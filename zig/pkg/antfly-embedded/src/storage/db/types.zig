@@ -1412,6 +1412,8 @@ pub const Query = union(enum) {
 };
 
 pub const LookupOptions = struct {
+    /// Resolved credential filter evaluated on the full visible document before projection.
+    credential_filter_json: []const u8 = "",
     /// Private compiler-certified nullness projection; authorization uses original rows.
     cypher_presence_fields: []const []const u8 = &.{},
     cypher_projection_json: []const u8 = "",

@@ -2503,6 +2503,7 @@ pub const BoundTableReadSource = struct {
 
     pub fn source(self: *BoundTableReadSource) TableReadSource {
         return .{
+            .supports_credential_filtered_lookup = true,
             .ptr = self,
             .vtable = &.{
                 .open_relational_read = if (control_only_storage_sources) null else openRelationalRead,
@@ -4104,6 +4105,7 @@ pub const ProvisionedTableReadSource = struct {
 
     fn physicalSource(self: *ProvisionedTableReadSource) TableReadSource {
         return .{
+            .supports_credential_filtered_lookup = true,
             .ptr = self,
             .strict_read_index_absence = true,
             .vtable = &.{
@@ -4673,6 +4675,7 @@ pub const ProvisionedTableReadSource = struct {
 
     pub fn source(self: *ProvisionedTableReadSource) TableReadSource {
         return .{
+            .supports_credential_filtered_lookup = true,
             .ptr = self,
             .opening_observer = if (self.local_read_source) |local| local.opening_observer else null,
             .strict_read_index_absence = if (self.local_read_source) |local| local.strict_read_index_absence else !control_only_storage_sources,
@@ -7500,6 +7503,7 @@ pub const HostedProvisionedTableReadSource = struct {
 
     fn physicalSource(self: *HostedProvisionedTableReadSource) TableReadSource {
         return .{
+            .supports_credential_filtered_lookup = true,
             .ptr = self,
             .vtable = &.{
                 .lookup = unsupportedPhysicalTopLevelLookup,
@@ -7785,6 +7789,7 @@ pub const HostedProvisionedTableReadSource = struct {
 
     pub fn source(self: *HostedProvisionedTableReadSource) TableReadSource {
         return .{
+            .supports_credential_filtered_lookup = true,
             .ptr = self,
             .opening_observer = if (self.local_read_source) |local| local.opening_observer else null,
             .supports_sql_range_guards = true,
@@ -18066,7 +18071,7 @@ fn lookupRemote(
         .leader_lease => "leader_lease",
         .read_index => "read_index",
     };
-    var result = client.fetchGroupLookupWithMode(
+    var result = client.fetchGroupLookupWithFilter(
         base_uri,
         group_id,
         table_name,
@@ -18087,6 +18092,7 @@ fn lookupRemote(
         opts.include_primary_digest,
         opts.privacy_original,
         opts.privacy_policy_version,
+        opts.credential_filter_json,
     ) catch |err| return if (err == error.ConcurrencyUnavailable)
         // Keep proven local scheduling pressure distinct from unavailable
         // peers/consistency failures for admission-aware primary prefetch.
