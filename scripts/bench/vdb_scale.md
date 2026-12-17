@@ -79,7 +79,8 @@ start in the repository root and choose a new fixture filename.
 export ANTFLY_SEGMENT_FIXTURE="$OUT/segment-16384.bin"
 python scripts/bench/vdb_prefix.py "$DATA" 16384 "$ANTFLY_SEGMENT_FIXTURE" --segment-queries 100
 cd zig
-for mode in incremental bulk segmented
+export ANTFLY_SEGMENT_EXTERNAL=1
+for mode in incremental replay bulk segmented
 do
     ANTFLY_SEGMENT_MODE="$mode" zig build antfly-segmented-hbc-test -Doptimize=ReleaseFast
 done
@@ -89,19 +90,40 @@ Use absolute paths on a filesystem supporting hard links. The driver verifies
 the public inputs, preserves file order, maps rows to one-based IDs and
 computes exhaustive cosine top-100 neighbors on the same float32 vectors.
 The fixture stores the training and query matrices and the exact neighbor
-IDs. Size the prefix to fit memory. All three modes load the complete input
+IDs. Size the prefix to fit memory. All four modes load the complete input
 before timing, which costs 6,144 bytes per training row for the public data
 in addition to HBC, its build scratch and the backing store.
 
-Compare three constructions of the same four-bit cosine index at effort 0.50.
+Compare four constructions of the same four-bit cosine index at effort 0.50.
+The example uses an external loader backed by the immutable float32 input.
+This isolates the HBC cost when vectors are already stored elsewhere.
+The loader rejects references outside its own segment and supplied prefix.
+External mode bypasses the HBC vector cache by default. Set
+`ANTFLY_SEGMENT_CACHE=1` to measure cache reuse. The counters
+`build_lookups`, `query_lookups` and `reopen_lookups` count loader
+callbacks during construction, the first query pass and reopening
+including the second query pass. They do not measure physical reads.
+Use `ANTFLY_SEGMENT_EFFORT` in [0, 1] for a benchmark-only effort sweep.
+Report recall alongside latency because fan-out changes the candidate budget.
+Unset `ANTFLY_SEGMENT_EXTERNAL` for the original inline vector store.
+Compare modes only within a storage configuration.
 
 * `incremental` commits consecutive batches of 128 to one tree.
+* `replay` bulk-builds the initial batch and appends known-new IDs through
+  the HBC batch-apply path. Both batched modes accept `ANTFLY_SEGMENT_BATCH`
+  to vary the construction window independently of application request size.
+  In replay mode the initial bulk build defaults to that same size.
+  Set `ANTFLY_SEGMENT_BOOTSTRAP=128` to hold it fixed while varying
+  subsequent windows. This models index operations after replay has
+  collected a window. It excludes the replay scheduler, checkpointing
+  and document I/O.
 * `bulk` builds one tree from the entire input.
 * `segmented` builds four trees in order on disjoint, contiguous quarters.
   Each tree remains unchanged after its build. Each query requests 100 hits
   per tree serially, orders the union by distance and row ID and takes 100.
 
-`first_batch_ns` measures time to finish the first construction unit, whose
+The test checks each tree's active count after construction and after
+reopen. `first_batch_ns` measures time to finish the first construction unit, whose
 size differs by mode. `build_ns` covers temporary directory creation, index
 open and all insertion or bulk calls. Query p50 and p95 include fan-out and
 merging. Divide recall hits by total neighbors and check that every ordered
@@ -520,6 +542,12 @@ target to the searchable position. Unknown positions stay unknown.
 A concurrent progress sample requires two adjacent known searchable
 positions, an advance, new acknowledged rows and a successful active
 read during ingestion. Drain progress cannot satisfy this check.
+`serving_windows_with_new_rank_one_witness` counts concurrent intervals
+where a replacement probe returned a newer acknowledged row at rank one.
+`uncertified_windows_with_new_rank_one_witness` counts the subset without
+a searchable sequence. Neither certifies all mutations through that row.
+`uncertified_projection_pending` counts samples across both phases with
+a missing searchable sequence and an outstanding vector projection.
 The indexing summary splits sampled dense and text rates, backlog and
 flat periods across ingestion, the portion sampled within the last 250,000
 rows and drain. Drain starts at the final ingestion sample. Missing counters
