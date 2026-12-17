@@ -24259,7 +24259,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    for (unsigned int c = 0u; c < p.chunks; ++c) { total = fma(cs[c], cm[c], total); }\n"
            "    for (unsigned int e = tid; e < hd; e += 256u) {\n"
            "        float value = 0.0f;\n"
-           "        for (unsigned int c = 0u; c < p.chunks; ++c) { value = fma(scratch[base + c * (hd + 2u) + e], cm[c], value); }\n"
+           "        unsigned int c = 0u; for (; c + 8u <= p.chunks; c += 8u) { float s[8]; for (unsigned int j = 0u; j < 8u; ++j) s[j] = scratch[base + (c + j) * (hd + 2u) + e]; for (unsigned int j = 0u; j < 8u; ++j) value = fma(s[j], cm[c + j], value); } for (; c < p.chunks; ++c) { value = fma(scratch[base + c * (hd + 2u) + e], cm[c], value); }\n"
            "        out[h * hd + e] = (value / total);\n"
            "    }\n"
            "}\n"

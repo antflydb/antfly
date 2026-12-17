@@ -1016,7 +1016,7 @@ fn renderParts(comptime desc: DecodeAttention, comptime lang: Lang, comptime bef
         \\    {[c_loop]s} total = {[total_fma]s}; }}
         \\    {[e_loop]s}
         \\        {[value0]s}
-        \\        {[c_loop]s} value = {[value_fma]s}; }}
+        \\        {[value_loop]s}
         \\        {[oc]s}[h * hd + e] = {[norm]s};
         \\    }}
         \\}}
@@ -1044,7 +1044,19 @@ fn renderParts(comptime desc: DecodeAttention, comptime lang: Lang, comptime bef
             else => fmt("for (unsigned int e = tid; e < hd; e += {d}u) {{", .{T}),
         },
         .value0 = d.variable(f, "value", d.pick("0.0f", "0.0f", "0.0")),
-        .value_fma = d.fma(fmt("{s}[base + c * (hd + 2u) + e]", .{sc}), "cm[c]", "value"),
+        // Metal issues eight chunks' loads before their FMAs (the same
+        // order): the serial chain otherwise waits on every load, and the
+        // combine took 12% of a 28.8k-key layer on an M4 Max.
+        .value_loop = switch (lang) {
+            .metal => fmt("unsigned int c = 0u; for (; c + 8u <= {0s}.chunks; c += 8u) {{ float s[8]; for (unsigned int j = 0u; j < 8u; ++j) s[j] = {1s}[base + (c + j) * (hd + 2u) + e]; for (unsigned int j = 0u; j < 8u; ++j) value = fma(s[j], cm[c + j], value); }} for (; c < {0s}.chunks; ++c) {{ value = fma({1s}[base + c * (hd + 2u) + e], cm[c], value); }}", .{ pc, sc }),
+            else => fmt("{s} value = {s}; }}", .{
+                switch (lang) {
+                    .wgsl => fmt("for (var c: u32 = 0u; c < {s}.chunks; c = c + 1u) {{", .{pc}),
+                    else => fmt("for (unsigned int c = 0u; c < {s}.chunks; ++c) {{", .{pc}),
+                },
+                d.fma(fmt("{s}[base + c * (hd + 2u) + e]", .{sc}), "cm[c]", "value"),
+            }),
+        },
         .oc = oc,
         .norm = d.div("value", "total"),
     });
