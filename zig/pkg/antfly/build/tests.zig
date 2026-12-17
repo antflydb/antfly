@@ -6708,7 +6708,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const db_test_mod = makeLmdbModule(b, "pkg/antfly/src/db_test_root.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
     const statement_admission_tests = b.addTest(.{
         .root_module = db_test_mod,
-        .filters = &.{"storage.db snapshot admission"},
+        .filters = &.{
+            "storage.db snapshot admission",
+            "db lookup includes filtered relational fields from the logical row",
+            "db lookup includes primary and derived fields from one pinned revision",
+            "db lookup includes filtered virtual PDF page fields without a physical primary",
+        },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const statement_admission_run = addFilteredTestRunArtifact(b, statement_admission_tests);

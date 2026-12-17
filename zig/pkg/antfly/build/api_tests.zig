@@ -1815,6 +1815,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_api_table_writes_docid_tests = @import("linked_tests.zig").runPair(b, api_table_writes_docid_tests, write_implementation_tests);
     const run_api_table_reads_docid_tests = @import("linked_tests.zig").runPair(b, api_table_reads_linked_tests, write_implementation_tests);
     b.step("antfly-api-table-read-test", "Run table-read routing and internal group contracts").dependOn(&run_api_table_reads_docid_tests.step);
+    const owner_auth_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{"remote credential-filtered lookup requires owner acknowledgement"});
+    owner_auth_run.addArg("--require-no-skips");
+    b.step("antfly-api-owner-authorization-test", "Verify filtered projection acknowledgement at the remote owner").dependOn(&owner_auth_run.step);
     const retained_snapshot_run = b.addRunArtifact(api_table_reads_linked_tests.executable);
     @import("../../../build_support/antfly/test_support.zig").configureTestRun(retained_snapshot_run);
     retained_snapshot_run.addArgs(&.{ "--test-filter", "retained read" });

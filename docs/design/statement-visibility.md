@@ -104,6 +104,23 @@ release on cancellation, timeout or last reference. Sparse points alone
 may have empty intersection even on healthy shards. Before activation,
 prove overlapping retention under skew or provide exact reconstruction.
 
+### Permission changes and field projection
+
+A statement owns its data history. Each delivery still requires current
+authorization. Bind authorization to the caller and the pinned logical
+document before selecting output fields. For a row with a tenant field
+and a display name, requesting the name alone must evaluate the tenant
+predicate on the full logical row. Load primary columns and derived
+fields through that same read transaction. Require the remote owner to
+acknowledge the filter. If it cannot, withhold the row.
+
+For continued reads, recheck the current grant on each request and at
+the delivery boundary. Revocation invalidates reuse even if the snapshot
+remains readable. Do not renew a permission lease by reissuing a revision
+token or reloading the same historical row. A query that fails before
+delivering a new cursor must release its own provisional references.
+A failed continuation cannot invalidate a different caller's readers.
+
 ## Range persistence and activation boundary
 
 The versioned storage path reserves global replay family 0x5d. It stores
