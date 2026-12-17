@@ -169,8 +169,11 @@ overlap in query order for each setting. Each request returns 100 hits,
 so recall@10 uses the first ten results of that request. The comparator
 recomputes recall, latency percentiles, serial throughput and the number
 of queries gaining or losing hits at depth 100 relative to 0.50.
-For each pair, `paired_effort` reports percentage-point changes and
-percentile intervals from 10,000 paired bootstrap draws of whole queries
+For each pair, `paired_effort` reports recall changes in percentage points
+and relative changes in p95 latency and serial throughput. Each draw
+recomputes both p95s and both throughput estimates on the same sampled
+questions. Positive changes indicate higher recall, slower p95 or faster
+throughput, respectively. The comparator reports 95% percentile intervals from 10,000 paired bootstrap draws of whole queries
 (seed 104729). These intervals describe query sampling variability on
 one recovered index. They do not measure run-to-run variability or adjust
 for multiple comparisons. The driver also compares the ordered digest of each replacement top 100

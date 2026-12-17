@@ -122,11 +122,28 @@ def paired_effort(raw):
             [[b[1] - a[1], b[2] - a[2]] for a, b in pairs], dtype=np.float64
         )
         delta *= [10, 1]  # percentage points at 10 and 100
+        latency = np.array([[a[0], b[0]] for a, b in pairs], dtype=np.float64)
+        rank = math.ceil(len(pairs) * 0.95) - 1
+
+        def costs(batch):
+            # Compare the two marginal nearest-rank p95s, not p95 of paired deltas.
+            p95 = np.partition(batch, rank, axis=1)[:, rank, :]
+            total = batch.sum(axis=1)
+            return (
+                np.column_stack(
+                    (p95[:, 1] / p95[:, 0] - 1, total[:, 0] / total[:, 1] - 1)
+                )
+                * 100
+            )
+
+        observed = costs(latency[None])[0]
         rng = np.random.default_rng(104729)
         means = np.empty((10000, 2))
+        changes = np.empty_like(means)
         for start in range(0, len(means), 100):
             draw = rng.integers(len(pairs), size=(100, len(pairs)))
             means[start : start + 100] = delta[draw].mean(axis=1)
+            changes[start : start + 100] = costs(latency[draw])
         bounds = np.quantile(means, [0.025, 0.975], axis=0)
         out[f"{high}_minus_{low}"] = {
             cutoff: {
@@ -137,6 +154,12 @@ def paired_effort(raw):
             }
             for j, cutoff in enumerate(("recall_at_10", "recall_at_100"))
         }
+        cost_bounds = np.quantile(changes, [0.025, 0.975], axis=0)
+        for j, metric in enumerate(("p95_ms", "serial_query_per_s")):
+            out[f"{high}_minus_{low}"][metric] = {
+                "change_pct": float(observed[j]),
+                "ci95_pct": cost_bounds[:, j].tolist(),
+            }
     return out
 
 
