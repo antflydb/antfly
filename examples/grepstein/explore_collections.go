@@ -30,11 +30,12 @@ import (
 )
 
 type explorerCollection struct {
-	ID       string `json:"id"`
-	Label    string `json:"label"`
-	Table    string `json:"table"`
-	Profile  string `json:"profile"`
-	tableURL string
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	Table     string `json:"table"`
+	Profile   string `json:"profile"`
+	TextIndex string `json:"text_index,omitempty"`
+	tableURL  string
 }
 
 func (c explorerCollection) public() map[string]string {
@@ -43,6 +44,10 @@ func (c explorerCollection) public() map[string]string {
 
 var explorerCollectionID = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 var explorerTableName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+
+func validExplorerIndex(name string) bool {
+	return explorerTableName.MatchString(name) && name != "enrichments" && name != "resolvers"
+}
 
 func parseExplorerCollections(endpoint, table, raw string) ([]explorerCollection, error) {
 	u, err := url.Parse(endpoint)
@@ -70,6 +75,9 @@ func parseExplorerCollections(endpoint, table, raw string) ([]explorerCollection
 		c := &cs[i]
 		if !explorerCollectionID.MatchString(c.ID) || c.ID == "all" || ids[c.ID] || !explorerTableName.MatchString(c.Table) || tables[c.Table] {
 			return nil, fmt.Errorf("invalid or duplicate collection ID/table")
+		}
+		if c.TextIndex != "" && !validExplorerIndex(c.TextIndex) {
+			return nil, fmt.Errorf("invalid text_index for collection %s", c.ID)
 		}
 		if c.Profile == "" {
 			return nil, fmt.Errorf("collection %s requires an explicit processing profile", c.ID)
@@ -100,7 +108,7 @@ func explorerProvenanceFields(profile string) []string {
 func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bucket string, storageClient func(context.Context) (*http.Client, error)) http.Handler {
 	handlers := map[string]http.Handler{}
 	for _, c := range cs {
-		handlers[c.ID] = explorerCollectionHandler(c.tableURL, c.Profile, client, bucket, storageClient)
+		handlers[c.ID] = c.handler(client, bucket, storageClient)
 	}
 	selectCollections := func(id string) ([]explorerCollection, error) {
 		if id == "" || id == "all" {
@@ -137,7 +145,7 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 			}
 			payloads := make([]map[string]any, len(selected))
 			for i, c := range selected {
-				payloads[i], err = explorerProfileQuery(q, mode, c.Profile)
+				payloads[i], err = c.query(q, mode)
 				if err != nil {
 					http.Error(w, err.Error(), 400)
 					return

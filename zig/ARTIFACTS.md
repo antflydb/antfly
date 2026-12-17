@@ -177,6 +177,10 @@ is joined in when `_artifacts` is projected. For lookup projection:
 
 ## Artifact Identity
 
+Keep concurrently served extraction recipes under different names. A producer
+generation is local to its name. Compare versions by immutable source and page
+identity. See [pipeline migrations](../docs/design/artifact-pipeline-migrations.md).
+
 [Model-aware chunk/embedding responses](../docs/plans/model-aware-media-chunking.md)
 keep descriptors and vectors associated by chunk identity even when payloads are
 omitted. Database integration must preserve existing `ArtifactRef` parent/source
