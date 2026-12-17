@@ -344,6 +344,92 @@ def checkpoint_records(log):
     return records
 
 
+def mixed_checkpoint(log):
+    """Isolate the rows arm after the independent cold delta control."""
+    require(
+        log.count("1 passed; 0 skipped; 0 failed; 0 leaked.") == 1,
+        "incomplete mixed trial",
+    )
+    records = checkpoint_records(log)
+    (fixture,) = [r for k, r in records if k == "fixture"]
+    (start,) = [i for i, (k, _) in enumerate(records) if k == "rows"]
+
+    def get(record_type, **fields):
+        return [
+            r
+            for k, r in records[start:]
+            if k == record_type
+            and all(r.get(key) == value for key, value in fields.items())
+        ]
+
+    layouts = get("layout", layout="rows")
+    cold, readers, evictions = get("cold"), get("reader"), get("evicted")
+    dirs = get("component", layout="rows", kind="quantized_directory")
+    (order,) = get("order")
+    (suffix,) = get("suffix", arm="rows")
+    cuts = [int(r["through"]) for r in layouts]
+    require(
+        len(cuts) == 4
+        and cuts == sorted(set(cuts))
+        and cuts[-1] == int(fixture["rows"])
+        and all(
+            [int(r["through"]) for r in rows] == cuts
+            for rows in (cold, readers, evictions, dirs)
+        ),
+        "mixed checkpoint boundaries",
+    )
+    require(
+        all(int(e["pages"]) > 0 and e["segment"] == "0" for e in evictions)
+        and all(int(r["entries"]) > 0 for r in dirs)
+        and all(int(r["manifests"]) > 0 for r in layouts),
+        "missing mixed coverage",
+    )
+    require(
+        int(order["queries"]) > 0
+        and int(order["boundaries"]) == len(cuts) + 1
+        and len(bytes.fromhex(order["sha256"])) == 32
+        and 0 <= int(suffix["recall_hits"]) <= int(suffix["recall_total"])
+        and int(suffix["recall_total"]) > 0,
+        "missing mixed oracle",
+    )
+    # Completed checkpoint I/O excludes reopen. Count the extra faults
+    # separately so dropping cache warming cannot look like free work.
+    restart_log = log.rsplit("checkpoint_cold ", 1)[-1].split(
+        "checkpoint_suffix arm=rows ", 1
+    )[0]
+    (debt,) = [
+        dict(item.split("=", 1) for item in line.split()[1:])
+        for line in restart_log.splitlines()
+        if line.startswith("passage_restart_stage phase=dense_row_debt ")
+    ]
+    return {
+        "reopen_debt": {
+            key: int(debt[key]) for key in ("elapsed_ns", "reads", "bytes")
+        },
+        "identity": [
+            fixture,
+            get("rows"),
+            evictions,
+            dirs,
+            order,
+            [
+                [r[key] for key in ("through", "wal", "written", "manifests")]
+                for r in layouts
+            ],
+            [suffix["recall_hits"], suffix["recall_total"]],
+        ],
+        "device": {
+            key: sum(int(r[key]) for r in cold)
+            for key in ("reads", "writes", "read_bytes", "write_bytes", "wall_ns")
+        },
+        "reader": {
+            key: sum(int(r[key]) for r in readers)
+            for key in ("blocks_ns", "scan_ns", "debt_ns")
+        },
+        "reopen_ns": int(suffix["reopen_ns"]),
+    }
+
+
 def row_transition(log):
     """Account for migration and subsequent reopen on the same cold chain."""
     require(
@@ -1564,6 +1650,27 @@ def compare_revision(before, after, arm):
         require(old[key] == new[key], "different revision " + key)
     changes = {}
     passed = True
+    # Interleaved windows exercise both live layouts on a common cache.
+    # A faster final window must not mask a regression at an earlier cut.
+    paired_before, paired_after = (
+        layout.get("paired_window_p95_ms") for layout in (old, new)
+    )
+    if paired_before is not None or paired_after is not None:
+        require(
+            paired_before
+            and paired_after
+            and len(paired_before)
+            == len(paired_after)
+            == len(old["window_boundaries"]),
+            "different revision paired windows",
+        )
+        changes["window_pair"] = [
+            100 * (y / x - 1) for x, y in zip(paired_before, paired_after)
+        ]
+        passed &= all(
+            round(y * 1e6) * 100 < round(x * 1e6) * 105
+            for x, y in zip(paired_before, paired_after)
+        )
     for phase in (
         "ingest",
         "published_warm",
@@ -1599,6 +1706,21 @@ def compare_revision(before, after, arm):
         * (new["apply_rows_s"] / old["apply_rows_s"] - 1),
         "throughput_change_pct": 100
         * (new["apply_and_drain_rows_s"] / old["apply_and_drain_rows_s"] - 1),
+        "consolidation_change_s": {
+            key: new[key] - old[key]
+            for key in ("work_s", "age_wait_s", "publish_s", "handoff_wait_s")
+        },
+        "device_change": {
+            phase: {
+                key: new["device"][phase][key] - old["device"][phase][key]
+                for key in ("reads", "writes", "read_bytes", "write_bytes")
+            }
+            for phase in ("ingest", "published", "drain", "steady")
+        },
+        "write_amplification_change": {
+            key: new[key] - old[key]
+            for key in ("device_write_bytes_per_wal_byte", "logical_bytes_per_wal_byte")
+        },
         "read_change": new["reads"] - old["reads"],
         "write_bytes_per_insert_change": new["physical_bytes_per_insert"]
         - old["physical_bytes_per_insert"],
@@ -1679,7 +1801,25 @@ if __name__ == "__main__":
         metavar="CANDIDATE",
         help="Compare the first native delta and subsequent reopen with a forced classic rescan",
     )
+    parser.add_argument(
+        "--mixed-checkpoint",
+        type=Path,
+        metavar="CANDIDATE",
+        help="Compare cold classic and native checkpoints without a lifecycle verdict",
+    )
     args = parser.parse_args()
+    if args.mixed_checkpoint:
+        if any(
+            v for k, v in vars(args).items() if k not in ("log", "mixed_checkpoint")
+        ):
+            parser.error("mixed diagnostics cannot qualify a layout")
+        a, b = (
+            mixed_checkpoint(path.read_text())
+            for path in (args.log, args.mixed_checkpoint)
+        )
+        require(a["identity"] == b["identity"], "unmatched mixed trials")
+        print(json.dumps({"control": a, "candidate": b}, indent=2))
+        raise SystemExit(0)
     if args.baseline_dir and not (args.other_load and args.require_foreground):
         parser.error("revision comparison requires both loads and foreground probes")
     if args.row_transition:

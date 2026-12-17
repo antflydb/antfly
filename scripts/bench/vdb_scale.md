@@ -1417,6 +1417,45 @@ Both wrote 32,266,555 segment bytes for 8,123,200 WAL bytes and had
 still requires ordered-result verification and concurrent lifecycle
 measurements with the normal allowance.
 
+#### Classifying the new delta without replaying classic payloads
+
+Use the mixed migration fixture below, with scan edge reservation on
+in both arms. Toggle `ANTFLY_EXPERIMENT_CLASSIC_DEBT_PROOF` from 0 to 1.
+Run both orders in fresh volumes and compare each pair with
+
+```sh
+python3 scripts/bench/hbc_lifecycle.py control.log --mixed-checkpoint candidate.log
+```
+
+The diagnostic requires a common ordered digest, cuts, evictions,
+directory counts and bytes, WAL lengths, manifests and recovery recall.
+It does not qualify steady serving. During staged delta preparation,
+the candidate uses the pinned input and the new segment's validated
+singleton scan directory to identify classic leaves. It still applies
+manifest removal and space accounting. Reopen, materialized overrides
+and suffix compaction retain their ordinary resolution path.
+
+Local Linux ReleaseFast prototype `b5b5d57cda36` used the same algorithm
+before the opt-in switch was added. With 6,144 synthetic 1,536-dimensional
+vectors, a 4,096-row prefix and four 512-row insertions at 300 read IOPS,
+both orders matched at all five boundaries and scored 503/800 on reopen.
+
+| Four checkpoints, then one reopen | Resolve payloads | Staged classification |
+|---|---:|---:|
+| Checkpoint reads | 940 | 786 |
+| Checkpoint read bytes | 18,341,888 | 15,081,472 |
+| Checkpoint write bytes | 29,724,672 | 29,724,672 |
+| Reader debt calculation ms | 521–535 | 2.0–3.4 |
+| Checkpoint wall seconds | 2.63–2.66 | 2.48–2.50 |
+| Reopen ms | 12.0–12.7 | 42.3–44.1 |
+| Reopen debt reads | 0 | 34 |
+
+The control warmed pages reused on reopen. Charging the 34 reads for
+reconstructing debt on reopen leaves 120 fewer reads over these measured
+stages. The write volume did not change. Keep the switch off pending
+a broader recovery comparison. The earlier prototype verified a patch
+target against the writer overlay and still needed 940 checkpoint reads.
+
 #### Checkpointing across an incremental migration
 
 Enabling native rows does not convert a classic generation on reopen.
@@ -3932,6 +3971,15 @@ wrote slightly more bytes per insert and took longer to reopen. The
 larger WAL denominator accounts for the lower write-to-WAL ratio.
 The exact loader uses memory. This comparison cannot establish the
 cost of disk-backed reranking, full database restart or API availability.
+
+When comparing revisions, inspect `device_change` for each of the four
+phases. The report gives new minus old device operations and bytes.
+`consolidation_change_s` separates active work and eligibility waits,
+with publication and handoff counters for attribution. These counters
+can overlap. Compare bytes per insert as well as write amplification
+because a larger WAL changes the denominator. The diagnostic paired
+windows also enforce the strict 5% steady threshold when compared
+directly. Qualification still requires independent runs in both orders.
 
 #### Separating source lookups during ingestion
 

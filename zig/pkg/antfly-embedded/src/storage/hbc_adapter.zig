@@ -2700,6 +2700,7 @@ const ExperimentalPostingReadState = struct {
     staging_build: ?*ExperimentalPostingCheckpointBuild = null,
     inherited_scans: usize = 0,
     stage_visits: u6 = 0,
+    stage_classic_proof: bool = false,
     consolidated_source_sequence: ?u64 = null,
     covered_source_sequence: u64,
     wal_generation: u64,
@@ -3459,13 +3460,32 @@ const ExperimentalPostingReadState = struct {
         if (self.stage_visits == 1) try yieldExperimentalCheckpointForForeground(build.resource_manager, &build.pacing);
     }
 
-    fn observeRowKey(self: *ExperimentalPostingReadState, ids: *std.AutoHashMapUnmanaged(u64, void), segment: *vectorindex_posting_segment.VerifiedReader, key: vectorindex_posting_segment.EntryKeyView) !void {
+    const RowChanges = std.AutoHashMapUnmanaged(u64, enum { resolve, classic });
+
+    // The streaming delta writer emits a singleton scan directory only
+    // for classic leaves. Require both the verified directory in this very
+    // segment and the pinned writer input to agree. Never borrow a proof
+    // from an older segment, a folded suffix, or a recovered WAL.
+    fn stagedClassicLeaf(self: *@This(), segment: *vectorindex_posting_segment.VerifiedReader, id: u64) bool {
+        const build = self.staging_build orelse return false;
+        if (build.kind != .delta or segment != &self.segments[self.segments.len - 1]) return false;
+        const block = self.delta_scan_blocks.getPtr(id) orelse return false;
+        if (block.segment_index != self.segments.len - 1) return false;
+        return build.source_generation.rowManifestKnown(id) == false;
+    }
+
+    fn observeRowKey(self: *ExperimentalPostingReadState, ids: *RowChanges, segment: *vectorindex_posting_segment.VerifiedReader, key: vectorindex_posting_segment.EntryKeyView) !void {
         if (key.kind == .row_chunk and key.id != 0)
             self.row_space.stored +|= key.payload_len;
-        if (key.kind == .quantized_checkpoint_patch or key.kind == .quantized_checkpoint_tombstone)
-            try ids.put(self.alloc, key.id, {});
+        if (key.kind == .quantized_checkpoint_tombstone)
+            try ids.put(self.alloc, key.id, .resolve);
+        if (key.kind != .quantized_checkpoint_patch and key.kind != .quantized_checkpoint) return;
+        if (self.stage_classic_proof and self.stagedClassicLeaf(segment, key.id)) {
+            try ids.put(self.alloc, key.id, .classic);
+            return;
+        }
+        try ids.put(self.alloc, key.id, .resolve);
         if (key.kind == .quantized_checkpoint) {
-            try ids.put(self.alloc, key.id, {});
             const bytes = (try segment.getValue(key.id, .quantized_checkpoint)) orelse return error.Corrupted;
             if (posting_rows.isManifest(bytes)) if (try posting_rows.ManifestStats.compactLayout(bytes)) |layout|
                 try self.row_layouts.put(self.alloc, key.id, layout);
@@ -3478,7 +3498,10 @@ const ExperimentalPostingReadState = struct {
         self.row_space = .{};
         self.row_observed_ns = nowNs();
         if (!try self.hasValue(0, .row_chunk)) return;
-        var ids = std.AutoHashMapUnmanaged(u64, void).empty;
+        self.stage_classic_proof = self.staging_build != null and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CLASSIC_DEBT_PROOF");
+        defer self.stage_classic_proof = false;
+        var ids = RowChanges.empty;
         defer ids.deinit(self.alloc);
         var skip: usize = 0;
         if (self.retainedPrefix()) |previous| {
@@ -3530,10 +3553,11 @@ const ExperimentalPostingReadState = struct {
         var values = self.materialized.keyIterator();
         while (values.next()) |key| {
             if (try experimentalPostingValueKeyKind(key.*) == .quantized_checkpoint)
-                try ids.put(self.alloc, experimentalPostingValueKeyId(key.*), {});
+                try ids.put(self.alloc, experimentalPostingValueKeyId(key.*), .resolve);
         }
-        var iter = ids.keyIterator();
-        while (iter.next()) |id| {
+        var iter = ids.iterator();
+        while (iter.next()) |entry| {
+            const id = entry.key_ptr;
             try self.checkStage();
             if (self.row_debts.fetchRemove(id.*)) |prior_debt| self.row_debt_totals.replace(prior_debt.value, null);
             const prior = self.row_manifests.fetchRemove(id.*);
@@ -3553,6 +3577,7 @@ const ExperimentalPostingReadState = struct {
                     }
                 }
             };
+            if (entry.value_ptr.* == .classic) continue;
             var resolved = (try self.resolveValueAlloc(self.alloc, id.*, .quantized_checkpoint)) orelse continue;
             defer resolved.deinit(self.alloc);
             if (posting_rows.isManifest(resolved.bytes)) {
