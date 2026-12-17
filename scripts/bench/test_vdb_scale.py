@@ -22,6 +22,33 @@ from vdb_scale import checkpoint_summary, dense_ready, progress_summary, row
 
 
 class ScaleTests(unittest.TestCase):
+    def test_seed_drain_records_backlog_and_final_readiness(self):
+        from unittest.mock import patch
+
+        from vdb_scale import wait_for_seed
+
+        receipt = {}
+        samples = []
+        polls = iter([False, False, False, True])
+        now = 10
+
+        def poll(check, seconds):
+            nonlocal now
+            self.assertEqual(seconds, 7200)
+            for now in (11, 40, 41, 42):
+                self.assertEqual(check(), now == 42)
+
+        with patch("vdb_scale.wait", side_effect=poll):
+            wait_for_seed(
+                receipt,
+                lambda: next(polls),
+                lambda: samples.append(now),
+                timer=lambda: now,
+            )
+        self.assertEqual(samples, [11, 41, 42])
+        self.assertEqual(receipt["drain_outcome"], "ready")
+        self.assertEqual(receipt["seed_drain_s"], 32)
+
     def test_drain_outcome(self):
         from unittest.mock import patch
 

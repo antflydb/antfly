@@ -565,6 +565,40 @@ class CompareTests(unittest.TestCase):
                     (kind, flag) != ("delta", 1),
                 )
 
+    def test_batched_rows_need_wide_publication_and_ordered_results(self):
+        self.assertEqual(
+            arm_args("row_batch"),
+            arm_args("row_repack")
+            + [
+                "-e",
+                "ANTFLY_EXPERIMENT_BATCH_ROW_REPACK=1",
+                "-e",
+                "ANTFLY_EXPERIMENT_DEFER_AGE_REPACK=1",
+                "-e",
+                "ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES=1",
+            ],
+        )
+        trials = {a: fixture(a) for a in ("shipping", "row_repack", "row_batch")}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            for kind, leaves in (("full", 90), ("delta", 64), ("delta", 65)):
+                path.write_text(
+                    f"dense posting checkpoint published kind={kind} row_manifests=95 "
+                    f"deferred_append_repack=1 repacked_leaves={leaves}\n"
+                )
+                trials["row_batch"][1]["checkpoint_work"] = checkpoint_work(path)
+                arm = compare(trials, policy="row_batch")["arms"]["row_batch"]
+                self.assertIn("percent_vs_row_repack", arm)
+                self.assertNotIn("missing_ordered_comparison", arm["review"])
+                self.assertEqual(
+                    "no_wide_repack_published" in arm["review"],
+                    (kind, leaves) != ("delta", 65),
+                )
+
+        del trials["row_batch"][0]["_ranking_proof"]
+        arm = compare(trials, policy="row_batch")["arms"]["row_batch"]
+        self.assertIn("missing_ordered_comparison", arm["review"])
+
     def test_row_wal_policy_requires_a_real_saving(self):
         self.assertEqual(
             arm_args("row_wal"),

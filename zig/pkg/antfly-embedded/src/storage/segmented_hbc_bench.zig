@@ -445,6 +445,60 @@ pub fn checkLifecycleGate() !void {
     try std.testing.expectEqual(10, stats.times[0]);
 }
 
+const CheckpointArm = struct {
+    dir: ?Directory = null,
+    source: Source = undefined,
+    resources: @import("resource_manager.zig").ResourceManager = undefined,
+    index: hbc.HBCIndex = undefined,
+    opened: bool = false,
+
+    fn open(self: *@This(), alloc: std.mem.Allocator, config: hbc.HBCConfig, runtime_io: std.Io, batch: bool) !*hbc.HBCIndex {
+        self.index = try hbc.HBCIndex.open(alloc, self.dir.?.path().ptr, config);
+        self.opened = true;
+        self.index.setIo(runtime_io);
+        self.index.attachResourceManager(&self.resources);
+        self.index.setExternalVectorLoader(&self.source, Source.load);
+        if (batch) self.index.setExternalVectorBatchScratchLoader(&self.source, Source.batch);
+        self.index.setBypassExternalVectorCache(true);
+        return &self.index;
+    }
+
+    fn close(self: *@This(), alloc: std.mem.Allocator) void {
+        if (self.dir) |*dir| {
+            if (self.opened) self.index.close();
+            self.opened = false;
+            self.resources.deinit(alloc);
+            dir.cleanup();
+            self.dir = null;
+        }
+    }
+};
+
+fn pairedSearch(slots: []CheckpointArm, data: *const Data, expected: []const Top, phase: []const u8, calibration: bool) !bool {
+    var samples = [_]ServingProbe.Summary{ .{}, .{} };
+    var streams: [2]ServingProbe = @splat(.{ .data = data, .expected = expected });
+    const start_io = platform.process_memory.processDiskBytes();
+    for (0..34) |wave| {
+        for (0..expected.len) |q| {
+            const first = (wave + q) % 2;
+            for ([_]usize{ first, 1 - first }) |which| {
+                const sample = try streams[which].run(&slots[which].index);
+                if (wave >= 2) samples[which].add(sample);
+            }
+        }
+    }
+    reportIo("both", phase, start_io);
+    var paired: [2]u64 = undefined;
+    for (&samples, 0..) |*stats, which| {
+        stats.report(if (which == 0) "defaults" else if (calibration) "defaults_repeat" else "rows", phase);
+        if (stats.n < 20) return error.InsufficientSteadySamples;
+        paired[which] = stats.times[(stats.n * 95 - 1) / 100];
+    }
+    const ok = steadyPass(paired[0], paired[1]);
+    std.debug.print("checkpoint_{s} defaults_ns={} candidate_ns={} paired_ok={}\n", .{ phase, paired[0], paired[1], ok });
+    return ok;
+}
+
 // Compare layouts at identical boundaries. The database normally decides
 // when to checkpoint. This experiment forces the same prefix in each arm.
 pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
@@ -473,53 +527,56 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     // has used native blocks since the first capture.
     const native_base = platform.env.getenvBool("ANTFLY_BENCH_ROW_BASE");
     const lifecycle = platform.env.getenvBool("ANTFLY_BENCH_SEARCH_LIFECYCLE");
+    const calibration = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_DEFAULTS_PAIR");
+    const reverse = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_ROWS_FIRST");
+    if (reverse and calibration) return error.InvalidBenchmarkOrder;
     const batch = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_BATCH_RERANK");
-    if (lifecycle) std.debug.print("checkpoint_lifecycle batch_rerank={} native_base={}\n", .{ batch, native_base });
+    if (lifecycle) std.debug.print("checkpoint_lifecycle batch_rerank={} native_base={} calibration={} rows_first={}\n", .{ batch, native_base, calibration, reverse });
     const measure_idle = lifecycle or platform.env.getenvBool("ANTFLY_BENCH_DRAIN_ROWS");
     var reference: [5][8]Top = undefined;
     var steady: [2]u64 = .{ 0, 0 };
-    var paired: [2]u64 = .{ 0, 0 };
-    var control_dir: ?Directory = null;
-    defer if (control_dir) |*dir| dir.cleanup();
+    // Loader and manager pointers must stay stable across both live arms.
+    const slots = try alloc.alloc(CheckpointArm, if (lifecycle) 2 else 1);
+    defer alloc.free(slots);
+    for (slots) |*slot| slot.* = .{};
+    defer for (slots) |*slot| slot.close(alloc);
+    var live_ok = true;
     var ingest_ns: [2]u64 = .{ 0, 0 };
     const layouts: []const Layout = if (lifecycle) &.{ .defaults, .rows } else &.{ .full, .delta, .rows };
-    for (layouts, 0..) |layout, arm| {
-        var resources = @import("resource_manager.zig").ResourceManager.init(.{});
-        defer resources.deinit(alloc);
-        resources.dense_batch_row_repack = layout == .rows and resources.dense_batch_row_repack;
-        resources.dense_defer_age_repack = layout == .rows and resources.dense_defer_age_repack;
-        resources.dense_batch_scalar_metadata = layout == .rows and platform.env.getenvBool("ANTFLY_EXPERIMENT_BATCH_SCALAR_METADATA");
-        resources.dense_stage_hot_rows = layout == .rows and platform.env.getenvBool("ANTFLY_EXPERIMENT_STAGE_HOT_ROWS");
-        resources.dense_delta_metadata_ranges = layout == .rows and platform.env.getenvBool("ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES");
+    for (0..layouts.len) |position| {
+        const arm = if (reverse) 1 - position else position;
+        const layout = layouts[arm];
+        const label = if (calibration and arm == 1) "defaults_repeat" else @tagName(layout);
+        const row_arm = !calibration and layout == .rows;
+        const slot = &slots[if (lifecycle) arm else 0];
+        defer if (!lifecycle) slot.close(alloc);
+        slot.dir = try Directory.init("checkpoint-layout");
+        slot.resources = @import("resource_manager.zig").ResourceManager.init(.{});
+        const resources = &slot.resources;
+        resources.dense_batch_row_repack = row_arm and resources.dense_batch_row_repack;
+        resources.dense_defer_age_repack = row_arm and resources.dense_defer_age_repack;
+        resources.dense_batch_scalar_metadata = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_BATCH_SCALAR_METADATA");
+        resources.dense_stage_hot_rows = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_STAGE_HOT_ROWS");
+        resources.dense_delta_metadata_ranges = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES");
         resources.dense_posting_row_deltas = false;
         resources.dense_trim_row_delta = false;
         resources.dense_trim_row_wal = false;
-        resources.dense_ingest_row_repack = layout == .rows and platform.env.getenvBool("ANTFLY_EXPERIMENT_INGEST_ROW_REPACK");
-        var dir = try Directory.init("checkpoint-layout");
-        defer {
-            if (lifecycle and arm == 0) control_dir = dir else dir.cleanup();
-        }
-        var source = Source{ .items = items, .first_id = 1, .visible = .init(0) };
+        resources.dense_ingest_row_repack = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_INGEST_ROW_REPACK");
+        slot.source = .{ .items = items, .first_id = 1, .visible = .init(0) };
+        const source = &slot.source;
         var ingest = ServingProbe.Summary{};
         var suffix: CheckpointCost = .{};
         var apply_ns: u64 = 0;
         var probe_ns: [4 * 8]u64 = undefined;
-        var close_start: u64 = undefined;
         {
-            var idx = try hbc.HBCIndex.open(alloc, dir.path().ptr, config);
-            defer idx.close();
-            idx.setIo(runtime.io());
+            const idx = try slot.open(alloc, config, runtime.io(), batch);
             idx.manual_checkpoint_test = true;
-            idx.attachResourceManager(&resources);
-            idx.setExternalVectorLoader(&source, Source.load);
-            if (batch) idx.setExternalVectorBatchScratchLoader(&source, Source.batch);
-            idx.setBypassExternalVectorCache(true);
             idx.setExperimentalPostingAuthorityTransitionPermitted(true);
             try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
             var offset: usize = 0;
             var probe = ServingProbe{ .data = &data, .expected = reference[4][0..count] };
             for (0..5) |round| {
-                if (layout == .rows and round == @as(usize, if (native_base) 0 else 1)) {
+                if (row_arm and round == @as(usize, if (native_base) 0 else 1)) {
                     if (platform.env.getenv("ANTFLY_BENCH_ROW_PROMOTIONS")) |value|
                         idx.test_row_promotion_limit = try std.fmt.parseInt(usize, value, 10);
                     std.debug.print("checkpoint_rows native_base={} promotion_limit={?}\n", .{ native_base, idx.test_row_promotion_limit });
@@ -572,16 +629,16 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                 const frontier = idx.postingFrontier() orelse return error.NoFrontier;
                 if (frontier.durable < through or frontier.applied != through or frontier.searchable != through) return error.UnsearchableSuffix;
                 if (!lifecycle and round > 0 and frontier.consolidated != prior) return error.UnexpectedConsolidation;
-                std.debug.print("checkpoint_apply arm={s} through={} ns={} inserted={} external_fetches={} searchable={?} consolidated={?} promotions={}\n", .{ @tagName(layout), through, elapsed, through - prior, lookups, frontier.searchable, frontier.consolidated, idx.test_row_promotions });
+                std.debug.print("checkpoint_apply arm={s} through={} ns={} inserted={} external_fetches={} searchable={?} consolidated={?} promotions={}\n", .{ label, through, elapsed, through - prior, lookups, frontier.searchable, frontier.consolidated, idx.test_row_promotions });
                 if (idx.stats().active_count != through) return error.IncompleteSegment;
                 for (0..count) |q| {
                     const probe_start = now();
-                    const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(&idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5, k);
+                    const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5, k);
                     if (round > 0) probe_ns[(round - 1) * count + q] = now() - probe_start;
-                    if (arm == 0) reference[round][q] = hits else try std.testing.expectEqualSlices(u64, &reference[round][q], &hits);
+                    if (position == 0) reference[round][q] = hits else try std.testing.expectEqualSlices(u64, &reference[round][q], &hits);
                 }
-                const cost = if (concurrent) CheckpointCost{} else try Driver.publish(&idx, if (round == 0) .full else layout, through);
-                if (lifecycle and round == 0) try Driver.beginSuffix(&idx);
+                const cost = if (concurrent) CheckpointCost{} else try Driver.publish(idx, if (round == 0) .full else layout, through);
+                if (lifecycle and round == 0) try Driver.beginSuffix(idx);
                 if (round > 0) {
                     apply_ns += elapsed;
                     suffix.wal += cost.wal;
@@ -592,28 +649,28 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                 if (concurrent and round < 4) continue;
                 if (measure_idle and round == 4) {
                     if (lifecycle) {
-                        ingest.report(@tagName(layout), "ingest");
-                        try Driver.endSuffix(&idx, @tagName(layout), rows - base, apply_ns);
+                        ingest.report(label, "ingest");
+                        try Driver.endSuffix(idx, label, rows - base, apply_ns);
                     }
                     const before_probes = platform.process_memory.processDiskBytes();
-                    try probe.wave(&idx, @tagName(layout), "published_first", 1);
-                    try probe.wave(&idx, @tagName(layout), "published_warm", 4);
-                    reportIo(@tagName(layout), "published", before_probes);
+                    try probe.wave(idx, label, "published_first", 1);
+                    try probe.wave(idx, label, "published_warm", 4);
+                    reportIo(label, "published", before_probes);
                     continue;
                 }
                 for (0..count) |q| {
-                    const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(&idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5, k);
+                    const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5, k);
                     try std.testing.expectEqualSlices(u64, &reference[round][q], &hits);
                 }
             }
-            if (measure_idle and (layout == .rows or lifecycle)) {
+            if (measure_idle and (row_arm or lifecycle)) {
                 const before_drain = platform.process_memory.processDiskBytes();
-                try Driver.drain(&idx, rows, &probe, @tagName(layout), lifecycle);
-                reportIo(@tagName(layout), "drain", before_drain);
+                try Driver.drain(idx, rows, &probe, label, lifecycle);
+                reportIo(label, "drain", before_drain);
                 const before_search = platform.process_memory.processDiskBytes();
-                try probe.wave(&idx, @tagName(layout), "drained_first", 1);
-                try probe.wave(&idx, @tagName(layout), "drained_warm", 8);
-                reportIo(@tagName(layout), "steady", before_search);
+                try probe.wave(idx, label, "drained_first", 1);
+                try probe.wave(idx, label, "drained_warm", 8);
+                reportIo(label, "steady", before_search);
                 if (lifecycle) {
                     steady[arm] = probe.last_p95_ns orelse return error.InsufficientSteadySamples;
                     ingest_ns[arm] = apply_ns;
@@ -621,85 +678,43 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                     if (apply_ns == 0) return error.NoApplyTime;
                 }
             }
-            close_start = now();
         }
-        const open_start = now();
-        var reopened = try hbc.HBCIndex.open(alloc, dir.path().ptr, config);
-        defer reopened.close();
-        reopened.setIo(runtime.io());
-        reopened.attachResourceManager(&resources);
-        reopened.setExternalVectorLoader(&source, Source.load);
-        if (batch) reopened.setExternalVectorBatchScratchLoader(&source, Source.batch);
-        reopened.setBypassExternalVectorCache(true);
-        try reopened.activateExperimentalPostingReads(rows);
-        const opened = now();
-        if (reopened.stats().active_count != rows) return error.IncompleteReopen;
-        var correct: usize = 0;
-        for (0..count) |q| {
-            const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(&reopened)), data.queries[q * data.dims ..][0..data.dims], rows, 0.5, k);
-            try std.testing.expectEqualSlices(u64, &reference[4][q], &hits);
-            for (hits) |id| correct += @intFromBool(std.mem.indexOfScalar(u64, &data.truth[q], id) != null);
-        }
-        const probes = probe_ns[0 .. count * 4];
-        std.mem.sort(u64, probes, {}, std.sort.asc(u64));
+        if (lifecycle and position == 0) continue;
         if (lifecycle) {
-            if (arm == 1) {
-                // Reopen both completed representations at the same boundary.
-                // Alternate first mover for every query on successive waves.
-                var defaults = @import("resource_manager.zig").ResourceManager.init(.{});
-                defer defaults.deinit(alloc);
-                defaults.dense_batch_row_repack = false;
-                defaults.dense_defer_age_repack = false;
-                defaults.dense_batch_scalar_metadata = false;
-                defaults.dense_stage_hot_rows = false;
-                defaults.dense_delta_metadata_ranges = false;
-                defaults.dense_posting_row_deltas = false;
-                defaults.dense_trim_row_delta = false;
-                defaults.dense_trim_row_wal = false;
-                defaults.dense_ingest_row_repack = false;
-                var control = try hbc.HBCIndex.open(alloc, control_dir.?.path().ptr, config);
-                defer control.close();
-                control.setIo(runtime.io());
-                control.attachResourceManager(&defaults);
-                control.setExternalVectorLoader(&source, Source.load);
-                if (batch) control.setExternalVectorBatchScratchLoader(&source, Source.batch);
-                control.setBypassExternalVectorCache(true);
-                try control.activateExperimentalPostingReads(rows);
-                if (control.stats().active_count != rows) return error.IncompleteReopen;
-                const indexes = [_]*hbc.HBCIndex{ &control, &reopened };
-                var samples = [_]ServingProbe.Summary{ .{}, .{} };
-                var streams: [2]ServingProbe = @splat(.{ .data = &data, .expected = reference[4][0..count] });
-                const start_io = platform.process_memory.processDiskBytes();
-                for (0..34) |wave| {
-                    for (0..count) |q| {
-                        const first = (wave + q) % 2;
-                        for ([_]usize{ first, 1 - first }) |which| {
-                            const sample = try streams[which].run(indexes[which]);
-                            if (wave >= 2) samples[which].add(sample);
-                        }
-                    }
-                }
-                reportIo("both", "interleaved", start_io);
-                for (&samples, 0..) |*stats, which| {
-                    stats.report(@tagName(layouts[which]), "interleaved");
-                    if (stats.n < 20) return error.InsufficientSteadySamples;
-                    paired[which] = stats.times[(stats.n * 95 - 1) / 100];
-                }
-            }
-            std.debug.print("checkpoint_recovery arm={s} inserted={} close_ns={} reopen_ns={} recall_hits={} recall_total={} ordered=true\n", .{ @tagName(layout), rows - base, open_start - close_start, opened - open_start, correct, count * k });
-            continue;
+            live_ok = try pairedSearch(slots, &data, reference[4][0..count], "live_pair", calibration);
         }
-        std.debug.print("checkpoint_suffix arm={s} inserted={} apply_ns={} build_ns={} publish_ns={} wal={} written={} bytes_per_row={} probes={} probe_p95_ns={} close_ns={} reopen_ns={} recall_hits={} recall_total={}\n", .{
-            @tagName(layout), rows - base, apply_ns, suffix.build_ns, suffix.publish_ns, suffix.wal, suffix.segment, (suffix.wal + suffix.segment) / (rows - base), probes.len, probes[(probes.len * 95 - 1) / 100], open_start - close_start, opened - open_start, correct, count * k,
-        });
+        for (slots, 0..) |*completed, which| {
+            const close_start = now();
+            completed.index.close();
+            completed.opened = false;
+            const open_start = now();
+            const reopened = try completed.open(alloc, config, runtime.io(), batch);
+            try reopened.activateExperimentalPostingReads(rows);
+            const opened = now();
+            if (reopened.stats().active_count != rows) return error.IncompleteReopen;
+            var correct: usize = 0;
+            for (0..count) |q| {
+                const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(reopened)), data.queries[q * data.dims ..][0..data.dims], rows, 0.5, k);
+                try std.testing.expectEqualSlices(u64, &reference[4][q], &hits);
+                for (hits) |id| correct += @intFromBool(std.mem.indexOfScalar(u64, &data.truth[q], id) != null);
+            }
+            if (lifecycle) {
+                std.debug.print("checkpoint_recovery arm={s} inserted={} close_ns={} reopen_ns={} recall_hits={} recall_total={} ordered=true\n", .{ if (calibration and which == 1) "defaults_repeat" else @tagName(layouts[which]), rows - base, open_start - close_start, opened - open_start, correct, count * k });
+                continue;
+            }
+            const probes = probe_ns[0 .. count * 4];
+            std.mem.sort(u64, probes, {}, std.sort.asc(u64));
+            std.debug.print("checkpoint_suffix arm={s} inserted={} apply_ns={} build_ns={} publish_ns={} wal={} written={} bytes_per_row={} probes={} probe_p95_ns={} close_ns={} reopen_ns={} recall_hits={} recall_total={}\n", .{
+                label, rows - base, apply_ns, suffix.build_ns, suffix.publish_ns, suffix.wal, suffix.segment, (suffix.wal + suffix.segment) / (rows - base), probes.len, probes[(probes.len * 95 - 1) / 100], open_start - close_start, opened - open_start, correct, count * k,
+            });
+        }
     }
     if (lifecycle) {
         const search_ok = steadyPass(steady[0], steady[1]);
         const ingest_ok = ingest_ns[0] > 0 and ingest_ns[1] > 0 and @as(u128, ingest_ns[0]) * 100 > @as(u128, ingest_ns[1]) * 95;
-        std.debug.print("checkpoint_gate ordered=true defaults_ns={} candidate_ns={} steady_ok={} throughput_ok={}\n", .{ steady[0], steady[1], search_ok, ingest_ok });
-        const paired_ok = steadyPass(paired[0], paired[1]);
-        std.debug.print("checkpoint_interleaved defaults_ns={} candidate_ns={} paired_ok={}\n", .{ paired[0], paired[1], paired_ok });
-        if (!search_ok or !paired_ok) return error.SteadySearchRegression;
+        std.debug.print("checkpoint_{s} ordered=true defaults_ns={} candidate_ns={} steady_ok={} throughput_ok={}\n", .{ if (calibration) "calibration" else "gate", steady[0], steady[1], search_ok, ingest_ok });
+        const paired_ok = try pairedSearch(slots, &data, reference[4][0..count], "interleaved", calibration);
+        if (!search_ok or !live_ok or !paired_ok) return error.SteadySearchRegression;
         if (!ingest_ok) return error.IngestThroughputRegression;
     }
 }

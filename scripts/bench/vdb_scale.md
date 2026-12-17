@@ -137,6 +137,29 @@ the initial capture. Report the initial build cost separately since
 this changes the starting representation. Both switches are test-only.
 The full and delta controls always start with classic leaves.
 
+### Isolate metadata directory lookups
+
+From `zig/`, compare the default value and tombstone probes with the
+single seek used by filtered immutable overlays.
+
+```sh
+zig test -O ReleaseFast --dep antfly_hash \
+  -Mroot=lib/vectorindex/src/posting_metadata_bench.zig \
+  -Mantfly_hash=lib/hash/src/mod.zig --test-filter 'compare immutable overlay'
+```
+
+Each distribution exercises 327,680 lookups in sorted batches of 128.
+The filter admits every key so this measures the cost after filtering,
+including misses. Compare resolved positions, values and deletions. Keep
+these CPU timings separate from physical I/O and full search latency.
+
+For a server comparison of the same storage settings, use `--arm row_batch`
+and compare with `--policy row_batch` using shipping, row_repack and row_batch
+receipts. This adds idle batching, age deferral and metadata ranges to
+row_repack. Require a published delta with more than 64 repacked leaves
+and ordered rankings before and after restart. This measures the combined
+policy. Individual switch effects require separate controls.
+
 ### Gate search through consolidation
 
 From `zig/`, run the paired ReleaseFast test on the 16,384-row public
@@ -165,6 +188,13 @@ export ANTFLY_EXPERIMENT_DEFER_AGE_REPACK=1
 Run the branches serially with no competing builds. Retain every pair,
 including failures. Compare each candidate with its own control. A fast
 reopen does not excuse a regression immediately after consolidation.
+
+For an order check, set `ANTFLY_BENCH_ROWS_FIRST=1`. This reverses
+build order and uses the candidate as the first ranking reference.
+All ratios still use defaults as the denominator. Separately set
+`ANTFLY_BENCH_DEFAULTS_PAIR=1` to build defaults twice. This diagnostic
+prints `checkpoint_calibration` instead of `checkpoint_gate` and cannot
+qualify the candidate. Use only one of these switches at a time.
 
 The control uses the current PR's default posting representation and
 scheduler. The candidate enables native rows and trimmed row deltas.
@@ -197,12 +227,15 @@ It excludes HTTP, text indexing, tenant policy and production disk limits.
 * **Drained** requires consolidation through the final sequence. Compare
   first-wave latency and 64 warm searches separately. Reopen and compare
   every ordered ID again, then report recall against exhaustive truth.
-* **Interleaved** keeps the two completed databases on disk. After reopen,
-  warm each with two waves, then alternate which arm runs each query first
-  over 32 waves. With eight questions this yields 256 requests per arm.
-  The same loader, revision boundary and ordered-result checks apply.
-  The paired p95 must independently meet the 5% limit. The original
-  post-drain gate still applies, even when the paired comparison passes.
+* **Live pair** keeps both completed indexes open. Warm each with two
+  waves and alternate the first arm on every question and successive
+  waves. Compare 32 timed waves, or 256 searches per arm for eight
+  questions. This separates timing differences between sequential runs
+  from costs specific to the live generations.
+* **Interleaved** repeats that comparison after closing and reopening
+  each database. Use the same revision, loader and ordered-result checks.
+  Both paired p95 measurements must independently meet the 5% limit.
+  The original post-drain gate still applies.
 
 Reject missing ingestion or build overlap, changed rankings, unfinished
 debt, a steady warm p95 increase of 5% or more, or an indexing throughput
@@ -333,6 +366,11 @@ do
 done
 python vdb_compare.py --device "$DEVICE" --policy broad trial-shipping trial-broad
 ```
+
+After the final seed acknowledgement the driver samples both index
+backlogs every 30 seconds and at readiness. Check `progress.jsonl` for
+drain records and `summary.json` for the drain outcome and elapsed
+`seed_drain_s`. Acknowledgement alone cannot certify the snapshot.
 
 Each trial mounts the seed read-only in a helper, copies it into a new
 volume and verifies its contents before starting the server. Allow room

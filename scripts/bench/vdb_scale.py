@@ -162,6 +162,25 @@ def wait(check, seconds):
         time.sleep(0.1)
 
 
+def wait_for_seed(receipt, ready, sample, timer=clock):
+    """Keep recording backlog after the final seed write until both indexes serve."""
+    start = timer()
+    last = None
+
+    def check():
+        nonlocal last
+        done = ready()
+        now = timer()
+        if done or last is None or now - last >= 30:
+            sample()
+            last = now
+        if done:
+            receipt["seed_drain_s"] = now - start
+        return done
+
+    wait_for_drain(receipt, check)
+
+
 def dense_ready(s, count):
     return (
         s.get("total_indexed") == count
@@ -443,6 +462,14 @@ POLICY_FLAGS = {
     "rows": ROW_STORAGE,
     "row_wal": (*ROW_STORAGE, "TRIM_ROW_WAL"),
     "row_repack": (*ROW_STORAGE, "TRIM_ROW_WAL", "INGEST_ROW_REPACK"),
+    "row_batch": (
+        *ROW_STORAGE,
+        "TRIM_ROW_WAL",
+        "INGEST_ROW_REPACK",
+        "BATCH_ROW_REPACK",
+        "DEFER_AGE_REPACK",
+        "DELTA_METADATA_RANGES",
+    ),
 }
 
 
@@ -846,6 +873,37 @@ def run(a):
         with (root / "progress.jsonl").open("a") as f:
             print(json.dumps(rec), file=f)
 
+    def record_load(table, rows, prefix, started, draining=False):
+        rec = {
+            "table": table,
+            "rows": rows,
+            "elapsed": clock() - started,
+        }
+        if draining:
+            rec["phase"] = "drain"
+        rec["dense"] = observe(rec, started, "dense", lambda: status(table))
+        rec["text"] = observe(
+            rec,
+            started,
+            "text",
+            lambda: call(table + "/indexes/full_text_index_v0")["status"],
+        )
+        rec["serving"] = observe(rec, started, "serving", lambda: status("serve"))
+        rec["system"] = observe(rec, started, "system", sample)
+        rec["host_free"] = shutil.disk_usage(root).free
+        record(rec, started)
+        print(
+            table,
+            rows,
+            "drain" if draining else round((rows - prefix) / rec["elapsed"], 1),
+            rec["dense"].get("total_indexed"),
+            rec["text"].get("total_indexed"),
+            flush=True,
+        )
+        save()
+        if min(rec["host_free"], rec["system"]["disk_free"]) < 18 * 2**30:
+            raise OSError("disk reserve")
+
     def load(table, count, start_time=None):
         prefix = offset if table == "replacement" else 0
         seen = seed_ids if prefix else bytearray(N)
@@ -890,38 +948,12 @@ def run(a):
                 ):
                     witnesses[rows] = (key, v)
                     prior_targets[rows] = target_before_batch
+            if table == "replacement" and a.seed_only:
+                receipt["acknowledged"] = rows
             batch.clear()
             if clock() - mark >= 30 or rows == count:
                 mark = clock()
-                rec = {
-                    "table": table,
-                    "rows": rows,
-                    "elapsed": mark - started,
-                }
-                rec["dense"] = observe(rec, started, "dense", lambda: status(table))
-                rec["text"] = observe(
-                    rec,
-                    started,
-                    "text",
-                    lambda: call(table + "/indexes/full_text_index_v0")["status"],
-                )
-                rec["serving"] = observe(
-                    rec, started, "serving", lambda: status("serve")
-                )
-                rec["system"] = observe(rec, started, "system", sample)
-                rec["host_free"] = shutil.disk_usage(root).free
-                record(rec, started)
-                print(
-                    table,
-                    rows,
-                    round((rows - prefix) / (mark - started), 1),
-                    rec["dense"].get("total_indexed"),
-                    rec["text"].get("total_indexed"),
-                    flush=True,
-                )
-                save()
-                if min(rec["host_free"], rec["system"]["disk_free"]) < 18 * 2**30:
-                    raise OSError("disk reserve")
+                record_load(table, rows, prefix, started)
         if table == "replacement" and a.seed_only:
             (root / "ids.bin").write_bytes(seen)
         return key, v
@@ -1014,8 +1046,13 @@ def run(a):
             json.dumps(expected).encode()
         ).hexdigest()
         if a.seed_only:
-            last, packed = load("replacement", a.rows)
-            wait(lambda: ready("replacement", a.rows), 7200)
+            started = clock()
+            last, packed = load("replacement", a.rows, started)
+            wait_for_seed(
+                receipt,
+                lambda: ready("replacement", a.rows),
+                lambda: record_load("replacement", a.rows, 0, started, draining=True),
+            )
             if not lexical("replacement", last) or last not in search(
                 "replacement", packed
             ):
