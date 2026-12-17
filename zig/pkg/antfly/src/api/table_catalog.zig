@@ -426,6 +426,8 @@ pub const CatalogSource = struct {
                 .linearizable_routing_snapshot = metadataServerLinearizableRoutingSnapshot,
                 .linearizable_table_routing_snapshot = metadataServerLinearizableTableRoutingSnapshot,
                 .owner_readiness = metadataServerOwnerReadiness,
+                .statement_frontier = readStatementFrontier(metadata_server.MetadataServer).lookup,
+                .statement_base = readStatementFrontier(metadata_server.MetadataServer).prepare,
                 .decision_admission = metadataServerDecisionAdmission,
                 .privacy_policy_binding = metadataServerPrivacyPolicyBinding,
                 .free_routing_snapshot = metadataServerFreeRoutingSnapshot,
@@ -583,6 +585,22 @@ pub fn repairFenceDigest(topology_epoch: u64, table_id: u64) std.hash.Wyhash {
     var digest = std.hash.Wyhash.init(topology_epoch);
     digest.update(std.mem.asBytes(&table_id));
     return digest;
+}
+
+test "retained read client search cohort uses the serving metadata group for both frontier operations" {
+    var service: metadata_service.MetadataHttpService = undefined;
+    service.metadata_group_id = 9;
+    var server: metadata_server.MetadataServer = undefined;
+    server.svc = &service;
+    // No group mismatch or expired request may touch the uninitialized Raft host.
+    for ([_]CatalogSource{ CatalogSource.fromMetadataHttpService(&service), CatalogSource.fromMetadataServer(&server) }) |source| {
+        const recovery = source.statementRecovery() orelse return error.MissingStatementFrontier;
+        try std.testing.expectError(error.CatalogGenerationChanged, recovery.lookup(recovery.ptr, std.testing.allocator, 8, 2, .{}));
+        try std.testing.expectError(error.CatalogGenerationChanged, source.statementIssuance(8, @splat(1), 2, &.{}, &.{}, .{}));
+        const expired = RoutingBudget{ .deadline_ns = 0 };
+        try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, recovery.lookup(recovery.ptr, std.testing.allocator, 9, 2, expired));
+        try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, source.statementIssuance(9, @splat(1), 2, &.{}, &.{}, expired));
+    }
 }
 
 test "retained read client search cohort reaches metadata owner through nested routing sessions" {
@@ -3537,7 +3555,8 @@ fn metadataServiceLinearizableTableRoutingSnapshot(ptr: *anyopaque, table_name: 
 fn readStatementFrontier(comptime Service: type) type {
     return struct {
         fn prepare(ptr: *anyopaque, group: u64, incarnation: [32]u8, table: u64, ids: []const u64, ranges: []CatalogSource.Issuance.Range, budget: RoutingBudget) !?CatalogSource.Issuance {
-            const svc: *Service = @ptrCast(@alignCast(ptr));
+            const owner: *Service = @ptrCast(@alignCast(ptr));
+            const svc = if (Service == metadata_server.MetadataServer) owner.svc else owner;
             if (svc.metadata_group_id != group) return error.CatalogGenerationChanged;
             try budget.checkpoint();
             try svc.ensureLinearizableReadWithContext(.{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = budget.cancellation });
@@ -3548,7 +3567,8 @@ fn readStatementFrontier(comptime Service: type) type {
         }
 
         fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: u64, budget: RoutingBudget) !?[]u8 {
-            const svc: *Service = @ptrCast(@alignCast(ptr));
+            const owner: *Service = @ptrCast(@alignCast(ptr));
+            const svc = if (Service == metadata_server.MetadataServer) owner.svc else owner;
             if (svc.metadata_group_id != group) return error.CatalogGenerationChanged;
             try budget.checkpoint();
             // Only lagging cohorts without a usable cut arrive here. A cold
