@@ -7312,6 +7312,7 @@ fn computeTermsAggregation(
     defer child_aggs.deinit(alloc);
 
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
         var field = try storedFieldValue(alloc, stored, request.field) orelse continue;
         defer field.deinit();
@@ -7345,6 +7346,7 @@ fn computeTermsAggregation(
         alloc.free(buckets);
     }
     for (entries.items[0..limit], 0..) |entry, idx| {
+        try ctx.control.check();
         const grouped_hits = grouped.get(entry.key).?.items;
         const nested = blk: {
             if (child_aggs.primary.len == 0) break :blk try alloc.alloc(SearchAggregationResult, 0);
@@ -7406,6 +7408,7 @@ fn computeCompositeTermsAggregation(
     defer child_aggs.deinit(alloc);
 
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
         var components = try alloc.alloc(CompositeTermComponents, request.fields.len);
         var components_filled: usize = 0;
@@ -7455,6 +7458,7 @@ fn computeCompositeTermsAggregation(
         alloc.free(buckets);
     }
     for (entries.items[0..limit], 0..) |entry, idx| {
+        try ctx.control.check();
         const grouped_hits = grouped.get(entry.key).?.items;
         const nested = blk: {
             if (child_aggs.primary.len == 0) break :blk try alloc.alloc(SearchAggregationResult, 0);
@@ -8223,7 +8227,7 @@ fn computeGeohashGridAggregation(
     hits: []const types.SearchHit,
     ctx: Context,
 ) anyerror!SearchAggregationResult {
-    if (request.field.len == 0 or request.geohash_precision == 0) return error.InvalidAggregation;
+    if (request.field.len == 0 or request.geohash_precision == 0 or request.geohash_precision > 12) return error.InvalidAggregation;
     const child_aggs = try splitAggregationRequests(alloc, request.aggregations);
     defer child_aggs.deinit(alloc);
 
@@ -9152,6 +9156,39 @@ test "significant_terms uses the configured field analyzer for foreground and ba
     try std.testing.expectEqualStrings("New \"York", parsed_key.value.string);
     try std.testing.expectEqual(@as(i64, 1), aggregations[0].buckets[0].bg_count.?);
     try std.testing.expectEqual(@as(i64, 1), aggregations[0].buckets[1].bg_count.?);
+}
+
+test "nested statement histogram and grouped reductions unwind allocation failures" {
+    const Fixture = struct {
+        const hits = [_]types.SearchHit{
+            .{ .id = @constCast("a"), .stored_data = @constCast("{\"n\":1,\"s\":\"alpha\",\"p\":{\"lat\":40,\"lon\":10}}") },
+            .{ .id = @constCast("b"), .stored_data = @constCast("{\"n\":2,\"s\":\"beta\",\"p\":{\"lat\":-20,\"lon\":30}}") },
+        };
+        fn run(a: Allocator, req: SearchAggregationRequest) !void {
+            var result = if (std.mem.eql(u8, req.type, "terms"))
+                try computeTermsAggregation(a, req, &hits, .{})
+            else if (std.mem.eql(u8, req.type, "range"))
+                try computeRangeAggregation(a, req, &hits, .{})
+            else if (std.mem.eql(u8, req.type, "histogram"))
+                try computeHistogramAggregation(a, req, &hits, .{})
+            else
+                try computeGeohashGridAggregation(a, req, &hits, .{});
+            defer result.deinit(a);
+            try std.testing.expectEqual(@as(usize, 2), result.buckets.len);
+        }
+    };
+    try std.testing.expectError(error.InvalidAggregation, computeGeohashGridAggregation(std.testing.allocator, .{ .name = "cells", .type = "geohash_grid", .field = "p", .geohash_precision = 13 }, &Fixture.hits, .{}));
+    for ([_]SearchAggregationRequest{
+        .{ .name = "numbers", .type = "histogram", .field = "n", .interval = 1 },
+        .{ .name = "terms", .type = "terms", .field = "s" },
+        .{ .name = "pairs", .type = "terms", .field = "s", .fields = &.{ "s", "n" } },
+        .{ .name = "ranges", .type = "range", .field = "n", .ranges = &.{ .{ .name = "low", .end = 2 }, .{ .name = "high", .start = 2 } } },
+        .{ .name = "cells", .type = "geohash_grid", .field = "p", .geohash_precision = 3 },
+    }) |parent| {
+        var request = parent;
+        request.aggregations = &.{.{ .name = "labels", .type = "terms", .field = "s" }};
+        try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{request});
+    }
 }
 
 test "nested statement histogram unwinds after partial child reduction" {
