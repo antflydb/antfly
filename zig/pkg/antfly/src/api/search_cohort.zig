@@ -215,9 +215,17 @@ pub fn Cohort(comptime Pin: type) type {
             return error.CatalogGenerationChanged;
         }
 
+        /// The response owns its rows after reduction. Detach the readers
+        /// before transport backpressure, leaving deferred cleanup harmless.
+        pub fn releasePins(self: *@This()) void {
+            const readers = self.readers;
+            self.readers = &.{};
+            releaseReaders(Pin, readers);
+            self.alloc.free(readers);
+        }
+
         pub fn deinit(self: *@This()) void {
-            releaseReaders(Pin, self.readers);
-            self.alloc.free(self.readers);
+            self.releasePins();
             self.* = undefined;
         }
     };
@@ -352,6 +360,12 @@ fn alignAtFence(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
             if (entry.proof.read_revision == target) continue;
             try opts.check();
             budget.checkpoint() catch |err| return if (err == error.CatalogRoutingSnapshotTimeout) error.IndexRebuilding else err;
+            // Prefer a native pair retained by the original owner. Replay
+            // may already have replaced its latest published generation.
+            if (try consumeReservation(Pin, entry, target)) {
+                pending -= 1;
+                continue;
+            }
             try part.admit(part.ctx);
             var replacement = try repin(Pin, alloc, part, opts);
             var transferred = false;
@@ -361,8 +375,15 @@ fn alignAtFence(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
             if (next.publication == null or next.range_digest == null or
                 !std.mem.eql(u8, &next.publication.?, &prior.publication.?) or
                 !std.mem.eql(u8, &next.range_digest.?, &prior.range_digest.?) or
-                next.schema_version != prior.schema_version or next.target_revision < target or next.read_revision > target)
+                next.schema_version != prior.schema_version or next.target_revision < target)
                 return error.IndexRebuilding;
+            if (next.read_revision > target) {
+                // Publication can race the poll above. Once a later view is
+                // visible, only the original reservation can supply this cut.
+                if (!try consumeReservation(Pin, entry, target)) return error.IndexRebuilding;
+                pending -= 1;
+                continue;
+            }
             if (next.read_revision != target) continue;
             if (next.identity_generation != (prior.target_identity_generation orelse prior.identity_generation))
                 return error.IndexRebuilding;
@@ -374,6 +395,17 @@ fn alignAtFence(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
         if (pending == 0) return;
     }
     return error.IndexRebuilding;
+}
+
+fn consumeReservation(comptime Pin: type, entry: *Reader(Pin), target: u64) !bool {
+    if (comptime !@hasDecl(Pin, "alignReserved")) return false;
+    if (!try entry.value.alignReserved()) return false;
+    const identity = entry.value.identity();
+    if (entry.value.revision() != target or identity !=
+        (entry.proof.target_identity_generation orelse entry.proof.identity_generation)) return error.CatalogGenerationChanged;
+    entry.proof.read_revision = target;
+    entry.proof.identity_generation = identity;
+    return true;
 }
 
 fn repin(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), opts: Options) !Reader(Pin) {

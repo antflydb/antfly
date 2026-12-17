@@ -3500,11 +3500,17 @@ pub const ProvisionedTableReadSource = struct {
     // Reacquire the whole vector only during admission. Each attempt
     // has unwound all fences, prepared tokens and readers before waiting.
     // Never retry scoring, projection or delivery.
-    fn acquireStatement(self: *ProvisionedTableReadSource, comptime local: bool, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) !(if (local) LocalRankedCohort else @import("search_cohort.zig").Cohort(RoutedRankedPin)) {
+    fn acquireStatement(self: *ProvisionedTableReadSource, comptime local: bool, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, minimum: []const db_mod.types.ShardMinimum, consistency: raft_mod.ReadConsistency) !(if (local) LocalRankedCohort else @import("search_cohort.zig").Cohort(RoutedRankedPin)) {
         const deadline = @min(req.execution_deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
         const budget = self.catalog.budget(self.catalog.deadlineFrom(.{ .deadline_ns = deadline }));
         if (req.prepared_read_table_id != 0 and req.prepared_read_table_id != prepared.table_id)
             return error.CatalogGenerationChanged;
+        // Validate the complete cover before admission. The route also
+        // rejects duplicate group IDs before acquiring any owner fences.
+        if (minimum.len != 0) {
+            if (minimum.len != prepared.group_ids.len or minimum[0].table_id != prepared.table_id) return error.InvalidQueryRequest;
+            for (prepared.group_ids) |id| _ = try db_mod.types.ShardMinimum.lookup(minimum, id);
+        }
         // Alignment borrows the same bounded admission interval as retries.
         // Keep all attempts inside the physical owner and route lifetimes.
         prepared.replay_budget = budget;
@@ -3519,17 +3525,50 @@ pub const ProvisionedTableReadSource = struct {
         while (true) {
             try checkQueryDeadline(req);
             var candidate = (if (local) self.acquireLocalRankedCohort(a, table, prepared, req) else self.acquireOwnerRankedCohort(a, table, prepared, req, consistency)) catch |err| {
+                if (err == error.CatalogRoutingSnapshotTimeout) return error.Timeout;
                 if (err != error.Backpressured and err != error.IndexRebuilding) return err;
-                if (platform_time.monotonicNs() >= deadline) return err;
-                budget.sleepNs(delay) catch |wait_err| {
+                // Failed capture has unwound every owner. Drop structural
+                // admission before waiting so the next attempt can align
+                // replay and revalidate the pinned topology independently.
+                prepared.releaseActivity();
+                try checkQueryDeadline(req);
+                const remaining = deadline -| platform_time.monotonicNs();
+                // Backpressure describes one unsuccessful try-lock. Only
+                // the elapsed admission timeout is a terminal result.
+                const exhausted = if (err == error.Backpressured) error.Timeout else err;
+                if (remaining == 0) return exhausted;
+                budget.sleepNs(@min(delay, remaining)) catch |wait_err| {
                     try checkQueryDeadline(req);
-                    return if (wait_err == error.CatalogRoutingSnapshotTimeout) err else wait_err;
+                    return if (wait_err == error.CatalogRoutingSnapshotTimeout) exhausted else wait_err;
                 };
                 delay = @min(delay * 2, 25 * std.time.ns_per_ms);
                 continue;
             };
             const cohort = if (local) &candidate.pins else &candidate;
             const now = platform_time.monotonicNs();
+            // A valid cut may still be too early for read-your-writes.
+            // Release the entire cohort before sleeping, then retry under
+            // the original budget. Never combine proofs across attempts.
+            if (minimum.len != 0) {
+                var satisfied = true;
+                for (cohort.readers) |entry| {
+                    const floor = db_mod.types.ShardMinimum.lookup(minimum, entry.proof.group_id) catch |err| {
+                        candidate.deinit();
+                        return err;
+                    };
+                    if (entry.proof.read_revision < floor) satisfied = false;
+                }
+                if (!satisfied) {
+                    candidate.deinit();
+                    prepared.releaseActivity();
+                    try checkQueryDeadline(req);
+                    if (now >= deadline) return error.Timeout;
+                    budget.sleepNs(@min(delay, deadline - now)) catch |err|
+                        return if (err == error.CatalogRoutingSnapshotTimeout) error.Timeout else err;
+                    delay = @min(delay * 2, 25 * std.time.ns_per_ms);
+                    continue;
+                }
+            }
             if (now >= prefer_until or projection_retries >= 8 or !cohort.projectionPending()) return candidate;
             projection_retries += 1;
             // No projection has executed yet. Drop all readers and owners
@@ -3537,7 +3576,10 @@ pub const ProvisionedTableReadSource = struct {
             // scan, without mixing partials or reopening after execution.
             candidate.deinit();
             prepared.releaseActivity();
-            try budget.sleepNs(@min(delay, prefer_until - now));
+            budget.sleepNs(@min(delay, prefer_until - now)) catch |err| {
+                try checkQueryDeadline(req);
+                return if (err == error.CatalogRoutingSnapshotTimeout) error.Timeout else err;
+            };
             delay = @min(delay * 2, 25 * std.time.ns_per_ms);
         }
     }
@@ -5402,7 +5444,7 @@ pub const ProvisionedTableReadSource = struct {
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !?query_api.QueryResponse {
         const local = origin.local_read_source orelse return null;
-        if ((!local.remote_statement_fences_safe and !local.standalone_statement_owner) or span.group_ids.len < 2 or
+        if ((!local.remote_statement_fences_safe and !local.standalone_statement_owner) or (span.group_ids.len < 2 and req.minimum_shard_revisions.len == 0) or
             req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or
             req.field_projection_json.len != 0 or
             req.include_stored != (req.include_all_fields or req.fields.len != 0)) return null;
@@ -5431,7 +5473,7 @@ pub const ProvisionedTableReadSource = struct {
             };
         }
         const coordinator = if (comptime hosted) &adapter else origin;
-        var pins = try coordinator.acquireStatement(false, alloc, table, if (comptime hosted) &borrowed else span, shard, consistency);
+        var pins = try coordinator.acquireStatement(false, alloc, table, if (comptime hosted) &borrowed else span, shard, req.minimum_shard_revisions, consistency);
         defer pins.deinit();
         try requireRankedRanges(&pins, ranges);
         // Local hydration and remote encoding already projected each row.
@@ -5505,8 +5547,15 @@ pub const ProvisionedTableReadSource = struct {
                     try entry.value.validateCurrent();
                 }
                 try checkQueryDeadline(state.request.*);
+                // The encoded plan owns its metadata and projected columns.
+                // Finalized source bytes belong to merged hits, which live
+                // through delivery. No operator may revisit an owner here.
+                state.cohort.releasePins();
+                try checkQueryDeadline(state.request.*);
             }
         };
+        if (pins.readers.len == 0) return error.CatalogGenerationChanged;
+        meta.revision_table_id = pins.readers[0].proof.table_id;
         var handoff = Handoff{ .cohort = pins, .request = &req };
         try checkQueryDeadline(req);
         meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));
@@ -5546,13 +5595,13 @@ pub const ProvisionedTableReadSource = struct {
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
         if (prepared.full_ranked_span and req.native_query_cut == null and (queryNeedsDistributedTextStats(req) or statement_fusion.vectorOnly(req) or primaryReduction(req) or try temporalReduction(alloc, req)))
             try routing_session.requireFullRoute(table_name, &prepared, routed.catalog.budget(queryRoutingDeadline(routed.catalog, req)));
-        if (group_ids.len > 1 and prepared.full_ranked_span) {
+        if ((group_ids.len > 1 or req.minimum_shard_revisions.len != 0) and prepared.full_ranked_span) {
             prepared.ranked_frontier = publishedRankedFrontier(&routing_session, prepared.table_id, req, consistency);
             if (try executeOwnerRankedQuery(routed, alloc, table_name, &prepared, routing_session.tableRanges(prepared.table_id), prepared.ranked_frontier, req, consistency, start_ns, delivery)) |page| return page;
             if (comptime !control_only_storage_sources) {
                 if (routed.local_read_source == null and routed.distributed_router == null) {
                     if (try rankedShardRequest(alloc, req)) |shard| capture: {
-                        var ranked = routed.acquireStatement(true, alloc, table_name, &prepared, shard, consistency) catch |err| switch (err) {
+                        var ranked = routed.acquireStatement(true, alloc, table_name, &prepared, shard, req.minimum_shard_revisions, consistency) catch |err| switch (err) {
                             error.UnsupportedQueryRequest => break :capture,
                             else => return err,
                         };
@@ -5563,6 +5612,7 @@ pub const ProvisionedTableReadSource = struct {
                 }
             }
         }
+        if (req.minimum_shard_revisions.len != 0) return error.UnsupportedQueryRequest;
         if (group_ids.len == 1 and !distributed_graph.supportsCrossRange(req)) {
             if ((control_only_storage_sources or routed.local_read_source != null) and delivery == null and !queryRequiresCoordinatorFinalization(req)) {
                 const local_source = try routed.groupLocalSourceForGroup(alloc, group_ids[0], table_name, .{ .deadline_ns = req.execution_deadline_ns }, req.cancellation);
@@ -8240,6 +8290,7 @@ pub const HostedProvisionedTableReadSource = struct {
         if (!isDocumentLookupBatch(req) and req.native_query_cut == null and (queryNeedsDistributedTextStats(req) or statement_fusion.vectorOnly(req) or primaryReduction(req) or try temporalReduction(alloc, req)))
             try routing_session.requireFullRoute(table_name, &route_snapshot, self.catalog.budget(queryRoutingDeadline(self.catalog, req)));
         if (try ProvisionedTableReadSource.executeOwnerRankedQuery(self, alloc, table_name, &route_snapshot, routing_session.tableRanges(route_snapshot.table_id), publishedRankedFrontier(&routing_session, route_snapshot.table_id, req, consistency), req, consistency, start_ns, delivery)) |page| return page;
+        if (req.minimum_shard_revisions.len != 0) return error.UnsupportedQueryRequest;
         if (delivery == null and group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(req)) {
             var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids[0], routePolicyForConsistency(consistency))) orelse return null;
             defer route.deinit(alloc);
@@ -10100,11 +10151,12 @@ fn validateRequiredIdentityGenerations(
 // A reducer needing another data source cannot use this path.
 /// ReadIndex still admits each owner and determines its current target.
 /// An explicit published query can use a proven earlier set. An implicit
-/// linearizable request, minimum or retained cut must keep its own barrier.
+/// linearizable request, scalar minimum or retained cut keeps its barrier.
+/// A vector floor is checked against every acquired reader before use.
 pub fn publishedRankedFrontier(session: *const table_catalog.RoutingSession, table_id: u64, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) ?*@import("search_cohort.zig").Frontier {
     if (req.minimum_revision != null or req.native_query_cut != null or req.remote_snapshot != null) return null;
     if (req.read_mode) |mode| {
-        if (mode != .published) return null;
+        if (mode != .published and !(mode == .at_least and req.minimum_shard_revisions.len != 0)) return null;
     } else if (consistency != .stale) return null;
     return session.rankedFrontier(table_id);
 }
@@ -10141,11 +10193,21 @@ fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest
 }
 
 pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
+    if (req.minimum_shard_revisions.len != 0) {
+        if (req.read_mode != .at_least or req.minimum_revision != null) return error.InvalidQueryRequest;
+        // The coordinator owns the lower bound. A storage owner must
+        // never wait for replay while holding another owner's fence.
+        var shard_input = req;
+        shard_input.minimum_shard_revisions = &.{};
+        shard_input.minimum_revision_token = null;
+        shard_input.read_mode = .published;
+        return rankedShardRequest(alloc, shard_input);
+    }
     const temporal = try temporalReduction(alloc, req);
     if ((!queryNeedsDistributedTextStats(req) and !statement_fusion.vectorOnly(req) and !primaryReduction(req) and !temporal) or req.native_query_cut != null or req.minimum_revision != null or
         req.identity_read_generation != null or (req.read_mode != null and req.read_mode != .published) or
         req.document_authority_mode != .none or ((req.count_only or req.limit == 0) and req.aggregations_json.len == 0) or
-        req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0 or
+        (req.order_by.len != 0 and !statement_fusion.supportsOrder(req)) or req.search_after.len != 0 or req.search_before.len != 0 or
         (req.hierarchy_group_level == .unit and (req.limit == 0 or req.full_text_queries.len > 1 or req.highlight != null or
             (if (req.hierarchy_grouped_matches) req.return_mode != .unit_with_chunks else req.return_mode != .unit))) or
         (req.hierarchy_group_level == .source and req.hierarchy_grouped_matches and
@@ -10163,6 +10225,7 @@ pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequ
         };
     }
     var shard = req;
+    shard.order_by = &.{};
     shard.offset = 0;
     shard.limit = try std.math.add(u32, req.limit, req.offset);
     if (!db_mod.types.canonicalHierarchyExecutionWithinBudget(shard)) return null;
@@ -10234,13 +10297,19 @@ const RoutedRankedPin = struct {
             .remote => |*read| try read.validateCurrent(),
         }
     }
-    fn identity(self: *@This()) u64 {
+    pub fn alignReserved(self: *@This()) !bool {
+        return switch (self.owner) {
+            .local => |*read| read.alignReserved(),
+            .remote => |*read| read.alignReserved(),
+        };
+    }
+    pub fn identity(self: *@This()) u64 {
         return switch (self.owner) {
             .local => |read| read.identity_generation,
             .remote => |read| read.proof.identity_generation,
         };
     }
-    fn revision(self: *@This()) u64 {
+    pub fn revision(self: *@This()) u64 {
         return switch (self.owner) {
             .local => |read| read.read_revision,
             .remote => |read| read.proof.read_revision,
@@ -14838,25 +14907,73 @@ fn computeAggregationResultsThroughKernel(
     return parseAggregationResultsFromKernel(alloc, response.bytes());
 }
 
+fn checkFoldOwnership() !void {
+    const alloc = std.testing.allocator;
+    const response_alloc = std.heap.c_allocator;
+    const response_json = try response_alloc.dupe(
+        u8,
+        "[{\"name\":\"by_status\",\"field\":\"status\",\"type\":\"terms\",\"metadata_json\":\"{\\\"source\\\":\\\"algebraic\\\"}\",\"buckets\":[{\"key_json\":\"\\\"active\\\"\",\"count\":2,\"aggregations\":[{\"name\":\"sum_score\",\"field\":\"score\",\"type\":\"sum\",\"value_json\":\"3\"}]}]}]",
+    );
+    try std.testing.expectError(error.StorageKernelFailure, parseAggregationResultsFromKernel(alloc, response_json[0 .. response_json.len - 2]));
+    const Checks = struct {
+        fn decode(a: std.mem.Allocator, payload: []const u8) !void {
+            const owned = try parseAggregationResultsFromKernel(a, payload);
+            defer db_mod.aggregations.deinitResults(a, owned);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(alloc, Checks.decode, .{response_json});
+    const results = try parseAggregationResultsFromKernel(alloc, response_json);
+    response_alloc.free(response_json);
+    defer db_mod.aggregations.deinitResults(alloc, results);
+
+    try std.testing.expectEqual(@as(usize, 1), results.len);
+    try std.testing.expectEqualStrings("by_status", results[0].name);
+    try std.testing.expectEqualStrings("{\"source\":\"algebraic\"}", results[0].metadata_json.?);
+    try std.testing.expectEqualStrings("\"active\"", results[0].buckets[0].key_json);
+    try std.testing.expectEqualStrings("sum_score", results[0].buckets[0].aggregations[0].name);
+    try std.testing.expectEqualStrings("3", results[0].buckets[0].aggregations[0].value_json.?);
+}
+
 fn parseAggregationResultsFromKernel(
     alloc: std.mem.Allocator,
     response_json: []const u8,
 ) ![]db_mod.aggregations.SearchAggregationResult {
-    const results = std.json.parseFromSliceLeaky(
-        []db_mod.aggregations.SearchAggregationResult,
-        alloc,
-        response_json,
-        .{ .allocate = .alloc_always },
-    ) catch return error.StorageKernelFailure;
-    for (results) |*aggregation| markAggregationLabelsOwned(aggregation);
-    return results;
+    // A truncated remote fold can fail after allocating nested buckets.
+    // Keep parser scratch separate from caller-owned response allocations.
+    var parsed = std.json.parseFromSlice([]db_mod.aggregations.SearchAggregationResult, alloc, response_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.StorageKernelFailure,
+    };
+    defer parsed.deinit();
+    return copyFoldedResults(alloc, parsed.value);
 }
 
-fn markAggregationLabelsOwned(result: *db_mod.aggregations.SearchAggregationResult) void {
-    result.owns_labels = true;
-    for (result.buckets) |*bucket| {
-        for (bucket.aggregations) |*child| markAggregationLabelsOwned(child);
+fn copyFoldedResults(a: std.mem.Allocator, source: []const db_mod.aggregations.SearchAggregationResult) std.mem.Allocator.Error![]db_mod.aggregations.SearchAggregationResult {
+    const results = try a.alloc(db_mod.aggregations.SearchAggregationResult, source.len);
+    var filled: usize = 0;
+    errdefer {
+        for (results[0..filled]) |*result| result.deinit(a);
+        a.free(results);
     }
+    for (results, source) |*result, input| {
+        result.* = .{ .name = "", .field = "", .type = "", .owns_labels = true };
+        filled += 1;
+        result.name = try a.dupe(u8, input.name);
+        result.field = try a.dupe(u8, input.field);
+        result.type = try a.dupe(u8, input.type);
+        if (input.value_json) |value| result.value_json = try a.dupe(u8, value);
+        if (input.metadata_json) |value| result.metadata_json = try a.dupe(u8, value);
+        result.buckets = try a.alloc(db_mod.aggregations.SearchAggregationBucket, input.buckets.len);
+        for (result.buckets) |*bucket| bucket.* = .{ .key_json = "", .count = 0 };
+        for (result.buckets, input.buckets) |*bucket, original| {
+            bucket.key_json = try a.dupe(u8, original.key_json);
+            bucket.count = original.count;
+            bucket.score = original.score;
+            bucket.bg_count = original.bg_count;
+            bucket.aggregations = try copyFoldedResults(a, original.aggregations);
+        }
+    }
+    return results;
 }
 
 fn requestWithResultIdentityGeneration(
@@ -23473,22 +23590,7 @@ fn consumerTests() type {
         }
 
         test "kernel aggregation response owns every decoded allocation after ABI buffer release" {
-            const alloc = std.testing.allocator;
-            const response_alloc = std.heap.c_allocator;
-            const response_json = try response_alloc.dupe(
-                u8,
-                "[{\"name\":\"by_status\",\"field\":\"status\",\"type\":\"terms\",\"metadata_json\":\"{\\\"source\\\":\\\"algebraic\\\"}\",\"buckets\":[{\"key_json\":\"\\\"active\\\"\",\"count\":2,\"aggregations\":[{\"name\":\"sum_score\",\"field\":\"score\",\"type\":\"sum\",\"value_json\":\"3\"}]}]}]",
-            );
-            const results = try parseAggregationResultsFromKernel(alloc, response_json);
-            response_alloc.free(response_json);
-            defer db_mod.aggregations.deinitResults(alloc, results);
-
-            try std.testing.expectEqual(@as(usize, 1), results.len);
-            try std.testing.expectEqualStrings("by_status", results[0].name);
-            try std.testing.expectEqualStrings("{\"source\":\"algebraic\"}", results[0].metadata_json.?);
-            try std.testing.expectEqualStrings("\"active\"", results[0].buckets[0].key_json);
-            try std.testing.expectEqualStrings("sum_score", results[0].buckets[0].aggregations[0].name);
-            try std.testing.expectEqualStrings("3", results[0].buckets[0].aggregations[0].value_json.?);
+            try checkFoldOwnership();
         }
 
         test "aggregation-only collection preserves controls and clears only internal hits" {
@@ -32894,6 +32996,7 @@ fn implementationTests() type {
                             try std.testing.expectEqual(0, workspace.live);
                             workspace = .{ .backing = a, .limit = 64 << 20 };
                             var recovered = try ProvisionedTableReadSource.reduceRankedPage(reader, &workspace, "docs", output, &ids, &pins, reader.monotonicNs(), null);
+                            try std.testing.expectEqual(0, pins.readers.len);
                             defer recovered.deinit(a);
                             try std.testing.expect(workspace.peak > 1 and workspace.peak <= workspace.limit);
                             try std.testing.expectEqual(0, workspace.live);
@@ -32954,6 +33057,10 @@ fn implementationTests() type {
                 }
             };
             try @import("local_search_cohort_test.zig").rankedAggregation(Owner);
+        }
+
+        test "aggregation completeness over pinned ranked rows releases partial and malformed remote folds" {
+            try checkFoldOwnership();
         }
 
         test "aggregation completeness over pinned ranked rows reaches the bound response" {

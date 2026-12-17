@@ -5108,14 +5108,21 @@ fn rejectUnexpectedVectorScoreStoredSortLoad(_: ?*anyopaque, _: Allocator, _: []
     return error.UnsupportedQueryRequest;
 }
 
-fn decorateVectorScoreOrderIfRequested(result: *types.SearchResult, req: types.SearchRequest) !void {
+pub fn decorateVectorScoreOrderIfRequested(result: *types.SearchResult, req: types.SearchRequest) !void {
     if (!requestHasVectorScoreOrderOnly(req)) return;
     var sort_req = req;
     sort_req.profile = false;
     sort_req.offset = 0;
+    try pageVectorScores(result, sort_req);
+}
+
+/// The coordinator owns a complete, bounded union of candidate lists.
+/// Use public score precision and the effective ID key before paging.
+pub fn pageVectorScores(result: *types.SearchResult, req: types.SearchRequest) !void {
+    if (!requestHasVectorScoreOrderOnly(req)) return error.UnsupportedQueryRequest;
     try sortAndPageSearchResultInPlace(
         result,
-        sort_req,
+        req,
         null,
         rejectUnexpectedVectorScoreStoredSortLoad,
         .{ .kind = .score_top_k },

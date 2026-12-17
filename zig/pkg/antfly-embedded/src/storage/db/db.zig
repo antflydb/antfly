@@ -5754,6 +5754,7 @@ pub const DB = struct {
         defer view.release();
         // The consuming statement checks schema, root and current visibility.
         entry.publishCut(manager.alloc, &pin.primary, view, revision, pin.identity, pin.binding);
+        pin.complete(view);
         return .done;
     }
 
@@ -41727,7 +41728,8 @@ pub const DB = struct {
             else => return err,
         };
         try self.lockApplyForPortableRuntime();
-        defer self.core.unlockApply();
+        var apply_held = true;
+        defer if (apply_held) self.core.unlockApply();
         if (self.core.acquireSchemaView()) |active| {
             var view = active;
             defer view.release();
@@ -41741,13 +41743,52 @@ pub const DB = struct {
                 }
             };
         }
-        if (!(try self.restoreStagingIndexesReadyAssumeApply(alloc))) return false;
+        if (!(try self.restoreStagingProjectionsReadyAssumeApply(alloc))) return false;
+        // Replay debt covers postings but the exact-vector WAL can still
+        // trail a source-only window. Claim publication outside apply, then
+        // revalidate the complete local read boundary before sealing it.
+        if (self.pendingRestoreVectorAssumeApply()) |entry| {
+            const tip = self.core.store.lastReplaySequence(0);
+            const name = try alloc.dupe(u8, entry.config.name);
+            defer alloc.free(name);
+            // All source mutations have been replayed. Close a source-only
+            // gap through the normal posting owner before certifying the
+            // shared vector plane. A live capture keeps its own authority.
+            if (entry.index.experimentalPostingDurableAppliedSequence() != tip) {
+                try self.core.index_manager.ensureDensePostingCoverageByName(name, tip);
+                return false;
+            }
+            self.core.unlockApply();
+            apply_held = false;
+            // Try one owner at a time. The online publisher rechecks the
+            // primary tip and leaves a busy generation for the next step.
+            _ = try self.publishVectorBlockBasesOnlineReported(.{
+                .only_index = name,
+                .require_quiescence = false,
+            });
+            return false;
+        }
         try self.core.index_manager.syncAll(true);
         try self.core.store.sync(true);
         return true;
     }
 
+    fn pendingRestoreVectorAssumeApply(self: *DB) ?*index_manager_mod.IndexManager.DenseIndex {
+        const manager = self.core.index_manager;
+        const tip = self.core.store.lastReplaySequence(0);
+        for (manager.dense_indexes.items) |*entry| {
+            if (!manager.vectorBlockProjectionRequiredForDenseIndex(entry.config.name)) continue;
+            if (entry.index.experimentalPostingDurableAppliedSequence() != tip or
+                !manager.vectorBlockReadyForDenseEntryAtSequence(entry, tip, entry.index.stats().active_count)) return entry;
+        }
+        return null;
+    }
+
     fn restoreStagingIndexesReadyAssumeApply(self: *DB, alloc: Allocator) !bool {
+        return try self.restoreStagingProjectionsReadyAssumeApply(alloc) and self.pendingRestoreVectorAssumeApply() == null;
+    }
+
+    fn restoreStagingProjectionsReadyAssumeApply(self: *DB, alloc: Allocator) !bool {
         if (self.core.relational_indexes.acquire()) |index_snapshot| {
             var pinned = index_snapshot;
             defer pinned.deinit();
@@ -50539,6 +50580,42 @@ pub const DB = struct {
     }
 
     const TextStatement = struct {
+        const Reservation = union(enum) {
+            pending: *index_manager_mod.IndexManager.TextIndex.PendingCut,
+            published: *index_manager_mod.IndexManager.TextCut,
+
+            fn release(pin: Reservation) void {
+                switch (pin) {
+                    inline else => |ptr| ptr.release(),
+                }
+            }
+
+            fn identity(pin: Reservation) u64 {
+                return switch (pin) {
+                    inline else => |ptr| ptr.identity,
+                };
+            }
+
+            fn revision(pin: Reservation) u64 {
+                return switch (pin) {
+                    inline else => |ptr| ptr.revision,
+                };
+            }
+
+            fn snapshot(pin: Reservation) @FieldType(index_manager_mod.IndexManager.TextCut, "snapshot") {
+                return switch (pin) {
+                    .pending => |ptr| ptr.ready.load(.acquire),
+                    .published => |ptr| ptr.snapshot,
+                };
+            }
+
+            fn fork(pin: Reservation) !docstore_mod.DocStore.Txn {
+                return switch (pin) {
+                    inline else => |ptr| try ptr.primary.forkStatementRead(),
+                };
+            }
+        };
+        reservation: ?Reservation = null,
         publication: ?[16]u8 = null,
         needs_visibility: bool = false,
         db: *DB,
@@ -50555,6 +50632,7 @@ pub const DB = struct {
         request: types.SearchRequest,
 
         fn release(self: *@This()) void {
+            if (self.reservation) |pin| pin.release();
             for (self.peers) |*peer| peer.release();
             if (self.parent_source) |*scope| scope.deinit();
             if (self.source) |*source| source.deinit();
@@ -51238,6 +51316,61 @@ pub const DB = struct {
 
         pub fn revision(statement: *const @This()) u64 {
             return statement.reader.revision;
+        }
+
+        pub fn canAlign(statement: *const @This()) bool {
+            const reader = &statement.reader;
+            if (reader.publication == null or reader.reservation == null or reader.asset != null or
+                reader.parent_source != null or statement.vectors.len != 0 or statement.scope != null) return false;
+            for (reader.peers) |peer| if (peer.reservation == null or peer.target != reader.target) return false;
+            return true;
+        }
+
+        /// Admission only. Stage all primary forks before swapping any
+        /// component. Already published and lagging lists can share the
+        /// same fence even when replay overtakes it between polls.
+        pub fn alignReserved(statement: *@This()) !bool {
+            try statement.validateCurrent();
+            if (!statement.canAlign()) return false;
+            const root = &statement.reader;
+            const target_identity = root.reservation.?.identity();
+            const count = root.peers.len + 1;
+            for (0..count) |i| {
+                const reader = if (i == 0) root else &root.peers[i - 1];
+                const pin = reader.reservation.?;
+                if (pin.revision() != root.target or pin.identity() != target_identity or reader.source.?.ownership != .snapshot)
+                    return error.CatalogGenerationChanged;
+                if (pin.snapshot() == null) return false;
+            }
+            const a = statement.arena.allocator();
+            const forks = try a.alloc(docstore_mod.DocStore.Txn, count);
+            defer a.free(forks);
+            var staged: usize = 0;
+            errdefer for (forks[0..staged]) |*txn| txn.abort();
+            for (forks, 0..) |*txn, i| {
+                const reader = if (i == 0) root else &root.peers[i - 1];
+                txn.* = try reader.reservation.?.fork();
+                staged += 1;
+            }
+            try statement.validateCurrent();
+            for (forks, 0..) |txn, i| {
+                const reader = if (i == 0) root else &root.peers[i - 1];
+                const pin = reader.reservation.?;
+                const old = reader.source.?.snapshot;
+                reader.source.?.snapshot = pin.snapshot().?.retain();
+                old.release();
+                reader.txn.abort();
+                reader.txn = txn;
+                reader.revision = root.target;
+                reader.generation = target_identity;
+                reader.request.identity_read_generation = target_identity;
+                reader.needs_visibility = true;
+                reader.reservation = null;
+                pin.release();
+            }
+            staged = 0;
+            try statement.validateCurrent();
+            return true;
         }
 
         /// null means no eligible accelerator. A pending publication
@@ -52549,7 +52682,20 @@ pub const DB = struct {
         };
         if (previous == null and seq != 0 and !pressured)
             entry.publishCut(self.core.index_manager.alloc, &txn, source.snapshot, seq, resolved.identity_read_generation.?, binding);
-        return .{ .needs_visibility = needs_visibility or (previous != null and previous.?.revision != seq), .db = self, .txn = txn, .schema = schema, .source = source, .generation = resolved.identity_read_generation.?, .revision = if (previous) |cut| cut.revision else seq, .target = seq, .request = resolved };
+        const reservation: ?TextStatement.Reservation = reserve: {
+            if (previous == null or previous.?.revision >= seq or req.identity_read_generation != null or
+                req.dense_queries.len != 0 or source.ownership != .snapshot or pressured or backfilling or
+                (frontier != .primary and !(frontier == .hybrid and req.full_text_queries.len > 1))) break :reserve null;
+            if (entry.reservePending(seq, binding)) |pending| break :reserve .{ .pending = pending };
+            // A faster peer may have published the target while this
+            // request was selecting an older compatible list cohort.
+            const cut = entry.acquireCut() orelse break :reserve null;
+            if (cut.revision == seq and cut.identity == request.identity_read_generation.? and
+                std.meta.eql(binding, cut.binding) and cut.snapshot != null) break :reserve .{ .published = cut };
+            cut.release();
+            break :reserve null;
+        };
+        return .{ .reservation = reservation, .needs_visibility = needs_visibility or (previous != null and previous.?.revision != seq), .db = self, .txn = txn, .schema = schema, .source = source, .generation = resolved.identity_read_generation.?, .revision = if (previous) |cut| cut.revision else seq, .target = seq, .request = resolved };
     }
 
     fn snapshotDenseRequestBlocker(req: types.SearchRequest) ?[]const u8 {

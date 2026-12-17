@@ -2010,7 +2010,13 @@ pub const IndexManager = struct {
                 (!internal_keys.isInternalUserKey(key) and docstore_mod.KeyEncoder.parseEdgeKey(key) == null));
         }
 
-        const PendingCut = struct {
+        pub const PendingCut = struct {
+            // A statement that witnessed this exact primary can finish
+            // even when a subsequent replay immediately replaces the cut.
+            // One producer, immutable after publication, lifetime shared
+            // with the pending primary transaction.
+            ready: std.atomic.Value(?*index_mod.IndexSnapshot) = .init(null),
+
             refs: std.atomic.Value(usize) = .init(1),
             alloc: Allocator,
             binding: TextCut.Binding,
@@ -2018,8 +2024,14 @@ pub const IndexManager = struct {
             identity: u64,
             primary: docstore_mod.DocStore.Txn,
 
+            pub fn complete(self: *PendingCut, view: *index_mod.IndexSnapshot) void {
+                if (!view.private_visibility or view.read_context != null or self.refs.load(.acquire) == 1) return;
+                self.ready.store(view.retain(), .release);
+            }
+
             pub fn release(self: *PendingCut) void {
                 if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+                if (self.ready.load(.acquire)) |view| view.release();
                 self.primary.abort();
                 self.alloc.destroy(self);
             }
@@ -2072,6 +2084,15 @@ pub const IndexManager = struct {
             self.replay_read_epoch +%= 1;
             const pin = self.pending_cut orelse return null;
             if (pin.revision < sequence) return null;
+            _ = pin.refs.fetchAdd(1, .monotonic);
+            return pin;
+        }
+
+        pub fn reservePending(self: *TextIndex, revision: u64, binding: TextCut.Binding) ?*PendingCut {
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.cut_mutex.unlock();
+            const pin = self.pending_cut orelse return null;
+            if (pin.revision != revision or !std.meta.eql(pin.binding, binding)) return null;
             _ = pin.refs.fetchAdd(1, .monotonic);
             return pin;
         }
@@ -2142,7 +2163,14 @@ pub const IndexManager = struct {
             const install = old == null or old.?.revision < revision or !std.meta.eql(old.?.binding, binding);
             if (install) self.cut = candidate;
             self.cut_mutex.unlock();
-            if (self.takePendingThrough(revision)) |pending| pending.release();
+            if (self.takePendingThrough(revision)) |pending| {
+                // A foreground capture may publish before the replay
+                // callback. It owns the same handoff obligation, but a
+                // newer or rebuilt projection cannot fulfill this pin.
+                defer pending.release();
+                if (pending.revision == revision and pending.identity == identity and
+                    std.meta.eql(pending.binding, binding)) pending.complete(snapshot);
+            }
             if (!install) candidate.release() else if (old) |cut| cut.release();
         }
 
@@ -20754,18 +20782,18 @@ pub const IndexManager = struct {
     /// Pin the posting namespace and a primary transaction at exactly the
     /// same replay sequence. The caller owns a catalog lease.
     pub fn captureNamespaceDense(self: *IndexManager, entry: *DenseIndex, sequence: u64) !?DenseReadSnapshot {
-        if (active_dense_vector_load_session != null or !entry.apply_mutex.tryLock()) return null;
+        if (active_dense_vector_load_session != null or !entry.apply_mutex.tryLock()) return declineSnapshotCapture("namespace_busy", sequence);
         defer entry.apply_mutex.unlock();
-        const context = entry.vector_loader_context orelse return null;
-        const store = self.primary_store orelse return null;
-        const checkpoint = denseProjectionCheckpointMetadataForEntry(entry) orelse return null;
-        if (checkpoint.applied_sequence != sequence or checkpoint.status != .clean) return null;
-        const root = try entry.index.captureNamespaceRead(sequence) orelse return null;
+        const context = entry.vector_loader_context orelse return declineSnapshotCapture("no_loader", sequence);
+        const store = self.primary_store orelse return declineSnapshotCapture("no_primary", sequence);
+        const checkpoint = denseProjectionCheckpointMetadataForEntry(entry) orelse return declineSnapshotCapture("no_checkpoint", sequence);
+        if (checkpoint.applied_sequence != sequence or checkpoint.status != .clean) return declineSnapshotCapture("namespace_checkpoint", sequence);
+        const root = try entry.index.captureNamespaceRead(sequence) orelse return declineSnapshotCapture("namespace_root", sequence);
         var owned = true;
         defer if (owned) root.release();
         var primary = try store.beginReadTxn();
         defer if (owned) primary.abort();
-        if (try store.lastReplaySequenceFromTxn(&primary, 0) != sequence) return null;
+        if (try store.lastReplaySequenceFromTxn(&primary, 0) != sequence) return declineSnapshotCapture("namespace_primary", sequence);
         owned = false;
         return .{ .entry = entry, .pin_slot = null, .ann = .{ .namespace = root }, .source = .{
             .context = context,

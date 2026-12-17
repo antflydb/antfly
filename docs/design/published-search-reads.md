@@ -2,6 +2,26 @@
 
 ## Release acceptance checklist (both main and v0.3.x)
 
+[Issue #2172](https://github.com/antflydb/antfly/issues/2172) governs
+both #2166 and #2167. Visibility selects row versions and atomic batch
+membership. Coverage establishes which of those versions a reader can
+answer for. Freshness measures the distance from committed writes.
+A coverage gap never changes visibility.
+
+- [ ] **Cold acquisition.** After dropping coordinator state, prove the
+  same atomic cut from durable participant evidence with asymmetric
+  lag. Repeat after owner replacement and unresolved decisions. Abort
+  on changed ownership before admission or lose the whole statement.
+  Never compare unrelated local sequence numbers.
+- [ ] **Coverage.** Each operator uses a complete reader, an exact scan
+  of pinned rows, or a bounded delta with removals and supersessions.
+  Compare text corpus statistics, vector candidates, temporal buckets
+  and scalar predicates with an exact oracle during replacement.
+- [ ] **Revision identity.** Round-trip opaque read and write floors
+  across coordinators without retaining resources. Reject different
+  database lineages and expired snapshots. Recheck authorization on
+  every reuse and release every pin on remote failure.
+
 These gates supersede the historical experiment notes below. A check
 requires both branches and recorded evidence.
 
@@ -32,6 +52,106 @@ requires both branches and recorded evidence.
   with positive and negative controls.
 
 
+### Verification ledger for #2172
+
+This release checklist is authoritative. The v0.3.x copy mirrors main.
+Historical task lists below describe individual experiments only.
+
+- [x] Both branches passed 15 coordinator and query contract cases
+  before the opaque token and cancellation changes. On main the
+  three-group HTTP test observed [6, 0, 6] advance to [7, 0, 7].
+  Waiting for the untouched range to advance correctly timed out.
+  The five distributed and indexed hourly cases passed on main.
+- [x] Local Colony tests passed on a private PostgreSQL socket with
+  `POSTGRES_TEST_URL`, including deferred progress, retry expiration,
+  cancellation and mixed Drive failures. Nectar passed all 13
+  `lib/shared-sources.test.ts` checks including personal Slack discovery.
+- [x] The intermediate main build passed the public distributed token
+  wait and seven native Sources checks including restart. Six hourly
+  controls passed, including the 120k-row bounded scan. An isolated
+  backfill rerun observed materialized bounded and unbounded reads and
+  8,193 total hits with 8,192 bucket contributions after a sparse write.
+- [ ] Repeat the entire matrix on both final binaries. The earlier
+  unbounded backfill poll never observed acceleration in one run.
+  A separate 16-shard run timed out during seed ingestion. Neither
+  result establishes an error in histogram reduction. Preserve both
+  original assertions and record the owner route and replay status.
+- [x] Both branches passed 2 contract and 14 coordinator tests with
+  exact handoff, premature retirement and malformed fold cleanup.
+  Retained-reader suites passed 19 cases on main and 22 on v0.3.x,
+  including admission cancellation. These runs preceded the changes
+  to transaction collection and routed owner propagation.
+- [x] Both intermediate servers passed the complete 12-case hourly
+  matrix (355.55 s on main and 495.43 s on v0.3.x), seven native
+  Sources tests and the distributed minimum-revision HTTP test. These
+  runs preceded the single-transaction intent collector.
+- [x] The embedded transaction suites passed 83 cases on main and
+  76 on v0.3.x, including LSM and Lite preparation, concurrent changes
+  and retirement under a pinned intent snapshot.
+- [x] Scoped restore now serves the explicit vector immediately and
+  after reopening, both with cached and regenerated artifacts. Both
+  branches reproduced posting revision 3 with exact vectors at 2.
+  On the hidden owner, finish replay first and check every authoritative
+  posting watermark and the shared exact generation. Request online
+  publication for one missing index outside apply, then recheck before
+  sealing. The server storage suites passed 91 cases on main and 76 on
+  v0.3.x. Sustained large restore pressure remains unqualified.
+- [x] Both branches passed 15 coordinator and two contract cases
+  after the transaction change (main `86adb1334d`, v0.3.x `ef56fe1727`
+  plus the statement changes in this patch). The hybrid cases update
+  and delete on different owners after capture. Explicit descending
+  score then ascending ID preserves offset and original sum. The two
+  one-hit pages agree with one two-hit page when f64 scores round to
+  the same public f32. Field ordering and cursors remain open.
+- [ ] Repeat the v0.3.x Cypher catalog retirement case. One diagnostic
+  run reported `RaftApplyWriterUnavailable` during reconciliation.
+  Two subsequent suites passed. The cause is still unknown.
+- [ ] Reproduce the 16-shard commit race after the transaction fix.
+  On an intermediate main binary, four concurrent 500s followed
+  `IntentSnapshotChanged`, deferred propagation and repeated
+  `Backpressured` admission failures. Earlier quiet 500s lacked
+  server evidence. Exercise competing recovery during commit and
+  require complete intent batches, no lost acknowledgments, exact
+  hourly results and zero failed reads. A typed timeout still fails.
+- [ ] Requalify the current server and token contract on both branches.
+  Require the waiting writer to finish, zero outstanding remote pins
+  at handoff, and cleanup after cancelled RPCs and malformed folds.
+- [ ] Live verification remains open. The read-only check found
+  Engineering ready with unknown consistency, personal Gmail and Drive
+  partial, Calendar failed, and an active Slack connection without
+  live strategy or user binding. Local tests do not identify the
+  production cause. Verify authorized results and denied controls
+  before declaring recovery. Five subsequent Engineering probes via
+  grepaf each returned one hit and `unretained`, without freshness.
+  All three personal run receipts omitted code and retry time.
+  Reconnecting the indexed Slack grant preserves its strategy. Verify
+  a separate user-authorized live grant in discovery and ranked search.
+
+### Replay handoff acceptance
+
+For an unwitnessed read, first establish the primary vector with
+overlapping validated fences. A lagging owner may join an existing
+pending publication only at its fenced revision and binding. After the
+fences drop, the coordinator can consume the retained primary and
+immutable text reader before statistics or reduction. Never substitute
+a newer component. The remote owner must validate scope and lifetime
+on handoff. Cancel or retire the reservation with the ordinary reader.
+
+The owner-pair regression resumes a paused text worker and overwrites
+the same row again before returning to the coordinator. Require the
+original sum of 118, both owner proofs, and completion of the second
+write before the read. This tests exact single-text publication handoff.
+For multiple text lists, an owner can retain a published cut for a
+fast component and reserve the pending cut for a slower one. Every
+component must agree on the target and identity. Stage all native
+primary forks before swapping the first reader. Cancellation or failed
+acquisition unwinds the staging set. A two-list test pauses beta while
+alpha reaches revision 2, lets both advance again, and verifies that
+the reserved reader still reports the revision-2 term statistics.
+The original reader remains at revision 1. No query result can certify
+the next query. Durable proof of older cuts across owner restart and
+a common reservation with asynchronous vector replay remain open.
+
 ### Reproduce the public acceptance runs
 
 Run in each branch's `zig/` directory with the E2E Python dependencies,
@@ -41,6 +161,8 @@ binary. Run each build serially.
 ```sh
 unset ANTFLY_STATEFUL_URL ANTFLY_STATEFUL_API_ROOT
 zig build antfly-api-ranked-cohort-test -Dstrip=true -j1 --summary all
+zig build antfly-storage-db-txn-test -Dstrip=true -j1 --summary all
+zig build antfly-api-retained-snapshot-test -Dstrip=true -j1 --summary all
 zig build lake-native-source-test -Dstrip=true -j1 --summary all
 zig build antfly -Dstrip=true -j1 --summary all
 export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
@@ -379,6 +501,57 @@ server builds and both sets of 15 coordinator and contract checks
 passed. Native Sources passed seven checks per branch including restart.
 The main aggregation suite passed 15 cases and v0.3.x passed 10.
 
+### Commit ordering audit for #2172
+
+The write coordinator in `api/table_writes.zig` passes the start value
+through `distributed_txn.commitVersion`. The embedded
+`api/transaction_contract.zig` computes a checked successor of the start
+value. This does not close a timestamp against later decisions or
+establish that every earlier transaction has applied on every owner.
+A completion certificate binds one manifest and its resolutions.
+An effect sequence names a committed frame in its own namespace.
+It must not be interpreted as a derived-index replay sequence.
+
+The existing storage admission path already checks durable debt.
+`tryPrimaryReadFence` excludes mutation and replay during capture and
+`statementReadHasDebt` checks external barriers and unresolved intents.
+The overlap of these fences proves a target vector even on cold start.
+Once the fences drop, `alignAtFence` can use that exact vector only if
+each pin still names the corresponding owner, range, schema and document
+identity. Replay can skip a target. A permanently lagging owner may
+never supply it.
+
+To prove an older vector independently, each owner needs a complete
+mapping from the selected native cut through the fenced target to
+committed effects, including empty resolutions. Match each atomic
+decision across all participating ranges. Reject gaps, retired history,
+topology transitions and missing participants. The coordinator must
+also preserve causal ordering of independent writes. Until that proof
+exists, a cold coordinator must reacquire a compatible cut or fail.
+Never infer compatibility from equal lag, group count or token contents.
+
+### Distributed minimum revisions
+
+Pass the previous result's opaque `revision_token` back in
+`consistency.minimum_revision_token` with mode `at_least`. Numeric
+`minimum_revision` remains available for existing scalar callers.
+The token retains no readers. It names a lower bound, never an exact
+snapshot, authorization or proof of atomic visibility.
+
+The first format checks table name and payload integrity. Distributed
+reads also bind the table incarnation from the pinned cohort and check
+it against the prepared route before admission and again at delivery.
+Database lineage binding for scalar reads and issuance on write
+receipts remain open.
+The coordinator validates the exact group set and checks each pinned
+reader independently. Workers never wait for an individual floor under
+the acquisition fence. Release insufficient cohorts before waiting.
+
+- [ ] Verify opaque bounds, malformed inputs, timeouts, writer progress,
+  text, hybrid and terms on both branches.
+- [ ] Reuse an observed token for accelerated hourly and exact scan reads.
+  Require identical quiet revisions and buckets including empty ranges.
+
 ### Fenced primary history
 
 The routing generation now witnesses primary vectors independently of
@@ -395,7 +568,7 @@ snapshot suites (13 on main, 16 on v0.3.x), including lag, wraparound
 and equal-sum incompatible vectors. The hourly workload is a separate
 release gate and these coordinator tests do not qualify it.
 
-## Living requirements checklist
+## Historical implementation notes and test recipes
 
 Only the main conversation runs Zig builds. Wait for each process to exit, including after a compiler error. Use one build process across all worktrees.
 Run these in order from the first checkout’s `zig` directory, then repeat

@@ -2318,6 +2318,12 @@ fn testScopedNativeArtifactRestore(standby: bool, replace_generated: bool, unver
     }
     _ = try target.finishRestoreStaging(alloc, scope.digest(), .validated);
     _ = try target.finishRestoreStaging(alloc, scope.digest(), .published);
+    {
+        var published = try target.search(alloc, .{ .index_name = "explicit", .dense = .{ .vector = &.{ 1, 0, 0 }, .k = 1 } });
+        defer published.deinit();
+        try std.testing.expectEqual(@as(u32, 1), published.total_hits);
+        try std.testing.expectEqualStrings("doc", published.hits[0].id);
+    }
     target.close();
     target = try DB.open(alloc, target_path, target_options);
     const reopened_stats = try target.stats(alloc);

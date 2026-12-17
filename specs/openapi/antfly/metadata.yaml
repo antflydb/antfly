@@ -12160,6 +12160,9 @@ components:
           $ref: "#/components/schemas/SearchReadObservation"
         freshness:
           $ref: "#/components/schemas/SearchReadFreshness"
+        revision_token:
+          type: string
+          description: Opaque lower bound for subsequent reads on this table. Does not pin storage. A change in revision domain can invalidate the token.
         shard_reads:
           type: array
           description: Published observations for a coordinated read across independent shard revision spaces. Replaces top-level consistency and freshness. Revisions are comparable only within the same shard. A scalar minimum_revision cannot describe this frontier.
@@ -12226,6 +12229,9 @@ components:
           format: uint64
           minimum: 0
           description: Minimum visible revision for at_least. Use remote_snapshot for snapshot mode.
+        minimum_revision_token:
+          type: string
+          description: Opaque revision_token returned by a query on this table. Use with at_least instead of a numeric minimum_revision. Does not retain a snapshot or convey permissions.
     SearchShardRead:
       type: object
       required: [group_id, consistency, freshness]

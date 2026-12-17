@@ -7109,10 +7109,13 @@ pub const ProvisionedKernelOwnerSource = struct {
             retained.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = route, .group = self.group, .table = name, .cancellation = input.request.cancellation, .deadline_ns = input.request.execution_deadline_ns, .frozen_proof = proof };
             return .{
                 .ptr = retained,
-                .vtable = &.{ .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .temporal = RoutedRankedRead.temporal, .release = RoutedRankedRead.close },
+                .vtable = &.{ .align_reserved = RoutedRankedRead.advance, .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .temporal = RoutedRankedRead.temporal, .release = RoutedRankedRead.close },
                 .read_revision = native.read_revision,
                 .target_revision = native.target_revision,
                 .identity_generation = native.identity_generation,
+                .target_identity_generation = native.target_identity_generation,
+                .projection_ready = native.projection_ready,
+                .reserved = native.reserved,
                 .publication = native.publication,
                 .range_digest = native.range_digest,
                 .schema_version = native.schema_version,
@@ -7247,6 +7250,15 @@ pub const ProvisionedKernelOwnerSource = struct {
                 const verify = self.source.read_safety_barrier.vtable.validate_frozen orelse return error.SqlStatementSnapshotRequired;
                 try verify(self.source.read_safety_barrier.ptr, self.group, proof, self.deadline_ns, self.cancellation orelse .none);
             } else if (!self.source.standalone_snapshot_owner) return error.SqlStatementSnapshotRequired;
+        }
+        // Keep the native pin inside its own dispatch boundary. Only
+        // expose a completed handoff after revalidating route and policy.
+        fn advance(raw: *anyopaque) !?u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try validate(raw);
+            const advanced = try self.native.alignReserved();
+            try validate(raw);
+            return if (advanced) self.native.identity_generation else null;
         }
         fn validate(raw: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
