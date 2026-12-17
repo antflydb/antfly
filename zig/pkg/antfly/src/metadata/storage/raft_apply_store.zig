@@ -15651,6 +15651,9 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
     defer a.free(recovered);
     try std.testing.expectEqualSlices(u8, first, recovered);
     var ranges: [2]statement_frontier.Base.Range = undefined;
+    const expired = RaftApplyStore.StatementBudget{ .deadline_ns = 0 };
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, reopened.statementBase(group, incarnation, 9, &.{ 301, 302 }, &ranges, expired));
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, reopened.getStatementFrontierWithBudget(a, group, 9, expired));
     const base = try reopened.statementBase(group, incarnation, 9, &.{ 301, 302 }, &ranges, .{}) orelse return error.MissingStatementFrontier;
     try std.testing.expectEqual(head.generation, base.generation);
     try std.testing.expectEqual(head.definition, base.definition);
@@ -34637,6 +34640,11 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn getStatementFrontier(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, table: u64) !?[]u8 {
+        return self.getStatementFrontierWithBudget(a, group, table, .{});
+    }
+
+    pub fn getStatementFrontierWithBudget(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, table: u64, budget: StatementBudget) !?[]u8 {
+        try budget.checkpoint();
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
         var buf: [192]u8 = undefined;
@@ -34649,10 +34657,11 @@ pub const RaftApplyStore = struct {
         errdefer a.free(owned);
         var decoded = try statement_frontier.decode(self.alloc, owned);
         defer decoded.deinit();
-        if (decoded.value.table != table or !try self.statementRouteMatches(&txn, group, decoded.value)) {
+        if (decoded.value.table != table or !try self.statementRouteMatchesBudget(&txn, group, decoded.value, budget)) {
             a.free(owned);
             return null;
         }
+        try budget.checkpoint();
         return owned;
     }
     pub fn getTableTransitionFence(
