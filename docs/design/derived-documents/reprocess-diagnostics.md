@@ -146,4 +146,18 @@ clusters of narrow strokes outside the footer, then uses at most one crop,
 rotating it a quarter turn when the stroke evidence favors sideways text.
 The bounding box is in original page points. A recovered photo fragment
 remains flagged for review. Color and contrast can fool the detector.
-No perspective correction or barcode decoding is implied.
+A bright interior label with four consistent corners can be rectified
+before rotation. The extraction warning records the crop-local pixel
+quadrilateral and optional Code 128 B/C value. The decoder checks the
+checksum and requires matching scanlines. An uncertain identifier can
+also trigger a bounded scan of the original raster without a reader call.
+A disagreement keeps the page in review. A decoded value is evidence only
+and never supplies searchable text. Low contrast, clipped edges, other
+symbologies or an ambiguous pose can leave the evidence absent.
+
+The [Grepstein review workflow](../../../examples/grepstein/README.md)
+stores page decisions independently of generated units. A conditional
+Antfly transaction appends an event, advances the page head, updates the
+queue and publishes the version-bound projection together. Only the latest
+decision per page participates in replay. A new source revision cannot
+inherit the prior annotations.

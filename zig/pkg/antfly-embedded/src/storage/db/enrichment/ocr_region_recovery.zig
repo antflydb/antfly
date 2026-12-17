@@ -374,3 +374,222 @@ test "OCR quality photo detector excludes footer and honors padded strides and o
     defer a.free(restored);
     for (0..400) |i| try std.testing.expectEqualSlices(u8, pixels[i * 404 * 4 ..][0..1600], restored[i * 1600 ..][0..1600]);
 }
+
+// Code 128 symbol widths, alternating bars and spaces in module units.
+const widths = [_][]const u8{
+    "212222", "222122", "222221", "121223", "121322", "131222", "122213", "122312", "132212", "221213", "221312", "231212", "112232", "122132", "122231", "113222", "123122", "123221", "223211", "221132", "221231", "213212", "223112", "312131", "311222", "321122", "321221", "312212", "322112", "322211", "212123", "212321", "232121", "111323", "131123", "131321", "112313", "132113", "132311", "211313", "231113", "231311", "112133", "112331", "132131", "113123", "113321", "133121", "313121", "211331", "231131", "213113", "213311", "213131", "311123", "311321", "331121", "312113", "312311", "332111", "314111", "221411", "431111", "111224", "111422", "121124", "121421", "141122", "141221", "112214", "112412", "122114", "122411", "142112", "142211", "241211", "221114", "413111", "241112", "134111", "111242", "121142", "121241", "114212", "124112", "124211", "411212", "421112", "421211", "212141", "214121", "412121", "111143", "111341", "131141", "114113", "114311", "411113", "411311", "113141", "114131", "311141", "411131", "211412", "211214", "211232", "2331112",
+};
+pub const Barcode = struct {
+    data: [96]u8 = undefined,
+    len: usize = 0,
+    pub fn slice(self: *const @This()) []const u8 {
+        return self.data[0..self.len];
+    }
+};
+fn symbol(runs: []const u16) ?usize {
+    if (runs.len < 6) return null;
+    var sum: u32 = 0;
+    for (runs[0..6]) |v| sum += v;
+    var pattern: [6]u8 = undefined;
+    for (runs[0..6], 0..) |v, i| {
+        const scaled = @as(u32, v) * 11;
+        const n = (scaled + sum / 2) / sum;
+        if (n < 1 or n > 4 or @max(n * sum, scaled) - @min(n * sum, scaled) > sum * 4 / 10) return null;
+        pattern[i] = '0' + @as(u8, @intCast(n));
+    }
+    for (widths, 0..) |code, i| if (std.mem.eql(u8, code[0..6], &pattern)) return i;
+    return null;
+}
+fn decodeRuns(r: []const u16) ?Barcode {
+    if (r.len < 25) return null;
+    const start = symbol(r) orelse return null;
+    if (start != 104 and start != 105) return null;
+    var numeric = start == 105;
+    var checksum = start;
+    var out = Barcode{};
+    var pos: usize = 6;
+    while (pos + 13 <= r.len and pos <= 6 * 98) : (pos += 6) {
+        const n = symbol(r[pos..]) orelse return null;
+        if (symbol(r[pos + 6 ..]) == 106) {
+            if (n != checksum % 103 or out.len == 0 or @abs(@as(i32, r[pos + 12]) - r[pos + 6]) > r[pos + 6] / 2) return null;
+            return out;
+        }
+        checksum += n * (pos / 6);
+        if (numeric and n == 100) {
+            numeric = false;
+            continue;
+        }
+        if (!numeric and n == 99) {
+            numeric = true;
+            continue;
+        }
+        if (numeric) {
+            if (n >= 100 or out.len + 2 > out.data.len) return null;
+            out.data[out.len] = '0' + @as(u8, @intCast(n / 10));
+            out.data[out.len + 1] = '0' + @as(u8, @intCast(n % 10));
+            out.len += 2;
+        } else {
+            if (n >= 95 or out.len == out.data.len) return null;
+            out.data[out.len] = @intCast(n + 32);
+            out.len += 1;
+        }
+    }
+    return null;
+}
+pub fn barcode(bytes: []const u8, w: usize, h: usize, stride: usize, owner: anytype) !?Barcode {
+    if (w < 2 or h < 2 or w > 8192 or h > 8192 or stride < w * 4 or bytes.len < (h - 1) *| stride +| w * 4) return null;
+    for (0..2) |axis| {
+        var first: ?Barcode = null;
+        var last_line: ?usize = null;
+        for (1..33) |sample| {
+            try owner.check();
+            const length = if (axis == 0) w else h;
+            const fixed = (if (axis == 0) h else w) * sample / 33;
+            if (fixed == last_line) continue;
+            last_line = fixed;
+            var runs: [8192]u16 = undefined;
+            var count: usize = 0;
+            var black = false;
+            for (0..length) |i| {
+                const p = if (axis == 0) fixed * stride + i * 4 else i * stride + fixed * 4;
+                const ink = bytes[p + 1] < 128 and bytes[p + 3] == 255;
+                if (count == 0 and !ink) continue;
+                if (ink != black) {
+                    runs[count] = 0;
+                    count += 1;
+                    black = ink;
+                }
+                runs[count - 1] += 1;
+            }
+            if (!black and count != 0) count -= 1;
+            for (0..2) |direction| {
+                if (direction != 0) std.mem.reverse(u16, runs[0..count]);
+                var i: usize = 0;
+                while (i + 25 <= count) : (i += 2) {
+                    const hit = decodeRuns(runs[i..count]) orelse continue;
+                    if (first) |prior| {
+                        if (std.mem.eql(u8, prior.slice(), hit.slice())) return hit;
+                    }
+                    first = hit;
+                    break;
+                }
+                if (i + 25 <= count) break;
+            }
+        }
+    }
+    return null;
+}
+
+const Point = struct { x: f64, y: f64 };
+pub const Quad = [4]Point;
+/// Estimate corners of a light label bounded by a darker surround. Reject
+/// weak edges and small or folded quads before any raster allocation.
+pub fn label(bytes: []const u8, w: usize, h: usize, stride: usize, owner: anytype) !?Quad {
+    if (w < 64 or h < 64 or w > 8192 or h > 8192 or stride < w * 4 or bytes.len < (h - 1) *| stride +| w * 4) return null;
+    var scores: [4]i32 = @splat(-100000000);
+    var q: Quad = undefined;
+    var bright: usize = 0;
+    for (0..h) |y| {
+        if (y % 32 == 0) try owner.check();
+        for (0..w) |x| {
+            const k = y * stride + x * 4;
+            if (bytes[k + 3] != 255 or bytes[k + 1] < 190) continue;
+            bright += 1;
+            const dx: i32 = @intCast(x * h);
+            const dy: i32 = @intCast(y * w);
+            for ([4]i32{ -dx - dy, dx - dy, dx + dy, dy - dx }, 0..) |v, i| {
+                if (v > scores[i]) {
+                    scores[i] = v;
+                    q[i] = .{ .x = @floatFromInt(x), .y = @floatFromInt(y) };
+                }
+            }
+        }
+    }
+    if (bright < w * h / 5 or bright > w * h * 9 / 10) return null;
+    for (scores) |v| if (v == -100000000) return null;
+    for (0..4) |i| {
+        const a = q[i];
+        const b = q[(i + 1) % 4];
+        const c = q[(i + 2) % 4];
+        if (a.x < 2 or a.y < 2 or a.x >= @as(f64, @floatFromInt(w - 2)) or a.y >= @as(f64, @floatFromInt(h - 2))) return null;
+        if ((b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x) < @as(f64, @floatFromInt(w * h)) * 0.15) return null;
+    }
+    return q;
+}
+/// Inverse projective sampling from the unit square to the four corners.
+pub fn rectify(a: std.mem.Allocator, src: []const u8, w: usize, h: usize, stride: usize, q: Quad, owner: anytype) ![]u8 {
+    if (w < 2 or h < 2 or w > 8192 or h > 8192 or stride < w * 4 or src.len < (h - 1) *| stride +| w * 4) return error.InvalidArgument;
+    const dx = q[1].x - q[2].x;
+    const dy = q[1].y - q[2].y;
+    const ex = q[3].x - q[2].x;
+    const ey = q[3].y - q[2].y;
+    const sx = q[0].x - q[1].x + q[2].x - q[3].x;
+    const sy = q[0].y - q[1].y + q[2].y - q[3].y;
+    const det = dx * ey - dy * ex;
+    if (@abs(det) < 1) return error.InvalidArgument;
+    const g = (sx * ey - sy * ex) / det;
+    const k = (sy * dx - sx * dy) / det;
+    const out = try a.alloc(u8, w * h * 4);
+    errdefer a.free(out);
+    for (0..h) |y| {
+        if (y % 32 == 0) try owner.check();
+        const v = @as(f64, @floatFromInt(y)) / @as(f64, @floatFromInt(h - 1));
+        for (0..w) |x| {
+            const u = @as(f64, @floatFromInt(x)) / @as(f64, @floatFromInt(w - 1));
+            const z = 1 + g * u + k * v;
+            if (!(z > 0.001)) return error.InvalidArgument;
+            const px = ((1 - u - v) * q[0].x + u * (1 + g) * q[1].x + v * (1 + k) * q[3].x) / z;
+            const py = ((1 - u - v) * q[0].y + u * (1 + g) * q[1].y + v * (1 + k) * q[3].y) / z;
+            if (!(px >= 0 and py >= 0 and px < @as(f64, @floatFromInt(w)) - 0.5 and py < @as(f64, @floatFromInt(h)) - 0.5)) return error.InvalidArgument;
+            const p = @as(usize, @intFromFloat(@round(py))) * stride + @as(usize, @intFromFloat(@round(px))) * 4;
+            @memcpy(out[(y * w + x) * 4 ..][0..4], src[p..][0..4]);
+        }
+    }
+    return out;
+}
+test "rectify a perspective label and decode Code 128 B with checksum" {
+    const owner = struct {
+        pub fn check(_: @This()) !void {}
+    }{};
+    const a = std.testing.allocator;
+    const pixels = try a.alloc(u8, 256 * 128 * 4);
+    defer a.free(pixels);
+    @memset(pixels, 0);
+    for (12..115) |y| for (15 + y / 6..240 - y / 7) |x| {
+        @memset(pixels[(y * 256 + x) * 4 ..][0..4], 255);
+    };
+    const q = (try label(pixels, 256, 128, 1024, owner)).?;
+    const corrected = try rectify(a, pixels, 256, 128, 1024, q, owner);
+    defer a.free(corrected);
+    try std.testing.expectEqual(255, corrected[0]);
+    try std.testing.expect((try barcode(corrected, 256, 128, 1024, owner)) == null);
+    for (0..2) |bad| {
+        @memset(pixels, 255);
+        var x: usize = 10;
+        for ([_]usize{ 104, 33, 34, 102 - bad, 106 }) |n| {
+            for (widths[n], 0..) |size, i| {
+                for (0..(size - '0') * 3) |_| {
+                    if (i % 2 == 0) for (10..100) |y| {
+                        @memset(pixels[(y * 256 + x) * 4 ..][0..3], 0);
+                    };
+                    x += 1;
+                }
+            }
+        }
+        const id = try barcode(pixels, 256, 128, 1024, owner);
+        // Repeated sampling of the same physical line must not corroborate it.
+        try std.testing.expect((try barcode(pixels[9 * 1024 ..], 256, 2, 1024, owner)) == null);
+        if (bad == 0) try std.testing.expectEqualStrings("AB", id.?.slice()) else try std.testing.expect(id == null);
+    }
+}
+
+pub fn containsCode(text: []const u8, id: []const u8) bool {
+    if (id.len == 0) return false;
+    var start: usize = 0;
+    while (std.mem.indexOfPos(u8, text, start, id)) |i| {
+        const end = i + id.len;
+        if ((i == 0 or !std.ascii.isAlphanumeric(text[i - 1])) and (end == text.len or !std.ascii.isAlphanumeric(text[end]))) return true;
+        start = i + 1;
+    }
+    return false;
+}

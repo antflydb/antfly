@@ -27,7 +27,6 @@ from urllib.parse import quote
 
 import pytest
 import requests
-
 from helpers import assert_created_index, wait_until
 
 DOCUMENT_UNITS_ARTIFACT = "document_units_v1"
@@ -120,7 +119,7 @@ def _manifest_ready(api, table_name: str, doc_key: str) -> dict | None:
         manifest = api.get(
             f"{_document_artifact_path(table_name, doc_key, DOCUMENT_UNITS_ARTIFACT)}?detail=raw"
         )
-    except Exception:
+    except requests.RequestException:
         return None
     if manifest.get("artifact_name") != DOCUMENT_UNITS_ARTIFACT:
         return None
@@ -136,7 +135,7 @@ def _table_has_artifact_enrichment(
 ) -> dict | None:
     try:
         table = api.get_table(table_name)
-    except Exception:
+    except requests.RequestException:
         return None
     for enrichment in table.get("artifact_enrichments", []):
         if enrichment.get("name") == artifact_name and enrichment.get("kind") == kind:
@@ -197,7 +196,7 @@ def _provision_artifact_full_text(api, table_name: str, *, chunk_size: int) -> d
     def default_index_ready() -> dict | None:
         try:
             current = api.get_index(table_name, DEFAULT_FULL_TEXT_INDEX)
-        except Exception:
+        except requests.RequestException:
             return None
         if current.get("config", {}).get("type") != "full_text":
             return None
@@ -1573,7 +1572,7 @@ def test_artifact_full_text_scale_exceeds_one_million_chunks_on_three_shards(
         prefix = lane_prefixes[0] if batch_slot < 5 else lane_prefixes[1 + cycle % 2]
         parent_key = f"{prefix}scale-{parent_number:08d}"
 
-        def ready_parent() -> dict | None:
+        def ready_parent(parent_key=parent_key) -> dict | None:
             manifest = _manifest_ready(stateful_api, table_name, parent_key)
             if manifest is None or manifest.get("chunk_count", 0) == 0:
                 return None
@@ -2249,7 +2248,7 @@ def test_embedding_producer_registry_rejects_orphans_and_owner_mismatches(
     def assert_published_and_queryable():
         for index_name in ("document_vectors", "document_artifact_vectors"):
 
-            def published():
+            def published(index_name=index_name):
                 detail = stateful_api.get_index(owner_table, index_name)
                 status = detail.get("status", {})
                 readiness = status.get("readiness", {})
@@ -2643,14 +2642,14 @@ def test_artifact_coverage_terminal_outcomes_by_policy_after_restart(
     assert unsupported_manifest["unit_count"] == 0
 
     stateful_api.restart_server()
-    for policy in tables:
+    for policy, table_name in tables.items():
         settled = wait_until(
             lambda policy=policy: expected_status(policy),
             timeout_s=90.0,
             interval_s=1.0,
         )
         assert settled is not None, json.dumps(
-            stateful_api.get_index(tables[policy], "document_vectors"), sort_keys=True
+            stateful_api.get_index(table_name, "document_vectors"), sort_keys=True
         )
 
 

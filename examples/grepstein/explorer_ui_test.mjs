@@ -163,3 +163,31 @@ test("PDF quality is conservative, filters records and opens only the cited page
   region.onclick();
   assert.ok(descendants(panel).some(x => x.textContent === region.title));
 });
+
+test("review controls bind a decision to its source and never send a reviewer identity", async () => {
+  const record = hit("Source", [{page_number:2}], {page_start:5});
+  record._source.version = "fixture:1";
+  const f = fixture(async (url, options) => {
+    if (url.startsWith("/api/search")) return reply({responses:[{
+      collection:{...collections[0],reviews:"enabled"}, hits:{hits:[record]}
+    }]});
+    assert.ok(!url.includes("secret"));
+    assert.ok(url.includes("page=6"));
+    assert.equal(options.headers.Authorization, "Bearer secret");
+    return reply({version:"fixture:1", row_version:"42", decision:{event:"prior", action:"publish"}});
+  });
+  await flush();
+  await f.submit();
+  const panel = descendants(f.ids.get("#results")).find(x => x.ontoggle);
+  panel.open = true;
+  panel.ontoggle();
+  const token = descendants(panel).find(x => x.type === "password");
+  token.value = "secret";
+  await descendants(panel).find(x => x.textContent === "Load review").onclick();
+  const fragments = [{text:"serial",bbox:[0,0,1,1]}];
+  descendants(panel).find(x => x.tagName === "textarea").value = JSON.stringify(fragments);
+  await descendants(panel).find(x => x.textContent === "Publish fragments").onclick();
+  assert.deepEqual(JSON.parse(f.calls.at(-1).options.body),
+    {action:"publish",version:"fixture:1",row_version:"42",previous:"prior",fragments});
+  assert.equal(token.value, "");
+});

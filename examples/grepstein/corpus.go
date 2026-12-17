@@ -876,8 +876,18 @@ func corpusLoadCmd(args []string) error {
 		return fmt.Errorf("load checkpoint belongs to another manifest, table, server or configuration; use a separate state")
 	}
 	progress.Binding = expected
-	if progress.Complete && !*planOnly {
+	finishLoad := func() error {
+		// The manifest checkpoint precedes replay. Re-entering a completed load
+		// safely resumes review reconciliation after a crash or a write conflict.
+		if !*appendOnly && os.Getenv("GREPSTEIN_REVIEW_TABLE") != "" {
+			if err := replayReviews([]string{"-url", *endpoint, "-table", *table, "-apply"}); err != nil {
+				return err
+			}
+		}
 		return printCorpusJSON(progress)
+	}
+	if progress.Complete && !*planOnly {
+		return finishLoad()
 	}
 	var appendAbsent map[string]bool
 	if *appendOnly {
@@ -964,7 +974,7 @@ func corpusLoadCmd(args []string) error {
 			fmt.Printf("Durably submitted %d records (enrichment continues on the server)\n", progress.Records)
 		}
 	}
-	return printCorpusJSON(progress)
+	return finishLoad()
 }
 func corpusServeCmd(args []string) error {
 	flags := flag.NewFlagSet("corpus serve", flag.ContinueOnError)

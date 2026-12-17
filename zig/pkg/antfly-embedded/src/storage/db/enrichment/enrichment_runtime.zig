@@ -24651,7 +24651,7 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
     if (pdf_coordinator) |coordinator| if (config.max_ocr_recovery_regions) |limit| {
         for (units) |*unit| {
             const quality = document_extraction_mod.pageQuality(unit.*);
-            const inspect_photo = limit > 0 and unit.ocr_attempted and config.ocr_recovery_model.len != 0 and quality.status == .needs_review and !quality.partial_review and document_extraction_mod.footerIdentifier(unit.text) and unit.tables_json == null and (!@hasField(document_extraction_mod.Config, "ocr_recovery_generator_json") or config.ocr_recovery_generator_json.len == 0);
+            const inspect_photo = limit > 0 and unit.ocr_attempted and config.ocr_recovery_model.len != 0 and quality.status == .needs_review and !quality.partial_review and (document_extraction_mod.footerIdentifier(unit.text) or quality.retryReason(unit.*) == .identifier_unverified) and unit.tables_json == null and (!@hasField(document_extraction_mod.Config, "ocr_recovery_generator_json") or config.ocr_recovery_generator_json.len == 0);
             if (!inspect_photo and (!std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr") or
                 !extraction_completion.permitsRegionRecovery(unit.extraction_warning orelse ""))) continue;
             const denials = if (budgeted_allocator) |*budgeted| budgeted.denialGeneration() else 0;
@@ -24816,6 +24816,17 @@ fn recoverTruncatedPdfPage(
     const owner = scoped.invocation_context;
     const stride = page.stride;
     const ruled = @import("ocr_ruled_layout.zig");
+    if (inspect_photo and !document_extraction_mod.footerIdentifier(unit.text)) {
+        // Check identifiers without sending the page to another reader or
+        // replacing its transcription with a decoded value.
+        const id = (try recovery.barcode(page.bytes, page.width, page.height, stride, owner)) orelse return .no_supported_layout;
+        const json = try std.json.Stringify.valueAlloc(work, .{ .code128 = id.slice() }, .{});
+        defer work.free(json);
+        const note = try std.fmt.allocPrint(alloc, "{s};photo_evidence={s}{s}", .{ unit.extraction_warning orelse "", json, if (recovery.containsCode(unit.text, id.slice())) "" else ";barcode_disagreement" });
+        if (unit.extraction_warning) |old| alloc.free(old);
+        unit.extraction_warning = note;
+        return .recovered;
+    }
     const photo = if (inspect_photo) (try recovery.photo(page.bytes, page.width, page.height, stride, owner)) orelse return .no_supported_layout else null;
     const form = if (inspect_photo) null else try ruled.plan(work, page.bytes, page.width, page.height, stride, limit, owner);
     const plan = if (photo) |p| single: {
@@ -24836,6 +24847,8 @@ fn recoverTruncatedPdfPage(
     var evidence: [recovery.max_regions]document_extraction_mod.TextRegion = undefined;
     var corroboration = recovery.Corroboration.init(unit.text);
     var evidence_count: usize = 0;
+    var barcode: ?recovery.Barcode = null;
+    var quad: ?recovery.Quad = null;
     for (plan.boxes[0..plan.count], 0..) |evidence_box, index| {
         const box = if (alternate != null and form != null) plan.readerContext(index, page.width, page.height) else evidence_box;
         try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
@@ -24848,12 +24861,18 @@ fn recoverTruncatedPdfPage(
         const crop_height = box.bottom - box.top;
         const start = @as(usize, box.top) * stride + @as(usize, box.left) * 4;
         const original = page.bytes[start..][0..(@as(usize, crop_height - 1) * stride + @as(usize, crop_width) * 4)];
-        const rotated = if (photo != null and photo.?.sideways) try recovery.quarterTurn(work, original, crop_width, crop_height, stride, false, owner) else null;
+        if (inspect_photo) quad = try recovery.label(original, crop_width, crop_height, stride, owner);
+        const corrected = if (quad) |q| try recovery.rectify(work, original, crop_width, crop_height, stride, q, owner) else null;
+        defer if (corrected) |buf| work.free(buf);
+        const plane = corrected orelse original;
+        const pitch = if (corrected != null) @as(usize, crop_width) * 4 else stride;
+        if (inspect_photo) barcode = try recovery.barcode(plane, crop_width, crop_height, pitch, owner);
+        const rotated = if (photo != null and photo.?.sideways) try recovery.quarterTurn(work, plane, crop_width, crop_height, pitch, false, owner) else null;
         defer if (rotated) |buf| work.free(buf);
         const width = if (rotated != null) crop_height else crop_width;
         const height = if (rotated != null) crop_width else crop_height;
-        const bytes = rotated orelse original;
-        const crop_stride = if (rotated != null) @as(usize, width) * 4 else stride;
+        const bytes = rotated orelse plane;
+        const crop_stride = if (rotated != null) @as(usize, width) * 4 else pitch;
         const id = try std.fmt.allocPrint(work, "{s}/crop/{d}-{d}-{d}-{d}", .{ unit.unit_id, box.left, box.top, box.right, box.bottom });
         defer work.free(id);
         req.item_id = id;
@@ -24947,7 +24966,11 @@ fn recoverTruncatedPdfPage(
     if (replacement.text_regions.len > 0) alloc.free(replacement.text_regions);
     replacement.text_regions = regions;
     if (inspect_photo) {
-        const warning = try std.fmt.allocPrint(alloc, "{s};uncovered_text_regions;region_calls={d};rotation_ccw={d}", .{ replacement.extraction_warning orelse "", calls.*, if (photo.?.sideways) @as(u16, 90) else 0 });
+        // Never inject a decoded barcode into the searchable transcript.
+        const evidence_json = try std.json.Stringify.valueAlloc(work, .{ .crop_quad = quad, .code128 = if (barcode) |*id| id.slice() else null }, .{});
+        defer work.free(evidence_json);
+        const mismatch = if (barcode) |*id| !recovery.containsCode(replacement.text, id.slice()) else false;
+        const warning = try std.fmt.allocPrint(alloc, "{s};uncovered_text_regions;region_calls={d};rotation_ccw={d};photo_evidence={s}{s}", .{ replacement.extraction_warning orelse "", calls.*, if (photo.?.sideways) @as(u16, 90) else 0, evidence_json, if (mismatch) ";barcode_disagreement" else "" });
         if (replacement.extraction_warning) |v| alloc.free(v);
         replacement.extraction_warning = warning;
     }
