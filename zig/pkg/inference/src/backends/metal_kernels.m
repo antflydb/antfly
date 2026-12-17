@@ -1878,6 +1878,9 @@ typedef struct antfly_metal_decode_runtime {
     // Routed row GEMV over packed Q4_K / Q6_K experts, made on first use.
     id<MTLComputePipelineState> routed_row_gemv_q4_k_pipeline;
     id<MTLComputePipelineState> routed_row_gemv_q6_k_pipeline;
+    // Paged-attention block tables too long for setBytes, by content.
+    id<MTLBuffer> block_table_buffers[4];
+    uint32_t block_table_buffer_next;
     id<MTLLibrary> precise_library;
     id<MTLComputePipelineState> moe_slot_activation_pack_f32_pipeline;
     // The legacy precise slot may contain a fast fallback. Strict consumers
@@ -36712,6 +36715,28 @@ _Static_assert(sizeof(antfly_metal_shared_decode_params) == 64, "shared decode p
 #define ANTFLY_METAL_SHARED_DECODE_MAX_CHUNKS 1024u
 #define ANTFLY_METAL_SHARED_DECODE_THREADS 256u
 
+// A paged-attention block table past setBytes' 4 KiB as a device buffer.
+// Every layer of a step binds the same table and it changes only when a page
+// fills, so the last few are kept and matched by content instead of being
+// copied into a new buffer per dispatch. ANTFLY_METAL_DISABLE_BLOCK_TABLE_CACHE=1
+// copies each time.
+static id<MTLBuffer> antfly_metal_block_table_buffer(antfly_metal_decode_runtime *runtime, const uint32_t *table, size_t bytes) {
+    static int disabled = -1;
+    if (disabled < 0) disabled = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_BLOCK_TABLE_CACHE")) ? 1 : 0;
+    if (!disabled) {
+        for (size_t i = 0; i < 4; i++) {
+            id<MTLBuffer> cached = runtime->block_table_buffers[i];
+            if (cached != nil && cached.length == bytes && memcmp(cached.contents, table, bytes) == 0) return cached;
+        }
+    }
+    id<MTLBuffer> buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:table length:bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
+    if (buffer != nil && !disabled) {
+        runtime->block_table_buffers[runtime->block_table_buffer_next % 4u] = buffer;
+        runtime->block_table_buffer_next += 1;
+    }
+    return buffer;
+}
+
 // One query over an F16 paged cache through the shared decode schedule, for
 // single-query frames that opted into parallel row kernels (the frames the
 // wide kernel served). The query is the newest position. Returns -1 when the
@@ -36777,7 +36802,7 @@ static int antfly_metal_encode_shared_decode(
     if (block_table_buffer != nil) [encoder setBuffer:block_table_buffer offset:0 atIndex:3];
     else if (block_table_bytes > 4096u) {
         // A long cache's table outgrows setBytes, as in the ordered kernels.
-        id<MTLBuffer> table = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:block_table length:block_table_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
+        id<MTLBuffer> table = antfly_metal_block_table_buffer(runtime, block_table, block_table_bytes);
         if (table == nil) return failure_code;
         [encoder setBuffer:table offset:0 atIndex:3];
     } else [encoder setBytes:block_table length:(block_table_bytes == 0u ? sizeof(no_steps) : block_table_bytes) atIndex:3];
@@ -37179,7 +37204,7 @@ static int antfly_metal_encode_paged_attention_slot_on_encoder(
     if (block_table_bytes <= 4096u) {
         [encoder setBytes:block_table length:block_table_bytes atIndex:3];
     } else {
-        block_table_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:block_table length:block_table_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
+        block_table_buffer = antfly_metal_block_table_buffer(runtime, block_table, block_table_bytes);
         if (block_table_buffer == nil) return failure_code;
         [encoder setBuffer:block_table_buffer offset:0 atIndex:3];
     }
