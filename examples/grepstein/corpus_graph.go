@@ -63,7 +63,7 @@ func corpusGraphCmd(args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	pipeline, err := pipelineForTable(*endpoint, table, *suffix)
+	pipeline, err := publicationPipeline(*endpoint, table, *suffix, *state)
 	if err != nil {
 		return err
 	}

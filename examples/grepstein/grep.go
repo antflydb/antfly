@@ -45,7 +45,7 @@ func grepCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	pipeline, err := pipelineForTable(*endpoint, table, *suffix)
+	pipeline, err := publicationPipeline(*endpoint, table, *suffix, *state)
 	if err != nil {
 		return err
 	}
