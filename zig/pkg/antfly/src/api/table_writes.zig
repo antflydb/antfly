@@ -1258,8 +1258,10 @@ pub fn parseStorageKernelDocumentArtifactTableReprocessResult(alloc: std.mem.All
         if (failures.len > 0) alloc.free(failures);
     }
     for (parsed.value.failures, failures) |remote, *out| {
+        const key = try alloc.dupe(u8, remote.key);
+        errdefer alloc.free(key);
         out.* = .{
-            .key = try alloc.dupe(u8, remote.key),
+            .key = key,
             .error_code = try alloc.dupe(u8, remote.error_code),
         };
         initialized += 1;
