@@ -1086,7 +1086,12 @@ fn prepareHostDeps(
                     .root_dir = replica_root_dir,
                     .no_sync = replica_apply_store_no_sync,
                 });
-            prepared.host.metadata_proposal_admission = .{ .ptr = owned_store, .check = metadata_storage.raft_apply_store.checkStatementFrontierAppend };
+            if (cfg.metadata_group_id) |group| {
+                errdefer owned_store.deinit();
+                owned_store.frontier_admission.group_id = group;
+                try owned_store.frontier_admission.observe(owned_store, group);
+            }
+            prepared.host.metadata_proposal_admission = .{ .ptr = &owned_store.frontier_admission, .check = metadata_storage.raft_apply_store.checkStatementFrontierAppend };
             prepared.owned_metadata_store = owned_store;
             effective_metadata_builder = owned_store.snapshotBuilder();
         }

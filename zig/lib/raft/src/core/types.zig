@@ -132,7 +132,15 @@ pub const ConfChangeV2 = struct {
         return out;
     }
 
-    pub fn decode(data: []const u8, alloc: Allocator) !ConfChangeV2 {
+    // Admission runs under the Raft lock. Validate the same wire frame as
+    // decode without allocating changes or copying the opaque context.
+    const Frame = struct {
+        transition: ConfChangeTransition,
+        changes: []const u8,
+        context: []const u8,
+    };
+
+    fn frame(data: []const u8) !Frame {
         if (data.len < 10) return error.InvalidConfChangeEncoding;
         if (data[0] != 2) return error.InvalidConfChangeEncoding;
 
@@ -144,34 +152,37 @@ pub const ConfChangeV2 = struct {
         };
 
         const change_count: usize = std.mem.readInt(u32, data[2..6], .little);
-        var cursor: usize = 6;
-        const required_len = cursor + change_count * 9 + 4;
-        if (data.len < required_len) return error.InvalidConfChangeEncoding;
+        if (change_count > (data.len - 10) / 9) return error.InvalidConfChangeEncoding;
+        const end = 6 + change_count * 9;
+        const context_len = readIntAt(u32, data, end);
+        if (data.len - (end + 4) != context_len) return error.InvalidConfChangeEncoding;
+        return .{ .transition = transition, .changes = data[6..end], .context = data[end + 4 ..] };
+    }
 
-        const changes = try alloc.alloc(ConfChangeSingle, change_count);
+    pub fn removalsOnly(data: []const u8) bool {
+        const view = frame(data) catch return false;
+        if (view.changes.len == 0) return view.transition == .auto;
+        var offset: usize = 0;
+        while (offset < view.changes.len) : (offset += 9) {
+            const bytes = view.changes[offset..][0..9];
+            const change = ConfChange.decode(bytes) catch return false;
+            if (change.change_type != .remove_node) return false;
+        }
+        return true;
+    }
+
+    pub fn decode(data: []const u8, alloc: Allocator) !ConfChangeV2 {
+        const view = try frame(data);
+        const changes = try alloc.alloc(ConfChangeSingle, view.changes.len / 9);
         errdefer alloc.free(changes);
         for (changes, 0..) |*change, i| {
-            _ = i;
-            change.change_type = switch (data[cursor]) {
-                @backingInt(ConfChangeType.add_node) => .add_node,
-                @backingInt(ConfChangeType.remove_node) => .remove_node,
-                @backingInt(ConfChangeType.add_learner_node) => .add_learner_node,
-                else => return error.InvalidConfChangeEncoding,
-            };
-            cursor += 1;
-            change.node_id = readIntAt(u64, data, cursor);
-            cursor += 8;
+            const item = try ConfChange.decode(view.changes[i * 9 ..][0..9]);
+            change.* = .{ .change_type = item.change_type, .node_id = item.node_id };
         }
-
-        if (data.len < cursor + 4) return error.InvalidConfChangeEncoding;
-        const context_len: usize = readIntAt(u32, data, cursor);
-        cursor += 4;
-        if (data.len != cursor + context_len) return error.InvalidConfChangeEncoding;
-
         return .{
-            .transition = transition,
+            .transition = view.transition,
             .changes = changes,
-            .context = try alloc.dupe(u8, data[cursor..]),
+            .context = try alloc.dupe(u8, view.context),
         };
     }
 };

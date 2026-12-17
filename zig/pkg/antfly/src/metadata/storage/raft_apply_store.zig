@@ -7820,6 +7820,7 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
         } else return error.MissingMetadataIncarnation;
     }
     try std.testing.expect(try replica.snapshotBuilder().installSnapshot(a, group, 1, snapshot));
+    try std.testing.expect(replica.frontier_admission.activated.load(.acquire));
     const installed = (try replica.getStatementFrontier(a, group, 9)) orelse return error.MissingStatementFrontier;
     defer a.free(installed);
     try std.testing.expectEqualSlices(u8, next, installed);
@@ -10808,6 +10809,7 @@ fn policyHasUnsupportedArtifactIndexes(alloc: std.mem.Allocator, indexes_json: [
 }
 
 pub const RaftApplyStore = struct {
+    frontier_admission: FrontierAdmission = .{},
     // Counts visited index rows, including rows not ultimately deleted, so
     // regressions can assert that completion work is bounded by one range.
     restore_cleanup_rows_visited: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
@@ -11797,6 +11799,7 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn applyStandaloneCommand(self: *RaftApplyStore, group_id: u64, command: TransitionCommand) !void {
+        defer if (command == .publish_statement_frontier) self.frontier_admission.afterApply(self, group_id, 0, null);
         if (command == .compare_and_replace_table and command.compare_and_replace_table.relation_guard != null)
             try validateTransitionCommandDataGroupIds(command);
         var publication: ?RelationPublicationProof = null;
@@ -19807,6 +19810,7 @@ pub const RaftApplyStore = struct {
         self.notifyMetadataSnapshotInstalled(group_id);
         for (existing) |row| self.notifyCommittedKeyListeners(.{ .metadata_group_id = group_id, .key = row.key });
         for (rows) |row| self.notifyCommittedKeyListeners(.{ .metadata_group_id = group_id, .key = row.key });
+        self.frontier_admission.afterApply(self, group_id, 0, null);
     }
 
     fn buildMetadataSnapshotTxn(
@@ -20011,6 +20015,18 @@ pub const RaftApplyStore = struct {
     }
 
     fn applyCommittedBatchInternal(
+        self: *RaftApplyStore,
+        group_id: u64,
+        commit_index: u64,
+        entries_bytes: []const u8,
+        collect_transition_deltas: bool,
+    ) !CommittedApplyOutcome {
+        const result = try self.applyCommittedBatchOwned(group_id, commit_index, entries_bytes, collect_transition_deltas);
+        self.frontier_admission.afterApply(self, group_id, commit_index, entries_bytes);
+        return result;
+    }
+
+    fn applyCommittedBatchOwned(
         self: *RaftApplyStore,
         group_id: u64,
         commit_index: u64,
@@ -28802,12 +28818,57 @@ fn replicationCutoverRetirementCleared(
 
 const transition_magic = "afmd1";
 
+const frontier_command_prefix = transition_magic ++ [_]u8{@backingInt(TransitionTag.publish_statement_frontier)};
+
+/// Monotone for the lifetime of an owned metadata store. Prime before
+/// exposing the host and refresh before Raft can advance applied_index.
+/// A missing observation after apply must never open membership.
+pub const FrontierAdmission = struct {
+    // Bound once before the host starts. Other metadata groups cannot
+    // advance the confirmed prefix for this proposal guard.
+    group_id: ?u64 = null,
+    // Raft can advance log.applied before the application queue drains.
+    // Publish the checkpoint only after observing the decoder floor.
+    checkpoint: std.atomic.Value(u64) = .init(0),
+    activated: std.atomic.Value(bool) = .init(false),
+
+    pub fn observe(self: *@This(), store: anytype, group: u64) !void {
+        if (self.activated.load(.acquire)) return;
+        if (self.group_id != null and self.group_id != group) return;
+        const status = try store.statementProtocol(group, .{});
+        if (status.activated) self.activated.store(true, .release);
+        _ = self.checkpoint.fetchMax(status.checkpoint orelse 0, .release);
+    }
+
+    pub fn afterApply(self: *@This(), store: anytype, group: u64, index: u64, entries: ?[]const u8) void {
+        if (self.activated.load(.acquire)) return;
+        if (self.group_id != null and self.group_id != group) return;
+        // Committed entries length-frame the original command bytes.
+        // A coincidental prefix in a field only causes an extra read.
+        if (entries) |encoded| if (std.mem.indexOf(u8, encoded, frontier_command_prefix[0..]) == null) {
+            _ = self.checkpoint.fetchMax(index, .release);
+            return;
+        };
+        self.observe(store, group) catch self.activated.store(true, .release);
+    }
+
+    fn removesOnly(entry: raft_engine.core.Entry) bool {
+        return switch (entry.entry_type) {
+            .normal => true,
+            .conf_change => (raft_engine.core.ConfChange.decode(entry.data) catch return false).change_type == .remove_node,
+            .conf_change_v2 => raft_engine.core.ConfChangeV2.removalsOnly(entry.data),
+        };
+    }
+};
+
 // A decoder probe observes applied membership. Do not let a forwarded
 // publication skip that probe, or let an unapplied membership change
 // race it in either order. This runs synchronously at leader append.
 // No I/O, storage locks or RPCs are permitted here.
-pub fn checkStatementFrontierAppend(_: *anyopaque, context: raft_engine.core.ProposalAdmission.Context) !void {
-    const prefix = transition_magic ++ [_]u8{@backingInt(TransitionTag.publish_statement_frontier)};
+pub fn checkStatementFrontierAppend(raw: *anyopaque, context: raft_engine.core.ProposalAdmission.Context) !void {
+    const gate: *FrontierAdmission = @ptrCast(@alignCast(raw));
+    if (gate.group_id != null and gate.group_id != context.group_id) return error.MembershipChangeFenced;
+    const prefix = frontier_command_prefix;
     var publication = false;
     var configuration = false;
     for (context.proposed_entries) |entry| {
@@ -28823,13 +28884,24 @@ pub fn checkStatementFrontierAppend(_: *anyopaque, context: raft_engine.core.Pro
         if (configuration or context.pending_conf_index > context.applied_index) return error.PendingConfChange;
         if (context.conf_state.voters_outgoing.len != 0) return error.MustLeaveJointFirst;
     }
+    var cutoff = context.applied_index;
+    if (configuration) {
+        // Removals and joint exit cannot introduce a new decoder. Raft
+        // and the reallocation guard still enforce their own policies.
+        for (context.proposed_entries) |entry| {
+            if (!FrontierAdmission.removesOnly(entry)) break;
+        } else return;
+        cutoff = @min(cutoff, gate.checkpoint.load(.acquire));
+        // A compacted prefix may include a still-queued snapshot.
+        if (context.first_index -| 1 > cutoff or gate.activated.load(.acquire)) return error.MembershipChangeFenced;
+    }
     // Only inspect the unapplied suffix. A new leader can inherit either
     // kind of entry without any process-local state from its predecessor.
     var remaining = context.retained_entries.len;
     while (remaining != 0) {
         remaining -= 1;
         const entry = context.retained_entries[remaining];
-        if (entry.index <= context.applied_index) break;
+        if (entry.index <= cutoff) break;
         if (entry.entry_type != .normal) {
             if (publication) return error.PendingConfChange;
         } else if (configuration and std.mem.startsWith(u8, entry.data, prefix[0..])) {
@@ -28842,7 +28914,7 @@ test "metadata raft apply store statement frontier append serializes pending mem
     const a = std.testing.allocator;
     const encoded = try encodeTransitionCommand(a, .{ .publish_statement_frontier = "{}" });
     defer a.free(encoded);
-    var marker: u8 = 0;
+    var marker = FrontierAdmission{};
     const Entry = raft_engine.core.Entry;
     const publish = Entry{ .index = 8, .data = encoded };
     const change = Entry{ .index = 8, .entry_type = .conf_change_v2 };
@@ -28869,6 +28941,12 @@ test "metadata raft apply store statement frontier append serializes pending mem
     ctx.proposed_entries = &.{change};
     try std.testing.expectError(error.MembershipChangeFenced, checkStatementFrontierAppend(&marker, ctx));
     ctx.applied_index = 8;
+    // Raft has advanced, but the metadata owner has not applied the entry.
+    try std.testing.expectError(error.MembershipChangeFenced, checkStatementFrontierAppend(&marker, ctx));
+    ctx.retained_entries = &.{};
+    ctx.first_index = 9;
+    try std.testing.expectError(error.MembershipChangeFenced, checkStatementFrontierAppend(&marker, ctx));
+    marker.checkpoint.store(8, .release);
     try checkStatementFrontierAppend(&marker, ctx);
     ctx.proposed_entries = &.{ change, publish };
     try std.testing.expectError(error.PendingConfChange, checkStatementFrontierAppend(&marker, ctx));
@@ -28877,6 +28955,34 @@ test "metadata raft apply store statement frontier append serializes pending mem
     ctx.proposed_entries = &.{.{}};
     ctx.origin = .forwarded;
     try checkStatementFrontierAppend(&marker, ctx);
+    marker.activated.store(true, .release);
+    const remove = try (raft_engine.core.ConfChange{ .change_type = .remove_node, .node_id = 2 }).encode(a);
+    defer a.free(remove);
+    const leave = try (raft_engine.core.ConfChangeV2{}).encode(a);
+    defer a.free(leave);
+    var delta = [_]raft_engine.core.ConfChangeSingle{
+        .{ .change_type = .remove_node, .node_id = 2 },
+        .{ .change_type = .remove_node, .node_id = 3 },
+    };
+    const removals = try (raft_engine.core.ConfChangeV2{ .changes = &delta }).encode(a);
+    defer a.free(removals);
+    for ([_]Entry{
+        .{ .entry_type = .conf_change, .data = remove },
+        .{ .entry_type = .conf_change_v2, .data = removals },
+        .{ .entry_type = .conf_change_v2, .data = leave },
+    }) |entry| {
+        ctx.proposed_entries = &.{entry};
+        try checkStatementFrontierAppend(&marker, ctx);
+    }
+    for ([_]raft_engine.core.ConfChangeType{ .add_node, .add_learner_node }) |role| {
+        delta[1].change_type = role;
+        const mixed = try (raft_engine.core.ConfChangeV2{ .changes = &delta }).encode(a);
+        defer a.free(mixed);
+        ctx.proposed_entries = &.{.{ .entry_type = .conf_change_v2, .data = mixed }};
+        try std.testing.expectError(error.MembershipChangeFenced, checkStatementFrontierAppend(&marker, ctx));
+    }
+    ctx.proposed_entries = &.{.{ .entry_type = .conf_change_v2, .data = removals[0 .. removals.len - 1] }};
+    try std.testing.expectError(error.MembershipChangeFenced, checkStatementFrontierAppend(&marker, ctx));
 }
 
 const group_status_record_version: u16 = 4;

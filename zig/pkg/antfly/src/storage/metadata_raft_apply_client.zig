@@ -80,6 +80,7 @@ const ListenerRegistration = struct {
 };
 
 pub const RaftApplyStore = struct {
+    frontier_admission: physical_metadata.FrontierAdmission = .{},
     alloc: std.mem.Allocator,
     handle: ?*anyopaque,
     listeners: std.ArrayListUnmanaged(*ListenerRegistration) = .empty,
@@ -139,6 +140,7 @@ pub const RaftApplyStore = struct {
             .commit_index = batch.commit_index,
             .entries = .fromSlice(batch.entries_bytes),
         }));
+        self.frontier_admission.afterApply(self, batch.group_id, batch.commit_index, batch.entries_bytes);
     }
 
     fn isApplyRetryable(_: *anyopaque, _: u64, err: anyerror) bool {
@@ -168,6 +170,7 @@ pub const RaftApplyStore = struct {
             .commit_index = commit_index,
             .snapshot = .fromSlice(snapshot),
         }));
+        self.frontier_admission.afterApply(self, group_id, 0, null);
     }
 
     const PreparedSnapshot = struct {
@@ -327,6 +330,7 @@ pub const RaftApplyStore = struct {
         return self.projection(u64, .{ .kind = .resolve_table_create_identity, .group_id = group_id, .arg0 = initial });
     }
     pub fn applyStandaloneCommand(self: *RaftApplyStore, group_id: u64, command: physical_metadata.TransitionCommand) !void {
+        defer if (command == .publish_statement_frontier) self.frontier_admission.afterApply(self, group_id, 0, null);
         const encoded = try physical_metadata.encodeTransitionCommand(self.alloc, command);
         defer self.alloc.free(encoded);
         _ = try self.projection(bool, .{ .kind = .standalone_command, .group_id = group_id, .key = .fromSlice(encoded) });
