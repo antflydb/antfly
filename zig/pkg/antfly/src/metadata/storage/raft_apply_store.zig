@@ -15699,6 +15699,8 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
     defer a.free(other);
     var replica = try RaftApplyStore.init(a, .{ .root_dir = other });
     defer replica.deinit();
+    try std.testing.expectEqual(.empty, (try replica.statementProtocol(group, .{})).state);
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, replica.statementProtocol(group, .{ .deadline_ns = 0 }));
     const snapshot = try reopened.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(snapshot);
     {
@@ -15728,6 +15730,7 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
         try txn.commit();
     }
     try std.testing.expect(try replica.getStatementFrontier(a, group, 9) == null);
+    try std.testing.expectEqual(@as(?u64, 1), (try replica.statementProtocol(group, .{})).checkpoint);
     const reset = try replica.statementBase(group, incarnation, 9, &.{ 301, 302 }, &ranges, .{}) orelse return error.MissingStatementFrontier;
     try std.testing.expect(reset.predecessor == null);
     try replica.applyStandaloneCommand(group, .{ .publish_statement_frontier = first });
@@ -15741,6 +15744,11 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
     const replacement = try reopened.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(replacement);
     try std.testing.expect(try replica.snapshotBuilder().installSnapshot(a, group, 2, replacement));
+    const observed = try replica.statementProtocol(group, .{});
+    try std.testing.expectEqual(.initialized, observed.state);
+    try std.testing.expectEqual(@as(?u64, 2), observed.checkpoint);
+    try std.testing.expectEqualDeep(incarnation, observed.incarnation.?);
+    try std.testing.expect(observed.activated);
     try std.testing.expect(try replica.getStatementFrontier(a, group, 9) == null);
     var check = try replica.store.beginReadTxn();
     defer check.abort();
@@ -34575,6 +34583,32 @@ pub const RaftApplyStore = struct {
             if (!try self.statementPlacementMatches(txn, head, item)) return false;
         }
         return true;
+    }
+
+    pub fn statementProtocol(self: *RaftApplyStore, group: u64, budget: StatementBudget) !apply_contract.StatementProtocolObservation {
+        try budget.checkpoint();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var buf: [160]u8 = undefined;
+        const checkpoint = if (try checkpointTxn(&txn, group)) |cp| cp.commit_index else null;
+        const raw = try stagingGet(&txn, try metadataIncarnationKeyForGroup(&buf, group));
+        const identity = if (raw) |bytes| try decodeMetadataIncarnationRecord(bytes) else null;
+        var observation: apply_contract.StatementProtocolObservation = .{
+            .state = if (identity != null) .initialized else .unidentified,
+            .checkpoint = checkpoint,
+            .incarnation = if (identity) |id| id.incarnation else null,
+            .activated = if (identity) |id| id.statement_frontier else false,
+        };
+        if (identity == null and checkpoint == null) {
+            if (requireEmptyProjectionTxn(&txn, group)) |_| {
+                observation.state = .empty;
+            } else |err| switch (err) {
+                error.WrongApplicationHistory => {},
+                else => return err,
+            }
+        }
+        try budget.checkpoint();
+        return observation;
     }
 
     pub fn statementBase(self: *RaftApplyStore, group: u64, incarnation: [32]u8, table_id: u64, ids: []const u64, ranges: []statement_frontier.Base.Range, budget: StatementBudget) !?statement_frontier.Base {

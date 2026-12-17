@@ -427,7 +427,17 @@ const feed = @import("../changefeed_control.zig");
 /// independently compiled owner boundary without transporting Zig errors.
 pub const TableIndexMutationValidation = @import("index_mutation_validation.zig").Result;
 
+/// One native metadata transaction. Missing identity alone proves nothing
+/// about whether a prospective learner has prior application history.
+pub const StatementProtocolObservation = struct {
+    state: enum { empty, unidentified, initialized },
+    checkpoint: ?u64,
+    incarnation: ?[32]u8,
+    activated: bool,
+};
+
 pub const CatalogProjectionRequest = union(enum) {
+    statement_protocol: void,
     // Closed extension-family projections use the existing owned JSON CABI.
     // Preflight is read-only; the accepted mutation retains its decoder floor.
     sql_extension_registration_preflight: @import("../../extensions/mod.zig").PackageManifest,
