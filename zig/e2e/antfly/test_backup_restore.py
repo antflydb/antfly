@@ -4661,6 +4661,31 @@ def test_quepaxa_drain_relocates_published_split(three_by_three_backup_cluster):
     _exercise_quepaxa_drain_and_cold_recovery(cluster, table, topology, expected)
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        _quepaxa_backend(
+            repair_placements=True, automatic_split_bytes=32 * 1024, shard_limits=(3, 4)
+        )
+    ],
+    indirect=True,
+)
+def test_quepaxa_drain_relocates_split_restore(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    cluster._enroll_store_roots()
+    with requests.Session() as session:
+        table, table_id = _three_by_three_cluster_backup_restore(
+            cluster, session=session
+        )
+        topology, rows = _prepare_oversized_split(
+            cluster, session, table, restored=True, prefix="8"
+        )
+    assert topology[0] == table_id
+    _exercise_quepaxa_drain_and_cold_recovery(
+        cluster, table, topology, {**_backup_source_docs(), **rows}
+    )
+
+
 def _exercise_quepaxa_drain_and_cold_recovery(
     cluster: ThreeByThreeBackupCluster,
     table: str,
@@ -4755,8 +4780,13 @@ def _exercise_quepaxa_drain_and_cold_recovery(
                 timeout=30,
             )
             assert response.ok, (response.text, diagnostics())
-            observed = _check_response(client.get(f"{base}/tables/{table}", timeout=5))
-            assert int(observed["table_id"]) == table_id
+            assert_workload_state(
+                client,
+                base,
+                table,
+                table_id,
+                rows={"replacement-write": {"title": "new row"}},
+            )
 
 
 @both_replication_backends
