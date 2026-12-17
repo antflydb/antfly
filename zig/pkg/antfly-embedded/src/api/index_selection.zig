@@ -116,7 +116,7 @@ pub fn bindAuto(a: A, value: *V, index: []const u8) !void {
         if (name.* != .string or std.mem.eql(u8, name.string, index)) return error.InvalidQueryRequest;
         if (std.mem.eql(u8, name.string, auto_index)) name.* = .{ .string = index };
     }
-    for ([_][]const u8{ "embeddings", "_embedding_limits", "_list_filters" }) |field|
+    for ([_][]const u8{ "embeddings", "_embedding_limits", "index_distance_bounds", "_list_filters" }) |field|
         if (member(value, field)) |map| try renameKey(a, map, index);
     if (member(value, "merge_config")) |merge| {
         if (member(merge, "weights")) |weights| try renameKey(a, weights, index);
@@ -213,7 +213,7 @@ test "api query contract semantic index selection binds the only eligible index"
     try std.testing.expectEqual(@as(usize, 2), ambiguous.ambiguous.len);
 
     var body = try std.json.parseFromSliceLeaky(V, a,
-        \\{"indexes":["$auto/index"],"semantic_search":"$auto","embeddings":{"$auto/index":[1,0]},"graph_queries":{"g":{"traverse":{"start":{"result_ref":"$aknn_results.$auto/index"}}}}}
+        \\{"indexes":["$auto/index"],"semantic_search":"$auto","embeddings":{"$auto/index":[1,0]},"index_distance_bounds":{"$auto/index":{"max_distance":0.3}},"graph_queries":{"g":{"traverse":{"start":{"result_ref":"$aknn_results.$auto/index"}}}}}
     , .{});
     try std.testing.expect(!try mentionsAuto(a, "{\"fields\":[\"$auto\"]}"));
     try std.testing.expect(!try mentionsAuto(a, "{\"indexes\":[\"$auto\"]}"));
@@ -224,6 +224,7 @@ test "api query contract semantic index selection binds the only eligible index"
     // The user's words are left alone.
     try std.testing.expectEqualStrings("$auto", body.object.get("semantic_search").?.string);
     try std.testing.expect(body.object.get("embeddings").?.object.contains("body_emb"));
+    try std.testing.expect(body.object.get("index_distance_bounds").?.object.contains("body_emb"));
     try std.testing.expectEqualStrings("$aknn_results.body_emb", body.object.get("graph_queries").?.object.get("g").?.object.get("traverse").?.object.get("start").?.object.get("result_ref").?.string);
 }
 

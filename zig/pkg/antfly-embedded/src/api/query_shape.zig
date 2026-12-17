@@ -19,7 +19,7 @@
 //!
 //! - `retrievers` -> `full_text_search`, `full_text_index`, `semantic_search`,
 //!   `embeddings`, `indexes`, `embedding_template`, `search_effort`,
-//!   `distance_under`, `distance_over`, `graph_metric`, `_embedding_limits`
+//!   `index_distance_bounds`, `graph_metric`, `_embedding_limits`
 //!   (per-index `k`) and `_full_text_queries` (several text lists)
 //! - `fusion` -> `merge_config`, with weights keyed by retriever name
 //! - `rerank` -> `graph_metric_rerank`, `reranker`, `evaluate`
@@ -588,9 +588,9 @@ const Lowering = struct {
     fn lowerRetrievers(self: *Lowering) Error!void {
         const retrievers = self.take("retrievers") orelse return;
         try self.rejectLegacy(&.{
-            "full_text_search", "full_text_index",    "semantic_search", "embeddings",
-            "indexes",          "embedding_template", "search_effort",   "distance_under",
-            "distance_over",    "graph_metric",
+            "full_text_search",      "full_text_index",    "semantic_search", "embeddings",
+            "indexes",               "embedding_template", "search_effort",   "distance_under",
+            "index_distance_bounds", "distance_over",      "graph_metric",
         });
         if (retrievers != .object or retrievers.object.count() == 0) return error.InvalidQueryRequest;
 
@@ -598,6 +598,7 @@ const Lowering = struct {
         var indexes = Array.init(self.arena);
         var embeddings = ObjectMap.empty;
         var limits = ObjectMap.empty;
+        var bounds = ObjectMap.empty;
         var semantic_text: ?Value = null;
         var shared: SharedSemantic = .{};
         var semantic_count: usize = 0;
@@ -645,6 +646,11 @@ const Lowering = struct {
                 }
                 if (vector) |value| try embeddings.put(self.arena, index.string, value);
                 if (config.object.get("k")) |k| try limits.put(self.arena, index.string, k);
+                var endpoints = ObjectMap.empty;
+                for ([_][]const u8{ "min_distance", "max_distance" }) |key| {
+                    if (config.object.get(key)) |value| try endpoints.put(self.arena, key, value);
+                }
+                if (endpoints.count() > 0) try bounds.put(self.arena, index.string, .{ .object = endpoints });
                 try shared.merge(config.object);
                 for (config.object.keys()) |key| {
                     if (!isSemanticKey(key)) return error.InvalidQueryRequest;
@@ -694,6 +700,7 @@ const Lowering = struct {
         if (embeddings.count() > 0) try self.put("embeddings", .{ .object = embeddings });
         try self.lowerListFilters(text_lists.items.len);
         if (limits.count() > 0) try self.put("_embedding_limits", .{ .object = limits });
+        if (bounds.count() > 0) try self.put("index_distance_bounds", .{ .object = bounds });
         try shared.apply(self);
 
         // Retrievers rank; `query` only decides membership.
@@ -1089,11 +1096,9 @@ fn isInferenceExpression(value: Value, depth: usize) Error!bool {
 const SharedSemantic = struct {
     template: ?Value = null,
     effort: ?Value = null,
-    max_distance: ?Value = null,
-    min_distance: ?Value = null,
 
     fn merge(self: *SharedSemantic, config: ObjectMap) Error!void {
-        inline for (.{ .{ "template", "template" }, .{ "effort", "effort" }, .{ "max_distance", "max_distance" }, .{ "min_distance", "min_distance" } }) |pair| {
+        inline for (.{ .{ "template", "template" }, .{ "effort", "effort" } }) |pair| {
             if (config.get(pair[0])) |value| {
                 if (@field(self, pair[1])) |previous| {
                     if (!jsonEqual(previous, value)) return error.UnsupportedQueryRequest;
@@ -1105,8 +1110,6 @@ const SharedSemantic = struct {
     fn apply(self: SharedSemantic, lowering: *Lowering) Error!void {
         if (self.template) |value| try lowering.put("embedding_template", value);
         if (self.effort) |value| try lowering.put("search_effort", value);
-        if (self.max_distance) |value| try lowering.put("distance_under", value);
-        if (self.min_distance) |value| try lowering.put("distance_over", value);
     }
 };
 
@@ -1597,5 +1600,20 @@ test "api query contract shape rejects unknown and unsupported aggregation sourc
     try std.testing.expectError(error.UnsupportedQueryRequest, lowerAlloc(alloc,
         \\{"retrievers":{"rank":{"graph_metric":{"index":"g","metric":"pagerank"}}},
         \\ "aggregations":{"a":{"type":"terms","field":"tag","from":"$retrievers.rank"}}}
+    ));
+}
+
+test "api query contract per-index distances lower independently of k and effort" {
+    try expectLowered(
+        \\{"retrievers":{
+        \\ "text":{"semantic":{"index":"body","vector":[1,0]}},
+        \\ "video":{"semantic":{"index":"frames","vector":[1,0],"k":8,"max_distance":0.3,"effort":0.7}},
+        \\ "photo":{"semantic":{"index":"images","vector":[1,0],"min_distance":0,"max_distance":0.6}}}}
+    ,
+        \\{"indexes":["body","frames","images"],"embeddings":{"body":[1,0],"frames":[1,0],"images":[1,0]},
+        \\ "_embedding_limits":{"frames":8},"index_distance_bounds":{"frames":{"max_distance":0.3},"images":{"min_distance":0,"max_distance":0.6}},"search_effort":0.7}
+    );
+    try std.testing.expectError(error.InvalidQueryRequest, lowerAlloc(std.testing.allocator,
+        \\{"retrievers":{"a":{"semantic":{"index":"a","vector":[1,0]}}},"index_distance_bounds":{"a":{"max_distance":0.3}}}
     ));
 }

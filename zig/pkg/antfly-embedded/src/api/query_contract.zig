@@ -1584,7 +1584,14 @@ pub fn encodeAlgebraicVectorWorkerRequestEnvelopeAlloc(
     try appendJsonFieldName(alloc, &out, &first, "query");
     try appendAlgebraicVectorWorkerQuery(alloc, &out, query);
     try appendJsonFieldName(alloc, &out, &first, "options");
-    try appendAlgebraicVectorWorkerRequestOptions(alloc, &out, options);
+    // This envelope carries one vector, so its existing scalar options
+    // express the effective list bounds even on an older worker.
+    var effective = options;
+    if (query == .dense) {
+        effective.distance_over = query.dense.min_distance orelse options.distance_over;
+        effective.distance_under = query.dense.max_distance orelse options.distance_under;
+    }
+    try appendAlgebraicVectorWorkerRequestOptions(alloc, &out, effective);
     try appendJsonFieldName(alloc, &out, &first, "native_doc_id_constraints");
     const encoded_constraints = try encodeNativeDocIdConstraintEnvelopeAlloc(alloc, native_doc_id_constraints);
     defer alloc.free(encoded_constraints);
@@ -3475,6 +3482,7 @@ fn parseQueryRequestWithDeadlineCore(
         req.sparse_queries = vector_queries.sparse;
     }
     try normalizeVectorMatchAllComponent(alloc, request, &req);
+    try applyIndexDistanceBounds(request, req.dense_queries);
     if (contract_fields.has_embedding_limits)
         try applyInternalEmbeddingLimits(alloc, effective_body, &req);
     req.graph_queries = try buildGraphQueries(alloc, request);
@@ -4064,9 +4072,9 @@ fn buildPreflightSearchRequestAlloc(
     normalized_query.exclusion_query_json = "";
 
     const vector_queries = try buildPreflightSemanticVectorQueries(alloc, request, if (req.hasHitEvaluation()) req.evaluation_limit else req.limit);
-    errdefer vector_queries.deinit(alloc);
     req.dense_queries = vector_queries.dense;
     req.sparse_queries = vector_queries.sparse;
+    try applyIndexDistanceBounds(request, req.dense_queries);
     try normalizeVectorMatchAllComponent(alloc, request, &req);
     req.graph_queries = try buildGraphQueries(alloc, request);
     try applyDecisionGraphInputProjection(alloc, &req);
@@ -4228,6 +4236,7 @@ const FastDenseEmbedding = union(enum) {
 
 const FastDensePublicQueryRequest = struct {
     embeddings: ?std.json.ArrayHashMap(FastDenseEmbedding) = null,
+    index_distance_bounds: ?std.json.ArrayHashMap(metadata_openapi.IndexDistanceBounds) = null,
     indexes: ?[]const []const u8 = null,
     fields: ?[]const []const u8 = null,
     limit: ?u32 = null,
@@ -4342,6 +4351,7 @@ fn tryParseFastDensePublicQueryRequest(
         dense_queries[i] = try cloneFastDenseQueryAlloc(alloc, index_name, embedding, req.limit);
         dense_queries_initialized += 1;
     }
+    try applyIndexDistanceBounds(request, dense_queries);
     req.dense_queries = dense_queries;
 
     return .{
@@ -7533,6 +7543,51 @@ fn buildGraphMetricProfiles(
     return profiles;
 }
 
+/// Page contributions are observable after coordinator fusion and reranking.
+/// They are not estimates of the number of vectors rejected by the index.
+fn denseIndexProfiles(
+    alloc: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    result: db_mod.types.SearchResult,
+) !?std.json.ArrayHashMap(std.json.Value) {
+    if (!req.profile or req.dense_queries.len == 0) return null;
+    var profiles: std.json.ArrayHashMap(std.json.Value) = .{};
+    const single = req.dense_queries.len == 1 and req.full_text == null and req.full_text_queries.len == 0 and
+        req.sparse == null and req.sparse_queries.len == 0;
+    for (req.dense_queries) |named| {
+        var page_hits: usize = 0;
+        var contributions = std.json.Array.init(alloc);
+        for (result.hits, 1..) |hit, position| {
+            if (single and hit.index_scores.len == 0) {
+                page_hits += 1;
+                continue;
+            }
+            for (hit.index_scores) |score| {
+                if (std.mem.eql(u8, score.index_name, named.index_name)) {
+                    page_hits += 1;
+                    if (score.rank != 0) {
+                        var item = std.json.ObjectMap.empty;
+                        try item.put(alloc, "position", .{ .integer = @intCast(position) });
+                        try item.put(alloc, "rank", .{ .integer = score.rank });
+                        try item.put(alloc, "score", .{ .float = score.score });
+                        try item.put(alloc, "contribution", .{ .float = score.contribution });
+                        try contributions.append(.{ .object = item });
+                    }
+                    break;
+                }
+            }
+        }
+        var obj = std.json.ObjectMap.empty;
+        try obj.put(alloc, "k", .{ .integer = named.query.k });
+        try obj.put(alloc, "page_hits", .{ .integer = @intCast(page_hits) });
+        if (contributions.items.len > 0) try obj.put(alloc, "contributions", .{ .array = contributions });
+        if (named.query.min_distance orelse req.distance_over) |v| try obj.put(alloc, "min_distance", .{ .float = v });
+        if (named.query.max_distance orelse req.distance_under) |v| try obj.put(alloc, "max_distance", .{ .float = v });
+        try profiles.map.put(alloc, named.index_name, .{ .object = obj });
+    }
+    return profiles;
+}
+
 fn buildProfileValue(
     alloc: std.mem.Allocator,
     table_name: []const u8,
@@ -7566,6 +7621,7 @@ fn buildProfileValue(
             .semantic_hits = if (req.dense_queries.len > 0 or req.sparse_queries.len > 0) result.total_hits else 0,
             .duration_ms = meta.took_ms,
         } else null,
+        .dense_indexes = try denseIndexProfiles(alloc, req, result),
         .graph_metrics = try buildGraphMetricProfiles(alloc, req, result),
     };
     const encoded = try jsonStringifyAlloc(alloc, profile);
@@ -14091,6 +14147,32 @@ fn parseInternalFilterJsonStringAlloc(alloc: std.mem.Allocator, value: std.json.
     return try alloc.dupe(u8, value.string);
 }
 
+fn applyIndexDistanceBounds(request: anytype, dense: []const db_mod.types.NamedDenseQuery) !void {
+    const bounds = request.index_distance_bounds orelse return;
+    if (request.distance_under != null or request.distance_over != null)
+        return invalidQueryField("/index_distance_bounds", "Use either per-index or global distance bounds.");
+    if (bounds.map.count() == 0)
+        return invalidQueryField("/index_distance_bounds", "Specify at least one dense index.");
+    var it = bounds.map.iterator();
+    while (it.next()) |entry| {
+        const b = entry.value_ptr.*;
+        if ((b.min_distance == null and b.max_distance == null) or
+            (b.min_distance != null and !std.math.isFinite(b.min_distance.?)) or
+            (b.max_distance != null and !std.math.isFinite(b.max_distance.?)) or
+            (b.min_distance != null and b.max_distance != null and b.min_distance.? >= b.max_distance.?))
+            return invalidQueryField("/index_distance_bounds", "Supply finite bounds with min_distance strictly below max_distance.");
+        var target: ?*db_mod.types.DenseKnnQuery = null;
+        for (@constCast(dense)) |*named| {
+            if (!std.mem.eql(u8, named.index_name, entry.key_ptr.*)) continue;
+            if (target != null) return error.InvalidQueryRequest;
+            target = &named.query;
+        }
+        const query = target orelse return invalidQueryField("/index_distance_bounds", "Every key must select a dense index in this query.");
+        query.min_distance = b.min_distance;
+        query.max_distance = b.max_distance;
+    }
+}
+
 fn applyInternalEmbeddingLimits(alloc: std.mem.Allocator, body: []const u8, req: *db_mod.types.SearchRequest) !void {
     // Typed parsing skips the vector payload instead of materializing a second
     // JSON tree. Matching by index survives changes in map/dispatch order.
@@ -19667,7 +19749,7 @@ fn consumerTests() type {
                 alloc,
                 "dense_idx",
                 .dense_vector,
-                .{ .dense = .{ .vector = &.{ 0.25, 0.5, 1.0 }, .k = 7 } },
+                .{ .dense = .{ .vector = &.{ 0.25, 0.5, 1.0 }, .k = 7, .max_distance = 0.9 } },
                 .{
                     .fields = @constCast((&[_][]const u8{ "title", "score" })[0..]),
                     .filter_query_json = "{\"term\":{\"path\":\"/tenant\",\"value\":\"t1\"}}",
@@ -19685,7 +19767,6 @@ fn consumerTests() type {
                     .include_stored = false,
                     .search_effort = 0.75,
                     .distance_over = 0.1,
-                    .distance_under = 0.9,
                     .return_mode = .parent_with_chunks,
                     .max_chunks_per_parent = 2,
                     .hierarchy_include_source = true,
@@ -21521,4 +21602,81 @@ test "api query contract lowers live context filters into stored-row filters" {
     var match = try std.json.parseFromSlice(std.json.Value, alloc, "{\"match\":\"solar\",\"field\":\"t\"}", .{});
     defer match.deinit();
     try std.testing.expectError(error.UnsupportedQueryRequest, lowerPublicFilterToRowFilterAlloc(alloc, match.value));
+}
+
+test "api query contract per-index distances follow the selected index through worker transport" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        \\{"embeddings":{"a":[1,0],"b":[0,1]},"index_distance_bounds":{"b":{"min_distance":-1,"max_distance":0}}}
+        ,
+        \\{"embeddings":{"a":[1,0],"b":[0,1]},"indexes":["b","a"],"index_distance_bounds":{"b":{"min_distance":-1,"max_distance":0}},"profile":true,"merge_config":{"strategy":"rrf"}}
+    }) |body| {
+        var parsed = try parsePublicQueryRequest(alloc, null, "docs", body);
+        defer parsed.deinit(alloc);
+        const wire = try @import("query_execution_contract.zig").encodeQueryRequest(alloc, parsed.req);
+        defer alloc.free(wire);
+        var worker = try parseQueryRequest(alloc, null, "docs", wire);
+        defer worker.deinit(alloc);
+        for ([_]db_mod.types.SearchRequest{ parsed.req, worker.req }) |req| {
+            try std.testing.expect(req.distance_over == null and req.distance_under == null);
+            try std.testing.expectEqual(2, req.dense_queries.len);
+            for (req.dense_queries) |named| {
+                if (std.mem.eql(u8, named.index_name, "b")) {
+                    try std.testing.expectEqual(@as(?f32, -1), named.query.min_distance);
+                    try std.testing.expectEqual(@as(?f32, 0), named.query.max_distance);
+                } else {
+                    try std.testing.expect(named.query.min_distance == null and named.query.max_distance == null);
+                }
+            }
+        }
+    }
+}
+
+test "api query contract per-index distances reject unselected, empty, invalid and mixed bounds" {
+    for ([_][]const u8{
+        \\{"embeddings":{"a":[1,0]},"index_distance_bounds":{"b":{"max_distance":1}}}
+        ,
+        \\{"embeddings":{"a":{"indices":[1],"values":[1]}},"index_distance_bounds":{"a":{"max_distance":1}}}
+        ,
+        \\{"embeddings":{"a":[1,0]},"index_distance_bounds":{}}
+        ,
+        \\{"embeddings":{"a":[1,0]},"index_distance_bounds":{"a":{}}}
+        ,
+        \\{"embeddings":{"a":[1,0]},"index_distance_bounds":{"a":{"min_distance":1,"max_distance":1}}}
+        ,
+        \\{"embeddings":{"a":[1,0]},"index_distance_bounds":{"a":{"max_distance":1e100}}}
+        ,
+        \\{"embeddings":{"a":[1,0]},"distance_under":0.9,"index_distance_bounds":{"a":{"max_distance":0.2}}}
+        ,
+        \\{"embeddings":{"a":[1,0]},"distance_over":0,"index_distance_bounds":{"a":{"max_distance":0.2}}}
+    }) |body| try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(std.testing.allocator, null, "docs", body));
+}
+
+test "api query contract per-index distances resolve each text embedding once" {
+    const alloc = std.testing.allocator;
+    const Fixture = struct {
+        fn resolve(ptr: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8, _: ?[]const u8, k: u32) !db_mod.types.DenseKnnQuery {
+            const calls: *u8 = @ptrCast(ptr);
+            calls.* += 1;
+            return .{ .vector = try a.dupe(f32, &.{ 1, 0 }), .k = k };
+        }
+    };
+    var calls: u8 = 0;
+    const resolver = SemanticResolver{ .ptr = &calls, .vtable = &.{ .resolve_dense_query = Fixture.resolve } };
+    for ([_][]const u8{
+        \\{"semantic_search":"headshot","indexes":["frames","body"],"index_distance_bounds":{"frames":{"max_distance":0.3},"body":{"max_distance":0.6}}}
+        ,
+        \\{"retrievers":{"video":{"semantic":{"index":"frames","text":"headshot","max_distance":0.3}},"text":{"semantic":{"index":"body","text":"headshot","max_distance":0.6}}}}
+        ,
+    }) |body| {
+        calls = 0;
+        var parsed = try parsePublicQueryRequest(alloc, resolver, "docs", body);
+        defer parsed.deinit(alloc);
+        try std.testing.expectEqual(2, calls);
+        try std.testing.expectEqual(2, parsed.req.dense_queries.len);
+        for (parsed.req.dense_queries) |named| {
+            const expected: f32 = if (std.mem.eql(u8, named.index_name, "frames")) 0.3 else 0.6;
+            try std.testing.expectEqual(expected, named.query.max_distance.?);
+        }
+    }
 }

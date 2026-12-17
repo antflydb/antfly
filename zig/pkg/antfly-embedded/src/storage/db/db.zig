@@ -56091,11 +56091,11 @@ pub const DB = struct {
         };
         var result = try self.searchDenseInternal(alloc, sub_req, .{ .vector = vector, .k = limit }, false);
         defer result.deinit();
-        // Strictly more hits than the index's own active-vector count can
-        // only mean the count moved under an inconsistent read, not that the
-        // exact range scan needs a larger window; growth during the same
-        // read is impossible under the lock this runs behind.
-        if (result.hits.len > active_count) return error.GraphWorkBudgetExceeded;
+        // A grouped search can return a short, inexact page when its
+        // candidate budget is exhausted. A partial membership set would
+        // also admit false positives under must_not.
+        if (result.total_hits_relation != .exact or result.hits.len > active_count)
+            return error.GraphWorkBudgetExceeded;
         const out = try alloc.alloc([]const u8, result.hits.len);
         for (result.hits, 0..) |hit, i| out[i] = try alloc.dupe(u8, hit.id);
         return out;
@@ -184854,4 +184854,225 @@ test "capacity pressure follows named default root and filter text bindings" {
     try std.testing.expectError(error.CapacityUnavailable, checkTextCapacity(fake, fake, .{ .index_name = "blocked", .query = .{ .prefix = .{ .field = "body", .prefix = "abc" } }, .primary_text_index_name = "ok" }));
     try std.testing.expectError(error.CapacityUnavailable, checkTextCapacity(fake, fake, .{ .index_name = "vec", .filter_text = .match_all }));
     try std.testing.expectError(error.CapacityUnavailable, checkTextCapacity(fake, fake, .{ .full_text_queries = &.{.{ .name = "q", .index_name = "", .query = .match_all }} }));
+}
+
+test "db query capture per-index distances gate votes and grouped evidence before fusion" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var producer = TestAssetProducer{};
+    // The producer returns "generator:abcdef". Only the first 8-byte
+    // chunk matches, so a bound must also remove the second from evidence.
+    const Fixture = struct {
+        fn embed(_: *anyopaque, a: Allocator, _: []const u8, text: []const u8, _: u32) ![]f32 {
+            return a.dupe(f32, if (std.mem.startsWith(u8, text, "gen")) &.{ 1, 0, 0 } else &.{ 0, 1, 0 });
+        }
+    };
+    var context: u8 = 0;
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = producer.producer(), .dense_embedder = .{ .ptr = &context, .dense_embed_fn = Fixture.embed, .deinit_fn = null } } });
+    defer db.close();
+    try db.addIndex(.{ .name = "body_vectors", .kind = .dense_vector, .config_json =
+        \\{"field":"body_vec","dims":3,"metric":"cosine"}
+    });
+    try db.addIndex(.{ .name = "frame_vectors", .kind = .dense_vector, .config_json =
+        \\{"field":"frame_vec","dims":3,"metric":"cosine"}
+    });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "doc:a", .value =
+        \\{"title":"headshot","frame_vec":[1,0,0],"body_vec":[0.6,0.8,0]}
+        },
+        .{ .key = "doc:b", .value =
+        \\{"title":"headshot","frame_vec":[0.6,0.8,0],"body_vec":[1,0,0]}
+        },
+    }, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const contract = @import("../../api/query_contract.zig");
+    // Without a text index the component must apply its residual predicate.
+    // The frame list has one eligible hit. The body list retains both.
+    {
+        var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs",
+            \\{"retrievers":{"body":{"semantic":{"index":"body_vectors","vector":[1,0,0]}},
+            \\ "frame":{"semantic":{"index":"frame_vectors","vector":[1,0,0]},
+            \\ "filter":{"similar":{"index":"frame_vectors","vector":[1,0,0],"max_distance":0.3}}}}}
+        );
+        defer parsed.deinit(alloc);
+        var result = try db.search(alloc, parsed.req);
+        defer result.deinit();
+        try std.testing.expectEqual(2, result.hits.len);
+        for (result.hits) |hit| {
+            const votes: usize = if (std.mem.eql(u8, hit.id, "doc:a")) 2 else 1;
+            try std.testing.expectEqual(votes, hit.index_scores.len);
+        }
+    }
+
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.runUntilIdle();
+    try db.addEnrichment(.{ .name = "summary_v1", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json =
+        \\{"type":"generator","config":{"provider":"antfly","model":"test-generator"}}
+    });
+    try db.addEnrichment(.{ .name = "summary_chunks", .kind = .chunk, .source_artifact_name = "summary_v1", .field = "text", .chunk_size = 8, .chunk_overlap = 0 });
+    try db.addEnrichment(.{ .name = "summary_dense", .kind = .embedding, .field = "text", .source_artifact_name = "summary_chunks", .expected_dims = 3 });
+    try db.addIndex(.{ .name = "summary_vectors", .kind = .dense_vector, .config_json =
+        \\{"field":"dense","dims":3,"embedding_name":"summary_dense","metric":"cosine"}
+    });
+    const chained =
+        \\{"body":"abcdef","title":"portrait"}
+    ;
+    try db.batch(.{ .writes = &.{ .{ .key = "doc:c", .value = chained }, .{ .key = "doc:d", .value = chained } }, .sync_level = .write });
+    try db.runUntilIdle();
+
+    const grouped =
+        \\{"fields":["title"],"hierarchy":{"group_by":{"level":"source","matches":{"fields":[],"limit":3}}},
+    ;
+    const request =
+        \\"embeddings":{"body_vectors":[1,0,0],"summary_vectors":[1,0,0]},
+        \\"merge_config":{"strategy":"rrf","rank_constant":2,"weights":{"summary_vectors":0.5}},
+        \\"index_distance_bounds":{"summary_vectors":{"max_distance":0.3}}}
+    ;
+    for ([_][]const u8{
+        grouped ++ request,
+        grouped ++
+            \\"retrievers":{"body":{"semantic":{"index":"body_vectors","vector":[1,0,0]}},
+            \\"video":{"semantic":{"index":"summary_vectors","vector":[1,0,0],"max_distance":0.3}}},
+            \\"fusion":{"method":"rrf","k":2,"weights":{"video":0.5}}}
+        ,
+    }) |body| {
+        var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs", body);
+        defer parsed.deinit(alloc);
+        var result = try db.search(alloc, parsed.req);
+        defer result.deinit();
+        try std.testing.expectEqual(4, result.hits.len);
+        // The passage at cosine 0.60 remains second in its list. Each asset
+        // has one qualifying child and one orthogonal sibling.
+        try std.testing.expectEqualStrings("doc:a", result.hits[1].id);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.25), result.hits[1].score.?, 0.00001);
+        for (result.hits[2..]) |hit| try std.testing.expectEqual(1, hit.chunk_hits.len);
+    }
+    // Losing the frame vote must preserve a hit's score on its other list.
+    var empty = try contract.parsePublicQueryRequest(alloc, null, "docs",
+        \\{"embeddings":{"body_vectors":[1,0,0],"frame_vectors":[0,0,1]},
+        \\ "merge_config":{"strategy":"rrf","rank_constant":2},
+        \\ "index_distance_bounds":{"frame_vectors":{"max_distance":0.3}}}
+    );
+    defer empty.deinit(alloc);
+    var surviving = try db.search(alloc, empty.req);
+    defer surviving.deinit();
+    try std.testing.expectEqual(2, surviving.hits.len);
+    for (surviving.hits) |hit| {
+        try std.testing.expectEqual(1, hit.index_scores.len);
+        try std.testing.expectEqualStrings("body_vectors", hit.index_scores[0].index_name);
+    }
+
+    // A list filter is parent membership. Preserve the shared predicate,
+    // selected parent and both sibling moments in the descendant read.
+    for ([_][]const u8{
+        \\{"similar":{"index":"summary_vectors","vector":[1,0,0],"max_distance":0.3}}
+        ,
+        \\{"doc_id":["doc:c","doc:d"]}
+        ,
+    }) |predicate| {
+        const body = try std.mem.concat(alloc, u8, &.{
+            grouped,
+            \\"query":{"doc_id":["doc:a","doc:c"]},"retrievers":{
+            \\"body":{"semantic":{"index":"body_vectors","vector":[1,0,0]}},
+            \\"video":{"semantic":{"index":"summary_vectors","vector":[1,0,0]},"filter":
+            ,
+            predicate,
+            "}}}",
+        });
+        defer alloc.free(body);
+        var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs", body);
+        defer parsed.deinit(alloc);
+        var result = try db.search(alloc, parsed.req);
+        defer result.deinit();
+        try std.testing.expectEqual(2, result.hits.len);
+        for (result.hits) |hit| {
+            if (std.mem.eql(u8, hit.id, "doc:c")) {
+                try std.testing.expectEqual(2, hit.chunk_hits.len);
+                for (hit.chunk_hits) |child| try std.testing.expectEqualStrings("doc:c", child.artifact_ref.?.document_id);
+            } else try std.testing.expectEqualStrings("doc:a", hit.id);
+        }
+    }
+
+    // Keep lexical votes intact even when one dense list is empty.
+    {
+        var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs",
+            \\{"full_text_search":{"match":"headshot","field":"title"},
+            \\ "embeddings":{"body_vectors":[1,0,0],"frame_vectors":[0,0,1]},
+            \\ "merge_config":{"strategy":"rsf"},
+            \\ "index_distance_bounds":{"frame_vectors":{"max_distance":0.3}}}
+        );
+        defer parsed.deinit(alloc);
+        var result = try db.search(alloc, parsed.req);
+        defer result.deinit();
+        try std.testing.expectEqual(2, result.hits.len);
+        for (result.hits) |hit| {
+            try std.testing.expectEqual(2, hit.index_scores.len);
+            for (hit.index_scores) |score| try std.testing.expect(!std.mem.eql(u8, "frame_vectors", score.index_name));
+        }
+    }
+
+    // A component can return no hits, including boundary ties.
+    for ([_][]const u8{
+        \\{"embeddings":{"frame_vectors":[1,0,0]},"index_distance_bounds":{"frame_vectors":{"max_distance":0}}}
+        ,
+        \\{"embeddings":{"body_vectors":[0,0,1],"frame_vectors":[0,0,1]},
+        \\ "index_distance_bounds":{"frame_vectors":{"max_distance":1},"body_vectors":{"min_distance":1}}}
+        ,
+    }) |body| {
+        var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs", body);
+        defer parsed.deinit(alloc);
+        var result = try db.search(alloc, parsed.req);
+        defer result.deinit();
+        try std.testing.expectEqual(0, result.hits.len);
+    }
+
+    empty.req.profile = true;
+    var response = try contract.encodeQueryResponses(alloc, "docs", empty.req, .{}, surviving);
+    defer response.deinit(alloc);
+    var json = try std.json.parseFromSlice(std.json.Value, alloc, response.json, .{});
+    defer json.deinit();
+    const profile = json.value.object.get("responses").?.array.items[0].object.get("profile").?.object;
+    const indexes = profile.get("dense_indexes").?.object;
+    try std.testing.expectEqual(2, indexes.get("body_vectors").?.object.get("page_hits").?.integer);
+    const second = indexes.get("body_vectors").?.object.get("contributions").?.array.items[1].object;
+    try std.testing.expectEqual(2, second.get("position").?.integer);
+    try std.testing.expectEqual(2, second.get("rank").?.integer);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.6), second.get("score").?.float, 0.00001);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.25), second.get("contribution").?.float, 0.00001);
+    const frames = indexes.get("frame_vectors").?.object;
+    try std.testing.expectEqual(0, frames.get("page_hits").?.integer);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.3), frames.get("max_distance").?.float, 0.00001);
+    // Shared and local constraints select disjoint sets of parents.
+    for ([_][]const u8{ grouped, "{" }) |prefix| {
+        const body = try std.mem.concat(alloc, u8, &.{
+            prefix,
+            \\"query":{"doc_id":["doc:a","doc:c"]},"retrievers":{
+            \\"body":{"semantic":{"index":"body_vectors","vector":[1,0,0]}},
+            \\"video":{"semantic":{"index":"summary_vectors","vector":[1,0,0]},"filter":{"doc_id":["doc:d"]}}}}
+        });
+        defer alloc.free(body);
+        var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs", body);
+        defer parsed.deinit(alloc);
+        var result = try db.search(alloc, parsed.req);
+        defer result.deinit();
+        try std.testing.expectEqual(1, result.hits.len);
+        try std.testing.expectEqualStrings("doc:a", result.hits[0].id);
+    }
+
+    // A partial set is unsafe for positive and negated membership.
+    db_query_search.test_grouped_candidate_budget = 1;
+    defer db_query_search.test_grouped_candidate_budget = null;
+    for ([_][]const u8{
+        \\{"query":{"bool":{"filter":[{"similar":{"index":"summary_vectors","vector":[1,0,0],"max_distance":0.3}}]}}}
+        ,
+        \\{"query":{"bool":{"must_not":[{"similar":{"index":"summary_vectors","vector":[1,0,0],"max_distance":0.3}}]}}}
+        ,
+    }) |body| {
+        var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs", body);
+        defer parsed.deinit(alloc);
+        try std.testing.expectError(error.GraphWorkBudgetExceeded, db.search(alloc, parsed.req));
+    }
 }
