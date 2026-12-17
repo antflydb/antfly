@@ -57,6 +57,84 @@ requires both branches and recorded evidence.
 This release checklist is authoritative. The v0.3.x copy mirrors main.
 Historical task lists below describe individual experiments only.
 
+- [x] Colony `b596517d6` passed the PostgreSQL route test with a
+  simulated older catalog writer replacing the digest under the same
+  version. The replacement stayed unqualified until separately bound.
+  Colony `12b28a56b` passed 32 focused permission and renewal tests
+  including cancellation during external publication and immediate
+  redelivery at the same source revision. Run
+  `go test -p 1 ./pkg/colony/importjobs -run 'Test.*(Permission|Renewal)|TestRankedServingRoutePostgres' -count=1`
+  with an isolated PostgreSQL test URL.
+- [ ] Nectar `cb0e677` passed type checking and 15 shared source tests.
+  Verify tab return, blocked popups, revoked grants and two different
+  employees in a browser. Only an authenticated catalog read confirms
+  live discovery. Never replay a query on focus or changed permissions.
+- [ ] Cold frontier acceptance requires a three-owner counterexample.
+  After a certified old cut, pause text on B and vector on C, atomically
+  change A and B and write C independently. Replace the coordinator
+  before replay resumes. Require the entire retained old cut including
+  hourly buckets and ranked rows, then require a newer floor to time out
+  without pins. Repeat with an owner replacement and a divergent restore
+  at identical counters. No reader may use a partial or foreign cut.
+  The existing ordered apply receipt and source authority namespace
+  identify local positions. Transaction decisions resolve individual
+  writes. Neither proves arbitrary old versions coexisted. A durable
+  certificate must bind the full overlapping fenced vector to cluster
+  incarnation, table and route coverage, reset lineage, schema, identity
+  and reader versions. A volatile owner lease still guards delivery.
+  Persisting the coordinator ring or comparing Raft indexes cannot
+  substitute for this proof.
+
+- [x] On main `7037886fce` and v0.3.x `48b0e0e753`, stripped
+  local servers passed seven Sources integration checks and the
+  distributed minimum revision HTTP test. The retained snapshot
+  suites passed 20 and 23 cases respectively with no reported leaks.
+- [x] At those same revisions all 12 hourly HTTP cases passed on
+  main (368.71 s) and v0.3.x (517.37 s). On each branch 30 rounds
+  of the two-owner ranked fixture and the ten search cohort cases
+  passed without reported leaks. Use the stripped ranked cohort test
+  executable with `ANTFLY_RUN_PROFILE_BENCH_TESTS=1` and the two
+  `--suite-filter` values `aggregation completeness preserves global ranked scores and metrics after writes to two fenced owners`
+  and `retained read client search cohort`. This checks 660 executions
+  across the two branches. It does not measure retained disk pressure.
+- [x] Both branches passed 15 ranked and two query contract tests with
+  a direct provisioned root generation swap after scoring. The fixture
+  verifies refusal with changed roots and success with original roots.
+- [x] Colony `7dbf64923` qualified-route fixture passed against local
+  PostgreSQL and a synthetic HTTP server. The exact digest and profile
+  admitted one native search and rejected missing proof without a retry.
+  No deployed digest was qualified. Production still reports Engineering
+  searchable with unknown consistency, partial Gmail and Drive imports,
+  failed Calendar and no discoverable live Slack source.
+- [ ] Qualify direct provisioned owner replacement during scoring.
+  The original root generations must remain valid at response handoff.
+  Revalidate the topology when structural admission has been released.
+- [x] Raw read-only Parquet append and concurrent index replacement.
+  Run `python -m pytest e2e/antfly/test_lake_sql.py -k native_remote_incremental_generations`
+  from `zig` with PyArrow and `ANTFLY_BIN` set to the stripped server.
+  Both branches passed. Before the admission fix, 11 of 45 rapid main
+  runs failed with a catalog conflict during reader admission. With
+  the fix, 45 rapid runs per branch passed (1 ms polling through first
+  append, reopening the first eight observed tokens, no query retries).
+  The complete fixture also checks same-size overwrite, missing old
+  files, replacement during reads, and reopen after restart.
+
+The prefix optimization applies only to required ranked reads over
+current, read-only raw Parquet. Fresh discovery must prove strict growth
+and membership of every published file by ID, URI, size and strong
+version evidence. The selected inventory, canonical plan, scanner and
+version pins move together before lending a reader. The old coverage
+digest must still validate. The storage owner receives a publication
+wakeup even when the old generation can serve the request.
+
+If publication wins between catalog lookup and lease acquisition, the
+first admission may follow up to three strictly newer generations with
+unchanged table, storage, schema, index definitions, namespace, desired
+fingerprint, credentials and store. This is limited to a known preflight
+rejection before any scoring. Never advance a retained cursor, an owned
+cut, an explicit Lake request or an ambiguous mutation. This local test
+does not establish the cause of earlier production Engineering 503s.
+
 - [x] Both branches passed 15 coordinator and query contract cases
   before the opaque token and cancellation changes. On main the
   three-group HTTP test observed [6, 0, 6] advance to [7, 0, 7].

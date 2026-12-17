@@ -977,8 +977,44 @@ pub const ServingSource = struct {
         // The flat descriptor vector is necessary for existing scan cursors,
         // while payloads remain borrowed from individually bounded chunks.
     }
-    /// Borrowers that keep the store and inventory elsewhere still release
-    /// request-owned preparation through the same lifecycle as full sources.
+    /// Replace the private prefix plan before lending any parallel views.
+    /// The scanner and plan borrow inventory strings, so prepare every new
+    /// allocation before dropping the original plan and its backing files.
+    pub fn bindPrefixPublication(self: *ServingSource, prior: external_source_api.Inventory, context: @import("lake_read_context.zig").Context) !void {
+        const codec = @import("../external_source/codec.zig");
+        const bytes = try codec.encodeAlloc(self.alloc, prior);
+        defer self.alloc.free(bytes);
+        try context.ensureActive();
+        var inventory = try codec.decodeAlloc(self.alloc, bytes);
+        errdefer inventory.deinit(self.alloc);
+        try self.takePrefixPublication(inventory, context);
+    }
+
+    /// On success the source owns inventory, allocated with self.alloc.
+    pub fn takePrefixPublication(self: *ServingSource, inventory: external_source_api.Inventory, context: @import("lake_read_context.zig").Context) !void {
+        if (self.inventory.format != .parquet or self.sealed_manifest != null or self.plan_identity != null or
+            self.plan_lease != null or self.file_navigation != null or self.snapshot_pin != null or
+            self.selected_catalog_view or self.verified_selector != null or self.row_resolver != null or
+            self.verified_files != null or self.verified_inventory_lease != null or !self.inventory_owned or !self.local_plan_owned or
+            !self.pinned_files_owned or self.version_parent != null or self.scanner.iceberg_delete_plan != null)
+            return error.ExternalLakeIndexSourceChanged;
+        try context.ensureActive();
+        const pinned = try self.alloc.alloc(bool, if (self.immutable_objects) inventory.files.len else 0);
+        errdefer self.alloc.free(pinned);
+        @memset(pinned, false);
+        var plan = try PreparedPlan.init(self.alloc, inventory);
+        errdefer plan.deinit(self.alloc);
+        try context.ensureActive();
+        self.clearVersions();
+        self.clearLocalPlan();
+        self.alloc.free(self.pinned_files);
+        self.inventory.deinit(self.alloc);
+        self.inventory = inventory;
+        self.scanner.inventory = inventory;
+        self.local_plan = plan;
+        self.pinned_files = pinned;
+    }
+
     pub fn clearLocalPlan(self: *ServingSource) void {
         if (self.local_plan_owned) if (self.local_plan) |*plan| plan.deinit(self.alloc);
         self.local_plan = null;

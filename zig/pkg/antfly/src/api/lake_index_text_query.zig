@@ -29,21 +29,7 @@ const source_owner = @import("lake_source_owner.zig");
 const owner_capability = @import("lake_owner_capability.zig");
 const OwnedLeaf = struct { cut: source_owner.admission.Cut, expires_ms: u64 };
 const overlay_api = @import("lake_search_overlay.zig");
-fn retainedCancellation(context: *const Context) @import("antfly_cancellation").CancellationToken {
-    const Check = struct {
-        fn check(raw: *const anyopaque) !void {
-            const self: *const Context = @ptrCast(@alignCast(raw));
-            try self.ensureActive();
-        }
-        fn canceled(raw: *const anyopaque) bool {
-            const self: *const Context = @ptrCast(@alignCast(raw));
-            return self.isCancelled();
-        }
-    };
-    // Artifact checkpoints preserve the precise deadline error; cloud
-    // transports also need the boolean adapter during an in-flight request.
-    return .{ .ptr = context, .check_fn = Check.check, .is_cancelled_fn = Check.canceled };
-}
+const retainedCancellation = @import("lake_index_selection.zig").readCancellation;
 
 pub fn execute(a: A, server: *server_api.ApiHttpServer, table: local.common_topology_records.TableRecord, req: types.SearchRequest, request: local.api_operation.RequestContext) !?local.api_query.QueryResponse {
     return executeWithDelivery(a, server, table, req, request, null);
@@ -420,11 +406,36 @@ fn prepare(backing: A, server: *server_api.ApiHttpServer, current_table: local.c
     var context: Context = .{ .trace = &prepared.io_trace, .io = server.embedding_provider_runtime.io, .deadline_ns = normalized.deadline_ns, .cancellation = local.storage_object_storage.CancellationToken.fromCallback(normalized.cancellation.ptr, normalized.cancellation.is_cancelled_fn) };
     var state = try local.metadata_lake_index_catalog.parse(a, table.lake_index_catalog_json);
     defer if (!transferred) state.deinit();
-    const publication = state.value.published orelse return error.ExternalLakeIndexNotPublished;
+    var publication = state.value.published orelse return error.ExternalLakeIndexNotPublished;
     const lease = admitted: {
         const admission_started = @import("antfly_platform").time.monotonicNs();
         defer if (request_profile) |profile| profile.record(&server.lake_query_metrics, .admission, admission_started);
-        break :admitted try server.lake_reader_leases.acquireRetained(server.embedding_provider_runtime.io, authority, table.table_id, publication.generation, context, if (retained) |cut| cut.reader_token else null);
+        // Catalog lookup can race the storage owner's publication CAS. Only
+        // renegotiate a rejected first admission, never an acquired reader,
+        // retained cursor, or an operation with an ambiguous write outcome.
+        var advances: u8 = 0;
+        while (true) {
+            const reader = server.lake_reader_leases.acquireRetained(server.embedding_provider_runtime.io, authority, table.table_id, publication.generation, context, if (retained) |cut| cut.reader_token else null) catch |err| {
+                if (err != error.ExternalLakeSnapshotMismatch or advances >= 3 or retained != null or
+                    req.remote_snapshot != null or req.lake_read != null or prepared.native_cut != null) return err;
+                try context.ensureActive();
+                const json = try server.refreshLakePublication(a, table, request);
+                var fresh = try local.metadata_lake_index_catalog.parse(a, json);
+                errdefer fresh.deinit();
+                const next = fresh.value.published orelse return err;
+                if (next.generation <= publication.generation or !std.meta.eql(next.namespace, publication.namespace) or
+                    !std.meta.eql(next.signature.desired, publication.signature.desired) or
+                    !std.meta.eql(next.signature.credentials, publication.signature.credentials) or
+                    !std.meta.eql(next.signature.store, publication.signature.store)) return err;
+                state.deinit();
+                state = fresh;
+                publication = next;
+                table.lake_index_catalog_json = json;
+                advances += 1;
+                continue;
+            };
+            break :admitted reader;
+        }
     };
     defer if (!transferred) lease.deinit();
     context = lease.readContext();
@@ -532,12 +543,18 @@ fn prepare(backing: A, server: *server_api.ApiHttpServer, current_table: local.c
     var sql_table = try server.sql_schema_cache.resolve(server.embedding_provider_runtime.io, ca, table.schema_json, table.table_id, table.name);
     sql_table.external_indexes = .{ .object_generation = table.object_storage_generation, .schema_json = table.schema_json, .catalog_json = table.lake_index_catalog_json, .indexes_json = table.indexes_json, .desired = try local.metadata_lake_index_catalog.desiredFingerprint(a, table) };
     server.attachLakeRepairHint(&source);
+    const discovered_files = source.fileCount();
     var selected = blk: {
         const publication_started = @import("antfly_platform").time.monotonicNs();
         defer if (request_profile) |profile| profile.record(&server.lake_query_metrics, .publication, publication_started);
         break :blk (try @import("lake_index_selection.zig").selectCachedWithLeasePipelined(ca, sql_table, &source, store, context, .required, &server.lake_read_cache, lease, &prepared.opening_pending, table)) orelse return error.ExternalLakeIndexUnavailable;
     };
     defer if (!transferred) selected.deinit();
+    // An append may have left a complete, readable older prefix. Preserve
+    // the coalesced publication wakeup even though projection succeeded.
+    // Reopening a retained cursor never schedules work on its own.
+    if (req.remote_snapshot == null and discovered_files > source.fileCount())
+        server.requestLakePublication(table.name) catch {};
 
     prepared.table = table;
     prepared.retained = retained;
