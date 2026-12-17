@@ -3615,6 +3615,53 @@ test "api query contract storage public consumers reject coordinator stages befo
     try validateStoragePublicQueryRequest(alloc, "{\"rerank\":[{\"graph_metric\":{\"index\":\"g\",\"metric\":\"pagerank\"}}]}");
 }
 
+test "api query contract published consistency checks activity before projection and each hydration batch" {
+    const Probe = struct {
+        loads: usize = 0,
+        released: usize = 0,
+        starts: usize = 0,
+        fn load(raw: *anyopaque, _: std.mem.Allocator, _: []db_mod.types.SearchHit) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.loads += 1;
+        }
+        fn release(raw: *anyopaque, rows: []db_mod.types.SearchHit) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.released += rows.len;
+        }
+        fn canceled(raw: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return self.released >= 64;
+        }
+        fn start(raw: *anyopaque, _: usize) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.starts += 1;
+        }
+        fn write(_: *anyopaque, _: []const u8) !void {
+            return error.UnexpectedDelivery;
+        }
+    };
+    const a = std.testing.allocator;
+    var rows: [65]db_mod.types.SearchHit = undefined;
+    for (&rows) |*row| row.* = .{ .id = @constCast("doc"), .score = 1 };
+    const result: db_mod.types.SearchResult = .{ .alloc = a, .hits = &rows, .total_hits = rows.len };
+    var probe: Probe = .{};
+    const sink = @import("query_response.zig").Delivery{
+        .ptr = &probe,
+        .start_fn = Probe.start,
+        .write_fn = Probe.write,
+        .consume_columns = true,
+        .spill_io = std.testing.io,
+        .max_bytes = 1024 * 1024,
+        .hydrator = .{ .ptr = &probe, .load = Probe.load, .release = Probe.release },
+    };
+    try std.testing.expectError(error.Timeout, encodeQueryResponsesWithDelivery(a, "docs", .{ .execution_deadline_ns = 0, .field_projection_json = "{" }, .{}, result, sink));
+    try std.testing.expectEqual(0, probe.loads);
+    try std.testing.expectError(error.Canceled, encodeQueryResponsesWithDelivery(a, "docs", .{ .cancellation = .{ .ptr = &probe, .is_cancelled_fn = Probe.canceled } }, .{}, result, sink));
+    try std.testing.expectEqual(1, probe.loads);
+    try std.testing.expectEqual(64, probe.released);
+    try std.testing.expectEqual(0, probe.starts);
+}
+
 test "api query contract published consistency reports independent shard revisions" {
     const a = std.testing.allocator;
     const reads = try a.dupe(QueryResponseMeta.ShardRead, &.{
@@ -4679,6 +4726,11 @@ fn writeConditionalWireSource(a: std.mem.Allocator, writer: *std.Io.Writer, raw:
 // projected typed descriptors, borrowing scalar bytes from the hit's page.
 // The complete exact length is known before transport starts, without replaying
 // the envelope encoder or retaining a full encoded response buffer.
+fn checkResponseActivity(req: db_mod.types.SearchRequest) !void {
+    if (req.cancellation) |token| try token.check();
+    try ensureQueryDeadline(req.execution_deadline_ns);
+}
+
 const ColumnWirePlan = struct {
     const Prepared = @import("../storage/db/column_source.zig").Prepared;
     const Segment = union(enum) { metadata: []const u8, source: Prepared, finalized: []const u8 };
@@ -4714,7 +4766,7 @@ const ColumnWirePlan = struct {
     }
     fn checkpoint(raw: *anyopaque) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        if (self.req.cancellation) |token| try token.check();
+        try checkResponseActivity(self.req);
     }
     fn spoolBytes(self: *@This(), bytes: []const u8) !void {
         const file = &self.spill.?;
@@ -4831,7 +4883,7 @@ const ColumnWirePlan = struct {
             return;
         }
         for (self.segments.items) |segment| {
-            if (req.cancellation) |token| try token.check();
+            try checkResponseActivity(req);
             switch (segment) {
                 .metadata => |bytes| try writer.writeAll(bytes),
                 .source => |prepared| try std.json.Stringify.value(prepared, .{}, writer),
@@ -4869,6 +4921,10 @@ fn ColumnWireResult(comptime T: type) type {
                     var hit_arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(self.alloc));
                     defer hit_arena.deinit();
                     for (self.base.hits.?.hits.?, self.hits, 0..) |base_hit, _, hit_index| {
+                        checkResponseActivity(self.req) catch |err| {
+                            self.failure.* = err;
+                            return error.WriteFailed;
+                        };
                         const hydrator = if (self.plan) |plan| plan.sink.hydrator else null;
                         if (hydrator) |loader| if (hit_index % 64 == 0) {
                             loader.load(loader.ptr, self.alloc, self.hits[hit_index..@min(self.hits.len, hit_index + 64)]) catch |err| {
@@ -4876,13 +4932,19 @@ fn ColumnWireResult(comptime T: type) type {
                                 return error.WriteFailed;
                             };
                         };
+                        if (hydrator != null and hit_index % 64 == 0) {
+                            checkResponseActivity(self.req) catch |err| {
+                                self.failure.* = err;
+                                return error.WriteFailed;
+                            };
+                        }
                         var hit = self.hits[hit_index];
                         _ = hit_arena.reset(.retain_capacity);
                         const api_hit = if (hydrator != null) toOpenApiHitForWire(hit_arena.allocator(), self.req, &hit, self.projection) catch |err| {
                             self.failure.* = err;
                             return error.WriteFailed;
                         } else base_hit;
-                        if (self.req.cancellation) |token| token.check() catch |err| {
+                        checkResponseActivity(self.req) catch |err| {
                             self.failure.* = err;
                             return error.WriteFailed;
                         };
@@ -5009,7 +5071,7 @@ fn encodeColumnWire(alloc: std.mem.Allocator, graph_wire: ?BorrowedGraphMap, req
         if (failure) |err| return err;
         const empty = try alloc.alloc(u8, 0);
         errdefer alloc.free(empty);
-        if (req.cancellation) |token| try token.check();
+        try checkResponseActivity(req);
         try validateHandoff(validation, delivery);
         try sink.start_fn(sink.ptr, plan.length);
         var output: @import("query_response.zig").Delivery.Writer = .{ .sink = sink };
@@ -5220,6 +5282,7 @@ pub fn encodeValidatedQueryResponses(
     delivery: ?@import("query_response.zig").Delivery,
     validation: ?DeliveryValidation,
 ) !QueryResponse {
+    try checkResponseActivity(req);
     if (delivery) |sink| if (sink.native_graph_result) |target| {
         try validateHandoff(validation, delivery);
         try target.consume(target.ptr, result.graph_results);
@@ -5246,6 +5309,7 @@ pub fn encodeValidatedQueryResponses(
     @memset(encoded_sources, null);
     const hits = try arena.alloc(metadata_openapi.QueryHit, emitted_hits.len);
     for (emitted_hits, 0..) |*hit, i| {
+        try checkResponseActivity(req);
         // Preserve the existing validated raw-wire representation instead of
         // parsing/cloning large source values just to enter an in-process port.
         // Column/typed sources must still apply their public source masks.
@@ -5258,6 +5322,7 @@ pub fn encodeValidatedQueryResponses(
             try toOpenApiHitForWire(arena, req, hit, projection);
     }
 
+    try checkResponseActivity(req);
     if (req.graph_queries.len > 0) try validateGraphTransport(req);
     const aggregations = if (meta.aggregation_results.len > 0)
         try buildAggregationResults(arena, req, meta.aggregation_results)
@@ -5305,7 +5370,7 @@ pub fn encodeValidatedQueryResponses(
         };
         if (graph_results == null and typed_delivery) if (delivery) |sink| if (sink.typed_result) |target| {
             if (sink.hydrator != null) return error.InvalidArgument;
-            if (req.cancellation) |token| try token.check();
+            try checkResponseActivity(req);
             try validateHandoff(validation, delivery);
             target.consume(target.ptr, .{ .result = query_results[0], .encoded_sources = encoded_sources }) catch return error.QueryDeliveryFailed;
             delivered = 0;
@@ -5321,7 +5386,10 @@ pub fn encodeValidatedQueryResponses(
     errdefer alloc.free(response_json);
     // Buffered replies still belong to the caller. Its public handoff
     // checks the principal after this function and the read source return.
-    if (delivered == null) try validateHandoff(validation, null);
+    if (delivered == null) {
+        try checkResponseActivity(req);
+        try validateHandoff(validation, null);
+    }
     return .{
         .delivered_bytes = delivered,
         .identity_read_generation = result.identity_read_generation orelse req.identity_read_generation,
