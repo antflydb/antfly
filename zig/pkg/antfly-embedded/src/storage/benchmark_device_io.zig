@@ -237,15 +237,18 @@ test "cold benchmark verifies zero resident file pages before reading" {
 /// Sample outside timed intervals. VmHWM includes all generation setup.
 pub fn waveResidentMemory(warm: bool, after: bool) !void {
     if (@import("builtin").os.tag != .linux or std.c.getenv("ANTFLY_BENCH_WAVE_RSS") == null) return;
-    const io = std.testing.io;
+    const counts = try processMemoryKiB(std.testing.io);
+    std.debug.print("passage_resident warm={} after={} rss_kib={d} anon_kib={d} file_kib={d} peak_kib={d}\n", .{ warm, after, counts[0], counts[1], counts[2], counts[3] });
+}
+
+pub fn processMemoryKiB(io: std.Io) ![4]u64 {
     const file = try std.Io.Dir.cwd().openFile(io, "/proc/self/status", .{});
     defer file.close(io);
     var buffer: [4096]u8 = undefined;
     var stream = file.readerStreaming(io, &buffer);
     const raw = try stream.interface.allocRemaining(std.heap.page_allocator, .limited(65536));
     defer std.heap.page_allocator.free(raw);
-    const counts = try residentCounts(raw);
-    std.debug.print("passage_resident warm={} after={} rss_kib={d} anon_kib={d} file_kib={d} peak_kib={d}\n", .{ warm, after, counts[0], counts[1], counts[2], counts[3] });
+    return try residentCounts(raw);
 }
 
 fn residentCounts(raw: []const u8) ![4]u64 {

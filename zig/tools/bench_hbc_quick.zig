@@ -282,13 +282,23 @@ fn stats(phase: []const u8, times: []u64) void {
     std.mem.sort(u64, times, {}, std.sort.asc(u64));
     std.debug.print("quick phase={s} queries={} p95_us={} max_us={} p50_us={} p99_us={}\n", .{ phase, times.len, times[(times.len * 95 - 1) / 100] / 1000, times[times.len - 1] / 1000, times[(times.len - 1) / 2] / 1000, times[(times.len * 99 - 1) / 100] / 1000 });
 }
+fn memory(io: std.Io, phase: []const u8) !void {
+    if (@import("builtin").os.tag != .linux or std.c.getenv("ANTFLY_BENCH_WAVE_RSS") == null) return;
+    const counts = try hbc.QuickDeviceIo.processMemoryKiB(io);
+    std.debug.print("quick_memory phase={s} rss_kib={} anon_kib={} file_kib={} peak_kib={}\n", .{ phase, counts[0], counts[1], counts[2], counts[3] });
+}
+
 fn steady(idx: *Index, expected: Order, phase: []const u8, times: []u64) !void {
+    const cpu = isolate.platform_time.threadCpuNs();
     for (times, 0..) |*ns, i| {
         const start = now();
         const ids = try search(idx, i % queries);
         ns.* = now() - start;
         if (!std.meta.eql(ids, expected[i % queries])) return error.ChangedOrder;
     }
+    if (cpu) |initial| if (isolate.platform_time.threadCpuNs()) |end| {
+        std.debug.print("quick_cpu phase={s} queries={} cpu_ns={}\n", .{ phase, times.len, end -| initial });
+    };
     stats(phase, times);
 }
 // A fast reader can outlive any fixed sample array during I/O stalls.
@@ -464,6 +474,7 @@ pub fn main(init: std.process.Init) !void {
             const base = try ranking(&idx);
             try src.probe(&idx, base, "before");
             try steady(&idx, base, "before", times[0..samples]);
+            try memory(init.io, "before");
             if (only_search) return;
             const trace_enabled = if (@import("builtin").os.tag == .linux)
                 if (std.c.getenv("ANTFLY_BENCH_HBC_BATCH_TRACE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false
@@ -513,6 +524,7 @@ pub fn main(init: std.process.Init) !void {
             final = try ranking(&idx);
             try src.probe(&idx, final, "fragmented");
             try steady(&idx, final, "fragmented", times[0..samples]);
+            try memory(init.io, "fragmented");
             const consolidation = try src.sample();
             const prior_loads = src.loads.load(.monotonic);
             const begin = now();
@@ -520,6 +532,7 @@ pub fn main(init: std.process.Init) !void {
             if (mapped) try src.report("checkpoint", consolidation, now() - begin, prior_loads, false);
             try src.probe(&idx, final, "published");
             try steady(&idx, final, "published", times[0..samples]);
+            try memory(init.io, "published");
         }
     }
     const restart = now();
@@ -539,6 +552,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     try steady(&idx, final, "reopened", times[0..64]);
+    try memory(init.io, "reopened");
     std.debug.print("quick_reopen_and_search_us={} ordered_hash={x}\n", .{ (now() - restart) / 1000, std.hash.Wyhash.hash(0, std.mem.asBytes(&final)) });
     if (std.c.getenv("ANTFLY_BENCH_HBC_RECALL")) |v| {
         if (std.mem.eql(u8, std.mem.span(v), "1")) {

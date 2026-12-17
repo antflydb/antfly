@@ -5992,6 +5992,19 @@ fn collectExperimentalPostingLatestValues(
     latest: *ExperimentalPostingLatestValues,
     scan: *PostingCheckpointScan,
 ) !void {
+    // Every key in the largest overlay is distinct. Reserve this lower
+    // bound once to avoid temporarily holding two large hash tables during
+    // growth. Summing across generations would overcharge repeated writes.
+    var lower_bound: u32 = 0;
+    var cursor: ?*ExperimentalPostingReadGeneration = generation;
+    while (cursor) |g| : (cursor = g.parent) {
+        lower_bound = @max(lower_bound, g.values.count());
+        if (g.root) |state| {
+            lower_bound = @max(lower_bound, state.materialized.count());
+            break;
+        }
+    }
+    try latest.ensureTotalCapacity(alloc, lower_bound);
     var current: ?*ExperimentalPostingReadGeneration = generation;
     while (current) |item| : (current = item.parent) {
         var values = item.values.iterator();
@@ -21780,6 +21793,14 @@ pub const HBCIndex = struct {
     /// A split may reuse only the clean payload immediately preceding one
     /// membership append. The caller verifies the ordered prefix and every
     /// suffix row against the batch before it routes any reconstructed row.
+    pub fn splitRefinementPercent(_: *HBCIndex) usize {
+        const experiments = @import("dense_perf_experiments.zig");
+        if (!experiments.enabled("ANTFLY_EXPERIMENT_IMMEDIATE_SPLIT_REUSE")) return 0;
+        const raw = platform.env.getenv("ANTFLY_EXPERIMENT_SPLIT_REFINE_PERCENT") orelse return 0;
+        const pct = std.fmt.parseInt(u8, raw, 10) catch return 0;
+        return if (pct <= 100) pct else 0;
+    }
+
     pub fn splitAppendPrefix(self: *HBCIndex, arena: Allocator, leaf: *const Node) !?vectorindex_hbc_runtime.NativeLeafScanView {
         if (!platform.env.getenvBoolDefault("ANTFLY_HBC_SPLIT_REUSE", true)) return null;
         if (builtin.is_test) {
