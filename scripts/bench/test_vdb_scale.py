@@ -677,6 +677,31 @@ class ScaleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             device_difference(last, first)
 
+    def test_last_due_slot_uses_the_same_lag_limit(self):
+        import threading
+
+        from vdb_scale import serving_slots, skip_reason
+
+        stop = threading.Event()
+
+        def wait(event, due, tick):
+            if due >= 13:
+                event.set()
+            return event.is_set()
+
+        def schedule(end):
+            stop.clear()
+            return list(serving_slots(10, stop, None, lambda: end, wait_until=wait))
+
+        self.assertEqual(schedule(13)[-1], (5, 12.5))
+        self.assertEqual(schedule(13.000054)[-1], (6, 13))
+        self.assertIsNone(skip_reason(0.000054, 0))
+        self.assertEqual(skip_reason(0.000054, 8), "client_limit")
+        self.assertEqual(
+            [skip_reason(13.65 - due, 0) for _, due in schedule(13.65)[-2:]],
+            ["scheduler_late", None],
+        )
+
     def test_skips_and_dispatch_are_attributed_without_changing_latency(self):
         from vdb_scale import serving_phases, skip_reason
 

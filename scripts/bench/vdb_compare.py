@@ -591,6 +591,7 @@ def checkpoint_work(path):
             "reader_captured_costs",
             "reader_resolved_costs",
             "reader_inherited_scans",
+            "reader_classic_prefix",
             "reader_latest_rows",
             "reader_prior_rows",
             "reader_hint_bytes",
@@ -1064,7 +1065,7 @@ def checkpoint_intervals(root, *, repacks=None, attempts=None):
     return merged
 
 
-def worker_windows(root, device, samples, *, terminal=None):
+def worker_windows(root, device, samples, *, terminal=None, write_intervals=None):
     """Attribute only intervals bracketed by two guest monotonic observations."""
     with (root / "progress.jsonl").open() as stream:
         records = [r for r in map(json.loads, stream) if r["table"] == "replacement"]
@@ -1205,30 +1206,45 @@ def worker_windows(root, device, samples, *, terminal=None):
     starts_ns = [span[0] for span in merged]
     durations = {"building": [], "outside": [], "transition": [], "unbracketed": []}
     request_cuts = {state: {} for state in durations}
+
+    def classify(begin, end):
+        first = bisect_right(upper, begin) - 1
+        last = bisect_left(lower, end)
+        if not 0 <= first < last < len(guest):
+            return "unbracketed", first, last
+        a, b = guest[first], guest[last]
+        index = bisect_right(starts_ns, a)
+        if index and b <= merged[index - 1][1]:
+            return "building", first, last
+        if (not index or merged[index - 1][1] <= a) and (
+            index == len(merged) or b <= starts_ns[index]
+        ):
+            return "outside", first, last
+        return "transition", first, last
+
+    if write_intervals is not None:
+        batches = {state: [] for state in durations}
+        for begin, end in write_intervals:
+            state, _, _ = classify(begin, end)
+            batches[state].append((end - begin) * 1000)
+        for state, times in batches.items():
+            if times or state in groups:
+                group(state)["write_interval"] = {
+                    "acknowledged_batches": len(times),
+                    "request_ms": summary(times),
+                }
+
     for item in ordered:
         if "ms" not in item:
             continue
         dispatch = item.get("dispatch_ms")
         if dispatch is None:
             continue
-        state = "unbracketed"
         check(0 <= dispatch <= item["ms"] < math.inf, "invalid search interval")
         due = item["i"] * 0.5
-        first = bisect_right(upper, due + dispatch / 1000) - 1
-        last = bisect_left(lower, due + item["ms"] / 1000)
-        if 0 <= first < last < len(guest):
-            a, b = guest[first], guest[last]
-            pos = bisect_right(starts_ns, a)
-            if pos and b <= merged[pos - 1][1]:
-                state = "building"
-                if inside_repack(a, b):
-                    repack_times.append(item["ms"] - dispatch)
-            elif (not pos or merged[pos - 1][1] <= a) and (
-                pos == len(merged) or b <= starts_ns[pos]
-            ):
-                state = "outside"
-            else:
-                state = "transition"
+        state, first, last = classify(due + dispatch / 1000, due + item["ms"] / 1000)
+        if state == "building" and inside_repack(guest[first], guest[last]):
+            repack_times.append(item["ms"] - dispatch)
         # A request may span multiple progress observations. Every intervening
         # pair must attest the same state. Checking endpoints alone can hide
         # a publish-and-drain cycle while a slow request is in flight.
@@ -1399,6 +1415,32 @@ def _schedule(root, r, *, partial=False):
         all(math.isfinite(x["ms"]) and x["ms"] >= 0 for x in samples if "ms" in x),
         "invalid search latency",
     )
+    intervals = None
+    if r.get("timed_write_intervals"):
+        intervals = load("write_intervals_s.json")
+        check(len(intervals) == len(writes), "missing write intervals")
+        previous = 0
+        cutoff = r.get("unconfirmed_batch", {}).get("begin_s", end)
+        for (begin, stop), ms in zip(intervals, writes):
+            check(
+                previous <= begin <= stop <= cutoff
+                and math.isclose((stop - begin) * 1000, ms, abs_tol=1e-5),
+                "invalid write interval",
+            )
+            previous = stop
+        check(partial or previous == end, "wrong final acknowledgement")
+        duration = r["scheduled_seconds"]
+        check(
+            len(samples) == math.ceil(duration * 2)
+            and all("dispatch_ms" in s or "skip" in s for s in samples)
+            and r.get("dispatch_after_cutoff")
+            == sum(
+                s["i"] * 0.5 + s["dispatch_ms"] / 1000 >= duration
+                for s in samples
+                if "dispatch_ms" in s
+            ),
+            "cutoff dispatch mismatch",
+        )
     counts = serving_counts(samples, r["scheduled_seconds"])
     check(
         all(r[k] == v for k, v in counts.items())
@@ -1430,7 +1472,7 @@ def _schedule(root, r, *, partial=False):
         )
     checkpoints = checkpoint_summary(root / "server.log")
     check(checkpoints == r["checkpoints"], "checkpoint counters mismatch")
-    return samples, writes, checkpoints
+    return samples, writes, checkpoints, intervals
 
 
 def failed_write_overlap(root, last, terminal, interval):
@@ -1492,7 +1534,7 @@ def failed_write_overlap(root, last, terminal, interval):
 def partial_ingestion(root, device):
     """A stopped prefix cannot demonstrate convergence, recovery or throughput."""
     r = json.loads((root / "summary.json").read_text())
-    samples, writes, _ = _schedule(root, r, partial=True)
+    samples, writes, _, write_intervals = _schedule(root, r, partial=True)
     with (root / "progress.jsonl").open() as stream:
         records = [x for x in map(json.loads, stream) if x["table"] == "replacement"]
     end = r["scheduled_seconds"]
@@ -1580,14 +1622,21 @@ def partial_ingestion(root, device):
         "last_dense_rows": last["dense"].get("total_indexed"),
         "io_through_last_sample": io[device],
         "checkpoint_work": checkpoint_work(root / "server.log"),
-        "worker_windows": worker_windows(root, device, samples, terminal=terminal),
+        "dispatch_after_cutoff": r.get("dispatch_after_cutoff"),
+        "worker_windows": worker_windows(
+            root,
+            device,
+            samples,
+            terminal=terminal,
+            write_intervals=write_intervals,
+        ),
     }
 
 
 def diagnose(root, device):
     """Report observed work after ingestion without inferring convergence."""
     r = json.loads((root / "summary.json").read_text())
-    samples, writes, checkpoints = _schedule(root, r)
+    samples, writes, checkpoints, write_intervals = _schedule(root, r)
     path = root / "progress.jsonl"
     progress = source_progress(
         path,
@@ -1635,7 +1684,10 @@ def diagnose(root, device):
         "last_dense_projection_pending": dense.get("dense_vector_projection_pending"),
         "source_progress": progress,
         "io_through_last_sample": io[device],
-        "worker_windows": worker_windows(root, device, samples),
+        "dispatch_after_cutoff": r.get("dispatch_after_cutoff"),
+        "worker_windows": worker_windows(
+            root, device, samples, write_intervals=write_intervals
+        ),
         "publication_windows": publication_windows(path, device, samples),
         "ingestion_windows": ingestion_windows(
             path, device, r["baseline"], samples, r.get("initial_rows", 0)
@@ -1971,7 +2023,7 @@ def read(root, device):
     )
     check(0 <= r["recall_at_100"] <= 1 and r["catchup_s"] >= 0, "invalid measurements")
     verified_cap(r, device)
-    samples, writes, checkpoints = _schedule(root, r)
+    samples, writes, checkpoints, write_intervals = _schedule(root, r)
     io = device_difference(r["baseline"], r["before_restart"])
     check(
         io == r["load_and_drain_io"] and device in io,
@@ -1995,7 +2047,10 @@ def read(root, device):
         "checkpoint_bytes_per_row": checkpoints["written_bytes"] / rows,
         "guest_io": io[device],
         "guest_reads_per_row": io[device]["rios"] / rows,
-        "worker_windows": worker_windows(root, device, samples),
+        "dispatch_after_cutoff": r.get("dispatch_after_cutoff"),
+        "worker_windows": worker_windows(
+            root, device, samples, write_intervals=write_intervals
+        ),
         "publication_windows": publication_windows(
             root / "progress.jsonl", device, samples
         ),
