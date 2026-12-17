@@ -163,8 +163,9 @@ with bounded backoff. An unavailable minority can still catch up after activatio
 
 The [distributed recovery suite](../../e2e/antfly/test_backup_restore.py)
 replaces voters after a restore and a split. In the serial drain scenario,
-the operator declares each subsequent drain before enrolling its spare so
-that a previous balancing pass cannot consume that spare first. Once all
+each spare joins before its drain is requested. The continuous repair worker
+acts on committed shutdown state without scheduling a global rebalance that
+could consume the next spare. Explicit reallocation remains available. Once all
 original voters and one successor are offline, the two remaining successors
 must serve strong reads, return the original receipt for a retried write,
 reject reuse with a different payload, and preserve a later update.

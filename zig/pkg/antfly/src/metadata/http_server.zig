@@ -332,6 +332,7 @@ test "system catalog schema reader readiness binds exact durable membership afte
 pub const AdminSource = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
+    reconciles_drains: bool = false,
     source_scopes: ?@import("../api/source_scope_metadata.zig").Port = null,
     changefeeds: ?@import("../api/changefeed_metadata.zig").Port = null,
 
@@ -3763,6 +3764,7 @@ pub const MetadataHttpServer = struct {
             .supports_upsert_node = self.source.vtable.upsert_node != null,
             .supports_upsert_store = self.source.vtable.upsert_store != null,
             .supports_report_store_status = self.source.vtable.report_store_status != null,
+            .reconciles_drains = self.source.reconciles_drains,
             .supports_request_shutdown = self.source.vtable.request_node_shutdown != null,
             .supports_cancel_shutdown = self.source.vtable.cancel_node_shutdown != null,
             .supports_finalize_shutdown = self.source.vtable.finalize_node_shutdown != null,

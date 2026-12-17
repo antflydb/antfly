@@ -28,6 +28,10 @@ pub const Source = struct {
     supports_upsert_node: bool = false,
     supports_upsert_store: bool = false,
     supports_report_store_status: bool = false,
+    // A continuous drain reconciler consumes the committed lifecycle directly.
+    // Starting a global balance as well can consume the next replacement
+    // store after this node is already safe to terminate.
+    reconciles_drains: bool = false,
     supports_request_shutdown: bool = false,
     supports_cancel_shutdown: bool = false,
     supports_finalize_shutdown: bool = false,
@@ -127,6 +131,7 @@ pub const Operations = struct {
         if (self.source.supports_request_shutdown) {
             const callback = self.source.vtable.request_shutdown.?;
             if (callback(self.source.ptr, node_id)) |_| {
+                if (self.source.reconciles_drains) return;
                 self.triggerReallocateIfSupported() catch |err|
                     return metadata_authority.afterPossibleAdmission(err);
                 return;
@@ -255,6 +260,7 @@ pub const Operations = struct {
         defer self.source.vtable.free_snapshot(self.source.ptr, &snapshot);
         if (nodeFinalizeUnsafe(&snapshot, node_id)) return error.ActiveNodeFinalizeRejected;
         try callback(self.source.ptr, node_id);
+        if (self.source.reconciles_drains) return;
         self.triggerReallocateIfSupported() catch |err|
             return metadata_authority.afterPossibleAdmission(err);
     }
@@ -399,6 +405,12 @@ test "metadata node lifecycle preserves non-admission proof only before its firs
         ops.requestShutdown(std.testing.allocator, .{}, 9),
     );
     try std.testing.expectEqual(@as(usize, 2), source.shutdown_calls);
+    try std.testing.expectEqual(@as(usize, 1), source.reallocate_calls);
+
+    var continuous = ops;
+    continuous.source.reconciles_drains = true;
+    try continuous.requestShutdown(std.testing.allocator, .{}, 9);
+    try std.testing.expectEqual(@as(usize, 3), source.shutdown_calls);
     try std.testing.expectEqual(@as(usize, 1), source.reallocate_calls);
 }
 

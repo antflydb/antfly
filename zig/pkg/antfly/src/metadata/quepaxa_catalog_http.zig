@@ -2206,6 +2206,7 @@ pub fn adminSource(group: anytype) http.AdminSource {
     return .{
         .ptr = group,
         .vtable = &Dispatch.methods,
+        .reconciles_drains = group.allow_reallocation,
         .source_scopes = .{ .ptr = group, .read_fn = Adapter.readSourceScope },
         .changefeeds = .{
             .ptr = group,

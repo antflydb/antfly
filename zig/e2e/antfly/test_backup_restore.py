@@ -4709,22 +4709,6 @@ def _exercise_quepaxa_drain_and_cold_recovery(
         replacement = cluster.data_node_ids.stop + offset
         shutdown = f"/internal/v1/nodes/{draining}/shutdown"
 
-        def request_drain():
-            _retry_metadata_mutation_until_admitted(
-                lambda: _metadata_mutation_once(
-                    cluster.metadata_admin_urls,
-                    "PUT",
-                    shutdown,
-                    operation="drain a voter after a topology change",
-                    json_body={"type": "remove", "reason": "topology recovery e2e"},
-                )
-            )
-
-        # An earlier shutdown can still be balancing placements when
-        # safe_to_terminate becomes true. Declare the next drain before
-        # exposing its spare so that the planner has the requested target.
-        if offset:
-            request_drain()
         frontend = stack.enter_context(cluster.additional_data_frontend(offset=offset))
         logs.append(frontend[1])
         survivors.remove(draining)
@@ -4737,8 +4721,15 @@ def _exercise_quepaxa_drain_and_cold_recovery(
             timeout_s=30,
         ), diagnostics()
         cluster._enroll_store_roots((replacement,))
-        if not offset:
-            request_drain()
+        _retry_metadata_mutation_until_admitted(
+            lambda: _metadata_mutation_once(
+                cluster.metadata_admin_urls,
+                "PUT",
+                shutdown,
+                operation="drain a voter after a topology change",
+                json_body={"type": "remove", "reason": "topology recovery e2e"},
+            )
+        )
         observations = {}
 
         def drained():
@@ -4765,6 +4756,9 @@ def _exercise_quepaxa_drain_and_cold_recovery(
                 if shutdown_status["safe_to_terminate"] and all(
                     nodes == survivors for nodes in rosters.values()
                 ):
+                    assert not snapshot.get("reallocation_request"), snapshot.get(
+                        "reallocation_request"
+                    )
                     return True
             return False
 
