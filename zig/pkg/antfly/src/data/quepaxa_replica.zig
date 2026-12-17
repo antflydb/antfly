@@ -886,26 +886,39 @@ pub fn Replica(comptime voters: usize) type {
             const genesis = authority.assignment.genesis;
             try authority.requireLocalRoot(host.node);
             const split_owner = authority.assignment.split_owner;
-            if ((genesis.split_reservation != null) != (split_owner != null) or
-                (split_owner != null) != (binding.split_binding != null)) return error.WrongReplicaPlacement;
+            if ((genesis.split_reservation != null) != (binding.split_binding != null)) return error.WrongReplicaPlacement;
+            if (binding.split_binding) |scope| {
+                if (options.admission_root == null or scope.destination_group != genesis.group_id or
+                    !std.meta.eql(scope.reservation, genesis.split_reservation.?)) return error.WrongReplicaPlacement;
+                if (successor) |input| {
+                    if (!std.meta.eql(input.plan.split_reservation, genesis.split_reservation) or
+                        (options.mode == .recover and split_owner == null)) return error.WrongReplicaPlacement;
+                } else if (split_owner == null) return error.WrongReplicaPlacement;
+            }
             if (split_owner) |split| {
-                const scope = binding.split_binding.?;
-                if (successor != null or options.admission_root == null or scope.destination_group != genesis.group_id or
-                    !std.meta.eql(scope.reservation, genesis.split_reservation.?) or !std.mem.eql(u8, split.table_name, binding.table) or
-                    split.start_key.len == 0 or (split.end_key.len != 0 and std.mem.order(u8, split.start_key, split.end_key) != .lt))
+                if (binding.split_binding == null or (successor != null and split.publication == null) or
+                    !std.mem.eql(u8, split.table_name, binding.table) or split.start_key.len == 0 or
+                    (split.end_key.len != 0 and std.mem.order(u8, split.start_key, split.end_key) != .lt))
                     return error.WrongReplicaPlacement;
                 try split.identity.validate();
             }
             const restore_owner = authority.assignment.restore_owner;
-            if ((genesis.restore_reservation != null) != (restore_owner != null) or
-                (restore_owner != null) != (options.restore_descriptor != null) or
+            if ((genesis.restore_reservation != null) != (binding.restore_binding != null)) return error.WrongReplicaPlacement;
+            if (binding.restore_binding) |scope| {
+                if (options.admission_root == null or
+                    !std.meta.eql(genesis.restore_reservation.?, scope.reservation)) return error.WrongReplicaPlacement;
+            }
+            if (successor) |input| {
+                const origin = if (binding.restore_binding) |scope| scope.origin() else null;
+                if (!std.meta.eql(input.plan.restore_origin, origin) or
+                    options.restore_descriptor != null) return error.WrongReplicaPlacement;
+            } else if ((restore_owner != null) != (options.restore_descriptor != null) or
                 (restore_owner != null) != (binding.restore_binding != null)) return error.WrongReplicaPlacement;
             if (restore_owner) |restored| {
-                const scope = binding.restore_binding.?;
-                if (successor != null or options.admission_root == null or
+                const scope = binding.restore_binding orelse return error.WrongReplicaPlacement;
+                if ((successor != null and !restored.published) or
                     !std.mem.eql(u8, restored.table_name, binding.table) or
-                    !std.meta.eql(scope, try table.RestoreBinding.fromScope(restored.scope)) or
-                    !std.meta.eql(genesis.restore_reservation.?, scope.reservation)) return error.WrongReplicaPlacement;
+                    !std.meta.eql(scope, try table.RestoreBinding.fromScope(restored.scope))) return error.WrongReplicaPlacement;
             }
             if (genesis.members.len != voters or genesis.table_id != binding.table_id or
                 !std.meta.eql(genesis.fk_reservation, binding.fk_reservation))
@@ -984,7 +997,10 @@ pub fn Replica(comptime voters: usize) type {
                 break :blk true;
             } else false;
             const published_split = if (split_owner) |split| split.publication != null else false;
-            if (published_split and !admitted) return error.MissingReplicaLog;
+            // The original split roster cannot recreate its genesis after
+            // publication. A successor may still stage the certified image
+            // when a majority activated without this voter.
+            if (published_split and successor == null and !admitted) return error.MissingReplicaLog;
             // Restore publication can complete on a quorum before this voter
             // enrolls. Its durable admission marker still requires recovery
             // once it has been allowed to vote.
@@ -1106,7 +1122,7 @@ pub fn Replica(comptime voters: usize) type {
                 }
             };
             try self.validateProjection(options.projection);
-            if (restore_owner) |value|
+            if (successor == null) if (restore_owner) |value|
                 try self.prepareRestoreOwner(options, value, mode);
             if (successor) |input| {
                 const cut = config.parent.?.index;
@@ -1261,10 +1277,11 @@ pub fn Replica(comptime voters: usize) type {
             if (history.epoch != input.plan.predecessor_epoch or history.application != config.application or
                 !std.meta.eql(history.anchor, input.cut) or !std.meta.eql(history.snapshot_base, config.snapshot_base))
                 return error.WrongPredecessorHistory;
-            // A new root cannot replay private initial-FK activation without
-            // the retired bootstrap authority. Transfer its released image
-            // with the certified cut, then apply only the committed suffix.
-            const needs_published_image = input.plan.fk_reservation != null and
+            // A new root needs the published physical image of an application
+            // created privately. Once the image is verified at a certified cut,
+            // apply only the committed suffix.
+            const needs_published_image = (input.plan.fk_reservation != null or
+                input.plan.restore_origin != null or input.plan.split_reservation != null) and
                 input.retained == null and input.retained_root == null;
             const required = input.compacted_history or history.compacted_through != 0 or needs_published_image;
             if (input.compacted_history) {

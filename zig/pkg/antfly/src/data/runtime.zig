@@ -32406,6 +32406,7 @@ pub const DataServer = struct {
             while (archives.next()) |archive| host.archiveDetachedPredecessor(&archive.predecessor, root, catalog);
             deferred_archives.deinit(a);
         }
+        var removed_placement = false;
         for (mounted) |id| {
             if (desired.get(id)) |intent| {
                 if (host.mountedPlacementVersion(id) == @as(?u64, intent.record.metadata_version)) {
@@ -32423,6 +32424,7 @@ pub const DataServer = struct {
                     continue;
                 }
             } else if (host.mountedReplica(id)) |replica| {
+                removed_placement = true;
                 const needs_ticket = switch (replica) {
                     inline else => |opened| opened.mount.binding.fk_reservation != null,
                 };
@@ -32434,6 +32436,14 @@ pub const DataServer = struct {
                 }
             }
             host.retireWithHistory(id, root, catalog);
+        }
+
+        if (removed_placement) {
+            // Retirement can leave this store without a single mounted
+            // group. Publish an empty inventory even in that case so the
+            // catalog can clear the retired voter's shutdown debt.
+            self.invalidateLocalGroupStatusCache();
+            self.markStoreStatusDirtyImmediate();
         }
 
         // Store endpoints can change across a cold restart even while the
@@ -32572,10 +32582,12 @@ pub const DataServer = struct {
                 const proof = admission.genesis.restore_reservation orelse return error.WrongReplicaPlacement;
                 restore_binding = try mounted_table.RestoreBinding.fromScope(restored.scope);
                 if (!std.meta.eql(proof, restore_binding.?.reservation)) return error.WrongReplicaPlacement;
-                restore_descriptor = recoverRestoreDescriptorWithProgress(self, a, id.*, restored.table_name, restore_binding.?.scope_digest, proof.plan_id, if (restored.published) .published_control else .resolve, .{}, null) catch |err| switch (err) {
-                    error.RestoreStagingProgressChanged, error.RestoreStagingInProgress, error.RestoreStagingScopeChanged, error.RestoreStagingCanceled => continue,
-                    else => return err,
-                };
+                if (admission.successor == null) {
+                    restore_descriptor = recoverRestoreDescriptorWithProgress(self, a, id.*, restored.table_name, restore_binding.?.scope_digest, proof.plan_id, if (restored.published) .published_control else .resolve, .{}, null) catch |err| switch (err) {
+                        error.RestoreStagingProgressChanged, error.RestoreStagingInProgress, error.RestoreStagingScopeChanged, error.RestoreStagingCanceled => continue,
+                        else => return err,
+                    };
+                }
                 private_activity = self.liveRuntimeWriteSource().tryBeginGroupRefreshActivity(restored.table_name, id.*) orelse continue;
                 break :name restored.table_name;
             } else if (admission.private_initial) |private| name: {
@@ -32959,6 +32971,13 @@ pub const DataServer = struct {
         const decoded = try successor.Plan.decode(tmp, plan_json);
         defer decoded.deinit();
         const plan = decoded.value;
+        if (plan.restore_origin) |origin| {
+            if (!origin.target.eql(.{
+                .table_id = table.table_id,
+                .shard_id = antfly.metadata.table_manager.rangeDocIdentityShardId(range),
+                .range_id = antfly.metadata.table_manager.rangeDocIdentityRangeId(range),
+            })) return error.WrongReplicaPlacement;
+        }
         if (plan.group != group or plan.predecessor_epoch != command.predecessor_epoch or plan.table_id != table.table_id or
             plan.metadata_group != catalog.metadata_group_id or !std.meta.eql(plan.metadata_incarnation, catalog.metadata_incarnation) or
             plan.application != try plan.applicationFor(table.name) or
@@ -33146,13 +33165,22 @@ pub const DataServer = struct {
                     .successor = .{ .plan = plan, .ready = ready },
                 },
             },
-            .binding = .{ .table = command.table, .table_id = plan.table_id, .metadata_group = catalog.metadata_group_id, .metadata_incarnation = catalog.metadata_incarnation, .fk_reservation = plan.fk_reservation },
+            .binding = .{
+                .table = command.table,
+                .table_id = plan.table_id,
+                .metadata_group = catalog.metadata_group_id,
+                .metadata_incarnation = catalog.metadata_incarnation,
+                .fk_reservation = plan.fk_reservation,
+                .restore_binding = if (plan.restore_origin) |origin| @import("quepaxa_table.zig").RestoreBinding.fromOrigin(origin) else null,
+                .split_binding = if (plan.split_reservation) |proof| .{ .reservation = proof, .destination_group = group } else null,
+            },
             .executor = host.executor.executor(),
             .peer = peer,
             .apply = apply,
             .projection = projection,
             .sql_lock_authorizer = .{ .ptr = self, .check = authorizeNativeSqlLock },
             .replicated_transaction_authorizer = .{ .ptr = self, .check = authorizeReplicatedTransaction },
+            .split_authority = self.status_source,
         }, .{
             .plan = plan,
             .cut = .{ .index = stage.cut.index, .hash = stage.cut.hash },

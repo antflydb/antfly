@@ -122,17 +122,25 @@ const restore_protocol = protocol.batch_document_retirement_protocol_version;
 const restore = local.storage_db_restore_staging_contract;
 
 pub const RestoreBinding = struct {
+    const Origin = @import("../replication/quepaxa_table_identity.zig").RestoreOrigin;
     reservation: @import("../metadata/initial_placement.zig").RestoreReservation,
     scope_digest: [32]u8,
     target: local.storage_db_doc_identity_namespace.Namespace,
 
     pub fn fromScope(scope: restore.Scope) !RestoreBinding {
-        try scope.validate();
+        return fromOrigin(try Origin.fromScope(scope));
+    }
+
+    pub fn fromOrigin(proof: Origin) RestoreBinding {
         return .{
-            .reservation = .{ .plan_id = scope.plan_id, .plan_digest = scope.plan_digest },
-            .scope_digest = scope.digest(),
-            .target = scope.target_namespace,
+            .reservation = proof.reservation,
+            .scope_digest = proof.scope_digest,
+            .target = proof.target,
         };
+    }
+
+    pub fn origin(self: RestoreBinding) Origin {
+        return .{ .reservation = self.reservation, .scope_digest = self.scope_digest, .target = self.target };
     }
 
     fn requireValidationTransaction(req: types.BatchRequest, txn: types.TransactionMutation) !types.BatchRequest {
@@ -247,11 +255,6 @@ pub const RestoreMutation = struct {
 pub const SplitBinding = struct {
     reservation: placement.SplitReservation,
     destination_group: u64,
-
-    pub fn validate(self: SplitBinding) !void {
-        try @import("antfly_local_sources").common_group_ids.requireDataGroupId(self.destination_group);
-        try self.reservation.validate(self.destination_group);
-    }
 };
 
 /// Provision this binding independently on each voter, including on restart.
@@ -274,27 +277,16 @@ pub const Binding = struct {
             if (self.native_first or self.restore_binding != null or self.split_binding != null) return error.InvalidTableBinding;
             return identity.initialForeignKey(self.metadata_group, self.metadata_incarnation, self.table_id, self.table, proof);
         }
-        const domain = if (self.split_binding != null) "antfly-quepaxa-split-destination-v1" else if (self.restore_binding != null) "antfly-quepaxa-restore-table-v1" else if (self.native_first) "antfly-quepaxa-native-first-table-v1" else identity.routed_domain;
-        var hash = try identity.start(domain, self.metadata_group, self.metadata_incarnation, self.table_id);
-        if (self.split_binding) |binding| {
-            if (self.native_first or self.restore_binding != null) return error.InvalidTableBinding;
-            try binding.validate();
-            const numbers = [_]u64{ binding.reservation.transition_id, binding.reservation.attempt_epoch, binding.reservation.source_group_id, binding.destination_group };
-            for (numbers) |value| {
-                var encoded: [8]u8 = undefined;
-                std.mem.writeInt(u64, &encoded, value, .big);
-                hash.update(&encoded);
-            }
-        }
         if (self.restore_binding) |binding| {
-            if (self.native_first or self.table_id != binding.target.table_id or
-                binding.target.shard_id == 0 or binding.target.range_id == 0 or std.mem.allEqual(u8, &binding.scope_digest, 0) or
-                std.mem.allEqual(u8, &binding.reservation.plan_id, 0) or
-                std.mem.allEqual(u8, &binding.reservation.plan_digest, 0)) return error.InvalidTableBinding;
-            hash.update(&binding.scope_digest);
-            hash.update(&binding.reservation.plan_id);
-            hash.update(&binding.reservation.plan_digest);
+            if (self.native_first or self.split_binding != null) return error.InvalidTableBinding;
+            return binding.origin().applicationId(self.metadata_group, self.metadata_incarnation, self.table_id, self.table);
         }
+        if (self.split_binding) |binding| {
+            if (self.native_first) return error.InvalidTableBinding;
+            return identity.splitDestination(self.metadata_group, self.metadata_incarnation, self.table_id, self.table, binding.reservation, binding.destination_group);
+        }
+        const domain = if (self.native_first) "antfly-quepaxa-native-first-table-v1" else identity.routed_domain;
+        var hash = try identity.start(domain, self.metadata_group, self.metadata_incarnation, self.table_id);
         return identity.finish(&hash, self.table);
     }
 
@@ -1103,7 +1095,19 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             defer self.peer.mutex.unlock(self.peer.io);
             const applied = try self.sink.appliedIndex(split.destination_group);
             if (applied < publication.cut.index) return error.SplitBootstrapIncomplete;
-            if (!std.meta.eql(try self.peer.log.prefixHash(publication.cut.index), publication.cut.digest))
+            const publication_hash: ?[32]u8 = self.peer.log.prefixHash(publication.cut.index) catch |err| switch (err) {
+                error.SnapshotRequired => compacted: {
+                    // Recovery has already verified the installed application
+                    // checkpoint against the authenticated history. Require
+                    // that checkpoint to cover the original publication.
+                    const base = self.peer.log.config.snapshot_base orelse return error.InvalidQuePaxaSplitCutover;
+                    if (base.index <= publication.cut.index or applied < base.index)
+                        return error.InvalidQuePaxaSplitCutover;
+                    break :compacted null;
+                },
+                else => return err,
+            };
+            if (publication_hash) |hash| if (!std.meta.eql(hash, publication.cut.digest))
                 return error.InvalidQuePaxaSplitCutover;
 
             try self.requireSplitImport(a, split, .{
@@ -2355,12 +2359,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 try validateOwnedControl(a, req);
             } else if (req.relational_index_owner_control) |command| {
                 if (work_token == null) return error.ShardWorkChanged;
-                if (self.binding.native_first or self.binding.restore_binding != null or identity != null or
+                if (self.binding.native_first or identity != null or
                     fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.UnsupportedTableCommand;
-                // A published FK voter retains its bootstrap binding.
+                // A published FK or restore voter retains its bootstrap binding.
                 // Require a rooted index owner session in addition to the public
                 // route and verify its physical root again before proposal.
-                if (self.binding.fk_reservation != null and index_root_generation == null)
+                if ((self.binding.fk_reservation != null or self.binding.restore_binding != null) and index_root_generation == null)
                     return error.PrivateIndexRootRecoveryRequired;
                 try local.storage_db_relational_index_raft_contract.validateBatchRequest(req);
                 const owner = command.fence();

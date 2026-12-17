@@ -2086,6 +2086,13 @@ class ThreeByThreeBackupCluster:
                 )
                 for record in snapshot.get("ranges", [])
             )
+            and (
+                self.backend != "quepaxa"
+                or not any(
+                    int(intent["record"]["group_id"]) in group_ids
+                    for intent in snapshot.get("placement_intents", [])
+                )
+            )
             for snapshot in snapshots
             if snapshot is not None
         )
@@ -3652,6 +3659,45 @@ def _create_full_roster_table(
     )
 
 
+def _prepare_oversized_split(
+    cluster: ThreeByThreeBackupCluster, session: requests.Session, table: str
+) -> tuple[tuple[int, set[int]], dict]:
+    _create_full_roster_table(cluster, session, table, {"num_shards": 1})
+    initial = wait_until(
+        lambda: cluster.fully_replicated_topology(table, shard_count=1),
+        timeout_s=90.0,
+        interval_s=0.5,
+    )
+    assert initial is not None, cluster.debug_logs()
+
+    rows = {
+        f"doc:{index:03d}": {
+            "rank": index,
+            "payload": hashlib.shake_256(str(index).encode()).hexdigest(1024),
+        }
+        for index in range(96)
+    }
+    _batch_cluster_docs_when_writable(cluster, session, table, inserts=rows)
+    split = wait_until(
+        lambda: cluster.fully_replicated_topology(table, shard_count=2),
+        timeout_s=180.0,
+        interval_s=0.5,
+    )
+    if split is None:
+        snapshots = cluster.last_metadata_snapshots
+        details = [
+            {
+                "split_transitions": snapshot.get("split_transitions", []),
+                "merged_group_statuses": snapshot.get("merged_group_statuses", []),
+            }
+            for snapshot in snapshots
+            if snapshot is not None
+        ]
+        pytest.fail(f"split did not publish: {details}\n{cluster.debug_logs()}")
+    assert split[0] == initial[0] and initial[1] < split[1]
+    return split, rows
+
+
 def _exercise_cold_split_writes(
     cluster: ThreeByThreeBackupCluster,
     *,
@@ -3660,39 +3706,7 @@ def _exercise_cold_split_writes(
 ) -> None:
     table = f"size_split_{time.time_ns()}"
     with requests.Session() as session:
-        _create_full_roster_table(cluster, session, table, {"num_shards": 1})
-        initial = wait_until(
-            lambda: cluster.fully_replicated_topology(table, shard_count=1),
-            timeout_s=90.0,
-            interval_s=0.5,
-        )
-        assert initial is not None, cluster.debug_logs()
-
-        rows = {
-            f"doc:{index:03d}": {
-                "rank": index,
-                "payload": hashlib.shake_256(str(index).encode()).hexdigest(1024),
-            }
-            for index in range(96)
-        }
-        _batch_cluster_docs_when_writable(cluster, session, table, inserts=rows)
-        split = wait_until(
-            lambda: cluster.fully_replicated_topology(table, shard_count=2),
-            timeout_s=180.0,
-            interval_s=0.5,
-        )
-        if split is None:
-            snapshots = cluster.last_metadata_snapshots
-            details = [
-                {
-                    "split_transitions": snapshot.get("split_transitions", []),
-                    "merged_group_statuses": snapshot.get("merged_group_statuses", []),
-                }
-                for snapshot in snapshots
-                if snapshot is not None
-            ]
-            pytest.fail(f"split did not publish: {details}\n{cluster.debug_logs()}")
-        assert split[0] == initial[0] and initial[1] < split[1]
+        split, rows = _prepare_oversized_split(cluster, session, table)
         snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
         ranges = {
             int(entry["group_id"]): entry
@@ -4482,6 +4496,157 @@ def _three_by_three_cluster_backup_restore(
     return table_name, restored_table_id
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(repair_placements=True)],
+    indirect=True,
+)
+def test_quepaxa_drain_relocates_published_restore(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    cluster._enroll_store_roots()
+    table, table_id = _three_by_three_cluster_backup_restore(cluster)
+    topology = wait_until(
+        lambda: cluster.fully_replicated_topology(table), timeout_s=30
+    )
+    assert topology is not None, cluster.debug_logs()
+    assert topology[0] == table_id
+    _exercise_quepaxa_drain_and_cold_recovery(
+        cluster,
+        table,
+        topology,
+        {
+            "0:backup": {"title": "Three by Three Alpha"},
+            "8:backup": {"title": "Three by Three Middle"},
+            "z:backup": {"title": "Three by Three Omega"},
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(repair_placements=True, automatic_split_bytes=32 * 1024)],
+    indirect=True,
+)
+def test_quepaxa_drain_relocates_published_split(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    cluster._enroll_store_roots()
+    table = f"relocate_split_{time.time_ns()}"
+    with requests.Session() as session:
+        topology, rows = _prepare_oversized_split(cluster, session, table)
+    snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+    expected = {}
+    for shard in snapshot["ranges"]:
+        if int(shard["group_id"]) not in topology[1]:
+            continue
+        key = next(
+            key
+            for key in rows
+            if key >= shard["start_key"]
+            and (shard["end_key"] is None or key < shard["end_key"])
+        )
+        expected[key] = rows[key]
+    assert len(expected) == 2, (expected, topology)
+    _exercise_quepaxa_drain_and_cold_recovery(cluster, table, topology, expected)
+
+
+def _exercise_quepaxa_drain_and_cold_recovery(
+    cluster: ThreeByThreeBackupCluster,
+    table: str,
+    topology: tuple[int, set[int]],
+    expected_rows: dict[str, dict],
+) -> None:
+    from test_scaling import (
+        _metadata_mutation_once,
+        _retry_metadata_mutation_until_admitted,
+    )
+
+    table_id, groups = topology
+    draining = max(cluster.data_node_ids)
+    replacement = cluster.data_node_ids.stop
+    survivors = set(cluster.data_node_ids) - {draining} | {replacement}
+
+    with cluster.additional_data_frontend() as (base, new_log, _):
+
+        def diagnostics():
+            return cluster.debug_logs() + "\n" + _read_log_tail(new_log)
+
+        assert wait_until(
+            lambda: any(
+                int(store["node_id"]) == replacement
+                for store in cluster.metadata_snapshot(0, request_timeout_s=5)["stores"]
+            ),
+            timeout_s=30,
+        ), diagnostics()
+        cluster._enroll_store_roots((replacement,))
+        shutdown = f"/internal/v1/nodes/{draining}/shutdown"
+        _retry_metadata_mutation_until_admitted(
+            lambda: _metadata_mutation_once(
+                cluster.metadata_admin_urls,
+                "PUT",
+                shutdown,
+                operation="drain a voter after a topology change",
+                json_body={"type": "remove", "reason": "topology recovery e2e"},
+            )
+        )
+
+        observations = {}
+
+        def drained():
+            for peer, admin in enumerate(cluster.metadata_admin_urls):
+                try:
+                    progress = requests.get(
+                        admin + shutdown, headers=internal_service_headers(), timeout=2
+                    )
+                    if not progress.ok:
+                        observations[peer] = (progress.status_code, progress.text[:256])
+                        continue
+                    shutdown_status = progress.json()
+                    snapshot = cluster.metadata_snapshot(peer, request_timeout_s=5)
+                except (requests.ConnectionError, requests.Timeout) as error:
+                    observations[peer] = type(error).__name__
+                    continue
+                rosters = {group: set() for group in groups}
+                for intent in snapshot["placement_intents"]:
+                    record = intent["record"]
+                    group = int(record["group_id"])
+                    if group in groups and intent["serving_state"] == "serving":
+                        rosters[group].add(int(record["local_node_id"]))
+                observations[peer] = (shutdown_status, rosters)
+                if shutdown_status["safe_to_terminate"] and all(
+                    nodes == survivors for nodes in rosters.values()
+                ):
+                    return True
+            return False
+
+        if not wait_until(drained, timeout_s=120, interval_s=0.5):
+            pytest.fail(
+                f"voter drain did not converge: {observations!r}\n{diagnostics()}"
+            )
+        cluster.restart_cold_majority(metadata=False, voters=(1,))
+        with requests.Session() as client:
+            for key, expected_fields in expected_rows.items():
+                row = wait_until(
+                    lambda key=key: _lookup_doc_from_url(
+                        client, base, table, key, timeout_s=5
+                    ),
+                    timeout_s=30,
+                )
+                assert row and all(
+                    row.get(field) == value for field, value in expected_fields.items()
+                ), (row, diagnostics())
+            response = client.post(
+                f"{base}/tables/{table}/batch",
+                json={
+                    "inserts": {"replacement-write": {"title": "new row"}},
+                    "sync_level": "write",
+                },
+                timeout=30,
+            )
+            assert response.ok, (response.text, diagnostics())
+            observed = _check_response(client.get(f"{base}/tables/{table}", timeout=5))
+            assert int(observed["table_id"]) == table_id
+
+
 @both_replication_backends
 @pytest.mark.parametrize("backup_format", ["portable", "native"])
 def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_crash(
@@ -4490,6 +4655,8 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
 ) -> None:
     """Verify restored documents, indexed row values, and row versions after crashes."""
     cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
     suffix = time.time_ns()
     document_table, relational_table = f"mixed_docs_{suffix}", f"mixed_rows_{suffix}"
     tables = (document_table, relational_table)
@@ -4948,6 +5115,34 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
         assert (
             len(updated_versions) == 1 and source_versions[key] not in updated_versions
         )
+
+        # Retain the cold-quorum assertions above. Bring back the remaining
+        # voters before admitting a new index decoder and publication job.
+        cluster.restart_crashed_node(metadata=True, index=0)
+        cluster.restart_crashed_node(metadata=False, index=0)
+        restored_sql_rows = wait_until(
+            lambda: read_sql_rows(cluster.data_api_urls[0]),
+            timeout_s=30,
+            interval_s=0.25,
+        )
+        assert restored_sql_rows is not None, cluster.debug_logs()
+        index = "restored_tenant_id_idx"
+        ddl = session.post(
+            f"{survivors[0]}/sql",
+            json={
+                "statement": f'CREATE UNIQUE INDEX {index} ON "{relational_table}" (tenant, id)'
+            },
+            timeout=30,
+        )
+        assert ddl.status_code in (200, 202), (ddl.text, cluster.debug_logs())
+        assert _wait_for_relational_index_publication(
+            session,
+            survivors[1],
+            relational_table,
+            index,
+            ("tenant", "id"),
+            ddl.json()["ddl_receipt"],
+        ), (ddl.text, cluster.debug_logs())
 
 
 @pytest.mark.objectstore_integration
