@@ -1030,6 +1030,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.db.test.db native FK generation receipts survive restart without Raft watermark",
             "storage.db.db.test.db recoverTransactions",
             "storage.db.db.test.db participant recovery",
+            "transaction protocol fences begin prepare snapshot and idempotent resolution",
             "storage.db.db.test.db batch enforces optimistic version predicates",
             "coordinator recovery durably aborts a stale prepared transaction",
             "idempotent begin upgrades a legacy transaction coordinator role",
