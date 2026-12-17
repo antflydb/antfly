@@ -2046,8 +2046,12 @@ def test_native_remote_signed_timestamp_index(tmp_path, covering):
         server.stop(test_failed=failed)
 
 
+@pytest.mark.parametrize(
+    "append_pressure", [False, True], ids=["replacement", "concurrent"]
+)
 def test_native_remote_incremental_generations_keep_public_identity_and_file_artifacts(
     tmp_path,
+    append_pressure,
 ):
     """Append, replace, remove, and reintroduce real Parquet through all native consumers."""
     pa = pytest.importorskip("pyarrow")
@@ -2076,12 +2080,14 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
             data_page_version="2.0",
         )
         payload = path.read_bytes()
-        (objects / name).write_bytes(
+        staged = tmp_path / ("upload-" + name)
+        staged.write_bytes(
             b"AFOBJ001"
             + struct.pack("<QI", len(payload), 0)
             + hashlib.sha256(payload).hexdigest().encode()
             + payload
         )
+        staged.replace(objects / name)
 
     put_file("part.parquet", 1)
     server = StandaloneAntflyServer(binary, "127.0.0.1", 0)
@@ -2493,6 +2499,40 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
         assert before[0] != after[0]
         for page in [before, *observed, after]:
             assert hybrid_observation(20, page[0]) == page
+        if append_pressure:
+            # A file becomes visible atomically. Every possible publication
+            # therefore contains a prefix, even if replay coalesces writes.
+            from threading import Barrier
+
+            barrier = Barrier(3, timeout=15)
+
+            def reader():
+                barrier.wait()
+                samples = 0
+                while True:
+                    token, rows, total = hybrid_observation(20)
+                    assert token and 2 <= len(rows) <= 18
+                    assert rows == list(range(1, len(rows) + 1)), rows
+                    assert total == sum(rows), (rows, total)
+                    samples += 1
+                    if len(rows) == 18:
+                        return samples
+                    assert time.monotonic() < deadline, server.debug_logs()
+
+            deadline = time.monotonic() + 90
+            with ThreadPoolExecutor(max_workers=2) as readers:
+                tasks = [readers.submit(reader) for _ in range(2)]
+                barrier.wait()
+                for n in range(3, 19):
+                    put_file(f"append-{n:02}.parquet", n)
+                    time.sleep(0.05)
+                samples = [task.result(timeout=95) for task in tasks]
+            assert min(samples) > 1, samples
+            assert hybrid_observation(20, before[0]) == before
+            assert hybrid_observation(20, after[0]) == after
+            print("concurrent Lake hybrid reads", samples)
+            failed = False
+            return
         appended = verify([1, 2])
         assert appended[0]["remote_snapshot"] != initial[0]["remote_snapshot"]
         reused = set()

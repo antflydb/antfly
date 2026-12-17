@@ -4674,7 +4674,7 @@ fn lakeArtifactDerivationDigest(a: A, recipe: [32]u8, payload: []const u8) ![32]
 /// hands leased column pages directly to highlights and the public encoder.
 fn canDeliverTypedSource(req: types.SearchRequest) bool {
     return !requiresEarlySource(req) and
-        req.evaluation_limit == 0 and req.pruner == null and req.return_mode == .parent and !req.hierarchy_grouped_matches and req.hierarchy_group_level == .source and
+        req.evaluation_limit == 0 and req.pruner == null and (req.return_mode == .parent or req.return_mode == .member) and !req.hierarchy_grouped_matches and req.hierarchy_group_level == .source and
         req.hierarchy_children == null and !req.defer_hierarchy_child_hydration and !req.hierarchy_include_source and !req.hierarchy_include_unit and
         req.hierarchy_match_include_all_fields and req.hierarchy_source_include_all_fields and req.hierarchy_unit_include_all_fields;
 }
@@ -5198,6 +5198,13 @@ test "external lake typed sidecar hydration skips Parquet and owns final source 
 test "external lake typed delivery separates final projection from residual predicates and pagination" {
     var req: types.SearchRequest = .{ .full_text = .{ .match = .{ .field = "body", .text = "needle" } }, .fields = &.{"label"}, .highlight = .{ .fields = &.{"body"} } };
     try std.testing.expect(canDeliverTypedSource(req));
+    // Public requests default to ungrouped members. Their stored columns
+    // are just as eligible for deferred delivery as ungrouped parents.
+    req.return_mode = .member;
+    try std.testing.expect(canDeliverTypedSource(req));
+    req.hierarchy_grouped_matches = true;
+    try std.testing.expect(!canDeliverTypedSource(req));
+    req.hierarchy_grouped_matches = false;
     req.filter_query_json = "{}";
     try std.testing.expect(canDeliverTypedSource(req));
     try std.testing.expect(requiresEncodedSource(req));
