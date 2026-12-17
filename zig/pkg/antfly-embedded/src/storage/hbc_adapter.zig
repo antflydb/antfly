@@ -37153,6 +37153,16 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
                 try std.testing.expect(std.mem.indexOfScalar(u64, deleted, hit.vector_id) == null);
                 try std.testing.expectApproxEqAbs(vec.distance(&vector(20), if (hit.vector_id == fixture.changed_id) &replacement else &vector(hit.vector_id), idx.config.metric), hit.distance, 0.001);
             }
+            // Every live row has the same prefix. A small heap tightens the
+            // cutoff as earlier batches fill it. Splitting the physical runs
+            // for prefix filtering must preserve the logical leaf decisions.
+            var plain = try idx.searchProfiledRequest(.{ .query = &vector(20), .k = 3, .search_effort = 0.5 });
+            defer plain.results.deinit();
+            var scoped = try idx.searchProfiledRequest(.{ .query = &vector(20), .k = 3, .search_effort = 0.5, .filter_prefix = "member" });
+            defer scoped.results.deinit();
+            try std.testing.expectEqualDeep(plain.results.getHits(), scoped.results.getHits());
+            if (plain.profile.native_row_scans > 0 and plain.profile.approx_vectors_scored == scoped.profile.approx_vectors_scored)
+                try std.testing.expectEqual(plain.profile.ex_refined_vectors, scoped.profile.ex_refined_vectors);
             var filtered = try idx.searchWithRequest(.{ .query = &vector(20), .k = 64, .filter_prefix = "member", .distance_under = 1.0e9 });
             defer filtered.deinit();
             try std.testing.expectEqualDeep(hits.getHits(), filtered.getHits());

@@ -503,6 +503,28 @@ pub const ServingProbe = struct {
         }
     };
 
+    // Inspect the original issue order only after the timed wave. Retain
+    // all equal-duration ranks in the tie count and report the earliest.
+    fn reportSteady(arm: []const u8, window: usize, samples: []const Sample, p95: u64) !void {
+        var quarters: [4]u64 = @splat(0);
+        var first: ?usize = null;
+        var ties: usize = 0;
+        for (samples, 0..) |s, i| {
+            const ns = s.end - s.start;
+            quarters[i * 4 / samples.len] += ns;
+            if (ns != p95) continue;
+            if (first == null) first = i;
+            ties += 1;
+        }
+        const pos = first orelse return error.UnmatchedPercentile;
+        const s = samples[pos];
+        const w = s.work;
+        std.debug.print("checkpoint_steady_tail arm={s} window={} pos={} ties={} probes={} ns={} cpu_ns={?} major={?} voluntary={?} involuntary={?} lookup_ns={} score_ns={} rerank_ns={} metadata_ns={} vector_load_ns={} q0_ns={} q1_ns={} q2_ns={} q3_ns={}\n", .{
+            arm,      window,  pos,      ties,       samples.len,   p95,         if (w) |v| v.cpu_ns else null, if (w) |v| v.major else null, if (w) |v| v.voluntary else null, if (w) |v| v.involuntary else null,
+            s.lookup, s.score, s.rerank, s.metadata, s.vector_load, quarters[0], quarters[1],                   quarters[2],                  quarters[3],
+        });
+    }
+
     fn wave(self: *@This(), idx: *hbc.HBCIndex, arm: []const u8, phase: []const u8, repeats: usize, out: ?[]Sample) !void {
         self.cursor = 0;
         var stats = Summary{};
@@ -704,6 +726,8 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const lifecycle = platform.env.getenvBool("ANTFLY_BENCH_SEARCH_LIFECYCLE");
     const calibration = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_DEFAULTS_PAIR");
     const reverse = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_ROWS_FIRST");
+    const paired_windows = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_PAIR_WINDOWS");
+    const fused = lifecycle and !calibration and platform.env.getenvBool("ANTFLY_EXPERIMENT_FUSED_NO_COPY");
     if (reverse and calibration) return error.InvalidBenchmarkOrder;
     const pin_request = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_PIN_REQUEST");
     if (lifecycle) std.debug.print("checkpoint_request pinned={}\n", .{pin_request});
@@ -711,13 +735,13 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const batch = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_BATCH_RERANK");
     if (distance and !batch) return error.DistanceRequiresLifecycleBatch;
     if (lifecycle) std.debug.print("checkpoint_loader mode={s}\n", .{if (distance) "distance" else if (batch) "batch" else "scalar"});
-    if (lifecycle) std.debug.print("checkpoint_lifecycle batch_rerank={} native_base={} calibration={} rows_first={}\n", .{ batch, native_base, calibration, reverse });
+    if (lifecycle) std.debug.print("checkpoint_lifecycle batch_rerank={} native_base={} calibration={} rows_first={} paired_windows={} fused={}\n", .{ batch, native_base, calibration, reverse, paired_windows, fused });
     const measure_idle = lifecycle or platform.env.getenvBool("ANTFLY_BENCH_DRAIN_ROWS");
     const samples = try alloc.alloc(ServingProbe.Sample, if (lifecycle) ServingProbe.limit else 0);
     defer alloc.free(samples);
     const times = try alloc.alloc(u64, samples.len);
     defer alloc.free(times);
-    const worker_times = try alloc.alloc(u64, samples.len);
+    const worker_times = try alloc.alloc(u64, samples.len * (if (paired_windows) @as(usize, 2) else 1));
     defer alloc.free(worker_times);
     if (!lifecycle and windows != 1) return error.LifecycleRequired;
     const reference = try alloc.alloc([8]Top, rounds + 1);
@@ -732,52 +756,65 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     var live_ok = true;
     var ingest_ns: [2]u64 = .{ 0, 0 };
     const layouts: []const Layout = if (lifecycle) &.{ .defaults, .rows } else &.{ .full, .delta, .rows };
-    for (0..layouts.len) |position| {
+    // In diagnostic mode only, advance the two live indexes in lockstep.
+    // Each arm keeps its own worker distribution and cumulative accounting.
+    var totals = [_]struct { bytes: u64 = 0, apply: u64 = 0, pooled: ServingProbe.Summary = .{} }{ .{}, .{} };
+    const passes = if (paired_windows) windows else 1;
+    for (0..layouts.len * passes) |turn| {
+        const position = turn % layouts.len;
+        const pass = turn / layouts.len;
         const arm = if (reverse) 1 - position else position;
         const layout = layouts[arm];
         const label = if (calibration and arm == 1) "defaults_repeat" else @tagName(layout);
         const row_arm = !calibration and layout == .rows;
         const slot = &slots[if (lifecycle) arm else 0];
         defer if (!lifecycle) slot.close(alloc);
-        slot.dir = try Directory.init("checkpoint-layout");
-        slot.resources = @import("resource_manager.zig").ResourceManager.init(.{});
         const resources = &slot.resources;
-        // Isolate process-wide experimental options from the PR control,
-        // including the second defaults arm in calibration runs.
-        if (lifecycle and !row_arm) {
-            resources.dense_node_patch_budget = false;
-            resources.dense_patch_window = false;
-            resources.dense_scan_edges = false;
-            resources.dense_lease_batch_metadata = false;
-            resources.dense_repack_cache = false;
-            resources.dense_directory_cache = false;
-        }
-        resources.dense_batch_row_repack = row_arm and resources.dense_batch_row_repack;
-        resources.dense_defer_age_repack = row_arm and resources.dense_defer_age_repack;
-        resources.dense_batch_scalar_metadata = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_BATCH_SCALAR_METADATA");
-        resources.dense_stage_hot_rows = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_STAGE_HOT_ROWS");
-        resources.dense_delta_metadata_ranges = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES");
-        resources.dense_posting_row_deltas = false;
-        resources.dense_trim_row_delta = false;
-        resources.dense_trim_row_wal = false;
-        resources.dense_pack_row_wal = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_PACK_ROW_WAL");
-        resources.dense_ingest_row_repack = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_INGEST_ROW_REPACK");
-        slot.source = .{ .items = items, .first_id = 1, .visible = .init(0) };
         const source = &slot.source;
-        var pooled = ServingProbe.Summary{ .extended = worker_times };
+        const counters = &totals[if (lifecycle) arm else 0];
+        if (pass == 0) {
+            slot.dir = try Directory.init("checkpoint-layout");
+            slot.resources = @import("resource_manager.zig").ResourceManager.init(.{});
+            if (lifecycle) resources.dense_fused_no_copy = row_arm and fused;
+            // Isolate process-wide experimental options from the PR control,
+            // including the second defaults arm in calibration runs.
+            if (lifecycle and !row_arm) {
+                resources.dense_node_patch_budget = false;
+                resources.dense_patch_window = false;
+                resources.dense_scan_edges = false;
+                resources.dense_lease_batch_metadata = false;
+                resources.dense_repack_cache = false;
+                resources.dense_directory_cache = false;
+            }
+            resources.dense_batch_row_repack = row_arm and resources.dense_batch_row_repack;
+            resources.dense_defer_age_repack = row_arm and resources.dense_defer_age_repack;
+            resources.dense_batch_scalar_metadata = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_BATCH_SCALAR_METADATA");
+            resources.dense_stage_hot_rows = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_STAGE_HOT_ROWS");
+            resources.dense_delta_metadata_ranges = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES");
+            resources.dense_posting_row_deltas = false;
+            resources.dense_trim_row_delta = false;
+            resources.dense_trim_row_wal = false;
+            resources.dense_pack_row_wal = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_PACK_ROW_WAL");
+            resources.dense_ingest_row_repack = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_INGEST_ROW_REPACK");
+            slot.source = .{ .items = items, .first_id = 1, .visible = .init(0) };
+            const begin = if (paired_windows) arm * samples.len else 0;
+            counters.pooled = .{ .extended = worker_times[begin..][0..samples.len] };
+        }
+        const pooled = &counters.pooled;
         var ingest = ServingProbe.Summary{ .extended = times };
         var suffix: CheckpointCost = .{};
         var apply_ns: u64 = 0;
         var probe_ns: [4 * 8]u64 = undefined;
         {
-            const idx = try slot.open(alloc, config, runtime.io(), batch);
-            idx.manual_checkpoint_test = true;
-            idx.setExperimentalPostingAuthorityTransitionPermitted(true);
-            try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
-            var offset: usize = 0;
-            var total_bytes: u64 = 0;
-            var total_apply: u64 = 0;
-            for (0..windows) |window| {
+            const idx = if (pass == 0) try slot.open(alloc, config, runtime.io(), batch) else &slot.index;
+            if (pass == 0) {
+                idx.manual_checkpoint_test = true;
+                idx.setExperimentalPostingAuthorityTransitionPermitted(true);
+                try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
+            }
+            var offset: usize = if (pass == 0) 0 else base + pass * 4 * step;
+            const end_window = if (paired_windows) pass + 1 else windows;
+            for (pass..end_window) |window| {
                 const last = (window + 1) * 4;
                 const boundary = base + last * step;
                 if (lifecycle) std.debug.print("checkpoint_window arm={s} window={} through={}\n", .{ label, window + 1, boundary });
@@ -841,7 +878,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                         const outcome = pending.await(runtime.io());
                         task = null;
                         try outcome;
-                        try Driver.collect(idx, reader.samples[0..reader.n], &pooled);
+                        try Driver.collect(idx, reader.samples[0..reader.n], pooled);
                         const previous = ingest.n;
                         for (reader.samples[0..reader.n]) |sample| try ingest.recordOverlap(sample, start, end_apply);
                         if (ingest.n == previous) return error.NoIngestionOverlap;
@@ -875,9 +912,9 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                         }
                         const before_probes = try IoStart.capture();
                         try probe.wave(idx, label, "published_first", 1, if (lifecycle) samples else null);
-                        if (lifecycle) try Driver.collect(idx, samples[0 .. count * 1], &pooled);
+                        if (lifecycle) try Driver.collect(idx, samples[0 .. count * 1], pooled);
                         try probe.wave(idx, label, "published_warm", 4, if (lifecycle) samples else null);
-                        if (lifecycle) try Driver.collect(idx, samples[0 .. count * 4], &pooled);
+                        if (lifecycle) try Driver.collect(idx, samples[0 .. count * 4], pooled);
                         try reportIo(label, "published", before_probes);
                         continue;
                     }
@@ -889,24 +926,32 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                 if (measure_idle and (row_arm or lifecycle)) {
                     idx.lifecycle_test.periods = null;
                     const before_drain = try IoStart.capture();
-                    try Driver.drain(idx, boundary, &probe, label, if (lifecycle) &pooled else null);
+                    try Driver.drain(idx, boundary, &probe, label, if (lifecycle) pooled else null);
                     try reportIo(label, "drain", before_drain);
                     const before_search = try IoStart.capture();
                     try probe.wave(idx, label, "drained_first", 1, null);
-                    try probe.wave(idx, label, "drained_warm", 8, null);
+                    try probe.wave(idx, label, "drained_warm", 8, if (lifecycle) samples else null);
                     try reportIo(label, "steady", before_search);
                     if (lifecycle) {
                         steady[arm] = probe.last_p95_ns orelse return error.InsufficientSteadySamples;
                         window_p95[arm][window] = steady[arm];
-                        total_apply += apply_ns;
-                        ingest_ns[arm] = total_apply;
-                        total_bytes += idx.lifecycle_test.wal + idx.lifecycle_test.segments;
-                        std.debug.print("checkpoint_cumulative arm={s} window={} inserts={} logical_bytes={} apply_ns={}\n", .{ label, window + 1, boundary - base, total_bytes, total_apply });
+                        try ServingProbe.reportSteady(label, window + 1, samples[0 .. count * 8], steady[arm]);
+                        counters.apply += apply_ns;
+                        ingest_ns[arm] = counters.apply;
+                        counters.bytes += idx.lifecycle_test.wal + idx.lifecycle_test.segments;
+                        std.debug.print("checkpoint_cumulative arm={s} window={} inserts={} logical_bytes={} apply_ns={}\n", .{ label, window + 1, boundary - base, counters.bytes, counters.apply });
                         if (ingest.overlap_ns == 0) return error.NoIngestOverlap;
                         if (apply_ns == 0) return error.NoApplyTime;
                     }
                 }
             }
+        }
+        if (paired_windows and pass + 1 < passes) {
+            if (position == 1) {
+                const paired_pass = try pairedSearch(slots, &data, reference[(pass + 1) * 4][0..count], "window_pair", calibration);
+                live_ok = live_ok and paired_pass;
+            }
+            continue;
         }
         if (lifecycle) {
             pooled.report(label, "building_all");
@@ -915,7 +960,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         }
         if (lifecycle and position == 0) continue;
         if (lifecycle) {
-            live_ok = try pairedSearch(slots, &data, reference[rounds][0..count], "live_pair", calibration);
+            live_ok = try pairedSearch(slots, &data, reference[rounds][0..count], "live_pair", calibration) and live_ok;
         }
         for (slots, 0..) |*completed, which| {
             const close_start = now();

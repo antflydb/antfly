@@ -360,11 +360,52 @@ def summarize(log):
             "age_wait_s": total(idle, "wait_ns") / 1e9,
             "turns": total(idle, "turns"),
             "recall": int(recovery["recall_hits"]) / int(recovery["recall_total"]),
+            "recall_hits": int(recovery["recall_hits"]),
+            "recall_total": int(recovery["recall_total"]),
             "search_p95_ms": {
                 p: search(p, n) for p in ("ingest", "published_warm", "drained_warm")
             }
             | {p: search(p)[0] for p in ("building_all", "live_pair", "interleaved")},
         }
+        require(
+            0 <= result[arm]["recall_hits"] <= result[arm]["recall_total"],
+            "invalid recovery recall",
+        )
+        if "close_ns" in recovery or "reopen_ns" in recovery:
+            require(
+                all(int(recovery.get(k, -1)) > 0 for k in ("close_ns", "reopen_ns")),
+                "incomplete recovery timing",
+            )
+            result[arm]["close_ms"] = int(recovery["close_ns"]) / 1e6
+            result[arm]["reopen_ms"] = int(recovery["reopen_ns"]) / 1e6
+        if any(k == "steady_tail" for k, _ in records):
+            traces = get("steady_tail", arm, count=n)
+            warm = get("search", arm, "drained_warm", n)
+            result[arm]["steady_tail"] = []
+            for i, t in enumerate(traces):
+                sample = {
+                    k: None if v == "null" else int(v)
+                    for k, v in t.items()
+                    if k != "arm"
+                }
+                size = sample["probes"]
+                require(
+                    sample["window"] == i + 1
+                    and size == int(warm[i]["probes"])
+                    and size % 4 == 0
+                    and sample["ns"] == int(warm[i]["p95_ns"])
+                    and 0 <= sample["pos"] < size
+                    and 0 < sample["ties"] <= size - sample["pos"],
+                    "mismatched steady percentile",
+                )
+                totals = [sample.pop(f"q{j}_ns") for j in range(4)]
+                require(
+                    all(x > 0 for x in totals)
+                    and totals[4 * sample["pos"] // size] >= sample["ns"],
+                    "wrong percentile quarter",
+                )
+                sample["quarter_mean_ms"] = [x * 4 / size / 1e6 for x in totals]
+                result[arm]["steady_tail"].append(sample)
         hints = [
             r
             for k, r in records
@@ -429,13 +470,68 @@ def summarize(log):
         result["rows"]["inserts"] == result["defaults"]["inserts"]
         and result["rows"]["window_boundaries"]
         == result["defaults"]["window_boundaries"]
-        and result["rows"]["recall"] == result["defaults"]["recall"],
+        and result["rows"]["recall_hits"] == result["defaults"]["recall_hits"]
+        and result["rows"]["recall_total"] == result["defaults"]["recall_total"],
         "unmatched recovery",
     )
 
     def passes(pair):
         return 0 < int(pair["candidate_ns"]) * 100 < int(pair["defaults_ns"]) * 105
 
+    paired = result.get("configuration", {}).get("paired_windows", "false")
+    require(paired in ("true", "false"), "unknown pairing mode")
+    intermediate = get("window_pair", count=n - 1 if paired == "true" else 0)
+    if paired == "true":
+        order = [r["arm"] for kind, r in records if kind == "window"]
+        require(
+            order == order[:2] * n and set(order[:2]) == {"defaults", "rows"},
+            "unpaired windows",
+        )
+        boundaries = [
+            kind
+            for kind, _ in records
+            if kind in ("window", "window_pair", "live_pair")
+        ]
+        require(
+            boundaries
+            == ["window", "window", "window_pair"] * (n - 1)
+            + ["window", "window", "live_pair"],
+            "wrong pair boundary",
+        )
+        paired_device = get("device", "both", "window_pair", n - 1) + get(
+            "device", "both", "live_pair"
+        )
+        result["paired_window_device"] = [
+            {
+                key: int(row[key])
+                for key in ("reads", "writes", "read_bytes", "write_bytes")
+            }
+            for row in paired_device
+        ]
+        for arm, key in (("defaults", "defaults_ns"), ("rows", "candidate_ns")):
+            samples = get("search", arm, "window_pair", n - 1) + get(
+                "search", arm, "live_pair"
+            )
+            pairs = intermediate + get("live_pair")
+            # The fixture uses k=100 and up to eight queries. Each pair
+            # measures 32 waves, excluding two warmup waves.
+            queries, remainder = divmod(
+                int(get("recovery", arm)[0]["recall_total"]), 100
+            )
+            require(not remainder and 1 <= queries <= 8, "invalid paired workload")
+            require(
+                all(
+                    int(s["probes"]) == 32 * queries
+                    and int(s["p95_ns"]) == int(pairs[i][key])
+                    and int(pairs[i][key]) > 0
+                    for i, s in enumerate(samples)
+                ),
+                "window pair mismatch",
+            )
+            result[arm]["paired_window_mean_ms"] = [mean_ms(s) for s in samples]
+            result[arm]["paired_window_p95_ms"] = [
+                int(s["p95_ns"]) / 1e6 for s in samples
+            ]
     for phase in ("live_pair", "interleaved"):
         pair = get(phase)[0]
         for name, key in (("defaults", "defaults_ns"), ("rows", "candidate_ns")):
@@ -464,7 +560,8 @@ def summarize(log):
         },
     }
     result["steady_ok"] = all(
-        passes(w) for w in windows + [get("live_pair")[0], get("interleaved")[0]]
+        passes(w)
+        for w in windows + intermediate + [get("live_pair")[0], get("interleaved")[0]]
     )
     if "steady_ok" in gate:
         require(
@@ -505,6 +602,9 @@ def check_orders(a, b):
         "unmatched load",
     )
     require(all(r["matched_idle"] is None for r in (a, b)), "diagnostic burst")
+    require(
+        a["configuration"].get("paired_windows") != "true", "diagnostic paired windows"
+    )
     require(a.get("fixture") and a["fixture"] == b.get("fixture"), "unmatched fixtures")
     for run in (a, b):
         require(
@@ -517,7 +617,7 @@ def check_orders(a, b):
             and not any(run["defaults"]["chunks"]),
             "fragmented control",
         )
-    for field in ("inserts", "window_boundaries", "recall"):
+    for field in ("inserts", "window_boundaries", "recall_hits", "recall_total"):
         require(a["defaults"][field] == b["defaults"][field], "unmatched workload")
     return all(r["steady_ok"] and r["throughput_ok"] for r in (a, b))
 
@@ -549,11 +649,11 @@ if __name__ == "__main__":
             )
         print(json.dumps({"both_orders_ok": passed, "runs": [report, other]}, indent=2))
         raise SystemExit(0 if passed else 1)
-    if (
-        args.require_full
-        and report.get("configuration", {}).get("calibration") != "false"
+    if args.require_full and (
+        report.get("configuration", {}).get("calibration") != "false"
+        or report.get("configuration", {}).get("paired_windows") == "true"
     ):
-        parser.error("full qualification requires non-calibration arms")
+        parser.error("full qualification requires independent, non-calibration arms")
     print(json.dumps(report, indent=2))
     raise SystemExit(
         0

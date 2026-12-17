@@ -95,6 +95,34 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_orders(a, bad)
 
+    def test_paired_window_diagnostic(self):
+        header = "checkpoint_lifecycle calibration=false rows_first=false paired_windows=true\n"
+        data = receipt().splitlines()
+        live = data.pop(2)
+        data += [
+            "checkpoint_device arm=both phase=live_pair reads=0 writes=0 read_bytes=0 write_bytes=0",
+            live,
+        ]
+        log = header + "\n".join(data).replace(
+            "phase=live_pair probes=20", "phase=live_pair probes=256"
+        )
+        log = log.replace("recall_total=10", "recall_total=800")
+        report = summarize(log)
+        smaller = log.replace("recall_total=800", "recall_total=400").replace(
+            "probes=256", "probes=128"
+        )
+        self.assertTrue(summarize(smaller)["steady_ok"])
+        self.assertEqual(report["rows"]["paired_window_p95_ms"], [103 / 1e6])
+        self.assertEqual(report["paired_window_device"][0]["reads"], 0)
+        with self.assertRaisesRegex(ValueError, "window pair mismatch"):
+            summarize(log.replace("probes=256", "probes=255", 1))
+        with self.assertRaisesRegex(ValueError, "wrong pair boundary"):
+            summarize(header + receipt())
+        with self.assertRaisesRegex(ValueError, "window_pair"):
+            summarize(
+                receipt() + "\ncheckpoint_window_pair defaults_ns=100 candidate_ns=104"
+            )
+
     def test_costs(self):
         rows = summarize(receipt())["rows"]
         self.assertEqual(rows["physical_bytes_per_insert"], 20)
@@ -108,6 +136,34 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(rows["reopened_mean_ms"]["score"], 0)
         self.assertEqual(rows["work_s"], 1)
         self.assertEqual(rows["age_wait_s"], 2)
+
+    def test_recovery_samples(self):
+        log = receipt().replace(
+            "ordered=true inserted=10",
+            "ordered=true inserted=10 close_ns=5000000 reopen_ns=1200000",
+        )
+        rows = summarize(log)["rows"]
+        self.assertEqual(rows["close_ms"], 5)
+        self.assertEqual(rows["reopen_ms"], 1.2)
+        with self.assertRaisesRegex(ValueError, "incomplete recovery timing"):
+            summarize(log.replace("close_ns=5000000", "", 1))
+        with self.assertRaisesRegex(ValueError, "unmatched recovery"):
+            summarize(
+                log.replace(
+                    "recall_hits=7 recall_total=10", "recall_hits=14 recall_total=20", 1
+                )
+            )
+
+    def test_warm_tail_alignment(self):
+        log = receipt()
+        for arm, ns in (("defaults", 100), ("rows", 104)):
+            log += f"\ncheckpoint_steady_tail arm={arm} window=1 ns={ns} pos=12 ties=2 probes=20 q0_ns=350 q1_ns=340 q2_ns=390 q3_ns=350"
+        tail = summarize(log)["rows"]["steady_tail"][0]
+        self.assertEqual(tail["quarter_mean_ms"][2], 78 / 1e6)
+        with self.assertRaisesRegex(ValueError, "wrong percentile quarter"):
+            summarize(log.replace("q2_ns=390", "q2_ns=90", 1))
+        with self.assertRaisesRegex(ValueError, "mismatched steady percentile"):
+            summarize(log.replace("ns=104 pos=12", "ns=103 pos=12"))
 
     def test_negative_drain_time(self):
         with self.assertRaisesRegex(ValueError, "negative drain duration"):

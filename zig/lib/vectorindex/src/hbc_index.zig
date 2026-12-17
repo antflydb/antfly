@@ -3099,7 +3099,7 @@ fn searchProfiledRequestAttempt(
             const leaf_has_fresh_stored_payload = leaf_posting.hasFreshStoredPayload();
             leaf_handle.deinit(self.alloc);
             leaf_handle_active = false;
-            try @This().scoreLeafMemberIds(self, &txn, leaf_id, leaf_uses_nonquantized_payload, leaf_has_fresh_stored_payload, member_ids, null, null, null, transformed_query, transformed_query_measure, req.query, exact_query_measure, req, &filter_state, &approx_results, scratch, &profile, use_search_cache, now_fn_u64, elapsed_fn_u64);
+            try @This().scoreLeafMemberIds(self, &txn, leaf_id, leaf_uses_nonquantized_payload, leaf_has_fresh_stored_payload, member_ids, null, null, null, transformed_query, transformed_query_measure, req.query, exact_query_measure, req, &filter_state, null, &approx_results, scratch, &profile, use_search_cache, now_fn_u64, elapsed_fn_u64);
             profile.fallback_leaf_score_ns += profile.leaf_score_ns - prior_leaf_score_ns;
             profile.leaves_explored += 1;
             flat_leaves_scored += 1;
@@ -3228,7 +3228,7 @@ fn searchProfiledRequestAttempt(
             const leaf_has_fresh_stored_payload = root_posting.hasFreshStoredPayload();
             root_handle.deinit(self.alloc);
             root_handle_active = false;
-            @This().scoreLeafMemberIds(self, &txn, leaf_id, leaf_uses_nonquantized_payload, leaf_has_fresh_stored_payload, member_ids, null, null, null, transformed_query, transformed_query_measure, req.query, exact_query_measure, req, &filter_state, &approx_results, scratch, &profile, use_search_cache, now_fn_u64, elapsed_fn_u64) catch |err| switch (err) {
+            @This().scoreLeafMemberIds(self, &txn, leaf_id, leaf_uses_nonquantized_payload, leaf_has_fresh_stored_payload, member_ids, null, null, null, transformed_query, transformed_query_measure, req.query, exact_query_measure, req, &filter_state, null, &approx_results, scratch, &profile, use_search_cache, now_fn_u64, elapsed_fn_u64) catch |err| switch (err) {
                 error.NotFound => {
                     if (coverage_policy == .complete_snapshot) return error.IncompletePublishedSnapshot;
                     approx_results.deinit();
@@ -3413,7 +3413,7 @@ fn searchProfiledRequestAttempt(
             const leaf_has_fresh_stored_payload = leaf_posting.hasFreshStoredPayload();
             node_handle.deinit(self.alloc);
             node_handle_active = false;
-            try @This().scoreLeafMemberIds(self, &txn, leaf_id, leaf_uses_nonquantized_payload, leaf_has_fresh_stored_payload, member_ids, null, null, null, transformed_query, transformed_query_measure, req.query, exact_query_measure, req, &filter_state, &approx_results, scratch, &profile, use_search_cache, now_fn_u64, elapsed_fn_u64);
+            try @This().scoreLeafMemberIds(self, &txn, leaf_id, leaf_uses_nonquantized_payload, leaf_has_fresh_stored_payload, member_ids, null, null, null, transformed_query, transformed_query_measure, req.query, exact_query_measure, req, &filter_state, null, &approx_results, scratch, &profile, use_search_cache, now_fn_u64, elapsed_fn_u64);
             profile.fallback_leaf_score_ns += profile.leaf_score_ns - prior_leaf_score_ns;
             search_mod.noteLeafExplored(&beam_state);
             profile.leaves_explored += 1;
@@ -3878,7 +3878,7 @@ pub fn scoreLeafMembers(
 ) !void {
     const leaf_posting = try posting.PostingStore.view(leaf);
     const member_ids = try posting.PostingStore.copyMemberIds(self.alloc, scratch, leaf_posting);
-    return try @This().scoreLeafMemberIds(self, txn, leaf_posting.id, leaf_posting.usesNonQuantizedPayload(), leaf_posting.hasFreshStoredPayload(), member_ids, null, null, null, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, results, scratch, profile, true, now_fn_u64, elapsed_fn_u64);
+    return try @This().scoreLeafMemberIds(self, txn, leaf_posting.id, leaf_posting.usesNonQuantizedPayload(), leaf_posting.hasFreshStoredPayload(), member_ids, null, null, null, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, null, results, scratch, profile, true, now_fn_u64, elapsed_fn_u64);
 }
 
 fn noteLeafScanBytes(
@@ -4074,8 +4074,11 @@ const ExRefine = struct {
         }
     };
 
-    /// Prepared on the first rescore: most leaves have no candidate near the
-    /// cutoff, and preparation is O(dims) per leaf.
+    // The ordinary scorer refines the entire leaf before admitting its
+    // first batch. Streaming that same leaf must observe the same cutoff.
+    leaf_cutoff: ?f32 = null,
+    /// Prepared on the first rescore. Most leaves have no candidate near
+    /// the cutoff, and preparation is O(dims) per leaf.
     est: ?quantizer_mod.ExEstimator = null,
     prepare_failed: bool = false,
     alloc: Allocator,
@@ -4105,7 +4108,7 @@ const ExRefine = struct {
     }
 
     fn apply(self: *ExRefine, results: *const search_results.ApproxSearchResults, index: usize, distance: *f32, bound: *f32) void {
-        if (!self.all and distance.* - self.margin * bound.* > results.admissionCutoff()) return;
+        if (!self.all and distance.* - self.margin * bound.* > (self.leaf_cutoff orelse results.admissionCutoff())) return;
         if (self.est == null) {
             // On failure keep the (valid, looser) 1-bit estimate and bound.
             if (self.prepare_failed) return;
@@ -4330,17 +4333,20 @@ fn scoreNativeLeafScan(
     if (scan.row_snapshot) |rows| {
         profile.native_row_scans += 1;
         profile.native_row_resident_hits += @intFromBool(scan.lease.ctx != null);
+        // Drain earlier subgroups before capturing the leaf cutoff, even
+        // when the manifest has already been reduced to one run.
+        if (scratch.global_subgroups.active) {
+            try search_types.checkCancelled(req);
+            try drainGlobalSubgroups(self, txn, scratch, req, approx_query, results, profile, false, now, elapsed);
+        }
         // Consolidation has already restored a contiguous scoring plane.
         // Reuse the ordinary native scorer, including its no-copy ID batches
         // and extended-code refinement. A sliced run omits deleted rows.
         // Multiple spans still share one prepared query and admission sink.
         if (rows.runs.len == 1) {
             const span = rows.runs[0].scan();
-            return scoreLeafMemberIds(self, txn, leaf_id, false, true, span.member_ids, &span.quantized, null, null, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, results, scratch, profile, use_search_cache, now, elapsed);
+            return scoreLeafMemberIds(self, txn, leaf_id, false, true, span.member_ids, &span.quantized, null, null, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, results.admissionCutoff(), results, scratch, profile, use_search_cache, now, elapsed);
         }
-        // Dirty/native row manifests have no subgroup permutation or duplicate
-        // float16 plane. Preserve the global planner's fallback/order contract.
-        if (scratch.global_subgroups.active) try drainGlobalSubgroups(self, txn, scratch, req, approx_query, results, profile, false, now, elapsed);
         if (!search_types.requiresExhaustiveCoverage(req) and filter_state.isTrivial() and req.key_predicate == null and req.filter_prefix.len == 0 and req.distance_over == null and req.distance_under == null) {
             const Sink = struct {
                 target: *search_results.ApproxSearchResults,
@@ -4351,6 +4357,9 @@ fn scoreNativeLeafScan(
                 refine: ?quantizer_mod.ExEstimator = null,
                 refine_alloc: Allocator = undefined,
                 refine_query: []const f32 = &.{},
+                // Run boundaries and eight-row flushes are physical details.
+                // Retain the cutoff from entry to the logical leaf.
+                leaf_cutoff: f32,
                 refine_enabled: bool = false,
                 refine_all: bool = false,
                 refine_margin: f32 = 2,
@@ -4360,14 +4369,14 @@ fn scoreNativeLeafScan(
                 pub fn writeRow(out: *@This(), set: *const proto.RaBitQuantizedVectorSet, row: usize, id: u64, distance: f32, bound: f32) void {
                     var d = distance;
                     var b = bound;
-                    if (out.refine_enabled and out.refine == null and set.hasEx() and (out.refine_all or d - out.refine_margin * b <= out.target.admissionCutoff())) {
+                    if (out.refine_enabled and out.refine == null and set.hasEx() and (out.refine_all or d - out.refine_margin * b <= out.leaf_cutoff)) {
                         out.refine = quantizer_mod.ExEstimator.init(out.refine_alloc, set, out.refine_query) catch blk: {
                             out.refine_enabled = false;
                             break :blk null;
                         };
                     }
                     if (out.refine) |*est| {
-                        if (set.hasEx() and set.ex_bits == est.codec.bits and (out.refine_all or d - out.refine_margin * b <= out.target.admissionCutoff())) {
+                        if (set.hasEx() and set.ex_bits == est.codec.bits and (out.refine_all or d - out.refine_margin * b <= out.leaf_cutoff)) {
                             const e = est.estimate(set, row);
                             d = e.distance;
                             b = e.bound;
@@ -4389,7 +4398,7 @@ fn scoreNativeLeafScan(
                 }
             };
             const start = now();
-            var sink = Sink{ .target = results, .refine_all = self.config.quantization_refine == .all, .refine_margin = self.config.quantization_refine_margin };
+            var sink = Sink{ .target = results, .leaf_cutoff = results.admissionCutoff(), .refine_all = self.config.quantization_refine == .all, .refine_margin = self.config.quantization_refine_margin };
             var ex_stack: ExRefine.Stack = .{};
             const ex_alloc = ex_stack.get(self.alloc, self.config.dims);
             if (self.config.quantization_bits > 1) {
@@ -4411,15 +4420,17 @@ fn scoreNativeLeafScan(
             return;
         }
         // Filtered/exact-range requests reuse the existing semantics on each
-        // borrowed span; no aggregate decode or changed authoritative scoring.
+        // borrowed span. Advance heap admission normally, but never let an
+        // earlier span change the later spans' refinement policy.
+        const entry_cutoff = results.admissionCutoff();
         for (rows.runs) |run| {
             try search_types.checkCancelled(req);
             const span = run.scan();
-            try scoreLeafMemberIds(self, txn, leaf_id, false, true, span.member_ids, &span.quantized, null, null, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, results, scratch, profile, use_search_cache, now, elapsed);
+            try scoreLeafMemberIds(self, txn, leaf_id, false, true, span.member_ids, &span.quantized, null, null, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, entry_cutoff, results, scratch, profile, use_search_cache, now, elapsed);
         }
         return;
     }
-    return scoreLeafMemberIds(self, txn, leaf_id, false, true, scan.member_ids, &scan.quantized, scan.projections, scan.subgroup_plan, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, results, scratch, profile, use_search_cache, now, elapsed);
+    return scoreLeafMemberIds(self, txn, leaf_id, false, true, scan.member_ids, &scan.quantized, scan.projections, scan.subgroup_plan, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, null, results, scratch, profile, use_search_cache, now, elapsed);
 }
 
 const FilteredRaBitOutput = struct {
@@ -4485,6 +4496,52 @@ fn scoreFilteredRaBitRows(
         error.Canceled => error.Cancelled,
         else => err,
     };
+}
+
+fn streamedLeafSink(results: *search_results.ApproxSearchResults, ids: []const u64, refine: ?*ExRefine) NoCopyCandidateScoreSink {
+    if (refine) |r| r.leaf_cutoff = results.admissionCutoff();
+    return .{ .results = results, .ids = ids, .refine = refine };
+}
+
+test "four bit streamed scoring keeps the leaf cutoff after an early heap flush" {
+    const alloc = std.testing.allocator;
+    const dims = 8;
+    const count = 17;
+    var quantizer = try quantizer_mod.RaBitQuantizer.init(alloc, dims, 42, .l2_squared);
+    defer quantizer.deinit();
+    quantizer.ex_bits = 4;
+    const centroid: [dims]f32 = @splat(0);
+    const query: [dims]f32 = @splat(0.25);
+    var vectors: [count * dims]f32 = undefined;
+    var ids: [count]u64 = undefined;
+    for (&ids, 0..) |*id, i| {
+        id.* = i + 1;
+        for (vectors[i * dims ..][0..dims], 0..) |*v, j| v.* = @as(f32, @floatFromInt(i + j + 1)) / 64;
+    }
+    var set = try quantizer.quantize(&centroid, &vectors, count);
+    defer set.deinit(alloc);
+    var control = try search_results.ApproxSearchResults.initCapacity(alloc, 2, 8, 8);
+    defer control.deinit();
+    var streamed = try search_results.ApproxSearchResults.initCapacity(alloc, 2, 8, 8);
+    defer streamed.deinit();
+    var baseline = ExRefine{ .alloc = alloc, .query = &query, .set = &set, .all = false };
+    defer baseline.deinit();
+    var refined = ExRefine{ .alloc = alloc, .query = &query, .set = &set, .all = false };
+    defer refined.deinit();
+    var sink = streamedLeafSink(&streamed, &ids, &refined);
+    var distances: [count]f32 = @splat(100);
+    var bounds: [count]f32 = @splat(0);
+    for (0..count) |i| {
+        if (i == 8) try std.testing.expect(streamed.admissionCutoff() < distances[i]);
+        sink.write(i, distances[i], bounds[i]);
+        baseline.apply(&control, i, &distances[i], &bounds[i]);
+    }
+    sink.flush();
+    control.addApproxResults(&ids, &distances, &bounds);
+    try std.testing.expectEqual(@as(u64, count), refined.refined);
+    control.sort();
+    streamed.sort();
+    try std.testing.expectEqualDeep(control.items.items, streamed.items.items);
 }
 
 test "filtered RaBitQ scoring skips fragmented rows past the range limit" {
@@ -4567,6 +4624,8 @@ fn scoreLeafMemberIds(
     exact_query_measure: f32,
     req: search_types.SearchRequest,
     filter_state: *const search_types.RequestFilterState,
+    // Present only for borrowed row runs (including a consolidated single run).
+    row_leaf_cutoff: ?f32,
     results: *search_results.ApproxSearchResults,
     scratch: anytype,
     profile: *search_types.SearchProfile,
@@ -4586,7 +4645,7 @@ fn scoreLeafMemberIds(
         while (begin < member_ids.len) {
             try search_types.checkCancelled(req);
             const end = @min(member_ids.len, begin + exact_wave_size);
-            try scoreLeafMemberIds(self, txn, leaf_id, leaf_uses_nonquantized_payload, leaf_has_fresh_stored_payload, member_ids[begin..end], null, if (plane) |value| value.slice(begin, end) else null, null, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, results, scratch, profile, use_search_cache, now_fn_u64, elapsed_fn_u64);
+            try scoreLeafMemberIds(self, txn, leaf_id, leaf_uses_nonquantized_payload, leaf_has_fresh_stored_payload, member_ids[begin..end], null, if (plane) |value| value.slice(begin, end) else null, null, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, null, results, scratch, profile, use_search_cache, now_fn_u64, elapsed_fn_u64);
             begin = end;
         }
         return;
@@ -4627,11 +4686,12 @@ fn scoreLeafMemberIds(
     // approximate heap. Filter first, then reuse the batched authoritative
     // scoring path below. Scratch remains bounded by one posting and top-k.
     const approximate_scoring = coverage_policy != .complete_snapshot;
-    const direct_no_copy = approximate_scoring and fuse_no_copy and native_projections == null and
+    const borrow_ids = approximate_scoring and (fuse_no_copy or row_leaf_cutoff != null) and native_projections == null and
         !filters_active and req.distance_over == null and req.distance_under == null and
         self.config.use_quantization and leaf_has_fresh_stored_payload and native_quantized != null and
         std.meta.activeTag(native_quantized.?.*) == .rabit;
-    const direct_native_scoring = direct_no_copy or if (native_projections) |plane|
+    const direct_no_copy = borrow_ids and fuse_no_copy;
+    const direct_native_scoring = borrow_ids or if (native_projections) |plane|
         approximate_scoring and !filters_active and req.distance_over == null and req.distance_under == null and
             self.config.use_quantization and leaf_has_fresh_stored_payload and native_quantized != null and
             std.meta.activeTag(native_quantized.?.*) == .rabit and
@@ -4640,6 +4700,11 @@ fn scoreLeafMemberIds(
         false;
     if (!direct_native_scoring) {
         try scratch.ensureVectorFetchCapacity(self.alloc, member_ids.len);
+    } else if (borrow_ids and !direct_no_copy) {
+        // The row lease pins IDs in scoring order. Keep the array kernel
+        // and its whole-leaf refinement pass, but grow only the two score
+        // columns. Neither a position map nor an exact decode is needed.
+        try scratch.ensureScoreCapacity(self.alloc, member_ids.len);
     }
     // Native unfiltered scoring consumes the leased IDs and identity row
     // order directly. Do not write two scratch arrays for every routed vector
@@ -4746,7 +4811,7 @@ fn scoreLeafMemberIds(
             profile.ex_refined_vectors += r.refined;
             r.deinit();
         };
-        var sink = NoCopyCandidateScoreSink{ .results = results, .ids = member_ids, .refine = if (refine) |*r| r else null };
+        var sink = streamedLeafSink(results, member_ids, if (refine) |*r| r else null);
         try self.quantizer.estimateDistancesTo(
             &native_quantized.?.rabit,
             approx_query,
@@ -4917,6 +4982,7 @@ fn scoreLeafMemberIds(
                     // The heap does not change during this pass, so the cutoff
                     // is conservative: it can only refine more, never less.
                     var refine = refine_init;
+                    refine.leaf_cutoff = row_leaf_cutoff;
                     defer refine.deinit();
                     if (direct_native_scoring) {
                         for (0..count) |i| refine.apply(results, i, &distances[i], &error_bounds[i]);
