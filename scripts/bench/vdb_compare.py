@@ -1071,6 +1071,8 @@ def worker_windows(root, device, samples, *, terminal=None):
             "serving_ms": summary([s["ms"] for s in items if "ms" in s]),
         }
 
+    cuts = []
+    run_start = 0
     for a, b in itertools.pairwise(records):
         left, right = (r["system"].get("monotonic_ns") for r in (a, b))
         check(
@@ -1106,6 +1108,9 @@ def worker_windows(root, device, samples, *, terminal=None):
         # Requests are grouped by scheduled arrival, including missed slots.
         # Never assign an arrival during a clock observation to either side.
         cut, cut_start, cut_stop = frontier_interval(a, b)
+        if cuts and cuts[-1][0] != cut:
+            run_start = len(cuts)
+        cuts.append((cut, cut_start, cut_stop, run_start))
         while pos < len(ordered) and ordered[pos]["i"] * 0.5 < finish:
             item = ordered[pos]
             at = item["i"] * 0.5
@@ -1124,6 +1129,7 @@ def worker_windows(root, device, samples, *, terminal=None):
     guest = [r["system"]["monotonic_ns"] for r in records]
     starts_ns = [span[0] for span in merged]
     durations = {"building": [], "outside": [], "transition": [], "unbracketed": []}
+    request_cuts = {state: {} for state in durations}
     for item in ordered:
         if "ms" not in item:
             continue
@@ -1148,12 +1154,29 @@ def worker_windows(root, device, samples, *, terminal=None):
                 state = "outside"
             else:
                 state = "transition"
-        durations[state].append(item["ms"] - dispatch)
+        # A request may span multiple progress observations. Every intervening
+        # pair must attest the same state. Checking endpoints alone can hide
+        # a publish-and-drain cycle while a slow request is in flight.
+        label = "unbracketed"
+        if state != "unbracketed" and (
+            cuts[first][1] <= due + dispatch / 1000
+            and due + item["ms"] / 1000 <= cuts[last - 1][2]
+        ):
+            label = cuts[first][0]
+            if cuts[last - 1][3] > first:
+                label = "transition"
+        latency = item["ms"] - dispatch
+        request_cuts[state].setdefault(label, []).append(latency)
+        durations[state].append(latency)
     for state, values in durations.items():
         if state in groups or values:
             group(state)["request_interval"] = {
                 "completed": len(values),
                 "request_ms": summary(values),
+                "frontier": {
+                    label: {"completed": len(times), "request_ms": summary(times)}
+                    for label, times in request_cuts[state].items()
+                },
             }
     if "building" in groups:
         # Include only attempts fully observed in the measurement period.

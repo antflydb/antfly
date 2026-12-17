@@ -2854,6 +2854,13 @@ start, completion and publication with the same generation, sequence,
 kind and attempt. Two adjacent workers cannot jointly satisfy this gate.
 A full rewrite without a repack count remains general worker evidence.
 
+Within each worker group, `request_interval.frontier` reports dispatch-to-
+completion latency by observed replacement state. Both the guest clock and
+dense observations must bracket the entire request. If successive observation
+pairs change classification during the request, it counts as a transition.
+These are searches on the active table under replacement load. Use the
+Zig fixture to measure searches of the fragmented index itself.
+
 `building.published_repack` reports request latency excluding dispatch
 delay and device counters from complete observation intervals inside
 individual repacking workers. Device traffic includes other activity.
