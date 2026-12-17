@@ -201,7 +201,8 @@ pub const Client = struct {
             defer parsed.deinit();
             const aligned = parsed.value.ranked_revision orelse return false;
             if (aligned.read_revision != self.proof.target_revision or aligned.target_revision != self.proof.target_revision or
-                aligned.identity_generation != (self.proof.target_identity_generation orelse self.proof.identity_generation) or
+                aligned.identity_generation != (try self.proof.fencedIdentity()) or
+                (aligned.target_identity_generation orelse aligned.identity_generation) != aligned.identity_generation or
                 aligned.schema_version != self.proof.schema_version or !std.meta.eql(aligned.publication, self.proof.publication) or
                 !std.meta.eql(aligned.range_digest, self.proof.range_digest orelse return error.CatalogGenerationChanged)) return error.CatalogGenerationChanged;
             self.proof.read_revision = aligned.read_revision;
@@ -422,10 +423,7 @@ pub const Client = struct {
         var parsed = try std.json.parseFromSlice(rpc.Response, alloc, response.body, .{});
         defer parsed.deinit();
         const token = parsed.value.token orelse return error.InvalidRetainedReadResponse;
-        errdefer {
-            var cleanup: ?http.HttpResponse = self.call(.{ .operation = .close, .schema_version = self.schema_version, .token = token }) catch null;
-            if (cleanup) |*value| value.deinit(self.alloc);
-        }
+        errdefer self.releaseRemote(.{ .operation = .close, .schema_version = self.schema_version, .token = token });
         const snapshot = try alloc.create(Client);
         errdefer alloc.destroy(snapshot);
         const uri = try alloc.dupe(u8, self.uri);
@@ -550,10 +548,7 @@ pub const Client = struct {
 
     fn close(ptr: *anyopaque) void {
         const self: *Client = @ptrCast(@alignCast(ptr));
-        if (self.call(.{ .operation = .close, .schema_version = self.schema_version, .token = self.token })) |value| {
-            var response = value;
-            response.deinit(self.alloc);
-        } else |_| {}
+        self.releaseRemote(.{ .operation = .close, .schema_version = self.schema_version, .token = self.token });
         self.destroy();
     }
 
@@ -603,11 +598,21 @@ pub const Client = struct {
         return result;
     }
 
+    // A request that exhausted its arena must still be able to retire its
+    // owner handles. Only cleanup may draw on this separate transport budget.
+    fn releaseRemote(self: *Client, request: rpc.Request) void {
+        std.debug.assert(request.operation == .close or request.operation == .cancel);
+        var memory: @import("antfly_local_sources").sql_memory_budget = .{
+            .backing = if (@import("builtin").is_test) std.testing.allocator else @import("antfly_platform").allocator.processAllocator(std.heap.smp_allocator),
+            .limit = 1024 * 1024,
+        };
+        const a = memory.allocator();
+        var response = self.callAlloc(a, request) catch return;
+        response.deinit(a);
+    }
+
     fn cancelUnknown(self: *Client) void {
-        if (self.call(.{ .operation = .cancel, .schema_version = self.schema_version, .connection = self.connection })) |value| {
-            var response = value;
-            response.deinit(self.alloc);
-        } else |_| {}
+        self.releaseRemote(.{ .operation = .cancel, .schema_version = self.schema_version, .connection = self.connection });
     }
 };
 
@@ -730,7 +735,7 @@ fn consumerTests() type {
                     const probe: *@This() = @ptrCast(@alignCast(raw));
                     var parsed = try std.json.parseFromSlice(rpc.Request, a, request.body, .{});
                     defer parsed.deinit();
-                    if (parsed.value.operation == .cancel) {
+                    if (parsed.value.operation == .cancel or parsed.value.operation == .close) {
                         try std.testing.expect(request.cancellation == null);
                         probe.cleanups += 1;
                         return error.ConnectionResetByPeer;
@@ -758,6 +763,12 @@ fn consumerTests() type {
             try std.testing.expectError(error.Cancelled, Client.validate(client));
             try std.testing.expectEqual(@as(usize, 3), probe.interrupted);
             try std.testing.expectEqual(@as(usize, 1), probe.cleanups);
+            var exhausted = std.heap.FixedBufferAllocator.init(&.{});
+            var copy = client.*;
+            copy.alloc = exhausted.allocator();
+            copy.cancelUnknown();
+            copy.releaseRemote(.{ .operation = .close, .token = copy.token, .schema_version = copy.schema_version });
+            try std.testing.expectEqual(@as(usize, 3), probe.cleanups);
         }
 
         test "retained read client never replays an ambiguous page request" {

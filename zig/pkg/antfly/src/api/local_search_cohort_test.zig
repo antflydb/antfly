@@ -132,6 +132,7 @@ const WirePeer = struct {
     publish_before_score: bool = false,
     revoke_at_delivery: bool = false,
     reject_pin: bool = false,
+    lose_pin_reply: bool = false,
     db: *db_mod.DB,
     lifetime: *registry.Registry,
     held: ?db_mod.DB.StatementReadFence = null,
@@ -200,6 +201,10 @@ const WirePeer = struct {
         }
         const bytes = try rpc.execute(a, .{ .registry = self.lifetime, .source = .{ .route_fence = route, .remote_statement_fences_safe = true, .ptr = self, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .try_statement_read_fence_group_local_routed = capture } } }, scope, "docs", packet.value);
         errdefer a.free(bytes);
+        if (self.lose_pin_reply and packet.value.operation == .ranked_pin) {
+            self.lose_pin_reply = false;
+            return error.ConnectionResetByPeer;
+        }
         const headers = try a.alloc(http.Header, 1);
         errdefer a.free(headers);
         const name = try a.dupe(u8, metadata.catalog_route_fence_ack_header);
@@ -360,6 +365,14 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
         try std.testing.expect(local.held == null and peer.held == null);
     }
     local.reject_pin = false;
+    // The owner accepted the pin, but the coordinator never received its
+    // evidence. Every resource must still be closed, in either route order.
+    for ([_]bool{ true, false }) |remote_first| {
+        peer.lose_pin_reply = true;
+        try std.testing.expectError(error.ConnectionResetByPeer, Owner.acquire(&coordinator, alloc, shard, remote_first));
+        try std.testing.expect(!peer.lose_pin_reply and local.held == null and peer.held == null);
+        for (registry.slots) |slot| try std.testing.expect(slot.entry == null);
+    }
     const Deny = struct {
         fn rank(_: *const anyopaque, ordinal: u32) u64 {
             return ordinal;
