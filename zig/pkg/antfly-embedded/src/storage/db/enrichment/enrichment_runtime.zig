@@ -22130,10 +22130,12 @@ fn processDocumentExtractionAsset(
         documentExtractionStateHasChunkUnitFingerprints(runtime.alloc, existing_state.?) and
         try @import("document_extraction_completion.zig").canResumePdf(collection_alloc, existing_manifest.?, source_fingerprint);
     if (resume_pdf) previous_state = try loadRuntimeDocumentExtractionPreviousState(runtime, request.doc_key, artifact_name, existing_state.?);
-    if (protect_ocr and (!resume_pdf or previous_state.recovered_from_store_scan or published.retained_ocr == null or previous_state.unit_descriptors.len == 0))
+    if (protect_ocr and !resume_pdf) return error.OcrResumeRequiresFullReprocess;
+    if (resume_pdf and (previous_state.recovered_from_store_scan or published.retained_ocr == null or previous_state.unit_descriptors.len == 0))
         return error.OcrResumeRequiresFullReprocess;
     var collect_ctx = RuntimeDocumentExtractionCollectContext{
         .expected_resumed = if (protect_ocr) published.retained_ocr.? else 0,
+        .expected_failed_pages = if (resume_pdf) published.failed_ocr else 0,
         .resume_units = if (previous_state.recovered_from_store_scan) &.{} else previous_state.unit_descriptors,
         .runtime = runtime,
         .alloc = collection_alloc,
@@ -22212,7 +22214,7 @@ fn processDocumentExtractionAsset(
             }) catch unreachable
         else
             "document extraction failed";
-        if (protect_ocr) return err;
+        if (protect_ocr or err == error.OcrResumeRequiresFullReprocess) return err;
         try writeDocumentExtractionFailureManifest(
             runtime,
             request.doc_key,
@@ -22450,7 +22452,7 @@ fn processDocumentExtractionAsset(
         else
             raw_err;
         if (try scope.shouldYield(runtime, err)) return err;
-        if (protect_ocr) return err;
+        if (protect_ocr or err == error.OcrResumeRequiresFullReprocess) return err;
         try writeDocumentExtractionFailureManifest(
             runtime,
             request.doc_key,
@@ -24660,7 +24662,7 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
             if (outcome != .recovered) {
                 const warning = unit.extraction_warning.?;
                 const annotated = try std.fmt.allocPrint(alloc, "{s}; region_recovery={s}; region_calls={d}", .{ warning, switch (outcome) {
-                    .failed => |cause| @errorName(cause),
+                    .failed => |cause| if (cause == error.ReadOutputTruncated) "output_limit" else @errorName(cause),
                     else => @tagName(outcome),
                 }, calls });
                 alloc.free(warning);
@@ -29010,6 +29012,8 @@ test "OCR resume retains successful blank and embedded pages but rejects inconsi
 
 const RuntimeDocumentExtractionCollectContext = struct {
     expected_resumed: u64 = 0,
+    expected_failed_pages: u64 = 0,
+    reconciled_failed_pages: u64 = 0,
     resumed: u64 = 0,
     resume_units: []const DocumentExtractionUnitDescriptor = &.{},
     runtime: *EnrichmentRuntime,
@@ -29091,9 +29095,10 @@ const RuntimeDocumentExtractionCollectContext = struct {
     fn onUnit(ptr: *anyopaque, unit: *document_extraction_mod.Unit) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         const generated_kind = runtimeGeneratedTextKind(self.config, self.info.route_type, unit.*);
-        // A new native layout classifier can omit OCR for a previously
-        // transcribed page. Check the published page before accepting that change.
-        if (self.resume_units.len != 0 and (generated_kind == .ocr or (self.expected_resumed != 0 and unit.extraction_status == null)) and
+        // Reconcile against the previous page inventory even if the native
+        // classifier no longer selects any pages. New classification alone
+        // cannot establish that a failed read succeeded.
+        if (self.resume_units.len != 0 and (generated_kind == .ocr or unit.extraction_status == null) and
             try self.resumePage(unit)) return;
         return self.acceptUnit(unit, generated_kind);
     }
@@ -29117,16 +29122,65 @@ const RuntimeDocumentExtractionCollectContext = struct {
         };
         defer saved.deinit();
         if (saved.unit.page_number != number) return self.unverifiedPage();
-        if (!saved.unit.ocr_attempted or std.mem.eql(u8, saved.unit.extraction_status orelse "", "failed_ocr")) return false;
+        if (std.mem.eql(u8, saved.unit.extraction_status orelse "", "failed_ocr")) {
+            if (!saved.unit.ocr_attempted or !self.config.ocr_enabled) return error.OcrResumeRequiresFullReprocess;
+            self.reconciled_failed_pages += 1;
+            var pending = pendingRetryPage(unit.*) orelse return false;
+            try self.acceptUnit(&pending, .ocr);
+            return true;
+        }
+        if (!saved.unit.ocr_attempted) return false;
         if (!try resumableOcrPage(a, saved.unit)) return self.unverifiedPage();
         self.resumed += 1;
         try self.acceptUnit(&saved.unit, null);
         return true;
     }
 
+    // Borrow the new extraction's native text and geometry. acceptUnit clones
+    // generated pages before buffering and never owns this temporary view.
+    fn pendingRetryPage(unit: document_extraction_mod.Unit) ?document_extraction_mod.Unit {
+        // Respect an already scheduled read. On a freshly parsed PDF, native
+        // tables come only from nativeEmptyGridTables, whose empty-cell proof
+        // resolves the page without sending an empty grid to the reader.
+        if (unit.extraction_status != null or unit.tables_json != null) return null;
+        var pending = unit;
+        pending.method = @constCast("pdf_ocr_pending");
+        pending.extraction_status = @constCast("pending_ocr");
+        pending.ocr_trigger_reasons = @constCast("retry_failed_ocr");
+        return pending;
+    }
+
+    test "OCR resume retries previously failed pages even after native reclassification" {
+        const native: document_extraction_mod.Unit = .{
+            .unit_id = @constCast("page:000016"),
+            .unit_type = @constCast("page"),
+            .page_number = 16,
+            .method = @constCast("pdf_text"),
+            .text = @constCast("retained native text"),
+        };
+        const pending = pendingRetryPage(native).?;
+        try std.testing.expect(pendingRetryPage(pending) == null);
+        var grid = native;
+        grid.tables_json = @constCast("[{}]");
+        try std.testing.expect(pendingRetryPage(grid) == null);
+        try std.testing.expect(native.extraction_status == null);
+        try std.testing.expectEqualStrings(native.text, pending.text);
+        try std.testing.expectEqual(native.page_number, pending.page_number);
+        try std.testing.expectEqualStrings("pending_ocr", pending.extraction_status.?);
+        var ctx: @This() = undefined;
+        ctx.expected_resumed = 0;
+        ctx.resumed = 0;
+        ctx.expected_failed_pages = 3;
+        ctx.reconciled_failed_pages = 0;
+        try std.testing.expectError(error.OcrResumeRequiresFullReprocess, ctx.unverifiedPage());
+        try std.testing.expectError(error.OcrResumeRequiresFullReprocess, onEnd(&ctx));
+    }
+
     test "OCR resume refuses implicit full retries and missing retained pages" {
         var ctx: @This() = undefined;
         ctx.expected_resumed = 0;
+        ctx.expected_failed_pages = 0;
+        ctx.reconciled_failed_pages = 0;
         try std.testing.expect(!try ctx.unverifiedPage());
         ctx.expected_resumed = 2;
         ctx.resumed = 1;
@@ -29135,7 +29189,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
     }
 
     fn unverifiedPage(self: *const @This()) !bool {
-        if (self.expected_resumed != 0) return error.OcrResumeRequiresFullReprocess;
+        if (self.expected_resumed != 0 or self.expected_failed_pages != 0) return error.OcrResumeRequiresFullReprocess;
         return false;
     }
 
@@ -29206,7 +29260,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
 
     fn onEnd(ptr: *anyopaque) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        if (self.expected_resumed != 0 and self.resumed != self.expected_resumed)
+        if (self.resumed != self.expected_resumed or self.reconciled_failed_pages != self.expected_failed_pages)
             return error.OcrResumeRequiresFullReprocess;
         try self.flushPendingGeneratedText();
         // The coordinator borrows the prepared document's immutable metadata.

@@ -502,6 +502,89 @@ def _region_window_pdf(pages, inline_image=False, *, labeled_plate=False):
     return _pdf_from_objects(objects + images)
 
 
+def test_managed_pdf_repair_only_reads_failed_page(stateful_api, pdf_ocr_e2e_server):
+    server = pdf_ocr_e2e_server
+    server.recovery_crop_text = "unused"
+    server.truncating_widths = {202}
+    table = f"pdf_managed_repair_{time.time_ns()}"
+    artifact = _document_units_asset_enrichment()
+    artifact["producer_json"]["config"]["ocr"] = {
+        "mode": "always",
+        "render": {"dpi": 72},
+        "reader": {
+            "provider": "antfly",
+            "model": "antflydb/Florence-2-base@" + "a" * 40,
+            "api_url": server.reader_api_url,
+        },
+    }
+    artifact["producer_json"] = json.dumps(artifact["producer_json"])
+    artifact["name"] = DOCUMENT_UNITS_ARTIFACT
+    index = {
+        "type": "full_text",
+        "field": "text",
+        "sources": [{"artifact": DOCUMENT_UNITS_ARTIFACT}],
+    }
+    stateful_api.create_table(
+        table,
+        indexes={
+            "primary_text": {**index, "enrichments": [artifact]},
+            "other_text": index,
+        },
+    )
+    data = base64.b64encode(_region_window_pdf(3)).decode()
+    stateful_api.batch_write(
+        table,
+        inserts={
+            "pdf": {
+                "filename": "test.pdf",
+                "mime_type": "application/pdf",
+                "url": "data:application/pdf;base64," + data,
+                "version": "1",
+            }
+        },
+        sync_level="write",
+    )
+    path = _document_artifact_path(table, "pdf", DOCUMENT_UNITS_ARTIFACT)
+    repair = f"/tables/{table}/repair"
+
+    def debt():
+        result = stateful_api.post(f"{repair}/issues", {"target": "artifact"})
+        return {issue["index_name"] for issue in result["issues"]}
+
+    assert wait_until(
+        lambda: debt() == {"primary_text", "other_text"}, timeout_s=60, interval_s=0.25
+    )
+    before = stateful_api.get(path)
+    assert before["ocr_failed_page_numbers"] == [2]
+    initial = server.stats()["png_requests"]
+    assert initial == 3
+    server.truncating_widths = {999}
+    job = stateful_api.post(
+        f"{repair}/jobs",
+        {
+            "target": "artifact",
+            "kind": "asset",
+            "index": "primary_text",
+            "limit": 1,
+            "advance": False,
+        },
+    )
+    advance = f"{repair}/jobs/{job['job_id']}/advance"
+    assert wait_until(
+        lambda: stateful_api.post(advance, {})["phase"] == "succeeded",
+        timeout_s=60,
+        interval_s=0.25,
+    )
+    assert wait_until(lambda: not debt(), timeout_s=60, interval_s=0.25)
+    after = stateful_api.get(path)
+    assert after["generation"] == before["generation"] + 1
+    assert after["reprocess"]["status"] == "published"
+    assert after["reprocess"]["accepted_sequence"] > 0
+    assert after["ocr_failed_page_numbers"] == []
+    assert after["ocr_attempted_count"] == 3
+    assert server.stats()["png_requests"] == initial + 1
+
+
 @pytest.mark.parametrize(
     ("pages", "limit", "crop_text", "failed", "inline_image"),
     [

@@ -311,7 +311,15 @@ insufficient evidence. A fingerprint change prevents page reuse even with the
 same source URL. A page disappearing from the failure list does not prove its
 text is accurate. Inspect changed pages before expanding a retry.
 
-Inspect the document artifact with `?detail=raw`. While a retry is pending,
+For incomplete-only PDF repairs, compare page numbers as well as totals.
+A fresh native parse can prove that a ruled grid has empty cells and preserve
+the surrounding text without a reader call. Check the page's native table
+and text against the source before accepting a lower attempt count. A change
+in text quality classification alone cannot clear a previous OCR failure.
+
+Inspect the document artifact with `?detail=raw`. Older failure messages
+without `region_recovery` leave the crop outcome unknown. Only an explicit
+`region_calls=0` confirms that recovery made no calls. While a retry is pending,
 the previous generation may still report `merge_status: converged`. When
 `reprocess` is present, Grepstein qualification requires `status: published`
 and a generation at least as high as `requested_generation`. It then checks

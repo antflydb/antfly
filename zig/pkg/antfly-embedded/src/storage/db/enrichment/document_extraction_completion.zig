@@ -163,6 +163,7 @@ pub const Snapshot = struct {
     // Distinguish all-failed PDFs (safe to regenerate) from partial results.
     // An older manifest without counts must not authorize discarding text.
     retained_ocr: ?u64 = 0,
+    failed_ocr: u64 = 0,
     pdf_sha256: ?[64]u8 = null,
     reprocess_sequence: u64 = 0,
     generation: u64 = 0,
@@ -192,7 +193,7 @@ pub fn snapshot(alloc: std.mem.Allocator, manifest: []const u8) !Snapshot {
         for (hex) |byte| if (!std.ascii.isHex(byte)) return error.InvalidDocumentExtractionManifest;
         break :blk hex[0..64].*;
     } else null;
-    return .{ .generation = h.generation, .state = h.state(), .reprocess_sequence = h.reprocess_sequence, .retained_ocr = retained, .pdf_sha256 = digest };
+    return .{ .generation = h.generation, .state = h.state(), .reprocess_sequence = h.reprocess_sequence, .retained_ocr = retained, .failed_ocr = if (converged_pdf) h.ocr_failed_count else 0, .pdf_sha256 = digest };
 }
 
 pub fn isComplete(alloc: std.mem.Allocator, manifest: []const u8) !bool {
