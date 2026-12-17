@@ -10606,6 +10606,8 @@ pub const QueryResult = struct {
     remote_snapshot: ?[]const u8 = null,
     consistency: ?SearchReadObservation = null,
     freshness: ?SearchReadFreshness = null,
+    /// Opaque lower bound for subsequent reads on this table. Does not pin storage. A change in revision domain can invalidate the token.
+    revision_token: ?[]const u8 = null,
     /// Published observations for a coordinated read across independent shard revision spaces. Replaces top-level consistency and freshness. Revisions are comparable only within the same shard. A scalar minimum_revision cannot describe this frontier.
     shard_reads: ?[]const SearchShardRead = null,
     /// True when an ordered query read live state because this deployment's storage (Lite) cannot retain a snapshot. No remote_snapshot is returned, so the page cannot be continued with search_after or search_before.
@@ -10637,6 +10639,7 @@ pub const QueryResult = struct {
         .{ "remote_snapshot", "remote_snapshot", true },
         .{ "consistency", "consistency", true },
         .{ "freshness", "freshness", true },
+        .{ "revision_token", "revision_token", true },
         .{ "shard_reads", "shard_reads", true },
         .{ "live_read", "live_read", true },
         .{ "evaluation", "evaluation", true },
@@ -10683,6 +10686,10 @@ pub const QueryResult = struct {
         }
         if (self.freshness) |value| {
             try jw.objectField("freshness");
+            try jw.write(value);
+        }
+        if (self.revision_token) |value| {
+            try jw.objectField("revision_token");
             try jw.write(value);
         }
         if (self.shard_reads) |value| {
@@ -10748,6 +10755,8 @@ pub const QueryResultBase = struct {
     remote_snapshot: ?[]const u8 = null,
     consistency: ?SearchReadObservation = null,
     freshness: ?SearchReadFreshness = null,
+    /// Opaque lower bound for subsequent reads on this table. Does not pin storage. A change in revision domain can invalidate the token.
+    revision_token: ?[]const u8 = null,
     /// Published observations for a coordinated read across independent shard revision spaces. Replaces top-level consistency and freshness. Revisions are comparable only within the same shard. A scalar minimum_revision cannot describe this frontier.
     shard_reads: ?[]const SearchShardRead = null,
     /// True when an ordered query read live state because this deployment's storage (Lite) cannot retain a snapshot. No remote_snapshot is returned, so the page cannot be continued with search_after or search_before.
@@ -10778,6 +10787,7 @@ pub const QueryResultBase = struct {
         .{ "remote_snapshot", "remote_snapshot", true },
         .{ "consistency", "consistency", true },
         .{ "freshness", "freshness", true },
+        .{ "revision_token", "revision_token", true },
         .{ "shard_reads", "shard_reads", true },
         .{ "live_read", "live_read", true },
         .{ "evaluation", "evaluation", true },
@@ -10823,6 +10833,10 @@ pub const QueryResultBase = struct {
         }
         if (self.freshness) |value| {
             try jw.objectField("freshness");
+            try jw.write(value);
+        }
+        if (self.revision_token) |value| {
+            try jw.objectField("revision_token");
             try jw.write(value);
         }
         if (self.shard_reads) |value| {
@@ -16710,11 +16724,14 @@ pub const SearchReadRequirement = struct {
     mode: []const u8,
     /// Minimum visible revision for at_least. Use remote_snapshot for snapshot mode.
     minimum_revision: ?u64 = null,
+    /// Opaque revision_token returned by a query on this table. Use with at_least instead of a numeric minimum_revision. Does not retain a snapshot or convey permissions.
+    minimum_revision_token: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "mode", "mode", false },
         .{ "minimum_revision", "minimum_revision", true },
+        .{ "minimum_revision_token", "minimum_revision_token", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -16731,6 +16748,10 @@ pub const SearchReadRequirement = struct {
         try jw.write(self.mode);
         if (self.minimum_revision) |value| {
             try jw.objectField("minimum_revision");
+            try jw.write(value);
+        }
+        if (self.minimum_revision_token) |value| {
+            try jw.objectField("minimum_revision_token");
             try jw.write(value);
         }
         try jw.endObject();

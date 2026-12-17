@@ -686,6 +686,7 @@ pub const QueryResponseMeta = struct {
     remote_snapshot: ?[]const u8 = null,
     /// Borrowed concrete execution sources; encoding copies and deduplicates.
     resolved_indexes: ?[]const []const u8 = null,
+    revision_table_id: u64 = 0,
     shard_reads: []const ShardRead = &.{},
     shard_count: u32 = 1,
     merged: bool = false,
@@ -2602,6 +2603,7 @@ fn applyDecisionGraphInputProjection(alloc: std.mem.Allocator, req: *db_mod.type
 }
 
 fn applyCommonSearchRequestOptions(
+    revision_table: ?[]const u8,
     alloc: std.mem.Allocator,
     request: anytype,
     req: *db_mod.types.SearchRequest,
@@ -2655,10 +2657,16 @@ fn applyCommonSearchRequestOptions(
     if (request.count) |count| req.count_only = count;
     if (request.consistency) |requirement| {
         const mode = std.meta.stringToEnum(db_mod.types.ReadMode, requirement.mode) orelse return error.InvalidQueryRequest;
-        if ((mode == .at_least) != (requirement.minimum_revision != null) or
+        const has_token = requirement.minimum_revision_token != null;
+        if ((has_token and requirement.minimum_revision != null) or
+            (mode == .at_least) != (has_token or requirement.minimum_revision != null) or
             (mode == .snapshot) != (request.remote_snapshot != null)) return error.InvalidQueryRequest;
         req.read_mode = mode;
         req.minimum_revision = requirement.minimum_revision;
+        if (requirement.minimum_revision_token) |token| {
+            try Revision.decode(alloc, revision_table, token, req);
+            req.minimum_revision_token = try alloc.dupe(u8, token);
+        }
     }
     if (request.remote_snapshot) |snapshot| {
         const retained_lake = (std.mem.startsWith(u8, snapshot, "lake2:") or std.mem.startsWith(u8, snapshot, "native2:")) and snapshot.len > 64 and (snapshot.len <= 512 or @import("../serverless/manifest/artifact_ref.zig").retainedGenerationToken(snapshot));
@@ -3351,7 +3359,7 @@ fn parseQueryRequestWithDeadlineCore(
         plan.deinit();
         alloc.destroy(plan);
     };
-    try applyCommonSearchRequestOptions(alloc, request, &req, &projection_owner);
+    try applyCommonSearchRequestOptions(table_name, alloc, request, &req, &projection_owner);
     req.field_projection_transport = worker_projection_fields != null;
     if (request.execution) |execution| if (execution.value_verification) |policy| {
         req.value_search_execution = .{
@@ -3609,7 +3617,7 @@ test "api query contract published consistency reports independent shard revisio
         .{ .group_id = 19, .read_revision = 103, .target_revision = 105 },
         .{ .group_id = 23, .read_revision = 8, .target_revision = 8 },
     });
-    var meta: QueryResponseMeta = .{ .shard_count = 2, .shard_reads = reads };
+    var meta: QueryResponseMeta = .{ .revision_table_id = 71, .shard_count = 2, .shard_reads = reads };
     defer meta.deinit(a);
     var result: db_mod.types.SearchResult = .{ .alloc = a, .hits = &.{}, .total_hits = 0, .read_projection = try a.dupe(u8, "{\"type\":\"full_text\",\"field\":\"body\"}") };
     defer result.deinit();
@@ -3635,6 +3643,43 @@ test "api query contract published consistency reports independent shard revisio
         }
     }
     try std.testing.expectError(error.UnsupportedQueryRequest, encodeQueryResponses(a, "docs", .{ .read_mode = .at_least, .minimum_revision = 8 }, meta, result));
+    const token = (try Revision.encode(a, "docs", 71, null, reads)).?;
+    defer a.free(token);
+    const raw = try std.fmt.allocPrint(a, "{{\"consistency\":{{\"mode\":\"at_least\",\"minimum_revision_token\":\"{s}\"}},\"full_text_search\":{{\"match\":\"needle\",\"field\":\"body\"}}}}", .{token});
+    defer a.free(raw);
+    try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(a, null, "other", raw));
+    const scalar = (try Revision.encode(a, "docs", 0, 0, &.{})).?;
+    defer a.free(scalar);
+    var local: db_mod.types.SearchRequest = .{};
+    try Revision.decode(a, "docs", scalar, &local);
+    try std.testing.expectEqual(@as(?u64, 0), local.minimum_revision);
+    try std.testing.expectError(error.InvalidQueryRequest, Revision.decode(a, "docs", scalar[0 .. scalar.len - 1], &local));
+    var parsed = try parsePublicQueryRequest(a, null, "docs", raw);
+    defer parsed.deinit(a);
+    const wire = try @import("query_execution_contract.zig").encodeQueryRequest(a, parsed.req);
+    defer a.free(wire);
+    var decoded = try parseQueryRequest(a, null, "docs", wire);
+    defer decoded.deinit(a);
+    try std.testing.expectEqual(@as(u64, 19), decoded.req.minimum_shard_revisions[0].group_id);
+    try std.testing.expectEqual(@as(u64, 71), decoded.req.minimum_shard_revisions[0].table_id);
+    meta.revision_table_id = 72;
+    try std.testing.expectError(error.InvalidQueryRequest, encodeQueryResponses(a, "docs", decoded.req, meta, result));
+    meta.revision_table_id = 71;
+    var satisfied = try encodeQueryResponses(a, "docs", decoded.req, meta, result);
+    defer satisfied.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, satisfied.json, "\"at_least\"") != null);
+    reads[0].read_revision -= 1;
+    try std.testing.expectError(error.IndexRebuilding, encodeQueryResponses(a, "docs", decoded.req, meta, result));
+    reads[0].read_revision += 1;
+    try std.testing.expectError(error.UnsupportedQueryRequest, observedRead(a, decoded.req, result));
+    for ([_][]const u8{
+        \\{"consistency":{"mode":"at_least","minimum_revision_token":""}}
+        ,
+        \\{"consistency":{"mode":"at_least","minimum_revision":0,"minimum_revision_token":"rev1_bad"}}
+        ,
+        \\{"consistency":{"mode":"published","minimum_revision_token":"rev1_bad"}}
+        ,
+    }) |bad| try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(a, null, "docs", bad));
     result.read_revision = 8;
     result.target_revision = 8;
     try std.testing.expectError(error.InvalidQueryRequest, encodeQueryResponses(a, "docs", .{}, meta, result));
@@ -4124,7 +4169,7 @@ fn buildPreflightSearchRequestAlloc(
         plan.deinit();
         alloc.destroy(plan);
     };
-    try applyCommonSearchRequestOptions(alloc, request, &req, &projection_owner);
+    try applyCommonSearchRequestOptions(null, alloc, request, &req, &projection_owner);
 
     if (request.search_after != null and request.search_before != null) return unsupportedExactSort("*", "invalid_cursor_arity", "invalid_cursor_arity");
 
@@ -4976,10 +5021,85 @@ test "api query contract response timing includes coordinator planning" {
     try std.testing.expect(parsed.value.responses.?[0].took >= 1500);
 }
 
+// Stateless freshness hints only. The checksum catches corruption, not forgery.
+// Always acquire an authorized, independently proven statement before applying bounds.
+const Revision = struct {
+    const prefix = "rev1_";
+    const max_groups = 4096;
+    const Hash = std.crypto.hash.Blake3;
+
+    fn encode(a: std.mem.Allocator, table: []const u8, table_id: u64, scalar: ?u64, reads: []const QueryResponseMeta.ShardRead) !?[]const u8 {
+        if (reads.len == 0 and scalar == null) return null;
+        if (reads.len > max_groups or (reads.len != 0 and table_id == 0)) return null;
+        const bytes = try a.alloc(u8, 16 + @max(1, reads.len) * 16 + 16);
+        defer a.free(bytes);
+        var digest: [32]u8 = undefined;
+        Hash.hash(table, &digest, .{});
+        @memcpy(bytes[0..8], digest[0..8]);
+        std.mem.writeInt(u64, bytes[8..16], table_id, .big);
+        if (reads.len == 0) {
+            @memset(bytes[16..24], 0);
+            std.mem.writeInt(u64, bytes[24..32], scalar.?, .big);
+        }
+        for (reads, 0..) |read, i| {
+            const pair = bytes[16 + i * 16 ..];
+            std.mem.writeInt(u64, pair[0..8], read.group_id, .big);
+            std.mem.writeInt(u64, pair[8..16], read.read_revision, .big);
+        }
+        Hash.hash(bytes[0 .. bytes.len - 16], &digest, .{});
+        @memcpy(bytes[bytes.len - 16 ..], digest[0..16]);
+        const enc = std.base64.url_safe_no_pad.Encoder;
+        const out = try a.alloc(u8, prefix.len + enc.calcSize(bytes.len));
+        @memcpy(out[0..prefix.len], prefix);
+        _ = enc.encode(out[prefix.len..], bytes);
+        return out;
+    }
+
+    fn decode(a: std.mem.Allocator, table: ?[]const u8, token: []const u8, req: *db_mod.types.SearchRequest) !void {
+        if (!std.mem.startsWith(u8, token, prefix) or token.len > 90000) return error.InvalidQueryRequest;
+        const dec = std.base64.url_safe_no_pad.Decoder;
+        const payload = token[prefix.len..];
+        const size = dec.calcSizeForSlice(payload) catch return error.InvalidQueryRequest;
+        if (size < 48 or size % 16 != 0 or size > 32 + max_groups * 16) return error.InvalidQueryRequest;
+        const bytes = try a.alloc(u8, size);
+        defer a.free(bytes);
+        dec.decode(bytes, payload) catch return error.InvalidQueryRequest;
+        var digest: [32]u8 = undefined;
+        Hash.hash(bytes[0 .. size - 16], &digest, .{});
+        if (!std.mem.eql(u8, bytes[size - 16 ..], digest[0..16])) return error.InvalidQueryRequest;
+        if (table) |name| {
+            Hash.hash(name, &digest, .{});
+            if (!std.mem.eql(u8, bytes[0..8], digest[0..8])) return error.InvalidQueryRequest;
+        }
+        const table_id = std.mem.readInt(u64, bytes[8..16], .big);
+        if (size == 48 and std.mem.readInt(u64, bytes[16..24], .big) == 0) {
+            if (table_id != 0) return error.InvalidQueryRequest;
+            req.minimum_revision = std.mem.readInt(u64, bytes[24..32], .big);
+            return;
+        }
+        const Minimum = db_mod.types.ShardMinimum;
+        if (table_id == 0) return error.InvalidQueryRequest;
+        const bounds = try a.alloc(Minimum, size / 16 - 2);
+        errdefer a.free(bounds);
+        for (bounds, 0..) |*bound, i| {
+            const pair = bytes[16 + i * 16 ..];
+            bound.* = .{ .table_id = table_id, .group_id = std.mem.readInt(u64, pair[0..8], .big), .read_revision = std.mem.readInt(u64, pair[8..16], .big) };
+            if (bound.group_id == 0) return error.InvalidQueryRequest;
+        }
+        std.mem.sort(Minimum, bounds, {}, Minimum.less);
+        for (bounds[1..], bounds[0 .. bounds.len - 1]) |next, prev|
+            if (next.group_id == prev.group_id) return error.InvalidQueryRequest;
+        req.minimum_shard_revisions = bounds;
+    }
+};
+
 fn observedShardReads(a: std.mem.Allocator, req: db_mod.types.SearchRequest, meta: QueryResponseMeta, result: db_mod.types.SearchResult) !?[]const metadata_openapi.SearchShardRead {
     if (meta.shard_reads.len == 0) return null;
-    if ((req.read_mode != null and req.read_mode != .published) or req.minimum_revision != null)
+    const mode = req.read_mode orelse .published;
+    const bounds = req.minimum_shard_revisions;
+    if (mode == .snapshot or req.minimum_revision != null or (mode == .at_least) != (bounds.len != 0))
         return error.UnsupportedQueryRequest;
+    if (bounds.len != 0 and (bounds.len != meta.shard_reads.len or bounds[0].table_id != meta.revision_table_id)) return error.InvalidQueryRequest;
     if (meta.shard_reads.len != meta.shard_count or result.read_revision != null or result.target_revision != null)
         return error.InvalidQueryRequest;
     const reads = try a.alloc(metadata_openapi.SearchShardRead, meta.shard_reads.len);
@@ -4993,9 +5113,11 @@ fn observedShardReads(a: std.mem.Allocator, req: db_mod.types.SearchRequest, met
     for (meta.shard_reads, reads) |proof, *read| {
         if (proof.group_id == 0 or proof.read_revision > proof.target_revision or
             (try groups.getOrPut(a, proof.group_id)).found_existing) return error.InvalidQueryRequest;
+        if (bounds.len != 0 and proof.read_revision < try db_mod.types.ShardMinimum.lookup(bounds, proof.group_id))
+            return error.IndexRebuilding;
         read.* = .{
             .group_id = proof.group_id,
-            .consistency = .{ .mode = "published", .read_revision = proof.read_revision, .index = index, .config = config },
+            .consistency = .{ .mode = @tagName(mode), .read_revision = proof.read_revision, .index = index, .config = config },
             .freshness = .{ .target_revision = proof.target_revision, .caught_up = proof.read_revision == proof.target_revision },
         };
     }
@@ -5003,6 +5125,7 @@ fn observedShardReads(a: std.mem.Allocator, req: db_mod.types.SearchRequest, met
 }
 
 fn observedRead(a: std.mem.Allocator, req: db_mod.types.SearchRequest, result: db_mod.types.SearchResult) !?metadata_openapi.SearchReadObservation {
+    if (req.minimum_shard_revisions.len != 0) return error.UnsupportedQueryRequest;
     const mode = req.read_mode orelse if (result.read_revision != null) db_mod.types.ReadMode.published else return null;
     // A continuation already carries its authenticated snapshot proof.
     if (mode == .snapshot) return null;
@@ -5112,6 +5235,7 @@ pub fn encodeValidatedQueryResponses(
             .table = req.response_table_name orelse table_name,
             .remote_snapshot = meta.remote_snapshot orelse if (req.native_query_cut != null) req.remote_snapshot else null,
             .live_read = if (req.response_live_read) true else null,
+            .revision_token = try Revision.encode(arena, table_name, meta.revision_table_id, result.read_revision, meta.shard_reads),
             .shard_reads = try observedShardReads(arena, req, meta, result),
             .consistency = if (meta.shard_reads.len == 0) try observedRead(arena, req, result) else null,
             .freshness = if (result.read_revision) |rev| .{ .target_revision = result.target_revision orelse return error.UnsupportedQueryRequest, .caught_up = rev == result.target_revision.? } else null,
@@ -12118,6 +12242,8 @@ fn appendUniqueOwnedString(
 }
 
 fn freeSearchRequest(alloc: std.mem.Allocator, req: *db_mod.types.SearchRequest) void {
+    if (req.minimum_revision_token) |token| alloc.free(token);
+    alloc.free(req.minimum_shard_revisions);
     if (req.index_name) |index_name| alloc.free(index_name);
     if (req.primary_text_index_name) |index_name| alloc.free(index_name);
     if (req.remote_snapshot) |snapshot| alloc.free(snapshot);

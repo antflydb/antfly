@@ -21,6 +21,15 @@ const std = @import("std");
 const local = @import("antfly_local_sources");
 const types = local.storage_db_types;
 const graph = local.storage_db_query_graph_exec;
+const search = local.storage_db_query_search_exec;
+
+/// A shard cannot assign the global fused score. Keep component lists
+/// unordered by client keys until the coordinator has scored the union.
+pub fn supportsOrder(req: types.SearchRequest) bool {
+    return enabled(req) and !req.count_only and req.limit != 0 and
+        req.return_mode != .member and req.return_mode != .chunk and
+        search.requestHasVectorScoreOrderOnly(req);
+}
 const identity = local.storage_db_query_member_identity;
 const control = local.storage_db_query_control_contract;
 const check = local.api_local_query_contract.checkQueryDeadline;
@@ -177,14 +186,23 @@ pub fn mergeCaptured(a: Allocator, req: types.SearchRequest, parts: []const type
         var single = try graph.cloneNamedSetAsResult(a, result, req.include_stored);
         errdefer single.deinit();
         try captureLists(&single, sets, texts, refs);
+        try search.decorateVectorScoreOrderIfRequested(&single, req);
         return single;
     }
     var ranking = req;
+    // Keep list windows unchanged. Page the fused union only after
+    // converting scores to the precision returned over the wire.
+    if (req.order_by.len != 0) {
+        if (!supportsOrder(req)) return error.UnsupportedQueryRequest;
+        ranking.offset = 0;
+        ranking.limit = std.math.maxInt(u32);
+    }
     ranking.include_stored = false;
     ranking.include_all_fields = false;
     ranking.fields = &.{};
     var page = try graph.fuseNamedSets(a, ranking, sets, .{ .ctx = null, .load_projected_document = noLoad });
     errdefer page.deinit();
+    if (req.order_by.len != 0) try search.pageVectorScores(&page, req);
     try captureLists(&page, sets, texts, refs);
     for (page.hits) |*hit| {
         try check(req);
@@ -194,6 +212,7 @@ pub fn mergeCaptured(a: Allocator, req: types.SearchRequest, parts: []const type
         replacement.doc_ordinal = null;
         replacement.native_text_doc_id = null;
         std.mem.swap(@TypeOf(hit.index_scores), &replacement.index_scores, &hit.index_scores);
+        if (req.order_by.len != 0) std.mem.swap(@TypeOf(hit.sort_values), &replacement.sort_values, &hit.sort_values);
         hit.deinit(a);
         hit.* = replacement;
     }
@@ -229,4 +248,35 @@ test "retained read client search cohort merges global component ranks before pa
     try std.testing.expect(page.hits[0].doc_ordinal == null);
     best[0].index_name = "unknown";
     try std.testing.expectError(error.InvalidRemoteResponse, merge(a, req, &parts, null));
+}
+
+test "retained read client search cohort orders rounded global scores before pagination" {
+    const a = std.testing.allocator;
+    var req = types.SearchRequest{
+        .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
+        .dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 2 } }},
+        .order_by = &.{ .{ .field = "_score", .desc = true }, .{ .field = "_id" } },
+        .merge_config = .{ .rank_constant = 60, .window_size = 2, .weights = &.{ .{ .name = "full_text", .weight = 1 }, .{ .name = "vec", .weight = 0.999999999 } } },
+        .limit = 2,
+    };
+    const Score = std.meta.Elem(@FieldType(types.SearchHit, "index_scores"));
+    var text = [_]Score{.{ .index_name = "full_text", .score = 1 }};
+    var vec = [_]Score{.{ .index_name = "vec", .score = 1 }};
+    var left = [_]types.SearchHit{.{ .id = @constCast("z"), .index_scores = &text }};
+    var right = [_]types.SearchHit{.{ .id = @constCast("a"), .index_scores = &vec }};
+    const parts = [_]types.SearchResult{ .{ .alloc = a, .hits = &left, .total_hits = 1 }, .{ .alloc = a, .hits = &right, .total_hits = 1 } };
+    var all = try merge(a, req, &parts, null);
+    defer all.deinit();
+    try std.testing.expectEqual(2, all.hits.len);
+    try std.testing.expectEqual(all.hits[0].score, all.hits[1].score);
+    try std.testing.expectEqualStrings("a", all.hits[0].id);
+    req.limit = 1;
+    for (all.hits, 0..) |hit, i| {
+        req.offset = @intCast(i);
+        var single = try merge(a, req, &parts, null);
+        defer single.deinit();
+        try std.testing.expectEqual(1, single.hits.len);
+        try std.testing.expectEqualStrings(hit.id, single.hits[0].id);
+        try std.testing.expectEqualStrings(hit.id, single.hits[0].sort_values[1].string);
+    }
 }

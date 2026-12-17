@@ -128,7 +128,7 @@ const WirePeer = struct {
     const reads = @import("antfly_local_sources").api_table_read_source;
     const rpc = @import("retained_read_rpc.zig");
     const route = metadata.CatalogRouteFence{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 7, .topology_epoch = 5, .route = .{ .group_id = 34, .range_id = 34, .identity_namespace = .{ .table_id = 7, .shard_id = 34, .range_id = 34 } } };
-    resume_after_prepares: usize = 0,
+    overtake_alignment: bool = false,
     publish_before_score: bool = false,
     revoke_at_delivery: bool = false,
     reject_pin: bool = false,
@@ -163,13 +163,14 @@ const WirePeer = struct {
         var packet = try std.json.parseFromSlice(rpc.Request, a, request.body, .{});
         defer packet.deinit();
         const scope = registry.Scope{ .principal = @splat(1), .authorization_revision = if (self.revoke_at_delivery and packet.value.operation == .ranked_validate) 2 else 1, .table_id = 7, .group_id = 34, .topology_revision = 5, .schema_version = 0 };
-        if (self.resume_after_prepares != 0 and packet.value.operation == .ranked_prepare) {
-            self.resume_after_prepares -= 1;
-            if (self.resume_after_prepares == 0) {
-                try std.testing.expect(self.held == null);
-                self.db.executor.resumeWorker("text");
-                try self.db.executor.waitForIndexes(self.db.core.nextDerivedSequence(), &.{"text"});
-            }
+        if (self.overtake_alignment and packet.value.operation == .ranked_align) {
+            self.overtake_alignment = false;
+            try std.testing.expect(self.held == null);
+            self.db.executor.resumeWorker("text");
+            try self.db.executor.waitForIndexes(self.db.core.nextDerivedSequence(), &.{"text"});
+            // Publish another generation before the cold coordinator can
+            // collect its reserved pair. Neither write needs a reader to exit.
+            try self.db.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"body\":\"superseded\",\"n\":900}" }}, .sync_level = .full_index });
         }
         if (self.publish_before_score and packet.value.operation == .ranked_search) {
             self.publish_before_score = false;
@@ -732,10 +733,13 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
         barrier.read_mode = .at_least;
         barrier.minimum_revision = 2;
         try std.testing.expect(routes.publishedRankedFrontier(&session, 7, barrier, .stale) == null);
+        barrier.minimum_revision = null;
+        barrier.minimum_shard_revisions = &.{.{ .group_id = 1, .read_revision = 2 }};
+        try std.testing.expect(frontier == routes.publishedRankedFrontier(&session, 7, barrier, .read_index).?);
         {
             try std.testing.expect(try right.executor.pauseWorker("text"));
             var armed = false;
-            defer if (!armed or peer.resume_after_prepares != 0) right.executor.resumeWorker("text");
+            defer if (!armed or peer.overtake_alignment) right.executor.resumeWorker("text");
             try right.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"body\":\"archive\",\"n\":108}" }}, .sync_level = .write });
             // Isolate the intended text lag from unrelated in-flight
             // algebraic replay competing for the acquisition fence.
@@ -763,14 +767,13 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
             try left.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"archive\",\"n\":10}" }}, .sync_level = .full_index });
             try std.testing.expectError(error.IndexRebuilding, Owner.acquireAt(&coordinator, alloc, shard, false, frontier));
 
-            // First admission sees a lagging remote peer. Only the second
-            // preparation, after both fences drop, may let replay advance.
-            // No routing history is available to this coordinator.
+            // No routing history. Resume the peer only after releasing
+            // all fences, then overtake the original target before polling.
             armed = true;
-            peer.resume_after_prepares = 2;
+            peer.overtake_alignment = true;
             var aligned = try Owner.acquireWithBudget(&coordinator, alloc, published, false, null, .init(null));
             defer aligned.deinit();
-            try std.testing.expectEqual(0, peer.resume_after_prepares);
+            try std.testing.expect(!peer.overtake_alignment);
             var proof = query_api.QueryResponseMeta{};
             defer proof.deinit(alloc);
             var recovered = try routes.executeRankedCohort(alloc, &ids, reduce, &aligned, &proof);
@@ -780,6 +783,7 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
             try std.testing.expectEqual(2, proof.shard_reads.len);
         }
         try right.executor.waitForIndexes(right.core.nextDerivedSequence(), &.{"text"});
+        try right.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"body\":\"archive\",\"n\":108}" }}, .sync_level = .full_index });
         var advanced = try Owner.acquireAt(&coordinator, alloc, shard, false, frontier);
         defer advanced.deinit();
         var current = query_api.QueryResponseMeta{};
@@ -940,7 +944,8 @@ fn namedTextLists() !void {
     }
     {
         try std.testing.expect(try right.executor.pauseWorker("beta"));
-        defer right.executor.resumeWorker("beta");
+        var paused = true;
+        defer if (paused) right.executor.resumeWorker("beta");
         try right.batch(.{ .writes = &.{.{ .key = "b", .value = "{\"body\":\"replacement\",\"n\":79}" }}, .sync_level = .write });
         try right.executor.waitForIndexes(right.core.nextDerivedSequence(), &.{"alpha"});
         const options = sc.Options{ .table_id = 7, .topology_epoch = 5, .frontier = &witness };
@@ -954,6 +959,25 @@ fn namedTextLists() !void {
         try std.testing.expectEqual(@as(f64, 5), try std.fmt.parseFloat(f64, info.aggregation_results[0].value_json.?));
         try std.testing.expectEqual(1, info.shard_reads[1].read_revision);
         try std.testing.expectEqual(2, info.shard_reads[1].target_revision);
+        // Alpha already published 2. Beta still owns the pending primary.
+        // Complete and supersede both lists before polling this reader.
+        var pending = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ first.participant(), second.participant() }, &ids, options);
+        defer pending.deinit();
+        const pin = try pending.reader(ids[1]);
+        try std.testing.expect(pin.canAlign());
+        try std.testing.expect(!try pin.alignReserved());
+        try std.testing.expectEqual(1, pin.revision());
+        right.executor.resumeWorker("beta");
+        paused = false;
+        try right.executor.waitForIndexes(2, &.{ "alpha", "beta" });
+        try right.batch(.{ .writes = &.{.{ .key = "b", .value = "{\"body\":\"manual archive\",\"n\":900}" }}, .sync_level = .full_index });
+        try std.testing.expect(try pin.alignReserved());
+        try std.testing.expectEqual(2, pin.revision());
+        for (0..2) |i| {
+            const stats = try pin.componentStats(a, i);
+            defer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(a, stats);
+            try std.testing.expectEqual(0, stats[0].term_doc_freqs[0].doc_freq);
+        }
     }
     try left.batch(.{ .deletes = &.{"a"}, .sync_level = .full_index });
     try right.batch(.{ .writes = &.{.{ .key = "b", .value = "{\"body\":\"replacement\",\"n\":80}" }}, .sync_level = .full_index });
@@ -1354,7 +1378,10 @@ fn hybridOwners(comptime Owner: type, vector_store: bool) !void {
     reduce.aggregations_json =
         \\{"total":{"type":"sum","field":"n"}}
     ;
-    const collection = try routes.rankedShardRequest(a, reduce) orelse return error.ExpectedHybridReduction;
+    var ordered = reduce;
+    ordered.order_by = &.{ .{ .field = "_score", .desc = true }, .{ .field = "_id" } };
+    const collection = try routes.rankedShardRequest(a, ordered) orelse return error.ExpectedHybridReduction;
+    try std.testing.expectEqual(0, collection.order_by.len);
     var domain = try Owner.acquire(&coordinator, a, collection, false);
     defer domain.deinit();
     var metrics = reduce;
@@ -1420,9 +1447,12 @@ fn hybridOwners(comptime Owner: type, vector_store: bool) !void {
 
         var reduced = query_api.QueryResponseMeta{};
         defer reduced.deinit(a);
-        var next = try routes.executeRankedCohort(a, &.{ 21, 34 }, reduce, &domain, &reduced);
+        var next = try routes.executeRankedCohort(a, &.{ 21, 34 }, ordered, &domain, &reduced);
         defer next.deinit();
         try std.testing.expectEqual(1, next.hits.len);
+        try std.testing.expectEqual(2, next.hits[0].sort_values.len);
+        try std.testing.expectEqual(@as(f64, next.hits[0].score.?), next.hits[0].sort_values[0].float);
+        try std.testing.expectEqualStrings(next.hits[0].id, next.hits[0].sort_values[1].string);
         try std.testing.expectEqualStrings(page.hits[1].id, next.hits[0].id);
         try std.testing.expect(std.mem.indexOf(u8, next.hits[0].stored_data.?, "\"n\"") == null);
         try std.testing.expectEqualStrings("10", reduced.aggregation_results[0].value_json.?);

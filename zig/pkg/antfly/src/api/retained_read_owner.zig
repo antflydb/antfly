@@ -92,6 +92,7 @@ pub const Owner = struct {
         body: []u8,
         query: Query.OwnedQueryRequest,
         read: ?Native.RankedRead = null,
+        executing: bool = false,
 
         fn close(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -105,6 +106,7 @@ pub const Owner = struct {
     };
 
     pub const RankedRevision = struct {
+        reserved: bool = false,
         schema_version: ?u32,
         read_revision: u64,
         target_revision: u64,
@@ -156,6 +158,19 @@ pub const Owner = struct {
         try short.validate(time.monotonicNs());
         try lease.validate(time.monotonicNs());
         value.read = read;
+        return .{ .reserved = read.reserved, .schema_version = read.schema_version, .read_revision = read.read_revision, .target_revision = read.target_revision, .identity_generation = read.identity_generation, .target_identity_generation = read.target_identity_generation, .projection_ready = read.projection_ready, .publication = read.publication, .range_digest = read.range_digest };
+    }
+
+    pub fn alignRanked(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token) !?RankedRevision {
+        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        defer lease.deinit();
+        const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
+        if (value.executing or value.read == null) return error.RetainedReadSequenceMismatch;
+        const read = &value.read.?;
+        try read.validate();
+        if (!try read.alignReserved()) return null;
+        try read.validate();
+        try lease.validate(time.monotonicNs());
         return .{ .schema_version = read.schema_version, .read_revision = read.read_revision, .target_revision = read.target_revision, .identity_generation = read.identity_generation, .target_identity_generation = read.target_identity_generation, .projection_ready = read.projection_ready, .publication = read.publication, .range_digest = read.range_digest };
     }
 
@@ -164,6 +179,7 @@ pub const Owner = struct {
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         const read = value.read orelse return error.RetainedReadSequenceMismatch;
+        value.executing = true;
         try read.validate();
         try lease.validate(time.monotonicNs());
     }
@@ -173,6 +189,7 @@ pub const Owner = struct {
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         const read = value.read orelse return error.RetainedReadSequenceMismatch;
+        value.executing = true;
         const field = try read.componentField(component);
         const stats = try read.componentStats(a, component);
         defer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(a, stats);
@@ -188,6 +205,7 @@ pub const Owner = struct {
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         const read = value.read orelse return error.RetainedReadSequenceMismatch;
+        value.executing = true;
         const encoded = try read.temporalReduce(a, shards);
         errdefer a.free(encoded);
         try lease.validate(time.monotonicNs());
@@ -200,6 +218,7 @@ pub const Owner = struct {
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         const read = value.read orelse return error.RetainedReadSequenceMismatch;
+        value.executing = true;
         var page = try read.search(a, lists);
         defer page.deinit();
         const req = value.query.req;
@@ -542,7 +561,11 @@ fn consumerTests() type {
                     try std.testing.expectEqualStrings("needle", input.request.full_text.?.match.text);
                     self.ranked_token = input.request.cancellation.?;
                     try std.testing.expect(self.ranked_token.ptr != self.capture_token.ptr);
-                    return .{ .ptr = self, .vtable = &.{ .validate = validateRankedFixture, .field = field, .stats = stats, .search = search, .release = releaseRanked }, .read_revision = 6, .target_revision = 6, .identity_generation = 9, .range_digest = Read.rangeDigest("", ""), .schema_version = input.schema_version };
+                    return .{ .ptr = self, .vtable = &.{ .validate = validateRankedFixture, .field = field, .stats = stats, .search = search, .temporal = temporal, .release = releaseRanked }, .read_revision = 6, .target_revision = 6, .identity_generation = 9, .range_digest = Read.rangeDigest("", ""), .schema_version = input.schema_version };
+                }
+                fn temporal(ptr: *anyopaque, a: std.mem.Allocator, _: ?[]const u8) ![]u8 {
+                    try validateRankedFixture(ptr);
+                    return a.dupe(u8, "[]");
                 }
                 fn validateRankedFixture(ptr: *anyopaque) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -630,6 +653,7 @@ fn consumerTests() type {
             }
             const revision = try owner.pinRanked(scope, ranked, capture);
             try std.testing.expectEqual(6, revision.read_revision);
+            try std.testing.expect(try owner.alignRanked(scope, ranked) == null);
             try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.pinRanked(scope, ranked, capture));
             try owner.validateCapture(scope, capture);
             const snapshot = try owner.captureSnapshot(scope, capture, 1, deadline);
@@ -642,6 +666,10 @@ fn consumerTests() type {
             try std.testing.expectError(error.RowPolicyCatalogChanged, owner.rankedStats(scope, ranked, a, 0));
             try std.testing.expectError(error.RowPolicyCatalogChanged, owner.rankedSearch(scope, ranked, a, &.{&.{}}));
             fixture.policy_changed = false;
+            try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.alignRanked(scope, ranked));
+            const folded = try owner.rankedTemporal(scope, ranked, a, null);
+            defer a.free(folded);
+            try std.testing.expectEqualStrings("[]", folded);
             const encoded_stats = try owner.rankedStats(scope, ranked, a, 0);
             defer a.free(encoded_stats);
             try std.testing.expect(std.mem.indexOf(u8, encoded_stats, "body") != null);

@@ -25,6 +25,7 @@ pub const Read = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
     boundary_dispatch: Abi.Dispatch = Abi.local_dispatch,
+    reserved: bool = false,
     read_revision: u64,
     target_revision: u64,
     schema_version: ?u32,
@@ -51,6 +52,7 @@ pub const Read = struct {
 
     pub const Stats = @FieldType(types.SearchRequest, "distributed_text_stats");
     pub const VTable = struct {
+        align_reserved: ?*const fn (*anyopaque) anyerror!?u64 = null,
         validate: *const fn (*anyopaque) anyerror!void,
         field: *const fn (*anyopaque, usize) anyerror!?[]const u8,
         stats: *const fn (*anyopaque, Allocator, usize) anyerror!Stats,
@@ -60,6 +62,16 @@ pub const Read = struct {
     };
     const Abi = callbacks.Boundary(VTable);
 
+    pub fn alignReserved(self: *Read) !bool {
+        if (!self.reserved) return false;
+        const align_fn = self.vtable.align_reserved orelse return false;
+        const identity = (try Abi.call("align_reserved", self.boundary_dispatch, align_fn, .{self.ptr})) orelse return false;
+        if (identity != (self.target_identity_generation orelse self.identity_generation)) return error.CatalogGenerationChanged;
+        self.read_revision = self.target_revision;
+        self.identity_generation = identity;
+        self.reserved = false;
+        return true;
+    }
     pub fn validate(self: Read) !void {
         return Abi.call("validate", self.boundary_dispatch, self.vtable.validate, .{self.ptr});
     }
@@ -90,6 +102,12 @@ pub const Read = struct {
             pin: DB.RankedStatement,
             fn from(raw: *anyopaque) *@This() {
                 return @ptrCast(@alignCast(raw));
+            }
+            fn advance(raw: *anyopaque) !?u64 {
+                const pin = &from(raw).pin;
+                if (comptime !@hasDecl(DB.RankedStatement, "alignReserved")) return null;
+                if (!try pin.alignReserved()) return null;
+                return pin.identity();
             }
             fn check(raw: *anyopaque) !void {
                 try from(raw).pin.validateCurrent();
@@ -128,7 +146,8 @@ pub const Read = struct {
         if (owner.pin.revision() > target or try db.statementFenceSequence(fence) != target) return error.CatalogGenerationChanged;
         return .{
             .ptr = owner,
-            .vtable = &.{ .validate = Owner.check, .field = Owner.field, .stats = Owner.stats, .search = Owner.rank, .temporal = Owner.temporal, .release = Owner.release },
+            .reserved = if (@hasDecl(DB.RankedStatement, "canAlign")) owner.pin.canAlign() else false,
+            .vtable = &.{ .align_reserved = Owner.advance, .validate = Owner.check, .field = Owner.field, .stats = Owner.stats, .search = Owner.rank, .temporal = Owner.temporal, .release = Owner.release },
             .read_revision = owner.pin.revision(),
             .target_revision = target,
             .schema_version = schema,

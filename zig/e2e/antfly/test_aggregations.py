@@ -850,3 +850,86 @@ def test_relation_aggregations_preserve_a_single_retriever_page(
     assert _bucket_keys(observed, "page") == page
     for name in ("list", "fused", "candidates"):
         assert _bucket_keys(observed, name) == first_three
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_distributed_minimum_revisions(stateful_api):
+    """Reuse one opaque bound across ranking, hybrid and aggregate requests."""
+    api = stateful_api
+    name = f"minimum_{time.time_ns()}"
+    _create_domain_table(api, name, 3, _spread_key)
+    search = {
+        "full_text_search": {"match": "needle", "field": "body"},
+        "fields": ["key"],
+        "limit": 5,
+    }
+
+    def read(body, floors=None, timeout_ms=5000):
+        data = dict(body, timeout_ms=timeout_ms)
+        if floors is not None:
+            data["consistency"] = {
+                "mode": "at_least",
+                "minimum_revision_token": floors,
+            }
+        response = api.s.post(f"{api.url}/tables/{name}/query", json=data, timeout=12)
+        if not response.ok:
+            return response.status_code, {"error": response.text[:512]}
+        result = response.json()
+        result = result.get("responses", [result])[0]
+        return result.get("status", response.status_code), result
+
+    def revisions(result, mode):
+        proofs = result.get("shard_reads", [])
+        assert len(proofs) == 3, result
+        assert all(p["consistency"]["mode"] == mode for p in proofs), result
+        return {p["group_id"]: p["consistency"]["read_revision"] for p in proofs}
+
+    status, baseline = read(search)
+    assert status == 200, baseline
+    current = revisions(baseline, "published")
+    floors = baseline["revision_token"]
+    assert isinstance(floors, str) and floors
+    for invalid in ("", floors[:-1], "bad" + floors):
+        status, error = read(search, invalid)
+        assert status in (400, 422), error
+        assert "hits" not in error
+
+    status, exact = read(search, floors)
+    assert status == 200 and exact["hits"] == baseline["hits"], exact
+    assert revisions(exact, "at_least") == current
+    rows = {
+        _spread_key(i): {
+            "key": _spread_key(i),
+            "body": "needle updated",
+            "status": "active",
+            "_embeddings": {"va": _QUERY_A, "vb": _QUERY_B},
+        }
+        for i in range(3)
+    }
+    independent_batch(api, name, rows)
+    status, resumed = read(search, floors)
+    assert status == 200, resumed
+    future = resumed["revision_token"]
+    observed = revisions(resumed, "at_least")
+    # The routing split can leave a group empty. Require progress on
+    # every populated range and a valid proof for the untouched one.
+    assert sum(rev > 0 for rev in current.values()) >= 2
+    assert all(observed[group] >= rev + int(rev > 0) for group, rev in current.items())
+    assert resumed["hits"]["total"]["value"] == len(_TEXT_IDS) + 3
+    hybrid = dict(
+        search, embeddings={"va": _QUERY_A}, indexes=["va"], merge_config=_DOMAIN_MERGE
+    )
+    status, fused = read(hybrid, future)
+    assert status == 200 and revisions(fused, "at_least") == observed, fused
+    aggregate = dict(
+        search,
+        limit=0,
+        fields=[],
+        aggregations={"states": {"type": "terms", "field": "status"}},
+    )
+    status, reduced = read(aggregate, future)
+    assert status == 200 and revisions(reduced, "at_least") == observed, reduced
+    assert (
+        sum(b["doc_count"] for b in reduced["aggregations"]["states"]["buckets"])
+        == len(_TEXT_IDS) + 3
+    )

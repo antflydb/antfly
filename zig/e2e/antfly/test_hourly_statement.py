@@ -15,6 +15,7 @@
 
 """Regress #2164 with per-prefix distributions that change every batch."""
 
+import re
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -217,6 +218,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         *,
         compound=False,
         proof=None,
+        minimum=None,
         writing=False,
     ):
         payload = {
@@ -247,12 +249,26 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             # path with two additional row predicates on the same table.
             payload["filter_query"] = {"term": {"path": "/other", "value": hours[0]}}
             payload["exclusion_query"] = {"term": {"path": "/other", "value": hours[1]}}
+        if minimum is not None:
+            payload["consistency"] = {
+                "mode": "at_least",
+                "minimum_revision_token": minimum["token"],
+            }
         response = session.post(api.url + table + "/query", json=payload, timeout=180)
         if response.status_code >= 400:
             # Keep the server diagnostic when concurrent reads fail. A
             # count alone loses the distinction between admission, owner
             # and query execution errors. This fixture uses synthetic data.
-            return (f"http_{response.status_code}", response.text[:512])
+            # The server logs a physical table ID. Keep only error names
+            # from the local fixture, never query payloads or storage keys.
+            diagnostics = re.findall(
+                r"\berr=(?:error\.)?([A-Za-z][A-Za-z0-9_]*)", api.debug_logs()
+            )
+            return (
+                f"http_{response.status_code}",
+                response.text[:512],
+                *diagnostics[-8:],
+            )
         if response.status_code != 200:
             return (f"http_{response.status_code}",)
         payload = response.json()
@@ -264,6 +280,8 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         if shards > 1:
             # An exact answer on quiet data can hide a route that skipped
             # statement acquisition. Require one owner proof per shard.
+            if proof is not None:
+                proof["token"] = result["revision_token"]
             observations = result.get("shard_reads") or []
             groups = {item["group_id"] for item in observations}
             if len(groups) != shards or len(observations) != shards:
@@ -274,7 +292,12 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                 if proof is not None:
                     proof[item["group_id"]] = observed["read_revision"]
                 if (
-                    observed["mode"] != "published"
+                    observed["mode"]
+                    != ("at_least" if minimum is not None else "published")
+                    or (
+                        minimum is not None
+                        and observed["read_revision"] < minimum[item["group_id"]]
+                    )
                     or observed["read_revision"] > freshness["target_revision"]
                     or freshness["caught_up"]
                     != (observed["read_revision"] == freshness["target_revision"])
@@ -289,6 +312,17 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         route = result.get("profile", {}).get("aggregation_execution")
         if compound:
             if not str(route).startswith("scan"):
+                errors.append(f"unexpected_{route}")
+        elif restrict and mode == "backfill":
+            # The owner can certify histogram mass as the exact hit count
+            # only for a predicate covering precisely the requested bins.
+            if route not in (
+                "scan",
+                "materialized_temporal",
+                "scan_missing_temporal_index",
+                "scan_stale_temporal_index",
+                "scan_temporal_index_not_ready",
+            ):
                 errors.append(f"unexpected_{route}")
         elif restrict and mode == "bounded_scan":
             if route != "scan_missing_temporal_index":
@@ -320,9 +354,13 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         accelerated, scanned = {}, {}
         indexed = read(api.s, restrict=True, proof=accelerated)
         assert indexed == ("materialized_temporal",), indexed
-        exact = read(api.s, restrict=True, compound=True, proof=scanned)
+        bounded_read = read(api.s, restrict=True, minimum=accelerated)
+        assert bounded_read == indexed, bounded_read
+        exact = read(
+            api.s, restrict=True, compound=True, proof=scanned, minimum=accelerated
+        )
         assert successful(exact), exact
-        assert len(scanned) == shards and scanned == accelerated
+        assert len(scanned) == shards + 1 and scanned == accelerated
         if mode == "empty_ranges":
             unbounded = read(api.s, restrict=False)
             assert successful(unbounded), unbounded
@@ -343,14 +381,31 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         return
     if mode == "backfill":
         api._request("POST", table + "/indexes/counts", recipe).raise_for_status()
+        routes = Counter()
         for _ in range(180):
-            sample = read(api.s)
+            sample = read(api.s, restrict=True)
+            routes.update(sample)
             assert successful(sample), sample
             if sample == ("materialized_temporal",):
                 break
             time.sleep(0.25)
         else:
-            pytest.fail("materialization never became available")
+            status = api.get_index(name, "counts")["status"]
+            pytest.fail(f"materialization never became available ({routes}, {status})")
+        # A single owner computes exact unbounded totals separately. It
+        # must still use the materialization, even with sparse timestamps.
+        for sparse in (False, True):
+            if sparse:
+                confirm_batch(
+                    api, name, {"a_missing": {"other": hours[0]}}, indexed=True
+                )
+                n += 1
+            unbounded = read(api.s)
+            assert unbounded == ("materialized_temporal",), (
+                unbounded,
+                sparse,
+                api.get_index(name, "counts")["status"],
+            )
         for keys in ("hx", "xh"):
             sample = read(api.s, keys)
             assert successful(sample) and sample != ("materialized_temporal",), sample

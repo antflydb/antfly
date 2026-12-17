@@ -28,7 +28,7 @@ fn unpublishedAdmissionBusy(operation: @FieldType(rpc.Request, "operation"), sta
         .admit, .admit_graph, .capture, .validate, .snapshot, .open => true,
         // These operations can run after query evaluation/row delivery. A
         // negative reply never authorizes replay of an advanced cursor.
-        .open_snapshot, .open_frozen, .next, .normalize, .range_proofs, .close, .cancel, .renew_snapshot, .graph_page, .graph_snapshot, .graph_invoke, .graph_open, .ranked_prepare, .ranked_pin, .ranked_stats, .ranked_search, .ranked_temporal, .ranked_validate => false,
+        .open_snapshot, .open_frozen, .next, .normalize, .range_proofs, .close, .cancel, .renew_snapshot, .graph_page, .graph_snapshot, .graph_invoke, .graph_open, .ranked_prepare, .ranked_pin, .ranked_stats, .ranked_search, .ranked_temporal, .ranked_validate, .ranked_align => false,
     };
 }
 
@@ -45,6 +45,9 @@ pub const Client = struct {
     token: registry.Token,
     connection: u128,
     sequence: u64 = 0,
+    // Borrow only for the statement fence lifetime. Child snapshots and
+    // cleanup RPCs must never inherit the originating request's signal.
+    fence_cancellation: @import("antfly_cancellation").CancellationToken = .none,
     poisoned: bool = false,
     native_descriptor: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = null,
     owner_minter: ?@import("antfly_local_sources").common_relation_owner_authority.Minter = null,
@@ -81,7 +84,7 @@ pub const Client = struct {
     pub fn admit(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !void {
         const self = try create(alloc, executor, base_uri, table, route, schema_version, deadline_ns);
         defer self.destroy();
-        var response = try self.call(.{ .operation = .admit, .schema_version = schema_version });
+        var response = try self.callAllocWithCancellation(self.alloc, .{ .operation = .admit, .schema_version = schema_version }, route.admission_cancellation);
         defer response.deinit(alloc);
     }
 
@@ -133,6 +136,7 @@ pub const Client = struct {
         client: *Client,
         proof: sc.Proof,
         pinned: bool = false,
+        reserved: bool = false,
         cancelled: ?@import("antfly_cancellation").CancellationToken = null,
 
         pub fn deinit(self: *@This()) void {
@@ -176,6 +180,7 @@ pub const Client = struct {
             const revision = parsed.value.ranked_revision orelse return error.InvalidRetainedReadResponse;
             if (revision.read_revision > revision.target_revision or (revision.read_revision < revision.target_revision and revision.publication == null)) return error.CatalogGenerationChanged;
             if (c.schema_version != 0 and revision.schema_version != c.schema_version) return error.SchemaVersionChanged;
+            self.reserved = revision.reserved;
             self.proof.schema_version = revision.schema_version;
             self.proof.read_revision = revision.read_revision;
             self.proof.target_revision = revision.target_revision;
@@ -185,6 +190,24 @@ pub const Client = struct {
             self.proof.range_digest = revision.range_digest;
             self.proof.publication = revision.publication;
             self.pinned = true;
+        }
+
+        pub fn alignReserved(self: *@This()) !bool {
+            if (!self.reserved) return false;
+            const c = self.client;
+            var response = try self.invoke(c.alloc, .{ .operation = .ranked_align, .schema_version = c.schema_version, .token = c.token });
+            defer response.deinit(c.alloc);
+            var parsed = try std.json.parseFromSlice(rpc.Response, c.alloc, response.body, .{});
+            defer parsed.deinit();
+            const aligned = parsed.value.ranked_revision orelse return false;
+            if (aligned.read_revision != self.proof.target_revision or aligned.target_revision != self.proof.target_revision or
+                aligned.identity_generation != (self.proof.target_identity_generation orelse self.proof.identity_generation) or
+                aligned.schema_version != self.proof.schema_version or !std.meta.eql(aligned.publication, self.proof.publication) or
+                !std.meta.eql(aligned.range_digest, self.proof.range_digest orelse return error.CatalogGenerationChanged)) return error.CatalogGenerationChanged;
+            self.proof.read_revision = aligned.read_revision;
+            self.proof.identity_generation = aligned.identity_generation;
+            self.reserved = false;
+            return true;
         }
 
         pub fn validateCurrent(self: *@This()) !void {
@@ -246,7 +269,8 @@ pub const Client = struct {
         const self = try create(alloc, executor, base_uri, table, route, schema_version, deadline_ns);
         errdefer self.destroy();
         errdefer self.cancelUnknown();
-        var response = try self.call(.{ .operation = .capture, .schema_version = schema_version, .lease_ms = 5000, .connection = self.connection });
+        self.fence_cancellation = route.admission_cancellation;
+        var response = try self.callAllocWithCancellation(self.alloc, .{ .operation = .capture, .schema_version = schema_version, .lease_ms = 5000, .connection = self.connection }, self.fence_cancellation);
         defer response.deinit(alloc);
         var parsed = try std.json.parseFromSlice(rpc.Response, alloc, response.body, .{});
         defer parsed.deinit();
@@ -373,7 +397,7 @@ pub const Client = struct {
 
     pub fn validate(ptr: *anyopaque) !void {
         const self: *Client = @ptrCast(@alignCast(ptr));
-        var response = try self.call(.{ .operation = .validate, .schema_version = self.schema_version, .token = self.token });
+        var response = try self.callAllocWithCancellation(self.alloc, .{ .operation = .validate, .schema_version = self.schema_version, .token = self.token }, self.fence_cancellation);
         defer response.deinit(self.alloc);
     }
 
@@ -694,6 +718,46 @@ fn consumerTests() type {
             Client.close(client);
             client_closed = true;
             try std.testing.expectEqual(1, fixture.closed);
+        }
+
+        test "retained read client search cohort forwards cancellation during admission capture and validation but still cancels unknown handles" {
+            const Probe = struct {
+                signal: std.atomic.Value(bool) = .init(false),
+                interrupted: usize = 0,
+                cleanups: usize = 0,
+
+                fn execute(raw: *anyopaque, a: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
+                    const probe: *@This() = @ptrCast(@alignCast(raw));
+                    var parsed = try std.json.parseFromSlice(rpc.Request, a, request.body, .{});
+                    defer parsed.deinit();
+                    if (parsed.value.operation == .cancel) {
+                        try std.testing.expect(request.cancellation == null);
+                        probe.cleanups += 1;
+                        return error.ConnectionResetByPeer;
+                    }
+                    const signal = request.cancellation orelse return error.MissingCancellation;
+                    try std.testing.expect(!signal.isCancelled());
+                    probe.signal.store(true, .release);
+                    try std.testing.expect(signal.isCancelled());
+                    probe.interrupted += 1;
+                    return error.Cancelled;
+                }
+            };
+            var probe: Probe = .{};
+            const a = std.testing.allocator;
+            const executor = http.RequestExecutor{ .ptr = &probe, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Probe.execute } };
+            const route = metadata.CatalogRouteFence{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 2, .topology_epoch = 4, .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } }, .admission_cancellation = .fromAtomic(&probe.signal) };
+            try std.testing.expectError(error.Cancelled, Client.admit(a, executor, "http://peer", "docs", route, 5, null));
+            probe.signal.store(false, .release);
+            try std.testing.expectError(error.Cancelled, Client.capture(a, executor, "http://peer", "docs", route, 5, null));
+            probe.signal.store(false, .release);
+            const client = try Client.create(a, executor, "http://peer", "docs", route, 5, null);
+            defer client.destroy();
+            client.fence_cancellation = route.admission_cancellation;
+            client.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
+            try std.testing.expectError(error.Cancelled, Client.validate(client));
+            try std.testing.expectEqual(@as(usize, 3), probe.interrupted);
+            try std.testing.expectEqual(@as(usize, 1), probe.cleanups);
         }
 
         test "retained read client never replays an ambiguous page request" {
