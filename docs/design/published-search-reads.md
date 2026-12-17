@@ -172,13 +172,22 @@ each of the two alternating write sizes on both branches.
   skipped cases or reported leaks.
 - [x] Run the full public hourly suite on the stripped server from each
   branch. All 12 cases passed in 375.26 seconds on main and 496.60
-  seconds on v0.3.x. The original 120,000-row indexed case requires
-  materialized execution during concurrent writes. A separate unindexed
+  seconds on v0.3.x. The original 120,000-row indexed case required
+  materialized execution throughout. After adding the per-owner fold,
+  require identical quiet revision vectors for the indexed query and
+  its equivalent compound scan at both sizes. During writes require at
+  least one materialized read and permit only typed busy or stale
+  fallbacks with all 16 proofs and all hourly counts. Quiet reads before
+  and after the writes must still use the index. A separate unindexed
   control reproduced HTTP 422 before the shard fold and passed twice per
   branch afterward. The small 16-shard replay case permits only a typed
   busy or stale scan during writes and requires materialization before
   and after, exact counts and complete proofs on every read.
-  The 120,000-row unbounded control still permits a budget rejection.
+  The unbounded control previously permitted a budget rejection. The
+  additive scan folds one owner at a time even with compound predicates.
+  Count hits separately from histogram mass when no time predicate
+  proves a timestamp exists. An extra document without a timestamp in
+  the empty-range test must add one hit and leave every bin unchanged.
   These durations include setup and teardown and are not benchmarks.
 - [ ] Verify nested statistics, joins, and hosted and provisioned
   fallback paths outside the pinned reduction. Preserve explicit
@@ -349,6 +358,26 @@ routing and require the full workload before closing this gate.
   loses the target. Test a cold coordinator, skewed replay, replacement
   and restart, plus a permanently paused owner. No query-history cache
   or separate application snapshot should be required for correctness.
+
+### Compound hourly scans
+
+Both lines reproduced HTTP 422 at 120,000 rows when a positive term
+and an exclusion were added to the time range. The predicate required
+a scan, but the coordinator only used its per-owner fold after a
+materialization declined. Direct primary reductions went through the
+flat row ceiling instead. Select the fold by the output algebra.
+Require flat, unsorted, unclipped date counts with min_doc_count 1.
+Keep owner page limits, duplicate identity rejection, workspace limits
+and explicit request budgets. Timestamp mass is an additional check
+only when the source range proves every row belongs in a bucket.
+
+Run `python -m pytest -q e2e/antfly/test_hourly_statement.py -k
+'distributed or bounded_scan or empty_ranges'` in each Zig tree with
+the local server. The unbounded control must now succeed. All five focused
+cases passed on main in 207.42 s and v0.3.x in 222.23 s. Both stripped
+server builds and both sets of 15 coordinator and contract checks
+passed. Native Sources passed seven checks per branch including restart.
+The main aggregation suite passed 15 cases and v0.3.x passed 10.
 
 ### Fenced primary history
 

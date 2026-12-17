@@ -52066,10 +52066,14 @@ pub const DB = struct {
         const named = if (req.full_text_queries.len > 0) req.full_text_queries[0] else null;
         const selected = if (named != null and named.?.index_name.len > 0) named.?.index_name else req.index_name;
         if (req.index_name) |explicit| if (explicit.len > 0 and !std.mem.eql(u8, explicit, selected.?)) return error.UnsupportedQueryRequest;
-        const primary = named == null and direct == null and (req.full_text == null or req.full_text.? == .match_all) and !hybrid and fence != null;
+        // An explicitly bound match-all list still has a text reader.
+        // Primary scans have no component statistics or index binding.
+        const indexed_all = fence != null and constraints == null and selected != null and
+            req.full_text != null and req.full_text.? == .match_all;
+        const primary = !indexed_all and named == null and direct == null and (req.full_text == null or req.full_text.? == .match_all) and !hybrid and fence != null;
         const vector_only = fence != null and req.dense_queries.len != 0 and !@import("query/control_contract.zig").hasStatementText(req);
         const term: types.TextQuery = if (primary or vector_only) .{ .match_all = {} } else if (named) |list| list.query else direct orelse req.full_text orelse return error.UnsupportedQueryRequest;
-        if (!primary and !vector_only and !statementTextSupported(term, hybrid and fence != null, 32)) return error.UnsupportedQueryRequest;
+        if (!primary and !vector_only and !statementTextSupported(term, indexed_all or (hybrid and fence != null), 32)) return error.UnsupportedQueryRequest;
         // Identify all required readers before acquiring the apply boundary.
         const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(arena.allocator(), req.aggregations_json);
         if (grouped_unit and !aggregations_mod.supportsStatementRows(aggregates)) return error.UnsupportedQueryRequest;

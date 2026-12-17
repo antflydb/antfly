@@ -10368,12 +10368,16 @@ fn reducePinnedTemporal(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
 /// supplies an exact bounded page on its original transaction. Release that
 /// page before reading the next one. The coordinator retains only bin counts
 /// and duplicate-key guards, never a second copy of the whole corpus.
-fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, requested_limit: u32, reason: ?[]const u8, out: *query_api.QueryResponseMeta) !?db_mod.types.SearchResult {
+fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, requested_limit: u32, partitioned: bool, reason: ?[]const u8, out: *query_api.QueryResponseMeta) !?db_mod.types.SearchResult {
     const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
     defer query_api.freeAggregationRequests(alloc, requests);
-    // temporalStatementConstraints has already ruled out nested, clipped
-    // and non-date requests. Gap filling requires the global extent.
-    for (requests) |h| if (h.min_doc_count != 1 or h.sort_order.len != 0) return null;
+    // Additivity depends on output shape, independently of whether the
+    // source predicate is representable by a temporal materialization.
+    // Gap filling, clipping and nested reductions need global state.
+    if (requests.len == 0) return null;
+    for (requests) |h| if (!std.mem.eql(u8, h.type, "date_histogram") or
+        h.min_doc_count != 1 or h.sort_order.len != 0 or h.size != 0 or h.from != 0 or
+        h.algebraic_join != null or h.aggregations.len != 0) return null;
     const Bucket = aggregation_contract.SearchAggregationBucket;
     const Map = std.AutoHashMapUnmanaged(i128, Bucket);
     const maps = try alloc.alloc(Map, requests.len);
@@ -10445,7 +10449,10 @@ fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
                     try map.put(alloc, instant, .{ .key_json = key, .count = bucket.count });
                 }
             }
-            if (mass != rows.hits.len) return error.InvalidRemoteResponse;
+            // Only an exact source time range proves every matching
+            // row contributes a timestamp. A general scan may also
+            // contain rows missing this field. Count hits separately.
+            if (partitioned and mass != rows.hits.len) return error.InvalidRemoteResponse;
         }
         if (i == 0) {
             meta.aggregation_results = partial.aggregation_results;
@@ -10500,9 +10507,11 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
             error.StatementScanRequired => meta.aggregation_execution = "scan_temporal_materialization_declined",
             else => return err,
         }
+    }
+    if (temporal or primaryReduction(req)) {
         // Drop every partial before collecting complete rows from the same
         // readers. Never reopen the shard or mix scan and index domains.
-        if (try scanPinnedHistograms(alloc, req, group_ids, readers, requested_limit, meta.aggregation_execution, out)) |result| return result;
+        if (try scanPinnedHistograms(alloc, req, group_ids, readers, requested_limit, temporal, if (temporal) meta.aggregation_execution else "scan", out)) |result| return result;
     }
     const routed_pins = @TypeOf(readers[0].value) == RoutedRankedPin;
     if (routed_pins and (req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit))
