@@ -80,6 +80,22 @@ test isolates one source of delay when storage scheduling is enabled.
 It cannot identify the cause of earlier process watchdog failures or
 bound completion time for a required durable checkpoint.
 
+For process teardown, run both checks from the Zig workspace.
+
+```sh
+zig build antfly-data-runtime-test -Dtest-filter="data runtime lsm maintenance scheduler defers under resource pressure" -j2
+zig build antfly-cold-split-test -j2
+```
+
+The idle publication worker must exit within two seconds of physical
+maintenance stop, before an explicit join and without another checkpoint.
+The old worker failed this assertion. The native suffix test injects both
+local and process stop between pacing checks. The old reader reached
+directory parsing after process stop. Cancellation must win before parsing
+or preparing the WAL suffix, and the next attempt must retain coverage.
+These checks isolate cooperative cancellation. A retained-corpus shutdown
+still has to verify the process watchdog deadline.
+
 ### Inspect checkpoint costs
 
 For existing logs, recompute the stage breakdown with the same parser across
@@ -222,6 +238,16 @@ omit the sweep. The pre-restart default recall and the post-restart explicit 0.5
 are separate measurements. Compare effort on the same index before
 comparing storage configurations. These three arms leave the experimental
 row-manifest split reuse disabled.
+
+Keep the public default at 0.50. Evaluate a balanced-policy change against
+the current 0.55 behavior at scale. Under the stock HBC policy, both efforts
+round to a rerank multiplier of nine, but epsilon rises from 1.45 to 1.505
+and the width can exceed the balanced anchor of 2,048 leaves. For example,
+a tree with 15,625 estimated leaves and k=100 allows 2,048 versus 2,509
+leaf visits. Actual traversal can stop earlier. Compare paired recall,
+p95 and serial throughput, then check concurrent serving before changing
+the policy. Preserve monotonic effort, explicit and implicit 0.50 parity,
+and exhaustive coverage at 1.0.
 
 ### Compare staged trials
 
