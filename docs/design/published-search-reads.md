@@ -8,6 +8,16 @@ membership. Coverage establishes which of those versions a reader can
 answer for. Freshness measures the distance from committed writes.
 A coverage gap never changes visibility.
 
+Follow the [commit and replay design](statement-visibility.md). It
+supersedes proposals to replicate an archive of observed cuts.
+
+- [ ] **Commit ordering.** Fast writes and distributed decisions share
+  a visibility timeline. Prove delayed resolution, clock rollback,
+  stale proposals, restore and splits cannot reopen a closed instant.
+- [ ] **Owner progress.** Close idle ranges without reads. Show zero
+  ordinary query metadata writes and cold recovery without proof history.
+- [ ] **Readable history.** Intersect exact pins and proven intervals.
+  Reject holes. Preserve a common readable instant during replacement.
 - [ ] **Cold acquisition.** After dropping coordinator state, prove the
   same atomic cut from durable participant evidence with asymmetric
   lag. Repeat after owner replacement and unresolved decisions. Abort
@@ -58,7 +68,46 @@ suite, competing transaction recovery, and browser checks for two
 employees. Repeat the v0.3.x Cypher catalog retirement case under load
 and investigate any recurrence of `RaftApplyWriterUnavailable`.
 
+## Sorted cursor windows
+
+A shard can return fewer hits than its corpus total on the final cursor
+page. Only the native sorter can attest that it exhausted the eligible
+input. An interrupted scan or a post-selection drop cannot supply that
+proof. A merger still rejects insufficient windows without evidence.
+The proof stays internal and is independent of cursor lifetime.
+
 ## Verification ledger for #2172
+
+### December 17, commit timeline and read-only admission
+
+The distributed query path no longer samples placements at completion
+or queues frontier proposals. Existing proof lookup and overlapping
+primary fences remain available. The archive experiment was withdrawn.
+The storage timeline module implements lower-bound selection and
+intersection of sparse coverage under applied closes and unresolved
+votes. It has no authority to issue or persist a close. Live admission
+still uses the legacy acquisition path until the replicated write and
+version retention gates above pass.
+
+On each branch, the following command passed 39 checks across query
+contracts, cohort admission and legacy recovery with no skips or leaks.
+
+```sh
+cd zig
+zig build antfly-api-ranked-cohort-test antfly-statement-frontier-test -Dstrip=true -j1
+```
+
+The independent storage oracle also passed on both branches using
+`zig build antfly-statement-timeline-test -Dstrip=true -j1`. It checks
+4,096 sparse history combinations at five floors against exhaustive
+intersection, plus invalid coverage, clock exhaustion and reserved votes.
+These are tests of the selection rules. Live failover remains unqualified.
+
+The earlier server run failed a two-shard resumed sort on both branches.
+The v0.3.x published Lake receipt barrier also returned a storage 503.
+Keep both gates open until rerun. An independent failure after reranking
+can leave a retained binding and exhaust capacity for a subsequent query.
+
 
 ### December 17, statement retention and source scope
 

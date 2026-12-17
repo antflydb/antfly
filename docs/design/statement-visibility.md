@@ -1,0 +1,121 @@
+# Statement visibility and replay coverage
+
+Design target for [#2172](https://github.com/antflydb/antfly/issues/2172)
+on main and v0.3.x. Track deployment and evidence in the
+[release checklist](published-search-reads.md). The shared commit timeline
+below requires a storage migration. Existing databases cannot advertise it.
+
+## Decision and evidence
+
+Move the proof of visibility to commit and replay. A new coordinator must
+be able to read a previously unseen cut from the participants alone.
+
+| Question | Finding and decision |
+| --- | --- |
+| Can we use the existing commit version? | No. Embedded `api/table_writes.zig:nextTxnTimestamp` uses realtime for recovery age. Main's `api/transaction_contract.zig:commitVersion` and the v0.3.x table write paths derive begin plus one. Starts can collide and decisions can reorder. Preserve these fields for recovery. |
+| Can both write paths share an order? | Use the same range-local admission rule on fast Raft commits and distributed prepares. Reuse the durable decision in `antfly/src/api/distributed_txn.zig`. Only participating ranges exchange bounds. |
+| Which history can we read? | Today the storage APIs retain exact pins. Advertise disjoint points first. Widen only with proof of unchanged visibility or complete version reconstruction. |
+| What advances safety? | Replicated admission floors, applied prefixes, resolved transactions and gap-free replay. A leader's wall clock, a local replay high-water mark or a decision ACK alone is insufficient. |
+| Must queries write metadata? | No. Owners advance floors on writes and idle heartbeats. Read admission inspects existing state and takes bounded native references. Explicitly requested retained snapshots have their own lifetime. |
+
+Today overlapping primary fences, resolution checks and route validation
+can establish a coexisting cut. A metadata log orders records about cuts.
+It does not order user commits. Keep exact legacy evidence readable during
+migration. Do not roll out a replicated history of observed combinations.
+An old proof cannot certify different readers. A legacy miss must acquire
+a valid cut, wait within budget or fail closed.
+
+## Write protocol
+
+1. Track a persistent logical clock and closed-through floor per range
+   incarnation. Order logical instants lexicographically by physical tick
+   and logical counter with checked overflow. Equal instants on disjoint
+   ranges form one visibility boundary. Use transaction IDs for identity.
+   Import causal dependencies and prior session floors. Independent local
+   sequences are never compared. This provides snapshot visibility without
+   claiming external real-time ordering.
+2. Serialize proposal admission with floor advancement in the Raft state
+   machine. A single-range write chooses an instant strictly above its
+   dependencies, last assignment and floor. Validate at apply, rejecting
+   or reproposing stale assignments before success. Atomically persist
+   versions, tombstones, identity changes and replay input with that instant.
+   Include transforms, direct batches, background writes and schema changes.
+3. Multi-range prepare reserves keys and durably records each participant's
+   earliest legal instant before voting. The coordinator takes the maximum
+   of all votes and dependencies, records one immutable decision with that
+   instant and participant set, then resolves everywhere idempotently.
+   Preserve conflict ordering through resolution. A late resolution can
+   install an older reserved version. A close cannot invalidate a vote.
+   Never advance past an unresolved lower bound until resolution is applied.
+   A lost response requires decision recovery, never timestamp reassignment.
+4. A replicated close through C bars new reservations and writes at or
+   below C. Replicas require the corresponding applied Raft position.
+   The exclusive visibility upper is the lesser of successor(C) and the
+   earliest unresolved reservation, also capped by incomplete apply work.
+   A durable decision waiting on local installation still counts as debt.
+   Retain the highest contiguous completed prefix even when replay processes
+   events out of order. Idle owners close periodically without query traffic.
+5. Snapshot, restore, leader transfer and splits carry floors, unresolved
+   votes, lineage, retention bounds and replay positions. Fence stale leaders.
+   Merge only after reconciling all parent debts and proving complete key
+   coverage. Replacement owners catch up before advertising readiness.
+   Revalidate placement and schema on admission. Retry the whole acquisition
+   on mismatch. Never splice a new owner into an executing statement.
+
+## One read transaction
+
+Each participant describes the logical times it can serve in a common
+lineage and schema epoch. For dense history, [since, upper) includes since
+and excludes upper. Since reflects reclamation. Upper is the first instant
+without proven completeness. A retained point T covers [T, successor(T)).
+Two pins with a gap never license reads inside it. One pin can cover an
+unchanged span only if the owner proves no relevant mutation throughout.
+
+Intersect these sets across primary rows, identities, schema, all ranges
+and required operators. For dense sets choose the predecessor of the
+minimum upper if it meets the maximum since and requested floor. For
+sparse sets walk backward over gaps until every component contains the
+same instant. Reject a missing participant or incomparable lineage.
+Revalidate and pin that instant atomically at each owner before execution.
+On a race release every reference and rediscover under the same deadline.
+No apply lock spans execution. A slow reader can delay reclamation.
+
+- **Visibility** fixes the rows and atomic batches at the chosen instant.
+  Ranked, scoped, hybrid and aggregation-only plans share it through joins,
+  statistics, highlighting, hydration and distributed reduction.
+- **Coverage** describes how each operator answers at that instant.
+  Accept a complete reader, a base plus complete bounded changes, or an exact
+  scan of the pinned rows. Mask deletes and superseded identities, repair
+  corpus statistics, merge pending vectors and subtract old temporal bucket
+  contributions. A replacement or missing materialization cannot move the
+  hourly histogram to a newer transaction. Reject unsupported partial plans.
+- **Freshness** reports the observed opaque revision and lag separately.
+  Published chooses the newest provable common view. At-least enforces a
+  database-issued lower bound, releasing insufficient pins before waiting.
+  A revision token owns no storage. Snapshot reuse checks expiry, scope,
+  current permissions and retention budget. Recheck revocation before output.
+
+Lite retains a checkpoint and redo boundary. LSM retains mutable visibility,
+memtables and runs. Lake retains manifest, objects and WAL boundary. Text
+and vector readers retain compatible immutable segments, graphs and masks.
+Charge shared resources once, including obsolete files and compaction debt.
+Coalesce replay targets, retain a usable predecessor during replacement and
+release on cancellation, timeout or last reference. Sparse points alone
+may have empty intersection even on healthy shards. Before activation,
+prove overlapping retention under skew or provide exact reconstruction.
+
+## Migration and failure tests
+
+Version the Raft command, durable decision, replay record and storage
+snapshot together. Require every writer and recovery path to support the
+protocol. Drain legacy intents and establish a fenced baseline for all
+ranges before enabling the new lineage. Reject old writers after activation.
+Exercise rolling upgrades, restoration and rollback before cutover.
+
+Prepare A, decide B first, interleave a fast single-range write, delay A's
+last resolution and restart the coordinator. Vary replay order and replace
+an owner. Every admitted view must see all or none of A. Repeat with clock
+rollback, a stale proposal, a missing history point, split and compaction.
+Check that ordinary reads append zero metadata commands and that idle
+frontiers advance. Compare #2164 hourly buckets and batch versions with an
+exact statement oracle under ingestion and replacement on both branches.

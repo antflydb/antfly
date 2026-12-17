@@ -2411,6 +2411,17 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-resolver-adjudication-api-test", "Validate resolver adjudication admission and distributed candidate adapters")
         .dependOn(&addFilteredTestRunArtifact(b, resolver_adjudication_api_tests).step);
 
+    const timeline_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("pkg/antfly-embedded/src/storage/statement_timeline.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = options.strip,
+        }),
+    });
+    b.step("antfly-statement-timeline-test", "Check commit bounds and sparse visibility against exhaustive intersection")
+        .dependOn(&b.addRunArtifact(timeline_tests).step);
+
     const statement_worker_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[1],
         .filters = &.{"statement frontier worker"},

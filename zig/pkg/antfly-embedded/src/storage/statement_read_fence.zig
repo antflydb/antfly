@@ -34,6 +34,7 @@ pub const RankedInput = struct {
     request: types.SearchRequest,
 };
 
+pub const timeline = @import("statement_timeline.zig");
 pub const max_statement_lag = types.max_statement_lag;
 pub const RankedRead = @import("ranked_read.zig").Read;
 
