@@ -6046,7 +6046,43 @@ const PatchReadWindow = struct {
     }
 };
 
+// A complete node replacement can be emitted directly. Bound the worst
+// case increase in logical output by charging its entire payload, even
+// when a lookup would have found no usable base. Never apply to compaction.
+const NodePatchBudget = struct {
+    remaining: usize = 0,
+    spent: usize = 0,
+
+    fn init(wal_bytes: u64, compact: bool) NodePatchBudget {
+        return .{ .remaining = if (compact) 0 else @intCast(@min(wal_bytes / 16, 64 * 1024 * 1024)) };
+    }
+
+    fn allows(self: NodePatchBudget, kind: vectorindex_posting_wal.RecordKind, size: usize) bool {
+        return kind == .base and size > 0 and size <= @min(8192, self.remaining);
+    }
+
+    fn charge(self: *NodePatchBudget, size: usize) void {
+        self.remaining -= size;
+        self.spent += size;
+    }
+};
+
+test "checkpoint patch window bounds full node fallback and excludes compaction" {
+    var budget = NodePatchBudget.init(16 * 8193, false);
+    try std.testing.expect(!budget.allows(.base, 8193));
+    try std.testing.expect(!budget.allows(.quantized_checkpoint, 128));
+    try std.testing.expect(budget.allows(.base, 8192));
+    budget.charge(8192);
+    try std.testing.expect(!budget.allows(.base, 2));
+    try std.testing.expect(budget.allows(.base, 1));
+    try std.testing.expectEqual(8192, budget.spent);
+    try std.testing.expect(!NodePatchBudget.init(99999, true).allows(.base, 1));
+    try std.testing.expectEqual(64 * 1024 * 1024, NodePatchBudget.init(std.math.maxInt(u64), false).remaining);
+}
+
 const CheckpointPatchStats = struct {
+    direct_node_bytes: usize = 0,
+    edge_hint_bytes: usize = 0,
     window_calls: usize = 0,
     window_entries: usize = 0,
     window_bytes: usize = 0,
@@ -6147,10 +6183,21 @@ const StreamingPostingDeltaWriter = struct {
     }
 
     fn appendValueBorrowedAt(self: *@This(), id: u64, kind: vectorindex_posting_segment.EntryKind, sequence: u64, value: []const u8) !void {
-        if (self.retain_edges and kind == .quantized_directory) {
-            // The next reader validates the header and single-leaf directory.
-            try self.writer.alignForValue(self.sink, kind);
-            self.sink.retainNextEdges(value.len, 64);
+        if (self.retain_edges) {
+            // Classic scans validate the directory edges. Native row scans
+            // recover their admission cost from the node and posting state,
+            // and their debt from manifests. Keep these small records under
+            // the same sink budget without retaining scoring chunks.
+            const edge: usize = switch (kind) {
+                .quantized_directory => 64,
+                .base, .base_patch, .posting_state => @min(value.len, 4096),
+                .quantized_checkpoint => if (posting_rows.isManifest(value)) @min(value.len, 4096) else 0,
+                else => 0,
+            };
+            if (edge != 0) {
+                try self.writer.alignForValue(self.sink, kind);
+                self.sink.retainNextEdges(value.len, edge);
+            }
         }
         try self.writer.appendValueAt(self.sink, id, kind, sequence, value);
     }
@@ -6484,6 +6531,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             if (self.scan_only) null else .{ .generation = self.segment_generation, .ingest = self.ingest_repack, .idle = self.idle_repack, .wal_bytes = self.flattened_wal_bytes },
         );
         self.delta_append_ns = elapsedSince(append_start);
+        result.patch_stats.edge_hint_bytes = writer.sink.retainedEdgeBytes();
         // Report completed scan work even when no rows can be published.
         // Keep logging outside the measured append and finish intervals.
         const scan = result.scan_build;
@@ -6908,6 +6956,9 @@ pub const HBCIndex = struct {
         wal: u64 = 0,
         segments: u64 = 0,
         folded: usize = 0,
+        direct_node_bytes: usize = 0,
+        edge_hint_bytes: usize = 0,
+        window_entries: usize = 0,
         disk: @import("segmented_hbc_bench.zig").IoStart = .{},
         periods: ?*@import("segmented_hbc_bench.zig").BuildPeriods = null,
     } else void = if (builtin.is_test) .{} else {},
@@ -11875,13 +11926,16 @@ pub const HBCIndex = struct {
         if (builtin.is_test) {
             self.lifecycle_test.wal += build.flattened_wal_bytes;
             self.lifecycle_test.segments += result.segment_len;
+            self.lifecycle_test.direct_node_bytes += result.patch_stats.direct_node_bytes;
+            self.lifecycle_test.edge_hint_bytes += result.patch_stats.edge_hint_bytes;
+            self.lifecycle_test.window_entries += result.patch_stats.window_entries;
             if (self.lifecycle_test.periods) |periods| periods.record(build.admitted_test_ns, build.completed_ns);
         }
         // The staged root is retained until build teardown. Report the
         // installed prefix independently of any rebased WAL tail. An
         // unstaged publication has unknown coverage, not zero manifests.
         const staged_root = if (build.staged_readers) |readers| experimentalPostingRootState(readers) else null;
-        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={} window_warm={}", .{
+        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} direct_node_bytes={}", .{
             build.segment_generation,
             build.covered_source_sequence,
             result.segment_len,
@@ -11903,6 +11957,8 @@ pub const HBCIndex = struct {
             result.patch_stats.window_entries,
             result.patch_stats.window_bytes,
             result.patch_stats.window_warm,
+            result.patch_stats.edge_hint_bytes,
+            result.patch_stats.direct_node_bytes,
         });
         if (build.kind == .delta) std.log.info("dense posting delta acceleration source_values={} changed_leaves={} scan_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={}", .{
             result.source_value_count,
@@ -14411,6 +14467,8 @@ pub const HBCIndex = struct {
         } else null;
         const keys = try orderedPostingKeys(u128, alloc, &latest, &scan);
         defer alloc.free(keys);
+        const direct_nodes = if (foreground_manager) |rm| rm.dense_node_patch_budget else @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_NODE_PATCH_BUDGET");
+        var node_budget = NodePatchBudget.init(if (direct_nodes and pacing != null and row_repack != null) row_repack.?.wal_bytes else 0, compact_deltas);
         var window: ?PatchReadWindow = null;
         if (!compact_deltas and !resident_only and pacing != null and root.quantized_directory != null and
             root.retained_segments.len != 0 and (if (foreground_manager) |rm| rm.dense_patch_window else @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_PATCH_WINDOW")))
@@ -14467,10 +14525,12 @@ pub const HBCIndex = struct {
                 if (if (posting_rows.isManifest(value_bytes)) null else experimentalPostingSegmentPatchKind(record_kind)) |patch_kind| {
                     const lookup_start = nowNs();
                     if (window) |*w| w.remaining = keys[visited..];
-                    var base_value = if (resident_only)
+                    const bounded = node_budget.allows(record_kind, value_bytes.len);
+                    var base_value = if (resident_only or bounded)
                         root.cachedCheckpointBase(id, record_kind)
                     else
                         try root.checkpointPatchBaseWindow(alloc, id, record_kind, compact_deltas, if (window) |*w| w else null);
+                    if (bounded and base_value == null) node_budget.charge(value_bytes.len);
                     patch_stats.attempts += 1;
                     if (record_kind == .base) {
                         patch_stats.node_lookup_ns +|= elapsedSince(lookup_start);
@@ -14533,6 +14593,7 @@ pub const HBCIndex = struct {
             projection_source,
             compact_deltas,
         ) else ExperimentalPostingScanBuildStats{};
+        patch_stats.direct_node_bytes = node_budget.spent;
         if (window) |*w| {
             patch_stats.window_calls = w.calls;
             patch_stats.window_entries = w.used;
@@ -41965,6 +42026,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 max_chunks = @max(max_chunks, debt.stats.chunks);
             };
             const wal = idx.experimental_posting_write_store.?.wal_committed_bytes;
+            std.debug.print("checkpoint_hints arm={s} phase={s} window_entries={} edge_hint_bytes={} direct_node_bytes={}\n", .{ arm, phase, idx.lifecycle_test.window_entries, idx.lifecycle_test.edge_hint_bytes, idx.lifecycle_test.direct_node_bytes });
             const input = idx.lifecycle_test.wal + wal;
             const output = input + idx.lifecycle_test.segments;
             std.debug.print("checkpoint_cost arm={s} phase={s} total_bytes={} amplification_milli={} wal_tail={}\n", .{ arm, phase, output, output * 1000 / @max(input, 1), wal });
@@ -42164,10 +42226,10 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             }
             std.debug.print("checkpoint_component layout={s} through={} kind=framing entries=1 bytes={} deferred_append_repack={} repacked_leaves={}\n", .{ @tagName(layout), through, overhead, @intFromBool(result.deferred_append_repack), result.repacked_leaves });
             const patches = result.patch_stats;
-            std.debug.print("checkpoint_layout layout={s} through={} broad={} wal={} written={} build_ns={} publish_ns={} readers_ns={} append_ns={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} scan_ns={} manifests={} patch_attempts={} patch_hits={} patches={} patch_savings={} window_calls={} window_entries={} window_bytes={} window_warm={}\n", .{
-                @tagName(layout),       through,                     broad,                wal,                          result.segment_len,               prepared - started, installed - prepared, readers,            append,
-                patches.node_lookup_ns, patches.quantized_lookup_ns, patches.encode_ns,    result.scan_build.rebuild_ns, gen.root.?.row_manifests.count(), patches.attempts,   patches.hits,         result.patch_count, result.patched_value_bytes - result.encoded_patch_bytes,
-                patches.window_calls,   patches.window_entries,      patches.window_bytes, patches.window_warm,
+            std.debug.print("checkpoint_layout layout={s} through={} broad={} wal={} written={} build_ns={} publish_ns={} readers_ns={} append_ns={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} scan_ns={} manifests={} patch_attempts={} patch_hits={} patches={} patch_savings={} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} direct_node_bytes={}\n", .{
+                @tagName(layout),       through,                     broad,                wal,                          result.segment_len,               prepared - started,        installed - prepared, readers,            append,
+                patches.node_lookup_ns, patches.quantized_lookup_ns, patches.encode_ns,    result.scan_build.rebuild_ns, gen.root.?.row_manifests.count(), patches.attempts,          patches.hits,         result.patch_count, result.patched_value_bytes - result.encoded_patch_bytes,
+                patches.window_calls,   patches.window_entries,      patches.window_bytes, patches.window_warm,          patches.edge_hint_bytes,          patches.direct_node_bytes,
             });
             return .{ .wal = wal, .segment = result.segment_len, .build_ns = prepared - started, .publish_ns = installed - prepared };
         }

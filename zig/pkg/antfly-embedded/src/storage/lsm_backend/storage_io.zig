@@ -85,6 +85,13 @@ fn configuredNativeFdAdmissionCapacity() usize {
 }
 
 pub const AtomicWriteSink = struct {
+    /// Per-file advisory bytes excluded from discard, not guaranteed resident.
+    pub fn retainedEdgeBytes(self: *const AtomicWriteSink) usize {
+        if (builtin.os.tag != .linux or self.vtable != &native_atomic_write_sink_vtable) return 0;
+        const native: *const NativeAtomicWriteSink = @ptrCast(@alignCast(self.ptr));
+        return native.edges.advised;
+    }
+
     /// Best effort only. Foreign and buffered sinks retain their own cache policy.
     pub fn retainNextEdges(self: *AtomicWriteSink, size: usize, edge: usize) void {
         if (builtin.os.tag != .linux or self.vtable != &native_atomic_write_sink_vtable) return;
@@ -4303,6 +4310,7 @@ const StreamEdges = struct {
     const Range = struct { start: usize, end: usize };
     keep: std.ArrayList(Range) = .empty,
     remaining: usize = 32 * 1024 * 1024,
+    advised: usize = 0,
     cursor: usize = 0,
     drained: usize = 0,
 
@@ -4321,6 +4329,7 @@ const StreamEdges = struct {
                     if (extra > self.remaining) return;
                     last.end += extra;
                     self.remaining -= extra;
+                    self.advised += extra;
                     continue;
                 }
             }
@@ -4330,6 +4339,7 @@ const StreamEdges = struct {
                 return;
             };
             self.remaining -= stop - start;
+            self.advised += stop - start;
         }
     }
 
@@ -4357,6 +4367,7 @@ test "checkpoint patch window retains bounded stream edges across drains" {
     // Header straddles page 1, footer straddles page 5.
     edges.note(std.testing.allocator, 4096 - 16, 4 * 4096 + 32, 64, 4096);
     try std.testing.expectEqual(0, edges.remaining);
+    try std.testing.expectEqual(4 * 4096, edges.advised);
     edges.note(std.testing.allocator, 7 * 4096, 4096, 64, 4096);
     try std.testing.expectEqual(null, edges.nextDiscard(4096));
     try std.testing.expectEqual(StreamEdges.Range{ .start = 8192, .end = 4 * 4096 }, edges.nextDiscard(5 * 4096).?);

@@ -492,6 +492,8 @@ POLICY_FLAGS = {
     ),
 }
 POLICY_FLAGS["row_pack"] = (*POLICY_FLAGS["row_batch"], "PACK_ROW_WAL")
+POLICY_FLAGS["row_edges"] = (*POLICY_FLAGS["row_pack"], "SCAN_EDGES")
+POLICY_FLAGS["row_io"] = (*POLICY_FLAGS["row_edges"], "PATCH_WINDOW")
 
 
 def arm_args(arm):

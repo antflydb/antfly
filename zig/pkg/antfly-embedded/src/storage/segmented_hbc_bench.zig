@@ -694,6 +694,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         // Isolate process-wide experimental options from the PR control,
         // including the second defaults arm in calibration runs.
         if (lifecycle and !row_arm) {
+            resources.dense_node_patch_budget = false;
             resources.dense_patch_window = false;
             resources.dense_scan_edges = false;
         }
