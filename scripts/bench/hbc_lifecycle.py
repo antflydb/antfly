@@ -1060,6 +1060,7 @@ def check_lifecycle(a, b, c, d):
     return (
         first
         and second
+        and all(run["drain_throughput_ok"] for run in (a, b, c, d))
         and all(
             run[arm]["full_windows"]
             for run in (a, b, c, d)
@@ -1126,7 +1127,9 @@ if __name__ == "__main__":
         if args.require_full:
             check_cycle_coverage(report)
             check_cycle_coverage(other)
-            passed = passed and report["full_coverage"] and other["full_coverage"]
+            passed = passed and all(
+                r["full_coverage"] and r["drain_throughput_ok"] for r in (report, other)
+            )
         print(json.dumps({"both_orders_ok": passed, "runs": [report, other]}, indent=2))
         raise SystemExit(0 if passed else 1)
     if args.require_full:
@@ -1144,7 +1147,11 @@ if __name__ == "__main__":
         and report["throughput_ok"]
         and (
             not args.require_full
-            or (report["full_coverage"] and report["matched_idle"] is None)
+            or (
+                report["full_coverage"]
+                and report["drain_throughput_ok"]
+                and report["matched_idle"] is None
+            )
         )
         else 1
     )

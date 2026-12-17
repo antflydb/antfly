@@ -337,7 +337,7 @@ includes polling granularity.
 | Rows/s charging work and waits | 2,698–2,899 | 2,604–2,680 |
 
 `lifecycle_ok` checks ordered results, steady latency, apply throughput
-and coverage. The separate `drain_throughput_ok` requires less than
+and coverage. Full lifecycle runs also require `drain_throughput_ok`, with less than
 5% throughput loss after including work and eligibility waits in each
 run. Three of four runs failed this additional check. Keep the setting
 experimental. These small burst results do not establish a gain on
@@ -2659,3 +2659,12 @@ For a separate ingestion diagnostic, add `--profile-scans` to each
 Only selected numeric scan counters are retained. The comparison rejects
 mixed profiling settings and flags diagnostic runs for review. Use
 ordinary unprofiled traffic to qualify any performance claim.
+
+Compare the three restored trials offline with
+`vdb_compare.py --scan-interference --device MAJOR:MINOR shipping rotation timed_rotation`
+using the actual guest device number and trial directories. The report
+checks ordered serving and probe digests across policies, recomputes
+arrival counts and includes only completed requests in latency summaries.
+Inspect skips and errors even when latency improves. A wave with zero
+overlapping completions or no timed probe yield cannot demonstrate that
+handoff improved serving. These diagnostics never qualify a configuration.
