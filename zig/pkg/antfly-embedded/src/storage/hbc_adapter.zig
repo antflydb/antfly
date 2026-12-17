@@ -5721,6 +5721,7 @@ const ExperimentalPostingCheckpointBuild = struct {
     maintenance_capture_overlap_ns: u64 = 0,
     counted_for_replay: bool = false,
     lock_deferrals_at_start: u64 = 0,
+    skipped_observations_at_start: u64 = 0,
 
     fn allocator() Allocator {
         return platform.allocator.processAllocator(platform.allocator.concurrentFallback());
@@ -6379,6 +6380,7 @@ pub const HBCIndex = struct {
     experimental_posting_overlay_collapsed_wal_bytes: u64 = 0,
     experimental_posting_capture_started_ns: u64 = 0,
     row_checkpoint_schedule: RowCheckpointSchedule = .{},
+    posting_capture_observations_skipped: AtomicU64 = .init(0),
     posting_publication_lock_deferrals: @import("antfly_platform").atomic.Value(u64) = .init(0),
     /// Native authority can become durable while an opportunistic checkpoint
     /// still borrows storage owned by the compatibility LSM. Record the
@@ -11177,6 +11179,7 @@ pub const HBCIndex = struct {
         // successful publication should restart the row quiet period.
         if (!scan_only) self.row_checkpoint_schedule.last_checkpoint_activity.store(nowNs(), .release);
         build.lock_deferrals_at_start = self.posting_publication_lock_deferrals.load(.monotonic);
+        build.skipped_observations_at_start = self.posting_capture_observations_skipped.load(.monotonic);
         std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s} broad_rewrite={} broad_eligible={} changed_scan_keys={} node_count={} attempt={}_{}", .{
             build.segment_generation,
             build.covered_source_sequence,
@@ -11310,10 +11313,10 @@ pub const HBCIndex = struct {
             result.segment_len,                       posting_store.segment_bytes -| result.segment_len, build.queued_ns,
             build.attempt,
         });
-        std.log.info("dense checkpoint completion blockers generation={} source_capture_overlap_ns={} maintenance_capture_overlap_ns={} rebase_stage_ns={} lock_deferrals={} during_source_capture={} attempt={}_{}", .{
-            build.segment_generation, build.source_capture_overlap_ns,                                                           build.maintenance_capture_overlap_ns,
-            build.rebase_stage_ns,    self.posting_publication_lock_deferrals.load(.monotonic) -| build.lock_deferrals_at_start, @intFromBool(during_source_capture),
-            build.queued_ns,          build.attempt,
+        std.log.info("dense checkpoint completion blockers generation={} source_capture_overlap_ns={} maintenance_capture_overlap_ns={} rebase_stage_ns={} lock_deferrals={} during_source_capture={} skipped_observations={} attempt={}_{}", .{
+            build.segment_generation,                                                                          build.source_capture_overlap_ns,                                                           build.maintenance_capture_overlap_ns,
+            build.rebase_stage_ns,                                                                             self.posting_publication_lock_deferrals.load(.monotonic) -| build.lock_deferrals_at_start, @intFromBool(during_source_capture),
+            self.posting_capture_observations_skipped.load(.monotonic) -| build.skipped_observations_at_start, build.queued_ns,                                                                           build.attempt,
         });
         self.native_acceleration_retry = .{};
         self.row_repack_retry = .{};
@@ -12299,7 +12302,13 @@ pub const HBCIndex = struct {
 
     fn observeCompletedCheckpointCaptureOverlap(self: *HBCIndex) void {
         if (!self.experimental_posting_capture_enabled) return;
-        lockAtomic(&self.experimental_posting_checkpoint_build_mu);
+        // Commit and cancellation both reach this diagnostic. A checkpoint
+        // join can own the mutex across I/O. Never wait for it to measure
+        // contention, and never inspect the build without owning its lifetime.
+        if (!self.experimental_posting_checkpoint_build_mu.tryLock()) {
+            _ = self.posting_capture_observations_skipped.fetchAdd(1, .monotonic);
+            return;
+        }
         defer self.experimental_posting_checkpoint_build_mu.unlock();
         const build = self.experimental_posting_checkpoint_build orelse return;
         if (!build.completed.load(.acquire) and build.rebase_source == null) return;
@@ -30208,6 +30217,28 @@ fn testCheckpointDuringCapture(commit: bool) !void {
         sample.completed_ns = idx.experimental_posting_capture_started_ns -| 10;
         idx.accountCheckpointCaptureUntil(&sample, idx.experimental_posting_capture_started_ns + 23);
         try std.testing.expectEqual(@as(u64, 80), sample.source_capture_overlap_ns);
+        {
+            const skipped = idx.posting_capture_observations_skipped.load(.monotonic);
+            const Probe = struct {
+                index: *HBCIndex,
+                done: std.Io.Event = .unset,
+                fn run(probe: *@This()) void {
+                    probe.index.observeCompletedCheckpointCaptureOverlap();
+                    probe.done.set(std.testing.io);
+                }
+            };
+            var probe = Probe{ .index = &idx };
+            try std.testing.expect(idx.experimental_posting_checkpoint_build_mu.tryLock());
+            const observer = std.Thread.spawn(.{}, Probe.run, .{&probe}) catch |err| {
+                idx.experimental_posting_checkpoint_build_mu.unlock();
+                return err;
+            };
+            const result = probe.done.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+            idx.experimental_posting_checkpoint_build_mu.unlock();
+            observer.join();
+            result catch return error.DiagnosticBlockedCapture;
+            try std.testing.expectEqual(skipped + 1, idx.posting_capture_observations_skipped.load(.monotonic));
+        }
         manager.dense_checkpoint_during_capture = false;
         try std.testing.expect(!try idx.publishReadyExperimentalPostingCheckpointForRecovery());
         manager.dense_checkpoint_during_capture = true;
