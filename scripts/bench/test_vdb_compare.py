@@ -1911,10 +1911,40 @@ class CompareTests(unittest.TestCase):
             physical = worker_windows(root, "x", samples)["outside"]["frontier"]
             self.assertEqual(physical["checkpointed_with_debt"]["arrivals"], 1)
             self.assertEqual(physical["layout_transition"]["arrivals"], 1)
+
+            def by_cut():
+                group = worker_windows(
+                    root,
+                    "x",
+                    [
+                        {"i": 7, "dispatch_ms": 10, "ms": 120},
+                        {"i": 7, "dispatch_ms": 20, "ms": 1100},
+                        {"i": 7, "dispatch_ms": 600, "ms": 720},
+                        {"i": 7, "dispatch_ms": 0, "ms": 1450},
+                    ],
+                )["outside"]["request_interval"]
+                self.assertEqual(group["completed"], 4)
+                return {
+                    key: (v["completed"], v["request_ms"]["max"])
+                    for key, v in group["frontier"].items()
+                }
+
+            self.assertEqual(
+                by_cut(),
+                {
+                    "checkpointed_with_debt": (1, 110),
+                    "transition": (1, 1080),
+                    "layout_transition": (1, 120),
+                    "unbracketed": (1, 1450),
+                },
+            )
             for rec in records:
                 rec["dense"]["dense_posting_frontier"]["layout"] = clean
             records[5]["observation_s"]["dense"] = [4.4, 4.6]
             save()
+            self.assertEqual(
+                by_cut(), {"stable_consolidated": (2, 120), "unbracketed": (2, 1450)}
+            )
             gap = worker_windows(root, "x", samples)["outside"]["frontier"]
             self.assertEqual(gap["unknown"]["arrivals"], 1)
             self.assertEqual(gap["stable_consolidated"]["arrivals"], 1)
