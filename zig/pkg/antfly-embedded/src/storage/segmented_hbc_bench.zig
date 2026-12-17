@@ -306,6 +306,7 @@ pub fn run() !void {
 pub const ServingProbe = struct {
     data: *const Data,
     expected: []const Top,
+    pin_request: bool = false,
     cursor: usize = 0,
     last_p95_ns: ?u64 = null,
 
@@ -325,11 +326,25 @@ pub const ServingProbe = struct {
         const q = self.cursor % self.expected.len;
         self.cursor += 1;
         const start = now();
-        var answer = try idx.searchProfiledRequest(.{
-            .query = self.data.queries[q * self.data.dims ..][0..self.data.dims],
-            .k = k,
-            .search_effort = 0.50,
-        });
+        // The ingestion reader already holds its previous-prefix view.
+        // All other phases can measure acquisition per request, including
+        // the cost of releasing the reader before returning to the caller.
+        var snapshot: ?hbc.HBCIndex.QuerySnapshot = if (self.pin_request)
+            idx.captureQuerySnapshot() orelse return error.NoGeneration
+        else
+            null;
+        var answer = blk: {
+            if (snapshot) |*pin| pin.activate();
+            defer if (snapshot) |*pin| {
+                pin.deactivate();
+                pin.deinit();
+            };
+            break :blk try idx.searchProfiledRequest(.{
+                .query = self.data.queries[q * self.data.dims ..][0..self.data.dims],
+                .k = k,
+                .search_effort = 0.50,
+            });
+        };
         defer answer.results.deinit();
         const end = now();
         const hits = answer.results.getHits();
@@ -508,7 +523,7 @@ const CheckpointArm = struct {
 
 fn pairedSearch(slots: []CheckpointArm, data: *const Data, expected: []const Top, phase: []const u8, calibration: bool) !bool {
     var samples = [_]ServingProbe.Summary{ .{}, .{} };
-    var streams: [2]ServingProbe = @splat(.{ .data = data, .expected = expected });
+    var streams: [2]ServingProbe = @splat(.{ .data = data, .expected = expected, .pin_request = platform.env.getenvBool("ANTFLY_BENCH_PIN_REQUEST") });
     const start_io = platform.process_memory.processDiskBytes();
     for (0..34) |wave| {
         for (0..expected.len) |q| {
@@ -562,6 +577,8 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const calibration = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_DEFAULTS_PAIR");
     const reverse = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_ROWS_FIRST");
     if (reverse and calibration) return error.InvalidBenchmarkOrder;
+    const pin_request = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_PIN_REQUEST");
+    if (lifecycle) std.debug.print("checkpoint_request pinned={}\n", .{pin_request});
     const batch = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_BATCH_RERANK");
     if (lifecycle) std.debug.print("checkpoint_lifecycle batch_rerank={} native_base={} calibration={} rows_first={}\n", .{ batch, native_base, calibration, reverse });
     const measure_idle = lifecycle or platform.env.getenvBool("ANTFLY_BENCH_DRAIN_ROWS");
@@ -611,7 +628,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             idx.setExperimentalPostingAuthorityTransitionPermitted(true);
             try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
             var offset: usize = 0;
-            var probe = ServingProbe{ .data = &data, .expected = reference[4][0..count] };
+            var probe = ServingProbe{ .data = &data, .expected = reference[4][0..count], .pin_request = pin_request };
             for (0..5) |round| {
                 if (row_arm and round == @as(usize, if (native_base) 0 else 1)) {
                     if (platform.env.getenv("ANTFLY_BENCH_ROW_PROMOTIONS")) |value|

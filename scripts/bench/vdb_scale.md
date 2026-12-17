@@ -225,6 +225,12 @@ the sorted metadata path with an in-memory batch payload loader. Keep
 the loader identical across arms. This isolates posting storage within HBC.
 It excludes HTTP, text indexing, tenant policy and production disk limits.
 
+Set `ANTFLY_BENCH_PIN_REQUEST=1` for a separate paired run with a fresh
+native HBC snapshot per search. Timing includes snapshot acquisition and
+release. The ingestion stream always holds its previous-prefix snapshot
+for the insert round so its ordered oracle remains valid across publication.
+Compare both arms in the same mode and report the mode with the results.
+
 * **Ingest** holds the previous prefix in a pinned reader during each of
   four commits. Compare each ordered top 100 with its prefix oracle.
   After each commit check the new searchable frontier and ranking.
