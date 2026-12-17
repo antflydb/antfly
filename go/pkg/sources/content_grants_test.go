@@ -139,6 +139,14 @@ func TestGmailContentProofIsLiveBoundedAndRetryable(t *testing.T) {
 					return 200, map[string]any{"emailAddress": "alice@example.com"}
 				}
 				require.Equal(t, "/messages", r.URL.Path)
+				if r.URL.Query().Get("q") == "" {
+					require.Equal(t, "500", r.URL.Query().Get("maxResults"))
+					ids := make([]map[string]string, 500)
+					for i := range ids {
+						ids[i] = map[string]string{"id": fmt.Sprintf("m%d", i)}
+					}
+					return 200, map[string]any{"messages": ids}
+				}
 				require.Equal(t, "in:anywhere", r.URL.Query().Get("q"))
 				require.Equal(t, "messages/id", r.URL.Query().Get("fields"))
 				require.Equal(t, "1", r.URL.Query().Get("maxResults"))
@@ -146,7 +154,7 @@ func TestGmailContentProofIsLiveBoundedAndRetryable(t *testing.T) {
 				return status, map[string]any{}
 			})
 			request := Request{Mode: ImportModeSource, Config: SourceConfig(`{"resource":"gmail","permission_ttl_seconds":60}`)}
-			// A selected scope proof is constant cost for arbitrarily many retained rows.
+			// One content scope proof and one ID page cover 500 retained rows.
 			inventory := Inventory{}
 			for i := 0; i < 500; i++ {
 				inventory.Objects = append(inventory.Objects, Item{Metadata: map[string]any{"acquisition": fmt.Sprintf(`{"resource":"gmail","container":"alice@example.com","id":"m%d"}`, i)}})
@@ -274,4 +282,48 @@ func TestDiscordPassExpiresWithinLongOperations(t *testing.T) {
 		require.NoError(t, err)
 		require.NotSame(t, first, fresh)
 	})
+}
+
+func TestGmailRetainedSelectionRequiresLiveParent(t *testing.T) {
+	c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, Services: []string{"gmail"}, APIBase: "https://fixture.test", Cache: &FileAcquisitionCache{Directory: t.TempDir()}}
+	request := Request{Mode: ImportModeSource, Config: SourceConfig(`{"resource":"gmail","label_ids":["INBOX"]}`)}
+	inv := Inventory{Objects: []Item{{Metadata: map[string]any{"acquisition": `{"resource":"gmail","container":"alice@example.com","id":"retained","attachment":"part"}`}}}}
+	removed := false
+	status := 200
+	pages := 0
+	c.HTTPClient = fixtureClient(t, func(r *http.Request) (int, any) {
+		switch r.URL.Path {
+		case "/profile":
+			return 200, map[string]any{"emailAddress": "alice@example.com"}
+		case "/labels/INBOX":
+			return 200, map[string]any{}
+		case "/messages":
+			q := r.URL.Query()
+			if q.Get("q") != "" {
+				return 200, map[string]any{}
+			}
+			require.Equal(t, []string{"INBOX"}, q["labelIds"])
+			pages++
+			if q.Get("pageToken") == "" {
+				return 200, map[string]any{"messages": []map[string]string{{"id": "new"}}, "nextPageToken": "second"}
+			}
+			require.Equal(t, "second", q.Get("pageToken"))
+			if removed {
+				return 200, map[string]any{}
+			}
+			return status, map[string]any{"messages": []map[string]string{{"id": "retained"}}}
+		default:
+			t.Fatalf("unexpected content fetch %s", r.URL.Path)
+			return 500, nil
+		}
+	})
+	require.NoError(t, c.AuthorizeInventory(t.Context(), request, inv))
+	removed = true
+	require.ErrorIs(t, c.AuthorizeInventory(t.Context(), request, inv), ErrInvalidInput)
+	removed = false
+	status = 503
+	var provider *ProviderHTTPError
+	require.ErrorAs(t, c.AuthorizeInventory(t.Context(), request, inv), &provider)
+	require.True(t, provider.Retryable())
+	require.Equal(t, 6, pages)
 }
