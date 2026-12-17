@@ -135,7 +135,8 @@ pub fn privacyPolicyInstallationMatches(a: std.mem.Allocator, before: TableRecor
 }
 
 pub fn tableDefinitionsEqual(lhs: TableDefinition, rhs: TableDefinition) bool {
-    return std.meta.eql(lhs.sql_persistence, rhs.sql_persistence) and std.mem.eql(u8, lhs.sql_native_indexes_json, rhs.sql_native_indexes_json) and lhs.sql_materialized_view_id == rhs.sql_materialized_view_id and std.meta.eql(lhs.schema_reader_requirements, rhs.schema_reader_requirements) and
+    return std.meta.eql(lhs.statement_timeline, rhs.statement_timeline) and
+        std.meta.eql(lhs.sql_persistence, rhs.sql_persistence) and std.mem.eql(u8, lhs.sql_native_indexes_json, rhs.sql_native_indexes_json) and lhs.sql_materialized_view_id == rhs.sql_materialized_view_id and std.meta.eql(lhs.schema_reader_requirements, rhs.schema_reader_requirements) and
         (if (lhs.full_text_read_index) |name| if (rhs.full_text_read_index) |other| std.mem.eql(u8, name, other) else false else rhs.full_text_read_index == null) and
         @import("antfly_local_sources").common_vector_migration.admissionsEqual(lhs.storage_migration, rhs.storage_migration) and
         lhs.storage.engine == rhs.storage.engine and
@@ -195,7 +196,14 @@ fn hashTableDefinitionPart(hasher: *std.crypto.hash.sha2.Sha256, value: []const 
 
 pub fn tableDefinitionFingerprint(table: TableDefinition) TableDefinitionFingerprint {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update("antfly-table-definition-v1");
+    // Keep the original digest for every table without an activated timeline.
+    if (table.statement_timeline) |timeline| {
+        hasher.update("antfly-table-definition-statement-v1");
+        hasher.update(&timeline.lineage);
+        var epoch: [8]u8 = undefined;
+        std.mem.writeInt(u64, &epoch, timeline.activation_epoch, .little);
+        hasher.update(&epoch);
+    } else hasher.update("antfly-table-definition-v1");
     if (table.sql_persistence) |descriptor| {
         hashTableDefinitionPart(&hasher, "sql-relation-persistence-v1");
         hasher.update(&descriptor.fingerprintUnchecked());
@@ -1685,6 +1693,9 @@ pub const TableManager = struct {
     }
 
     pub fn upsertTable(self: *TableManager, record: TableRecord) !void {
+        // A fresh manager can hydrate an activated record. Changing the
+        // timeline of a live table requires the fenced migration protocol.
+        if (record.statement_timeline) |timeline| try timeline.validate();
         if (try @import("antfly_local_sources").api_index_metadata.aliases.uses(self.alloc, record.indexes_json)) {
             var parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, record.indexes_json, .{});
             defer parsed.deinit();
@@ -1698,6 +1709,8 @@ pub const TableManager = struct {
             }
         }
         if (self.tables.get(record.table_id)) |existing| {
+            if (!std.meta.eql(existing.statement_timeline, record.statement_timeline))
+                return error.StatementTimelineChanged;
             try validateObjectTableMutation(self.alloc, existing, record);
             try @import("antfly_local_sources").api_index_metadata.aliases.validateDependencyMutation(self.alloc, existing.indexes_json, record.indexes_json);
             if (existing.storage_migration != null and !tableDefinitionsEqual(existing, record))
@@ -2531,6 +2544,7 @@ pub fn cloneRoutingTable(alloc: std.mem.Allocator, record: TableRecord) !TableRe
     const restore_location = try alloc.dupe(u8, "");
     errdefer alloc.free(restore_location);
     return .{
+        .statement_timeline = record.statement_timeline,
         .sql_persistence = record.sql_persistence,
         .storage = record.storage,
         .object_storage_generation = record.object_storage_generation,
@@ -2677,6 +2691,46 @@ test "compact routing retains only the DAG declaration hint" {
     try std.testing.expect(compact.routing_has_dag);
 
     try std.testing.expect(!try indexSetDeclaresDag(a, "{\"g\":{\"type\":\"graph\",\"edge_types\":[{\"name\":\"dag\",\"topology\":\"tree\"}]}}"));
+}
+
+test "table manager preserves the statement timeline through projection and schema edits" {
+    const a = std.testing.allocator;
+    const legacy = TableRecord{ .table_id = 7, .name = "docs" };
+    const original = TableDefinitionFingerprint{ 0x91, 0x28, 0x37, 0xff, 0x84, 0x83, 0x2b, 0x0c, 0xe6, 0x0f, 0x9a, 0x26, 0x49, 0x91, 0xcd, 0xd9, 0xc3, 0xa0, 0x31, 0xb6, 0x1e, 0x31, 0x3d, 0x9e, 0x1c, 0x45, 0xc4, 0xee, 0xd0, 0x4a, 0x61, 0x37 };
+    try std.testing.expectEqual(original, tableDefinitionFingerprint(legacy));
+    var active = legacy;
+    active.statement_timeline = .{ .lineage = @splat(0x17), .activation_epoch = 5 };
+    var manager = TableManager.init(a);
+    defer manager.deinit();
+    try manager.upsertTable(active);
+    var edit = (manager.findTableByName("docs") orelse return error.UnknownTable).*;
+    try std.testing.expectEqual(active.statement_timeline, edit.statement_timeline);
+    edit.schema_json = "{}";
+    try manager.upsertTable(edit);
+    const stored = manager.findTableByName("docs") orelse return error.UnknownTable;
+    const copy = try cloneTable(a, stored.*);
+    defer freeTable(a, copy);
+    const route = try cloneRoutingTable(a, copy);
+    defer freeTable(a, route);
+    try std.testing.expectEqual(active.statement_timeline, route.statement_timeline);
+    const compact = try cloneCompactRoutingTable(a, route);
+    defer freeTable(a, compact);
+    try std.testing.expectEqual(active.statement_timeline, compact.statement_timeline);
+
+    var next = active;
+    next.statement_timeline.?.activation_epoch += 1;
+    var wrong = active;
+    wrong.statement_timeline.?.lineage[0] ^= 1;
+    for ([_]TableRecord{ legacy, next, wrong }) |changed| {
+        try std.testing.expect(!tableDefinitionsEqual(active, changed));
+        try std.testing.expect(!std.meta.eql(tableDefinitionFingerprint(active), tableDefinitionFingerprint(changed)));
+        try std.testing.expectError(error.StatementTimelineChanged, manager.upsertTable(changed));
+    }
+    try std.testing.expectEqual(active.statement_timeline, manager.findTableByName("docs").?.statement_timeline);
+    var old = TableManager.init(a);
+    defer old.deinit();
+    try old.upsertTable(legacy);
+    try std.testing.expectError(error.StatementTimelineChanged, old.upsertTable(active));
 }
 
 test "routing clones exclude operational and schema payloads" {

@@ -418,6 +418,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         test_imports.configure(b, test_mod.*, true);
         test_mod.*.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     }
+    const statement_metadata = b.addTest(.{
+        .name = "statement-metadata",
+        .root_module = metadata_unit_baseline_mods[8],
+        .filters = &.{ "relational integrity restore staging publishes all targets only", "metadata.table storage extension preserves statement timeline", "table manager preserves the statement timeline", "catalog route fence preserves legacy bytes" },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("statement-metadata-test", "Verify timeline persistence, immutability and route encoding")
+        .dependOn(&b.addRunArtifact(statement_metadata).step);
     const raft_agent_filters = [_][]const u8{ "Raft metadata agent job rejects a paused worker", "Raft metadata commits one external agent placement", "Raft agent placement orders a job", "research job replicated store", "research job replicated rows", "restore jobs compound staging persistence transports" };
     const quepaxa_agent_filters = [_][]const u8{"QuePaxa HTTP public metadata server"};
     const agent_test_module = metadata_unit_baseline_mods[4];
@@ -8112,6 +8120,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = db_test_mod,
         .filters = &.{
             "storage.db snapshot admission",
+            "published text query pins multiple vector lists",
+            "published text query pins standalone multiple vector lists",
+            "db query capture per-index distances gate votes and grouped evidence before fusion",
             "db lookup includes filtered relational fields from the logical row",
             "db lookup includes primary and derived fields from one pinned revision",
             "db lookup includes filtered virtual PDF page fields without a physical primary",

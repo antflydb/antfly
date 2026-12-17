@@ -603,6 +603,26 @@ test "retained read client search cohort uses the serving metadata group for bot
     }
 }
 
+test "retained read client search cohort invalidates the route on timeline activation" {
+    const table = metadata_table_manager.TableRecord{ .table_id = 7, .name = "docs" };
+    const range = metadata_table_manager.RangeRecord{ .group_id = 7001, .range_id = 11, .table_id = 7, .start_key = "" };
+    const before_ranges = [_]*const metadata_table_manager.RangeRecord{&range};
+    var activated = table;
+    activated.statement_timeline = .{ .activation_epoch = 1, .lineage = @splat(2) };
+    const route = CatalogGroupRoute{ .group_id = 7001, .range_id = 11, .identity_namespace = .{ .table_id = 7, .shard_id = 7001, .range_id = 11 } };
+    const check = metadata_api.DecisionAdmissionRequest.RouteCheck{ .topology_epoch = 4, .statement_timeline = activated.statement_timeline, .route = route };
+    try std.testing.expect(check.matches(4, activated.statement_timeline, route));
+    try std.testing.expect(!check.matches(4, null, route));
+    try std.testing.expect(!check.matches(4, .{ .activation_epoch = 1, .lineage = @splat(3) }, route));
+    const epoch = topologyEpochFromSortedRanges(activated, &before_ranges);
+    try std.testing.expect(epoch != topologyEpochFromSortedRanges(table, &before_ranges));
+    activated.statement_timeline.?.activation_epoch += 1;
+    try std.testing.expect(epoch != topologyEpochFromSortedRanges(activated, &before_ranges));
+    activated.statement_timeline.?.activation_epoch = 1;
+    activated.statement_timeline.?.lineage = @splat(3);
+    try std.testing.expect(epoch != topologyEpochFromSortedRanges(activated, &before_ranges));
+}
+
 test "retained read client search cohort reaches metadata owner through nested routing sessions" {
     const Fixture = struct {
         calls: usize = 0,
@@ -945,7 +965,7 @@ pub const RoutingSession = struct {
         }
         const owned_routes = try routes.toOwnedSlice(alloc);
         errdefer alloc.free(owned_routes);
-        return .{ .key_groups = key_groups, .span = .{ .routes = owned_routes, .group_ids = try groups.toOwnedSlice(alloc), .metadata_group_id = self.snapshot.value.metadata_group_id, .metadata_incarnation = self.snapshot.value.metadata_incarnation, .catalog_revision = self.snapshot.value.catalog_revision, .table_id = table.table_id, .topology_epoch = self.topology_epochs.get(table.table_id).? } };
+        return .{ .key_groups = key_groups, .span = .{ .routes = owned_routes, .group_ids = try groups.toOwnedSlice(alloc), .metadata_group_id = self.snapshot.value.metadata_group_id, .statement_timeline = table.statement_timeline, .metadata_incarnation = self.snapshot.value.metadata_incarnation, .catalog_revision = self.snapshot.value.catalog_revision, .table_id = table.table_id, .topology_epoch = self.topology_epochs.get(table.table_id).? } };
     }
 
     pub fn catalog(self: *RoutingSession) CatalogSource {
@@ -1057,6 +1077,7 @@ pub const RoutingSession = struct {
             const range_id = metadata_table_manager.rangeDocIdentityRangeId(range);
             return .{
                 .metadata_group_id = snapshot.metadata_group_id,
+                .statement_timeline = table.statement_timeline,
                 .metadata_incarnation = snapshot.metadata_incarnation,
                 .catalog_revision = snapshot.catalog_revision,
                 .table_id = table.table_id,
@@ -1443,6 +1464,7 @@ pub const RoutedGroupSnapshot = struct {
     route: ?CatalogGroupRoute,
     metadata_group_id: u64,
     metadata_incarnation: ?metadata_api.MetadataClusterIncarnation,
+    statement_timeline: @FieldType(metadata_api.CatalogRouteFence, "statement_timeline") = null,
     catalog_revision: u64,
     topology_epoch: u64,
 
@@ -1450,6 +1472,7 @@ pub const RoutedGroupSnapshot = struct {
         const route = self.route orelse return null;
         return .{
             .metadata_group_id = self.metadata_group_id,
+            .statement_timeline = self.statement_timeline,
             .metadata_incarnation = self.metadata_incarnation,
             .catalog_revision = self.catalog_revision,
             .table_id = route.identity_namespace.table_id,
@@ -1485,6 +1508,7 @@ pub fn routedGroupSnapshotUntil(
         .found => |plan| .{
             .route = plan.groups[0],
             .metadata_group_id = plan.metadata_group_id,
+            .statement_timeline = plan.statement_timeline,
             .metadata_incarnation = plan.metadata_incarnation,
             .catalog_revision = plan.catalog_revision,
             .topology_epoch = plan.topology_epoch,
@@ -1510,6 +1534,7 @@ pub fn routedGroupIdSnapshotUntil(
         .found => |plan| .{
             .route = plan.groups[0],
             .metadata_group_id = plan.metadata_group_id,
+            .statement_timeline = plan.statement_timeline,
             .metadata_incarnation = plan.metadata_incarnation,
             .catalog_revision = plan.catalog_revision,
             .topology_epoch = plan.topology_epoch,
@@ -1552,6 +1577,7 @@ pub fn routedGroupsSnapshotUntil(
             if (!std.meta.eql(identity, fence.route.identity_namespace)) return error.TopologyChanged;
             if (first) |expected| {
                 if (fence.metadata_group_id != expected.metadata_group_id or
+                    !std.meta.eql(fence.statement_timeline, expected.statement_timeline) or
                     !std.meta.eql(fence.metadata_incarnation, expected.metadata_incarnation) or
                     fence.catalog_revision != expected.catalog_revision or
                     fence.table_id != expected.table_id or
@@ -1580,6 +1606,7 @@ pub fn routedGroupsSnapshotUntil(
             .routes = routes,
             .group_ids = ids,
             .metadata_group_id = authority.metadata_group_id,
+            .statement_timeline = authority.statement_timeline,
             .metadata_incarnation = authority.metadata_incarnation,
             .table_id = authority.table_id,
             .catalog_revision = authority.catalog_revision,
@@ -1603,6 +1630,7 @@ pub fn routedGroupsSnapshotUntil(
         .routes = routes,
         .group_ids = ids,
         .metadata_group_id = plan.metadata_group_id,
+        .statement_timeline = plan.statement_timeline,
         .metadata_incarnation = plan.metadata_incarnation,
         .table_id = plan.table_id,
         .catalog_revision = plan.catalog_revision,
@@ -1645,6 +1673,7 @@ test "distributed txn routes sorted boundary keys and rejects gaps" {
 /// linearizable catalog revision without capturing operational admin state.
 pub const AuthoritativeTableRoutingSnapshot = struct {
     snapshot: OwnedRoutingSnapshot,
+    statement_timeline: @FieldType(metadata_api.CatalogRouteFence, "statement_timeline") = null,
     table_id: u64,
     has_dag: bool = false,
     execution: RouteExecution = .raft,
@@ -1694,6 +1723,7 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
         captured_route.execution = self.execution;
         return .{
             .metadata_group_id = self.snapshot.value.metadata_group_id,
+            .statement_timeline = self.statement_timeline,
             .metadata_incarnation = self.snapshot.value.metadata_incarnation,
             .catalog_revision = self.snapshot.value.catalog_revision,
             .table_id = self.table_id,
@@ -1737,6 +1767,7 @@ fn tableRoutingSnapshotFromOwned(
     sortRangeRefs(ranges);
     return .{
         .snapshot = snapshot,
+        .statement_timeline = table.statement_timeline,
         .table_id = table.table_id,
         .has_dag = try metadata_table_manager.tableRoutingHasDag(alloc, table.*),
         .execution = RouteExecution.fromPersistence(table.sql_persistence),
@@ -1946,6 +1977,14 @@ fn topologyEpochFromSortedRangesWithBudget(
 ) !u64 {
     try budget.checkpoint();
     var hasher = std.hash.Wyhash.init(0);
+    if (table.statement_timeline) |timeline| {
+        try timeline.validate();
+        hasher.update("antfly/statement-timeline/v1");
+        var epoch: [8]u8 = undefined;
+        std.mem.writeInt(u64, &epoch, timeline.activation_epoch, .big);
+        hasher.update(&epoch);
+        hasher.update(&timeline.lineage);
+    }
     hasher.update(table.name);
     hasher.update(std.mem.asBytes(&table.table_id));
     hasher.update(std.mem.asBytes(&@as(u64, @intCast(ranges.len))));
@@ -2050,11 +2089,12 @@ pub fn validateRaftDecision(source: CatalogSource, table_name: []const u8, fence
             else => return err,
         };
         if (route.catalog_revision != 0 and route.metadata_incarnation != null and route.metadata_group_id == fence.metadata_group_id and std.meta.eql(route.metadata_incarnation, fence.metadata_incarnation) and
-            route.table_id == fence.table_id and route.topology_epoch == fence.topology_epoch and std.meta.eql(route.route, fence.route)) break :verified route.catalog_revision;
+            route.table_id == fence.table_id and route.topology_epoch == fence.topology_epoch and std.meta.eql(route.statement_timeline, fence.statement_timeline) and std.meta.eql(route.route, fence.route)) break :verified route.catalog_revision;
         break :verified null;
     };
     const check = try capture(catalog.ptr, .{ .table_id = fence.table_id, .table_name = table_name, .route_check = .{
         .verified_revision = revision,
+        .statement_timeline = fence.statement_timeline,
         .topology_epoch = fence.topology_epoch,
         .route = fence.route,
     } }, budget);
@@ -2098,6 +2138,7 @@ pub fn checkedTransactionRoute(alloc: std.mem.Allocator, catalog: CatalogSource,
     const range_id = metadata_table_manager.rangeDocIdentityRangeId(range);
     return .{
         .metadata_group_id = snapshot.status.metadata_group_id,
+        .statement_timeline = table.statement_timeline,
         .metadata_incarnation = snapshot.status.metadata_incarnation,
         .catalog_revision = 0,
         .table_id = table.table_id,
@@ -2829,6 +2870,7 @@ const RouteExecution = @import("antfly_local_sources").metadata_catalog_route_co
 pub const CatalogRoutePlan = struct {
     metadata_group_id: u64,
     metadata_incarnation: ?metadata_api.MetadataClusterIncarnation,
+    statement_timeline: @FieldType(metadata_api.CatalogRouteFence, "statement_timeline") = null,
     catalog_revision: u64,
     table_id: u64,
     topology_epoch: u64,
@@ -3201,6 +3243,7 @@ fn routePlanFromIndexedRanges(
     try budget.checkpoint();
     return .{
         .metadata_group_id = snapshot.metadata_group_id,
+        .statement_timeline = table.statement_timeline,
         .metadata_incarnation = snapshot.metadata_incarnation,
         .catalog_revision = snapshot.catalog_revision,
         .table_id = table.table_id,
@@ -3214,6 +3257,7 @@ pub const RoutedSpanSnapshot = struct {
     group_ids: []u64,
     metadata_group_id: u64,
     metadata_incarnation: ?metadata_api.MetadataClusterIncarnation,
+    statement_timeline: @FieldType(metadata_api.CatalogRouteFence, "statement_timeline") = null,
     table_id: u64,
     catalog_revision: u64,
     topology_epoch: u64,
@@ -3227,6 +3271,7 @@ pub const RoutedSpanSnapshot = struct {
     pub fn fenceAt(self: @This(), index: usize) metadata_api.CatalogRouteFence {
         return .{
             .metadata_group_id = self.metadata_group_id,
+            .statement_timeline = self.statement_timeline,
             .metadata_incarnation = self.metadata_incarnation,
             .catalog_revision = self.catalog_revision,
             .table_id = self.table_id,
@@ -3255,6 +3300,7 @@ pub const RoutedSpanSnapshot = struct {
             .routes = routes,
             .group_ids = group_ids,
             .metadata_group_id = plan.metadata_group_id,
+            .statement_timeline = plan.statement_timeline,
             .metadata_incarnation = plan.metadata_incarnation,
             .table_id = plan.table_id,
             .catalog_revision = plan.catalog_revision,
@@ -3281,6 +3327,7 @@ pub fn validateCatalogRouteFenceUntil(
     if (plan.metadata_group_id != fence.metadata_group_id or
         !std.meta.eql(plan.metadata_incarnation, fence.metadata_incarnation) or
         plan.table_id != fence.table_id or
+        !std.meta.eql(plan.statement_timeline, fence.statement_timeline) or
         plan.topology_epoch != fence.topology_epoch or
         plan.groups.len != 1 or
         !std.meta.eql(plan.groups[0], fence.route))
@@ -3318,7 +3365,7 @@ pub fn routedDocumentKeysSnapshotWithBudget(alloc: std.mem.Allocator, catalog: C
         try budget.checkpoint();
         const fence = routed.fence() orelse return error.TopologyChanged;
         if (first) |previous| {
-            if (previous.metadata_group_id != fence.metadata_group_id or !std.meta.eql(previous.metadata_incarnation, fence.metadata_incarnation) or previous.catalog_revision != fence.catalog_revision or previous.table_id != fence.table_id or previous.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
+            if (previous.metadata_group_id != fence.metadata_group_id or !std.meta.eql(previous.metadata_incarnation, fence.metadata_incarnation) or previous.catalog_revision != fence.catalog_revision or previous.table_id != fence.table_id or previous.topology_epoch != fence.topology_epoch or !std.meta.eql(previous.statement_timeline, fence.statement_timeline)) return error.TopologyChanged;
         } else first = fence;
         if (seen.contains(fence.route.group_id)) continue;
         try seen.put(alloc, fence.route.group_id, {});
@@ -3328,7 +3375,7 @@ pub fn routedDocumentKeysSnapshotWithBudget(alloc: std.mem.Allocator, catalog: C
     const fence = first.?;
     const owned_routes = try routes.toOwnedSlice(alloc);
     errdefer alloc.free(owned_routes);
-    return .{ .routes = owned_routes, .group_ids = try groups.toOwnedSlice(alloc), .metadata_group_id = fence.metadata_group_id, .metadata_incarnation = fence.metadata_incarnation, .catalog_revision = fence.catalog_revision, .table_id = fence.table_id, .topology_epoch = fence.topology_epoch };
+    return .{ .routes = owned_routes, .group_ids = try groups.toOwnedSlice(alloc), .metadata_group_id = fence.metadata_group_id, .statement_timeline = fence.statement_timeline, .metadata_incarnation = fence.metadata_incarnation, .catalog_revision = fence.catalog_revision, .table_id = fence.table_id, .topology_epoch = fence.topology_epoch };
 }
 
 pub fn routedSpanSnapshot(
@@ -4356,7 +4403,7 @@ fn consumerTests() type {
                         const gen = try acquire(ptr, budget, false);
                         defer gen.release();
                         const current = try generationDecisionRoute(gen, req.table_name, check.route.group_id, budget);
-                        stable = current.table_id == req.table_id and current.topology_epoch == check.topology_epoch and std.meta.eql(current.route, check.route);
+                        stable = current.table_id == req.table_id and check.matches(current.topology_epoch, current.statement_timeline, current.route);
                     };
                     return .{ .stable = stable, .route_checked = req.route_check != null, .metadata_group_id = cut.status.metadata_group_id, .metadata_incarnation = cut.status.metadata_incarnation, .catalog_revision = 1 };
                 }

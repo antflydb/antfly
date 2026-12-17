@@ -170,6 +170,8 @@ pub const Read = struct {
         errdefer owner.pin.deinit();
         const schema = owner.pin.schemaVersion();
         if (input.schema_version != null and input.schema_version != schema) return error.SchemaVersionChanged;
+        const window = if (@hasDecl(DB.RankedStatement, "visibilityWindow")) try owner.pin.visibilityWindow() else null;
+        if (window != null and owner.pin.publicationId() == null) return error.CatalogGenerationChanged;
         // An earlier local view needs a shared frontier certificate to
         // participate in a distributed cut. Never silently combine it.
         if (owner.pin.revision() < target and owner.pin.publicationId() == null) return error.IndexRebuilding;
@@ -185,7 +187,7 @@ pub const Read = struct {
             .target_identity_generation = try db.currentIdentityReadGenerationForRequest(null),
             .projection_ready = owner.pin.projectionReady(),
             .publication = owner.pin.publicationId(),
-            .visibility_window = if (@hasDecl(DB.RankedStatement, "visibilityWindow")) try owner.pin.visibilityWindow() else null,
+            .visibility_window = window,
             .sequence_domain = if (@hasDecl(DB.RankedStatement, "sequenceDomain")) owner.pin.sequenceDomain() else null,
             .range_digest = rangeDigest(owner.pin.owner_range.start, owner.pin.owner_range.end),
         };

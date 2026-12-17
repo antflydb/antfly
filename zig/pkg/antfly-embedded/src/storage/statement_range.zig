@@ -90,6 +90,9 @@ pub const Command = union(enum) {
     commit: Assignment,
     prepare: struct { id: Id, vote: Assignment },
     resolve: struct { id: Id, commit: ?Time },
+    /// The participant has a durable BEGIN but never voted. An abort
+    /// records the decision without releasing another transaction's debt.
+    abort_unprepared: Id,
     confirm: struct { id: Id, commit: ?Time },
     close: Time,
 };
@@ -484,6 +487,12 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
             try txn.delete(&(intent_prefix ++ r.id));
             const terminal = Outcome{ .commit = r.commit };
             try txn.put(&decisionKey(r.id), &terminal.encode(r.id));
+        },
+        .abort_unprepared => |id| {
+            if (try raw(txn, &intentKey(id)) != null or try outcome(txn, id) != null)
+                return error.InvalidTimelineDecision;
+            const terminal = Outcome{ .commit = null };
+            try txn.put(&decisionKey(id), &terminal.encode(id));
         },
         .confirm => |r| {
             // A new log position can repeat a lost phase-two response.

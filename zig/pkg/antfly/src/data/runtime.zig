@@ -44600,7 +44600,7 @@ fn runThreeDataServerReplicatedTransitionVoprHistory(
                 if (input.route_check) |check| {
                     result.route_checked = true;
                     const current = catalog_api.generationDecisionRoute(generation, input.table_name, check.route.group_id, .{}) catch null;
-                    result.stable = result.stable and current != null and current.?.topology_epoch == check.topology_epoch and std.meta.eql(current.?.route, check.route);
+                    result.stable = result.stable and current != null and check.matches(current.?.topology_epoch, current.?.statement_timeline, current.?.route);
                 }
                 if (input.table_batch) |batch| {
                     result.tables_checked = true;
@@ -56660,7 +56660,7 @@ fn consumerTests() type {
                         .metadata_group_id = current.metadata_group_id,
                         .metadata_incarnation = current.metadata_incarnation,
                         .catalog_revision = current.catalog_revision,
-                        .stable = current.table_id == request.table_id and current.topology_epoch == check.topology_epoch and std.meta.eql(current.route, check.route),
+                        .stable = current.table_id == request.table_id and check.matches(current.topology_epoch, current.statement_timeline, current.route),
                         .route_checked = true,
                     };
                 }

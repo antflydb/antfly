@@ -349,8 +349,13 @@ pub const DecisionAdmissionRequest = struct {
     pub const RouteCheck = struct {
         topology_epoch: u64,
         route: CatalogGroupRoute,
+        statement_timeline: ?table_manager.TableRecord.StatementTimeline = null,
         // The caller already verified this exact route on this revision.
         verified_revision: ?u64 = null,
+
+        pub fn matches(self: @This(), epoch: u64, timeline: ?table_manager.TableRecord.StatementTimeline, route: CatalogGroupRoute) bool {
+            return self.topology_epoch == epoch and std.meta.eql(self.statement_timeline, timeline) and std.meta.eql(self.route, route);
+        }
     };
 };
 pub const DecisionAdmission = struct {

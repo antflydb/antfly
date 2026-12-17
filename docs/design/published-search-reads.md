@@ -11,6 +11,13 @@ A coverage gap never changes visibility.
 Follow the [commit and replay design](statement-visibility.md). It
 supersedes proposals to replicate an archive of observed cuts.
 
+**Storage checkpoint.** On the merged bases for #2166 and #2167,
+`zig build antfly-statement-apply-test statement-metadata-test antfly-api-ranked-cohort-test statement-admission-test -Dstrip=true -j1`
+passed 102 test executions on main and 83 on v0.3.x including overlapping
+suites, with zero skips or reported leaks. This covers catalog admission,
+restore rejection and pre-vote aborts. Live timeline activation and
+sustained qualification remain open.
+
 - [ ] **Commit ordering.** Fast writes and distributed decisions share
   a visibility timeline. Prove delayed resolution, clock rollback,
   stale proposals, restore and splits cannot reopen a closed instant.
@@ -79,6 +86,31 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
   and cannot hide a lineage mismatch. The combined
   `zig build antfly-api-ranked-cohort-test statement-admission-test antfly-api-owner-authorization-test -Dstrip=true -j1`
   passed 52 on main and 51 on v0.3.x with zero skips or leaks.
+- [x] **Hybrid coverage during replay.** After merging bases
+  `8331c255f0` and `05c5e8e558`, the combined suite above passed 53 on
+  main and 52 on v0.3.x. Adding four Lite and LSM multi-list cases to
+  `zig build statement-admission-test -Dstrip=true -j1` gave 18 and 17
+  passes. With revision 1 pinned and revision 2 committed, the exclusive
+  distance gate must remove the second list's vote before reduction.
+  The expected sum changes from 12 to 5 with and without text.
+- [x] **Cohort cutover checks.** With the required lineage supplied by
+  the caller, reject all-legacy, unanimously wrong and mixed owner
+  replies before legacy admission. Release every pin. The corrected
+  `zig build statement-metadata-test antfly-api-ranked-cohort-test statement-admission-test -Dstrip=true -j1`
+  ran 92 test executions on main and 74 on v0.3.x, including runner
+  overlap. Both passed without skips or leaks. This checkpoint preceded
+  compact lookup and recovery hardening.
+- [ ] **Transaction recovery.** Reopen after partial prepare and after
+  commit before notification. Prove the exact roster and instant reach
+  phase two. Reject lost or mismatched evidence and concurrent conflicting
+  decisions. Retire metadata only after durable acknowledgments.
+- [ ] **Table activation evidence.** Preserve legacy encodings and epochs.
+  Persist a validated table lineage through metadata recovery and compact
+  routing. Reject proof omission, unanimous wrong lineage, mixed owners
+  and tokens from earlier histories. Verify release of pins and fences.
+- [ ] **Direct admission.** Require a closed instant on the selected
+  primary for direct text, vector and hybrid execution. Exercise a
+  pending assignment, an older eligible pin and cancellation at a floor.
 - [ ] Prevent a complete route from silently reverting to legacy after
   migration. Bind activation to durable topology and test replacement
   of every owner with a peer lacking interval support.

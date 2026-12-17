@@ -206,6 +206,22 @@ logical instant, legacy version and ordered roster from one pinned
 primary read. Only a trusted decision channel may propagate this value.
 The storage hook does not authenticate network messages.
 
+A coordinator can abort after BEGIN and before every participant votes.
+Only a known pending record with no prepare and zero intent revision
+may take the unprepared abort path. Persist its abort and receipt in
+one transaction. Leave other reservations untouched. A prepared record
+with a missing vote is inconsistent and cannot take this path. An
+identical retry at a later position confirms the original outcome.
+
+A recovery page distinguishes legacy rows, pending work, participants,
+valid decisions and inconsistent evidence. Bind a terminal decision to
+its owner, transaction ID, status, version, logical instant and ordered
+roster. Recheck them under one native read before delivery. A terminal
+abort has an explicit outcome with no commit time. An absent outcome
+cannot substitute for an abort. Follow the original authenticated
+decision path through acknowledgment and retirement. Defer delivery
+if the receiving executor cannot process logical decisions.
+
 For the current primary root a conservative readable interval starts
 at its greatest assignment and ends just after the durable close.
 Every change installed in the root precedes or equals the lower endpoint.
@@ -274,6 +290,34 @@ use previously witnessed cuts. The logical instant stays internal until the writ
 and every participating operator negotiate the same timeline.
 
 ## Migration and failure tests
+
+Negotiate timeline support explicitly. At the #2180 and #2181 bases,
+`common/data_raft_protocol.zig` advertises batch protocol 82 on main
+and 31 on v0.3.x. Even the same scalar-window retirement feature has
+different values (76 and 31). A numeric comparison across these branches
+cannot prove timeline support. Require the same named format and lineage
+on the full voting and recovery set before writing a baseline. Replicas
+that cannot interpret a close must reject the entry before advancing
+their applied position. Enforce the activated lineage on read admission
+even if every replacement owner omits its window.
+
+Activation is one metadata Raft compare-and-swap on the table definition.
+Persist a server-owned format, monotonic activation epoch and lineage.
+Derive the lineage once from the metadata incarnation, table ID, epoch
+and format. Preserve it across placement changes. A restore that forks
+history needs a fresh lineage. Ordinary schema updates must preserve it.
+Include activation in the routing epoch, compact projections, borrowed
+routes and participant fences. A coordinator must know the required
+lineage before collecting pins. Agreement among replacement replicas
+alone cannot establish which history is authoritative.
+
+Fence admission while draining legacy intents, invalidating pre-baseline
+publications and installing matching owner receipts. Keep an interrupted
+transition fenced until recovery verifies every receipt against the
+committed descriptor. Reject old freshness tokens and retained snapshots
+across this boundary, even when the physical sequence numbers coincide.
+Test complete owner replacement with absent proofs and with unanimous
+proofs for another lineage. Neither case may use a cached witness.
 
 Version the Raft command, durable decision, replay record and storage
 snapshot together. Require every writer and recovery path to support the

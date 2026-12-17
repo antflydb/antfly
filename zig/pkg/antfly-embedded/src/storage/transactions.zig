@@ -697,6 +697,7 @@ const TimelineEffect = struct {
         const id = switch (self.command) {
             .prepare => |v| v.id,
             .resolve => |v| v.id,
+            .abort_unprepared => |aborted| aborted,
             .confirm => |v| v.id,
             else => return error.InvalidTimelineRecord,
         };
@@ -2787,6 +2788,13 @@ pub const TxnManager = struct {
                 if (record.status != status or (status == .committed and record.commit_version != timestamp))
                     return error.InvalidTimelineDecision;
                 break :blk .{ .entry = decision.entry, .command = .{ .confirm = .{ .id = txn_id, .commit = decision.commit } } };
+            }
+            // A failed prepare can leave a durable BEGIN on the
+            // coordinator or a participant. Missing evidence on a prepared
+            // record must still fail through the ordinary reservation check.
+            if (status == .aborted and !was_terminal and record.prepared_known and !record.prepared and record.intent_revision == 0) {
+                if (decision.votes.len != 0) return error.InvalidVote;
+                break :blk .{ .entry = decision.entry, .command = .{ .abort_unprepared = txn_id } };
             }
             break :blk .{ .entry = decision.entry, .votes = decision.votes, .command = .{ .resolve = .{ .id = txn_id, .commit = decision.commit } } };
         } else null;
@@ -9358,6 +9366,61 @@ test "docstore statement timeline cold coordinator rejects a partial batch and r
         _ = try visibility_receipts.stageVisibility(&w, .{ .owner = Harness.owner(0), .term = 8, .index = 8, .predecessor = 7 }, .{ .close = tl.Time.tick(11) });
         try w.commit();
     }
+}
+
+test "docstore statement timeline abort recovers before prepare without consuming another vote" {
+    const a = std.testing.allocator;
+    const T = @import("statement_timeline.zig").Time;
+    const path = try tempTestPath(a, "abort-before-prepare");
+    defer a.free(path);
+    cleanupTestDir(path);
+    defer cleanupTestDir(path);
+    const owner = range_visibility.Owner{ .lineage = @splat(21), .incarnation = @splat(22) };
+    const entry = struct {
+        fn at(index: u64) range_visibility.Entry {
+            return .{ .owner = owner, .term = if (index <= 3) 1 else 2, .index = index, .predecessor = index - 1 };
+        }
+    }.at;
+    const roster = [_][]const u8{ "A", "B" };
+    const id: TxnId = @splat(43);
+    const other: TxnId = @splat(44);
+    {
+        var store = try DocStore.open(a, path, .{});
+        defer store.close();
+        var mgr = try TxnManager.init(a, &store);
+        defer mgr.deinit();
+        {
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            _ = try visibility_receipts.stageVisibility(&txn, entry(1), .{ .baseline = T.tick(1) });
+            try txn.commit();
+        }
+        try mgr.initTransaction(other, 99);
+        try mgr.writeIntentsExtraBatch(other, &.{.{ .key = "protected", .value = "held" }}, &.{}, .{ .timeline_vote = .{
+            .entry = entry(2),
+            .assignment = .{ .physical = 1, .dependency = T.tick(1), .proposed = T.tick(3) },
+        } });
+        try mgr.initTransactionWithParticipantsCreatedAtAndRole(id, 100, 100, &roster, true);
+        _ = try mgr.resolveIntentsWithExtraBatch(id, .aborted, 200, .{
+            .timeline_decision = .{ .entry = entry(3), .commit = null },
+        });
+    }
+    var store = try DocStore.open(a, path, .{});
+    defer store.close();
+    var mgr = try TxnManager.init(a, &store);
+    defer mgr.deinit();
+    const retry = try mgr.resolveIntentsWithExtraBatch(id, .aborted, 200, .{
+        .timeline_decision = .{ .entry = entry(4), .commit = null },
+    });
+    try std.testing.expect(!retry.applied);
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    const outcome = try CoordinatorDecision.read(a, &read, id);
+    defer outcome.deinit(a);
+    try std.testing.expectEqual(TxnStatus.aborted, outcome.status);
+    try std.testing.expect(outcome.logical == null);
+    try std.testing.expectEqual(T.tick(3), try range_visibility.reservation(&read, other));
+    try std.testing.expectEqual(@as(u64, 4), (try visibility_receipts.readOrderedApplyReceiptTxn(&read)).?.index);
 }
 
 test "docstore statement timeline reserves and resolves with real transaction intents" {
