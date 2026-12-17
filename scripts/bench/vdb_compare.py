@@ -423,6 +423,7 @@ def checkpoint_work(path):
             "window_entries",
             "window_bytes",
             "window_warm",
+            "edge_hint_bytes",
             "trimmed_row_bytes",
             "repacked_leaves",
             "deferred_append_repack",
@@ -1015,12 +1016,22 @@ def read(root, device):
     return r, metrics
 
 
+def grouped_reads(work):
+    calls, entries, size = (
+        work.get("published.delta.window_" + field, {}).get("total", 0)
+        for field in ("calls", "entries", "bytes")
+    )
+    return calls if calls < entries and 0 < size <= calls * 1048576 else 0
+
+
 def comparison_arms(checkpoint_policies, policy):
     if policy is not None:
         check(
             not checkpoint_policies and (policy in POLICY_FLAGS or policy == "layouts"),
             "invalid policy selection",
         )
+        if policy in ("row_io", "row_edges"):
+            return ("shipping", "row_pack", policy)
         if policy == "row_pack":
             return ("shipping", "row_batch", "row_pack")
         if policy == "row_batch":
@@ -1082,6 +1093,8 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             "row_repack": "row_wal",
             "row_batch": "row_repack",
             "row_pack": "row_batch",
+            "row_edges": "row_pack",
+            "row_io": "row_pack",
         }.get(arm)
         if parent in receipts:
             ref = receipts[parent][1]
@@ -1127,28 +1140,58 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("count")
                 ):
                     report["review"].append("missing_broad_delta_control")
-            elif arm == "row_pack":
+            elif arm in ("row_pack", "row_edges", "row_io"):
                 # Packing may remove the need for a wide idle repack.
                 # Require evidence of committed folds and matching orders.
                 triggered = counters.get("events", {}).get("wal_folded_runs", 0)
                 if not all("_ranking_proof" in receipts[k][0] for k in arms):
                     report["review"].append("missing_ordered_comparison")
-                for k in ("shipping", "row_batch"):
-                    if any(
-                        not 0 < m.get(field, 0) < receipts[k][1].get(field, 0)
-                        for field in (
-                            "guest_write_bytes_per_row",
-                            "write_bytes_per_row_through_validation",
-                        )
+                for k in ("shipping", parent):
+                    if k is None:
+                        continue
+
+                    # Cache hints do not change the serialized layout.
+                    # Equal write traffic is acceptable against packing alone.
+                    for field in (
+                        "guest_write_bytes_per_row",
+                        "write_bytes_per_row_through_validation",
                     ):
-                        report["review"].append(f"no_write_saving_vs_{k}")
+                        actual = m.get(field, 0)
+                        baseline = receipts[k][1].get(field, 0)
+                        if not (
+                            0 < actual < baseline
+                            or (k == "row_pack" and actual == baseline > 0)
+                        ):
+                            report["review"].append(f"no_write_saving_vs_{k}")
+                            break
                 if (
-                    "_ranking_proof" in receipts["row_batch"][0]
+                    parent
+                    and "_ranking_proof" in receipts[parent][0]
                     and "_ranking_proof" in r
-                    and r["_ranking_proof"]
-                    != receipts["row_batch"][0]["_ranking_proof"]
+                    and r["_ranking_proof"] != receipts[parent][0]["_ranking_proof"]
                 ):
-                    report["review"].append("replacement_order_vs_row_batch")
+                    report["review"].append(f"replacement_order_vs_{parent}")
+                if arm in ("row_edges", "row_io"):
+                    work = counters.get("work", {})
+                    if not any(
+                        work.get(f"published.{kind}.edge_hint_bytes", {}).get(
+                            "total", 0
+                        )
+                        for kind in ("delta", "compact_deltas")
+                    ):
+                        report["review"].append("no_published_edge_hints")
+                    if arm == "row_io" and not grouped_reads(work):
+                        report["review"].append("no_published_grouped_reads")
+                    for phase in ("replacement_warm", "reopened_warm"):
+                        if not m.get(phase):
+                            report["review"].append("missing_" + phase)
+                    for k in ("shipping", "row_pack"):
+                        for field in (
+                            "guest_reads_per_row",
+                            "reads_per_row_through_validation",
+                        ):
+                            if not 0 < m.get(field, 0) < receipts[k][1].get(field, 0):
+                                report["review"].append(f"no_saving_{field}_vs_{k}")
             elif arm in ("rows", "row_wal", "row_repack", "row_batch"):
                 # Clean appends can retain manifests with no discarded data.
                 # Require evidence in the installed prefix, not a build attempt.
@@ -1181,13 +1224,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     report["review"].append("no_wal_rows_pruned")
             elif arm == "patch_window":
                 work = counters.get("work", {})
-                calls, entries, size = (
-                    work.get("published.delta.window_" + field, {}).get("total", 0)
-                    for field in ("calls", "entries", "bytes")
-                )
-                triggered = (
-                    calls if calls < entries and 0 < size <= calls * 1048576 else 0
-                )
+                triggered = grouped_reads(work)
                 if (
                     not control.get("checkpoint_work", {})
                     .get("events", {})
@@ -1359,7 +1396,7 @@ if __name__ == "__main__":
     mode.add_argument(
         "--policy",
         choices=sorted([*POLICY_FLAGS, "layouts"]),
-        help="Compare shipping and one policy. layouts adds broad and rows. row_wal adds rows and row_wal. row_repack adds row_wal and row_repack. row_batch adds row_repack and row_batch. row_pack adds row_batch and row_pack.",
+        help="Compare shipping and one policy. layouts adds broad and rows. row_wal adds rows and row_wal. row_repack adds row_wal and row_repack. row_batch adds row_repack and row_batch. row_pack adds row_batch and row_pack. row_edges and row_io use row_pack as their second control.",
     )
     mode.add_argument(
         "--checkpoint-policies",

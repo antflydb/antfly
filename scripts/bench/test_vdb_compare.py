@@ -1140,6 +1140,59 @@ class CompareTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ranking changed"):
             replacement_warm(queries, oracle, search, status, 32)
 
+    def test_packed_io_requires_installed_hints_and_incremental_savings(self):
+        self.assertEqual(
+            arm_args("row_edges"),
+            arm_args("row_pack") + ["-e", "ANTFLY_EXPERIMENT_SCAN_EDGES=1"],
+        )
+        self.assertEqual(
+            arm_args("row_io"),
+            arm_args("row_edges") + ["-e", "ANTFLY_EXPERIMENT_PATCH_WINDOW=1"],
+        )
+        cut = {"target": 100, "searchable": 100, "consolidated": 100}
+        for policy in ("row_edges", "row_io"):
+            arms = ("shipping", "row_pack", policy)
+            trials = {a: fixture(a) for a in arms}
+
+            def issues(trials=trials, policy=policy):
+                return compare(trials, policy=policy)["arms"][policy]["review"]
+
+            for i, a in enumerate(arms):
+                m = trials[a][1]
+                m.update(
+                    guest_reads_per_row=3 - i,
+                    reads_per_row_through_validation=4 - i,
+                    guest_write_bytes_per_row=500 if i else 600,
+                    write_bytes_per_row_through_validation=700 if i else 800,
+                )
+                for phase in ("replacement_warm", "reopened_warm"):
+                    m[phase] = {"n": 128, "ms": {"p95": 20}, "start": cut, "end": cut}
+            candidate = trials[policy][1]
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "server.log"
+                prefix = "dense posting WAL omitted superseded rows sequence=12 payload_bytes=3456 folded_runs=2\n"
+                fields = "kind=delta window_calls=2 window_entries=4 window_bytes=32768 edge_hint_bytes=4096"
+                path.write_text(prefix + "dense checkpoint worker " + fields)
+                candidate["checkpoint_work"] = checkpoint_work(path)
+                self.assertIn("no_published_edge_hints", issues())
+                self.assertEqual(
+                    policy == "row_io", "no_published_grouped_reads" in issues()
+                )
+                path.write_text(prefix + "dense posting checkpoint published " + fields)
+                candidate["checkpoint_work"] = checkpoint_work(path)
+                self.assertEqual([], issues())
+                candidate["reads_per_row_through_validation"] = 3
+                self.assertIn(
+                    "no_saving_reads_per_row_through_validation_vs_row_pack", issues()
+                )
+                candidate["guest_write_bytes_per_row"] = 501
+                self.assertIn("no_write_saving_vs_row_pack", issues())
+                trials["row_pack"][0]["_ranking_proof"]["before"].reverse()
+                self.assertIn("replacement_order_vs_row_pack", issues())
+                for _, m in trials.values():
+                    del m["reopened_warm"]
+                self.assertIn("missing_reopened_warm", issues())
+
     def test_patch_window_requires_committed_group_reads(self):
         self.assertEqual(
             arm_args("patch_window"), ["-e", "ANTFLY_EXPERIMENT_PATCH_WINDOW=1"]

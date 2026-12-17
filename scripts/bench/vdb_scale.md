@@ -133,8 +133,12 @@ isolates storage costs and cannot qualify concurrent serving.
 
 On Linux, `ANTFLY_EXPERIMENT_SCAN_EDGES=1` excludes pages containing
 the first and last 64 bytes of each streamed quantized directory from
-the writer's clean-page discard, up to 32 MiB per native sink.
-These pages remain evictable. All file syncs and validation still run.
+the writer's clean-page discard. For native row admission it also covers
+up to 4 KiB at either end of nodes, node patches, posting states and row
+manifests. All hints share a 32 MiB limit per native sink. The
+`edge_hint_bytes` counter measures page-aligned advice issued. The kernel
+may still reclaim those pages.
+All file syncs and validation still run.
 The policy can add discard calls and compete with other working sets.
 Check serving latency under pressure and include compaction costs.
 The paired lifecycle test below clears both options on its defaults arm.
@@ -156,6 +160,16 @@ using shipping and patch_window receipts. Require publication of a
 grouped read and fewer guest reads per inserted row both through catch-up
 and through validation. Report the change in lookup time, bytes written,
 concurrent search p95 and time through searchable catch-up.
+
+To isolate optional node patch reads, add
+`ANTFLY_EXPERIMENT_NODE_PATCH_BUDGET=1` to the cold checkpoint fixture.
+On a decoded-base cache miss, an ordinary delta can emit the complete
+replacement node when it fits in 8 KiB. The builder charges the entire
+node against the lesser of 64 MiB and 1/16 of the sealed WAL bytes.
+`direct_node_bytes` reports this charge, which bounds foregone patch
+savings before file framing and alignment. This policy does not bypass
+quantized lookups or inherited patch resolution during compaction.
+Compare node lookup time and device writes as well as total reads.
 
 With `ANTFLY_BENCH_RESIDENT_PATCH=1`, the test writer constructs optional
 patches only when the base already resides in the decoded patch cache.
@@ -248,6 +262,24 @@ ordered results and fewer guest device write bytes per inserted row
 against both controls through catch-up and through validation. Report
 the WAL and installed segment sizes separately. A larger WAL can make
 the logical amplification ratio fall even when more bytes reach disk.
+
+### Compare checkpoint I/O on packed native rows
+
+Use identical builds, drivers and pre-insert snapshots. Supply shipping,
+row_pack and row_edges receipts to `vdb_compare.py --policy row_edges`.
+The last arm adds only `ANTFLY_EXPERIMENT_SCAN_EDGES=1` to packing.
+For mixed layouts try `--policy row_io` with row_io as the third arm.
+It also enables grouped quantized patch reads. A fully native workload
+can bypass those lookups entirely. Report that as an unexercised policy.
+
+Require committed WAL folds, published edge hints, ordered agreement,
+warm replacement timings before and after restart, and fewer physical
+reads than both controls through catch-up and validation. Require lower
+device write bytes than shipping and no increase against packing alone.
+For row_io also require a grouped read on a published delta. Inspect
+`checkpoint_hints` in the focused fixture to check the loaded and drained
+prefixes separately. A lower checkpoint read count can move I/O into
+subsequent queries, so include the first and steady waves.
 
 ### Gate search through consolidation
 
@@ -509,6 +541,50 @@ the same experimental configuration wrote 5,193,728 device bytes and
 two drains. Packing reduced these counts to 225 and 310, with at most
 five chunks per indebted leaf. Debt cleared in every arm. Keep these
 options experimental pending larger paired runs.
+
+### Packed native rows with admission metadata retention
+
+The original edge policy above applied only to classic directories.
+Instrumentation showed zero grouped patch reads and just 8 KiB of
+edge hints in the two-window packed case. For the native extension,
+compare the same policy with patch windows off and admission retention
+off or on. Across those two windows, reads fell from 374 to 200 and
+active drain from 823 to 314 ms. Write bytes stayed at 3,960,832.
+The faster worker overlapped only nine probes, so the two-window
+candidate failed the pooled sample requirement on both branches.
+
+For a longer diagnostic on main, use the same throttled Linux Debug
+configuration with 16,384 rows, prefix 4,096 and six windows. Enable
+DB policy, batched reranking, native base, trimmed WAL, ingestion
+repacking, batched consolidation, private append packing, scan edges,
+restart profiling and the pooled p95 requirement. Leave patch windows
+and the optional node patch budget off. Times are p95 ms for the
+last window except pooled overlap and paired measurements.
+
+| Measurement | PR defaults | Packed with admission retention |
+|---|---:|---:|
+| Ingestion | 18.85 | 10.05 |
+| Published warm before drain | 29.44 | 27.54 |
+| Worker overlap (requests) | 28.92 (133) | 26.55 (32) |
+| Drained warm | 29.32 | 25.59 |
+| Live paired | 28.98 | 25.73 |
+| Reopened paired | 25.89 | 22.82 |
+| Active apply rows/s | 2,553 | 4,140 |
+| Active drain across windows, s | 4.03 | 1.22 |
+| Additional scheduler wait, s | 0 | 34.37 |
+| Device reads | 1,859 | 709 |
+| Device read bytes | 9,232,384 | 4,685,824 |
+| Device write bytes | 15,867,904 | 15,507,456 |
+| WAL plus segments / WAL | 2.51 | 2.12 |
+| Logical bytes per inserted row | 1,279 | 1,250 |
+
+Both arms matched ordered IDs and recovered 508/800 exhaustive hits.
+All six steady windows passed. Reopen rose from 26.4 to 41.2 ms.
+The last window went from 707 chunks across 164 leaves to zero debt.
+The final 27 leaves required a second turn after a 27.8 s policy wait.
+Serving continued during the wait. Include it in time to consolidation,
+and keep the active apply rate separate from end-to-end throughput.
+These results do not qualify a default change.
 
 ### Focused consolidation measurement, December 17
 
