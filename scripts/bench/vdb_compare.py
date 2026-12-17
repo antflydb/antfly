@@ -937,6 +937,8 @@ def comparison_arms(checkpoint_policies, policy):
             not checkpoint_policies and (policy in POLICY_FLAGS or policy == "layouts"),
             "invalid policy selection",
         )
+        if policy == "row_batch":
+            return ("shipping", "row_repack", "row_batch")
         if policy == "row_repack":
             return ("shipping", "row_wal", "row_repack")
         if policy == "row_wal":
@@ -982,7 +984,11 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
         report = review(r, m, control)
         # A combined improvement over shipping can conceal a regression
         # from the last switch. Compare against its actual parent too.
-        parent = {"row_wal": "rows", "row_repack": "row_wal"}.get(arm)
+        parent = {
+            "row_wal": "rows",
+            "row_repack": "row_wal",
+            "row_batch": "row_repack",
+        }.get(arm)
         if parent in receipts:
             ref = receipts[parent][1]
             isolated = review(r, m, ref)
@@ -1025,7 +1031,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("count")
                 ):
                     report["review"].append("missing_broad_delta_control")
-            elif arm in ("rows", "row_wal", "row_repack"):
+            elif arm in ("rows", "row_wal", "row_repack", "row_batch"):
                 # Clean appends can retain manifests with no discarded data.
                 # Require evidence in the installed prefix, not a build attempt.
                 triggered = (
@@ -1033,13 +1039,25 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("published.delta.row_manifests", {})
                     .get("max", 0)
                 )
-                if arm == "row_repack" and not (
+                if arm == "row_batch":
+                    # A classic plan can emit at most 64 leaf repacks.
+                    # Only count a published delta beyond that limit.
+                    if (
+                        counters.get("work", {})
+                        .get("published.delta.repacked_leaves", {})
+                        .get("max", 0)
+                        <= 64
+                    ):
+                        report["review"].append("no_wide_repack_published")
+                    if "_ranking_proof" not in base or "_ranking_proof" not in r:
+                        report["review"].append("missing_ordered_comparison")
+                if arm in ("row_repack", "row_batch") and not (
                     counters.get("work", {})
                     .get("published.delta.deferred_append_repack", {})
                     .get("total", 0)
                 ):
                     report["review"].append("no_append_repack_deferred")
-                if arm in ("row_wal", "row_repack") and not counters.get(
+                if arm in ("row_wal", "row_repack", "row_batch") and not counters.get(
                     "events", {}
                 ).get("omitted_row_payload_bytes"):
                     report["review"].append("no_wal_rows_pruned")
@@ -1175,7 +1193,7 @@ if __name__ == "__main__":
     mode.add_argument(
         "--policy",
         choices=sorted([*POLICY_FLAGS, "layouts"]),
-        help="Compare shipping and one policy. layouts adds broad and rows. row_wal adds rows and row_wal. row_repack adds row_wal and row_repack.",
+        help="Compare shipping and one policy. layouts adds broad and rows. row_wal adds rows and row_wal. row_repack adds row_wal and row_repack. row_batch adds row_repack and row_batch.",
     )
     mode.add_argument(
         "--checkpoint-policies",

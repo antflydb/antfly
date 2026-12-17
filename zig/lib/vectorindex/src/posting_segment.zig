@@ -597,6 +597,42 @@ pub const Reader = struct {
         return latest;
     }
 
+    // Keys are ordered by (id, kind, sequence). Most IDs in a rerank
+    // batch miss a given overlay. A single seek past the leaf binding can
+    // rule out both a value and its tombstone, even for gapped vector IDs.
+    fn latestMetadataIndex(self: Reader, id: PostingId) !?usize {
+        // init validated the entire sorted directory. Read only the
+        // fixed-width key prefix on the search path, never payload offsets.
+        var i: usize = 0;
+        var hi = self.entry_count;
+        while (i < hi) {
+            const mid = i + (hi - i) / 2;
+            const key = self.data[self.index_offset + mid * index_entry_size ..][0..9];
+            const candidate = readU64(key[0..8]);
+            if (candidate < id or (candidate == id and key[8] < @backingInt(EntryKind.vector_metadata)))
+                i = mid + 1
+            else
+                hi = mid;
+        }
+        if (i == self.entry_count) return null;
+        const first = try self.indexEntry(i);
+        if (first.posting_id != id) return null;
+        // Other record families can share this numeric ID. Retain the
+        // bounded seek in that case rather than walking unrelated history.
+        if (first.kind != .vector_metadata and first.kind != .vector_metadata_tombstone) {
+            if (@backingInt(first.kind) > @backingInt(EntryKind.vector_metadata_tombstone)) return null;
+            return self.latestIndex(id, .vector_metadata_tombstone);
+        }
+        // Same precedence as the point API: newest value if present,
+        // otherwise newest tombstone. Verify only the selected payload.
+        while (i + 1 < self.entry_count) {
+            const next = try self.indexEntry(i + 1);
+            if (next.posting_id != id or next.kind != first.kind) break;
+            i += 1;
+        }
+        return i;
+    }
+
     fn lowerBound(self: Reader, posting_id: PostingId, kind: EntryKind, sequence: u64) usize {
         var lo: usize = 0;
         var hi: usize = self.entry_count;
@@ -697,11 +733,22 @@ pub fn resolveMetadataDeltasFiltered(deltas: []VerifiedReader, ids: []const u64,
         for (ids, 0..) |id, i| {
             if (resolved[i]) continue;
             if (@TypeOf(filter) != @TypeOf(null) and !filter.mayContain(remaining, hashes[i])) continue;
-            if (try deltas[remaining].getValue(id, .vector_metadata)) |value| {
-                values[i] = value;
-            } else if (try deltas[remaining].getValue(id, .vector_metadata_tombstone)) |_| {
-                values[i] = null;
-            } else continue;
+            // Keep ordinary probes as the control until the optional
+            // generation filters have passed the full lifecycle gate.
+            if (@TypeOf(filter) == @TypeOf(null)) {
+                if (try deltas[remaining].getValue(id, .vector_metadata)) |value| {
+                    values[i] = value;
+                } else if (try deltas[remaining].getValue(id, .vector_metadata_tombstone)) |_| {
+                    values[i] = null;
+                } else continue;
+                resolved[i] = true;
+                continue;
+            }
+            const reader = &deltas[remaining];
+            const index = (try reader.reader.latestMetadataIndex(id)) orelse continue;
+            const entry = try reader.reader.indexEntry(index);
+            const value = try reader.verifiedValue(index, entry);
+            values[i] = if (entry.kind == .vector_metadata) value else null;
             resolved[i] = true;
         }
     }
@@ -1388,4 +1435,41 @@ test "immutable metadata overlays preserve deletion, resurrection and newer pinn
     for (values, filtered_values) |expected, actual| {
         if (expected) |value| try std.testing.expectEqualStrings(value, actual.?) else try std.testing.expect(actual == null);
     }
+}
+
+test "immutable metadata lookup matches two point probes through mixed records and corrupt deletions" {
+    const alloc = std.testing.allocator;
+    var writer = Writer.init(alloc);
+    defer writer.deinit();
+    for (0..256) |id| {
+        if (id % 2 == 0) try writer.appendValueBorrowedAt(id, .vector_leaf, 1, "leaf");
+        if (id % 3 == 0) try writer.appendValueBorrowedAt(id, .vector_leaf_tombstone, 2, "");
+        if (id % 5 == 0) try writer.appendValueBorrowedAt(id, .vector_metadata_tombstone, 2, "");
+        if (id % 7 == 0) {
+            try writer.appendValueBorrowedAt(id, .vector_metadata, 1, "older");
+            try writer.appendValueBorrowedAt(id, .vector_metadata, 3, "newer");
+        }
+        if (id % 11 == 0) try writer.appendValueBorrowedAt(id, .row_chunk, 1, "chunk");
+    }
+    try writer.appendValueBorrowedAt(258, .vector_metadata_tombstone, 1, "delete");
+    const bytes = try writer.build();
+    defer alloc.free(bytes);
+    var reader = try VerifiedReader.init(alloc, bytes);
+    defer reader.deinit();
+    for (0..260) |id| {
+        const expected = (try reader.reader.latestIndex(id, .vector_metadata)) orelse
+            try reader.reader.latestIndex(id, .vector_metadata_tombstone);
+        try std.testing.expectEqual(expected, try reader.reader.latestMetadataIndex(id));
+    }
+    const entry = try reader.reader.indexEntry((try reader.reader.latestMetadataIndex(258)).?);
+    bytes[entry.offset] ^= 1;
+    var values = [_]?[]const u8{null};
+    var resolved = [_]bool{false};
+    const All = struct {
+        pub fn mayContain(_: @This(), _: usize, _: u64) bool {
+            return true;
+        }
+    };
+    try std.testing.expectError(error.PostingSegmentChecksumMismatch, resolveMetadataDeltasFiltered(@as(*[1]VerifiedReader, @ptrCast(&reader)), &.{258}, &values, &resolved, &.{258}, All{}));
+    try std.testing.expect(!resolved[0]);
 }
