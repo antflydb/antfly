@@ -1013,6 +1013,10 @@ def summarize(log, *, payload_only=False):
     )
     result["steady_p95_regression_pct"] = {
         "windows": result["phase_p95_regression_pct"]["drained_warm"],
+        "window_pairs": [
+            100 * (int(pair["candidate_ns"]) / int(pair["defaults_ns"]) - 1)
+            for pair in intermediate
+        ],
         **{
             p: 100
             * (
@@ -1203,7 +1207,10 @@ def lifecycle_costs(run):
                 - 1
             ),
             "steady": max(
-                *steady["windows"], steady["live_pair"], steady["interleaved"]
+                *steady["windows"],
+                *steady["window_pairs"],
+                steady["live_pair"],
+                steady["interleaved"],
             ),
         },
         "charged_rows_s_change_pct": relative(lambda a: a["apply_and_drain_rows_s"]),

@@ -570,6 +570,9 @@ class Lifecycle(unittest.TestCase):
         costs = lifecycle_costs(result)
         self.assertAlmostEqual(costs["worst_p95_change_pct"]["steady"], 4)
         self.assertEqual(costs["worst_p95_change_pct"]["worker_paired"], 100)
+        self.assertEqual(result["steady_p95_regression_pct"]["window_pairs"], [])
+        result["steady_p95_regression_pct"]["window_pairs"] = [-2, 7, 3]
+        self.assertEqual(lifecycle_costs(result)["worst_p95_change_pct"]["steady"], 7)
         self.assertEqual(result["rows"]["pacing_wait_s"], 1e-7)
         self.assertEqual(result["rows"]["admission_pause_s"], 5e-7)
         with self.assertRaisesRegex(ValueError, "missing admission counters"):
