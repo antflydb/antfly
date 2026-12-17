@@ -114,6 +114,42 @@ fn search(idx: *Index, i: usize) ![k]u64 {
     }
     return order;
 }
+// Score the deterministic synthetic corpus independently of HBC after all
+// timings. Compare cosine similarities at the exact cutoff to allow ties.
+fn checkRecall(idx: *Index, data: []const [dims]f32, alloc: std.mem.Allocator) !void {
+    const scores = try alloc.alloc(f64, data.len);
+    defer alloc.free(scores);
+    const count = 256;
+    var total: usize = 0;
+    for (0..count) |i| {
+        const q = vector(1000000 + i);
+        var top: [k]f64 = @splat(-std.math.inf(f64));
+        for (data, scores) |*row, *score| {
+            // Query norm is constant within one ranking.
+            var dot: f64 = 0;
+            var norm: f64 = 0;
+            for (row.*, q) |v, u| {
+                dot += @as(f64, v) * u;
+                norm += @as(f64, v) * v;
+            }
+            score.* = dot / @sqrt(norm);
+            if (!std.math.isFinite(score.*)) return error.InvalidCosine;
+            if (score.* <= top[k - 1]) continue;
+            var j: usize = k - 1;
+            while (j > 0 and score.* > top[j - 1]) : (j -= 1) top[j] = top[j - 1];
+            top[j] = score.*;
+        }
+        const ids = try search(idx, i);
+        var hits: usize = 0;
+        for (ids) |id| {
+            if (id == 0 or id > data.len) return error.InvalidHit;
+            if (scores[id - 1] >= top[k - 1]) hits += 1;
+        }
+        total += hits;
+        std.debug.print("quick_oracle query={} hits={}\n", .{ i, hits });
+    }
+    std.debug.print("quick_recall k={} queries={} hits={} possible={}\n", .{ k, count, total, count * k });
+}
 fn ranking(idx: *Index) !Order {
     var out: Order = undefined;
     for (&out, 0..) |*v, i| v.* = try search(idx, i);
@@ -369,6 +405,9 @@ pub fn main(init: std.process.Init) !void {
     if (idx.stats().active_count != items.len) return error.LostWrites;
     try steady(&idx, final, "reopened", times[0..64]);
     std.debug.print("quick_reopen_and_search_us={} ordered_hash={x}\n", .{ (now() - restart) / 1000, std.hash.Wyhash.hash(0, std.mem.asBytes(&final)) });
+    if (std.c.getenv("ANTFLY_BENCH_HBC_RECALL")) |v| {
+        if (std.mem.eql(u8, std.mem.span(v), "1")) try checkRecall(&idx, data, alloc);
+    }
 }
 
 test "latency sample count can exceed storage and retain long stalls" {

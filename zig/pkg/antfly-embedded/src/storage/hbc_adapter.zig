@@ -21757,6 +21757,20 @@ pub const HBCIndex = struct {
         return .appended;
     }
 
+    /// An immediate split publishes both children in this transaction.
+    /// Do not overwrite a potentially reusable prefix with a transient
+    /// oversized payload. Existing overlays must still force exact routing.
+    pub fn deferImmediateSplitPayload(self: *HBCIndex, leaf: *const Node) bool {
+        return self.experimental_posting_capture_enabled and
+            self.experimental_posting_capture_owner == .source and
+            self.experimental_posting_mutation_base_generation != null and
+            self.hasExternalVectorLoader() and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_IMMEDIATE_SPLIT_REUSE") and
+            platform.env.getenvBoolDefault("ANTFLY_HBC_SPLIT_REUSE", true) and
+            !self.experimental_posting_captured_values.contains(experimentalPostingValueKey(leaf.id, .quantized_checkpoint)) and
+            !self.experimental_posting_captured_rows.contains(leaf.id);
+    }
+
     fn splitFallback(comptime reason: []const u8) ?vectorindex_hbc_runtime.NativeLeafScanView {
         if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_SPLIT_REUSE"))
             std.debug.print("split_fallback reason={s}\n", .{reason});
