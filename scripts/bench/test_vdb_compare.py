@@ -891,7 +891,7 @@ class CompareTests(unittest.TestCase):
             log = Path(tmp) / "server.log"
             log.write_text(
                 "dense checkpoint patch costs sequence=3 attempts=5 hits=2 hit_bytes=81 node_lookup_ns=1000000 quantized_lookup_ns=5000000 encode_ns=1000000\n"
-                "dense checkpoint patch costs sequence=4 attempts=4 hits=0 hit_bytes=0 node_lookup_ns=3000000 quantized_lookup_ns=7000000 encode_ns=2000000\n"
+                "dense checkpoint patch costs sequence=4 attempts=4 hits=0 hit_bytes=0 node_bases=2 node_patches=1 node_saved=79 quantized_bases=1 quantized_patches=0 quantized_saved=0 node_lookup_ns=3000000 quantized_lookup_ns=7000000 encode_ns=2000000\n"
                 "dense checkpoint completion blockers lock_deferrals=7 during_source_capture=1 skipped_observations=3 source_capture_overlap_ns=5000000\n"
                 "dense checkpoint completion blockers lock_deferrals=2 source_capture_overlap_ns=1000000\n"
                 "dense posting checkpoint published kind=delta patches=6\n"
@@ -902,6 +902,10 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(work["patch costs.attempts"]["total"], 9)
         self.assertEqual(work["patch costs.hits"]["total"], 2)
         self.assertEqual(work["patch costs.hit_bytes"]["total"], 81)
+        self.assertEqual(work["patch costs.node_bases"]["total"], 2)
+        self.assertEqual(work["patch costs.node_patches"]["total"], 1)
+        self.assertEqual(work["patch costs.node_saved"]["total"], 79)
+        self.assertEqual(work["patch costs.quantized_saved"]["total"], 0)
         self.assertEqual(work["published.delta.patches"]["total"], 6)
         self.assertEqual(work["completion blockers.lock_deferrals"]["total"], 9)
         self.assertEqual(work["completion blockers.skipped_observations"]["total"], 3)
@@ -1204,7 +1208,7 @@ class CompareTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "server.log"
                 prefix = "dense posting WAL omitted superseded rows sequence=12 payload_bytes=3456 folded_runs=2\n"
-                fields = "kind=delta window_calls=2 window_entries=4 window_bytes=32768 edge_hint_bytes=4096"
+                fields = "kind=delta window_calls=2 window_entries=4 window_bytes=32768 edge_hint_bytes=4096 direct_node_bytes=512"
                 path.write_text(prefix + "dense checkpoint worker " + fields)
                 candidate["checkpoint_work"] = checkpoint_work(path)
                 self.assertIn("no_published_edge_hints", issues())
@@ -1213,6 +1217,12 @@ class CompareTests(unittest.TestCase):
                 )
                 path.write_text(prefix + "dense posting checkpoint published " + fields)
                 candidate["checkpoint_work"] = checkpoint_work(path)
+                self.assertEqual(
+                    candidate["checkpoint_work"]["work"][
+                        "published.delta.direct_node_bytes"
+                    ]["total"],
+                    512,
+                )
                 if policy in ("row_cache", "row_directory"):
                     self.assertIn("no_published_compact_hints", issues())
                     path.write_text(

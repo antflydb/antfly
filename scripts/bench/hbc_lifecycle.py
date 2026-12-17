@@ -25,6 +25,85 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
+def matched_idle(records, windows):
+    """Pair only positions that overlapped a worker in both layouts."""
+    if not any(k in ("pause", "burst") for k, _ in records):
+        return None
+    pauses = {"defaults": {}, "rows": {}}
+    samples = {arm: {} for arm in pauses}
+    owner = None
+    for kind, r in records:
+        if kind == "window":
+            owner = r["arm"]
+            window = int(r["window"])
+        elif kind == "idle":
+            owner = None
+        elif kind in ("pause", "burst"):
+            require(owner in pauses and owner == r["arm"], "wrong idle arm")
+            if kind == "pause":
+                require(
+                    window not in pauses[owner] and int(r["ns"]) >= 2500000000,
+                    "invalid quiet interval",
+                )
+                pauses[owner][window] = int(r["ns"])
+                continue
+            pos = int(r["pos"])
+            key = (window, pos)
+            require(
+                window in pauses[owner] and 0 <= pos < 8 and key not in samples[owner],
+                "invalid burst position",
+            )
+            require(min(int(r["alone_ns"]), int(r["worker_ns"])) > 0, "empty burst")
+            samples[owner][key] = r
+    expected = set(range(1, windows + 1))
+    for by_window in pauses.values():
+        require(set(by_window) == expected, "missing quiet interval")
+    common = sorted(samples["defaults"].keys() & samples["rows"].keys())
+    require({w for w, _ in common} == expected, "no matched worker overlap")
+
+    def describe(rows, mode):
+        values = sorted(int(r[mode + "_ns"]) for r in rows)
+
+        def counter(field):
+            data = [r[mode + "_" + field] for r in rows]
+            return None if "null" in data else sum(map(int, data))
+
+        cpu = counter("cpu")
+        n = len(rows)
+        return {
+            "p95_ms": values[(95 * n - 1) // 100] / 1e6 if n >= 20 else None,
+            "mean_ms": sum(values) / n / 1e6,
+            "cpu_mean_ms": None if cpu is None else cpu / n / 1e6,
+            "major_faults": counter("major"),
+        }
+
+    result = {"matched": len(common), "possible": 8 * windows}
+    for arm, items in samples.items():
+        rows = [items[key] for key in common]
+        result[arm] = {
+            "observed": len(items),
+            "diagnostic_s": sum(pauses[arm].values()) / 1e9,
+            "alone": describe(rows, "alone"),
+            "worker": describe(rows, "worker"),
+            "by_position": [
+                {
+                    "pos": pos,
+                    "samples": len(group),
+                    "alone": describe(group, "alone"),
+                    "worker": describe(group, "worker"),
+                }
+                for pos in range(8)
+                if (group := [items[key] for key in common if key[1] == pos])
+            ],
+            "mean_paired_delta_ms": sum(
+                int(r["worker_ns"]) - int(r["alone_ns"]) for r in rows
+            )
+            / len(rows)
+            / 1e6,
+        }
+    return result
+
+
 def summarize(log):
     require(
         "1 passed; 0 skipped; 0 failed; 0 leaked." in log
@@ -111,6 +190,8 @@ def summarize(log):
         "inconsistent drain load",
     )
     result["sustained_drain"] = bool(sustained)
+    result["matched_idle"] = matched_idle(records, n)
+    require(not sustained or result["matched_idle"] is None, "mixed traffic modes")
     for arm in ("defaults", "rows"):
         cumulative = get("cumulative", arm, count=n)
         require(
@@ -399,6 +480,9 @@ if __name__ == "__main__":
         0
         if report["steady_ok"]
         and report["throughput_ok"]
-        and (not args.require_full or report["full_coverage"])
+        and (
+            not args.require_full
+            or (report["full_coverage"] and report["matched_idle"] is None)
+        )
         else 1
     )

@@ -6049,6 +6049,12 @@ const CheckpointPatchStats = struct {
     hits: u64 = 0,
     hit_bytes: u64 = 0,
     node_lookup_ns: u64 = 0,
+    node_bases: u64 = 0,
+    node_patches: u64 = 0,
+    node_saved: u64 = 0,
+    quantized_bases: u64 = 0,
+    quantized_patches: u64 = 0,
+    quantized_saved: u64 = 0,
     quantized_lookup_ns: u64 = 0,
     encode_ns: u64 = 0,
 };
@@ -6547,8 +6553,9 @@ const ExperimentalPostingCheckpointBuild = struct {
         // Keep logging outside the measured append and finish intervals.
         const scan = result.scan_build;
         const patches = result.patch_stats;
-        std.log.info("dense checkpoint patch costs sequence={} attempts={} hits={} hit_bytes={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={}", .{
-            self.covered_source_sequence, patches.attempts, patches.hits, patches.hit_bytes, patches.node_lookup_ns, patches.quantized_lookup_ns, patches.encode_ns,
+        std.log.info("dense checkpoint patch costs sequence={} attempts={} hits={} hit_bytes={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} node_bases={} node_patches={} node_saved={} quantized_bases={} quantized_patches={} quantized_saved={}", .{
+            self.covered_source_sequence, patches.attempts,     patches.hits,       patches.hit_bytes,       patches.node_lookup_ns,    patches.quantized_lookup_ns, patches.encode_ns,
+            patches.node_bases,           patches.node_patches, patches.node_saved, patches.quantized_bases, patches.quantized_patches, patches.quantized_saved,
         });
         std.log.info("dense checkpoint delta scan generation={} sequence={} captured_wal_bytes={} source_values={} pending_checked={} changed_leaves={} written_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={} discovery_ns={} source_begin_ns={} rebuild_ns={} retained_manifests={}", .{
             self.segment_generation, self.covered_source_sequence, self.flattened_wal_bytes, result.source_value_count,
@@ -14355,6 +14362,9 @@ pub const HBCIndex = struct {
                     }
                     if (base_value) |*base| {
                         defer base.deinit(alloc);
+                        // A pin counts a cache hit. An uncached disk base can
+                        // also produce a smaller patch. Track these separately.
+                        if (record_kind == .base) patch_stats.node_bases += 1 else patch_stats.quantized_bases += 1;
                         if (base.pin != null) {
                             patch_stats.hits += 1;
                             patch_stats.hit_bytes +|= base.value.bytes.len;
@@ -14371,6 +14381,13 @@ pub const HBCIndex = struct {
                                 return error.PostingSegmentTooLarge;
                             encoded_patch_bytes = std.math.add(u64, encoded_patch_bytes, patch.len) catch
                                 return error.PostingSegmentTooLarge;
+                            if (record_kind == .base) {
+                                patch_stats.node_patches += 1;
+                                patch_stats.node_saved += value_bytes.len - patch.len;
+                            } else {
+                                patch_stats.quantized_patches += 1;
+                                patch_stats.quantized_saved += value_bytes.len - patch.len;
+                            }
                             try writer.appendValueOwnedAt(id, patch_kind, covered_source_sequence, patch);
                             emitted_patch = true;
                         } else {
@@ -41215,8 +41232,26 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             const age = (posting_rows.Policy{}).max_age_ns;
             // Publish already-running ingestion work before waiting for
             // younger debt to age. Never charge the timer to a worker.
-            const start = nowNs();
             const sustained = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_SUSTAINED_DRAIN");
+            const wake_control = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_MATCH_IDLE");
+            const burst = 8;
+            var baseline: [burst]fixture.ServingProbe.Sample = undefined;
+            var pause_ns: u64 = 0;
+            if (wake_control) {
+                if (sustained or idx.experimentalPostingCheckpointBuildPresent() or probe.expected.len != burst)
+                    return error.InvalidIdleControl;
+                // Same idle history and query positions in both arms. Take
+                // one burst without a worker, then another on worker launch.
+                // Keep this diagnostic delay outside production drain timing.
+                const pause_start = nowNs();
+                try idx.runtimeIo().sleep(std.Io.Duration.fromNanoseconds(RowCheckpointSchedule.quiet_ns), .awake);
+                probe.cursor = 0;
+                for (&baseline) |*sample| sample.* = try probe.run(idx);
+                try idx.runtimeIo().sleep(std.Io.Duration.fromNanoseconds(500 * std.time.ns_per_ms), .awake);
+                probe.cursor = 0;
+                pause_ns = elapsedSince(pause_start);
+            }
+            const start = nowNs();
             if (sustained) std.debug.print("checkpoint_wait_load arm={s} sustained=1\n", .{arm});
             const wait_times = try idx.alloc.alloc(u64, if (sustained) fixture.ServingProbe.limit else 0);
             defer idx.alloc.free(wait_times);
@@ -41304,10 +41339,27 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                         result.deferred_append_repack))) return error.WrongCheckpointBoundary;
                 const kind = build.kind;
                 const warmed = build.heated_test;
+                // Publication retires the build. Retain only the timestamps.
+                const admitted = build.admitted_test_ns;
+                const completed = build.completed_ns;
                 const publishing = nowNs();
                 handoff_wait_ns += publishing - build.completed_ns;
                 if (!try idx.publishReadyExperimentalPostingCheckpointForRecovery()) return error.CheckpointNotPublished;
                 publish_ns += elapsedSince(publishing);
+                if (wake_control and turns == 0) {
+                    if (age_wait_ns != 0) return error.UnmatchedIdleHistory;
+                    std.debug.print("checkpoint_pause arm={s} ns={}\n", .{ arm, pause_ns });
+                    // A short worker may finish mid-burst. Never fill the
+                    // missing positions with requests made after it exited.
+                    for (samples[0..@min(burst, n)], 0..) |sample, pos| {
+                        if (@min(sample.end, completed) <= @max(sample.start, admitted)) continue;
+                        const before = baseline[pos];
+                        std.debug.print("checkpoint_burst arm={s} pos={} alone_ns={} worker_ns={} alone_cpu={?} worker_cpu={?} alone_major={?} worker_major={?}\n", .{
+                            arm,                                     pos,                                     before.end - before.start,              sample.end - sample.start,
+                            if (before.work) |w| w.cpu_ns else null, if (sample.work) |w| w.cpu_ns else null, if (before.work) |w| w.major else null, if (sample.work) |w| w.major else null,
+                        });
+                    }
+                }
                 if (lifecycle) turn.report(arm, "worker_turn");
                 written += result.segment_len;
                 turns += 1;

@@ -426,6 +426,7 @@ def checkpoint_work(path):
             "edge_hint_bytes",
             "compact_hint_bytes",
             "directory_hint_bytes",
+            "direct_node_bytes",
             "trimmed_row_bytes",
             "repacked_leaves",
             "deferred_append_repack",
@@ -434,7 +435,17 @@ def checkpoint_work(path):
             "row_debts",
         ),
         "delta scan": ("changed_leaves", "written_rows", "retained_manifests"),
-        "patch costs": ("attempts", "hits", "hit_bytes"),
+        "patch costs": (
+            "attempts",
+            "hits",
+            "hit_bytes",
+            "node_bases",
+            "node_patches",
+            "node_saved",
+            "quantized_bases",
+            "quantized_patches",
+            "quantized_saved",
+        ),
     }
     with path.open(errors="replace") as lines:
         for line in lines:
