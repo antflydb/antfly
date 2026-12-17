@@ -858,6 +858,9 @@ const Step = struct {
             const after_ffn = try self.addStreams(res, moe_out, ffn.inject.?);
             self.cb.free(res);
             res = after_ffn;
+            // The device starts on each layer while the host encodes the
+            // next, instead of idling until the frame submits.
+            if (self.framed) self.cb.decoderRuntimeStreamFrame();
         }
         const head = try self.mix(null, "output_hc", res, self.constants.output_norm);
         defer self.cb.free(head.mixed);
