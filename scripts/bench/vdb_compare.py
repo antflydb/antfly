@@ -186,7 +186,7 @@ def source_progress(path, preload, expected_rows=None):
     return out
 
 
-def checkpoint_layouts(attempts):
+def checkpoint_layouts(attempts, *, broad_only=False):
     """Account only for unambiguous, successful positive-prefix publications."""
     totals = {}
     for (_, _, kind), events in attempts.items():
@@ -197,6 +197,12 @@ def checkpoint_layouts(attempts):
         start, worker, handoff = (
             events[name][0] for name in ("start", "worker", "handoff")
         )
+        if broad_only and (
+            start.get("broad_eligible") != "true"
+            or kind not in ("delta", "full")
+            or start.get("broad_rewrite") != ("true" if kind == "full" else "false")
+        ):
+            continue
         if worker.get("success") != "true":
             continue
         values = (
@@ -357,6 +363,7 @@ def checkpoint_work(path):
     return {
         "events": counts,
         "matched_layouts": checkpoint_layouts(attempts),
+        "broad_eligible_layouts": checkpoint_layouts(attempts, broad_only=True),
         "work": {
             k: dict(samples=len(v), total=sum(v), **summary(v)) for k, v in work.items()
         },
@@ -612,9 +619,11 @@ def read(root, device):
 def comparison_arms(checkpoint_policies, policy):
     if policy is not None:
         check(
-            not checkpoint_policies and policy in POLICY_FLAGS,
+            not checkpoint_policies and (policy in POLICY_FLAGS or policy == "layouts"),
             "invalid policy selection",
         )
+        if policy == "layouts":
+            return ("shipping", "broad", "rows")
         return ("shipping", policy)
     return CHECKPOINT_ARMS if checkpoint_policies else ARMS
 
@@ -642,9 +651,36 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             "unmatched effort sweep",
         )
         report = review(r, m, control)
+        if arm in ("broad", "rows") and control["checkpoint_bytes_per_row"]:
+            report["percent_vs_shipping"]["checkpoint_bytes_per_row"] = 100 * (
+                m["checkpoint_bytes_per_row"] / control["checkpoint_bytes_per_row"] - 1
+            )
         if arm in POLICY_FLAGS:
             counters = m.get("checkpoint_work", {})
-            if arm == "capture":
+            if arm == "broad":
+                # A launch alone gives no evidence of publication. Compare
+                # only WALs where shipping would have picked a classic delta.
+                triggered = (
+                    counters.get("broad_eligible_layouts", {})
+                    .get("full", {})
+                    .get("count", 0)
+                )
+                if (
+                    not control.get("checkpoint_work", {})
+                    .get("broad_eligible_layouts", {})
+                    .get("delta", {})
+                    .get("count")
+                ):
+                    report["review"].append("missing_broad_delta_control")
+            elif arm == "rows":
+                # Count trimming only on installed delta segments. This is
+                # gross elided payload, not net savings against shipping.
+                triggered = (
+                    counters.get("work", {})
+                    .get("published.delta.trimmed_row_bytes", {})
+                    .get("total", 0)
+                )
+            elif arm == "capture":
                 triggered = (
                     counters.get("work", {})
                     .get("completion blockers.during_source_capture", {})
@@ -654,7 +690,6 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 effect = {
                     "apply": "apply_yields",
                     "headroom": "headroom_blocked_builds",
-                    "broad": "broad_rewrite_started",
                 }[arm]
                 triggered = counters.get("events", {}).get(effect, 0)
             if triggered <= 0:
@@ -768,8 +803,8 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--policy",
-        choices=sorted(POLICY_FLAGS),
-        help="Compare shipping and one policy, in that order",
+        choices=sorted([*POLICY_FLAGS, "layouts"]),
+        help="Compare shipping and one policy, or layouts in shipping, broad, rows order",
     )
     mode.add_argument(
         "--checkpoint-policies",

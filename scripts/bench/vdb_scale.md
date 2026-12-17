@@ -257,6 +257,14 @@ first deferred), `broad_rewrite_started` and `wal_capacity_rejection`
 inconclusive. Compare committed bytes per row, worker time, scheduled
 reads, write p95, catch-up, restart, and ranking against shipping. A
 larger full checkpoint may save random reads at the cost of more writes.
+
+For the broad policy, compare `checkpoint_work.broad_eligible_layouts`
+across arms. The same eligibility check runs on shipping. Require a
+published eligible delta in shipping and an eligible full rewrite in
+the broad arm. Older logs without the eligibility field cannot pass
+this check. A worker start alone cannot demonstrate publication. These
+cohorts control for the policy threshold, but may cover different WAL
+prefixes. Compare whole-run costs through catch-up as well.
 Use `handoff.full`, `handoff.delta` and `handoff.compact_deltas` to compare
 wait, preparation, installation, and retained and written bytes separately.
 These break down the same publications counted in the aggregate metrics.
@@ -280,15 +288,33 @@ Require at least one completed handoff with `during_source_capture=1`.
 Compare publication wait, installation time and replay progress separately.
 The two-arm comparator also accepts `--policy headroom` or `--policy broad`.
 
-For a small encoding control, run
+To decide whether incremental blocks earn their additional complexity,
+use the same workload with `--arm rows`. This enables only
+`POSTING_ROW_DELTAS` and `TRIM_ROW_DELTA` under the
+`ANTFLY_EXPERIMENT_` prefix. It leaves scheduling, writeback, repacking
+and residency at shipping settings. Compare all three layouts with
+
+```sh
+python vdb_compare.py --policy layouts --device "$DEVICE" \
+  "$OUT/shipping" "$OUT/broad" "$OUT/rows"
+```
+
+The rows arm needs a positive trimmed payload count on published deltas.
+This measures records omitted by trimming. Use the percentage change in
+total checkpoint bytes per acknowledged row to assess net segment savings.
+Compare physical writes separately since the WAL and other stores also
+write to the device. Check tail indexing rates, latency, catch-up and
+restart even when segments shrink.
+
+For a small publication control, run
 `ANTFLY_BENCH_BATCH_PROFILE=1 zig build antfly-cold-split-test -j2` from
 `zig/` and inspect `checkpoint_pair`. The fixture adds one or 128 vectors
-to a 256-row four-bit index. It encodes a delta in memory and forces a
-full rewrite from the same captured mutations. It checks the overlay
-breadth decision and compares filtered rankings before publication,
-after the full rewrite and after reopening. It bypasses the production
-WAL size threshold. The byte counts measure encoding only. The fixture
-does not install the delta or measure physical I/O.
+to a 256-row four-bit index. It replays the same deterministic mutations
+on separate fresh stores, forces each checkpoint layout, compares the
+ordered filtered hits across stores and verifies them after publication
+and reopening. It bypasses the production WAL size threshold. The reported
+time includes worker dispatch through publication on a small test store.
+It does not measure physical I/O or sustained ingestion.
 
 ### Compare search effort on the recovered index
 
@@ -388,7 +414,8 @@ The indexing summary splits sampled dense and text rates, backlog and
 flat periods across ingestion, the portion sampled within the last 250,000
 rows and drain. Drain starts at the final ingestion sample. Missing counters
 and resets break a flat period and exclude affected intervals from rates.
-These rates omit the unsampled prefix and may differ from driver throughput. This is sampled evidence. The separate rank-one checks establish
+These rates omit the unsampled prefix and may differ from driver throughput.
+The separate rank-one checks establish
 whether new rows were searchable before consolidation.
 
 The comparator checks final dense readiness and the full row count for

@@ -45,9 +45,9 @@ FLAGS = (
     "SOURCE_BASE_FILTER",
     "EXACT_CACHE",
 )
+ROW_STORAGE = ("POSTING_ROW_DELTAS", "TRIM_ROW_DELTA")
 INCREMENTAL = (
-    "POSTING_ROW_DELTAS",
-    "TRIM_ROW_DELTA",
+    *ROW_STORAGE,
     "BATCH_ROW_REPACK",
     "DEFER_AGE_REPACK",
     "DENSE_CHECKPOINT_YIELD",
@@ -396,10 +396,11 @@ def serving_phases(samples, ingestion_s):
 
 
 POLICY_FLAGS = {
-    "apply": "DENSE_APPLY_BUDGET",
-    "capture": "CHECKPOINT_DURING_CAPTURE",
-    "headroom": "REPLAY_HEADROOM",
-    "broad": "BROAD_POSTING_REWRITE",
+    "apply": ("DENSE_APPLY_BUDGET",),
+    "capture": ("CHECKPOINT_DURING_CAPTURE",),
+    "headroom": ("REPLAY_HEADROOM",),
+    "broad": ("BROAD_POSTING_REWRITE",),
+    "rows": ROW_STORAGE,
 }
 
 
@@ -407,7 +408,11 @@ def arm_args(arm):
     if arm == "shipping":
         return []
     if arm in POLICY_FLAGS:
-        return ["-e", f"ANTFLY_EXPERIMENT_{POLICY_FLAGS[arm]}=1"]
+        return [
+            arg
+            for flag in POLICY_FLAGS[arm]
+            for arg in ("-e", f"ANTFLY_EXPERIMENT_{flag}=1")
+        ]
     if arm not in ("candidate", "incremental"):
         raise ValueError("unknown benchmark arm")
     flags = FLAGS + (INCREMENTAL if arm == "incremental" else ())
