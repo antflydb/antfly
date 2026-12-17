@@ -107,6 +107,21 @@ uses the same queries against the final fixture oracle after clean reopen.
 Use these as fast diagnostics. The sustained driver measures concurrent
 latency, process restart, device traffic and the complete query set.
 
+Use `ANTFLY_EXPERIMENT_PATCH_WINDOW=1` for a separate paired delta
+checkpoint trial. The worker reads contiguous quantized patch bases from
+its pinned base file into at most 1 MiB of scratch. Newer full values,
+tombstones, repacked leaves and gaps stop a group. The scalar lookup
+still resolves newer patches and verifies the base of each replacement.
+Compare identical input prefixes with the flag unset and set. Check
+`window_calls`, `window_entries` and `window_bytes` on delta publications.
+These count logical positional requests and decoded entries. Use guest
+device counters for physical I/O. Heap-only stores and mappings without
+positional reads will show zero calls. Compare with `--policy patch_window`
+using shipping and patch_window receipts. Require publication of a
+grouped read and fewer guest reads per inserted row both through catch-up
+and through validation. Report the change in lookup time, bytes written,
+concurrent search p95 and time through searchable catch-up.
+
 With `ANTFLY_BENCH_RESIDENT_PATCH=1`, the test writer constructs optional
 patches only when the base already resides in the decoded patch cache.
 On misses it writes complete values. Compare `patch_savings`, `written`,

@@ -1042,16 +1042,21 @@ pub const Reader = struct {
 
     fn viewAt(self: Reader, index: usize, validate_subgroups: bool) !View {
         const entry = try self.entryBytes(index);
-        const start = @intFromPtr(entry.ptr) - @intFromPtr(self.data.ptr);
-        const end = start + entry.len;
+        return self.viewEntry(index, entry, validate_subgroups);
+    }
+
+    // Directory offsets are 64-byte aligned. Decode relative to the start
+    // of this entry so mapped and private reads use the same layout checks.
+    fn viewEntry(self: Reader, index: usize, entry: []const u8, validate_subgroups: bool) !View {
+        const end = entry.len;
         const posting_id = self.indexId(index);
-        if (end - start < entry_header_size or readU64(self.data, start) != posting_id) {
+        if (end < entry_header_size or readU64(entry, 0) != posting_id) {
             return error.InvalidQuantizedDirectory;
         }
-        const count: usize = readU32(self.data, start + 8);
-        const width: usize = readU32(self.data, start + 12);
+        const count: usize = readU32(entry, 8);
+        const width: usize = readU32(entry, 12);
         if (count == 0 or width == 0) return error.InvalidQuantizedDirectory;
-        const flags = readU32(self.data, start + 20);
+        const flags = readU32(entry, 20);
         if (flags & entry_flag_member_ids == 0) {
             if (self.data[7] == all_rows_have_members) return error.InvalidQuantizedDirectory;
             if (self.data[7] == canonical_routing_width and width != try std.math.divCeil(usize, self.dims, 64))
@@ -1065,12 +1070,12 @@ pub const Reader = struct {
         {
             return error.InvalidQuantizedDirectory;
         }
-        var cursor = start + entry_header_size;
+        var cursor: usize = entry_header_size;
         const member_ids: []const u64 = if (flags & entry_flag_member_ids != 0) blk: {
             const member_bytes = std.math.mul(usize, count, @sizeOf(u64)) catch return error.InvalidQuantizedDirectory;
             const member_end = std.math.add(usize, cursor, member_bytes) catch return error.InvalidQuantizedDirectory;
             if (member_end > end) return error.InvalidQuantizedDirectory;
-            const raw: []align(@alignOf(u64)) const u8 = @alignCast(self.data[cursor..member_end]);
+            const raw: []align(@alignOf(u64)) const u8 = @alignCast(entry[cursor..member_end]);
             cursor = member_end;
             break :blk std.mem.bytesAsSlice(u64, raw);
         } else &.{};
@@ -1080,12 +1085,12 @@ pub const Reader = struct {
         const scalar_bytes = std.math.mul(usize, count, @sizeOf(f32)) catch return error.InvalidQuantizedDirectory;
         const centroid_end = std.math.add(usize, cursor, centroid_bytes) catch return error.InvalidQuantizedDirectory;
         if (centroid_end > end) return error.InvalidQuantizedDirectory;
-        const centroid_raw: []align(@alignOf(f32)) const u8 = @alignCast(self.data[cursor..centroid_end]);
+        const centroid_raw: []align(@alignOf(f32)) const u8 = @alignCast(entry[cursor..centroid_end]);
         const centroid = std.mem.bytesAsSlice(f32, centroid_raw);
         cursor = std.mem.alignForward(usize, centroid_end, @alignOf(u64));
         const codes_end = std.math.add(usize, cursor, code_bytes) catch return error.InvalidQuantizedDirectory;
         if (codes_end > end) return error.InvalidQuantizedDirectory;
-        const codes_raw: []align(@alignOf(u64)) const u8 = @alignCast(self.data[cursor..codes_end]);
+        const codes_raw: []align(@alignOf(u64)) const u8 = @alignCast(entry[cursor..codes_end]);
         const codes = std.mem.bytesAsSlice(u64, codes_raw);
         cursor = codes_end;
         const code_counts_end = std.math.add(usize, cursor, scalar_bytes) catch return error.InvalidQuantizedDirectory;
@@ -1093,16 +1098,16 @@ pub const Reader = struct {
         const dots_end = std.math.add(usize, distances_end, scalar_bytes) catch return error.InvalidQuantizedDirectory;
         const centroid_dots_end = std.math.add(usize, dots_end, scalar_bytes) catch return error.InvalidQuantizedDirectory;
         if (centroid_dots_end > end) return error.InvalidQuantizedDirectory;
-        const code_counts_raw: []align(@alignOf(u32)) const u8 = @alignCast(self.data[cursor..code_counts_end]);
-        const distances_raw: []align(@alignOf(f32)) const u8 = @alignCast(self.data[code_counts_end..distances_end]);
-        const dots_raw: []align(@alignOf(f32)) const u8 = @alignCast(self.data[distances_end..dots_end]);
-        const centroid_dots_raw: []align(@alignOf(f32)) const u8 = @alignCast(self.data[dots_end..centroid_dots_end]);
+        const code_counts_raw: []align(@alignOf(u32)) const u8 = @alignCast(entry[cursor..code_counts_end]);
+        const distances_raw: []align(@alignOf(f32)) const u8 = @alignCast(entry[code_counts_end..distances_end]);
+        const dots_raw: []align(@alignOf(f32)) const u8 = @alignCast(entry[distances_end..dots_end]);
+        const centroid_dots_raw: []align(@alignOf(f32)) const u8 = @alignCast(entry[dots_end..centroid_dots_end]);
         cursor = centroid_dots_end;
         var ex_bits: u32 = 0;
         var ex_codes: []const u64 = &.{};
         var ex_factors: []const f32 = &.{};
         if (flags & entry_flag_ex_codes != 0) {
-            ex_bits = readU32(self.data, start + 24);
+            ex_bits = readU32(entry, 24);
             if (ex_bits == 0 or ex_bits > 8) return error.InvalidQuantizedDirectory;
             const ew = proto.RaBitQuantizedVectorSet.exWordsPerRow(self.dims, ex_bits);
             const ex_code_bytes = std.math.mul(usize, count * ew, @sizeOf(u64)) catch return error.InvalidQuantizedDirectory;
@@ -1111,12 +1116,12 @@ pub const Reader = struct {
             const ex_codes_end = std.math.add(usize, cursor, ex_code_bytes) catch return error.InvalidQuantizedDirectory;
             const ex_factors_end = std.math.add(usize, ex_codes_end, ex_factor_bytes) catch return error.InvalidQuantizedDirectory;
             if (ex_factors_end > end) return error.InvalidQuantizedDirectory;
-            const ex_codes_raw: []align(@alignOf(u64)) const u8 = @alignCast(self.data[cursor..ex_codes_end]);
-            const ex_factors_raw: []align(@alignOf(f32)) const u8 = @alignCast(self.data[ex_codes_end..ex_factors_end]);
+            const ex_codes_raw: []align(@alignOf(u64)) const u8 = @alignCast(entry[cursor..ex_codes_end]);
+            const ex_factors_raw: []align(@alignOf(f32)) const u8 = @alignCast(entry[ex_codes_end..ex_factors_end]);
             ex_codes = std.mem.bytesAsSlice(u64, ex_codes_raw);
             ex_factors = std.mem.bytesAsSlice(f32, ex_factors_raw);
             cursor = ex_factors_end;
-        } else if (readU32(self.data, start + 24) != 0) return error.InvalidQuantizedDirectory;
+        } else if (readU32(entry, 24) != 0) return error.InvalidQuantizedDirectory;
         const projections: ?hbc_runtime.NativeProjectionPlane = if (flags & entry_flag_projection_plane != 0) blk: {
             if (member_ids.len != count) return error.InvalidQuantizedDirectory;
             cursor = std.mem.alignForward(usize, cursor, @alignOf(f16));
@@ -1124,22 +1129,22 @@ pub const Reader = struct {
             const projection_bytes = std.math.mul(usize, projection_values, @sizeOf(f16)) catch return error.InvalidQuantizedDirectory;
             const projection_end = std.math.add(usize, cursor, projection_bytes) catch return error.InvalidQuantizedDirectory;
             if (projection_end > end) return error.InvalidQuantizedDirectory;
-            const projection_raw: []align(@alignOf(f16)) const u8 = @alignCast(self.data[cursor..projection_end]);
+            const projection_raw: []align(@alignOf(f16)) const u8 = @alignCast(entry[cursor..projection_end]);
             const range = self.projectionRange(index);
-            if (range.start != cursor - start or range.len != projection_bytes) return error.InvalidQuantizedDirectory;
+            if (range.start != cursor or range.len != projection_bytes) return error.InvalidQuantizedDirectory;
             cursor = std.mem.alignForward(usize, projection_end, @alignOf(f32));
             const metadata_columns: usize = 4;
             const metadata_bytes = std.math.mul(usize, scalar_bytes, metadata_columns) catch return error.InvalidQuantizedDirectory;
             const metadata_end = std.math.add(usize, cursor, metadata_bytes) catch return error.InvalidQuantizedDirectory;
             if (metadata_end > end) return error.InvalidQuantizedDirectory;
-            const scale_raw: []align(@alignOf(f32)) const u8 = @alignCast(self.data[cursor .. cursor + scalar_bytes]);
+            const scale_raw: []align(@alignOf(f32)) const u8 = @alignCast(entry[cursor .. cursor + scalar_bytes]);
             cursor += scalar_bytes;
-            const error_raw: []align(@alignOf(f32)) const u8 = @alignCast(self.data[cursor .. cursor + scalar_bytes]);
+            const error_raw: []align(@alignOf(f32)) const u8 = @alignCast(entry[cursor .. cursor + scalar_bytes]);
             cursor += scalar_bytes;
-            const norm_raw: []align(@alignOf(f32)) const u8 = @alignCast(self.data[cursor .. cursor + scalar_bytes]);
+            const norm_raw: []align(@alignOf(f32)) const u8 = @alignCast(entry[cursor .. cursor + scalar_bytes]);
             cursor += scalar_bytes;
             const checksums: []const u32 = blk_checksums: {
-                const checksum_raw: []align(@alignOf(u32)) const u8 = @alignCast(self.data[cursor .. cursor + scalar_bytes]);
+                const checksum_raw: []align(@alignOf(u32)) const u8 = @alignCast(entry[cursor .. cursor + scalar_bytes]);
                 cursor += scalar_bytes;
                 break :blk_checksums std.mem.bytesAsSlice(u32, checksum_raw);
             };
@@ -1149,23 +1154,23 @@ pub const Reader = struct {
                 const u32_column_bytes = std.math.mul(usize, count, @sizeOf(u32)) catch return error.InvalidQuantizedDirectory;
                 const generations_end = std.math.add(usize, cursor, u64_column_bytes) catch return error.InvalidQuantizedDirectory;
                 if (generations_end > end) return error.InvalidQuantizedDirectory;
-                const generations_raw: []align(@alignOf(u64)) const u8 = @alignCast(self.data[cursor..generations_end]);
+                const generations_raw: []align(@alignOf(u64)) const u8 = @alignCast(entry[cursor..generations_end]);
                 cursor = std.mem.alignForward(usize, generations_end, @alignOf(u32));
                 const shards_end = std.math.add(usize, cursor, u32_column_bytes) catch return error.InvalidQuantizedDirectory;
                 if (shards_end > end) return error.InvalidQuantizedDirectory;
-                const shards_raw: []align(@alignOf(u32)) const u8 = @alignCast(self.data[cursor..shards_end]);
+                const shards_raw: []align(@alignOf(u32)) const u8 = @alignCast(entry[cursor..shards_end]);
                 cursor = std.mem.alignForward(usize, shards_end, @alignOf(u64));
                 const revisions_end = std.math.add(usize, cursor, u64_column_bytes) catch return error.InvalidQuantizedDirectory;
                 const offsets_end = std.math.add(usize, revisions_end, u64_column_bytes) catch return error.InvalidQuantizedDirectory;
                 if (offsets_end > end) return error.InvalidQuantizedDirectory;
-                const revisions_raw: []align(@alignOf(u64)) const u8 = @alignCast(self.data[cursor..revisions_end]);
-                const offsets_raw: []align(@alignOf(u64)) const u8 = @alignCast(self.data[revisions_end..offsets_end]);
+                const revisions_raw: []align(@alignOf(u64)) const u8 = @alignCast(entry[cursor..revisions_end]);
+                const offsets_raw: []align(@alignOf(u64)) const u8 = @alignCast(entry[revisions_end..offsets_end]);
                 cursor = std.mem.alignForward(usize, offsets_end, @alignOf(u32));
                 const lengths_end = std.math.add(usize, cursor, u32_column_bytes) catch return error.InvalidQuantizedDirectory;
                 const residual_checksums_end = std.math.add(usize, lengths_end, u32_column_bytes) catch return error.InvalidQuantizedDirectory;
                 if (residual_checksums_end > end) return error.InvalidQuantizedDirectory;
-                const lengths_raw: []align(@alignOf(u32)) const u8 = @alignCast(self.data[cursor..lengths_end]);
-                const residual_checksums_raw: []align(@alignOf(u32)) const u8 = @alignCast(self.data[lengths_end..residual_checksums_end]);
+                const lengths_raw: []align(@alignOf(u32)) const u8 = @alignCast(entry[cursor..lengths_end]);
+                const residual_checksums_raw: []align(@alignOf(u32)) const u8 = @alignCast(entry[lengths_end..residual_checksums_end]);
                 cursor = residual_checksums_end;
                 break :blk_locations .{
                     .reader_generations = std.mem.bytesAsSlice(u64, generations_raw),
@@ -1193,15 +1198,15 @@ pub const Reader = struct {
         const subgroup_plan: ?subgroups.View = if (flags & entry_flag_subgroups != 0) blk: {
             cursor = std.mem.alignForward(usize, cursor, 4);
             if (cursor > end or end - cursor < 24 or member_ids.len != count) return error.InvalidQuantizedDirectory;
-            const length: usize = readU32(self.data, cursor + 8);
+            const length: usize = readU32(entry, cursor + 8);
             if (length > end - cursor) return error.InvalidQuantizedDirectory;
-            const plan = try subgroups.decodeBorrowedLayout(self.data[cursor..][0..length]);
+            const plan = try subgroups.decodeBorrowedLayout(entry[cursor..][0..length]);
             if (validate_subgroups) try plan.validate();
             if (plan.dims != self.dims or plan.rows.len != count) return error.InvalidQuantizedDirectory;
             cursor += length;
             break :blk plan;
         } else null;
-        if (!std.mem.allEqual(u8, self.data[cursor..end], 0)) return error.InvalidQuantizedDirectory;
+        if (!std.mem.allEqual(u8, entry[cursor..end], 0)) return error.InvalidQuantizedDirectory;
         if (omitted_l2_centroid_dots and !std.mem.allEqual(u8, centroid_dots_raw, 0))
             return error.InvalidQuantizedDirectory;
         return View{
@@ -1212,7 +1217,7 @@ pub const Reader = struct {
             .centroid_distances = std.mem.bytesAsSlice(f32, distances_raw),
             .quantized_dot_products = std.mem.bytesAsSlice(f32, dots_raw),
             .centroid_dot_products = std.mem.bytesAsSlice(f32, centroid_dots_raw),
-            .centroid_norm = readF32(self.data, start + 16),
+            .centroid_norm = readF32(entry, 16),
             .omitted_l2_centroid_dots = omitted_l2_centroid_dots,
             .member_ids = member_ids,
             .projections = projections,
@@ -1553,17 +1558,7 @@ pub const VerifiedReader = struct {
         }
     };
 
-    /// Authenticates and decodes one entry read through a maintenance-private
-    /// descriptor. A tiny synthetic one-entry directory lets the canonical
-    /// parser remain the sole authority for layout/version validation. The
-    /// returned allocation owns every slice in `view` and is bounded by one
-    /// leaf rather than the corpus.
-    pub fn decodeOwnedEntry(
-        self: *VerifiedReader,
-        alloc: Allocator,
-        posting_id: u64,
-        entry: []const u8,
-    ) !OwnedView {
+    fn verifyPrivateEntry(self: *VerifiedReader, posting_id: u64, entry: []const u8) !usize {
         const index = self.reader.findIndex(posting_id) orelse return error.InvalidQuantizedDirectory;
         const location = self.entryLocation(posting_id) orelse return error.InvalidQuantizedDirectory;
         if (entry.len != location.len) return error.InvalidQuantizedDirectory;
@@ -1579,6 +1574,31 @@ pub const VerifiedReader = struct {
             return error.QuantizedDirectoryChecksumMismatch;
         }
 
+        return index;
+    }
+
+    /// The view borrows a checkpoint worker's aligned window and must be
+    /// consumed before the next read. Never certify the serving mapping
+    /// from a private read or inherit its positive verification state.
+    pub fn decodeBorrowedEntry(self: *VerifiedReader, posting_id: u64, entry: []align(entry_alignment) const u8) !View {
+        const index = try self.verifyPrivateEntry(posting_id, entry);
+        const view = try self.reader.viewEntry(index, entry, true);
+        if (view.projections) |plane| for (0..view.count) |row| try plane.validateRow(row);
+        return view;
+    }
+
+    /// Authenticates and decodes one entry read through a maintenance-private
+    /// descriptor. A tiny synthetic one-entry directory lets the canonical
+    /// parser remain the sole authority for layout/version validation. The
+    /// returned allocation owns every slice in `view` and is bounded by one
+    /// leaf rather than the corpus.
+    pub fn decodeOwnedEntry(
+        self: *VerifiedReader,
+        alloc: Allocator,
+        posting_id: u64,
+        entry: []const u8,
+    ) !OwnedView {
+        const index = try self.verifyPrivateEntry(posting_id, entry);
         const entry_offset = std.mem.alignForward(usize, header_size, entry_alignment);
         const index_offset = std.math.add(usize, entry_offset, entry.len) catch
             return error.QuantizedDirectoryTooLarge;
