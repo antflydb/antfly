@@ -28749,6 +28749,84 @@ fn replicationCutoverRetirementCleared(
 }
 
 const transition_magic = "afmd1";
+
+// A decoder probe observes applied membership. Do not let a forwarded
+// publication skip that probe, or let an unapplied membership change
+// race it in either order. This runs synchronously at leader append.
+// No I/O, storage locks or RPCs are permitted here.
+pub fn checkStatementFrontierAppend(_: *anyopaque, context: raft_engine.core.ProposalAdmission.Context) !void {
+    const prefix = transition_magic ++ [_]u8{@backingInt(TransitionTag.publish_statement_frontier)};
+    var publication = false;
+    var configuration = false;
+    for (context.proposed_entries) |entry| {
+        if (entry.entry_type != .normal) {
+            configuration = true;
+        } else if (std.mem.startsWith(u8, entry.data, prefix[0..])) {
+            publication = true;
+        }
+    }
+    if (!publication and !configuration) return;
+    if (publication) {
+        if (context.origin != .local) return error.MembershipChangeFenced;
+        if (configuration or context.pending_conf_index > context.applied_index) return error.PendingConfChange;
+        if (context.conf_state.voters_outgoing.len != 0) return error.MustLeaveJointFirst;
+    }
+    // Only inspect the unapplied suffix. A new leader can inherit either
+    // kind of entry without any process-local state from its predecessor.
+    var remaining = context.retained_entries.len;
+    while (remaining != 0) {
+        remaining -= 1;
+        const entry = context.retained_entries[remaining];
+        if (entry.index <= context.applied_index) break;
+        if (entry.entry_type != .normal) {
+            if (publication) return error.PendingConfChange;
+        } else if (configuration and std.mem.startsWith(u8, entry.data, prefix[0..])) {
+            return error.MembershipChangeFenced;
+        }
+    }
+}
+
+test "metadata raft apply store statement frontier append serializes pending membership in both directions" {
+    const a = std.testing.allocator;
+    const encoded = try encodeTransitionCommand(a, .{ .publish_statement_frontier = "{}" });
+    defer a.free(encoded);
+    var marker: u8 = 0;
+    const Entry = raft_engine.core.Entry;
+    const publish = Entry{ .index = 8, .data = encoded };
+    const change = Entry{ .index = 8, .entry_type = .conf_change_v2 };
+    var ctx = raft_engine.core.ProposalAdmission.Context{
+        .group_id = 1,
+        .conf_state = .{},
+        .first_index = 1,
+        .applied_index = 7,
+        .pending_conf_index = 0,
+        .origin = .local,
+        .proposed_entries = &.{publish},
+        .retained_entries = &.{},
+    };
+    try checkStatementFrontierAppend(&marker, ctx);
+    ctx.origin = .forwarded;
+    try std.testing.expectError(error.MembershipChangeFenced, checkStatementFrontierAppend(&marker, ctx));
+    ctx.origin = .local;
+    ctx.pending_conf_index = 8;
+    try std.testing.expectError(error.PendingConfChange, checkStatementFrontierAppend(&marker, ctx));
+    ctx.pending_conf_index = 0;
+    ctx.retained_entries = &.{change};
+    try std.testing.expectError(error.PendingConfChange, checkStatementFrontierAppend(&marker, ctx));
+    ctx.retained_entries = &.{publish};
+    ctx.proposed_entries = &.{change};
+    try std.testing.expectError(error.MembershipChangeFenced, checkStatementFrontierAppend(&marker, ctx));
+    ctx.applied_index = 8;
+    try checkStatementFrontierAppend(&marker, ctx);
+    ctx.proposed_entries = &.{ change, publish };
+    try std.testing.expectError(error.PendingConfChange, checkStatementFrontierAppend(&marker, ctx));
+    ctx.proposed_entries = &.{ publish, change };
+    try std.testing.expectError(error.PendingConfChange, checkStatementFrontierAppend(&marker, ctx));
+    ctx.proposed_entries = &.{.{}};
+    ctx.origin = .forwarded;
+    try checkStatementFrontierAppend(&marker, ctx);
+}
+
 const group_status_record_version: u16 = 4;
 const metadata_incarnation_extension_magic = "afmi1";
 const metadata_incarnation_extension_runtime_status_version: u16 = 1;
