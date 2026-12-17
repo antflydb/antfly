@@ -59,11 +59,16 @@ pub fn Session(comptime Source: type) type {
             // The same job and expected revision can advance at most once.
             // Retrying this CAS leaves owner effects and seal capture alone.
             const attempts = 3;
+            var possibly_applied = false;
             for (0..attempts) |attempt| {
                 try request.ensureActive();
                 source.compareAndSetBackupCohort(alloc, write, request) catch |err| {
-                    if (err == error.MetadataMutationOutcomeUnknown and attempt + 1 < attempts) continue;
-                    return err;
+                    if (err == error.MetadataMutationOutcomeUnknown) possibly_applied = true;
+                    const retryable = err == error.MetadataMutationOutcomeUnknown or err == error.MetadataMutationNotApplied or
+                        @import("../metadata/authority.zig").isMutationNotAdmittedError(err);
+                    if (!retryable) return err;
+                    if (attempt + 1 < attempts) continue;
+                    return if (possibly_applied) error.MetadataMutationOutcomeUnknown else err;
                 };
                 return;
             }
@@ -393,6 +398,7 @@ test "backup cohort admission waits for producer drain without advancing or repl
         checkpoints: usize = 0,
         recovered: ?cohort.Job = null,
         checkpoint_failure: ?anyerror = null,
+        checkpoint_failures: []const anyerror = &.{},
         expected_revision: u64 = 1,
         fn batch(ptr: *anyopaque, _: A, _: []const u8, req: @import("antfly_local_sources").storage_db_types.BatchRequest) !?void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -405,6 +411,11 @@ test "backup cohort admission waits for producer drain without advancing or repl
         fn compareAndSetBackupCohort(self: *@This(), _: A, req: anytype, _: operation.RequestContext) !void {
             self.checkpoints += 1;
             try std.testing.expectEqual(self.expected_revision, req.expected_revision);
+            if (self.checkpoint_failures.len != 0) {
+                const err = self.checkpoint_failures[0];
+                self.checkpoint_failures = self.checkpoint_failures[1..];
+                return err;
+            }
             if (self.checkpoint_failure) |err| return err;
         }
         fn getBackupCohort(self: *@This(), alloc: A, id: u64, _: operation.RequestContext) !?[]u8 {
@@ -452,6 +463,28 @@ test "backup cohort admission waits for producer drain without advancing or repl
     try session.checkpoint(.capturing, 0, null, null);
     try std.testing.expectEqual(@as(u64, 3), session.parsed.value.revision);
     try std.testing.expectEqual(.capturing, session.parsed.value.state.phase);
+    try std.testing.expectEqual(@as(usize, 3), fake.actions);
+
+    // A leadership change before the catalog accepts the CAS is retryable.
+    session.parsed.value.state.phase = .freezing;
+    fake.expected_revision = 3;
+    fake.recovered = null;
+    fake.checkpoint_failure = null;
+    fake.checkpoint_failures = &.{ error.NotLeader, error.MetadataMutationNotApplied };
+    const prior_checkpoints = fake.checkpoints;
+    try session.checkpoint(.draining, 0, null, null);
+    try std.testing.expectEqual(prior_checkpoints + 3, fake.checkpoints);
+    try std.testing.expectEqual(@as(u64, 4), session.parsed.value.revision);
+
+    // Later rejections cannot disprove admission of an earlier attempt.
+    var recovered = job;
+    recovered.revision = 5;
+    recovered.state.phase = .capturing;
+    fake.expected_revision = 4;
+    fake.recovered = recovered;
+    fake.checkpoint_failures = &.{ error.MetadataMutationOutcomeUnknown, error.NotLeader, error.ProposalDropped };
+    try session.checkpoint(.capturing, 0, null, null);
+    try std.testing.expectEqual(@as(u64, 5), session.parsed.value.revision);
     try std.testing.expectEqual(@as(usize, 3), fake.actions);
 
     session.parsed.value.revision = 6;
