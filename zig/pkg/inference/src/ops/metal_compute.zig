@@ -8639,10 +8639,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        _ = self.deviceRoutedA4bConfig(request.layer_index, request.total, request.num_experts, request.top_k) orelse {
-            deviceRouteDecline("select", "not-resident-a4b");
-            return null;
-        };
+        _ = self.deviceRoutedA4bConfig(request.layer_index, request.total, request.num_experts, request.top_k) orelse
+            return self.selectRoutesTensorPlain(request);
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         const logits = toBuf(request.router_logits).metal_tensor orelse {
             deviceRouteDecline("select", "logits-not-device");
@@ -8691,12 +8689,101 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return .{ .ids = ids_ct, .weights = try self.ctFromOwnedMetalTensor(weights) };
     }
 
-    fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const config = self.deviceRoutedA4bConfig(request.layer_index, request.total, request.num_experts, request.top_k) orelse {
-            deviceRouteDecline("experts", "not-resident-a4b");
+    /// Routes for a model without the resident A4B bundle: the plain
+    /// one-thread-per-row selector (any expert count), weights the softmax
+    /// over the selected logits.
+    fn selectRoutesTensorPlain(self: *MetalCompute, request: *const ops.MoeSelectRoutesTensorRequest) !?ops.MoeRoutes {
+        if (request.expert_scale != null or request.top_k == 0 or request.top_k > 8) {
+            deviceRouteDecline("select", "plain-shape");
+            return null;
+        }
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const logits = toBuf(request.router_logits).metal_tensor orelse {
+            deviceRouteDecline("select", "logits-not-device");
             return null;
         };
+        if (!logits.isDevice() or logits.elemCount() != request.total * request.num_experts) {
+            deviceRouteDecline("select", "logits-shape");
+            return null;
+        }
+        const route_count = request.total * request.top_k;
+        const dims = [_]i32{ @intCast(request.total), @intCast(request.top_k) };
+        var ids = try MetalTensor.deviceAllocatePhysicalWithAllocator(self.allocator, @ptrCast(runtime), route_count * @sizeOf(u32), .private, &dims, false);
+        ids.dtype = .i32;
+        var ids_live = true;
+        defer if (ids_live) self.retireTemporaryWorkspaceValue(&ids);
+        var weights = try MetalTensor.deviceAllocatePhysicalWithAllocator(self.allocator, @ptrCast(runtime), route_count * @sizeOf(f32), .private, &dims, false);
+        var weights_live = true;
+        defer if (weights_live) self.retireTemporaryWorkspaceValue(&weights);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        const selected = metal_runtime.decoderRuntimeMoeRouteSelectBuffers(self.provider_impl, logits, ids, weights, request.total, request.num_experts, request.top_k, request.router_logit_scale);
+        try self.endDeviceRouteFrame(frame_owned);
+        if (!selected) {
+            deviceRouteDecline("select", "plain-selector");
+            return null;
+        }
+        ids_live = false;
+        const ids_ct = try self.ctFromOwnedMetalTensor(ids);
+        errdefer freeOp(@ptrCast(self), ids_ct);
+        setIntegerBounds(toBuf(ids_ct), .{ .minimum = 0, .maximum = @intCast(request.num_experts - 1) }, true);
+        weights_live = false;
+        return .{ .ids = ids_ct, .weights = try self.ctFromOwnedMetalTensor(weights) };
+    }
+
+    /// The routed experts for packed Q4_K/Q6_K experts with SiLU gating, the
+    /// routes read on the device: gate and up through the shared-input routed
+    /// row GEMV, `silu(gate) * up`, down per route, then the route-weighted
+    /// sum.
+    fn routedExpertsPlain(self: *MetalCompute, request: *const ops.MoeRoutedExpertsRequest) !?CT {
+        if (request.total != 1 or request.expert_scale != null or request.activation != .silu or
+            request.top_k == 0 or request.top_k > 8)
+        {
+            deviceRouteDecline("experts", "plain-shape");
+            return null;
+        }
+        const ids = toBuf(request.route_ids).metal_tensor orelse return null;
+        const weights = toBuf(request.route_weights).metal_tensor orelse return null;
+        if (!ids.isDevice() or !weights.isDevice() or ids.elemCount() != request.top_k or weights.elemCount() != request.top_k) {
+            deviceRouteDecline("experts", "plain-routes");
+            return null;
+        }
+        const gate = (try self.ensurePackedMoeLinearDescriptor(request.w1, request.hidden_size, request.inter_size)) orelse return null;
+        const up = (try self.ensurePackedMoeLinearDescriptor(request.w3, request.hidden_size, request.inter_size)) orelse return null;
+        const down = (try self.ensurePackedMoeLinearDescriptor(request.w2, request.inter_size, request.hidden_size)) orelse return null;
+        for ([_]metal_runtime.PackedMoeLinearDescriptor{ gate, up, down }) |d| if (d.format != .q4_k and d.format != .q6_k) {
+            deviceRouteDecline("experts", "plain-format");
+            return null;
+        };
+        var input = try self.ownedDeviceMetalTensorFromCt(request.input);
+        defer self.retireTemporaryWorkspaceValue(&input);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try ids.retainForActiveFrame();
+        try weights.retainForActiveFrame();
+        const k = request.top_k;
+        const gate_out = (try metal_runtime.decoderRuntimeApplyPackedMoeLinearDeviceIds(self.provider_impl, gate, input, ids, k, true, request.hidden_size, request.inter_size)) orelse return null;
+        const gate_ct = try self.takeTensor(gate_out);
+        const cb = self.computeBackend();
+        defer cb.free(gate_ct);
+        const up_out = (try metal_runtime.decoderRuntimeApplyPackedMoeLinearDeviceIds(self.provider_impl, up, input, ids, k, true, request.hidden_size, request.inter_size)) orelse return null;
+        const up_ct = try self.takeTensor(up_out);
+        defer cb.free(up_ct);
+        const silu_ct = try cb.silu(gate_ct);
+        defer cb.free(silu_ct);
+        const activated_ct = try cb.multiply(silu_ct, up_ct);
+        defer cb.free(activated_ct);
+        var activated = try self.ownedDeviceMetalTensorFromCt(activated_ct);
+        defer self.retireTemporaryWorkspaceValue(&activated);
+        var down_out = (try metal_runtime.decoderRuntimeApplyPackedMoeLinearDeviceIds(self.provider_impl, down, activated, ids, k, false, request.inter_size, request.hidden_size)) orelse return null;
+        defer self.retireTemporaryWorkspaceValue(&down_out);
+        const summed = (try metal_runtime.decoderRuntimeMoeRouteSumDeviceWeights(self.provider_impl, null, down_out, weights, k, request.hidden_size)) orelse return null;
+        return self.takeTensor(summed);
+    }
+
+    fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const config = self.deviceRoutedA4bConfig(request.layer_index, request.total, request.num_experts, request.top_k) orelse
+            return self.routedExpertsPlain(request);
         if (request.activation != .gelu_new or request.hidden_size != config.geometry.hidden_size or
             request.inter_size != config.geometry.expert_intermediate_size)
         {

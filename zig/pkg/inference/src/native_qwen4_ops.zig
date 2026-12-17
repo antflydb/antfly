@@ -207,6 +207,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         return err;
     };
     seq.packed_experts = backend == .metal and !@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_PER_EXPERT");
+    // Frames: 3.3 -> 13.3 tok/s on an M4 Max, same tokens.
+    seq.frames = !@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_NO_FRAMES");
+    seq.device_routes = seq.packed_experts and !@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_HOST_ROUTES");
     defer seq.deinit(cb);
 
     const now = @import("antfly_platform").time.monotonicNs;

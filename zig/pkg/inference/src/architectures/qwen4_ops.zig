@@ -196,6 +196,8 @@ pub fn loadConstants(cb: *const ComputeBackend, allocator: std.mem.Allocator, pl
 
 /// One sequence's state. Recurrent layers keep two slots, read and written
 /// by position parity, so a step run again reads the same input.
+const ScaleRow = struct { value: f32, width: usize, tensor: CT };
+
 pub const Sequence = struct {
     allocator: std.mem.Allocator,
     capacity: usize,
@@ -206,10 +208,19 @@ pub const Sequence = struct {
     /// The PLE conv input of the last ten positions, row `p % 10`.
     ple_ring: CT,
     tokens: std.ArrayList(i64) = .empty,
+    /// Constant rows `scale` multiplies by when the backend has no scalar
+    /// multiply, uploaded once.
+    scale_rows: std.ArrayList(ScaleRow) = .empty,
     /// Whether routed experts go through `mulMatId` on the packed tensors
     /// (the backend's weights carry packed-expert views over the mapped
     /// checkpoint); cleared when the backend declines one.
     packed_experts: bool = false,
+    /// Whether routes are chosen and consumed on the device
+    /// (`moeDeviceRouted`); cleared when the backend declines.
+    device_routes: bool = false,
+    /// Whether each step encodes into backend frames, submitted only at the
+    /// step's host readbacks (router logits, the PLE gate) and its end.
+    frames: bool = false,
 
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, capacity: usize) !Sequence {
         var self: Sequence = .{ .allocator = allocator, .capacity = capacity, .k_cache = undefined, .v_cache = undefined, .conv = undefined, .recurrent = undefined, .ple_ring = undefined };
@@ -242,6 +253,8 @@ pub const Sequence = struct {
     }
 
     pub fn deinit(self: *Sequence, cb: *const ComputeBackend) void {
+        for (self.scale_rows.items) |row| cb.free(row.tensor);
+        self.scale_rows.deinit(self.allocator);
         for (self.k_cache ++ self.v_cache) |tensor| cb.free(tensor);
         for (self.conv ++ self.recurrent) |slots| for (slots) |tensor| cb.free(tensor);
         cb.free(self.ple_ring);
@@ -277,6 +290,18 @@ const Step = struct {
     seq: *Sequence,
     pos: usize,
     name_buf: [128]u8 = undefined,
+    framed: bool = false,
+
+    /// `tensor` on the host; a framed step submits and waits for its frame
+    /// first and opens the next one after.
+    fn readback(self: *Step, tensor: CT) ![]f32 {
+        if (!self.framed) return self.cb.toFloat32(tensor, self.allocator);
+        try self.cb.decoderRuntimeSubmitAndWaitFrame();
+        const values = try self.cb.toFloat32(tensor, self.allocator);
+        errdefer self.allocator.free(values);
+        self.framed = try self.cb.decoderRuntimeBeginFrame();
+        return values;
+    }
 
     fn weight(self: *Step, layer: ?usize, name: []const u8) !CT {
         const key = if (layer) |l| try std.fmt.bufPrint(&self.name_buf, "blk.{d}.{s}", .{ l, name }) else name;
@@ -293,11 +318,13 @@ const Step = struct {
     /// multiply for it multiplies by a row of `value`.
     fn scale(self: *Step, input: CT, value: f32, width: usize) !CT {
         if (try self.cb.multiplyScalar(input, value)) |scaled| return scaled;
+        for (self.seq.scale_rows.items) |row| if (row.value == value and row.width == width) return self.cb.multiply(input, row.tensor);
         var values: [residual_width]f32 = undefined;
         if (width > values.len) return error.InvalidTensorShape;
         @memset(values[0..width], value);
         const row = try deviceF32(self.cb, values[0..width], 1, width);
-        defer self.cb.free(row);
+        errdefer self.cb.free(row);
+        try self.seq.scale_rows.append(self.seq.allocator, .{ .value = value, .width = width, .tensor = row });
         return self.cb.multiply(input, row);
     }
 
@@ -410,7 +437,7 @@ const Step = struct {
         defer self.cb.free(query);
         const product = try self.cb.multiply(key, query);
         defer self.cb.free(product);
-        const host = try self.cb.toFloat32(product, self.allocator);
+        const host = try self.readback(product);
         defer self.allocator.free(host);
         var gates: [streams]f32 = undefined;
         for (&gates, 0..) |*gate, s| {
@@ -595,7 +622,16 @@ const Step = struct {
         errdefer std.log.err("qwen4 ops: MoE failed", .{});
         const router = try self.project(mixed, layer, "ffn_gate_inp.weight", hidden, experts);
         defer self.cb.free(router);
-        const logits = try self.cb.toFloat32(router, self.allocator);
+        if (self.seq.device_routes) {
+            if (try self.moeDeviceRouted(layer, mixed, router)) |routed| {
+                defer self.cb.free(routed);
+                const shared = try self.sharedExpert(layer, mixed);
+                defer self.cb.free(shared);
+                return self.cb.add(shared, routed);
+            }
+            self.seq.device_routes = false;
+        }
+        const logits = try self.readback(router);
         defer self.allocator.free(logits);
         var ids: [top_k]u32 = undefined;
         var chosen: [top_k]f32 = undefined;
@@ -677,6 +713,32 @@ const Step = struct {
         return self.addShared(layer, mixed, routed.?);
     }
 
+    /// Routes chosen and consumed on the device (no readback): the
+    /// backend's `moeDeviceRouted` over the packed expert tensors.
+    fn moeDeviceRouted(self: *Step, layer: usize, mixed: CT, router: CT) !?CT {
+        const gate_w = try self.weight(layer, "ffn_gate_exps.weight");
+        defer self.cb.free(gate_w);
+        const up_w = try self.weight(layer, "ffn_up_exps.weight");
+        defer self.cb.free(up_w);
+        const down_w = try self.weight(layer, "ffn_down_exps.weight");
+        defer self.cb.free(down_w);
+        return self.cb.moeDeviceRouted(&.{
+            .layer_index = layer,
+            .input = mixed,
+            .router_logits = router,
+            .w1 = gate_w,
+            .w3 = up_w,
+            .w2 = down_w,
+            .expert_scale = null,
+            .total = 1,
+            .hidden_size = hidden,
+            .inter_size = expert_width,
+            .num_experts = experts,
+            .top_k = top_k,
+            .activation = .silu,
+        });
+    }
+
     /// Each selected expert as its own linear over a per-expert view of the
     /// packed tensor (`blk.L.ffn_*_exps.weight#e`), for a backend whose
     /// `mulMatId` does not take the packed quantization.
@@ -737,6 +799,14 @@ const Step = struct {
     }
 
     fn run(self: *Step) !CT {
+        self.framed = self.seq.frames and try self.cb.decoderRuntimeBeginFrame();
+        errdefer if (self.framed) self.cb.decoderRuntimeCancelFrame() catch {};
+        const logits = try self.forward();
+        if (self.framed) try self.cb.decoderRuntimeSubmitAndWaitFrame();
+        return logits;
+    }
+
+    fn forward(self: *Step) !CT {
         errdefer std.log.err("qwen4 ops: step at {d} failed", .{self.pos});
         const token = self.seq.tokens.items[self.pos];
         const table = try self.weight(null, "token_embd.weight");

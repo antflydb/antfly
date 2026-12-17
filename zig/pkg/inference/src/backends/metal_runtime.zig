@@ -22546,6 +22546,52 @@ pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_pair_id_slots_d
     output_b_handle: ?*anyopaque,
     output_b_offset: usize,
 ) c_int;
+pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_device_id_slot(
+    runtime: ?*RawMetalDecodeRuntime,
+    format: u32,
+    slot: usize,
+    shared_input: c_int,
+    input_handle: ?*anyopaque,
+    input_offset: usize,
+    ids_handle: ?*anyopaque,
+    ids_offset: usize,
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+    source_out_dim: usize,
+    row_offset: usize,
+    expert_count: usize,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
+pub extern fn antfly_metal_decode_runtime_moe_scatter_add_device_weights(
+    runtime: ?*RawMetalDecodeRuntime,
+    base_handle: ?*anyopaque,
+    base_offset: usize,
+    updates_handle: ?*anyopaque,
+    updates_offset: usize,
+    row_ids: [*]const u32,
+    weights_handle: ?*anyopaque,
+    weights_offset: usize,
+    base_rows: usize,
+    route_rows: usize,
+    dim: usize,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
+pub extern fn antfly_metal_decode_runtime_moe_route_select_buffers(
+    runtime: ?*RawMetalDecodeRuntime,
+    logits_handle: ?*anyopaque,
+    logits_offset: usize,
+    ids_handle: ?*anyopaque,
+    ids_offset: usize,
+    weights_handle: ?*anyopaque,
+    weights_offset: usize,
+    rows: usize,
+    num_experts: usize,
+    top_k: usize,
+    logit_scale: f32,
+) c_int;
 pub extern fn antfly_metal_decode_runtime_moe_scatter_add_device(
     runtime: ?*RawMetalDecodeRuntime,
     base_handle: ?*anyopaque,
@@ -27438,6 +27484,111 @@ pub fn decoderRuntimeApplyPackedMoeLinearPair(
         second.deviceByteOffset(),
     );
     return finishDeviceOutputPair(&first, &second, rc);
+}
+
+/// Each of `ids.len` rows of `input` (or input row 0 for all, with
+/// `shared_input`) through expert `ids[r]` of a packed Q4_K/Q6_K slot, the
+/// ids read on the device.
+pub fn decoderRuntimeApplyPackedMoeLinearDeviceIds(
+    self: anytype,
+    descriptor: PackedMoeLinearDescriptor,
+    input: MetalTensor,
+    ids: MetalTensor,
+    rows: usize,
+    shared_input: bool,
+    in_dim: usize,
+    out_dim: usize,
+) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice() or !ids.isDevice()) return null;
+    if (descriptor.format != .q4_k and descriptor.format != .q6_k) return null;
+    if (input.elemCount() != (if (shared_input) 1 else rows) * in_dim or ids.elemCount() != rows) return null;
+    const shape = [_]i32{ @intCast(rows), @intCast(out_dim) };
+    var output = try MetalTensor.deviceAllocate(runtime, rows * out_dim * @sizeOf(f32), .private, &shape);
+    errdefer output.deinit();
+    const rc = antfly_metal_decode_runtime_apply_quantized_linear_device_id_slot(
+        runtime,
+        @backingInt(descriptor.format),
+        descriptor.slot,
+        @intFromBool(shared_input),
+        input.deviceHandle(),
+        input.deviceByteOffset(),
+        ids.deviceHandle(),
+        ids.deviceByteOffset(),
+        rows,
+        in_dim,
+        out_dim,
+        descriptor.source_out_dim,
+        descriptor.row_offset,
+        descriptor.expert_count,
+        output.deviceHandle(),
+        output.deviceByteOffset(),
+    );
+    return finishDeviceOutput(&output, rc);
+}
+
+/// `base` row 0 (or zero) plus each `updates` row times its device route
+/// weight.
+pub fn decoderRuntimeMoeRouteSumDeviceWeights(
+    self: anytype,
+    base: ?MetalTensor,
+    updates: MetalTensor,
+    weights: MetalTensor,
+    routes: usize,
+    dim: usize,
+) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !updates.isDevice() or !weights.isDevice()) return null;
+    if (base) |row| if (!row.isDevice() or row.elemCount() != dim) return null;
+    if (routes == 0 or routes > 8 or updates.elemCount() != routes * dim or weights.elemCount() != routes) return null;
+    const row_ids: [8]u32 = @splat(0);
+    const shape = [_]i32{ 1, @intCast(dim) };
+    var output = try MetalTensor.deviceAllocate(runtime, dim * @sizeOf(f32), .private, &shape);
+    errdefer output.deinit();
+    const rc = antfly_metal_decode_runtime_moe_scatter_add_device_weights(
+        runtime,
+        if (base) |row| row.deviceHandle() else null,
+        if (base) |row| row.deviceByteOffset() else 0,
+        updates.deviceHandle(),
+        updates.deviceByteOffset(),
+        &row_ids,
+        weights.deviceHandle(),
+        weights.deviceByteOffset(),
+        1,
+        routes,
+        dim,
+        output.deviceHandle(),
+        output.deviceByteOffset(),
+    );
+    return finishDeviceOutput(&output, rc);
+}
+
+/// Top `top_k` of each logits row into `ids` and `weights` on the device.
+pub fn decoderRuntimeMoeRouteSelectBuffers(
+    self: anytype,
+    logits: MetalTensor,
+    ids: MetalTensor,
+    weights: MetalTensor,
+    rows: usize,
+    num_experts: usize,
+    top_k: usize,
+    logit_scale: f32,
+) bool {
+    const runtime = self.raw_decode_runtime orelse return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
+    return antfly_metal_decode_runtime_moe_route_select_buffers(
+        runtime,
+        logits.deviceHandle(),
+        logits.deviceByteOffset(),
+        ids.deviceHandle(),
+        ids.deviceByteOffset(),
+        weights.deviceHandle(),
+        weights.deviceByteOffset(),
+        rows,
+        num_experts,
+        top_k,
+        logit_scale,
+    ) == 0;
 }
 
 pub fn decoderRuntimeMoeScatterAdd(
