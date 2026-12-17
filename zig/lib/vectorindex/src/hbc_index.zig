@@ -2899,9 +2899,13 @@ fn searchProfiledRequestAttempt(
                         search_width_usize;
                     const limit = if (exhaustive_coverage) frontier.len else @min(initial, frontier.len);
                     const lookup_start = now_fn_u64();
+                    const queued = search_admission.scan_bandwidth_queue_ns;
                     try self.readAdmittedFlatPostings(&search_admission, &txn, frontier[0..limit], req);
                     ordered_lookup_ns = elapsed_fn_u64(lookup_start);
-                    profile.native_leaf_lookup_ns += ordered_lookup_ns;
+                    const wait_ns = search_admission.scan_bandwidth_queue_ns -| queued;
+                    profile.scan_admission_wait_ns +|= wait_ns;
+                    profile.native_leaf_lookup_ns += ordered_lookup_ns -| wait_ns;
+                    self.noteSearchAdmissionProfile(&search_admission, &profile);
                 }
             }
         }
