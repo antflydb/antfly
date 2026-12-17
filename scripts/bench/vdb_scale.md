@@ -1116,6 +1116,22 @@ only the number of changed queries. A change across restart within one
 arm is a separate failure. Check the absolute 50 ms warm p95 threshold
 at both one and eight callers alongside the relative regression checks.
 
+### Replacement search after catch-up
+
+`warm_after` queries the unchanged serving table. To measure the replacement
+itself, the driver repeats the first 32 queries after the exhaustive-oracle
+comparison, once to warm the index and four times for timing at one caller.
+Each ordered top 100 must match its original digest. The 128 timed requests
+count toward validation I/O. Compare only runs with the same protocol.
+
+The comparator requires searchable and consolidated sequences to equal
+the same positive replay target before and after timing in both arms.
+Missing measurements or incomplete coverage block acceptance. The
+replacement p95 must be below 50 ms and less than 1.05 times the control.
+Coverage establishes a checkpoint boundary. Use the Zig lifecycle fixture
+to check residual leaf fragmentation, overlap with actual worker execution
+and post-drain latency. A checkpoint alone cannot prove zero row debt.
+
 ### Driver delays and sampled progress
 
 The driver records monotonic start and end offsets for synchronous status,

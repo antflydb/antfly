@@ -544,20 +544,22 @@ class CompareTests(unittest.TestCase):
 
     def test_charge_post_convergence_io_before_cgroup_restart(self):
         def sample(written):
-            return dict(
-                devices={"1:0": {"wbytes": written}}, peak=512, disk_free=1000 - written
-            )
+            return {
+                "devices": {"1:0": {"wbytes": written}},
+                "peak": 512,
+                "disk_free": 1000 - written,
+            }
 
         self.assertEqual(validation_metrics({}, "1:0", 2), {})
-        receipt = dict(
-            baseline=sample(100),
-            before_restart=sample(300),
-            after_validation=sample(400),
-            validation_s=7,
-            document_s=1,
-            recovered_ready_s=3,
-            recovered_query_s=4,
-        )
+        receipt = {
+            "baseline": sample(100),
+            "before_restart": sample(300),
+            "after_validation": sample(400),
+            "validation_s": 7,
+            "document_s": 1,
+            "recovered_ready_s": 3,
+            "recovered_query_s": 4,
+        }
         m = validation_metrics(receipt, "1:0", 2)
         self.assertEqual(m["validation_io"]["wbytes"], 100)
         self.assertEqual(m["write_bytes_per_row_through_validation"], 150)
@@ -1054,6 +1056,73 @@ class CompareTests(unittest.TestCase):
                 summarize()
             records[2]["system"] = {}
             self.assertIsNone(summarize())
+
+    def test_replacement_warm_gate(self):
+        for _, m in self.inputs.values():
+            cut = {"target": 129, "searchable": 129, "consolidated": 129}
+            m["replacement_warm"] = {
+                "start": cut,
+                "end": cut.copy(),
+                "n": 128,
+                "ms": {"p95": 20},
+            }
+        wave = self.inputs["incremental"][1]["replacement_warm"]
+        wave["ms"]["p95"] = 21
+        self.assertEqual(
+            compare(self.inputs)["arms"]["incremental"]["review"],
+            ["replacement_warm_p95"],
+        )
+        wave["start"]["consolidated"] = 128
+        result = compare(self.inputs)["arms"]["incremental"]
+        self.assertEqual(result["review"], ["replacement_warm_unconsolidated"])
+        self.assertNotIn("replacement_warm_p95", result["percent_vs_shipping"])
+        wave["start"]["consolidated"] = 129
+        wave["end"]["target"] += 1
+        self.assertIn(
+            "replacement_warm_unconsolidated",
+            compare(self.inputs)["arms"]["incremental"]["review"],
+        )
+
+    def test_legacy_receipts_cannot_certify_replacement_latency(self):
+        for _, m in self.inputs.values():
+            m["replacement_warm"] = None
+        self.assertIn(
+            "missing_replacement_warm",
+            compare(self.inputs)["arms"]["incremental"]["review"],
+        )
+        self.inputs["incremental"][1]["replacement_warm"] = {"n": 128}
+        with self.assertRaisesRegex(ValueError, "unmatched replacement warm"):
+            compare(self.inputs)
+
+    def test_replacement_warm_checks_each_ranking(self):
+        from vdb_scale import ranking_digest, replacement_warm
+
+        def status(_):
+            return {
+                "total_indexed": 32,
+                "query_visible_doc_count": 32,
+                "publication": {"complete": True},
+                "backfill_state": "ready",
+                "dense_replay_applied_sequence": 129,
+                "dense_replay_target_sequence": 129,
+                "dense_posting_frontier": {"searchable": 129, "consolidated": 129},
+            }
+
+        queries = [(i, None) for i in range(32)]
+        oracle = [ranking_digest([i, i + 1]) for i in range(32)]
+        calls = 0
+
+        def search(table, i):
+            nonlocal calls
+            self.assertEqual("replacement", table)
+            calls += 1
+            return [i, i + 1] if calls != 320 else [i + 1, i]
+
+        wave = replacement_warm(queries, oracle, search, status, 32)
+        self.assertEqual(wave["n"], 128)
+        self.assertEqual(calls, 160)
+        with self.assertRaisesRegex(ValueError, "ranking changed"):
+            replacement_warm(queries, oracle, search, status, 32)
 
     def test_threshold(self):
         m = self.inputs["incremental"][1]
