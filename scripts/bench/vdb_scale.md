@@ -1055,6 +1055,17 @@ Use these time-weighted rates to locate contention, without attributing
 reads to a particular file or claiming the interruption caused the I/O.
 Drain traffic is excluded. Missing counters leave the analysis unavailable.
 
+The `publication_windows` report brackets changes in the replacement
+index's consolidated frontier between consecutive progress samples. It
+uses the same scheduled-slot convention as `ingestion_windows`. It
+excludes arrivals outside the sampled span and separates the transition
+from ingestion to drain. Missing frontier readings remain unknown and
+regressions have a distinct group. Missing device samples suppress that
+group's device totals. A checkpoint may have run without advancing the
+frontier. Use this report to locate intervals for investigation and the
+embedded worker timestamps for actual overlap. Guest counters include
+all activity, with the same observation skew described above.
+
 Distinguish two sequence gaps. The posting frontier reports durability
 inside the vector index. A zero gap between its durable and searchable
 positions can coexist with a large backlog in the primary replay queue.

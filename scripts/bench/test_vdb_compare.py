@@ -28,6 +28,7 @@ from vdb_compare import (
     diagnose,
     ingestion_windows,
     paired_effort,
+    publication_windows,
     read,
     source_progress,
     tail_window,
@@ -110,6 +111,40 @@ class DiagnosticTests(unittest.TestCase):
             checkpoints=checkpoint_summary(self.root / "server.log"),
         )
         self.save()
+
+    def test_publication_windows_separate_boundary_and_missing_samples(self):
+        path = self.root / "progress.jsonl"
+
+        def record(at, consolidated, device=True):
+            return {
+                "table": "replacement",
+                "elapsed": at,
+                "dense": {"dense_posting_frontier": {"consolidated": consolidated}},
+                "system": {"devices": {"d": {"rios": int(at * 10)}} if device else {}},
+            }
+
+        data = [
+            record(0.1, 0),
+            record(1, 1),
+            record(1.5, 1),
+            record(2, 2, False),
+            record(3, None),
+            record(4, 3),
+        ]
+        data.append(dict(record(5, 4), phase="drain"))
+        data.append(dict(record(6, 3), phase="drain"))
+        path.write_text("".join(json.dumps(r) + "\n" for r in data))
+        windows = publication_windows(path, "d", list(reversed(self.samples)))
+        advanced = windows["ingest_advanced"]
+        self.assertEqual(advanced["arrivals"], 2)
+        self.assertEqual(advanced["skips"], 1)
+        self.assertEqual(advanced["serving_ms"], summary([12]))
+        self.assertNotIn("rios", advanced)
+        self.assertEqual(windows["ingest_unchanged"]["errors"], 1)
+        self.assertEqual(windows["ingest_unchanged"]["rios"], 5)
+        self.assertEqual(windows["ingest_unknown"]["windows"], 2)
+        self.assertEqual(windows["transition_advanced"]["windows"], 1)
+        self.assertEqual(windows["drain_regressed"]["windows"], 1)
 
     def save(self):
         progress = self.root / "progress.jsonl"
