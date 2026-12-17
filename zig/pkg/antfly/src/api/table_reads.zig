@@ -3628,6 +3628,7 @@ pub const ProvisionedTableReadSource = struct {
         consistency: raft_mod.ReadConsistency,
         request: *const db_mod.types.SearchRequest,
         encoded: []const u8,
+        admission_deadline_ns: ?u64,
         prepared_remote: ?Client.Ranked = null,
         held: ?@import("antfly_local_sources").api_table_read_source.StatementReadFence = null,
 
@@ -3648,15 +3649,17 @@ pub const ProvisionedTableReadSource = struct {
         fn admit(raw: *anyopaque) !void {
             const self = get(raw);
             const req = self.request.*;
+            var admission = req;
+            admission.execution_deadline_ns = self.admission_deadline_ns;
             const group = self.catalog_fence.route.group_id;
             switch (self.route) {
                 .local => if (self.consistency != .stale) {
-                    try admitRoutedStatementGroupWithRequest(self.alloc, self.source.catalog, self.source.read_safety_barrier, self.catalog_fence, group, self.table, .{ .search = req });
+                    try admitRoutedStatementGroupWithRequest(self.alloc, self.source.catalog, self.source.read_safety_barrier, self.catalog_fence, group, self.table, .{ .search = admission });
                 },
                 .remote => |remote| {
                     const executor = self.source.distributedInternalExecutor();
-                    if (self.consistency != .stale) try Client.admit(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, req.execution_deadline_ns);
-                    self.prepared_remote = try Client.Ranked.prepare(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.encoded, req.execution_deadline_ns, req.cancellation);
+                    if (self.consistency != .stale) try Client.admit(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns);
+                    self.prepared_remote = try Client.Ranked.prepare(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.encoded, req.execution_deadline_ns, self.admission_deadline_ns, req.cancellation);
                 },
             }
         }
@@ -3664,10 +3667,10 @@ pub const ProvisionedTableReadSource = struct {
         fn capture(raw: *anyopaque, a: std.mem.Allocator) !?sc.Fence {
             const self = get(raw);
             const req = self.request.*;
-            const opts = db_mod.types.ScanOptions{ .execution_deadline_ns = req.execution_deadline_ns, .cancellation = req.cancellation };
+            const opts = db_mod.types.ScanOptions{ .execution_deadline_ns = self.admission_deadline_ns, .cancellation = req.cancellation };
             self.held = (try switch (self.route) {
                 .local => self.source.groupLocalSourceWithFence(self.catalog_fence).tryStatementReadFenceGroupLocal(a, self.catalog_fence.route.group_id, self.table, opts, if (self.catalog_fence.route.execution == .native_local) .read_index else .stale),
-                .remote => |remote| Client.capture(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, req.execution_deadline_ns),
+                .remote => |remote| Client.capture(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns),
             }) orelse return null;
             return .{ .ptr = raw, .validate_fn = validate, .release_fn = release };
         }
@@ -3720,10 +3723,18 @@ pub const ProvisionedTableReadSource = struct {
         // rejects duplicate group IDs before acquiring any owner fences.
         if (minimum.len != 0) {
             if (minimum.len != prepared.group_ids.len or minimum[0].table_id != prepared.table_id) return error.InvalidQueryRequest;
+            const domain = @import("search_cohort.zig").revisionDomain(prepared.metadata_group_id, prepared.metadata_incarnation, prepared.table_id, prepared.topology_epoch);
+            for (minimum) |floor| {
+                if (!std.meta.eql(floor.revision_domain, domain) or floor.table_id != prepared.table_id) return error.InvalidQueryRequest;
+            }
             for (prepared.group_ids) |id| _ = try db_mod.types.ShardMinimum.lookup(minimum, id);
         }
         // Alignment borrows the same bounded admission interval as retries.
         // Keep all attempts inside the physical owner and route lifetimes.
+        // Bind all attempts to the same native deadline. The replay budget
+        // may use a different clock. Never shorten the lifetime of admitted pins.
+        prepared.statement_admission_ns = deadline;
+        defer prepared.statement_admission_ns = null;
         prepared.replay_budget = budget;
         defer prepared.replay_budget = null;
         // Reserve at least half the admission interval for execution.
@@ -3732,9 +3743,13 @@ pub const ProvisionedTableReadSource = struct {
         const start = platform_time.monotonicNs();
         const prefer_until = start +| (deadline -| start) / 2;
         var projection_retries: u8 = 0;
+        var busy_captures: usize = 0;
+        var jitter = std.Random.DefaultPrng.init(start ^ @intFromPtr(prepared));
         var delay: u64 = std.time.ns_per_ms;
+        var admission_error: anyerror = error.Timeout;
         while (true) {
             try checkQueryDeadline(req);
+            if (platform_time.monotonicNs() >= deadline) return admission_error;
             var candidate = (if (local) self.acquireLocalRankedCohort(a, table, prepared, req) else self.acquireOwnerRankedCohort(a, table, prepared, req, consistency)) catch |err| {
                 if (err == error.CatalogRoutingSnapshotTimeout) return error.Timeout;
                 if (err != error.Backpressured and err != error.IndexRebuilding) return err;
@@ -3747,16 +3762,34 @@ pub const ProvisionedTableReadSource = struct {
                 // Backpressure describes one unsuccessful try-lock. Only
                 // the elapsed admission timeout is a terminal result.
                 const exhausted = if (err == error.Backpressured) error.Timeout else err;
-                if (remaining == 0) return exhausted;
-                budget.sleepNs(@min(delay, remaining)) catch |wait_err| {
+                admission_error = exhausted;
+                if (remaining == 0) {
+                    std.log.warn("statement admission expired err={s} busy_captures={d} projection_retries={d}", .{ @errorName(err), busy_captures, projection_retries });
+                    return exhausted;
+                }
+                // A failed nonblocking fence and a pending index have
+                // different wakeup conditions. Do not phase-lock concurrent
+                // captures to the replay polling interval. There may be
+                // only a short quiescent gap between committed batches.
+                const wait = if (err == error.Backpressured) blk: {
+                    busy_captures += 1;
+                    break :blk std.time.ns_per_ms + jitter.random().uintLessThan(u64, 3 * std.time.ns_per_ms);
+                } else delay;
+                budget.sleepNs(@min(wait, remaining)) catch |wait_err| {
                     try checkQueryDeadline(req);
                     return if (wait_err == error.CatalogRoutingSnapshotTimeout) exhausted else wait_err;
                 };
-                delay = @min(delay * 2, 25 * std.time.ns_per_ms);
+                if (err != error.Backpressured) delay = @min(delay * 2, 25 * std.time.ns_per_ms);
                 continue;
             };
             const cohort = if (local) &candidate.pins else &candidate;
             const now = platform_time.monotonicNs();
+            if (now >= deadline) {
+                candidate.deinit();
+                try checkQueryDeadline(req);
+                return error.Timeout;
+            }
+            admission_error = error.Timeout;
             // A valid cut may still be too early for read-your-writes.
             // Release the entire cohort before sleeping, then retry under
             // the original budget. Never combine proofs across attempts.
@@ -3780,7 +3813,9 @@ pub const ProvisionedTableReadSource = struct {
                     continue;
                 }
             }
-            if (now >= prefer_until or projection_retries >= 8 or !cohort.projectionPending()) return candidate;
+            // Once capture has contended, keep the admitted exact cut.
+            // Giving it up to prefer a projection can starve a valid scan.
+            if (busy_captures != 0 or now >= prefer_until or projection_retries >= 8 or !cohort.projectionPending()) return candidate;
             projection_retries += 1;
             // No projection has executed yet. Drop all readers and owners
             // before waiting. A final admission may still use its own exact
@@ -3801,7 +3836,10 @@ pub const ProvisionedTableReadSource = struct {
         if (!prepared.full_ranked_span or count == 0 or count != prepared.routes.len) return error.CatalogGenerationChanged;
         if (count > 256) return error.QueryCandidateBudgetExceeded;
         try validateResolvedDocFilterForGroups(a, self.catalog, table, prepared.group_ids, req);
-        const opts = db_mod.types.ScanOptions{ .execution_deadline_ns = req.execution_deadline_ns, .cancellation = req.cancellation };
+        const admission_deadline = prepared.statement_admission_ns orelse req.execution_deadline_ns;
+        var admission = req;
+        admission.execution_deadline_ns = admission_deadline;
+        const opts = db_mod.types.ScanOptions{ .execution_deadline_ns = admission_deadline, .cancellation = req.cancellation };
         // Never retain operation admission across owner RPCs or scoring.
         prepared.releaseActivity();
         var encoded: ?[]u8 = null;
@@ -3813,14 +3851,14 @@ pub const ProvisionedTableReadSource = struct {
         const participants = try a.alloc(sc.Participant(RoutedRankedPin), count);
         defer a.free(participants);
         for (prepared.group_ids, groups, participants, 0..) |group, *state, *participant, i| {
-            try checkQueryDeadline(req);
-            const f = prepared.fenceAt(i, req.execution_deadline_ns, req.cancellation);
+            try checkQueryDeadline(admission);
+            const f = prepared.fenceAt(i, admission_deadline, req.cancellation);
             if (f.route.group_id != group or docIdentityNamespaceForRoute(f.route).table_id != prepared.table_id) return error.CatalogGenerationChanged;
             const route: table_router.GroupRoute = if (self.distributed_router) |router|
                 (try table_router.resolveCapturedGroupRoute(a, self.catalog, router.withBudget(.fromRequest(opts)), f, .prefer_leader)) orelse return error.GroupLeaderUnavailable
             else
                 .local;
-            state.* = .{ .alloc = a, .source = self, .table = table, .route = route, .catalog_fence = f, .request = &req, .encoded = "", .consistency = consistency };
+            state.* = .{ .alloc = a, .source = self, .table = table, .route = route, .catalog_fence = f, .request = &req, .encoded = "", .consistency = consistency, .admission_deadline_ns = admission_deadline };
             ready += 1;
             if (route == .remote) {
                 // A local-only capability must never issue remote tokens.
@@ -3831,7 +3869,7 @@ pub const ProvisionedTableReadSource = struct {
             }
             participant.* = state.participant();
         }
-        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = req.execution_deadline_ns, .cancellation = req.cancellation });
+        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation });
     }
 
     fn acquireLocalRankedCohort(
@@ -3861,8 +3899,10 @@ pub const ProvisionedTableReadSource = struct {
         const generations = try alloc.alloc(u64, count);
         errdefer alloc.free(generations);
 
+        var admission = req;
+        admission.execution_deadline_ns = prepared.statement_admission_ns orelse req.execution_deadline_ns;
         for (prepared.routes, prepared.group_ids, 0..) |route, group_id, i| {
-            try checkQueryDeadline(req);
+            try checkQueryDeadline(admission);
             const namespace = docIdentityNamespaceForRoute(route);
             if (route.group_id != group_id or namespace.table_id != prepared.table_id or
                 namespace.range_id != route.range_id) return error.CatalogGenerationChanged;
@@ -3884,16 +3924,18 @@ pub const ProvisionedTableReadSource = struct {
             );
             opened += 1;
             var reads = raft_mod.FeatureDBReads.init(group_id, self.read_safety_barrier);
-            try reads.reads.prepareSearchWithConsistency(group_id, req, .stale);
+            try reads.reads.prepareSearchWithConsistency(group_id, admission, .stale);
             groups[i] = .{ .db = owners[i].db(), .request = &req, .group_id = group_id, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch };
             participants[i] = groups[i].participant();
         }
         var pins = try sc.acquireRouted(db_mod.DB.RankedStatement, alloc, participants, prepared.group_ids, .{
             .replay_budget = if (prepared.activity == null) prepared.replay_budget else null,
             .frontier = prepared.ranked_frontier,
+            .metadata_group_id = prepared.metadata_group_id,
+            .metadata_incarnation = prepared.metadata_incarnation,
             .table_id = prepared.table_id,
             .topology_epoch = prepared.topology_epoch,
-            .deadline_ns = req.execution_deadline_ns,
+            .deadline_ns = admission.execution_deadline_ns,
             .cancellation = req.cancellation,
         });
         errdefer pins.deinit();
@@ -3909,11 +3951,12 @@ pub const ProvisionedTableReadSource = struct {
             .generations = generations,
         };
         try cohort.validateAuthority(prepared.routing_deadline_ns);
-        try checkQueryDeadline(req);
+        try checkQueryDeadline(admission);
         return cohort;
     }
 
     const PreparedSpanRead = struct {
+        statement_admission_ns: ?u64 = null,
         replay_budget: ?table_catalog.RoutingBudget = null,
         full_ranked_span: bool = false,
         ranked_frontier: ?*@import("search_cohort.zig").Frontier = null,
@@ -6041,6 +6084,7 @@ pub const ProvisionedTableReadSource = struct {
         };
         if (pins.readers.len == 0) return error.CatalogGenerationChanged;
         meta.revision_table_id = pins.readers[0].proof.table_id;
+        meta.revision_domain = pins.revision_domain;
         var handoff = Handoff{ .cohort = pins, .authority = handle, .request = &req };
         try checkQueryDeadline(req);
         meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));

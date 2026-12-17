@@ -43,9 +43,47 @@ pub const Frontier = struct {
         self.* = undefined;
     }
 
+    // Canonical, ordered evidence for a live statement. A publication
+    // includes a process lease, so this digest cannot certify a reopened
+    // owner by itself. Absent cluster metadata stays in a separate domain.
+    const Cut = struct {
+        hash: std.crypto.hash.Blake3 = .init(.{}),
+
+        fn number(self: *Cut, n: u64) void {
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &buf, n, .big);
+            self.hash.update(&buf);
+        }
+
+        fn init(opts: Options, count: usize) !Cut {
+            try opts.checkDomain();
+            var cut = Cut{};
+            cut.hash.update("antfly.statement.live.v1");
+            cut.number(opts.metadata_group_id);
+            cut.hash.update(&.{@intFromBool(opts.metadata_incarnation != null)});
+            if (opts.metadata_incarnation) |id| {
+                cut.hash.update(&id);
+            }
+            cut.number(count);
+            return cut;
+        }
+
+        fn append(self: *Cut, proof: Proof, identity: u64, revision: u64) void {
+            self.number(proof.table_id);
+            self.number(proof.group_id);
+            self.number(proof.topology_epoch);
+            // Schema versions are u32. Encode absence outside their domain.
+            self.number(if (proof.schema_version) |v| v else std.math.maxInt(u64));
+            self.number(identity);
+            self.hash.update(&proof.range_digest.?);
+            self.hash.update(&proof.publication.?);
+            self.number(revision);
+        }
+    };
+
     fn verify(self: *Frontier, readers: anytype, opts: Options) !void {
-        var observed = std.crypto.hash.Blake3.init(.{});
-        var target = std.crypto.hash.Blake3.init(.{});
+        var observed = try Cut.init(opts, readers.len);
+        var target = observed;
         var observed_key: u128 = 0;
         var target_key: u128 = 0;
         var complete = true;
@@ -60,19 +98,8 @@ pub const Frontier = struct {
                 complete = false;
                 continue;
             }
-            for ([_]u64{ p.table_id, p.group_id, p.topology_epoch, if (p.schema_version) |v| v else std.math.maxInt(u64) }) |v| {
-                observed.update(std.mem.asBytes(&v));
-                target.update(std.mem.asBytes(&v));
-            }
-            observed.update(std.mem.asBytes(&p.identity_generation));
-            const fenced_identity = try p.fencedIdentity();
-            target.update(std.mem.asBytes(&fenced_identity));
-            observed.update(&p.range_digest.?);
-            target.update(&p.range_digest.?);
-            observed.update(&p.publication.?);
-            target.update(&p.publication.?);
-            observed.update(std.mem.asBytes(&p.read_revision));
-            target.update(std.mem.asBytes(&p.target_revision));
+            observed.append(p, p.identity_generation, p.read_revision);
+            target.append(p, try p.fencedIdentity(), p.target_revision);
         }
         const current = observed_key == target_key;
         if (!complete) {
@@ -81,8 +108,8 @@ pub const Frontier = struct {
         }
         var wanted: [32]u8 = undefined;
         var fenced: [32]u8 = undefined;
-        observed.final(&wanted);
-        target.final(&fenced);
+        observed.hash.final(&wanted);
+        target.hash.final(&fenced);
         // The sum is only a sparse ring address. Every owner can lag by
         // max_lag commits. Even if they all advance independently, no
         // two distinct sums in the recoverable window alias a slot.
@@ -113,16 +140,42 @@ pub const Frontier = struct {
 
 const RoutingBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
 
+/// Stable across coordinator replacement. Do not use a process publication
+/// lease to scope a freshness floor. A changed routing epoch needs explicit
+/// translation before a previous vector can be applied to new owners.
+pub fn revisionDomain(group: u64, incarnation: ?[32]u8, table: u64, epoch: u64) ?[16]u8 {
+    const id = incarnation orelse return null;
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly.statement.floor.v2");
+    hash.update(&id);
+    for ([_]u64{ group, table, epoch }) |n| {
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, n, .big);
+        hash.update(&bytes);
+    }
+    var digest: [16]u8 = undefined;
+    hash.final(&digest);
+    return digest;
+}
+
 pub const Options = struct {
     /// Only the storage coordinator enables replay alignment. A null
     /// history is valid, including on the first query after failover.
     replay_budget: ?RoutingBudget = null,
     frontier: ?*Frontier = null,
+    metadata_group_id: u64 = 0,
+    metadata_incarnation: ?[32]u8 = null,
     table_id: u64,
     topology_epoch: u64,
     schema_version: ?u32 = null,
     deadline_ns: ?u64 = null,
     cancellation: ?CancellationToken = null,
+
+    fn checkDomain(self: Options) !void {
+        const id = self.metadata_incarnation orelse return;
+        if (self.metadata_group_id == 0 or !@import("antfly_local_sources").metadata_catalog_mutation_stamp.metadata_incarnation.isValid(id))
+            return error.CatalogGenerationChanged;
+    }
 
     fn check(self: Options) !void {
         if (self.cancellation) |cancel| if (cancel.isCancelled()) return error.Cancelled;
@@ -199,6 +252,7 @@ pub fn Cohort(comptime Pin: type) type {
     return struct {
         alloc: std.mem.Allocator,
         readers: []Reader(Pin),
+        revision_domain: ?[16]u8 = null,
 
         /// A partial accelerator cannot answer the statement. Wait only
         /// when every range has a candidate and some are still replaying.
@@ -270,6 +324,7 @@ fn checkCover(comptime Pin: type, alloc: std.mem.Allocator, participants: []cons
 /// On all exits drop the fences before retiring any pinned readers.
 pub fn acquire(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), opts: Options) !Cohort(Pin) {
     try opts.check();
+    try opts.checkDomain();
     try checkCover(Pin, alloc, participants, opts);
     return acquireChecked(Pin, alloc, participants, opts);
 }
@@ -279,6 +334,7 @@ pub fn acquire(comptime Pin: type, alloc: std.mem.Allocator, participants: []con
 /// owner set from that route instead of synthesizing key intervals.
 pub fn acquireRouted(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), groups: []const u64, opts: Options) !Cohort(Pin) {
     try opts.check();
+    try opts.checkDomain();
     if (groups.len == 0 or groups.len != participants.len) return error.CatalogGenerationChanged;
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer seen.deinit(alloc);
@@ -337,7 +393,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
         try alignAtFence(Pin, alloc, participants, readers, opts);
     }
     try opts.check();
-    return .{ .alloc = alloc, .readers = readers };
+    return .{ .alloc = alloc, .readers = readers, .revision_domain = revisionDomain(opts.metadata_group_id, opts.metadata_incarnation, opts.table_id, opts.topology_epoch) };
 }
 
 /// The validated, overlapping fences establish one exact primary vector.
@@ -620,6 +676,14 @@ test "retained read client search cohort rejects incomplete and duplicate routes
         .{ left.participant("", "m"), right.participant("m", "z") },
     }) |parts| try std.testing.expectError(error.CatalogGenerationChanged, acquire(Fixture.Pin, std.testing.allocator, &parts, Fixture.options));
     var opts = Fixture.options;
+    // A cold coordinator has no witness ring to validate the token domain.
+    opts.metadata_group_id = 1;
+    opts.metadata_incarnation = @as([32]u8, @splat('0'));
+    try std.testing.expectError(error.CatalogGenerationChanged, acquireRouted(Fixture.Pin, std.testing.allocator, &.{left.participant("", null)}, &.{1}, opts));
+    opts.metadata_group_id = 0;
+    opts.metadata_incarnation = @as([32]u8, @splat('a'));
+    try std.testing.expectError(error.CatalogGenerationChanged, acquireRouted(Fixture.Pin, std.testing.allocator, &.{left.participant("", null)}, &.{1}, opts));
+    opts = Fixture.options;
     opts.deadline_ns = 0;
     try std.testing.expectError(error.Timeout, acquire(Fixture.Pin, std.testing.allocator, &.{left.participant("", null)}, opts));
     try std.testing.expectEqual(0, state.admitted);
@@ -679,6 +743,40 @@ test "retained read client search cohort never infers a primary identity across 
     p.identity_generation = 8;
     p.target_identity_generation = null;
     try p.check(opts, 1);
+    try frontier.verify(&rows, opts);
+}
+
+test "retained read client search cohort refuses foreign cluster and absent schema aliases" {
+    var frontier = Frontier.init(std.testing.allocator);
+    defer frontier.deinit();
+    var opts = Options{ .metadata_group_id = 1, .metadata_incarnation = @as([32]u8, @splat('a')), .table_id = 7, .topology_epoch = 8 };
+    const Entry = struct { proof: Proof };
+    var rows = [_]Entry{.{ .proof = .{
+        .table_id = 7,
+        .group_id = 1,
+        .topology_epoch = 8,
+        .read_revision = 10,
+        .target_revision = 10,
+        .identity_generation = 7,
+        .publication = @splat(1),
+        .range_digest = @splat(2),
+    } }};
+    try frontier.verify(&rows, opts);
+    rows[0].proof.target_revision = 11;
+    rows[0].proof.target_identity_generation = 8;
+    const domain = revisionDomain(1, opts.metadata_incarnation, 7, 8);
+    try std.testing.expect(!std.meta.eql(domain, revisionDomain(1, opts.metadata_incarnation, 7, 9)));
+    opts.metadata_incarnation = @as([32]u8, @splat('b'));
+    try std.testing.expect(!std.meta.eql(domain, revisionDomain(1, opts.metadata_incarnation, 7, 8)));
+    try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
+    opts.metadata_incarnation = null;
+    try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
+    opts.metadata_incarnation = @as([32]u8, @splat('0'));
+    try std.testing.expectError(error.CatalogGenerationChanged, frontier.verify(&rows, opts));
+    opts.metadata_incarnation = @as([32]u8, @splat('a'));
+    rows[0].proof.schema_version = std.math.maxInt(u32);
+    try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
+    rows[0].proof.schema_version = null;
     try frontier.verify(&rows, opts);
 }
 

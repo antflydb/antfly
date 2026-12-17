@@ -933,3 +933,19 @@ def test_distributed_minimum_revisions(stateful_api):
         sum(b["doc_count"] for b in reduced["aggregations"]["states"]["buckets"])
         == len(_TEXT_IDS) + 3
     )
+
+    # Equal names, cardinalities and revision counters must not make an old
+    # floor usable after a new physical incarnation replaces the table.
+    if api.supports_restart:
+        assert floors.startswith("rev2_")
+        api.delete_table(name)
+        _create_domain_table(api, name, 3, _spread_key)
+        status, replacement = read(search)
+        assert status == 200, replacement
+        assert replacement["revision_token"] != floors
+        for shape in (search, hybrid, aggregate):
+            status, rejected = read(shape, floors)
+            assert status in (400, 422), rejected
+            assert not {"hits", "shard_reads", "aggregations"} & rejected.keys()
+            status, accepted = read(shape, replacement["revision_token"])
+            assert status == 200, accepted

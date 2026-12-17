@@ -42,6 +42,7 @@ pub const Client = struct {
     schema_version: u32,
     // SQL scan and snapshot deadlines are absolute platform monotonic timestamps.
     deadline_ns: u64,
+    ranked_admission_deadline_ns: ?u64 = null,
     token: registry.Token,
     connection: u128,
     sequence: u64 = 0,
@@ -149,14 +150,15 @@ pub const Client = struct {
             var response = try self.client.callAllocWithCancellation(a, request, self.cancelled);
             errdefer response.deinit(a);
             if (self.cancelled) |token| try token.check();
-            if (time.monotonicNs() >= self.client.deadline_ns) return error.DeadlineExceeded;
+            if (time.monotonicNs() >= self.client.rpcDeadline(request)) return error.DeadlineExceeded;
             return response;
         }
 
-        pub fn prepare(a: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema: u32, body: []const u8, deadline: ?u64, cancellation: ?@import("antfly_cancellation").CancellationToken) !@This() {
+        pub fn prepare(a: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema: u32, body: []const u8, deadline: ?u64, admission_deadline_ns: ?u64, cancellation: ?@import("antfly_cancellation").CancellationToken) !@This() {
             const client = try Client.create(a, executor, base_uri, table, route, schema, deadline);
             errdefer client.destroy();
             errdefer client.cancelUnknown();
+            client.ranked_admission_deadline_ns = admission_deadline_ns;
             var value = @This(){ .client = client, .cancelled = cancellation, .proof = .{ .table_id = route.table_id, .group_id = route.route.group_id, .topology_epoch = route.topology_epoch, .schema_version = schema, .read_revision = 0, .target_revision = 0, .identity_generation = 0 } };
             const ttl = @min(rpc.max_lease_ms, @max(1, (client.deadline_ns -| time.monotonicNs()) / std.time.ns_per_ms));
             var response = try value.invoke(a, .{ .operation = .ranked_prepare, .schema_version = schema, .connection = client.connection, .lease_ms = @intCast(ttl), .ranked_body = body });
@@ -291,13 +293,23 @@ pub const Client = struct {
     fn callAlloc(self: *Client, a: std.mem.Allocator, request: rpc.Request) !http.HttpResponse {
         return self.callAllocWithCancellation(a, request, null);
     }
+    // Admission polls share a single time budget. Ranking, hydration and
+    // the owner's retained lease still have the caller's execution deadline.
+    fn rpcDeadline(self: *const Client, request: rpc.Request) u64 {
+        return switch (request.operation) {
+            .ranked_prepare, .ranked_pin, .ranked_align => @min(self.deadline_ns, self.ranked_admission_deadline_ns orelse self.deadline_ns),
+            else => self.deadline_ns,
+        };
+    }
+
     fn callAllocWithCancellation(self: *Client, a: std.mem.Allocator, request: rpc.Request, token: ?@import("antfly_cancellation").CancellationToken) !http.HttpResponse {
         var cancellation: ?http.RequestCancellation = if (token) |value| http.RequestCancellation.fromToken(value) else null;
         const cleanup = request.operation == .close or request.operation == .cancel;
         if (self.poisoned and !cleanup) return error.RetainedReadRestartRequired;
         const now = time.monotonicNs();
-        if (now >= self.deadline_ns and !cleanup) return error.DeadlineExceeded;
-        const timeout: u32 = if (cleanup) 100 else @intCast(@max(1, @min(5000, (self.deadline_ns -| now) / std.time.ns_per_ms)));
+        const deadline = self.rpcDeadline(request);
+        if (now >= deadline and !cleanup) return error.DeadlineExceeded;
+        const timeout: u32 = if (cleanup) 100 else @intCast(@max(1, @min(5000, (deadline -| now) / std.time.ns_per_ms)));
         const body = try std.json.Stringify.valueAlloc(a, request, .{});
         defer a.free(body);
         if (body.len > rpc.max_request_bytes) return error.InvalidRetainedReadQuery;
@@ -314,9 +326,9 @@ pub const Client = struct {
             if (descriptor.kind != .temporary) break :grant null;
             const minter = self.owner_minter orelse return error.SqlTemporaryRelationNotOwned;
             try descriptor.requireConnectionOwner(minter.owner);
-            break :grant try minter.mint(self.alloc, .{ .purpose = .read, .table_id = self.table_id, .group_id = self.group_id, .descriptor_fingerprint = try descriptor.fingerprint(), .body_digest = authority.bodyDigest(body) });
+            break :grant try minter.mint(a, .{ .purpose = .read, .table_id = self.table_id, .group_id = self.group_id, .descriptor_fingerprint = try descriptor.fingerprint(), .body_digest = authority.bodyDigest(body) });
         } else null;
-        defer if (owned_grant) |value| self.alloc.free(value);
+        defer if (owned_grant) |value| a.free(value);
         var digest_buffer: [64]u8 = undefined;
         if (owned_grant) |value| {
             header_storage[header_count] = .{ .name = authority.header, .value = value };
@@ -730,6 +742,17 @@ fn consumerTests() type {
                 signal: std.atomic.Value(bool) = .init(false),
                 interrupted: usize = 0,
                 cleanups: usize = 0,
+                signed_closes: usize = 0,
+
+                const auth = @import("antfly_local_sources").common_relation_owner_authority;
+                const persistence = @import("antfly_local_sources").common_topology_records.RelationPersistence;
+                const owner: persistence.Owner = .{ .issuer_node_id = 1, .connection_id = @splat(1), .wire_epoch = @splat(2), .execution_instance = @splat(3), .connection_generation = 4, .principal_digest = @splat(5) };
+                const descriptor: persistence.Descriptor = .{ .kind = .temporary, .owner_node_id = 2, .owner_store_id = 3, .generation_instance = @splat(8), .data_generation = 9, .owner = owner };
+                const key = "test-only-temporary-relation-grant";
+
+                fn sign(_: *anyopaque, alloc: std.mem.Allocator, subject: persistence.Owner, scope: auth.Scope) ![]u8 {
+                    return auth.sign(alloc, key, "test", subject, scope, 100);
+                }
 
                 fn execute(raw: *anyopaque, a: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
                     const probe: *@This() = @ptrCast(@alignCast(raw));
@@ -737,6 +760,14 @@ fn consumerTests() type {
                     defer parsed.deinit();
                     if (parsed.value.operation == .cancel or parsed.value.operation == .close) {
                         try std.testing.expect(request.cancellation == null);
+                        if (parsed.value.operation == .close) {
+                            for (request.headers) |h| {
+                                if (!std.mem.eql(u8, h.name, auth.header)) continue;
+                                const scope: auth.Scope = .{ .purpose = .read, .table_id = 2, .group_id = 3, .descriptor_fingerprint = try descriptor.fingerprint(), .body_digest = auth.bodyDigest(request.body) };
+                                _ = try auth.verify(a, key, "test", scope, descriptor, 101, h.value);
+                                probe.signed_closes += 1;
+                            }
+                        }
                         probe.cleanups += 1;
                         return error.ConnectionResetByPeer;
                     }
@@ -763,12 +794,26 @@ fn consumerTests() type {
             try std.testing.expectError(error.Cancelled, Client.validate(client));
             try std.testing.expectEqual(@as(usize, 3), probe.interrupted);
             try std.testing.expectEqual(@as(usize, 1), probe.cleanups);
+            // The cancelled call above poisons its transport. Check the
+            // independent deadline path on a newly admitted client.
+            const fresh = try Client.create(a, executor, "http://peer", "docs", route, 5, null);
+            defer fresh.destroy();
+            const execution = fresh.deadline_ns;
+            fresh.ranked_admission_deadline_ns = 0;
+            var ranked = Client.Ranked{ .client = fresh, .proof = undefined };
+            for ([_]@FieldType(rpc.Request, "operation"){ .ranked_prepare, .ranked_pin, .ranked_align }) |operation| {
+                try std.testing.expectError(error.DeadlineExceeded, ranked.invoke(a, .{ .operation = operation, .schema_version = 5 }));
+                try std.testing.expectEqual(execution, fresh.rpcDeadline(.{ .operation = .ranked_search, .schema_version = 5 }));
+            }
             var exhausted = std.heap.FixedBufferAllocator.init(&.{});
             var copy = client.*;
             copy.alloc = exhausted.allocator();
             copy.cancelUnknown();
+            copy.native_descriptor = Probe.descriptor;
+            copy.owner_minter = .{ .ptr = &probe, .sign_fn = Probe.sign, .owner = Probe.owner };
             copy.releaseRemote(.{ .operation = .close, .token = copy.token, .schema_version = copy.schema_version });
             try std.testing.expectEqual(@as(usize, 3), probe.cleanups);
+            try std.testing.expectEqual(@as(usize, 1), probe.signed_closes);
         }
 
         test "retained read client never replays an ambiguous page request" {

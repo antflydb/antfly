@@ -19,7 +19,7 @@ import re
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier, Event
+from threading import Barrier, Event, Lock
 
 import pytest
 import requests
@@ -100,6 +100,22 @@ def histogram_errors(key, buckets, expected):
         yield f"{key}_mixed_bins"
 
 
+def percentile_99_ms(samples):
+    # Nearest rank, rounded up to the next millisecond. Store counts per
+    # latency bin so sustained runs need no list of individual requests.
+    remaining = (sum(samples.values()) * 99 + 99) // 100
+    for ms, count in sorted(samples.items()):
+        remaining -= count
+        if remaining <= 0:
+            return ms
+    raise AssertionError("no completed requests")
+
+
+def test_hourly_latency_bins():
+    assert percentile_99_ms({50: 1, 2: 98, 4: 1}) == 4
+    assert percentile_99_ms({13: 1}) == 13
+
+
 def test_torn_rotation_preserves_mass_but_changes_hours():
     # Prove the oracle detects every proper nonempty prefix subset,
     # for both write sizes. A shard may own several prefixes.
@@ -133,6 +149,8 @@ def test_torn_rotation_preserves_mass_but_changes_hours():
     "mode,n,shards,rounds",
     [
         ("empty_ranges", 960, 4, 0),
+        ("restart_indexed", 960, 4, 8),
+        ("tagged", 960, 4, 10),
         ("backfill", 8192, 1, 0),
         ("plain", 8192, 4, 40),
         ("bounded_scan", 8192, 4, 40),
@@ -147,6 +165,12 @@ def test_torn_rotation_preserves_mass_but_changes_hours():
 )
 def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
     api = stateful_api
+    tagged = mode == "tagged"
+    # Track only extrema per tag, independent of reader throughput.
+    tagged_versions = {}
+    versions_lock = Lock()
+    if (tagged or mode == "restart_indexed") and not api.supports_restart:
+        pytest.skip("requires an isolated, restartable fixture")
     name = f"hourly_{mode}_{time.time_ns()}"
     table = f"/tables/{name}"
     field = {"type": "string", "x-antfly-field": {"type": "date", "sortable": True}}
@@ -181,13 +205,23 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         prefixes = ["a"] * 12
     expected = Counter(hours[i % 24] for i in range(n))
 
-    distributed_indexed = mode in ("distributed_fallback", "distributed")
+    distributed_indexed = tagged or mode in (
+        "distributed_fallback",
+        "distributed",
+        "restart_indexed",
+    )
+
+    # Every row of a tagged write carries the same batch ID in two
+    # different date fields. A coherent response has one even hour and
+    # the matching odd hour, regardless of how far replay is behind.
+    committed = 0
 
     def write(ids, shift):
+        nonlocal committed
         docs = {
             prefixes[i % 12] + str(i): {
-                "at": hours[(i + shift) % 24],
-                "other": hours[0],
+                "at": hours[2 * shift if tagged else (i + shift) % 24],
+                "other": hours[2 * shift + 1 if tagged else 0],
             }
             for i in ids
         }
@@ -197,6 +231,8 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             docs,
             indexed=distributed_indexed or mode in ("indexed", "empty_ranges"),
         )
+
+        committed = shift
 
     for start in range(0, n, 5000):
         write(range(start, min(n, start + 5000)), 0)
@@ -221,6 +257,8 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         minimum=None,
         writing=False,
     ):
+        if tagged and compound:
+            keys = "hx"
         payload = {
             "limit": 0,
             "count": True,
@@ -244,7 +282,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                 "inclusive_end": False,
             }
             payload["query"] = {"bool": {"filter": [span]}}
-        if compound:
+        if compound and not tagged:
             # All fixture rows carry this value. Force the equivalent exact
             # path with two additional row predicates on the same table.
             payload["filter_query"] = {"term": {"path": "/other", "value": hours[0]}}
@@ -266,6 +304,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             )
             return (
                 f"http_{response.status_code}",
+                keys,
                 response.text[:512],
                 *diagnostics[-8:],
             )
@@ -298,6 +337,9 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                         minimum is not None
                         and observed["read_revision"] < minimum[item["group_id"]]
                     )
+                    or (
+                        proof is not None and not writing and not freshness["caught_up"]
+                    )
                     or observed["read_revision"] > freshness["target_revision"]
                     or freshness["caught_up"]
                     != (observed["read_revision"] == freshness["target_revision"])
@@ -305,9 +347,25 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                     errors.append("invalid_shard_proof")
         if total["relation"] != "exact" or total["value"] != n:
             errors.append("inexact_total")
+        if tagged:
+            bins = result["aggregations"]["h"].get("buckets", [])
+            if len(bins) != 1 or bins[0]["key"] not in hours[0 : rounds * 2 + 1 : 2]:
+                return ("mixed_batch",)
+            batch = hours.index(bins[0]["key"]) // 2
+            with versions_lock:
+                ranges = tagged_versions.setdefault(batch, {})
+                for item in observations:
+                    group = item["group_id"]
+                    rev = item["consistency"]["read_revision"]
+                    low, high = ranges.get(group, (rev, rev))
+                    ranges[group] = min(low, rev), max(high, rev)
+            if not writing and batch != committed:
+                errors.append("wrong_batch")
         for key in keys:
             buckets = result["aggregations"][key].get("buckets", [])
             desired = expected if key == "h" else {hours[0]: n}
+            if tagged:
+                desired = {hours[2 * batch + int(key == "x")]: n}
             errors.extend(histogram_errors(key, buckets, desired))
         route = result.get("profile", {}).get("aggregation_execution")
         if compound:
@@ -416,32 +474,109 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
     ready = Barrier(5, timeout=60)
     stop = Event()
 
-    def reader():
+    def reader(index):
         counts = Counter()
+        latency = Counter()
         with requests.Session() as session:
             session.headers.update(api.s.headers)
             session.auth = api.s.auth
             session.cookies.update(api.s.cookies)
             ready.wait()
             while True:
-                counts[read(session, writing=True)] += 1
+                started = time.monotonic_ns()
+                counts[
+                    read(session, writing=True, compound=tagged and index % 2 == 1)
+                ] += 1
+                latency[(time.monotonic_ns() - started + 999_999) // 1_000_000] += 1
                 if stop.is_set():
-                    return counts
+                    return counts, latency
 
     with ThreadPoolExecutor(4) as pool:
-        jobs = [pool.submit(reader) for _ in range(4)]
+        jobs = [pool.submit(reader, index) for index in range(4)]
         try:
+            write_latency = Counter()
+            start = time.monotonic()
             ready.wait()
             for i in range(rounds):
-                # Every full batch preserves every bin. Any torn cross-shard
-                # publication can change the distribution without losing mass.
-                write(range(24 if i % 2 == 0 else 120), i + 1)
+                # Rotations preserve every bin. Tagged writes instead move
+                # the whole table in one atomic batch.
+                started = time.monotonic_ns()
+                write(range(n if tagged else (24 if i % 2 == 0 else 120)), i + 1)
+                write_latency[
+                    (time.monotonic_ns() - started + 999_999) // 1_000_000
+                ] += 1
         finally:
             stop.set()
-    results = sum((job.result() for job in jobs), Counter())
-    final = read(api.s)
+    elapsed = time.monotonic() - start
+    results, latency = Counter(), Counter()
+    for job in jobs:
+        counts, times = job.result()
+        results.update(counts)
+        latency.update(times)
+    # End-to-end latency includes JSON validation and pending commit checks.
+    print(
+        f"hourly {mode} rows={n} shards={shards} readers=4 batches={rounds} "
+        f"reads={sum(latency.values())} elapsed_s={elapsed:.3f} "
+        f"reads_per_s={sum(latency.values()) / elapsed:.2f} "
+        f"read_p99_ms={percentile_99_ms(latency)} "
+        f"batch_p99_ms={percentile_99_ms(write_latency)}"
+    )
+    final_cut = {}
+    final = read(api.s, proof=final_cut)
     assert successful(final), final
+    if shards > 1 and (distributed_indexed or mode == "indexed"):
+        # A balanced histogram is identical after every complete rotation.
+        # Prove that the readers left the initial cut and that replay reached
+        # every owner's primary, including those untouched by the workload.
+        assert any(
+            final_cut[group] > revision
+            for group, revision in accelerated.items()
+            if group != "token"
+        ), (accelerated, final_cut)
+        exact_cut = {}
+        exact = read(
+            api.s, restrict=True, compound=True, minimum=final_cut, proof=exact_cut
+        )
+        assert successful(exact) and exact_cut == final_cut, (
+            exact,
+            final_cut,
+            exact_cut,
+        )
     if distributed_indexed:
         assert results[("materialized_temporal",)] > 0, results
         assert final == ("materialized_temporal",), final
     assert sum(results.values()) > 4 and all(map(successful, results)), results
+    if tagged:
+        # Every populated range has the same keys overwritten by every
+        # tagged batch. Even a coherent-looking set of bins is wrong if a
+        # changed batch reuses an earlier populated range's row version.
+        tags = sorted(tagged_versions)
+        assert tags[0] == 0 and tags[-1] == rounds
+        groups = set(accelerated) - {"token"}
+        assert all(set(ranges) == groups for ranges in tagged_versions.values())
+        changed = [g for g in groups if final_cut[g] > accelerated[g]]
+        assert len(changed) >= 2
+        for group in changed:
+            for earlier, later in zip(tags, tags[1:]):
+                assert (
+                    tagged_versions[earlier][group][1]
+                    < tagged_versions[later][group][0]
+                ), (group, earlier, later, tagged_versions)
+    if tagged or mode == "restart_indexed":
+        # Discard coordinator history and all process-local reader handles.
+        # A freshness floor is independent of the lifetime of those handles.
+        # This isolated fixture owns metadata. A legacy unbound token could
+        # also round-trip after restart, without exercising lineage checks.
+        assert final_cut["token"].startswith("rev2_")
+        api.restart_server()
+        for compound in (False, True):
+            reopened = {}
+            outcome = read(
+                api.s,
+                restrict=True,
+                compound=compound,
+                proof=reopened,
+                minimum=final_cut,
+            )
+            assert successful(outcome), outcome
+            assert reopened == final_cut, (reopened, final_cut)
