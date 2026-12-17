@@ -882,6 +882,8 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const distance = platform.env.getenvBool("ANTFLY_BENCH_DISTANCE_RERANK");
     const batch = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_BATCH_RERANK");
     if (distance and !batch) return error.DistanceRequiresLifecycleBatch;
+    if (lifecycle and platform.env.getenvBool("ANTFLY_BENCH_FINE_IDLE_POLL"))
+        std.debug.print("checkpoint_idle_poll ms=50\n", .{});
     const disk_payload = platform.env.getenvBool("ANTFLY_BENCH_COLD_PAYLOAD");
     const payload_advice = platform.env.getenvBool("ANTFLY_BENCH_PAYLOAD_ADVICE");
     if (payload_advice and !disk_payload) return error.MissingPayload;

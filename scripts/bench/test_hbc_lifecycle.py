@@ -279,6 +279,16 @@ class Lifecycle(unittest.TestCase):
                 dict(b, fixture=dict(b["fixture"], query_hash="different")),
             )
         self.assertTrue(check_orders(a, b))
+        diagnostic = summarize(
+            headers + "checkpoint_idle_poll ms=50\n" + trial(("defaults", "rows"))
+        )
+        self.assertEqual(diagnostic["diagnostic_poll_ms"], 50)
+        with self.assertRaisesRegex(ValueError, "diagnostic idle polling"):
+            check_orders(diagnostic, b)
+        with self.assertRaisesRegex(ValueError, "unknown idle polling"):
+            summarize(
+                headers + "checkpoint_idle_poll ms=1\n" + trial(("defaults", "rows"))
+            )
         phases = a["phase_p95_regression_pct"]
         self.assertEqual(phases["ingest"], [0])
         self.assertEqual(phases["published_warm"], [0])
