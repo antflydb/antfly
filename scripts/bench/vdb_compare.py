@@ -422,6 +422,7 @@ def checkpoint_work(path):
             "window_calls",
             "window_entries",
             "window_bytes",
+            "window_warm",
             "trimmed_row_bytes",
             "repacked_leaves",
             "deferred_append_repack",
@@ -990,7 +991,10 @@ def read(root, device):
         },
     }
     metrics.update(validation_metrics(r, device, rows))
+    if "restart_observations" in r:
+        metrics["restart_observations"] = r["restart_observations"]
     metrics["replacement_warm"] = r.get("replacement_warm")
+    metrics["reopened_warm"] = r.get("reopened_warm")
     if "query_ms" in r:
         metrics["query_ms"] = r["query_ms"]
     if "effort_sweep" in r:
@@ -1064,7 +1068,10 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             "unmatched validation interval",
         )
         check(
-            bool(m.get("replacement_warm")) == bool(control.get("replacement_warm")),
+            all(
+                bool(m.get(key)) == bool(control.get(key))
+                for key in ("replacement_warm", "reopened_warm")
+            ),
             "unmatched replacement warm interval",
         )
         report = review(r, m, control)
@@ -1268,11 +1275,13 @@ def review(r, m, control):
         ref = control["warm_after"][width]
         track("warm_qps_" + width, warm["qps"], ref["qps"], True)
         track("warm_p95_" + width, warm["ms"]["p95"], ref["ms"]["p95"])
-    if "replacement_warm" in m or "replacement_warm" in control:
-        observed = m.get("replacement_warm")
-        baseline = control.get("replacement_warm")
+    for phase in ("replacement_warm", "reopened_warm"):
+        if phase not in m and phase not in control:
+            continue
+        observed = m.get(phase)
+        baseline = control.get(phase)
         if not observed or not baseline:
-            flags.append("missing_replacement_warm")
+            flags.append("missing_" + phase)
         else:
             for wave in (observed, baseline):
                 check(wave["n"] == 128, "incomplete replacement warm wave")
@@ -1283,14 +1292,12 @@ def review(r, m, control):
                     or cut["consolidated"] != target
                     for cut in (wave["start"], wave["end"])
                 ):
-                    flags.append("replacement_warm_unconsolidated")
+                    flags.append(phase + "_unconsolidated")
                     break
             else:
-                track(
-                    "replacement_warm_p95", observed["ms"]["p95"], baseline["ms"]["p95"]
-                )
+                track(phase + "_p95", observed["ms"]["p95"], baseline["ms"]["p95"])
                 if observed["ms"]["p95"] >= 50:
-                    flags.append("replacement_warm_latency")
+                    flags.append(phase + "_latency")
     for issue, failed in {
         "serving": not r["complete"] or m["errors"] or m["skips"],
         "ranking_changed": m["ordered_sha256"] != control["ordered_sha256"],

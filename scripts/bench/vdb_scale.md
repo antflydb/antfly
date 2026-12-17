@@ -116,7 +116,10 @@ Compare identical input prefixes with the flag unset and set. Check
 `window_calls`, `window_entries` and `window_bytes` on delta publications.
 These count logical positional requests and decoded entries. Use guest
 device counters for physical I/O. Heap-only stores and mappings without
-positional reads will show zero calls. Compare with `--policy patch_window`
+positional reads will show zero calls. On Linux and macOS a resident
+prefix can also bypass positional reads. `window_warm` counts these
+entries. A fully resident trial cannot qualify cold I/O savings.
+Compare with `--policy patch_window`
 using shipping and patch_window receipts. Require publication of a
 grouped read and fewer guest reads per inserted row both through catch-up
 and through validation. Report the change in lookup time, bytes written,
@@ -1146,6 +1149,24 @@ replacement p95 must be below 50 ms and less than 1.05 times the control.
 Coverage establishes a checkpoint boundary. Use the Zig lifecycle fixture
 to check residual leaf fragmentation, overlap with actual worker execution
 and post-drain latency. A checkpoint alone cannot prove zero row debt.
+
+After restart and the effort sweep, `reopened_warm` repeats this gate
+independently using the recovered default-effort digests. The restart
+receipt records posting coverage after the first recovered witness and
+elapsed seconds from container start around the repeat. These samples
+bound the time when consolidation was observed. Passing after restart
+cannot erase missing coverage or a regression before restart.
+
+### Restart observations
+
+`document_s` still starts before container startup. The separate
+`restart_observations.client_ready_s` includes container launch, port
+verification and HTTP client initialization. It does not establish
+listener availability. Document and index probe counters distinguish
+transport errors, 404, 503, pending responses and success. Their elapsed
+times include HTTP calls and exclude the retry sleeps. Use these to
+separate slow responses from repeated failures. A successful index
+probe also checks the lexical index.
 
 ### Driver delays and sampled progress
 

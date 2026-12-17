@@ -1083,6 +1083,22 @@ class CompareTests(unittest.TestCase):
             compare(self.inputs)["arms"]["incremental"]["review"],
         )
 
+    def test_reopen_does_not_mask_unconsolidated_search(self):
+        for _, m in self.inputs.values():
+            cut = {"target": 129, "searchable": 129, "consolidated": 129}
+            m["replacement_warm"] = {
+                "start": dict(cut, consolidated=100),
+                "end": cut,
+                "n": 128,
+                "ms": {"p95": 20},
+            }
+            m["reopened_warm"] = {"start": cut, "end": cut, "n": 128, "ms": {"p95": 20}}
+        self.inputs["incremental"][1]["reopened_warm"]["ms"]["p95"] = 21
+        self.assertEqual(
+            compare(self.inputs)["arms"]["incremental"]["review"],
+            ["replacement_warm_unconsolidated", "reopened_warm_p95"],
+        )
+
     def test_legacy_receipts_cannot_certify_replacement_latency(self):
         for _, m in self.inputs.values():
             m["replacement_warm"] = None

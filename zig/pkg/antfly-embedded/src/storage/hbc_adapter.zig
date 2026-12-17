@@ -5901,6 +5901,36 @@ const PatchReadWindow = struct {
     calls: usize = 0,
     used: usize = 0,
     requested: usize = 0,
+    warm_end: usize = 0,
+    warm_skips: usize = 0,
+    check_residency: bool = true,
+
+    // Query page residency once per forward span, before looking ahead at
+    // patch chains. A stale hint only changes which verified reader we use.
+    const Darwin = struct {
+        extern "c" fn mincore(address: [*]const u8, size: usize, pages: [*]u8) c_int;
+    };
+
+    fn warmPrefix(bytes: []const u8, start: usize) usize {
+        if (comptime builtin.os.tag != .linux and !(builtin.os.tag == .macos and builtin.link_libc)) return start;
+        const page_size = std.heap.pageSize();
+        const address = @intFromPtr(bytes.ptr) + start;
+        const aligned = std.mem.alignBackward(usize, address, page_size);
+        const prefix = address - aligned;
+        const size = @min(limit, bytes.len - start);
+        var pages: [limit / std.heap.page_size_min + 1]u8 = undefined;
+        const count = std.math.divCeil(usize, prefix + size, page_size) catch return start;
+        if (count > pages.len) return start;
+        const rc = if (comptime builtin.os.tag == .linux)
+            std.os.linux.mincore(@ptrFromInt(aligned), prefix + size, &pages)
+        else
+            Darwin.mincore(@ptrFromInt(aligned), prefix + size, &pages);
+        if (rc != 0) return start;
+        for (pages[0..count], 0..) |bits, i| {
+            if (bits & 1 == 0) return start + (i * page_size -| prefix);
+        }
+        return start + size;
+    }
 
     fn deinit(self: *@This()) void {
         self.alloc.free(self.scratch);
@@ -5924,6 +5954,13 @@ const PatchReadWindow = struct {
         if (location.len >= limit) return null;
         const start = std.math.cast(usize, location.offset) orelse return null;
         if (start < self.offset or start + location.len > self.offset + self.len) {
+            if (self.check_residency) {
+                if (start + location.len > self.warm_end) self.warm_end = warmPrefix(dir.encodedBytes(), start);
+                if (start + location.len <= self.warm_end) {
+                    self.warm_skips += 1;
+                    return null;
+                }
+            }
             // Limit planning as well as I/O between cancellation checks.
             var size = location.len;
             for (self.remaining[0..@min(128, self.remaining.len)]) |key| {
@@ -5959,6 +5996,7 @@ const CheckpointPatchStats = struct {
     window_calls: usize = 0,
     window_entries: usize = 0,
     window_bytes: usize = 0,
+    window_warm: usize = 0,
     attempts: u64 = 0,
     hits: u64 = 0,
     hit_bytes: u64 = 0,
@@ -11538,7 +11576,7 @@ pub const HBCIndex = struct {
         // installed prefix independently of any rebased WAL tail. An
         // unstaged publication has unknown coverage, not zero manifests.
         const staged_root = if (build.staged_readers) |readers| experimentalPostingRootState(readers) else null;
-        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={}", .{
+        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={} window_warm={}", .{
             build.segment_generation,
             build.covered_source_sequence,
             result.segment_len,
@@ -11559,6 +11597,7 @@ pub const HBCIndex = struct {
             result.patch_stats.window_calls,
             result.patch_stats.window_entries,
             result.patch_stats.window_bytes,
+            result.patch_stats.window_warm,
         });
         if (build.kind == .delta) std.log.info("dense posting delta acceleration source_values={} changed_leaves={} scan_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={}", .{
             result.source_value_count,
@@ -14191,6 +14230,7 @@ pub const HBCIndex = struct {
             patch_stats.window_calls = w.calls;
             patch_stats.window_entries = w.used;
             patch_stats.window_bytes = w.requested;
+            patch_stats.window_warm = w.warm_skips;
         }
         return .{
             .segment_len = 0,
@@ -28547,6 +28587,12 @@ test "checkpoint patch window coalesces adjacent bases and authenticates every p
         .repacked = &repacked,
     };
     defer window.deinit();
+    window.remaining = keys[1..];
+    window.warm_end = data.len;
+    try std.testing.expect(try window.read(state, dir, 1) == null);
+    try std.testing.expectEqual(1, window.warm_skips);
+    try std.testing.expectEqual(0, window.scratch.len);
+    window.check_residency = false;
     window.remaining = keys[2..];
     try std.testing.expect(try window.read(state, dir, 1) == null);
     window.remaining = keys[1..];
@@ -41014,10 +41060,10 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             }
             std.debug.print("checkpoint_component layout={s} through={} kind=framing entries=1 bytes={} deferred_append_repack={} repacked_leaves={}\n", .{ @tagName(layout), through, overhead, @intFromBool(result.deferred_append_repack), result.repacked_leaves });
             const patches = result.patch_stats;
-            std.debug.print("checkpoint_layout layout={s} through={} broad={} wal={} written={} build_ns={} publish_ns={} readers_ns={} append_ns={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} scan_ns={} manifests={} patch_attempts={} patch_hits={} patches={} patch_savings={} window_calls={} window_entries={} window_bytes={}\n", .{
+            std.debug.print("checkpoint_layout layout={s} through={} broad={} wal={} written={} build_ns={} publish_ns={} readers_ns={} append_ns={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} scan_ns={} manifests={} patch_attempts={} patch_hits={} patches={} patch_savings={} window_calls={} window_entries={} window_bytes={} window_warm={}\n", .{
                 @tagName(layout),       through,                     broad,                wal,                          result.segment_len,               prepared - started, installed - prepared, readers,            append,
                 patches.node_lookup_ns, patches.quantized_lookup_ns, patches.encode_ns,    result.scan_build.rebuild_ns, gen.root.?.row_manifests.count(), patches.attempts,   patches.hits,         result.patch_count, result.patched_value_bytes - result.encoded_patch_bytes,
-                patches.window_calls,   patches.window_entries,      patches.window_bytes,
+                patches.window_calls,   patches.window_entries,      patches.window_bytes, patches.window_warm,
             });
             return .{ .wal = wal, .segment = result.segment_len, .build_ns = prepared - started, .publish_ns = installed - prepared };
         }

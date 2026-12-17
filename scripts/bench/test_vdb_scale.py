@@ -22,6 +22,35 @@ from vdb_scale import checkpoint_summary, dense_ready, progress_summary, row
 
 
 class ScaleTests(unittest.TestCase):
+    def test_restart_distinguishes_transport_unavailable_and_pending(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        from vdb_scale import wait
+
+        class Status(Exception):
+            def __init__(self, code):
+                self.response = SimpleNamespace(status_code=code)
+
+        http = SimpleNamespace(TransportError=ConnectionError, HTTPStatusError=Status)
+        observed = {}
+        probe = Mock(
+            side_effect=[ConnectionError(), Status(503), Status(404), False, True]
+        )
+        with (
+            patch.dict("sys.modules", {"httpx": http}),
+            patch("vdb_scale.clock", side_effect=range(100)),
+            patch("vdb_scale.time.sleep") as pause,
+        ):
+            self.assertEqual(wait(probe, 120, observations=observed), 10)
+            self.assertEqual(pause.call_count, 4)
+            self.assertEqual(
+                list(observed), ["transport", "503", "404", "pending", "ready"]
+            )
+            self.assertEqual(observed["503"], {"count": 1, "max_s": 1, "seconds": 1})
+            with self.assertRaises(Status):
+                wait(Mock(side_effect=Status(403)), 120, observations=observed)
+
     def test_long_diagnostic_does_not_retrigger_every_batch(self):
         from vdb_scale import sample_load
 
@@ -33,9 +62,12 @@ class ScaleTests(unittest.TestCase):
             observed.append(rows)
             now += 33
 
+        def current_time():
+            return now
+
         mark = 0
         for now, rows in ((29, 128), (30, 256), (64, 384), (92, 512), (93, 640)):
-            mark = sample_load(mark, False, lambda: now, cold_probe, rows)
+            mark = sample_load(mark, False, current_time, cold_probe, rows)
         self.assertEqual(observed, [256, 640])
         self.assertEqual(mark, 126)
         sample_load(mark, True, lambda: now, cold_probe, 768)
