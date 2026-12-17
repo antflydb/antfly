@@ -21,8 +21,8 @@ from pathlib import Path
 from vdb_compare import (
     ARMS,
     CHECKPOINT_ARMS,
-    arm_args,
     MATCH,
+    arm_args,
     checkpoint_work,
     compare,
     ingestion_windows,
@@ -572,13 +572,13 @@ class CompareTests(unittest.TestCase):
         )
 
     def test_tail_window_counts_scheduled_arrivals_and_partial_last_batch(self):
-        r = dict(
-            rows=250003,
-            batch=2,
-            tail_rows=250001,
-            ingestion_s=10,
-            tail_rows_per_s=250001 / 2,
-        )
+        r = {
+            "rows": 250003,
+            "batch": 2,
+            "tail_rows": 250001,
+            "ingestion_s": 10,
+            "tail_rows_per_s": 250001 / 2,
+        }
         samples = [
             {"i": 20, "ms": 999},  # drain
             {"i": 19, "error": "timeout"},
@@ -599,7 +599,7 @@ class CompareTests(unittest.TestCase):
             tail_window(dict(r, tail_rows=250000), samples, writes)
         with self.assertRaisesRegex(ValueError, "duration"):
             tail_window(dict(r, tail_rows_per_s=250001), samples, writes)
-        self.assertIsNone(tail_window(dict(rows=250000, batch=128), [], []))
+        self.assertIsNone(tail_window({"rows": 250000, "batch": 128}, [], []))
 
     def test_relative_write_regression_below_absolute_target(self):
         self.inputs["candidate"][1]["writes_ms"]["p95"] = 315
@@ -610,25 +610,30 @@ class CompareTests(unittest.TestCase):
         def system(n):
             return {
                 "devices": {
-                    "disk": dict(rios=n, rbytes=n * 512, wios=1, wbytes=n * 100)
+                    "disk": {"rios": n, "rbytes": n * 512, "wios": 1, "wbytes": n * 100}
                 }
             }
 
         def sample(t, n, io):
-            return dict(table="replacement", elapsed=t, rows=n, system=system(io))
+            return {
+                "table": "replacement",
+                "elapsed": t,
+                "rows": n,
+                "system": system(io),
+            }
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "ticks"
             samples = [
-                dict(i=2, skip=True, reason="client_limit"),
-                dict(i=1, ms=2),
-                dict(i=0, ms=3000),
-                dict(i=3, error="timeout"),
-                dict(i=4, ms=1),
-                dict(i=5, skip=True, reason="scheduler_late"),
-                dict(i=6, ms=9),
-                dict(i=7, ms=1),
-                dict(i=8, skip=True, reason="client_limit"),
+                {"i": 2, "skip": True, "reason": "client_limit"},
+                {"i": 1, "ms": 2},
+                {"i": 0, "ms": 3000},
+                {"i": 3, "error": "timeout"},
+                {"i": 4, "ms": 1},
+                {"i": 5, "skip": True, "reason": "scheduler_late"},
+                {"i": 6, "ms": 9},
+                {"i": 7, "ms": 1},
+                {"i": 8, "skip": True, "reason": "client_limit"},
             ]
             records = [
                 {"table": "serve"},
@@ -725,6 +730,28 @@ class CompareTests(unittest.TestCase):
             )
             self.assertEqual(phases["drain"]["dense"]["indexed_rows_per_s"], 15000)
             self.assertEqual(phases["drain"]["dense"]["skips"], 1)
+            for rec, row in zip(records, [128, 256, 256, 384]):
+                rec["probe"] = {"row": row, "rank": 1}
+                rec["dense"]["dense_vector_projection_pending"] = True
+                rec["dense"]["dense_posting_frontier"]["searchable"] = None
+            observed = result()
+            self.assertEqual(observed["uncertified_projection_pending"], 4)
+            self.assertEqual(observed["serving_windows_with_new_rank_one_witness"], 1)
+            self.assertEqual(
+                observed["uncertified_windows_with_new_rank_one_witness"], 1
+            )
+            self.assertEqual(
+                observed["samples_with_serving_and_searchable_progress"], 0
+            )
+            records[1]["serving_completed"]["skips"] = 10
+            self.assertEqual(result()["serving_windows_with_new_rank_one_witness"], 0)
+            records[1]["serving_completed"]["skips"] = 1
+            for rec in records:
+                rec.pop("probe")
+                rec["dense"].pop("dense_vector_projection_pending")
+                rec["dense"]["dense_posting_frontier"]["searchable"] = rec["dense"][
+                    "total_indexed"
+                ]
             records[1]["dense"]["dense_posting_frontier"]["searchable"] = 1
             self.assertEqual(
                 result()["samples_with_serving_and_searchable_progress"], 1
