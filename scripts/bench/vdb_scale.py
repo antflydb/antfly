@@ -844,11 +844,12 @@ def run(a):
             name,
             "sh",
             "-ec",
-            "cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak /proc/1/io; df -k /data|tail -1; echo DEVICES; if test -r /sys/fs/cgroup/io.stat; then cat /sys/fs/cgroup/io.stat; fi",
+            "python3 -S -c 'import time;print(time.monotonic_ns())'; cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak /proc/1/io; df -k /data|tail -1; echo DEVICES; if test -r /sys/fs/cgroup/io.stat; then cat /sys/fs/cgroup/io.stat; fi",
         )
         process, _, devices = raw.partition("DEVICES")
-        lines = process.splitlines()
+        guest_ns, *lines = process.splitlines()
         return {
+            "monotonic_ns": int(guest_ns),
             "devices": device_counters(devices.splitlines()),
             "memory": int(lines[0]),
             "peak": int(lines[1]),

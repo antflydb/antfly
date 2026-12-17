@@ -33,6 +33,7 @@ from vdb_compare import (
     source_progress,
     tail_window,
     validation_metrics,
+    worker_windows,
 )
 from vdb_scale import (
     checkpoint_summary,
@@ -1281,6 +1282,56 @@ class CompareTests(unittest.TestCase):
                 for _, m in trials.values():
                     del m["reopened_warm"]
                 self.assertIn("missing_reopened_warm", issues())
+
+    def test_guest_worker_windows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            progress = root / "progress.jsonl"
+            log = root / "server.log"
+            samples = [{"i": i, "ms": i + 1} for i in range(11)]
+            samples[3] = {"i": 3, "skip": True}
+            samples[5] = {"i": 5, "error": "timeout"}
+            records = [
+                {
+                    "table": "replacement",
+                    "system": {
+                        "monotonic_ns": 100 + i * 10,
+                        "devices": {"x": {"rios": i}},
+                    },
+                    "observation_s": {"system": [i, i + 0.1]},
+                }
+                for i in range(6)
+            ]
+
+            def save():
+                progress.write_text("".join(json.dumps(r) + "\n" for r in records))
+
+            save()
+            key = "generation=1 sequence=5 kind=delta attempt=100_1"
+            start = f"dense posting checkpoint build started {key}\n"
+            log.write_text(start)
+            self.assertIn("unavailable", worker_windows(root, "x", samples))
+            log.write_text(
+                start
+                + f"dense checkpoint worker {key} queue_ns=2 admission_ns=3 build_wall_ns=16 success=false\n"
+                + "dense checkpoint worker generation=2 sequence=6 kind=full attempt=120_2 queue_ns=0 admission_ns=0 build_wall_ns=10 success=true\n"
+            )
+            result = worker_windows(root, "x", list(reversed(samples)))
+            self.assertEqual(result["building"]["arrivals"], 2)
+            self.assertEqual(result["building"]["errors"], 1)
+            self.assertEqual(result["building"]["skips"], 1)
+            self.assertEqual(result["building"]["io"]["rios"], 2)
+            self.assertEqual(result["building"]["guest_ns"], 20)
+            self.assertEqual(result["building"]["io_per_s"]["rios"], 1e8)
+            self.assertNotIn("io_per_s", result["unbracketed"])
+            self.assertEqual(result["transition"]["arrivals"], 1)
+            self.assertEqual(result["outside"]["arrivals"], 2)
+            self.assertEqual(result["unbracketed"]["arrivals"], 6)
+            self.assertEqual(sum(r["arrivals"] for r in result.values()), 11)
+            records[2]["system"]["monotonic_ns"] = 90
+            save()
+            with self.assertRaisesRegex(ValueError, "invalid worker clock"):
+                worker_windows(root, "x", samples)
 
     def test_node_budget_requires_bounded_publication_and_measured_savings(self):
         self.assertEqual(
