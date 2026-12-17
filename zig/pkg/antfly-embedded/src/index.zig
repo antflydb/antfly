@@ -235,6 +235,7 @@ const StoredKeyDirectoryFlight = struct {
 };
 
 pub const SegmentShared = struct {
+    const MaskCoverage = std.atomic.Value(enum(u8) { unknown, sparse, covered });
     const deletion_writer_bit: u32 = 1 << 31;
 
     /// Private visibility state may borrow an immutable physical reader.
@@ -285,6 +286,9 @@ pub const SegmentShared = struct {
     // inventory. Independent users of the entry (a composed index or a
     // query-bound reader) must separately retain that data. Holding such
     // a reference on the cache itself would create an ownership cycle.
+    // Physical column membership is immutable. Whether missing values
+    // remain live belongs to this deletion mask, not the writer's latest.
+    mask_coverage: []MaskCoverage = &.{},
     visibility_source: ?struct { cell: *SegmentShared, id: u64 } = null,
 
     /// Lazily populated physical column summaries plus an atomically
@@ -324,8 +328,13 @@ pub const SegmentShared = struct {
         if (self.statement_visibility.swap(null, .acq_rel)) |cell| cell.releaseVisibility();
     }
 
+    fn columnOwner(self: *SegmentShared) *SegmentShared {
+        return if (self.visibility_source) |source| source.cell else self;
+    }
+
     fn visibilityBytes(self: *const SegmentShared) u64 {
-        return @sizeOf(SegmentShared) + if (self.deleted) |*mask| mask.cloneExactBytes() else @as(usize, 0);
+        const columns = if (self.visibility_source != null) self.mask_coverage.len else self.typed_doc_values_coverage.len;
+        return @sizeOf(SegmentShared) + columns * @sizeOf(MaskCoverage) + if (self.deleted) |*mask| mask.cloneExactBytes() else @as(usize, 0);
     }
 
     fn retainVisibility(self: *SegmentShared, data: SegmentData, id: u64, control: query_mod.ExecutionControl, manager: ?*resource_manager_mod.ResourceManager) !*SegmentShared {
@@ -359,6 +368,8 @@ pub const SegmentShared = struct {
             const candidate = try a.create(SegmentShared);
             SegmentEntry.initShared(a, candidate, data, &.{});
             errdefer SegmentEntry.destroyShared(a, candidate);
+            candidate.mask_coverage = try a.alloc(MaskCoverage, self.columnOwner().typed_doc_values_coverage.len);
+            @memset(candidate.mask_coverage, .init(.unknown));
             candidate.deletion_revision.raw = self.deletionRevision();
             candidate.visibility_source = self.visibility_source orelse .{ .cell = self, .id = id };
             if (self.deleted) |*mask| {
@@ -620,7 +631,7 @@ fn initializeTypedDocValuesFieldCoverage(
     }
 
     const retain_missing = missing_count <= present_count;
-    var membership = roaring.RoaringBitmap.init(alloc);
+    var membership = roaring.RoaringBitmap.init(shared.allocator);
     errdefer membership.deinit();
     for (0..reader.doc_count) |doc_id| {
         if ((doc_id & 1023) == 0) if (validation) |active| try active.checkActive();
@@ -763,6 +774,7 @@ pub const SegmentEntry = struct {
         }
         if (shared.residency_manager) |manager| manager.observeUsageWithHostCharge(.full_text_segment_residency, &shared.residency_accounted, 0, 0);
         if (shared.deleted) |*deleted| deleted.deinit();
+        alloc.free(shared.mask_coverage);
         freeTypedDocValuesCoverage(alloc, shared.typed_doc_values_coverage);
         alloc.destroy(shared);
     }
@@ -868,22 +880,41 @@ pub const SegmentEntry = struct {
         initialized: TypedDocValuesCoverage,
     };
 
+    // The inventory owner keeps the original column directory alive. Cache
+    // only one tri-state byte per field on each immutable visibility cell.
+    // The metadata-only path must never walk a membership bitmap.
+    fn columnStatus(self: *const SegmentEntry, index: usize, coverage: *const TypedDocValuesFieldCoverage, compute: bool) ?TypedDocValuesCoverageStatus {
+        if (self.shared.visibility_source == null or coverage.physical_status != .sparse_live_doc_values)
+            return coverage.status();
+        const slot = &self.shared.mask_coverage[index];
+        switch (slot.load(.acquire)) {
+            .covered => return .covered,
+            .sparse => return .sparse_live_doc_values,
+            .unknown => if (!compute) return null,
+        }
+        const deleted = if (self.shared.deleted) |*mask| mask else null;
+        const missing = missingLiveCount(coverage, self.reader.doc_count, deleted);
+        slot.store(if (missing == 0) .covered else .sparse, .release);
+        return if (missing == 0) .covered else .sparse_live_doc_values;
+    }
+
     /// Inspect the cheap per-segment metadata and any already-published
     /// summary without initiating column decoding. Status and query-builder
     /// paths use this to remain bounded independently of document count.
     pub fn cachedTypedDocValuesCoverage(self: *const SegmentEntry, field: []const u8) CachedTypedDocValuesCoverage {
         var low: usize = 0;
-        var high = self.shared.typed_doc_values_coverage.len;
+        const owner = self.shared.columnOwner();
+        var high = owner.typed_doc_values_coverage.len;
         while (low < high) {
             const mid = low + (high - low) / 2;
-            const coverage = &self.shared.typed_doc_values_coverage[mid];
+            const coverage = &owner.typed_doc_values_coverage[mid];
             switch (std.mem.order(u8, coverage.field, field)) {
                 .lt => low = mid + 1,
                 .gt => high = mid,
                 .eq => {
                     if (!coverage.initialized.load(.acquire)) return .uninitialized;
                     return .{ .initialized = .{
-                        .status = coverage.status(),
+                        .status = self.columnStatus(mid, coverage, false) orelse return .uninitialized,
                         .value_type = coverage.value_type,
                     } };
                 },
@@ -906,10 +937,11 @@ pub const SegmentEntry = struct {
         validation: ?CoverageValidation,
     ) !?TypedDocValuesCoverage {
         var low: usize = 0;
-        var high = self.shared.typed_doc_values_coverage.len;
+        const owner = self.shared.columnOwner();
+        var high = owner.typed_doc_values_coverage.len;
         while (low < high) {
             const mid = low + (high - low) / 2;
-            const coverage = &self.shared.typed_doc_values_coverage[mid];
+            const coverage = &owner.typed_doc_values_coverage[mid];
             switch (std.mem.order(u8, coverage.field, field)) {
                 .lt => low = mid + 1,
                 .gt => high = mid,
@@ -920,9 +952,9 @@ pub const SegmentEntry = struct {
                         // query reader while the first-use scan runs.
                         self.beginAccess();
                         defer self.endAccess();
-                        try initializeTypedDocValuesFieldCoverage(self.reader.alloc, self.shared, &self.reader, coverage, validation);
+                        try initializeTypedDocValuesFieldCoverage(self.reader.alloc, owner, &self.reader, coverage, validation);
                     }
-                    return .{ .status = coverage.status(), .value_type = coverage.value_type };
+                    return .{ .status = self.columnStatus(mid, coverage, true).?, .value_type = coverage.value_type };
                 },
             }
         }
@@ -943,10 +975,11 @@ pub const SegmentEntry = struct {
 
     fn denseNumericNavigation(self: *const SegmentEntry, field: []const u8, control: query_mod.ExecutionControl, allow_checksum: bool) !bool {
         var low: usize = 0;
-        var high = self.shared.typed_doc_values_coverage.len;
+        const owner = self.shared.columnOwner();
+        var high = owner.typed_doc_values_coverage.len;
         while (low < high) {
             const mid = low + (high - low) / 2;
-            const coverage = &self.shared.typed_doc_values_coverage[mid];
+            const coverage = &owner.typed_doc_values_coverage[mid];
             switch (std.mem.order(u8, coverage.field, field)) {
                 .lt => low = mid + 1,
                 .gt => high = mid,
@@ -5438,6 +5471,28 @@ fn buildSparseTypedDocValuesTestSegment(alloc: Allocator, doc_count: u32) ![]u8 
         try segment.addStoredDoc(id, "{}");
     }
     return segment.build();
+}
+
+test "published text query pins typed coverage across a deletion before first use" {
+    const a = std.testing.allocator;
+    const bytes = try buildSparseTypedDocValuesTestSegment(a, 2);
+    defer a.free(bytes);
+    var writer = try IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegment(bytes);
+    const before = try writer.acquireStatementSnapshot();
+    defer before.release();
+    try std.testing.expect(try writer.deleteById("doc:1"));
+    const after = try writer.acquireStatementSnapshot();
+    defer after.release();
+    const old = &before.segments[0];
+    const new = &after.segments[0];
+    try std.testing.expectEqual(.covered, (try new.typedDocValuesCoverage("rank")).?.status);
+    try std.testing.expect(old.cachedTypedDocValuesCoverage("rank") == .uninitialized);
+    try std.testing.expectEqual(.sparse_live_doc_values, (try old.typedDocValuesCoverage("rank")).?.status);
+    try std.testing.expectEqual(.covered, new.cachedTypedDocValuesCoverage("rank").initialized.status);
+    try std.testing.expectEqual(.sparse_live_doc_values, old.cachedTypedDocValuesCoverage("rank").initialized.status);
+    try std.testing.expect(try new.typedDocValuesCoverage("absent") == null);
 }
 
 test "typed doc values coverage is lazy and retains compact sparse membership" {
