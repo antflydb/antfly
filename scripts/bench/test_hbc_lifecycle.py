@@ -15,17 +15,17 @@
 
 import unittest
 
-from hbc_lifecycle import summarize
+from hbc_lifecycle import check_orders, summarize
 
 
-def receipt():
+def receipt(arms=("defaults", "rows")):
     lines = [
         "checkpoint_gate ordered=true throughput_ok=true",
         "checkpoint_window_gate window=1 defaults_ns=100 candidate_ns=104",
         "checkpoint_live_pair defaults_ns=100 candidate_ns=103",
         "checkpoint_interleaved defaults_ns=100 candidate_ns=102",
     ]
-    for arm in ("defaults", "rows"):
+    for arm in arms:
         for t in (10, 12, 14, 16, 20):
             lines.append(f"checkpoint_apply arm={arm} through={t} searchable={t}")
         lines += [
@@ -64,6 +64,37 @@ def receipt():
 
 
 class Lifecycle(unittest.TestCase):
+    def test_opposite_orders(self):
+        headers = "1/1 test...checkpoint_fixture dims=64\ncheckpoint_loader mode=distance\ncheckpoint_lifecycle rows_first=false calibration=false\n"
+
+        def trial(arms):
+            return receipt(arms).replace(
+                "arm=defaults phase=loaded debt_leaves=5 chunks=12",
+                "arm=defaults phase=loaded debt_leaves=0 chunks=0",
+            )
+
+        a = summarize(headers + trial(("defaults", "rows")))
+        opposite = headers.replace("rows_first=false", "rows_first=true")
+        with self.assertRaisesRegex(ValueError, "wrong arm order"):
+            summarize(opposite + receipt())
+        b = summarize(opposite + trial(("rows", "defaults")))
+        with self.assertRaisesRegex(ValueError, "fragmented control"):
+            check_orders(summarize(headers + receipt()), b)
+        with self.assertRaisesRegex(ValueError, "no fragmented candidate"):
+            check_orders(a, dict(b, rows=b["defaults"]))
+        with self.assertRaisesRegex(ValueError, "unmatched fixtures"):
+            check_orders(a, dict(b, fixture={"dims": "768"}))
+        self.assertTrue(check_orders(a, b))
+        self.assertFalse(check_orders(a, dict(b, steady_ok=False)))
+        self.assertFalse(check_orders(a, dict(b, throughput_ok=False)))
+        for bad in (
+            a,
+            dict(b, configuration={"calibration": "true"}),
+            dict(b, sustained_drain=True),
+        ):
+            with self.assertRaises(ValueError):
+                check_orders(a, bad)
+
     def test_costs(self):
         rows = summarize(receipt())["rows"]
         self.assertEqual(rows["physical_bytes_per_insert"], 20)
@@ -90,7 +121,10 @@ class Lifecycle(unittest.TestCase):
                 lines.append(f"checkpoint_slowest {labels} ns=109 cpu_ns=95 major=1")
             lines.append(line)
         logged = "\n".join(lines)
-        tails = summarize(logged)["rows"]["slowest_by_phase"]
+        arm = summarize(logged)["rows"]
+        self.assertEqual(arm["window_mean_ms"]["drained_warm"][0]["score"], 0)
+        self.assertEqual(arm["window_max_counters"]["ingest"][0]["major"], 1)
+        tails = arm["slowest_by_phase"]
         self.assertEqual(tails["ingest"]["major"], 1)
         with self.assertRaisesRegex(ValueError, "mismatched slow-query"):
             summarize(logged.replace("ns=109 cpu_ns", "ns=108 cpu_ns", 1))
