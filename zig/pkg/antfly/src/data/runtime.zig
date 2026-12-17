@@ -5700,6 +5700,9 @@ fn isRetryableMetadataBootstrapError(err: anyerror) bool {
         error.ConnectionRefused,
         error.ConnectionTimedOut,
         error.Timeout,
+        // The store-report worker hands expired catalog read and publication
+        // budgets back to the control loop. Retry from its durable cursor.
+        error.DeadlineExceeded,
         error.BrokenPipe,
         error.EndOfStream,
         error.UnexpectedHttpStatus,
@@ -52902,6 +52905,7 @@ fn consumerTests() type {
             try std.testing.expect(isRetryableMetadataBootstrapError(error.ConnectionRefused));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.ConnectionTimedOut));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.Timeout));
+            try std.testing.expect(isRetryableMetadataBootstrapError(error.DeadlineExceeded));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.StoreRegistrationNotVisible));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.MetadataSnapshotHeadMismatch));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.MetadataIncarnationUnavailable));
@@ -70481,6 +70485,17 @@ fn implementationTests() type {
             server.store_registration_confirmed = true;
             server.store_status_dirty.store(true, .release);
             server.embedding_activity_status_dirty.store(true, .release);
+
+            // The asynchronous worker can return a catalog deadline after
+            // clearing its in-flight report. The next round must stay live
+            // and preserve the observation for a retry.
+            server.store_report_failure.store(@intFromError(error.DeadlineExceeded), .release);
+            try RuntimeRound.run(&server, &vopr_io);
+            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttemptsForTest());
+            try std.testing.expect(server.nextMetadataBootstrapRetryAtMsForTest() > server.backgroundMonotonicMs());
+            try std.testing.expect(server.store_status_dirty.load(.acquire));
+            try std.testing.expectEqual(@as(usize, 0), metadata_transport.reports);
+            server.clearMetadataBootstrapRetry();
 
             // A transient election failure must preserve the publication and yield,
             // even when the borrowed clock is far beyond host uptime.
