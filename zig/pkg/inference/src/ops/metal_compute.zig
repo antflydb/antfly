@@ -8689,11 +8689,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return .{ .ids = ids_ct, .weights = try self.ctFromOwnedMetalTensor(weights) };
     }
 
-    /// Routes for a model without the resident A4B bundle: the plain
-    /// one-thread-per-row selector (any expert count), weights the softmax
-    /// over the selected logits.
+    /// Routes for any MoE without the resident A4B bundle: the plain
+    /// selector (any expert count), weights the softmax over the selected
+    /// logits.
     fn selectRoutesTensorPlain(self: *MetalCompute, request: *const ops.MoeSelectRoutesTensorRequest) !?ops.MoeRoutes {
-        if (request.expert_scale != null or request.top_k == 0 or request.top_k > 8) {
+        // A per-expert scale is applied by the routed experts' reduction.
+        if (request.top_k == 0 or request.top_k > 8 or request.top_k > request.num_experts) {
             deviceRouteDecline("select", "plain-shape");
             return null;
         }
@@ -8730,53 +8731,61 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return .{ .ids = ids_ct, .weights = try self.ctFromOwnedMetalTensor(weights) };
     }
 
-    /// The routed experts for packed Q4_K/Q6_K experts with SiLU gating, the
-    /// routes read on the device: gate and up through the shared-input routed
-    /// row GEMV, `silu(gate) * up`, down per route, then the route-weighted
-    /// sum.
+    /// The routed experts of any packed Q4_0/Q4_K/Q6_K MoE, the routes read
+    /// on the device: gate and up through the routed row GEMV (each token's
+    /// routes against its own input row), the gated activation, down per
+    /// route, then each token's route-weighted sum with the optional
+    /// per-expert scale.
     fn routedExpertsPlain(self: *MetalCompute, request: *const ops.MoeRoutedExpertsRequest) !?CT {
-        if (request.total != 1 or request.expert_scale != null or request.activation != .silu or
-            request.top_k == 0 or request.top_k > 8)
+        const k = request.top_k;
+        const route_count = request.total * k;
+        if (request.total == 0 or k == 0 or k > 8 or route_count > 65535 or
+            (request.activation != .silu and request.activation != .gelu_new))
         {
             deviceRouteDecline("experts", "plain-shape");
             return null;
         }
         const ids = toBuf(request.route_ids).metal_tensor orelse return null;
         const weights = toBuf(request.route_weights).metal_tensor orelse return null;
-        if (!ids.isDevice() or !weights.isDevice() or ids.elemCount() != request.top_k or weights.elemCount() != request.top_k) {
+        if (!ids.isDevice() or !weights.isDevice() or ids.elemCount() != route_count or weights.elemCount() != route_count) {
             deviceRouteDecline("experts", "plain-routes");
             return null;
         }
         const gate = (try self.ensurePackedMoeLinearDescriptor(request.w1, request.hidden_size, request.inter_size)) orelse return null;
         const up = (try self.ensurePackedMoeLinearDescriptor(request.w3, request.hidden_size, request.inter_size)) orelse return null;
         const down = (try self.ensurePackedMoeLinearDescriptor(request.w2, request.inter_size, request.hidden_size)) orelse return null;
-        for ([_]metal_runtime.PackedMoeLinearDescriptor{ gate, up, down }) |d| if (d.format != .q4_k and d.format != .q6_k) {
+        for ([_]metal_runtime.PackedMoeLinearDescriptor{ gate, up, down }) |d| if (d.format != .q4_0 and d.format != .q4_k and d.format != .q6_k) {
             deviceRouteDecline("experts", "plain-format");
             return null;
         };
         var input = try self.ownedDeviceMetalTensorFromCt(request.input);
         defer self.retireTemporaryWorkspaceValue(&input);
+        var scale: ?MetalTensor = null;
+        defer if (scale) |*value| self.retireTemporaryWorkspaceValue(value);
+        if (request.expert_scale) |scale_ct| scale = try self.ownedDeviceMetalTensorFromCt(scale_ct);
         const frame_owned = try self.beginDeviceRouteFrame();
         defer self.endDeviceRouteFrame(frame_owned) catch {};
         try ids.retainForActiveFrame();
         try weights.retainForActiveFrame();
-        const k = request.top_k;
-        const gate_out = (try metal_runtime.decoderRuntimeApplyPackedMoeLinearDeviceIds(self.provider_impl, gate, input, ids, k, true, request.hidden_size, request.inter_size)) orelse return null;
+        const token_input: metal_runtime.RouteInput = if (request.total == 1) .shared else .{ .grouped = k };
+        const gate_out = (try metal_runtime.decoderRuntimeApplyPackedMoeLinearDeviceIds(self.provider_impl, gate, input, ids, route_count, token_input, request.hidden_size, request.inter_size)) orelse return null;
         const gate_ct = try self.takeTensor(gate_out);
         const cb = self.computeBackend();
         defer cb.free(gate_ct);
-        const up_out = (try metal_runtime.decoderRuntimeApplyPackedMoeLinearDeviceIds(self.provider_impl, up, input, ids, k, true, request.hidden_size, request.inter_size)) orelse return null;
+        const up_out = (try metal_runtime.decoderRuntimeApplyPackedMoeLinearDeviceIds(self.provider_impl, up, input, ids, route_count, token_input, request.hidden_size, request.inter_size)) orelse return null;
         const up_ct = try self.takeTensor(up_out);
         defer cb.free(up_ct);
-        const silu_ct = try cb.silu(gate_ct);
-        defer cb.free(silu_ct);
-        const activated_ct = try cb.multiply(silu_ct, up_ct);
+        const activated_ct = (try cb.activationMultiply(gate_ct, up_ct, request.activation)) orelse blk: {
+            const act = if (request.activation == .silu) try cb.silu(gate_ct) else try cb.geluNew(gate_ct);
+            defer cb.free(act);
+            break :blk try cb.multiply(act, up_ct);
+        };
         defer cb.free(activated_ct);
         var activated = try self.ownedDeviceMetalTensorFromCt(activated_ct);
         defer self.retireTemporaryWorkspaceValue(&activated);
-        var down_out = (try metal_runtime.decoderRuntimeApplyPackedMoeLinearDeviceIds(self.provider_impl, down, activated, ids, k, false, request.inter_size, request.hidden_size)) orelse return null;
+        var down_out = (try metal_runtime.decoderRuntimeApplyPackedMoeLinearDeviceIds(self.provider_impl, down, activated, ids, route_count, .per_route, request.inter_size, request.hidden_size)) orelse return null;
         defer self.retireTemporaryWorkspaceValue(&down_out);
-        const summed = (try metal_runtime.decoderRuntimeMoeRouteSumDeviceWeights(self.provider_impl, null, down_out, weights, k, request.hidden_size)) orelse return null;
+        const summed = (try metal_runtime.decoderRuntimeMoeRouteReduceDevice(self.provider_impl, down_out, ids, weights, scale, request.num_experts, request.total, k, request.hidden_size)) orelse return null;
         return self.takeTensor(summed);
     }
 

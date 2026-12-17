@@ -43,8 +43,8 @@ kernel void antfly_apply_linear_bias_2d(device float *output [[buffer(0)]], devi
 // native-program:entry antfly_q6_k_high_row_mm_matrix_m64_n64
 // native-program:indent 11
 kernel void antfly_q6_k_high_row_mm_matrix_m64_n64(device const float *input [[buffer(0)]], device const uchar *weight_q6_k [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &in_dim [[buffer(4)]], constant int &out_dim [[buffer(5)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {
-    threadgroup uchar shared[16384];
-    antfly_k_mm_matrix_m64_n64<float, float, true>(input, weight_q6_k, output, rows, in_dim, out_dim, thread_pos, group_pos, simdgroup_id, shared);
+    threadgroup float shared_f[4096];
+    antfly_q6_k_mm_sg32(input, weight_q6_k, output, rows, in_dim, out_dim, thread_pos.x, group_pos, simdgroup_id, shared_f);
 }
 // native-program:entry antfly_q8_0_qkv_linear_mmv
 // native-program:indent 11

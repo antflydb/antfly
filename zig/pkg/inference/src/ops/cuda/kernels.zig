@@ -2692,6 +2692,9 @@ pub const KernelModule = struct {
     rms_add_scale_q8_1_2560: driver_mod.CUfunction = null,
     rms_q8_1_1536: driver_mod.CUfunction = null,
     gated_delta_step_d128_k4: driver_mod.CUfunction = null,
+    q4_0_routed_row_gemv_rows2: driver_mod.CUfunction = null,
+    q4_k_routed_row_gemv_rows2: driver_mod.CUfunction = null,
+    q6_k_routed_row_gemv_rows2: driver_mod.CUfunction = null,
     rms_add_q8_1_1536: driver_mod.CUfunction = null,
     rms_add_scale_q8_1_1536: driver_mod.CUfunction = null,
     rms_norm_f32_bf16: driver_mod.CUfunction = null,
@@ -2727,7 +2730,7 @@ pub const KernelModule = struct {
     embedding_lookup_i32_bf16_weight_f32: driver_mod.CUfunction = null,
     embedding_lookup_i32_f16_weight_f32: driver_mod.CUfunction = null,
     take_rows_f32: driver_mod.CUfunction = null,
-    gemma4_a4b_topk_rows_f32: driver_mod.CUfunction = null,
+    moe_topk_rows_f32: driver_mod.CUfunction = null,
     group_routes_u32_tile4096_pad16: driver_mod.CUfunction = null,
     routed_gate_up_q4_0_q8_1_mma16x8_f32: driver_mod.CUfunction = null,
     routed_down_q4_0_q8_1_mma16x8_f32: driver_mod.CUfunction = null,
@@ -2738,7 +2741,7 @@ pub const KernelModule = struct {
     routed_down_q4_0_planes8_q8_1_mma16x16_f32: driver_mod.CUfunction = null,
     routed_down_q4_0_q8_1_f32_tile2_w2: driver_mod.CUfunction = null,
     gemma4_a4b_q4_0_down_rows_q8_1_f32_compact: driver_mod.CUfunction = null,
-    gemma4_a4b_combine_rows_f32: driver_mod.CUfunction = null,
+    moe_combine_rows_f32: driver_mod.CUfunction = null,
     gliner_gather_concat_relu_f32: driver_mod.CUfunction = null,
     gliner_word_embeddings_f32: driver_mod.CUfunction = null,
     repeat_first_row_f32: driver_mod.CUfunction = null,
@@ -3184,6 +3187,7 @@ pub const KernelModule = struct {
         }) |program| if (comptime std.mem.eql(u8, field, program)) return "antfly_" ++ field ++ "_kernel";
         if (std.mem.eql(u8, field, "row_softmax_f32_vec4_block1024")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "gated_delta_step_d128_k4")) return "antfly_" ++ field;
+        if (std.mem.endsWith(u8, field, "_routed_row_gemv_rows2")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "categorical_entropy_bf16_rows_256")) return "antfly_" ++ field;
         if (isRoutedPlaneSymbol(field) or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "linear_f32_tree_k2816") or std.mem.eql(u8, field, "linear_f32_m32n32k32_k2816_n128")) return "antfly_" ++ field;
@@ -4415,10 +4419,10 @@ pub const KernelModule = struct {
         // Exact-shape performance kernels remain optional: every call site has
         // a baseline fallback, so their absence must not disable A4B residency.
         return self.quantize_f32_q8_1_rows != null and
-            self.gemma4_a4b_topk_rows_f32 != null and
+            self.moe_topk_rows_f32 != null and
             self.gemma4_a4b_q4_0_gate_up_rows_q8_1_f32 != null and
             self.gemma4_a4b_q4_0_down_rows_q8_1_f32 != null and
-            self.gemma4_a4b_combine_rows_f32 != null;
+            self.moe_combine_rows_f32 != null;
     }
 
     pub fn hasGemma4A4BNormFusionPrimitives(self: *const KernelModule) bool {
@@ -6982,6 +6986,58 @@ pub const KernelModule = struct {
         try launchBlocks(function, ctx, value_heads, 128, &params);
     }
 
+    /// Routed projection (`lib/tile` `row_gemv`): route r through expert
+    /// `ids[r]`'s `out_dim` rows of a stacked `[experts * source_out_dim, in]`
+    /// Q4_0/Q4_K/Q6_K matrix, against input row r / routes_per_input (row r
+    /// when zero).
+    pub fn launchRoutedRowGemv(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        format: RoutedRowFormat,
+        dst: buffer_mod.DeviceBuffer,
+        input: buffer_mod.DeviceBuffer,
+        weight: buffer_mod.DeviceBuffer,
+        ids: buffer_mod.DeviceBuffer,
+        routes: usize,
+        routes_per_input: usize,
+        in_dim: usize,
+        out_dim: usize,
+        source_out_dim: usize,
+        row_offset: usize,
+        expert_count: usize,
+    ) driver_mod.Error!void {
+        const function = switch (format) {
+            .q4_0 => self.q4_0_routed_row_gemv_rows2,
+            .q4_k => self.q4_k_routed_row_gemv_rows2,
+            .q6_k => self.q6_k_routed_row_gemv_rows2,
+        } orelse return error.CudaKernelUnavailable;
+        const block_values: usize = if (format == .q4_0) 32 else 256;
+        const block_bytes: usize = switch (format) {
+            .q4_0 => 18,
+            .q4_k => 144,
+            .q6_k => 210,
+        };
+        if (routes == 0 or routes > 65535 or in_dim == 0 or in_dim % block_values != 0 or out_dim == 0 or
+            row_offset > source_out_dim or out_dim > source_out_dim - row_offset or expert_count == 0) return error.InvalidCudaState;
+        const input_rows = if (routes_per_input == 0) routes else (routes + routes_per_input - 1) / routes_per_input;
+        if (dst.len < routes * out_dim * @sizeOf(f32) or input.len < input_rows * in_dim * @sizeOf(f32) or
+            ids.len < routes * @sizeOf(u32) or weight.len < expert_count * source_out_dim * (in_dim / block_values) * block_bytes) return error.InvalidCudaState;
+        var input_ptr = input.ptr;
+        var weight_ptr = weight.ptr;
+        var dst_ptr = dst.ptr;
+        var ids_ptr = ids.ptr;
+        var row_blocks = try toU32(in_dim / block_values);
+        var out_u32 = try toU32(out_dim);
+        var source_u32 = try toU32(source_out_dim);
+        var offset_u32 = try toU32(row_offset);
+        var experts_u32 = try toU32(expert_count);
+        var per_input_u32 = try toU32(routes_per_input);
+        var params = launch_abi.addresses(.{ &input_ptr, &weight_ptr, &dst_ptr, &ids_ptr, &row_blocks, &out_u32, &source_u32, &offset_u32, &experts_u32, &per_input_u32 });
+        try launch2d(function, ctx, (out_dim + 1) / 2, routes, 32, &params);
+    }
+
+    pub const RoutedRowFormat = enum { q4_0, q4_k, q6_k };
+
     pub fn launchRmsNormF32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
@@ -7690,7 +7746,9 @@ pub const KernelModule = struct {
         try launch1d(self.take_rows_f32, ctx, count, &params);
     }
 
-    pub fn launchGemma4A4BTopKRowsF32(
+    /// Top `top_k` of each logits row (up to 1024 experts), weighted by the
+    /// softmax over the selected logits and the optional per-expert scale.
+    pub fn launchMoeTopKRowsF32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
         route_ids: buffer_mod.DeviceBuffer,
@@ -7703,8 +7761,8 @@ pub const KernelModule = struct {
         logit_scale: f32,
     ) driver_mod.Error!void {
         const single_row = if (rows == 1 and num_experts == 128 and top_k == 8 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) self.top8_f32_warp_128 else null;
-        const function = single_row orelse self.gemma4_a4b_topk_rows_f32 orelse return error.CudaKernelUnavailable;
-        if (rows == 0 or num_experts == 0 or num_experts > 128 or top_k == 0 or top_k > 8 or top_k > num_experts)
+        const function = single_row orelse self.moe_topk_rows_f32 orelse return error.CudaKernelUnavailable;
+        if (rows == 0 or num_experts == 0 or num_experts > 1024 or top_k == 0 or top_k > 8 or top_k > num_experts)
             return error.InvalidCudaState;
         const routes = try checkedTensorElements(rows, top_k);
         try checkRawBytes(route_ids, try checkedTensorElements(routes, @sizeOf(u32)));
@@ -7982,7 +8040,9 @@ pub const KernelModule = struct {
         try launch2d(function, ctx, 352, routes, 64, &params);
     }
 
-    pub fn launchGemma4A4BCombineRowsF32(
+    /// Each row's `top_k` route outputs times their route weights, summed
+    /// in route order.
+    pub fn launchMoeCombineRowsF32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
         dst: buffer_mod.DeviceBuffer,
@@ -7992,7 +8052,7 @@ pub const KernelModule = struct {
         top_k: usize,
         dim: usize,
     ) driver_mod.Error!void {
-        const function = self.gemma4_a4b_combine_rows_f32 orelse return error.CudaKernelUnavailable;
+        const function = self.moe_combine_rows_f32 orelse return error.CudaKernelUnavailable;
         if (rows == 0 or top_k == 0 or top_k > 8 or dim == 0) return error.InvalidCudaState;
         const routes = try checkedTensorElements(rows, top_k);
         try checkBytes(dst, try checkedTensorElements(rows, dim));
@@ -19070,7 +19130,7 @@ fn smokeGemma4A4BResidentQ4_0(
     try input.copyFromHost(ctx, std.mem.sliceAsBytes(&input_host));
     try logits.copyFromHost(ctx, std.mem.sliceAsBytes(&logits_host));
     try weight.copyFromHost(ctx, &weight_host);
-    try module.launchGemma4A4BTopKRowsF32(ctx, work.ids, work.weights, logits, null, rows, experts, top_k, 1.0);
+    try module.launchMoeTopKRowsF32(ctx, work.ids, work.weights, logits, null, rows, experts, top_k, 1.0);
     try module.launchQuantizeF32Q8_1Rows(ctx, work.encoded, input, rows, hidden);
     try module.launchGemma4A4BGateUpRowsQ4_0Q8_1F32(
         ctx,
@@ -19100,7 +19160,7 @@ fn smokeGemma4A4BResidentQ4_0(
         intermediate,
         hidden,
     );
-    try module.launchGemma4A4BCombineRowsF32(ctx, output, work.dense, work.weights, rows, top_k, hidden);
+    try module.launchMoeCombineRowsF32(ctx, output, work.dense, work.weights, rows, top_k, hidden);
     try ctx.synchronize();
 
     var ids_host: [routes]u32 = undefined;
@@ -19126,7 +19186,7 @@ fn smokeGemma4A4BResidentQ4_0(
     };
     try expectApproxSlice(output_host, &expected, 2.0);
 
-    try module.launchGemma4A4BTopKRowsF32(ctx, work.ids, work.weights, logits, null, rows, experts, experts, 1.0);
+    try module.launchMoeTopKRowsF32(ctx, work.ids, work.weights, logits, null, rows, experts, experts, 1.0);
     try ctx.synchronize();
     var top2_ids: [max_routes]u32 = undefined;
     var top2_weights: [max_routes]f32 = undefined;

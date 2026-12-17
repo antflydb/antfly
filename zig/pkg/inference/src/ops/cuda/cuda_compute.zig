@@ -56,8 +56,6 @@ const gemma4MtpMaskedArgmax = gemma4_family.gemma4MtpMaskedArgmax;
 const gemma4MtpVerifyCommitDeviceResult = gemma4_family.gemma4MtpVerifyCommitDeviceResult;
 const gemma4VisionNormRope = gemma4_family.gemma4VisionNormRope;
 const runA4bMoeBlockOp = gemma4_family.runA4bMoeBlockOp;
-const moeSelectRoutesTensorOp = gemma4_family.moeSelectRoutesTensorOp;
-const moeRoutedExpertsOp = gemma4_family.moeRoutedExpertsOp;
 const glideGatedFfnNoBias = glide_family.glideGatedFfnNoBias;
 const glideEncoderSegmentAttention = glide_family.glideEncoderSegmentAttention;
 const glideSegmentAttentionGrouped = glide_family.glideSegmentAttentionGrouped;
@@ -29561,6 +29559,99 @@ fn siluMultiply(ctx: *anyopaque, gate: CT, up: CT) anyerror!?CT {
     defer if (elementwise_profile_scope) |*scope| scope.end();
     try self.kernels.launchSiluMultiplyF32(&self.ctx, output.buffer, gate_tensor.buffer, up_tensor.buffer, gate_tensor.elem_count);
     self.stats.launch_elementwise += 1;
+    return output.intoTensor();
+}
+
+/// Device route selection: the qualified A4B schedule when it applies,
+/// otherwise the generic top-k (softmax over the selected logits, the
+/// per-expert scale folded into the route weights).
+fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
+    if (try gemma4_family.a4bScheduleSelectRoutes(ctx, request)) |routes| return routes;
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.total == 0 or request.top_k == 0 or request.top_k > 8 or request.top_k > request.num_experts or request.num_experts > 1024) return null;
+    const logits = tensorFromCt(request.router_logits);
+    try ensureF32(logits);
+    try ensureCount(logits, try checkedMul(request.total, request.num_experts));
+    const scale: ?buffer_mod.DeviceBuffer = if (request.expert_scale) |scale_ct| blk: {
+        const tensor = tensorFromCt(scale_ct);
+        try ensureF32(tensor);
+        if (tensor.elem_count < request.num_experts) return error.InvalidShape;
+        break :blk tensor.buffer;
+    } else null;
+    const routes = try checkedMul(request.total, request.top_k);
+    var ids = try allocDeviceBuffer(self, try checkedMul(routes, @sizeOf(u32)));
+    errdefer discardUnpublishedDeviceBuffer(self, &ids);
+    var weights = try allocDeviceBuffer(self, try checkedMul(routes, @sizeOf(f32)));
+    errdefer discardUnpublishedDeviceBuffer(self, &weights);
+    self.kernels.launchMoeTopKRowsF32(&self.ctx, ids, weights, logits.buffer, scale, request.total, request.num_experts, request.top_k, request.router_logit_scale) catch |err| switch (err) {
+        error.CudaKernelUnavailable => return null,
+        else => return err,
+    };
+    const ids_shape = try allocShape2(self.allocator, request.total, request.top_k);
+    errdefer self.allocator.free(ids_shape);
+    const weights_shape = try allocShape2(self.allocator, request.total, request.top_k);
+    errdefer self.allocator.free(weights_shape);
+    const ids_ct = try createTensorWithDType(self, ids, ids_shape, routes, .i32);
+    errdefer freeTensor(ctx, ids_ct);
+    return .{ .ids = ids_ct, .weights = try createTensor(self, weights, weights_shape, routes) };
+}
+
+/// The routed-row format of a packed expert tensor, or null.
+fn routedRowFormat(tensor: *const CudaTensor) ?kernels_mod.KernelModule.RoutedRowFormat {
+    if (isKnownQuant(tensor, .Q4_0)) return .q4_0;
+    if (isKnownQuant(tensor, .Q4_K)) return .q4_k;
+    if (isKnownQuant(tensor, .Q6_K)) return .q6_k;
+    return null;
+}
+
+/// Routed experts: the qualified A4B schedule when it applies, otherwise
+/// any packed Q4_0/Q4_K/Q6_K experts through the routed row GEMV (each
+/// token's routes against its own input row), the gated activation, down
+/// per route and the weighted route sum. Route weights already carry any
+/// per-expert scale.
+fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
+    if (try gemma4_family.a4bScheduleRoutedExperts(ctx, request)) |output| return output;
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const k = request.top_k;
+    const routes = try checkedMul(request.total, k);
+    if (request.total == 0 or k == 0 or k > 8 or routes > 65535) return null;
+    const ids = tensorFromCt(request.route_ids);
+    const weights = tensorFromCt(request.route_weights);
+    if (ids.elem_count != routes or weights.elem_count != routes) return null;
+    const gate_w = tensorFromCt(request.w1);
+    const up_w = tensorFromCt(request.w3);
+    const down_w = tensorFromCt(request.w2);
+    const gate_format = routedRowFormat(gate_w) orelse return null;
+    const up_format = routedRowFormat(up_w) orelse return null;
+    const down_format = routedRowFormat(down_w) orelse return null;
+    const input = tensorFromCt(request.input);
+    try ensureF32(input);
+    try ensureCount(input, try checkedMul(request.total, request.hidden_size));
+    var gate = try OwnedF32Output.alloc2(self, routes, request.inter_size, try checkedMul(routes, request.inter_size));
+    defer gate.deinit();
+    var up = try OwnedF32Output.alloc2(self, routes, request.inter_size, try checkedMul(routes, request.inter_size));
+    defer up.deinit();
+    const project = struct {
+        fn run(compute: *CudaCompute, format: kernels_mod.KernelModule.RoutedRowFormat, dst: buffer_mod.DeviceBuffer, x: buffer_mod.DeviceBuffer, w: *const CudaTensor, route_ids: buffer_mod.DeviceBuffer, route_count: usize, per_input: usize, in_dim: usize, out_dim: usize, experts: usize) !bool {
+            compute.kernels.launchRoutedRowGemv(&compute.ctx, format, dst, x, w.buffer, route_ids, route_count, per_input, in_dim, out_dim, out_dim, 0, experts) catch |err| switch (err) {
+                error.CudaKernelUnavailable, error.InvalidCudaState => return false,
+                else => return err,
+            };
+            compute.stats.launch_linear += 1;
+            return true;
+        }
+    }.run;
+    if (!try project(self, gate_format, gate.buffer, input.buffer, gate_w, ids.buffer, routes, k, request.hidden_size, request.inter_size, request.num_experts)) return null;
+    if (!try project(self, up_format, up.buffer, input.buffer, up_w, ids.buffer, routes, k, request.hidden_size, request.inter_size, request.num_experts)) return null;
+    var activated = try OwnedF32Output.alloc2(self, routes, request.inter_size, try checkedMul(routes, request.inter_size));
+    defer activated.deinit();
+    try self.kernels.launchActivationMultiplyF32(&self.ctx, activated.buffer, gate.buffer, up.buffer, try checkedMul(routes, request.inter_size), @backingInt(request.activation));
+    var down = try OwnedF32Output.alloc2(self, routes, request.hidden_size, try checkedMul(routes, request.hidden_size));
+    defer down.deinit();
+    if (!try project(self, down_format, down.buffer, activated.buffer, down_w, ids.buffer, routes, 0, request.inter_size, request.hidden_size, request.num_experts)) return null;
+    var output = try OwnedF32Output.alloc2(self, request.total, request.hidden_size, try checkedMul(request.total, request.hidden_size));
+    defer output.deinit();
+    try self.kernels.launchMoeCombineRowsF32(&self.ctx, output.buffer, down.buffer, weights.buffer, request.total, k, request.hidden_size);
     return output.intoTensor();
 }
 

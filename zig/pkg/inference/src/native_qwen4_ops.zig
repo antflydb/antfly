@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `qwen4-ops <model dir> <prompt> [--backend native|metal] [--max-tokens N]`:
+//! `qwen4-ops <model dir> <prompt> [--backend native|metal|cuda] [--max-tokens N]`:
 //! greedy Qwen4 decode through `architectures/qwen4_ops.zig`, one token per
 //! step (the prompt too). It prints the generated ids and text, so a run can
 //! be checked token for token against the CUDA session's `chat`.
@@ -28,17 +28,21 @@ const qwen4 = @import("architectures/qwen4_ops.zig");
 const qwen4_session = @import("architectures/qwen4_session.zig");
 const generation = @import("pipelines/generation.zig");
 const gguf_meta = @import("gguf/root.zig").metadata;
+const CudaCompute = if (build_options.enable_cuda) @import("ops/cuda/cuda_compute.zig").CudaCompute else void;
 const MetalWeights = if (build_options.enable_metal) @import("ops/gpu_hosted_store.zig").WeightStore else void;
 
-const Backend = enum { native, metal };
+const Backend = enum { native, metal, cuda };
 
 const Opened = struct {
     cb: ops.ComputeBackend,
     native_store: ?*native.WeightStore = null,
+    cuda_compute: if (build_options.enable_cuda) ?*CudaCompute else void = if (build_options.enable_cuda) null else {},
     metal_store: if (build_options.enable_metal) ?*MetalWeights else void = if (build_options.enable_metal) null else {},
 
     fn close(self: *Opened, allocator: std.mem.Allocator) void {
-        self.cb.deinit();
+        if (comptime build_options.enable_cuda) {
+            if (self.cuda_compute) |compute| compute_factory.closeCuda(allocator, compute) else self.cb.deinit();
+        } else self.cb.deinit();
         if (self.native_store) |store| {
             store.deinitOwned();
             allocator.destroy(store);
@@ -66,6 +70,22 @@ fn open(allocator: std.mem.Allocator, io: std.Io, gguf_path: []const u8, backend
             for (parsed.tensors) |t| try registerTensor(allocator, &store.lazy_weights, store.tensor_store.?, t.name, false);
             const cb = try compute_factory.createNative(allocator, store, null, io, .{ .prepare_native_weight_matrices = false });
             return .{ .cb = cb, .native_store = store };
+        },
+        .cuda => {
+            if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
+            // Lazy host weights uploaded on first use; packed expert tensors
+            // stay whole for the generic routed experts.
+            const store = try allocator.create(native.WeightStore);
+            errdefer allocator.destroy(store);
+            store.* = .{ .allocator = allocator, .resident_weights = .empty, .lazy_weights = .empty };
+            store.tensor_store = tensor_store;
+            tensor_store = null;
+            errdefer store.deinitOwned();
+            for (parsed.tensors) |t| try registerTensor(allocator, &store.lazy_weights, store.tensor_store.?, t.name, false);
+            const compute = try compute_factory.createCuda(allocator, .{}, .causal_transformer, .{}, .dynamic);
+            errdefer compute_factory.closeCuda(allocator, compute);
+            try compute.attachLazyHostStore(store);
+            return .{ .cb = try compute_factory.acquireCuda(compute, null), .native_store = store, .cuda_compute = compute };
         },
         .metal => {
             if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
@@ -160,7 +180,7 @@ fn findGguf(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]u
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     if (args.len < 2) {
-        std.debug.print("usage: qwen4-ops <model dir> <prompt> [--backend native|metal] [--max-tokens N]\n", .{});
+        std.debug.print("usage: qwen4-ops <model dir> <prompt> [--backend native|metal|cuda] [--max-tokens N]\n", .{});
         return error.InvalidArguments;
     }
     const dir = args[0];
@@ -208,7 +228,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         std.log.err("qwen4 ops: sequence state failed: {s}", .{@errorName(err)});
         return err;
     };
-    seq.packed_experts = backend == .metal and !@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_PER_EXPERT");
+    seq.packed_experts = backend != .native and !@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_PER_EXPERT");
     // Frames: 3.3 -> 13.3 tok/s on an M4 Max, same tokens.
     seq.frames = !@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_NO_FRAMES");
     seq.device_routes = seq.packed_experts and !@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_HOST_ROUTES");

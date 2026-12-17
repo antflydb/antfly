@@ -39,7 +39,7 @@
 
 #define ANTFLY_METAL_ABI_FIELDS_linear_id(F) \
     F(u32, rows) F(u32, in_dim) F(u32, out_dim) F(u32, row_blocks) F(u32, source_out_dim) F(u32, row_offset) \
-    F(u32, expert_count) F(u32, reserved)
+    F(u32, expert_count) F(u32, routes_per_input)
 
 #define ANTFLY_METAL_ABI_FIELDS_a4b_down_reduce(F) \
     F(u32, has_expert_scale) F(u32, reserved0) F(u32, reserved1) F(u32, reserved2)

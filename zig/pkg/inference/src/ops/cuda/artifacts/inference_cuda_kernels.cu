@@ -12151,6 +12151,150 @@ extern "C" __global__ void antfly_linear_q4_k_pair_bias_f32_tiled(ANTFLY_CUDA_LI
     if (tid == 0u) dst[local] = partial[0] + bias[col];
 }
 // tile-codegen:end quant_cuda.k_quant family
+// tile-codegen:begin quant_cuda.row_gemv family (do not edit; run: zig build tile-kernel-codegen -- --write)
+struct antfly_row_q4_k {
+    enum : unsigned int { block_bytes = 144u, block_values = 256u, pieces = 8u };
+    struct staged { float yl[16]; float yh[16]; float sumy[4]; };
+    static __device__ __forceinline__ staged stage(const float *x, unsigned int piece) {
+        const unsigned int iq = piece / 4u; const unsigned int ir = piece % 4u;
+        const float *y4 = x + 64u * iq + 8u * ir;
+        staged s; s.sumy[0] = 0.0f; s.sumy[1] = 0.0f; s.sumy[2] = 0.0f; s.sumy[3] = 0.0f;
+        for (unsigned int i = 0u; i < 8u; ++i) {
+            s.yl[i] = y4[i]; s.sumy[0] += s.yl[i];
+            s.yl[i + 8u] = y4[i + 32u]; s.sumy[1] += s.yl[i + 8u];
+            s.yh[i] = y4[i + 128u]; s.sumy[2] += s.yh[i];
+            s.yh[i + 8u] = y4[i + 160u]; s.sumy[3] += s.yh[i + 8u];
+        }
+        return s;
+    }
+    static __device__ __forceinline__ float dot(const staged &s, const unsigned char *block, unsigned int piece) {
+        const unsigned int iq = piece / 4u; const unsigned int ir = piece % 4u;
+        const unsigned short *sc = reinterpret_cast<const unsigned short *>(block + 4u) + iq;
+        const unsigned short *q1 = reinterpret_cast<const unsigned short *>(block + 16u) + 16u * iq + 4u * ir;
+        const unsigned short *q2 = q1 + 32u;
+        const __half *dh = reinterpret_cast<const __half *>(block);
+        unsigned short sc16[4]; const unsigned char *sc8 = reinterpret_cast<const unsigned char *>(sc16);
+        sc16[0] = sc[0] & 0x3f3f; sc16[1] = sc[2] & 0x3f3f;
+        sc16[2] = ((sc[4] >> 0) & 0x0f0f) | ((sc[0] & 0xc0c0) >> 2);
+        sc16[3] = ((sc[4] >> 4) & 0x0f0f) | ((sc[2] & 0xc0c0) >> 2);
+        float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f}; float acc2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (unsigned int i = 0u; i < 8u; i += 2u) {
+            acc1[0] += s.yl[i] * float(q1[i / 2u] & 0x000F); acc1[1] += s.yl[i + 1u] * float(q1[i / 2u] & 0x0F00);
+            acc1[2] += s.yl[i + 8u] * float(q1[i / 2u] & 0x00F0); acc1[3] += s.yl[i + 9u] * float(q1[i / 2u] & 0xF000);
+            acc2[0] += s.yh[i] * float(q2[i / 2u] & 0x000F); acc2[1] += s.yh[i + 1u] * float(q2[i / 2u] & 0x0F00);
+            acc2[2] += s.yh[i + 8u] * float(q2[i / 2u] & 0x00F0); acc2[3] += s.yh[i + 9u] * float(q2[i / 2u] & 0xF000);
+        }
+        return __half2float(dh[0]) * ((acc1[0] + (1.0f / 256.0f) * acc1[1]) * float(sc8[0]) + (acc1[2] + (1.0f / 256.0f) * acc1[3]) * float(sc8[1]) * (1.0f / 16.0f) + (acc2[0] + (1.0f / 256.0f) * acc2[1]) * float(sc8[4]) + (acc2[2] + (1.0f / 256.0f) * acc2[3]) * float(sc8[5]) * (1.0f / 16.0f))
+            - __half2float(dh[1]) * (s.sumy[0] * float(sc8[2]) + s.sumy[1] * float(sc8[3]) + s.sumy[2] * float(sc8[6]) + s.sumy[3] * float(sc8[7]));
+    }
+};
+struct antfly_row_q6_k {
+    enum : unsigned int { block_bytes = 210u, block_values = 256u, pieces = 16u };
+    struct staged { float yl[16]; };
+    static __device__ __forceinline__ staged stage(const float *x, unsigned int piece) {
+        const float *y = x + 128u * (piece / 8u) + 4u * (piece % 8u);
+        staged s;
+        for (unsigned int l = 0u; l < 4u; ++l) { s.yl[4u * l] = y[l]; s.yl[4u * l + 1u] = y[l + 32u]; s.yl[4u * l + 2u] = y[l + 64u]; s.yl[4u * l + 3u] = y[l + 96u]; }
+        return s;
+    }
+    static __device__ __forceinline__ float dot(const staged &s, const unsigned char *block, unsigned int piece) {
+        const unsigned int ip = piece / 8u; const unsigned int l0 = 4u * (piece % 8u);
+        const unsigned char *q1 = block + 64u * ip + l0; const unsigned char *q2 = q1 + 32u;
+        const unsigned char *qh = block + 128u + 32u * ip + l0;
+        const signed char *sc = reinterpret_cast<const signed char *>(block + 192u) + 8u * ip + l0 / 16u;
+        float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (unsigned int l = 0u; l < 4u; ++l) {
+            sums[0] += s.yl[4u * l] * float((signed char)((q1[l] & 0x0Fu) | ((qh[l] & 0x03u) << 4)) - 32);
+            sums[1] += s.yl[4u * l + 1u] * float((signed char)((q2[l] & 0x0Fu) | ((qh[l] & 0x0Cu) << 2)) - 32);
+            sums[2] += s.yl[4u * l + 2u] * float((signed char)((q1[l] >> 4) | (qh[l] & 0x30u)) - 32);
+            sums[3] += s.yl[4u * l + 3u] * float((signed char)((q2[l] >> 4) | ((qh[l] & 0xC0u) >> 2)) - 32);
+        }
+        const float d = __half2float(__ushort_as_half((unsigned short)(((unsigned short)block[209] << 8) | (unsigned short)block[208])));
+        return d * (sums[0] * float(sc[0]) + sums[1] * float(sc[2]) + sums[2] * float(sc[4]) + sums[3] * float(sc[6]));
+    }
+};
+struct antfly_row_q4_0 {
+    enum : unsigned int { block_bytes = 18u, block_values = 32u, pieces = 2u };
+    struct staged { float y[16]; float sumy; };
+    static __device__ __forceinline__ staged stage(const float *x, unsigned int piece) {
+        staged s; s.sumy = 0.0f;
+        for (unsigned int i = 0u; i < 8u; ++i) { s.y[i] = x[8u * piece + i]; s.y[i + 8u] = x[16u + 8u * piece + i]; s.sumy += s.y[i] + s.y[i + 8u]; }
+        return s;
+    }
+    static __device__ __forceinline__ float dot(const staged &s, const unsigned char *block, unsigned int piece) {
+        const unsigned short *q = reinterpret_cast<const unsigned short *>(block + 2u) + 4u * piece;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (unsigned int i = 0u; i < 8u; i += 2u) {
+            acc[0] += s.y[i] * float(q[i / 2u] & 0x000F); acc[1] += s.y[i + 1u] * float(q[i / 2u] & 0x0F00);
+            acc[2] += s.y[i + 8u] * float(q[i / 2u] & 0x00F0); acc[3] += s.y[i + 9u] * float(q[i / 2u] & 0xF000);
+        }
+        return __half2float(*reinterpret_cast<const __half *>(block)) * (acc[0] + (1.0f / 256.0f) * acc[1] + (1.0f / 16.0f) * acc[2] + (1.0f / 4096.0f) * acc[3] - 8.0f * s.sumy);
+    }
+};
+static __device__ __forceinline__ float antfly_row_gemv_warp_sum(float v) {
+    for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_xor_sync(0xffffffffu, v, offset);
+    return v;
+}
+template<typename D, unsigned int Rows> static __device__ __forceinline__ void antfly_quant_row_gemv(const float *x, const unsigned char *w, float *y, unsigned int row_blocks, unsigned int out_dim, unsigned int group, unsigned int lane) {
+    const unsigned int first = group * Rows; const unsigned int piece = lane % D::pieces; const unsigned int row_bytes = row_blocks * D::block_bytes;
+    float acc[Rows];
+    for (unsigned int r = 0u; r < Rows; ++r) acc[r] = 0.0f;
+    for (unsigned int b = lane / D::pieces; b < row_blocks; b += 32u / D::pieces) {
+        const typename D::staged s = D::stage(x + b * D::block_values, piece);
+        for (unsigned int r = 0u; r < Rows; ++r) {
+            const unsigned int row = min(first + r, out_dim - 1u);
+            acc[r] += D::dot(s, w + row * row_bytes + b * D::block_bytes, piece);
+        }
+    }
+    for (unsigned int r = 0u; r < Rows; ++r) {
+        const float total = antfly_row_gemv_warp_sum(acc[r]);
+        if (lane == 0u && first + r < out_dim) y[first + r] = total;
+    }
+}
+template<typename D, unsigned int Rows> static __device__ __forceinline__ void antfly_quant_row_gemv_pair(const float *x, const unsigned char *wa, const unsigned char *wb, float *ya, float *yb, unsigned int row_blocks, unsigned int out_dim, unsigned int group, unsigned int lane) {
+    const unsigned int first = group * Rows; const unsigned int piece = lane % D::pieces; const unsigned int row_bytes = row_blocks * D::block_bytes;
+    float acc_a[Rows]; float acc_b[Rows];
+    for (unsigned int r = 0u; r < Rows; ++r) { acc_a[r] = 0.0f; acc_b[r] = 0.0f; }
+    for (unsigned int b = lane / D::pieces; b < row_blocks; b += 32u / D::pieces) {
+        const typename D::staged s = D::stage(x + b * D::block_values, piece);
+        for (unsigned int r = 0u; r < Rows; ++r) {
+            const unsigned int offset = min(first + r, out_dim - 1u) * row_bytes + b * D::block_bytes;
+            acc_a[r] += D::dot(s, wa + offset, piece);
+            acc_b[r] += D::dot(s, wb + offset, piece);
+        }
+    }
+    for (unsigned int r = 0u; r < Rows; ++r) {
+        const float total_a = antfly_row_gemv_warp_sum(acc_a[r]); const float total_b = antfly_row_gemv_warp_sum(acc_b[r]);
+        if (lane == 0u && first + r < out_dim) { ya[first + r] = total_a; yb[first + r] = total_b; }
+    }
+}
+
+// Route `route` of a routed projection: expert `ids[route]`'s rows from
+// `row_offset` of its `source_out_dim`, against input row
+// `route / routes_per_input` (`route` when zero; row 0 with SharedInput),
+// into output row `route`. Each output is the plain schedule's
+// arithmetic on that expert's 2D slice. A route id past `expert_count`
+// writes zeros.
+template<typename D, unsigned int Rows, bool SharedInput> static __device__ __forceinline__ void antfly_quant_row_gemv_routed(const float *x, const unsigned char *w, float *y, const unsigned int *ids, unsigned int row_blocks, unsigned int out_dim, unsigned int source_out_dim, unsigned int row_offset, unsigned int expert_count, unsigned int routes_per_input, unsigned int group, unsigned int route, unsigned int lane) {
+    const unsigned int expert = ids[route]; float *yr = y + (unsigned long long)route * out_dim;
+    if (expert >= expert_count) {
+        if (lane == 0u) for (unsigned int r = 0u; r < Rows; ++r) if (group * Rows + r < out_dim) yr[group * Rows + r] = 0.0f;
+        return;
+    }
+    const unsigned long long first_row = (unsigned long long)expert * source_out_dim + row_offset;
+    const unsigned int input_row = SharedInput ? 0u : (routes_per_input != 0u ? route / routes_per_input : route);
+    antfly_quant_row_gemv<D, Rows>(x + (unsigned long long)input_row * row_blocks * D::block_values, w + first_row * row_blocks * D::block_bytes, yr, row_blocks, out_dim, group, lane);
+}
+extern "C" __global__ void antfly_q4_0_routed_row_gemv_rows2(const float *input, const unsigned char *weight, float *output, const unsigned int *expert_ids, unsigned int row_blocks, unsigned int out_dim, unsigned int source_out_dim, unsigned int row_offset, unsigned int expert_count, unsigned int routes_per_input) {
+    antfly_quant_row_gemv_routed<antfly_row_q4_0, 2u, false>(input, weight, output, expert_ids, row_blocks, out_dim, source_out_dim, row_offset, expert_count, routes_per_input, blockIdx.x, blockIdx.y, threadIdx.x);
+}
+extern "C" __global__ void antfly_q4_k_routed_row_gemv_rows2(const float *input, const unsigned char *weight, float *output, const unsigned int *expert_ids, unsigned int row_blocks, unsigned int out_dim, unsigned int source_out_dim, unsigned int row_offset, unsigned int expert_count, unsigned int routes_per_input) {
+    antfly_quant_row_gemv_routed<antfly_row_q4_k, 2u, false>(input, weight, output, expert_ids, row_blocks, out_dim, source_out_dim, row_offset, expert_count, routes_per_input, blockIdx.x, blockIdx.y, threadIdx.x);
+}
+extern "C" __global__ void antfly_q6_k_routed_row_gemv_rows2(const float *input, const unsigned char *weight, float *output, const unsigned int *expert_ids, unsigned int row_blocks, unsigned int out_dim, unsigned int source_out_dim, unsigned int row_offset, unsigned int expert_count, unsigned int routes_per_input) {
+    antfly_quant_row_gemv_routed<antfly_row_q6_k, 2u, false>(input, weight, output, expert_ids, row_blocks, out_dim, source_out_dim, row_offset, expert_count, routes_per_input, blockIdx.x, blockIdx.y, threadIdx.x);
+}
+// tile-codegen:end quant_cuda.row_gemv family
 
 // tile-codegen:begin quant_cuda.cols4_tree.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_linear_q8_0_pair_nobias_f32_tile4(ANTFLY_CUDA_QUANT_PAIR_PARAMS) {
@@ -12611,7 +12755,10 @@ __device__ __forceinline__ float antfly_a4b_exp_approx_f32(float x_in) {
 }
 
 // tile-codegen:begin selection.direct.9 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_gemma4_a4b_topk_rows_f32(
+// Top `top_k` experts of each logits row (up to 1024 experts, ties to the
+// lower id), weighted by the softmax over the selected logits and folded
+// with the optional per-expert scale.
+extern "C" __global__ void antfly_moe_topk_rows_f32(
     unsigned int* route_ids,
     float* route_weights,
     const float* logits,
@@ -12623,24 +12770,29 @@ extern "C" __global__ void antfly_gemma4_a4b_topk_rows_f32(
 ) {
     const unsigned int row = blockIdx.x;
     const unsigned int tid = threadIdx.x;
-    if (row >= rows || num_experts == 0u || num_experts > 128u ||
+    if (row >= rows || num_experts == 0u || num_experts > 1024u ||
         top_k == 0u || top_k > 8u || top_k > num_experts || blockDim.x != 128u) return;
     __shared__ float values[128];
     __shared__ unsigned int ids[128];
     __shared__ unsigned int selected_ids[8];
     __shared__ float selected_logits[8];
-    const bool valid = tid < num_experts;
-    values[tid] = valid ? __fmul_rn(logits[(size_t)row * num_experts + tid], logit_scale) : -3.402823466e+38f;
-    ids[tid] = valid ? tid : 0xffffffffu;
-    __syncthreads();
 
     for (unsigned int slot = 0u; slot < top_k; ++slot) {
-        bool already_selected = false;
-        for (unsigned int prior = 0u; prior < slot; ++prior) already_selected |= selected_ids[prior] == tid;
-        float candidate = valid && !already_selected ?
-            __fmul_rn(logits[(size_t)row * num_experts + tid], logit_scale) : -3.402823466e+38f;
+        // Each thread's best unselected expert among tid, tid + 128, ...
+        float candidate = -3.402823466e+38f;
+        unsigned int candidate_id = 0xffffffffu;
+        for (unsigned int expert = tid; expert < num_experts; expert += 128u) {
+            bool already_selected = false;
+            for (unsigned int prior = 0u; prior < slot; ++prior) already_selected |= selected_ids[prior] == expert;
+            if (already_selected) continue;
+            const float value = __fmul_rn(logits[(size_t)row * num_experts + expert], logit_scale);
+            if (antfly_a4b_route_better(value, expert, candidate, candidate_id)) {
+                candidate = value;
+                candidate_id = expert;
+            }
+        }
         values[tid] = candidate;
-        ids[tid] = valid && !already_selected ? tid : 0xffffffffu;
+        ids[tid] = candidate_id;
         __syncthreads();
         for (unsigned int stride = 64u; stride != 0u; stride >>= 1u) {
             if (tid < stride && antfly_a4b_route_better(values[tid + stride], ids[tid + stride], values[tid], ids[tid])) {
@@ -13086,7 +13238,7 @@ extern "C" __global__ void antfly_routed_down_q4_0_planes8_q8_1_mma16x16_f32(ANT
 // tile-codegen:end expert.projection.direct.10 family
 
 // tile-codegen:begin expert.projection.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_gemma4_a4b_combine_rows_f32(
+extern "C" __global__ void antfly_moe_combine_rows_f32(
     float* dst,
     const float* expert_output,
     const float* route_weights,

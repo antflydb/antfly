@@ -1882,7 +1882,7 @@ fn launchA4bTopK(self: *CudaCompute, ids: buffer_mod.DeviceBuffer, weights: buff
     const router_logits = tensorFromCt(router_logits_ct);
     try ensureF32(router_logits);
     try ensureCount(router_logits, try checkedMul(total, num_experts));
-    try self.kernels.launchGemma4A4BTopKRowsF32(&self.ctx, ids, weights, router_logits.buffer, try expertScaleBuffer(expert_scale_ct, num_experts), total, num_experts, top_k, logit_scale);
+    try self.kernels.launchMoeTopKRowsF32(&self.ctx, ids, weights, router_logits.buffer, try expertScaleBuffer(expert_scale_ct, num_experts), total, num_experts, top_k, logit_scale);
 }
 
 pub fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) anyerror!?CT {
@@ -1893,8 +1893,8 @@ pub fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest)
     return try a4bRoutedExperts(self, runtime, shape, request.input, runtime.scratch.ids, runtime.scratch.weights);
 }
 
-/// Device-only route selection for plans: the routes as their own tensors.
-pub fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
+/// Device route selection under the qualified A4B schedule, or null.
+pub fn a4bScheduleSelectRoutes(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const runtime = self.gemma4.a4b_runtime orelse return null;
     const config = runtime.config;
@@ -1914,8 +1914,8 @@ pub fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRou
     return .{ .ids = ids_ct, .weights = try createTensor(self, weights, weights_shape, routes) };
 }
 
-/// The routed experts reading routes from `moeSelectRoutesTensor`.
-pub fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
+/// The routed experts under the qualified A4B schedule, or null.
+pub fn a4bScheduleRoutedExperts(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const shape: A4bRequestShape = .{ .layer_index = request.layer_index, .total = request.total, .hidden_size = request.hidden_size, .inter_size = request.inter_size, .num_experts = request.num_experts, .top_k = request.top_k, .activation = request.activation };
     const runtime = (a4bRuntimeFor(self, shape) catch return null) orelse return null;
@@ -2013,7 +2013,7 @@ fn a4bRoutedExperts(self: *CudaCompute, runtime: *CudaA4bRuntime, request: A4bRe
         );
     }
 
-    try self.kernels.launchGemma4A4BCombineRowsF32(
+    try self.kernels.launchMoeCombineRowsF32(
         &self.ctx,
         output_buffer,
         runtime.scratch.dense,

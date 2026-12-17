@@ -14858,14 +14858,13 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
     ));
 }
 
-test "A4B local HD256 flash prefill has exact geometry admission and rollback" {
+test "A4B local HD256 flash prefill has exact geometry admission and a rollback switch" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "num_heads == 16u && num_kv_heads == 8u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "head_dim == 256u && sliding_window == 1024u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_A4B_FLASH_PREFILL_HD256"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_A4B_FLASH_PREFILL_HD256"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "metal_a4b_flash_prefill_hd256: enabled=1 heads=16 kv_heads=8 window=1024"));
 }
@@ -22551,6 +22550,7 @@ pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_device_id_slot(
     format: u32,
     slot: usize,
     shared_input: c_int,
+    routes_per_input: usize,
     input_handle: ?*anyopaque,
     input_offset: usize,
     ids_handle: ?*anyopaque,
@@ -22561,6 +22561,23 @@ pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_device_id_slot(
     source_out_dim: usize,
     row_offset: usize,
     expert_count: usize,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
+pub extern fn antfly_metal_decode_runtime_moe_route_reduce_device(
+    runtime: ?*RawMetalDecodeRuntime,
+    updates_handle: ?*anyopaque,
+    updates_offset: usize,
+    ids_handle: ?*anyopaque,
+    ids_offset: usize,
+    weights_handle: ?*anyopaque,
+    weights_offset: usize,
+    scale_handle: ?*anyopaque,
+    scale_offset: usize,
+    expert_count: usize,
+    rows: usize,
+    top_k: usize,
+    dim: usize,
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
@@ -27486,23 +27503,38 @@ pub fn decoderRuntimeApplyPackedMoeLinearPair(
     return finishDeviceOutputPair(&first, &second, rc);
 }
 
-/// Each of `ids.len` rows of `input` (or input row 0 for all, with
-/// `shared_input`) through expert `ids[r]` of a packed Q4_K/Q6_K slot, the
-/// ids read on the device.
+/// How routes map to input rows in a routed projection.
+pub const RouteInput = union(enum) {
+    /// Route r reads input row r.
+    per_route,
+    /// Every route reads input row 0.
+    shared,
+    /// Route r reads input row r / n (n routes per token).
+    grouped: usize,
+};
+
+/// Each of `rows` routes through expert `ids[r]` of a packed Q4_0/Q4_K/Q6_K
+/// slot, against the input row `route_input` names, the ids read on the
+/// device.
 pub fn decoderRuntimeApplyPackedMoeLinearDeviceIds(
     self: anytype,
     descriptor: PackedMoeLinearDescriptor,
     input: MetalTensor,
     ids: MetalTensor,
     rows: usize,
-    shared_input: bool,
+    route_input: RouteInput,
     in_dim: usize,
     out_dim: usize,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice() or !ids.isDevice()) return null;
-    if (descriptor.format != .q4_k and descriptor.format != .q6_k) return null;
-    if (input.elemCount() != (if (shared_input) 1 else rows) * in_dim or ids.elemCount() != rows) return null;
+    if (descriptor.format != .q4_0 and descriptor.format != .q4_k and descriptor.format != .q6_k) return null;
+    const input_rows: usize = switch (route_input) {
+        .per_route => rows,
+        .shared => 1,
+        .grouped => |n| if (n == 0 or rows % n != 0) return null else rows / n,
+    };
+    if (input.elemCount() != input_rows * in_dim or ids.elemCount() != rows) return null;
     const shape = [_]i32{ @intCast(rows), @intCast(out_dim) };
     var output = try MetalTensor.deviceAllocate(runtime, rows * out_dim * @sizeOf(f32), .private, &shape);
     errdefer output.deinit();
@@ -27510,7 +27542,11 @@ pub fn decoderRuntimeApplyPackedMoeLinearDeviceIds(
         runtime,
         @backingInt(descriptor.format),
         descriptor.slot,
-        @intFromBool(shared_input),
+        @intFromBool(route_input == .shared),
+        switch (route_input) {
+            .grouped => |n| n,
+            else => 0,
+        },
         input.deviceHandle(),
         input.deviceByteOffset(),
         ids.deviceHandle(),
@@ -27556,6 +27592,47 @@ pub fn decoderRuntimeMoeRouteSumDeviceWeights(
         weights.deviceByteOffset(),
         1,
         routes,
+        dim,
+        output.deviceHandle(),
+        output.deviceByteOffset(),
+    );
+    return finishDeviceOutput(&output, rc);
+}
+
+/// Each of `rows` tokens' `top_k` route outputs times its route weight (and
+/// `expert_scale[id]` when given), summed into one row per token.
+pub fn decoderRuntimeMoeRouteReduceDevice(
+    self: anytype,
+    updates: MetalTensor,
+    ids: MetalTensor,
+    weights: MetalTensor,
+    expert_scale: ?MetalTensor,
+    expert_count: usize,
+    rows: usize,
+    top_k: usize,
+    dim: usize,
+) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !updates.isDevice() or !ids.isDevice() or !weights.isDevice()) return null;
+    const routes = rows * top_k;
+    if (routes == 0 or updates.elemCount() != routes * dim or ids.elemCount() != routes or weights.elemCount() != routes) return null;
+    if (expert_scale) |scale| if (!scale.isDevice() or scale.elemCount() != expert_count) return null;
+    const shape = [_]i32{ @intCast(rows), @intCast(dim) };
+    var output = try MetalTensor.deviceAllocate(runtime, rows * dim * @sizeOf(f32), .private, &shape);
+    errdefer output.deinit();
+    const rc = antfly_metal_decode_runtime_moe_route_reduce_device(
+        runtime,
+        updates.deviceHandle(),
+        updates.deviceByteOffset(),
+        ids.deviceHandle(),
+        ids.deviceByteOffset(),
+        weights.deviceHandle(),
+        weights.deviceByteOffset(),
+        if (expert_scale) |scale| scale.deviceHandle() else null,
+        if (expert_scale) |scale| scale.deviceByteOffset() else 0,
+        expert_count,
+        rows,
+        top_k,
         dim,
         output.deviceHandle(),
         output.deviceByteOffset(),
