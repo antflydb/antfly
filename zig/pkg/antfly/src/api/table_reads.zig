@@ -5544,7 +5544,7 @@ pub const ProvisionedTableReadSource = struct {
         try rejectUnsupportedGraphQueryMode(group_ids.len, req);
         const start_ns = self.monotonicNs();
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
-        if (prepared.full_ranked_span and req.native_query_cut == null and (queryNeedsDistributedTextStats(req) or primaryReduction(req) or try temporalReduction(alloc, req)))
+        if (prepared.full_ranked_span and req.native_query_cut == null and (queryNeedsDistributedTextStats(req) or statement_fusion.vectorOnly(req) or primaryReduction(req) or try temporalReduction(alloc, req)))
             try routing_session.requireFullRoute(table_name, &prepared, routed.catalog.budget(queryRoutingDeadline(routed.catalog, req)));
         if (group_ids.len > 1 and prepared.full_ranked_span) {
             prepared.ranked_frontier = publishedRankedFrontier(&routing_session, prepared.table_id, req, consistency);
@@ -8237,7 +8237,7 @@ pub const HostedProvisionedTableReadSource = struct {
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
         // Coordinator-owned transforms always use raw retrieval below. Do not
         // resolve the same carrier once here and again for that retrieval.
-        if (!isDocumentLookupBatch(req) and req.native_query_cut == null and (queryNeedsDistributedTextStats(req) or primaryReduction(req) or try temporalReduction(alloc, req)))
+        if (!isDocumentLookupBatch(req) and req.native_query_cut == null and (queryNeedsDistributedTextStats(req) or statement_fusion.vectorOnly(req) or primaryReduction(req) or try temporalReduction(alloc, req)))
             try routing_session.requireFullRoute(table_name, &route_snapshot, self.catalog.budget(queryRoutingDeadline(self.catalog, req)));
         if (try ProvisionedTableReadSource.executeOwnerRankedQuery(self, alloc, table_name, &route_snapshot, routing_session.tableRanges(route_snapshot.table_id), publishedRankedFrontier(&routing_session, route_snapshot.table_id, req, consistency), req, consistency, start_ns, delivery)) |page| return page;
         if (delivery == null and group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(req)) {
@@ -10142,7 +10142,7 @@ fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest
 
 pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
     const temporal = try temporalReduction(alloc, req);
-    if ((!queryNeedsDistributedTextStats(req) and !primaryReduction(req) and !temporal) or req.native_query_cut != null or req.minimum_revision != null or
+    if ((!queryNeedsDistributedTextStats(req) and !statement_fusion.vectorOnly(req) and !primaryReduction(req) and !temporal) or req.native_query_cut != null or req.minimum_revision != null or
         req.identity_read_generation != null or (req.read_mode != null and req.read_mode != .published) or
         req.document_authority_mode != .none or ((req.count_only or req.limit == 0) and req.aggregations_json.len == 0) or
         req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0 or
@@ -10283,7 +10283,7 @@ const RoutedRankedPin = struct {
             .local => |read| try read.search(a, lists),
             .remote => |*read| try read.search(a, lists),
         };
-        const page = if (lists.len == 0 and self.request.limit == 0 and self.request.aggregations_json.len != 0)
+        const page = if (lists.len == 0 and self.request.dense_queries.len == 0 and self.request.limit == 0 and self.request.aggregations_json.len != 0)
             @import("antfly_local_sources").api_aggregation_plan.statementScanPage(self.request)
         else
             self.request;
@@ -10512,7 +10512,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     const Stats = []const distributed_stats_mod.TextFieldStats;
     const fields = try alloc.alloc(Stats, group_ids.len);
     defer alloc.free(fields);
-    const terms = try alloc.alloc(Stats, if (temporal or primaryReduction(req)) 0 else @max(1, req.full_text_queries.len));
+    const terms = try alloc.alloc(Stats, if (temporal or primaryReduction(req) or statement_fusion.vectorOnly(req)) 0 else @max(1, req.full_text_queries.len));
     defer alloc.free(terms);
     var initialized: usize = 0;
     defer for (terms[0..initialized]) |item| distributed_stats_mod.deinitTextFieldStats(alloc, item);

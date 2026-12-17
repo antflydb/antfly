@@ -6261,10 +6261,10 @@ pub const HBCIndex = struct {
         return runtimeNamespace(namespace);
     }
 
-    /// A reference to the native Lite posting tree at replay publication.
+    /// A reference to the posting namespace at replay publication.
     /// An isolated read runtime owns its caches and borrows the live backend
     /// lifetime. Its only store entry point forks this immutable transaction.
-    pub const LiteRead = struct {
+    pub const NamespaceRead = struct {
         const Backend = lsm_backend.Backend;
         const Root = @typeInfo(@typeInfo(@TypeOf(Backend.beginRead)).@"fn".return_type.?).error_union.payload;
         refs: std.atomic.Value(usize) = .init(1),
@@ -6314,9 +6314,13 @@ pub const HBCIndex = struct {
         }
     };
 
-    pub fn captureLiteRead(self: *HBCIndex, revision: u64) !?*LiteRead {
-        if (self.env_owner != .lsm or self.leann != null or self.experimentalPostingWalAuthoritative()) return null;
-        const result = try self.alloc.create(LiteRead);
+    pub fn supportsNamespaceRead(self: *const HBCIndex) bool {
+        return self.env_owner == .lsm and self.leann == null and !self.experimentalPostingWalAuthoritative();
+    }
+
+    pub fn captureNamespaceRead(self: *HBCIndex, revision: u64) !?*NamespaceRead {
+        if (!self.supportsNamespaceRead()) return null;
+        const result = try self.alloc.create(NamespaceRead);
         errdefer self.alloc.destroy(result);
         result.* = .{ .owner = self, .revision = revision, .root = try self.env_owner.lsm.backend.beginRead() };
         return result;

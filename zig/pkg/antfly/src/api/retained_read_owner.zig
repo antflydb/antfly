@@ -203,7 +203,7 @@ pub const Owner = struct {
         var page = try read.search(a, lists);
         defer page.deinit();
         const req = value.query.req;
-        const wire = if (lists.len == 0 and req.limit == 0 and req.aggregations_json.len != 0)
+        const wire = if (lists.len == 0 and req.dense_queries.len == 0 and req.limit == 0 and req.aggregations_json.len != 0)
             @import("antfly_local_sources").api_aggregation_plan.statementScanPage(req)
         else
             req;

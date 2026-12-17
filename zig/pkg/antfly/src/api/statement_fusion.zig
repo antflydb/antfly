@@ -26,6 +26,15 @@ const control = local.storage_db_query_control_contract;
 const check = local.api_local_query_contract.checkQueryDeadline;
 const Allocator = std.mem.Allocator;
 
+pub fn vectorOnly(req: types.SearchRequest) bool {
+    return req.dense_queries.len != 0 and !control.hasStatementText(req) and control.isDefaultMatchAll(req.query) and
+        req.sparse_queries.len == 0 and req.sparse == null and req.highlight == null and req.field_projection_json.len == 0;
+}
+
+fn textCount(req: types.SearchRequest) usize {
+    return if (vectorOnly(req)) 0 else @max(req.full_text_queries.len, 1);
+}
+
 pub fn enabled(req: types.SearchRequest) bool {
     return (if (req.aggregations_json.len != 0) req.dense_queries.len != 0 else !req.count_only and req.limit != 0) and
         !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and
@@ -37,7 +46,7 @@ pub const vectorWindow = control.composedVectorComponentWindow;
 pub fn maximumRows(req: types.SearchRequest) usize {
     if (req.aggregations_json.len != 0) return local.api_aggregation_plan.aggregationFullResultBudget();
     const paging = control.componentPaging(req);
-    var total = @as(usize, control.pagingCandidateWindow(paging)) *| @max(req.full_text_queries.len, 1);
+    var total = @as(usize, control.pagingCandidateWindow(paging)) *| textCount(req);
     for (req.dense_queries) |list| total +|= control.scoreOrderCandidateWindowK(list.query.k, paging);
     return total;
 }
@@ -60,7 +69,7 @@ const List = struct {
 pub fn merge(a: Allocator, req: types.SearchRequest, parts: []const types.SearchResult, domain: ?*std.ArrayListUnmanaged(types.SearchHit)) !types.SearchResult {
     try check(req);
     const paging = control.componentPaging(req);
-    const texts = @max(1, req.full_text_queries.len);
+    const texts = textCount(req);
     const lists = try a.alloc(List, texts + req.dense_queries.len);
     defer a.free(lists);
     for (lists[0..texts], 0..) |*list, i| list.* = .{
@@ -88,6 +97,17 @@ pub fn merge(a: Allocator, req: types.SearchRequest, parts: []const types.Search
             const slot = try members.getOrPut(a, identity.Identity.fromHit(hit.*));
             if (slot.found_existing) return error.CatalogGenerationChanged;
             slot.value_ptr.* = hit;
+            // A lone vector arm returns raw scores. Never turn them into
+            // rank fusion scores just to cross an owner boundary.
+            if (lists.len == 1 and texts == 0) {
+                const score = hit.score orelse return error.InvalidRemoteResponse;
+                if (!std.math.isFinite(score)) return error.InvalidRemoteResponse;
+                var item = hit.*;
+                item.doc_ordinal = null;
+                item.native_text_doc_id = null;
+                try lists[0].rows.append(a, item);
+                continue;
+            }
             if (hit.index_scores.len == 0 or hit.index_scores.len > lists.len) return error.InvalidRemoteResponse;
             for (hit.index_scores, 0..) |raw, i| {
                 const idx = names.get(raw.index_name) orelse return error.InvalidRemoteResponse;
@@ -133,6 +153,13 @@ pub fn merge(a: Allocator, req: types.SearchRequest, parts: []const types.Search
             .total_hits = @intCast(rows.items.len),
             .total_hits_relation = .exact,
         };
+    }
+    if (sets.len == 1 and texts == 0) {
+        var result = sets[0];
+        const begin = @min(req.offset, result.hits.len);
+        const end = @min(req.offset +| req.limit, result.hits.len);
+        result.hits = result.hits[begin..end];
+        return graph.cloneNamedSetAsResult(a, result, req.include_stored);
     }
     var ranking = req;
     ranking.include_stored = false;

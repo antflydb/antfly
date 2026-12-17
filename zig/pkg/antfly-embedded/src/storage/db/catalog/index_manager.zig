@@ -2654,34 +2654,34 @@ pub const IndexManager = struct {
     // DenseIndex can move with the catalog, so never cache its address.
     pub const DenseGeneration = union(enum) {
         postings: hbc_mod.HBCIndex.QuerySnapshot,
-        lite: *hbc_mod.HBCIndex.LiteRead,
+        namespace: *hbc_mod.HBCIndex.NamespaceRead,
 
         pub fn sourceSequence(self: *const @This()) u64 {
             return switch (self.*) {
                 .postings => |*pin| pin.sourceSequence(),
-                .lite => |pin| pin.revision,
+                .namespace => |pin| pin.revision,
             };
         }
         fn owner(self: *const @This()) *hbc_mod.HBCIndex {
             return switch (self.*) {
                 .postings => |pin| pin.index,
-                .lite => |pin| pin.owner,
+                .namespace => |pin| pin.owner,
             };
         }
         fn forkStatement(self: *const @This()) @This() {
             return switch (self.*) {
                 .postings => |*pin| .{ .postings = pin.forkStatement() },
-                .lite => |pin| .{ .lite = pin.retain() },
+                .namespace => |pin| .{ .namespace = pin.retain() },
             };
         }
         fn deinit(self: *@This()) void {
             switch (self.*) {
                 .postings => |*pin| pin.deinit(),
-                .lite => |pin| pin.release(),
+                .namespace => |pin| pin.release(),
             }
         }
         fn retainBlocks(self: *const @This(), entry: *DenseIndex, blocks: ?*SharedVectorBlockGeneration) ?*DenseSnapshotPins.Slot {
-            if (self.* == .lite) return null;
+            if (self.* == .namespace) return null;
             const pins = &entry.snapshot_pins;
             while (!pins.mu.tryLock()) std.atomic.spinLoopHint();
             defer pins.mu.unlock();
@@ -20590,7 +20590,7 @@ pub const IndexManager = struct {
         entry: *DenseIndex,
         pin_slot: ?*DenseSnapshotPins.Slot,
         ann: DenseGeneration,
-        lite_entry: ?*DenseIndex = null,
+        namespace_entry: ?*DenseIndex = null,
         source: DenseVectorLoadSession,
         previous: ?*DenseVectorLoadSession = null,
         active: bool = false,
@@ -20598,14 +20598,14 @@ pub const IndexManager = struct {
         /// Build the scoring runtime outside apply. The catalog lease
         /// protects the descriptor and loader while this statement runs.
         pub fn prepareReader(self: *@This()) !void {
-            if (self.ann != .lite or self.lite_entry != null) return;
+            if (self.ann != .namespace or self.namespace_entry != null) return;
             const manager = self.source.context.manager;
             const a = manager.alloc;
             const view = try a.create(DenseIndex);
             errdefer a.destroy(view);
             // The immutable posting root owns one read-only runtime. Never
             // wait on a builder under apply or publish partially bound loaders.
-            const root = self.ann.lite;
+            const root = self.ann.namespace;
             const index = root.runtime.load(.acquire) orelse blk: {
                 const built = try root.owner.alloc.create(hbc_mod.HBCIndex);
                 errdefer root.owner.alloc.destroy(built);
@@ -20622,7 +20622,7 @@ pub const IndexManager = struct {
             };
             const entry = self.entry;
             view.* = .{ .config = entry.config, .field_name = entry.field_name, .dims = entry.dims, .metric = entry.metric, .external = entry.external, .managed_direct_field = entry.managed_direct_field, .chunk_name = null, .embedding_name = entry.embedding_name, .index = index, .apply_mutex = entry.apply_mutex, .vector_loader_context = self.source.context };
-            self.lite_entry = view;
+            self.namespace_entry = view;
         }
 
         pub fn activate(self: *@This()) void {
@@ -20641,7 +20641,7 @@ pub const IndexManager = struct {
         pub fn deinit(self: *@This()) void {
             std.debug.assert(!self.active);
             if (self.pin_slot) |slot| self.entry.snapshot_pins.release(slot);
-            if (self.lite_entry) |view| {
+            if (self.namespace_entry) |view| {
                 const a = self.source.context.manager.alloc;
                 a.destroy(view);
             }
@@ -20685,9 +20685,9 @@ pub const IndexManager = struct {
             const manager = self.source.context.manager;
             switch (self.ann) {
                 .postings => |*pin| return pin.memberMatches(manager.alloc, id, document),
-                .lite => {
+                .namespace => {
                     try self.prepareReader();
-                    const metadata = try self.lite_entry.?.index.getMetadata(id) orelse return false;
+                    const metadata = try self.namespace_entry.?.index.getMetadata(id) orelse return false;
                     defer manager.alloc.free(metadata);
                     return std.mem.eql(u8, metadata, document);
                 },
@@ -20751,23 +20751,23 @@ pub const IndexManager = struct {
         return self.captureDenseReadSnapshotWithPrimary(entry, sequence, false);
     }
 
-    /// Pin the Lite posting tree and a primary transaction at exactly the
+    /// Pin the posting namespace and a primary transaction at exactly the
     /// same replay sequence. The caller owns a catalog lease.
-    pub fn captureLiteDense(self: *IndexManager, entry: *DenseIndex, sequence: u64) !?DenseReadSnapshot {
+    pub fn captureNamespaceDense(self: *IndexManager, entry: *DenseIndex, sequence: u64) !?DenseReadSnapshot {
         if (active_dense_vector_load_session != null or !entry.apply_mutex.tryLock()) return null;
         defer entry.apply_mutex.unlock();
         const context = entry.vector_loader_context orelse return null;
         const store = self.primary_store orelse return null;
         const checkpoint = denseProjectionCheckpointMetadataForEntry(entry) orelse return null;
         if (checkpoint.applied_sequence != sequence or checkpoint.status != .clean) return null;
-        const root = try entry.index.captureLiteRead(sequence) orelse return null;
+        const root = try entry.index.captureNamespaceRead(sequence) orelse return null;
         var owned = true;
         defer if (owned) root.release();
         var primary = try store.beginReadTxn();
         defer if (owned) primary.abort();
         if (try store.lastReplaySequenceFromTxn(&primary, 0) != sequence) return null;
         owned = false;
-        return .{ .entry = entry, .pin_slot = null, .ann = .{ .lite = root }, .source = .{
+        return .{ .entry = entry, .pin_slot = null, .ann = .{ .namespace = root }, .source = .{
             .context = context,
             .read_txn = primary,
             .read_txn_kind = .snapshot,

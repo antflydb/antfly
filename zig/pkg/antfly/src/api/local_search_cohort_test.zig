@@ -79,7 +79,8 @@ pub fn rankedAggregation(comptime Owner: type) !void {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, statsAllocationFailure, .{});
     try statsCancellation();
     try namedTextLists();
-    try hybridOwners(Owner);
+    try hybridOwners(Owner, false);
+    try hybridOwners(Owner, true);
     for ([_]ParentReduction{ .none, .labels, .sum }) |mode| {
         try groupedParents(false, mode);
         try groupedParents(true, mode);
@@ -1253,7 +1254,7 @@ fn expectUnitRow(row: db_mod.types.SearchHit, mode: ParentReduction) !void {
     }
 }
 
-fn hybridOwners(comptime Owner: type) !void {
+fn hybridOwners(comptime Owner: type, vector_store: bool) !void {
     const a = std.testing.allocator;
     const alloc = a;
     const routes = @import("table_reads.zig");
@@ -1261,9 +1262,9 @@ fn hybridOwners(comptime Owner: type) !void {
     defer left_dir.cleanup();
     var right_dir = try TestDirectory.init("ranked-hybrid-right");
     defer right_dir.cleanup();
-    var left = try db_mod.DB.open(a, left_dir.path(), .{ .ttl_cleanup = .{ .enabled = false }, .table_storage = .{ .dense_embeddings = .vector_store } });
+    var left = try db_mod.DB.open(a, left_dir.path(), .{ .ttl_cleanup = .{ .enabled = false }, .table_storage = .{ .dense_embeddings = if (vector_store) .vector_store else .primary_lsm } });
     defer left.close();
-    var right = try db_mod.DB.open(a, right_dir.path(), .{ .ttl_cleanup = .{ .enabled = false }, .table_storage = .{ .dense_embeddings = .vector_store } });
+    var right = try db_mod.DB.open(a, right_dir.path(), .{ .ttl_cleanup = .{ .enabled = false }, .table_storage = .{ .dense_embeddings = if (vector_store) .vector_store else .primary_lsm } });
     defer right.close();
     for ([_]*db_mod.DB{ &left, &right }) |db| {
         try db.setSchemaJson(a,
@@ -1271,19 +1272,37 @@ fn hybridOwners(comptime Owner: type) !void {
         );
         try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
         try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
+        try db.addIndex(.{ .name = "east", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
+    }
+    // Empty owner ranges have no visibility summary yet. They still
+    // participate in the same read proof, even when all hits are remote.
+    {
+        const empty_req = db_mod.types.SearchRequest{
+            .index_name = "text",
+            .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
+            .limit = 2,
+        };
+        var empty_reader = blk: {
+            var empty_fence = (try left.tryStatementReadFence()) orelse return error.Backpressured;
+            defer empty_fence.release();
+            break :blk try left.captureRankedStatementAtFence(a, empty_req, &empty_fence);
+        };
+        defer empty_reader.deinit();
+        const empty_stats = try empty_reader.componentStats(a, 0);
+        defer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(a, empty_stats);
     }
     // b can win a local vector slot but loses both global slots.
     // c is outside the text prefix and still contributes to the sum.
     try left.batch(.{ .writes = &.{
-        .{ .key = "a", .value = "{\"body\":\"archive\",\"n\":1,\"_embeddings\":{\"vec\":[1,0]}}" },
-        .{ .key = "b", .value = "{\"body\":\"other\",\"n\":100,\"_embeddings\":{\"vec\":[1,0.25]}}" },
-        .{ .key = "c", .value = "{\"body\":\"archive in the long tail\",\"n\":4,\"_embeddings\":{\"vec\":[1,0]}}" },
+        .{ .key = "a", .value = "{\"body\":\"archive\",\"n\":1,\"_embeddings\":{\"vec\":[1,0],\"east\":[1,0]}}" },
+        .{ .key = "b", .value = "{\"body\":\"other\",\"n\":100,\"_embeddings\":{\"vec\":[1,0.25],\"east\":[1,0.25]}}" },
+        .{ .key = "c", .value = "{\"body\":\"archive in the long tail\",\"n\":4,\"_embeddings\":{\"vec\":[1,0.1],\"east\":[1,0.1]}}" },
     }, .sync_level = .full_index });
     try right.batch(.{ .writes = &.{
-        .{ .key = "x", .value = "{\"body\":\"archive archive\",\"n\":2,\"_embeddings\":{\"vec\":[0,1]}}" },
-        .{ .key = "y", .value = "{\"body\":\"other\",\"n\":3,\"_embeddings\":{\"vec\":[0.5,1]}}" },
+        .{ .key = "x", .value = "{\"body\":\"archive archive\",\"n\":2,\"_embeddings\":{\"vec\":[0,1],\"east\":[0,1]}}" },
+        .{ .key = "y", .value = "{\"body\":\"other\",\"n\":3,\"_embeddings\":{\"vec\":[0.5,1],\"east\":[0.5,1]}}" },
     }, .sync_level = .full_index });
-    var registry = try WirePeer.registry.Registry.init(alloc, std.testing.io, 42, 5, 5, 30 * std.time.ns_per_s);
+    var registry = try WirePeer.registry.Registry.init(alloc, std.testing.io, 42, 8, 8, 30 * std.time.ns_per_s);
     defer registry.deinit();
     var peer = WirePeer{ .lifetime = &registry, .db = &right };
     var local = WirePeer{ .lifetime = &registry, .db = &left, .reject_pin = false };
@@ -1327,8 +1346,47 @@ fn hybridOwners(comptime Owner: type) !void {
     const metric_shard = try routes.rankedShardRequest(a, metrics) orelse return error.ExpectedMetricReduction;
     var metric_pins = try Owner.acquire(&coordinator, a, metric_shard, true);
     defer metric_pins.deinit();
+    {
+        // An explicit match-all is an exhaustive text component. Unlike
+        // a vector-only request it must include non-neighbors.
+        var exhaustive = reduce;
+        exhaustive.full_text = .{ .match_all = {} };
+        const all_shard = try routes.rankedShardRequest(a, exhaustive) orelse return error.ExpectedMatchAllReduction;
+        var all_pins = try Owner.acquire(&coordinator, a, all_shard, false);
+        defer all_pins.deinit();
+        var all_meta = query_api.QueryResponseMeta{};
+        defer all_meta.deinit(a);
+        var all_page = try routes.executeRankedCohort(a, &.{ 21, 34 }, exhaustive, &all_pins, &all_meta);
+        defer all_page.deinit();
+        try std.testing.expectEqual(2, all_meta.shard_reads.len);
+        try std.testing.expectEqualStrings("110", all_meta.aggregation_results[0].value_json.?);
+    }
+    var vectors = reduce;
+    vectors.full_text = null;
+    vectors.index_name = null;
+    vectors.offset = 0;
+    vectors.limit = 1;
+    vectors.dense_queries = &.{
+        .{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 1 } },
+        .{ .name = "east", .index_name = "east", .query = .{ .vector = &.{ 1, 0 }, .k = 1 } },
+    };
+    var single = vectors;
+    single.dense_queries = vectors.dense_queries[0..1];
+    const single_shard = try routes.rankedShardRequest(a, single) orelse return error.ExpectedSingleReduction;
+    var single_pins = try Owner.acquire(&coordinator, a, single_shard, false);
+    defer single_pins.deinit();
+    const vector_shard = try routes.rankedShardRequest(a, vectors) orelse return error.ExpectedVectorReduction;
+    var vector_pins = try Owner.acquire(&coordinator, a, vector_shard, false);
+    defer vector_pins.deinit();
+    var vector_count = metrics;
+    vector_count.index_name = null;
+    vector_count.full_text = null;
+    vector_count.dense_queries = vectors.dense_queries;
+    const zero_shard = try routes.rankedShardRequest(a, vector_count) orelse return error.ExpectedZeroVectorReduction;
+    var zero_pins = try Owner.acquire(&coordinator, a, zero_shard, false);
+    defer zero_pins.deinit();
     try right.batch(.{ .deletes = &.{"x"}, .sync_level = .full_index });
-    try left.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"replacement\",\"n\":9,\"_embeddings\":{\"vec\":[0,1]}}" }}, .sync_level = .full_index });
+    try left.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"replacement\",\"n\":9,\"_embeddings\":{\"vec\":[0,1],\"east\":[0,1]}}" }}, .sync_level = .full_index });
     for (0..2) |_| {
         var meta = query_api.QueryResponseMeta{};
         defer meta.deinit(a);
@@ -1361,5 +1419,34 @@ fn hybridOwners(comptime Owner: type) !void {
         try std.testing.expectEqual(0, empty.hits.len);
         try std.testing.expectEqual(3, empty.total_hits);
         try std.testing.expectEqualStrings("7", counts.aggregation_results[0].value_json.?);
+
+        var zero_meta = query_api.QueryResponseMeta{};
+        defer zero_meta.deinit(a);
+        var zero_page = try routes.executeRankedCohort(a, &.{ 21, 34 }, vector_count, &zero_pins, &zero_meta);
+        defer zero_page.deinit();
+        try std.testing.expectEqual(2, zero_meta.shard_reads.len);
+        try std.testing.expectEqual(0, zero_page.hits.len);
+        try std.testing.expectEqual(0, zero_page.total_hits);
+        try std.testing.expectEqualStrings("0", zero_meta.aggregation_results[0].value_json.?);
+
+        var single_meta = query_api.QueryResponseMeta{};
+        defer single_meta.deinit(a);
+        var single_page = try routes.executeRankedCohort(a, &.{ 21, 34 }, single, &single_pins, &single_meta);
+        defer single_page.deinit();
+        try std.testing.expectEqual(2, single_meta.shard_reads.len);
+        try std.testing.expectEqualStrings("2", single_meta.aggregation_results[0].value_json.?);
+        try std.testing.expectEqual(1, single_page.hits.len);
+        try std.testing.expectEqualStrings("x", single_page.hits[0].id);
+        try std.testing.expectEqualStrings("{\"body\":\"archive archive\"}", single_page.hits[0].stored_data.?);
+
+        var vector_meta = query_api.QueryResponseMeta{};
+        defer vector_meta.deinit(a);
+        var vector_page = try routes.executeRankedCohort(a, &.{ 21, 34 }, vectors, &vector_pins, &vector_meta);
+        defer vector_page.deinit();
+        try std.testing.expectEqual(2, vector_meta.shard_reads.len);
+        try std.testing.expectEqualStrings("3", vector_meta.aggregation_results[0].value_json.?);
+        try std.testing.expectEqual(1, vector_page.hits.len);
+        try std.testing.expectEqualStrings("a", vector_page.hits[0].id);
+        try std.testing.expectEqualStrings("{\"body\":\"archive\"}", vector_page.hits[0].stored_data.?);
     }
 }

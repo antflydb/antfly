@@ -197,9 +197,48 @@ each of the two alternating write sizes on both branches.
   repeat on the original pins. Require sum 10, zero-window sum 7 with
   three matches and no hits, and atomic rejection above the row budget.
   Both branches passed all 15 cases in `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1`.
-- [ ] Prove the same behavior over the public API using default LSM
+- [x] Verify hybrid reads on default LSM over three populated owners.
+  The public `test_hybrid_statement_versions` passed on both stripped
+  servers. Each run pairs 12 cross-shard replacements with terms queries.
+  A separate writer session avoids the shared HTTP lock. Require at least
+  one measured overlap per run. An earlier version used the same session
+  for both operations and does not count toward concurrency qualification.
+  Require a single 60-row epoch bucket, five matching projected bodies,
+  three distinct shard observations and convergence after each write.
+- [x] Verify explicit match-all with vectors and vector-only reductions
+  on local and RPC owners with LSM and dedicated vector storage.
+  Match-all must include non-neighbors. Without text, include only the
+  deduplicated global vector windows. A zero window selects no vectors.
+  Require sums 110 for explicit match-all, 3 for two global prefixes,
+  2 for a single list, and 0 for the empty window. Both vector-only
+  reads still return the original projections after deletion and update.
+  Run `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1 --summary all`
+  from zig and repeat the resulting `api-ranked-cohort-tests` executable
+  ten times with no filter. All 170 main and 150 v0.3.x cases passed
+  without skips or reported leaks. The additional tests in the unfiltered
+  binaries include harness imports. This is a functional regression loop,
+  not a retained-memory or throughput measurement.
+- [x] Compare one owner with three populated ranges for fusion, including
+  tied text scores at the window boundary, filters and highlights. Using
+  only `doc:` keys masked a different top ten on the spread fixture.
+  Complete the text boundary tie on the pinned reader before truncating
+  by public ID. A candidate ceiling fails closed on an unresolved tie.
+  The single-vector path compares raw scores against a one-shard reference.
+- [x] Prove the same behavior over the public API using default LSM
   placement, including ranges with no writes. Require exact bucket keys
   and one published read proof per owner on both the page and reduction.
+  Both stripped servers passed all five selected HTTP cases in
+  `e2e/antfly/test_aggregations.py` covering hybrid domains, versioned
+  replacements, multi-list fusion and highlights. Both passed the seven
+  local native Sources tests including restart with
+  `python3 scripts/ci/check_source_native.py --no-build`. These synthetic
+  fixtures do not establish live provider access.
+- [x] Recheck v0.3.x after namespace reader changes. All 10 public
+  aggregation tests passed. Five further runs each of the hybrid epoch
+  test and indexed and unindexed hourly replacement controls passed with
+  independent writer sessions and measured request overlap. The Lake
+  generation/restart case and all 12 hourly statement cases passed,
+  including 120,000 rows on 16 shards (515.35 seconds for the suite).
 - [ ] Qualify hosted and provisioned parity, hybrid aggregation and
   hierarchy, scoped exclusions, deferred projections and highlighting,
   and replacement during incompatible Lake recipe changes.
@@ -213,7 +252,7 @@ each of the two alternating write sizes on both branches.
   p99 tests on both branches, followed by live connector acceptance.
 
 Run `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1 --summary all`
-from `zig`. Both branches passed 12 coordinator cases and two contract
+from `zig`. Both branches passed 13 coordinator cases and two contract
 tests without skips or leaks. This is separate from server qualification.
 
 ### Storage and routing qualification, December 16

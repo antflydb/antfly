@@ -17260,6 +17260,40 @@ const ProvenTextPage = struct {
     }
 };
 
+/// Native text collectors may break score ties by local ordinal. Fusion
+/// consumes ranks, so complete the boundary tie on this same reader before
+/// selecting the public-ID prefix used by both shard and local reductions.
+pub fn searchFusionText(a: Allocator, req: types.SearchRequest, term: types.TextQuery, executor: SearchTextQueryExecutor, exhaustive: bool) !types.SearchResult {
+    if (req.order_by.len != 0 or req.offset != 0 or req.limit == 0 or req.count_only or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit)
+        return searchTextQuery(a, req, term, executor);
+    const ceiling = @max(req.limit, groupedCandidateBudget());
+    var candidate = req;
+    if (!exhaustive) candidate.limit = @min(ceiling, req.limit +| 1);
+    while (true) {
+        try checkSearchRequestDeadline(req);
+        var page = try searchTextQuery(a, candidate, term, executor);
+        errdefer page.deinit();
+        const complete = page.total_hits_relation == .exact and page.total_hits <= page.hits.len;
+        if (!exhaustive and !complete and page.hits.len >= req.limit and
+            page.hits[req.limit - 1].score == page.hits[page.hits.len - 1].score)
+        {
+            if (candidate.limit >= ceiling) return error.QueryCandidateBudgetExceeded;
+            candidate.limit = @min(ceiling, candidate.limit *| 2);
+            page.deinit();
+            continue;
+        }
+        std.mem.sort(types.SearchHit, page.hits, {}, struct {
+            fn less(_: void, lhs: types.SearchHit, rhs: types.SearchHit) bool {
+                const l = lhs.score orelse 0;
+                const r = rhs.score orelse 0;
+                return if (l == r) std.mem.lessThan(u8, lhs.id, rhs.id) else l > r;
+            }
+        }.less);
+        if (page.hits.len > req.limit) try pageCapturedWindow(&page, 0, req.limit);
+        return page;
+    }
+}
+
 pub fn searchTextQuery(
     alloc: Allocator,
     req: types.SearchRequest,

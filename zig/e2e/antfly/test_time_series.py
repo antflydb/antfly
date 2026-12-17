@@ -22,7 +22,7 @@ import time
 
 import pytest
 from conftest import finish_create_table
-from helpers import PhaseTimings
+from helpers import PhaseTimings, independent_batch, read_during_write
 
 
 def _schema():
@@ -1439,16 +1439,13 @@ def test_hourly_counts_during_sharded_replacements(stateful_api, indexed):
     hours = [f"2026-12-01T{h:02}:00:00Z" for h in range(24)]
     prefixes = ["!", "K", "y", "Ö", "愛"]
 
-    def rotate(offset):
-        api.batch_write(
-            name,
-            inserts={
-                f"{prefix}{h}": {"observed_at": hours[(h + offset) % 24]}
-                for prefix in prefixes
-                for h in range(24)
-            },
-            sync_level="full_index",
-        )
+    def rotate(offset, barrier=None):
+        docs = {
+            f"{prefix}{h}": {"observed_at": hours[(h + offset) % 24]}
+            for prefix in prefixes
+            for h in range(24)
+        }
+        return independent_batch(api, name, docs, barrier)
 
     def check():
         payload = api.query_table(
@@ -1479,9 +1476,10 @@ def test_hourly_counts_during_sharded_replacements(stateful_api, indexed):
 
     rotate(0)
     check()
+    overlaps = 0
     with ThreadPoolExecutor(max_workers=1) as writer:
         for offset in range(1, 9):
-            replacement = writer.submit(rotate, offset)
-            check()
-            replacement.result()
+            _, overlap = read_during_write(writer, rotate, offset, check)
+            overlaps += int(overlap)
+    assert overlaps > 0, "reader and writer never overlapped"
     check()
