@@ -506,15 +506,19 @@ class HybridProofPolicy(unittest.TestCase):
         direct = []
         for path in root.rglob("*.zig"):
             name = path.relative_to(root).as_posix()
-            if name in {"metadata/hybrid_proof.zig", "metadata/detached_proof.zig"}:
-                continue
-            direct.extend((name, op) for op in raw_proof_operations(path.read_text()))
+            framework = name in {
+                "metadata/hybrid_proof.zig",
+                "metadata/detached_proof.zig",
+            }
+            for op in raw_proof_operations(path.read_text()):
+                if framework and op in {"domain", "verifyPq"}:
+                    continue
+                direct.append((name, op))
         # Enrollment authenticates the verifier itself. Raft wire proofs
         # use their own negotiated transport contexts.
         self.assertEqual(
             sorted(direct),
             [
-                ("api/store_root_enrollment_http.zig", "signWithContext"),
                 ("metadata/store_root_enrollment.zig", "verifyPq"),
                 ("raft/transport/managed_checkpoint_activation.zig", "verifyPq"),
                 ("raft/transport/managed_checkpoint_proof.zig", "verifyPq"),

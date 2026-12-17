@@ -80,18 +80,18 @@ const MLDSA87 = root_signing.MLDSA87;
 pub fn encodePqEnrollmentAlloc(alloc: std.mem.Allocator, identity: enrollment.Identity, legacy: root_signing.State, pq: root_signing.PqIdentity) ![]u8 {
     if (identity.root_incarnation != pq.root_incarnation or legacy.root_incarnation != pq.root_incarnation or
         !std.mem.eql(u8, &identity.public_key, &legacy.public_key)) return error.InvalidStoreRootEnrollment;
-    var pair = try MLDSA87.KeyPair.generateDeterministic(pq.seed);
-    defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
-    const public = pair.public_key.toBytes();
-    if (!std.mem.eql(u8, &root_signing.pqKeyId(&public), &pq.key_id)) return error.InvalidStoreRootEnrollment;
     var target = identity;
     target.pq_key_id = pq.key_id;
     const digest = try target.digest();
-    const next_signature = try pair.signWithContext(&digest, null, enrollment.pq_context);
+    var public: root_signing.PqPublicKey = undefined;
+    const next_signature = pq.signWithPublic(&digest, enrollment.pq_context, &public) catch |err| switch (err) {
+        error.InvalidRootSigningIdentity => return error.InvalidStoreRootEnrollment,
+        else => return err,
+    };
     return encodeAlloc(alloc, .{
         .identity = target,
         .signature = try legacy.sign(&digest),
-        .mldsa87 = .{ .public_key = &std.fmt.bytesToHex(public, .lower), .signature = &std.fmt.bytesToHex(next_signature.toBytes(), .lower) },
+        .mldsa87 = .{ .public_key = &std.fmt.bytesToHex(public, .lower), .signature = &std.fmt.bytesToHex(next_signature, .lower) },
     });
 }
 
@@ -177,6 +177,7 @@ test "PQ enrollment verifies both signers and binds the target cluster and key" 
     const pq_seed: [32]u8 = @splat(41);
     const pq = try MLDSA87.KeyPair.generateDeterministic(pq_seed);
     const id: enrollment.Identity = .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .node_id = 3, .store_id = 4, .root_incarnation = 5, .public_key = old.public_key.toBytes() };
+    try std.testing.expectError(error.InvalidStoreRootEnrollment, encodePqEnrollmentAlloc(alloc, id, .{ .root_incarnation = 5, .seed = old_seed, .public_key = id.public_key }, .{ .root_incarnation = 5, .seed = pq_seed, .key_id = @splat(0x55) }));
     const bytes = try encodePqEnrollmentAlloc(alloc, id, .{ .root_incarnation = 5, .seed = old_seed, .public_key = id.public_key }, .{ .root_incarnation = 5, .seed = pq_seed, .key_id = root_signing.pqKeyId(&pq.public_key.toBytes()) });
     defer alloc.free(bytes);
     try std.testing.expect(bytes.len <= max_body_bytes);

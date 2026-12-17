@@ -10549,6 +10549,14 @@ families remain classical. They cover schema validation and logical
 replication capture and collection. A registry entry alone
 does not countersign a receipt.
 
+Store-root enrollment and the six relational index proof formats use
+the same [root signer](pkg/antfly-embedded/src/storage/db/root_signing_identity.zig).
+When the wire format carries the public key, the signer derives the key
+pair once, checks its fingerprint against the root identity and exports
+the public key only after signing succeeds. The API and metadata codecs
+retain their own signature contexts and encodings. A carried public key
+still requires independent verification against enrollment.
+
 Store-root enrollment and renewal probe the [registered proof
 policies](pkg/antfly/src/metadata/hybrid_proof.zig) in descending decoder
 order. A cluster capped at 338 can activate managed-file countersignatures

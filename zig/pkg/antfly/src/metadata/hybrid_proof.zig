@@ -253,12 +253,12 @@ pub fn message(comptime family: Family, legacy: Digest, key_id: Digest, evidence
 }
 
 fn sign(comptime family: Family, pq: *const keys.PqIdentity, legacy: Digest, evidence: Digest) !Encoded {
-    var pair = try keys.MLDSA87.KeyPair.generateDeterministic(pq.seed);
-    defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
     var raw: Raw = undefined;
-    raw[0..public_end].* = pair.public_key.toBytes();
-    if (!std.mem.eql(u8, &keys.pqKeyId(raw[0..public_end]), &pq.key_id)) return error.InvalidHybridProof;
-    raw[public_end..signature_end].* = (try pair.signWithContext(&message(family, legacy, pq.key_id, evidence), null, family.context())).toBytes();
+    const digest = message(family, legacy, pq.key_id, evidence);
+    raw[public_end..signature_end].* = pq.signWithPublic(&digest, family.context(), raw[0..public_end]) catch |err| switch (err) {
+        error.InvalidRootSigningIdentity => return error.InvalidHybridProof,
+        else => return err,
+    };
     raw[signature_end..].* = evidence;
     var encoded: Encoded = undefined;
     _ = b64.Encoder.encode(&encoded, &raw);
@@ -381,6 +381,9 @@ test "relational index publication hybrid proof families share framing and rejec
     const legacy: Digest = @splat(9);
     const evidence: Digest = @splat(4);
     const other: Digest = @splat(6);
+    var wrong = pq;
+    wrong.key_id[0] ^= 1;
+    try std.testing.expectError(error.InvalidHybridProof, sign(.index_owner_ack, &wrong, legacy, evidence));
     inline for (comptime std.meta.tags(Family).*) |family| {
         const encoded = try sign(family, &pq, legacy, evidence);
         const binding = try verify(family, &encoded, legacy, evidence);

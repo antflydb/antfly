@@ -72,12 +72,20 @@ pub const PqIdentity = struct {
     key_id: [32]u8,
 
     pub fn sign(self: *const @This(), message: []const u8, context: []const u8) !PqSignature {
+        return self.signWithPublic(message, context, null);
+    }
+
+    /// Some proof formats carry the verifier. Export it from the same
+    /// validated key pair only after signing succeeds.
+    pub fn signWithPublic(self: *const @This(), message: []const u8, context: []const u8, public_out: ?*PqPublicKey) !PqSignature {
         var pair = try MLDSA87.KeyPair.generateDeterministic(self.seed);
         defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
         const public = pair.public_key.toBytes();
         if (!std.crypto.timing_safe.eql([32]u8, self.key_id, pqKeyId(&public)))
             return error.InvalidRootSigningIdentity;
-        return (try pair.signWithContext(message, null, context)).toBytes();
+        const signature = (try pair.signWithContext(message, null, context)).toBytes();
+        if (public_out) |out| out.* = public;
+        return signature;
     }
 };
 
@@ -429,6 +437,10 @@ test "PQ root proof binds the enrolled verifier, message, and purpose" {
     const message = "checkpoint proof";
     const context = "antfly/test/checkpoint/v1";
     const signed = try root.sign(message, context);
+    var carried: PqPublicKey = undefined;
+    const second = try root.signWithPublic(message, context, &carried);
+    try std.testing.expectEqualSlices(u8, &public, &carried);
+    try std.testing.expectEqualSlices(u8, &signed, &second);
     try verifyPq(&public, message, context, &signed);
     try std.testing.expectError(error.SignatureVerificationFailed, verifyPq(&public, "modified checkpoint", context, &signed));
     try std.testing.expectError(error.SignatureVerificationFailed, verifyPq(&public, message, "antfly/test/retirement/v1", &signed));
@@ -436,4 +448,7 @@ test "PQ root proof binds the enrolled verifier, message, and purpose" {
     var wrong_root = root;
     wrong_root.key_id = pqKeyId(&other_public);
     try std.testing.expectError(error.InvalidRootSigningIdentity, wrong_root.sign(message, context));
+    carried = other_public;
+    try std.testing.expectError(error.InvalidRootSigningIdentity, wrong_root.signWithPublic(message, context, &carried));
+    try std.testing.expectEqualSlices(u8, &other_public, &carried);
 }
