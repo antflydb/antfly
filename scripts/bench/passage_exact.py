@@ -147,6 +147,8 @@ def audit(reference, questions, results, cutoffs=(10, 100)):
         if len(set(indices)) != len(indices):
             raise ValueError("duplicate hit")
         ranked = distances[indices]
+        if not np.isfinite(ranked).all():
+            raise ValueError("invalid reference distance")
         inversions += int(np.any(np.maximum.accumulate(ranked) - ranked > 1e-6))
         for k in cutoffs:
             scores[k].append(recall(distances, eligible, indices, k))
@@ -155,6 +157,130 @@ def audit(reference, questions, results, cutoffs=(10, 100)):
         "inverted_lists": inversions,
         "recall": {str(k): float(np.mean(v)) for k, v in scores.items()},
     }
+
+
+def frozen_queries(corpus, judgments_path):
+    questions = [
+        q
+        for q in json.loads((corpus / "queries.json").read_text())
+        if q["phase"] == "after-schema-change"
+    ]
+    if len(questions) != 408:
+        raise ValueError("expected 408 queries")
+    identity = hashlib.sha256()
+    for path in (corpus / "manifest.json", judgments_path):
+        identity.update(hashlib.sha256(path.read_bytes()).digest())
+    return questions, identity.hexdigest()
+
+
+def _requests(questions, table, post):
+    from functools import partial
+
+    from passage_serving_plan import serving_inputs
+
+    if not isinstance(table, str) or not table or not callable(post):
+        raise ValueError("invalid active table or transport")
+
+    def request(tenant, payload):
+        status, body = post(tenant, payload)
+        if status != 200:
+            return status, {}
+        (response,) = body["responses"]
+        return status, response
+
+    for q in questions:
+        vector, predicates = serving_inputs(q)
+        payload = json.dumps(
+            dict(
+                table=table,
+                limit=100,
+                fields=["page", "tenant"],
+                filter_query=predicates,
+                embeddings={"vec": vector},
+            ),
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode()
+        yield (
+            hashlib.sha256(payload).hexdigest(),
+            partial(request, q["tenant"], payload),
+        )
+
+
+def _reference(corpus, workload, reference_path):
+    questions, identity = frozen_queries(corpus, workload / "judgments.json")
+    with np.load(reference_path, allow_pickle=False) as ref:
+        if ref["identity"].item() != identity:
+            raise ValueError("different manifest or judgments")
+        if [fingerprint(q) for q in questions] != ref["query_keys"].tolist():
+            raise ValueError("different frozen questions")
+        return questions, dict(ref)
+
+
+def _score_control(ref, questions, control):
+    scores = audit(ref, questions, control)
+    if scores["inverted_lists"]:
+        raise ValueError("control ordering contradicts source distances")
+    return scores
+
+
+def capture_control(corpus, workload, reference_path, control_path, table, post):
+    """Use a separate, untimed four-bit server. Save only audited projections."""
+    questions, ref = _reference(corpus, workload, reference_path)
+    control = []
+    for q, (digest, call) in zip(
+        questions, _requests(questions, table, post), strict=True
+    ):
+        status, response = call()
+        if status != 200 or response["status"] != 200:
+            raise ValueError("failed control query")
+        hits = [
+            {
+                "_id": hit["_id"],
+                "_source": {key: hit["_source"][key] for key in ("tenant", "page")},
+            }
+            for hit in response["hits"]["hits"]
+        ]
+        control.append(
+            dict(
+                id=q["id"],
+                reference_identity=ref["identity"].item(),
+                request_sha256=digest,
+                hits=hits,
+            )
+        )
+    scores = _score_control(ref, questions, control)
+    with os.fdopen(
+        os.open(control_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w"
+    ) as stream:
+        for row in control:
+            print(json.dumps(row, separators=(",", ":")), file=stream)
+    return scores
+
+
+def bind_frozen(corpus, workload, reference_path, control_path, table, post):
+    """Freeze the replay before timing, without querying the timed server.
+
+    post(tenant, encoded_body) selects that tenant's credential and returns
+    the outer status and decoded response.
+    """
+    from passage_frozen import FrozenReads
+
+    questions, ref = _reference(corpus, workload, reference_path)
+    with control_path.open() as stream:
+        control = list(map(json.loads, stream))
+    scores = _score_control(ref, questions, control)
+    entries = []
+    for q, row, (digest, call) in zip(
+        questions, control, _requests(questions, table, post), strict=True
+    ):
+        if row["reference_identity"] != ref["identity"].item():
+            raise ValueError("control used a different reference")
+        if row["request_sha256"] != digest:
+            raise ValueError("changed serving request")
+        expected = [(h["_id"], h["_source"]["page"]) for h in row["hits"]]
+        entries.append((call, q["tenant"], expected))
+    return FrozenReads(entries), scores
 
 
 def source_rows(root):
@@ -170,29 +296,20 @@ def main():
     parser.add_argument("reference", type=Path)
     parser.add_argument("--results", type=Path)
     args = parser.parse_args()
-    questions = [
-        q
-        for q in json.loads((args.corpus / "queries.json").read_text())
-        if q["phase"] == "after-schema-change"
-    ]
-    if len(questions) != 408:
-        raise ValueError("expected 408 queries")
     judgments_path = args.workload / "judgments.json"
-    identity = hashlib.sha256()
-    for path in (args.corpus / "manifest.json", judgments_path):
-        identity.update(hashlib.sha256(path.read_bytes()).digest())
+    questions, identity = frozen_queries(args.corpus, judgments_path)
     if args.results:
         with (
             np.load(args.reference, allow_pickle=False) as ref,
             args.results.open() as stream,
         ):
-            if ref["identity"].item() != identity.hexdigest():
+            if ref["identity"].item() != identity:
                 raise ValueError("different manifest or judgments")
             print(json.dumps(audit(dict(ref), questions, map(json.loads, stream))))
         return
     judgments = json.loads(judgments_path.read_text())
     ref = build(source_rows(args.corpus), questions, judgments, 118524)
-    ref["identity"] = identity.hexdigest()
+    ref["identity"] = identity
     if ref["rows"] != 290936:
         raise ValueError("incorrect scoped row count")
     with os.fdopen(

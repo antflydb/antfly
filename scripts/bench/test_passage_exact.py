@@ -84,3 +84,115 @@ class ExactTests(unittest.TestCase):
         self.rows[0]["a"] = [0, 0]
         with self.assertRaisesRegex(ValueError, "cosine"):
             build(self.rows, self.q, self.j, 5, dimension=2)
+
+
+class FrozenBindingTests(unittest.TestCase):
+    def test_scoped_approximate_control_is_independent_of_timed_server(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock
+
+        import numpy as np
+
+        from passage_exact import bind_frozen, capture_control, frozen_queries
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ref, control = root / "reference.npz", root / "control.jsonl"
+            vector = [1.0] + [0.0] * 767
+            queries = [
+                dict(
+                    id=str(i),
+                    phase="after-schema-change",
+                    tenant="audit" if i % 2 else "public",
+                    filter={"field": "retention_years", "equals": 5},
+                    a=vector,
+                )
+                for i in range(408)
+            ]
+            (root / "queries.json").write_text(json.dumps(queries))
+            (root / "manifest.json").write_text("{}")
+            (root / "judgments.json").write_text("{}")
+            questions, identity = frozen_queries(root, root / "judgments.json")
+            rows = [
+                dict(
+                    id=f"{i}#page=1",
+                    page=f"{i}#page=1",
+                    a=[1.0, i / 100] + [0.0] * 766,
+                    views={"audit": {"retention_years": 5}},
+                )
+                for i in range(101)
+            ]
+            judgments = {
+                q["id"]: {"eligible": list(map(str, range(101)))} for q in questions
+            }
+            np.savez_compressed(
+                ref, identity=identity, **build(rows, questions, judgments, 101)
+            )
+
+            # A legitimate approximate result misses the nearest page.
+            def hits(tenant):
+                return [
+                    {
+                        "_id": hashlib.sha256(
+                            (tenant + "\0" + row["page"]).encode()
+                        ).hexdigest(),
+                        "_source": dict(tenant=tenant, page=row["page"]),
+                    }
+                    for row in rows[1:]
+                ]
+
+            ordered = {tenant: hits(tenant) for tenant in ("audit", "public")}
+
+            def serve(tenant, payload):
+                return 200, {
+                    "responses": [dict(status=200, hits=dict(hits=ordered[tenant]))]
+                }
+
+            with self.assertRaisesRegex(ValueError, "failed control"):
+                capture_control(
+                    root, root, ref, control, "active", lambda *_: (503, {})
+                )
+            self.assertFalse(control.exists())
+            baseline = capture_control(root, root, ref, control, "active", serve)
+            self.assertEqual(control.stat().st_mode & 0o077, 0)
+            post = Mock()
+            with self.assertRaisesRegex(ValueError, "changed serving"):
+                bind_frozen(root, root, ref, control, "other", post)
+            reads, scores = bind_frozen(root, root, ref, control, "active", post)
+            post.assert_not_called()
+            self.assertEqual(scores, baseline)
+            self.assertAlmostEqual(scores["recall"]["100"], 0.99)
+            self.assertAlmostEqual(scores["recall"]["10"], 0.9)
+
+            post.side_effect = serve
+            for slot, tenant in ((0, "public"), (1, "audit"), (408, "public")):
+                self.assertTrue(reads.read(slot)["match"])
+                selected, payload = post.call_args.args
+                self.assertEqual(selected, tenant)
+                body = json.loads(payload)
+                self.assertEqual(body["embeddings"]["vec"], vector)
+                self.assertNotIn("search_effort", body)
+                terms = body["filter_query"]["conjuncts"]
+                self.assertEqual(terms[0], {"term": {"tenant": tenant}})
+                if tenant == "audit":
+                    interval = terms[1]["numeric_range"]
+                    self.assertEqual(interval["min"], interval["max"])
+                    self.assertEqual(interval["min"], 5)
+                else:
+                    self.assertEqual(len(terms), 1)
+            with self.assertRaises(FileExistsError):
+                capture_control(root, root, ref, control, "active", serve)
+            ordered["audit"].reverse()
+            self.assertEqual(reads.read(1)["failure"], "ranking")
+            (root / "judgments.json").write_text('{"other": true}')
+            with self.assertRaisesRegex(ValueError, "judgments"):
+                bind_frozen(root, root, ref, control, "active", post)
+            _, identity = frozen_queries(root, root / "judgments.json")
+            with np.load(ref, allow_pickle=False) as old:
+                changed = dict(old)
+            changed["identity"] = identity
+            np.savez_compressed(ref, **changed)
+            with self.assertRaisesRegex(ValueError, "different reference"):
+                bind_frozen(root, root, ref, control, "active", post)
