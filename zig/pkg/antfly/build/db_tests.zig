@@ -910,6 +910,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_db_text_query_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = &.{
+            "nested statement histogram",
             "text late visibility",
             "text query drops hits",
             "published text query pins",

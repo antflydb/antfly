@@ -7357,6 +7357,7 @@ fn computeTermsAggregation(
                 .total_hits = @intCast(grouped_hits.len),
             }, ctx, false);
         };
+        errdefer deinitResults(alloc, nested);
         buckets[idx] = .{
             .key_json = try std.json.Stringify.valueAlloc(alloc, entry.key, .{}),
             .count = entry.count,
@@ -7895,6 +7896,7 @@ fn computeHistogramAggregation(
     }
 
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
         var parsed = std.json.parseFromSlice(std.json.Value, alloc, stored, .{}) catch continue;
         defer parsed.deinit();
@@ -7931,11 +7933,13 @@ fn computeHistogramAggregation(
     defer if (keys.len > 0) alloc.free(keys);
 
     var buckets = try alloc.alloc(SearchAggregationBucket, keys.len);
+    var filled: usize = 0;
     errdefer {
-        for (buckets[0..keys.len]) |*bucket| bucket.deinit(alloc);
+        for (buckets[0..@min(filled, buckets.len)]) |*bucket| bucket.deinit(alloc);
         alloc.free(buckets);
     }
     for (keys, 0..) |bucket_index, i| {
+        try ctx.control.check();
         const nested = blk: {
             if (child_aggs.primary.len == 0) break :blk try alloc.alloc(SearchAggregationResult, 0);
             if (grouped.get(bucket_index)) |list| {
@@ -7947,11 +7951,13 @@ fn computeHistogramAggregation(
             }
             break :blk try alloc.alloc(SearchAggregationResult, 0);
         };
+        errdefer deinitResults(alloc, nested);
         buckets[i] = .{
             .key_json = try std.fmt.allocPrint(alloc, "{d}", .{@as(f64, @floatFromInt(bucket_index)) * request.interval}),
             .count = bucket_counts.get(bucket_index) orelse 0,
             .aggregations = nested,
         };
+        filled += 1;
     }
     try applyPipelineAggregations(alloc, child_aggs.pipeline, &buckets);
     return .{
@@ -7982,6 +7988,7 @@ fn computeDateHistogramAggregation(
     }
 
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
         const value = extractTimestampFieldFromStoredJson(alloc, stored, request.field) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -8020,7 +8027,7 @@ fn computeDateHistogramAggregation(
     var buckets = try alloc.alloc(SearchAggregationBucket, keys.len);
     var filled: usize = 0;
     errdefer {
-        for (buckets[0..filled]) |*bucket| bucket.deinit(alloc);
+        for (buckets[0..@min(filled, buckets.len)]) |*bucket| bucket.deinit(alloc);
         alloc.free(buckets);
     }
     for (keys, 0..) |key, idx| {
@@ -8063,17 +8070,23 @@ fn computeRangeAggregation(
 
     if (has_numeric) {
         var buckets = try alloc.alloc(SearchAggregationBucket, request.ranges.len);
+        var filled: usize = 0;
         errdefer {
-            for (buckets) |*bucket| bucket.deinit(alloc);
+            for (buckets[0..@min(filled, buckets.len)]) |*bucket| bucket.deinit(alloc);
             alloc.free(buckets);
         }
         for (request.ranges, 0..) |range_spec, idx| {
+            try ctx.control.check();
             var count: i64 = 0;
             var matched = std.ArrayListUnmanaged(types.SearchHit).empty;
             defer matched.deinit(alloc);
             for (hits) |hit| {
+                try ctx.control.check();
                 const stored = hit.stored_data orelse continue;
-                const value = extractNumericFieldFromStoredJson(alloc, stored, request.field) catch null;
+                const value = extractNumericFieldFromStoredJson(alloc, stored, request.field) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => null,
+                };
                 if (value) |numeric| {
                     if (matchesNumericRangeValue(numeric, range_spec)) {
                         count += 1;
@@ -8086,11 +8099,13 @@ fn computeRangeAggregation(
                 .hits = matched.items,
                 .total_hits = @intCast(matched.items.len),
             }, ctx, false) else try alloc.alloc(SearchAggregationResult, 0);
+            errdefer deinitResults(alloc, nested);
             buckets[idx] = .{
                 .key_json = try std.fmt.allocPrint(alloc, "\"{s}\"", .{range_spec.name}),
                 .count = count,
                 .aggregations = nested,
             };
+            filled += 1;
         }
         try applyPipelineAggregations(alloc, child_aggs.pipeline, &buckets);
         return .{
@@ -8103,19 +8118,25 @@ fn computeRangeAggregation(
 
     if (has_date) {
         var buckets = try alloc.alloc(SearchAggregationBucket, request.date_ranges.len);
+        var filled: usize = 0;
         errdefer {
-            for (buckets) |*bucket| bucket.deinit(alloc);
+            for (buckets[0..@min(filled, buckets.len)]) |*bucket| bucket.deinit(alloc);
             alloc.free(buckets);
         }
         for (request.date_ranges, 0..) |range_spec, idx| {
+            try ctx.control.check();
             var count: i64 = 0;
             var matched = std.ArrayListUnmanaged(types.SearchHit).empty;
             defer matched.deinit(alloc);
             const start_ns = if (range_spec.start) |start| try parseRfc3339ToSignedNs(start) else null;
             const end_ns = if (range_spec.end) |end| try parseRfc3339ToSignedNs(end) else null;
             for (hits) |hit| {
+                try ctx.control.check();
                 const stored = hit.stored_data orelse continue;
-                const value = extractTimestampFieldFromStoredJson(alloc, stored, request.field) catch null;
+                const value = extractTimestampFieldFromStoredJson(alloc, stored, request.field) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => null,
+                };
                 if (value) |timestamp| {
                     if (matchesDateRangeValue(timestamp, start_ns, end_ns)) {
                         count += 1;
@@ -8128,11 +8149,13 @@ fn computeRangeAggregation(
                 .hits = matched.items,
                 .total_hits = @intCast(matched.items.len),
             }, ctx, false) else try alloc.alloc(SearchAggregationResult, 0);
+            errdefer deinitResults(alloc, nested);
             buckets[idx] = .{
                 .key_json = try std.fmt.allocPrint(alloc, "\"{s}\"", .{range_spec.name}),
                 .count = count,
                 .aggregations = nested,
             };
+            filled += 1;
         }
         try applyPipelineAggregations(alloc, child_aggs.pipeline, &buckets);
         return .{
@@ -8146,6 +8169,7 @@ fn computeRangeAggregation(
     var bands = try alloc.alloc(search_agg_mod.GeoDistanceRange, request.distance_ranges.len);
     defer alloc.free(bands);
     for (request.distance_ranges, 0..) |range_spec, idx| {
+        try ctx.control.check();
         bands[idx] = .{
             .from = if (range_spec.from) |from| try distanceToMeters(from, request.distance_unit) else null,
             .to = if (range_spec.to) |to| try distanceToMeters(to, request.distance_unit) else null,
@@ -8159,26 +8183,36 @@ fn computeRangeAggregation(
     defer agg.deinit();
 
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
-        const point = extractGeoPointFieldFromStoredJson(alloc, stored, request.field) catch null;
+        const point = extractGeoPointFieldFromStoredJson(alloc, stored, request.field) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
+        };
         if (point) |geo_point| {
             agg.collect(geo_point);
         }
     }
 
     var buckets = try alloc.alloc(SearchAggregationBucket, request.distance_ranges.len);
+    var filled: usize = 0;
     errdefer {
-        for (buckets) |*bucket| bucket.deinit(alloc);
+        for (buckets[0..@min(filled, buckets.len)]) |*bucket| bucket.deinit(alloc);
         alloc.free(buckets);
     }
     for (request.distance_ranges, 0..) |range_spec, idx| {
+        try ctx.control.check();
         var matched = std.ArrayListUnmanaged(types.SearchHit).empty;
         defer matched.deinit(alloc);
         const from_meters = if (range_spec.from) |from| try distanceToMeters(from, request.distance_unit) else null;
         const to_meters = if (range_spec.to) |to| try distanceToMeters(to, request.distance_unit) else null;
         for (hits) |hit| {
+            try ctx.control.check();
             const stored = hit.stored_data orelse continue;
-            const point = extractGeoPointFieldFromStoredJson(alloc, stored, request.field) catch null;
+            const point = extractGeoPointFieldFromStoredJson(alloc, stored, request.field) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => null,
+            };
             if (point) |geo_point| {
                 const dist = geo_mod.haversineDistance(.{ .lat = request.center_lat, .lon = request.center_lon }, geo_point);
                 if (matchesGeoDistanceValue(dist, from_meters, to_meters)) try matched.append(alloc, hit);
@@ -8189,11 +8223,13 @@ fn computeRangeAggregation(
             .hits = matched.items,
             .total_hits = @intCast(matched.items.len),
         }, ctx, false) else try alloc.alloc(SearchAggregationResult, 0);
+        errdefer deinitResults(alloc, nested);
         buckets[idx] = .{
             .key_json = try std.fmt.allocPrint(alloc, "\"{s}\"", .{range_spec.name}),
             .count = @intCast(agg.bands[idx].count),
             .aggregations = nested,
         };
+        filled += 1;
     }
     try applyPipelineAggregations(alloc, child_aggs.pipeline, &buckets);
     return .{
@@ -8227,14 +8263,19 @@ fn computeGeohashGridAggregation(
     }
 
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
-        const point = extractGeoPointFieldFromStoredJson(alloc, stored, request.field) catch null;
+        const point = extractGeoPointFieldFromStoredJson(alloc, stored, request.field) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
+        };
         if (point) |geo_point| {
             try agg.collect(geo_point);
             const hash = geo_mod.encode(geo_point, request.geohash_precision);
             const key = hash[0..request.geohash_precision];
             const gop = try grouped.getOrPut(key);
             if (!gop.found_existing) {
+                errdefer _ = grouped.remove(key);
                 gop.key_ptr.* = try alloc.dupe(u8, key);
                 gop.value_ptr.* = .empty;
             }
@@ -8247,11 +8288,13 @@ fn computeGeohashGridAggregation(
     defer alloc.free(entries);
 
     var buckets = try alloc.alloc(SearchAggregationBucket, entries.len);
+    var filled: usize = 0;
     errdefer {
-        for (buckets) |*bucket| bucket.deinit(alloc);
+        for (buckets[0..@min(filled, buckets.len)]) |*bucket| bucket.deinit(alloc);
         alloc.free(buckets);
     }
     for (entries, 0..) |entry, idx| {
+        try ctx.control.check();
         const nested = blk: {
             if (child_aggs.primary.len == 0) break :blk try alloc.alloc(SearchAggregationResult, 0);
             const grouped_hits = grouped.get(entry.geohash) orelse break :blk try alloc.alloc(SearchAggregationResult, 0);
@@ -8261,11 +8304,13 @@ fn computeGeohashGridAggregation(
                 .total_hits = @intCast(grouped_hits.items.len),
             }, ctx, false);
         };
+        errdefer deinitResults(alloc, nested);
         buckets[idx] = .{
             .key_json = try std.fmt.allocPrint(alloc, "\"{s}\"", .{entry.geohash}),
             .count = @intCast(entry.count),
             .aggregations = nested,
         };
+        filled += 1;
     }
     try applyPipelineAggregations(alloc, child_aggs.pipeline, &buckets);
     return .{
@@ -9133,6 +9178,41 @@ test "significant_terms uses the configured field analyzer for foreground and ba
     try std.testing.expectEqualStrings("New \"York", parsed_key.value.string);
     try std.testing.expectEqual(@as(i64, 1), aggregations[0].buckets[0].bg_count.?);
     try std.testing.expectEqual(@as(i64, 1), aggregations[0].buckets[1].bg_count.?);
+}
+
+test "nested statement histogram unwinds after partial child reduction" {
+    const a = std.testing.allocator;
+    var hits: [258]types.SearchHit = undefined;
+    var rows: [hits.len][64]u8 = undefined;
+    for (&hits, &rows, 0..) |*hit, *row, i| {
+        hit.* = .{ .id = @constCast("doc"), .stored_data = try std.fmt.bufPrint(row, "{{\"n\":{d},\"body\":\"term{d}\"}}", .{ @intFromBool(i != 0), i }) };
+    }
+    const request: SearchAggregationRequest = .{ .name = "numbers", .type = "histogram", .field = "n", .interval = 1, .aggregations = &.{.{ .name = "sig", .type = "significant_terms", .field = "body", .size = 10 }} };
+    var ctx: Context = .{ .distributed_text_stats = &.{.{ .field = "body", .global_doc_count = hits.len, .global_total_field_len = 0, .term_doc_freqs = &.{} }} };
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, computeHistogramAggregation(a, request, &hits, ctx));
+    const Counter = struct {
+        left: usize,
+        fn cancelled(raw: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.left == 0) return true;
+            self.left -= 1;
+            return false;
+        }
+    };
+    var canceled: usize = 0;
+    for (0..64) |stop| {
+        var counter = Counter{ .left = stop };
+        ctx.control = .{ .cancellation = .{ .ptr = &counter, .is_cancelled_fn = Counter.cancelled } };
+        var result = computeHistogramAggregation(a, request, hits[0..2], ctx) catch |err| {
+            try std.testing.expectEqual(error.Canceled, err);
+            canceled += 1;
+            continue;
+        };
+        defer result.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), result.buckets.len);
+        break;
+    }
+    try std.testing.expect(canceled >= 4 and canceled < 64);
 }
 
 test "significant_terms rejects candidate growth at the admission boundary" {
@@ -16191,6 +16271,7 @@ fn appendTermAggregationValues(
             if (count_entry.found_existing) {
                 count_entry.value_ptr.* += 1;
             } else {
+                errdefer _ = counts.remove(key);
                 count_entry.key_ptr.* = try alloc.dupe(u8, key);
                 count_entry.value_ptr.* = 1;
             }
@@ -16247,6 +16328,7 @@ fn appendCompositeTermAggregationValuesAt(
         if (count_entry.found_existing) {
             count_entry.value_ptr.* += 1;
         } else {
+            errdefer _ = counts.remove(key);
             count_entry.key_ptr.* = try alloc.dupe(u8, key);
             count_entry.value_ptr.* = 1;
         }
