@@ -136,6 +136,7 @@ def checkpoint_work(path):
         ),
         "staging": ("overlay", "topology", "scans", "directory", "sync", "total"),
         "delta scan": ("discovery", "source_begin", "rebuild"),
+        "patch costs": ("node_lookup", "quantized_lookup", "encode"),
         "completion blockers": (
             "source_capture_overlap",
             "maintenance_capture_overlap",
@@ -149,6 +150,7 @@ def checkpoint_work(path):
     work = {}
     counted = {
         "staging": ("deferred_patches",),
+        "completion blockers": ("lock_deferrals", "during_source_capture"),
         "published": (
             "bytes",
             "patches",
@@ -157,6 +159,7 @@ def checkpoint_work(path):
             "trimmed_row_bytes",
         ),
         "delta scan": ("changed_leaves", "written_rows", "retained_manifests"),
+        "patch costs": ("attempts", "hits", "hit_bytes"),
     }
     with path.open(errors="replace") as lines:
         for line in lines:
@@ -262,6 +265,36 @@ def paired_effort(raw):
     return out
 
 
+def tail_window(r, samples, writes):
+    """Use the driver's batch-aligned final 250K rows and scheduled slots."""
+    rows, batch = r["rows"], r["batch"]
+    if rows <= 250000:
+        return None
+    first = (rows - 250000) // batch
+    count = rows - first * batch
+    check(count == r["tail_rows"], "misaligned tail window")
+    rate = r["tail_rows_per_s"]
+    check(math.isfinite(rate) and rate > 0, "invalid tail rate")
+    seconds = count / rate
+    end = r["ingestion_s"]
+    start = end - seconds
+    tail = writes[first:]
+    check(
+        start >= -1e-6 and sum(tail) / 1000 <= seconds + 1e-6,
+        "inconsistent tail duration",
+    )
+    slots = [s for s in samples if start <= s["i"] * 0.5 < end]
+    return {
+        "seconds": seconds,
+        "write_batches": len(tail),
+        "writes_ms": summary(tail),
+        "arrivals": len(slots),
+        "skips": sum("skip" in s for s in slots),
+        "errors": sum("error" in s for s in slots),
+        "serving_ms": summary([s["ms"] for s in slots if "ms" in s]),
+    }
+
+
 def read(root, device):
     def load(name):
         return json.loads((root / name).read_text())
@@ -306,6 +339,7 @@ def read(root, device):
         "rows_per_s": rows / r["ingestion_s"],
         "tail_rows_per_s": r.get("tail_rows_per_s"),
         "tail_rows": r.get("tail_rows"),
+        "tail_window": tail_window(r, samples, writes),
         "rows_per_s_through_catchup": rows / (r["ingestion_s"] + r["catchup_s"]),
         "checkpoint_work": checkpoint_work(root / "server.log"),
         "checkpoint_bytes_per_row": checkpoints["written_bytes"] / rows,
@@ -416,6 +450,7 @@ def review(r, m, control):
                 "missing tail window",
             )
         track(k, m[k], control[k], True)
+    track("write_p95", m["writes_ms"]["p95"], control["writes_ms"]["p95"])
     for width in ("1", "8"):
         warm = m["warm_after"][width]
         ref = control["warm_after"][width]

@@ -25,6 +25,7 @@ from vdb_compare import (
     compare,
     paired_effort,
     source_progress,
+    tail_window,
 )
 
 
@@ -125,6 +126,32 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(work["staging.deferred_patches"]["total"], 17)
         self.assertNotIn("staging.sequence_zero.deferred_patches", work)
 
+    def test_patch_lookups_count_unpublished_work_without_inventing_cache_hits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            log.write_text(
+                "dense checkpoint patch costs sequence=3 attempts=5 hits=2 hit_bytes=81 node_lookup_ns=1000000 quantized_lookup_ns=5000000 encode_ns=1000000\n"
+                "dense checkpoint patch costs sequence=4 attempts=4 hits=0 hit_bytes=0 node_lookup_ns=3000000 quantized_lookup_ns=7000000 encode_ns=2000000\n"
+                "dense checkpoint completion blockers lock_deferrals=7 during_source_capture=1 source_capture_overlap_ns=5000000\n"
+                "dense checkpoint completion blockers lock_deferrals=2 source_capture_overlap_ns=1000000\n"
+                "dense posting checkpoint published kind=delta patches=6\n"
+            )
+            result = checkpoint_work(log)
+        work = result["work"]
+        stages = result["stages_ms"]
+        self.assertEqual(work["patch costs.attempts"]["total"], 9)
+        self.assertEqual(work["patch costs.hits"]["total"], 2)
+        self.assertEqual(work["patch costs.hit_bytes"]["total"], 81)
+        self.assertEqual(work["published.delta.patches"]["total"], 6)
+        self.assertEqual(work["completion blockers.lock_deferrals"]["total"], 9)
+        self.assertEqual(
+            work["completion blockers.during_source_capture"]["samples"], 1
+        )
+        self.assertEqual(work["completion blockers.during_source_capture"]["total"], 1)
+        self.assertEqual(stages["patch costs.node_lookup"]["total"], 4)
+        self.assertEqual(stages["patch costs.quantized_lookup"]["total"], 12)
+        self.assertEqual(stages["patch costs.encode"]["total"], 3)
+
     def test_resample_paired_questions(self):
         raw = {
             "0.50": [[5, 3, 60], [9, 7, 80]],
@@ -196,6 +223,41 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(
             compare(self.inputs)["arms"]["shipping"]["review"], ["warm_latency_8"]
         )
+
+    def test_tail_window_counts_scheduled_arrivals_and_partial_last_batch(self):
+        r = dict(
+            rows=250003,
+            batch=2,
+            tail_rows=250001,
+            ingestion_s=10,
+            tail_rows_per_s=250001 / 2,
+        )
+        samples = [
+            {"i": 20, "ms": 999},  # drain
+            {"i": 19, "error": "timeout"},
+            {"i": 15, "ms": 888},  # before tail, completes inside it
+            {"i": 16, "ms": 3},
+            {"i": 17, "skip": True},
+            {"i": 18, "ms": 7},
+        ]
+        writes = [5000] + [0.01] * 125000 + [3]
+        result = tail_window(r, samples, writes)
+        self.assertEqual(result["write_batches"], 125001)
+        self.assertEqual(result["writes_ms"]["max"], 3)
+        self.assertEqual(result["arrivals"], 4)
+        self.assertEqual(result["skips"], 1)
+        self.assertEqual(result["errors"], 1)
+        self.assertEqual(result["serving_ms"]["p95"], 7)
+        with self.assertRaisesRegex(ValueError, "misaligned"):
+            tail_window(dict(r, tail_rows=250000), samples, writes)
+        with self.assertRaisesRegex(ValueError, "duration"):
+            tail_window(dict(r, tail_rows_per_s=250001), samples, writes)
+        self.assertIsNone(tail_window(dict(rows=250000, batch=128), [], []))
+
+    def test_relative_write_regression_below_absolute_target(self):
+        self.inputs["candidate"][1]["writes_ms"]["p95"] = 315
+        arm = compare(self.inputs)["arms"]["candidate"]
+        self.assertEqual(arm["review"], ["write_p95"])
 
     def test_threshold(self):
         m = self.inputs["incremental"][1]
