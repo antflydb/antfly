@@ -4116,6 +4116,25 @@ const ExRefine = struct {
 
     fn apply(self: *ExRefine, results: *const search_results.ApproxSearchResults, index: usize, distance: *f32, bound: *f32) void {
         if (!self.all and distance.* - self.margin * bound.* > (self.leaf_cutoff orelse results.admissionCutoff())) return;
+        self.applyEligible(index, distance, bound);
+    }
+
+    fn applyContiguous(self: *ExRefine, results: *const search_results.ApproxSearchResults, distances: []f32, bounds: []f32) void {
+        // Refinement does not mutate the heap. Visit surviving lanes in
+        // physical order and keep the scalar comparison for the tail.
+        const cutoff = self.leaf_cutoff orelse results.admissionCutoff();
+        var start: usize = 0;
+        while (start + 8 <= distances.len) : (start += 8) {
+            var lanes = @import("refine_mask.zig").eligible(distances[start..][0..8].*, bounds[start..][0..8].*, self.margin, cutoff);
+            while (lanes != 0) : (lanes &= lanes - 1) {
+                const index = start + @ctz(lanes);
+                self.applyEligible(index, &distances[index], &bounds[index]);
+            }
+        }
+        for (start..distances.len) |i| self.apply(results, i, &distances[i], &bounds[i]);
+    }
+
+    fn applyEligible(self: *ExRefine, index: usize, distance: *f32, bound: *f32) void {
         if (self.est == null) {
             // On failure keep the (valid, looser) 1-bit estimate and bound.
             if (self.prepare_failed) return;
@@ -4536,6 +4555,30 @@ test "four bit streamed scoring keeps the leaf cutoff after an early heap flush"
     defer baseline.deinit();
     var refined = ExRefine{ .alloc = alloc, .query = &query, .set = &set, .all = false };
     defer refined.deinit();
+    // Include partial batches, rejected rows, exact cutoff equality and
+    // an all-rejected leaf where the estimator must stay uninitialized.
+    for (0..count + 1) |len| {
+        for ([_]f32{ -10, 0, 0.5, 1, std.math.inf(f32) }) |cutoff| {
+            var scalar = ExRefine{ .alloc = alloc, .query = &query, .set = &set, .all = false, .leaf_cutoff = cutoff };
+            defer scalar.deinit();
+            var masked = scalar;
+            defer masked.deinit();
+            var a: [count]f32 = undefined;
+            var b: [count]f32 = undefined;
+            for (0..count) |i| {
+                a[i] = @as(f32, @floatFromInt(i % 5)) * 0.5;
+                b[i] = @as(f32, @floatFromInt(i % 3)) * 0.25;
+            }
+            var d = a;
+            var e = b;
+            for (0..len) |i| scalar.apply(&control, i, &a[i], &b[i]);
+            masked.applyContiguous(&control, d[0..len], e[0..len]);
+            try std.testing.expectEqualSlices(u8, std.mem.asBytes(&a), std.mem.asBytes(&d));
+            try std.testing.expectEqualSlices(u8, std.mem.asBytes(&b), std.mem.asBytes(&e));
+            try std.testing.expectEqual(scalar.refined, masked.refined);
+            try std.testing.expectEqual(scalar.est == null, masked.est == null);
+        }
+    }
     var sink = streamedLeafSink(&streamed, &ids, &refined);
     var distances: [count]f32 = @splat(100);
     var bounds: [count]f32 = @splat(0);
@@ -4993,7 +5036,12 @@ fn scoreLeafMemberIds(
                     refine.leaf_cutoff = row_leaf_cutoff;
                     defer refine.deinit();
                     if (direct_native_scoring) {
-                        for (0..count) |i| refine.apply(results, i, &distances[i], &error_bounds[i]);
+                        const mask = if (comptime @hasDecl(NativeIndex, "nativeRefineMask")) self.nativeRefineMask() else false;
+                        if (mask and !refine.all and count >= 8) {
+                            refine.applyContiguous(results, distances, error_bounds);
+                        } else {
+                            for (0..count) |i| refine.apply(results, i, &distances[i], &error_bounds[i]);
+                        }
                     } else {
                         // Filtered members score at their original positions.
                         for (original_positions) |pos| refine.apply(results, pos, &distances[pos], &error_bounds[pos]);

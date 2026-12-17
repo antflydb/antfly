@@ -1454,6 +1454,8 @@ pub const ResourceManager = struct {
     dense_count_rerank_bounds: bool = false,
     dense_compact_rerank_sort: bool = false,
     dense_skip_stable_overflow: bool = false,
+    // Only the isolated checkpoint fixture opts in.
+    dense_refine_mask: bool = false,
     dense_fused_no_copy: bool = false,
     dense_angular_bounds: bool = false,
     dense_quantized_routing: bool = false,

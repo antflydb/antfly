@@ -69,6 +69,13 @@ ANTFLY_BENCH_WINDOWS=9
 ANTFLY_CHECKPOINT_PREFIX=4096
 ANTFLY_BENCH_RESTART_PATH=fixture
 EOF
+for option in ANTFLY_EXPERIMENT_REFINE_MASK ANTFLY_BENCH_MASK_PAIRS; do
+    case "${!option:-0}" in
+        0) ;;
+        1) echo "$option=1" >>"$out/profile.env" ;;
+        *) echo "$option must be 0 or 1" >&2; exit 2 ;;
+    esac
+done
 if [[ $fine == 1 ]]; then
     echo "Diagnostic 50 ms polling only. No qualification verdict." >&2
     echo ANTFLY_BENCH_FINE_IDLE_POLL=1 >>"$out/profile.env"

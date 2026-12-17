@@ -22651,6 +22651,10 @@ pub const HBCIndex = struct {
         return if (self.resource_manager) |manager| manager.dense_count_rerank_bounds else false;
     }
 
+    pub fn nativeRefineMask(self: *const HBCIndex) bool {
+        return if (self.resource_manager) |manager| manager.dense_refine_mask else false;
+    }
+
     pub fn nativeFusedNoCopyEnabled(self: *const HBCIndex) bool {
         return if (self.resource_manager) |manager| manager.dense_fused_no_copy else false;
     }

@@ -4096,3 +4096,54 @@ Of 321,376 source fetches recorded for the slowest defaults batch,
 612 came from the applying thread. It spent 169 ms in mutation and
 307 ms in persistence. The earlier 576 ms incremental batch did not
 recur. Its stage breakdown remains unknown.
+
+### Fragmentation and refinement at fixed search effort
+
+The lifecycle report keeps ingestion, published rows before consolidation,
+overlapping background work and drained reads separate. Each order and
+load must satisfy every steady p95 comparison, including the live and
+reopened pairs. A 5% increase fails. Use `costs[].arms` for the phase
+summaries and device counters, and `failed_steady_checks` for the exact
+nanosecond comparisons. The worker p95 pools overlapping samples.
+Other phase summaries take the median of the nine window p95s.
+
+On the local 4 CPU, 8 GiB, 300 read IOPS fixture, the 22,528-row
+synthetic run used eight fixed queries at effort 0.50. The table gives
+medians across both orders under intermittent and sustained reads with
+`ANTFLY_EXPERIMENT_REFINE_MASK=1` in `run_hbc_lifecycle.sh`. Only the
+incremental arm uses the eight-lane near-cutoff comparison. The fixture
+keeps exact vectors in memory. Device totals cover the four lifecycle
+phases and exclude reopen.
+
+| Measurement | PR defaults | Incremental with mask |
+|---|---:|---:|
+| Ingestion search p95 (ms) | 3.464 | 1.559 |
+| Before consolidation p95 (ms) | 1.548 | 1.074 |
+| During consolidation p95 (ms) | 1.807 | 1.220 |
+| After consolidation p95 (ms) | 1.438 | 1.028 |
+| Peak leaves with row debt | 0 | 228 |
+| Peak row chunks | 0 | 990 |
+| Worker time (s) | 5.12 | 1.51 |
+| Drain wall time including waits (s) | 5.80 | 6.64 |
+| Device reads | 3,290 | 269.5 |
+| Device writes | 116 | 106.5 |
+| Physical bytes per insert | 1,460 | 1,470 |
+| Device write bytes per WAL byte | 2.67 | 2.30 |
+| Apply rows/s | 6,278 | 22,996 |
+| Rows/s including drain | 2,098 | 2,480 |
+
+All eight runs across both scalar and mask matrices had the same
+ordered ID digest (prefix `0ded4f8392ea`) and 549/800 recall hits.
+Both matrices failed. Scalar incremental missed seven of 36 drained
+windows. Masked incremental missed one (1.361 vs 1.070 ms).
+In that window the candidate p95 sample used 1.343 ms of thread CPU,
+with no major faults. The worker had already finished.
+
+Set `ANTFLY_BENCH_MASK_PAIRS=1` for an additional post-gate diagnostic.
+After reopening, alternate the first scorer for each query and wave on
+one quiescent candidate reader. Discard two warmup waves and check all
+ordered IDs in 32 measured waves. The two local repeats gave scalar
+and masked p95s of 1.136 and 1.079 ms, then 1.034 and 1.037 ms.
+Both repeats missed an earlier drained window. The mask remains a
+fixture experiment. The comparisons do not establish a repeatable
+scoring gain or qualify a change to production defaults.
