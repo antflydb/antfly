@@ -1170,6 +1170,24 @@ def worker_windows(root, device, samples, *, terminal=None, write_intervals=None
         bucket = group(state)
         bucket["windows"] += 1
         bucket["guest_ns"] += right - left
+        # Count only complete windows. A missing counter is unknown, not zero.
+        for source, keys in (
+            ("io_pressure_us", ("some", "full")),
+            ("memory_stat", ("pgmajfault", "workingset_refault_file")),
+        ):
+            for key in keys:
+                old, new = (r["system"].get(source, {}).get(key) for r in (a, b))
+                if old is None or new is None:
+                    continue
+                check(
+                    type(old) is int and type(new) is int and 0 <= old <= new,
+                    "invalid worker pressure counter",
+                )
+                counter = bucket.setdefault("pressure", {}).setdefault(
+                    key, {"delta": 0, "covered_ns": 0}
+                )
+                counter["delta"] += new - old
+                counter["covered_ns"] += right - left
         delta = device_difference(a["system"], b["system"]).get(device)
         if delta is None:
             bucket["missing_io"] = True

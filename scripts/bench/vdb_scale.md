@@ -4147,3 +4147,11 @@ and masked p95s of 1.136 and 1.079 ms, then 1.034 and 1.037 ms.
 Both repeats missed an earlier drained window. The mask remains a
 fixture experiment. The comparisons do not establish a repeatable
 scoring gain or qualify a change to production defaults.
+
+For new scale trials, `worker_windows` also reports cgroup pressure
+deltas for each checkpoint state. Divide `some` or `full` microseconds
+by the corresponding `covered_ns / 1000` for the stall fraction.
+`pgmajfault` and `workingset_refault_file` are counts. Coverage includes
+only adjacent samples with both endpoints present. Older receipts can
+lack these counters. They describe the whole server cgroup and cannot
+attribute eviction to a specific file or worker.
