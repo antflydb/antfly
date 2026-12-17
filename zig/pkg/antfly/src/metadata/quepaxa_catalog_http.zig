@@ -966,7 +966,7 @@ fn AdapterFor(comptime Group: type) type {
                     else => false,
                 },
                 .query_source => switch (mutation.action) {
-                    .create, .drop => true,
+                    .create, .rename, .drop => true,
                     else => false,
                 },
                 else => false,
@@ -994,7 +994,8 @@ fn AdapterFor(comptime Group: type) type {
             relation_action: ?@import("antfly_local_sources").system_catalog_domain.Action,
         ) bool {
             if (relation_action) |action| return view == null and mutation.kind == .table and mutation.action == action;
-            if (mutation.kind == .graph or mutation.kind == .query_source) return false;
+            if (mutation.kind == .graph) return false;
+            if (mutation.kind == .query_source) return view == null and supportsOrdinaryCatalogMutation(mutation);
             if (mutation.kind == .subscription) return view == null and switch (mutation.action) {
                 .create, .alter, .drop => true,
                 else => false,

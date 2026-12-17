@@ -10102,6 +10102,38 @@ class SqlCatalogFixture:
             ),
         )
 
+    def exercise_query_source(self, voter):
+        history = []
+        for mutation in (
+            {
+                "action": "create",
+                "name": "history",
+                "source_json": json.dumps(
+                    {
+                        "union": [
+                            {"table": "catalog_quorum_loss"},
+                            {"table": "lost_catalog_reply"},
+                        ]
+                    }
+                ),
+            },
+            {"action": "rename", "name": "history", "new_name": "archive"},
+            {"action": "drop", "name": "archive"},
+        ):
+            command = self.read_sql_catalog(
+                voter,
+                {
+                    "sql_catalog_prepare": {
+                        "request": {"mutation": {"kind": "query_source", **mutation}},
+                        "nonce": list(os.urandom(16)),
+                    }
+                },
+            )
+            status, body, _ = self.submit(voter, command)
+            assert status == 200 and "success" in json.loads(body), (status, body)
+            history.append((command, json.loads(body)))
+        return history
+
     def observe(self, voter, command):
         # A restarted process can be ready before a quorum read is available.
         return self.read_sql_catalog(
@@ -10297,6 +10329,7 @@ def exercise_catalog_lost_reply(binary, root, metadata_backend):
                     and row["description"] == description
                 ), row
 
+        source_history = catalog.exercise_query_source(current)
         verify_tables(current)
         restart_catalog_majority(
             cluster,
@@ -10310,10 +10343,13 @@ def exercise_catalog_lost_reply(binary, root, metadata_backend):
         for voter in survivors:
             assert catalog.observe(voter, committed) == receipt
             assert catalog.observe(voter, pending) == retried
+            for command, result in source_history:
+                assert catalog.observe(voter, command) == result
         print(
             json.dumps(
                 {
                     "phase": "metadata_catalog_lost_reply",
+                    "query_source_receipts": len(source_history),
                     "backend": metadata_backend,
                     "stopped_writer": writer,
                     "cold_voters": survivors,
