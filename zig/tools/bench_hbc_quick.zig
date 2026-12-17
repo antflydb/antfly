@@ -25,6 +25,8 @@ const queries = 8;
 const Order = [queries][k]u64;
 
 const Source = struct {
+    threadlocal var caller_loads: u64 = 0;
+    threadlocal var tracing = false;
     items: []hbc.BatchInsertItem,
     io: std.Io,
     file: ?std.Io.File = null,
@@ -85,6 +87,7 @@ const Source = struct {
     fn load(raw: *anyopaque, a: std.mem.Allocator, id: u64, _: []const u8) ![]f32 {
         const self: *Source = @ptrCast(@alignCast(raw));
         if (id == 0 or id > self.items.len) return error.InvalidVector;
+        if (tracing) caller_loads +%= 1;
         if (self.mapping) |bytes| {
             _ = self.loads.fetchAdd(1, .monotonic);
             const rows: [*]const [dims]f32 = @ptrCast(bytes.ptr);
@@ -119,74 +122,136 @@ fn ranking(idx: *Index) !Order {
 fn stats(phase: []const u8, times: []u64) void {
     if (times.len == 0) return;
     std.mem.sort(u64, times, {}, std.sort.asc(u64));
-    std.debug.print("quick phase={s} queries={} p95_us={} max_us={}\n", .{ phase, times.len, times[(times.len * 95 - 1) / 100] / 1000, times[times.len - 1] / 1000 });
+    std.debug.print("quick phase={s} queries={} p95_us={} max_us={} p50_us={} p99_us={}\n", .{ phase, times.len, times[(times.len * 95 - 1) / 100] / 1000, times[times.len - 1] / 1000, times[(times.len - 1) / 2] / 1000, times[(times.len * 99 - 1) / 100] / 1000 });
 }
-fn steady(idx: *Index, expected: Order, phase: []const u8) !void {
-    var times: [64]u64 = undefined;
-    for (&times, 0..) |*ns, i| {
+fn steady(idx: *Index, expected: Order, phase: []const u8, times: []u64) !void {
+    for (times, 0..) |*ns, i| {
         const start = now();
         const ids = try search(idx, i % queries);
         ns.* = now() - start;
         if (!std.meta.eql(ids, expected[i % queries])) return error.ChangedOrder;
     }
-    stats(phase, &times);
+    stats(phase, times);
 }
+// A fast reader can outlive any fixed sample array during I/O stalls.
+// Reuse the steady-state scratch space and count every completed request.
+const Latency = struct {
+    bins: []u64,
+    n: usize = 0,
+    max_us: u64 = 0,
+    const fine = 200000;
+    fn init(bins: []u64) Latency {
+        std.debug.assert(bins.len > fine);
+        @memset(bins, 0);
+        return .{ .bins = bins };
+    }
+    fn add(self: *Latency, ns: u64) void {
+        const us = ns / 1000;
+        self.max_us = @max(self.max_us, us);
+        const slot = if (us < fine) us else fine + (us - fine) / 1000;
+        self.bins[@min(slot, self.bins.len - 1)] += 1;
+        self.n += 1;
+    }
+    fn percentile(self: Latency, percent: usize) u64 {
+        var rank = (self.n * percent + 99) / 100;
+        for (self.bins, 0..) |count, i| {
+            if (count >= rank) {
+                if (i < fine) return i;
+                if (i == self.bins.len - 1) return self.max_us;
+                return @min(self.max_us, fine + (i - fine) * 1000 + 999);
+            }
+            rank -= count;
+        }
+        unreachable;
+    }
+    fn report(self: Latency, phase: []const u8) void {
+        if (self.n == 0) return;
+        std.debug.print("quick phase={s} queries={} p95_us={} max_us={} p50_us={} p99_us={}\n", .{ phase, self.n, self.percentile(95), self.max_us, self.percentile(50), self.percentile(99) });
+    }
+};
 const Reader = struct {
     snapshot: Index.QuerySnapshot,
     expected: Order,
     stop: std.atomic.Value(bool) = .init(false),
     started: std.atomic.Value(bool) = .init(false),
-    times: []u64,
-    n: usize = 0,
+    latency: Latency,
     fn run(self: *Reader) anyerror!void {
         self.snapshot.activate();
         defer self.snapshot.deactivate();
         self.started.store(true, .release);
         while (!self.stop.load(.acquire)) {
-            if (self.n == self.times.len) return error.TooManySamples;
-            const i = self.n % queries;
+            const i = self.latency.n % queries;
             const start = now();
             const ids = try search(self.snapshot.index, i);
-            self.times[self.n] = now() - start;
-            self.n += 1;
+            self.latency.add(now() - start);
             if (!std.meta.eql(ids, self.expected[i])) return error.PinnedOrderChanged;
         }
     }
 };
-fn apply(idx: *Index, items: []const hbc.BatchInsertItem, through: usize) !void {
+// Capture on the writer only. Other threads (including the pinned reader)
+// contribute to the stage-wide counters, never to these deltas.
+const BatchTrace = struct {
+    wall_ns: u64 = 0,
+    mutation_ns: u64 = 0,
+    persist_ns: u64 = 0,
+    writer_loads: u64 = 0,
+    writer_faults: u64 = 0,
+    leaf_splits: u64 = 0,
+
+    fn faults() u64 {
+        if (comptime @import("builtin").os.tag != .linux) return 0;
+        return @intCast(std.posix.getrusage(std.os.linux.rusage.THREAD).majflt);
+    }
+
+    fn report(self: BatchTrace, batch: usize) void {
+        std.debug.print("quick_batch batch={} ns={} mutation_ns={} persist_ns={} writer_loads={} writer_faults={} leaf_splits={}\n", .{ batch, self.wall_ns, self.mutation_ns, self.persist_ns, self.writer_loads, self.writer_faults, self.leaf_splits });
+    }
+};
+fn apply(idx: *Index, items: []const hbc.BatchInsertItem, through: usize, trace: ?*BatchTrace) !void {
+    Source.tracing = trace != null;
+    defer Source.tracing = false;
+    const initial = if (trace != null) BatchTrace.faults() else 0;
+    const loads = Source.caller_loads;
+    const splits = if (trace != null) idx.getWriteProfile().split_leaf_calls else 0;
+    const started = if (trace != null) now() else 0;
     try idx.beginExperimentalPostingMutationCapture();
     errdefer idx.cancelExperimentalPostingMutationCapture();
     try idx.batchApplyOptions(items, &.{}, .{ .skip_vector_store = true, .assume_absent_ids = true });
+    const mutated = if (trace != null) now() else 0;
     try idx.persistExperimentalPostingSidecarAtAppliedSequence(through, .{});
+    if (trace) |t| {
+        const done = now();
+        t.* = .{ .wall_ns = done - started, .mutation_ns = mutated - started, .persist_ns = done - mutated, .writer_loads = Source.caller_loads -% loads, .writer_faults = BatchTrace.faults() - initial, .leaf_splits = idx.getWriteProfile().split_leaf_calls -| splits };
+    }
 }
 fn checkpoint(idx: *Index, full: bool, expected: ?Order, times: []u64) !void {
+    var latency = Latency.init(times);
     const t = now();
     try hbc.quickStart(idx, full);
-    var n: usize = 0;
     if (expected) |ref| {
         while (!idx.experimentalPostingCheckpointBuildCompleted()) {
-            if (n == times.len) return error.TooManySamples;
-            const i = n % queries;
+            const i = latency.n % queries;
             const start = now();
             const hits = try search(idx, i);
             const end = now();
             if (!std.meta.eql(hits, ref[i])) return error.BuildOrderChanged;
             if (idx.experimentalPostingCheckpointBuildCompleted()) break;
-            times[n] = end - start;
-            n += 1;
+            latency.add(end - start);
         }
     }
     try hbc.quickWait(idx);
     const prepared = now();
     if (!try idx.publishReadyExperimentalPostingCheckpointForRecovery()) return error.NotPublished;
     const installed = now();
-    if (expected != null) stats("consolidating", times[0..n]);
+    if (expected != null) latency.report("consolidating");
     std.debug.print("quick_checkpoint full={} build_us={} publish_us={}\n", .{ full, (prepared - t) / 1000, (installed - prepared) / 1000 });
 }
 pub fn main(init: std.process.Init) !void {
     const alloc = std.heap.smp_allocator;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 6) return error.ExpectedSourceMode;
+    if (args.len != 6 and args.len != 7) return error.ExpectedSourceMode;
+    const samples = if (args.len == 7) try std.fmt.parseInt(usize, args[6], 10) else 64;
+    if (samples < 64 or samples > 262144 or samples % queries != 0) return error.InvalidSamples;
     const cold = std.mem.eql(u8, args[5], "cold");
     const mapped = cold or std.mem.eql(u8, args[5], "mapped");
     if (!mapped and !std.mem.eql(u8, args[5], "memory")) return error.InvalidSource;
@@ -226,19 +291,25 @@ pub fn main(init: std.process.Init) !void {
         idx.setBypassExternalVectorCache(bypass);
         idx.setExperimentalPostingAuthorityTransitionPermitted(true);
         try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
-        try apply(&idx, items[0..prefix], prefix);
+        try apply(&idx, items[0..prefix], prefix, null);
         try checkpoint(&idx, true, null, times);
         const base = try ranking(&idx);
         try src.probe(&idx, base, "before");
-        try steady(&idx, base, "before");
+        try steady(&idx, base, "before", times[0..samples]);
         if (only_search) return;
+        const trace_enabled = if (@import("builtin").os.tag == .linux)
+            if (std.c.getenv("ANTFLY_BENCH_HBC_BATCH_TRACE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false
+        else
+            false;
+        const traces = try alloc.alloc(BatchTrace, if (trace_enabled) suffix / 128 else 0);
+        defer alloc.free(traces);
         try src.drop();
         const incoming = try src.sample();
         const loads = src.loads.load(.monotonic);
         const capture_start = now();
         {
             var reader: Reader = undefined;
-            if (mixed) reader = .{ .snapshot = idx.captureQuerySnapshot() orelse return error.MissingSnapshot, .expected = base, .times = times };
+            if (mixed) reader = .{ .snapshot = idx.captureQuerySnapshot() orelse return error.MissingSnapshot, .expected = base, .latency = Latency.init(times) };
             defer if (mixed) reader.snapshot.deinit();
             if (mixed and reader.snapshot.sourceSequence() != prefix) return error.InvalidBoundary;
             var task = if (mixed) try init.io.concurrent(Reader.run, .{&reader}) else null;
@@ -249,31 +320,38 @@ pub fn main(init: std.process.Init) !void {
             if (mixed) while (!reader.started.load(.acquire)) {
                 std.atomic.spinLoopHint();
             };
+            var batches: [65536 / 128]u64 = undefined;
             const started = now();
             var offset: usize = prefix;
-            while (offset < items.len) : (offset += 128) try apply(&idx, items[offset..][0..128], offset + 128);
+            while (offset < items.len) : (offset += 128) {
+                const batch_start = now();
+                try apply(&idx, items[offset..][0..128], offset + 128, if (trace_enabled) &traces[(offset - prefix) / 128] else null);
+                batches[(offset - prefix) / 128] = now() - batch_start;
+            }
             const end = now();
             if (task) |*f| {
                 reader.stop.store(true, .release);
                 const result = f.await(init.io);
                 task = null;
                 try result;
-                if (reader.n == 0) return error.NoOverlap;
-                stats("ingest", reader.times[0..reader.n]);
+                if (reader.latency.n == 0) return error.NoOverlap;
+                reader.latency.report("ingest");
             }
+            stats("write_batch", batches[0 .. suffix / 128]);
             std.debug.print("quick_ingest rows={} ns={} rows_s={}\n", .{ suffix, end - started, suffix * std.time.ns_per_s / @max(1, end - started) });
         }
         if (mapped) try src.report("capture", incoming, now() - capture_start, loads, false);
+        for (traces, 0..) |trace, i| trace.report(i);
         final = try ranking(&idx);
         try src.probe(&idx, final, "fragmented");
-        try steady(&idx, final, "fragmented");
+        try steady(&idx, final, "fragmented", times[0..samples]);
         const consolidation = try src.sample();
         const prior_loads = src.loads.load(.monotonic);
         const begin = now();
         try checkpoint(&idx, false, if (mixed) final else null, times);
         if (mapped) try src.report("checkpoint", consolidation, now() - begin, prior_loads, false);
         try src.probe(&idx, final, "published");
-        try steady(&idx, final, "published");
+        try steady(&idx, final, "published", times[0..samples]);
     }
     const restart = now();
     var idx = try Index.open(alloc, path, config);
@@ -285,6 +363,22 @@ pub fn main(init: std.process.Init) !void {
     try idx.activateExperimentalPostingReads(items.len);
     if (idx.experimentalPostingDurableAppliedSequence() != items.len) return error.WrongSequence;
     if (idx.stats().active_count != items.len) return error.LostWrites;
-    try steady(&idx, final, "reopened");
+    try steady(&idx, final, "reopened", times[0..64]);
     std.debug.print("quick_reopen_and_search_us={} ordered_hash={x}\n", .{ (now() - restart) / 1000, std.hash.Wyhash.hash(0, std.mem.asBytes(&final)) });
+}
+
+test "latency sample count can exceed storage and retain long stalls" {
+    const bins = try std.testing.allocator.alloc(u64, 262144);
+    defer std.testing.allocator.free(bins);
+    var l = Latency.init(bins);
+    for (0..300000) |_| l.add(41999);
+    for (0..20000) |_| l.add(200002000);
+    for (0..4000) |_| l.add(79000000000);
+    try std.testing.expectEqual(@as(usize, 324000), l.n);
+    try std.testing.expectEqual(@as(u64, 41), l.percentile(50));
+    try std.testing.expectEqual(@as(u64, 200999), l.percentile(95));
+    try std.testing.expectEqual(@as(u64, 79000000), l.percentile(99));
+    l = Latency.init(bins);
+    l.add(123000);
+    try std.testing.expectEqual(@as(u64, 123), l.percentile(95));
 }

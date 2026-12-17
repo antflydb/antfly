@@ -4379,3 +4379,60 @@ Check that the ordered hash is identical, then compare checkpoint
 device reads, reader preparation time, publication time, the first
 post-publication wave and reopen plus verification. Measure serving
 interference with many active shards before changing the default.
+
+### Longer steady-state and memory-pressure comparison
+
+The sixth argument to `run_hbc_quick.sh` sets the number of searches
+before insertion, after insertion and after publication. It defaults
+to 64 and must be a multiple of eight between 64 and 262,144. Reopen
+always includes the original 64 verification queries. Write-batch
+timings cover each 128-row apply and persist operation. A background
+reader checks every response while writes advance. During capture and
+checkpoint build, the histogram counts all completed samples at 1 µs
+resolution below 200 ms. Above that it reports the upper end of a 1 ms
+bucket capped at the observed maximum. Overflow beyond the last bucket
+reports the observed maximum. Fixed-size phases use sorted durations.
+
+Build the isolated ReleaseFast driver for the Docker host architecture.
+The build-only target prints the cached executable path. Use
+`x86_64-linux-musl` for x86 Linux. For example, on an ARM64 Docker host
+where the container filesystem charges reads to /dev/vda at 254:0, run
+
+```bash
+set -e
+HBC_BUILD_TARGET=aarch64-linux-musl OPTIMIZE=ReleaseFast \
+  scripts/bench/run_hbc_quick.sh HEAD > quick.build
+bin=$(sed -n 's/^binary=//p' quick.build)
+scripts/bench/run_hbc_edge_trials.sh "$bin" normal /dev/vda 254:0 8g
+scripts/bench/run_hbc_edge_trials.sh "$bin" pressure /dev/vda 254:0 160m
+python3 scripts/bench/summarize_hbc_edges.py normal pressure
+```
+
+Each series uses eight fresh, network-disabled containers. Each
+container inserts 24,576 rows into a 4,096-row prefix and measures
+2,048 warm queries per fixed phase. Only the scan-edge setting changes
+within a series. Small-segment retention stays enabled in both arms.
+The delta must exceed the 8 MiB cutoff. The runner requires the
+synthetic fixture's frozen ordered hash. The summary reports medians
+across four runs per arm. Positive changes indicate larger values.
+Compare latency and throughput independently. Check limit events and
+reclaimed pages before describing the smaller container as pressured.
+Repeated queries are correlated. Use the run as the comparison unit. Use an idle host and keep
+the original build receipt alongside each series.
+
+On Linux, set `ANTFLY_BENCH_HBC_BATCH_TRACE=1` inside the container to
+record one `quick_batch` line per 128-row write after capture ends.
+Each sample divides wall time between mutation (including capture setup)
+and posting-sidecar persistence. Loader calls and major faults count only
+the writer thread. Worker and pinned reader activity may contribute to
+wall time and whole-cgroup counters. Use paired `ingest` and `mixed`
+runs with the same insertion order. Compare `bypass mapped` against
+`bypass cold` to separate the effect of evicting the private payload.
+Keep trace runs separate from uninstrumented performance receipts.
+
+For an independent warm control use `24576 ingest bypass mapped 16384`
+as the executable arguments following the index path. That removes
+concurrent searches during the build and measures the same number of
+warm searches on each side of publication. Keep the same edge-flag
+order, CPU, memory, disk limit and small-output policy. The cold mixed
+series and warm control answer different questions.
