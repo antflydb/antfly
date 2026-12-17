@@ -6582,7 +6582,8 @@ const ExperimentalPostingCheckpointBuild = struct {
     // Pair the process ordinal with queue time in logs spanning a restart.
     attempt: u64 = 0,
     queued_ns: u64 = 0,
-    admitted_test_ns: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
+    admitted_test_ns: if (builtin.is_test) AtomicU64 else void = if (builtin.is_test) .init(0) else {},
+    admission_pause_test_ns: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
     heated_test: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     completed_ns: u64 = 0, // published by completed's release store
     build_error: ?anyerror = null,
@@ -6674,8 +6675,11 @@ const ExperimentalPostingCheckpointBuild = struct {
             return;
         };
         admitted_ns = nowNs();
-        if (builtin.is_test) self.admitted_test_ns = admitted_ns;
         admission_pause_ns = self.pacing.waited_ns;
+        if (builtin.is_test) {
+            self.admission_pause_test_ns = admission_pause_ns;
+            self.admitted_test_ns.store(admitted_ns, .release);
+        }
         cpu_start = platform.time.threadCpuNs();
         var budget = if (self.resource_manager) |manager|
             resource_manager_mod.BudgetedAllocator.initReclaiming(manager, .lsm_compaction_work, allocator(), 1)
@@ -12293,7 +12297,7 @@ pub const HBCIndex = struct {
             self.lifecycle_test.compact_hint_bytes += result.patch_stats.compact_hint_bytes;
             self.lifecycle_test.directory_hint_bytes += result.patch_stats.directory_hint_bytes;
             self.lifecycle_test.window_entries += result.patch_stats.window_entries;
-            if (self.lifecycle_test.periods) |periods| periods.record(build.admitted_test_ns, build.completed_ns);
+            if (self.lifecycle_test.periods) |periods| periods.record(build.admitted_test_ns.load(.acquire), build.completed_ns);
         }
         // The staged root is retained until build teardown. Report the
         // installed prefix independently of any rebased WAL tail. An
@@ -42826,7 +42830,9 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             // All sampled requests have finished. If the worker is still
             // running its interval covers those samples through their end.
             if (idx.experimental_posting_checkpoint_build) |build| {
-                periods.record(build.admitted_test_ns, if (build.completed.load(.acquire)) build.completed_ns else std.math.maxInt(u64));
+                const finished = build.completed.load(.acquire);
+                const admitted = build.admitted_test_ns.load(.acquire);
+                if (admitted != 0) periods.record(admitted, if (finished) build.completed_ns else std.math.maxInt(u64));
             }
             try periods.collect(samples, pooled);
             periods.* = .{};
@@ -42975,15 +42981,17 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 build.awaitCompletion();
                 if (build.build_error) |err| return err;
                 const result = build.result orelse return error.MissingCheckpoint;
-                worker_ns += build.completed_ns - build.admitted_test_ns;
+                const admitted = build.admitted_test_ns.load(.acquire);
+                if (admitted == 0) return error.WorkerNotAdmitted;
+                worker_ns += build.completed_ns - admitted;
                 // Sort only this turn's suffix for its report. The aggregate
                 // is sorted once all turns have finished.
                 var turn = fixture.ServingProbe.Summary{ .extended = overlap.remaining() };
                 for (samples[0..n]) |sample| {
-                    try overlap.recordOverlap(sample, build.admitted_test_ns, build.completed_ns);
+                    try overlap.recordOverlap(sample, admitted, build.completed_ns);
                     // Count actual overlapping requests across windows, never idle probes or per-turn percentiles.
-                    if (pooled) |all| try all.recordOverlap(sample, build.admitted_test_ns, build.completed_ns);
-                    turn.intersect(sample, build.admitted_test_ns, build.completed_ns);
+                    if (pooled) |all| try all.recordOverlap(sample, admitted, build.completed_ns);
+                    turn.intersect(sample, admitted, build.completed_ns);
                 }
                 if (build.covered_source_sequence > through or (!lifecycle and
                     (build.covered_source_sequence != through or build.flattened_wal_bytes != 0 or
@@ -42991,10 +42999,11 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 const kind = build.kind;
                 const warmed = build.heated_test;
                 // Publication retires the build. Copy only scalar diagnostics.
+                const admission_pause_ns = build.admission_pause_test_ns;
+                const paused_ns = build.pacing.waited_ns - admission_pause_ns;
                 const captured_costs = build.reader_captured_costs;
                 const resolved_costs = build.reader_resolved_costs;
                 const reader_scan_ns = build.reader_scan_ns;
-                const admitted = build.admitted_test_ns;
                 const completed = build.completed_ns;
                 const publishing = nowNs();
                 handoff_wait_ns += publishing - build.completed_ns;
@@ -43004,7 +43013,13 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 // worker. A short worker can finish before a cycle ends.
                 if (lifecycle and turns == 0) {
                     std.debug.print("checkpoint_cycle arm={s} queries={}\n", .{ arm, probe.expected.len });
-                    for (samples[0..@min(n, probe.expected.len)], 0..) |s, pos| {
+                    // Optional workers can yield before admission. Pair the
+                    // first overlapping cycle starting at query zero. Leave
+                    // all earlier overlaps in the inclusive distribution.
+                    const width = probe.expected.len;
+                    var first: usize = 0;
+                    while (first < n and samples[first].end <= admitted) first = @min(first + width, n);
+                    for (samples[first..@min(n, first + width)], 0..) |s, pos| {
                         if (@min(s.end, completed) <= @max(s.start, admitted)) continue;
                         std.debug.print("checkpoint_cycle_sample arm={s} pos={} query={} ns={} score_ns={} rerank_ns={} cpu_ns={?} major={?}\n", .{
                             arm,                                pos,                               pos, s.end - s.start, s.score, s.rerank,
@@ -43029,7 +43044,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 if (lifecycle) turn.report(arm, "worker_turn");
                 written += result.segment_len;
                 turns += 1;
-                std.debug.print("checkpoint_idle_turn kind={s} planned={} written={} warmed={} captured_costs={} resolved_costs={} reader_scan_ns={?}\n", .{ @tagName(kind), pending, result.segment_len, warmed, captured_costs, resolved_costs, reader_scan_ns });
+                std.debug.print("checkpoint_idle_turn kind={s} planned={} written={} warmed={} captured_costs={} resolved_costs={} reader_scan_ns={?} pacing_wait_ns={} admission_pause_ns={}\n", .{ @tagName(kind), pending, result.segment_len, warmed, captured_costs, resolved_costs, reader_scan_ns, paused_ns, admission_pause_ns });
             }
             const frontier = idx.postingFrontier() orelse return error.NoFrontier;
             if (frontier.durable < through or frontier.applied != through or frontier.searchable != through or frontier.consolidated != through)

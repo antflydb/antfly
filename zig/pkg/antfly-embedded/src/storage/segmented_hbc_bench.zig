@@ -175,6 +175,7 @@ const Data = struct {
     queries: []f32,
     truth: []Top,
     synthetic_query_offset: ?usize = null,
+    signal_foreground: bool = false,
 
     fn init(alloc: std.mem.Allocator, rows: usize, dims: usize, count: usize) !Data {
         if (rows < 4 * k or rows > 5_000_000 or dims < 2 or dims > 1536 or count == 0 or count > 1000) return error.BadShape;
@@ -510,6 +511,12 @@ pub const ServingProbe = struct {
         self.cursor += 1;
         const before = Work.capture();
         const start = now();
+        // Direct HBC calls bypass the DB foreground session. Exercise the
+        // real quiet period and cooperative worker pacing in both arms,
+        // including the reader holding the previous ingestion snapshot.
+        const manager = if (self.data.signal_foreground) idx.resource_manager orelse return error.MissingResourceManager else null;
+        if (manager) |m| m.beginForegroundQuery();
+        defer if (manager) |m| m.finishForegroundQuery();
         // The ingestion reader already holds its previous-prefix view.
         // All other phases can measure acquisition per request, including
         // the cost of releasing the reader before returning to the caller.
@@ -799,7 +806,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     defer state.deinit();
     const smp = platform.env.getenvBool("ANTFLY_BENCH_SMP_ALLOCATOR");
     const alloc = if (smp) std.heap.smp_allocator else state.allocator();
-    const data = if (platform.env.getenv("ANTFLY_SEGMENT_FIXTURE")) |path| try Data.load(alloc, path) else try Data.synthetic(alloc);
+    var data = if (platform.env.getenv("ANTFLY_SEGMENT_FIXTURE")) |path| try Data.load(alloc, path) else try Data.synthetic(alloc);
     defer data.deinit(alloc);
     const rows = data.rows;
     const query_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(data.queries));
@@ -835,7 +842,8 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const fused = lifecycle and !calibration and platform.env.getenvBool("ANTFLY_EXPERIMENT_FUSED_NO_COPY");
     if (reverse and calibration) return error.InvalidBenchmarkOrder;
     const pin_request = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_PIN_REQUEST");
-    if (lifecycle) std.debug.print("checkpoint_request pinned={}\n", .{pin_request});
+    data.signal_foreground = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_FOREGROUND_QUERY");
+    if (lifecycle) std.debug.print("checkpoint_request pinned={} foreground={}\n", .{ pin_request, data.signal_foreground });
     const distance = platform.env.getenvBool("ANTFLY_BENCH_DISTANCE_RERANK");
     const batch = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_BATCH_RERANK");
     if (distance and !batch) return error.DistanceRequiresLifecycleBatch;

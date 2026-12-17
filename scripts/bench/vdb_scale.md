@@ -2853,3 +2853,56 @@ arrival counts and includes only completed requests in latency summaries.
 Inspect skips and errors even when latency improves. A wave with zero
 overlapping completions or no timed probe yield cannot demonstrate that
 handoff improved serving. These diagnostics never qualify a configuration.
+
+#### Fragmented search and consolidation acceptance
+
+At main PR revision `3d965ffa91`, the reader finds the newest leaf owner
+once for both directory and row access. State changes, membership changes
+and tombstones still shadow older entries. The query retains the entire
+chain until it releases the snapshot.
+
+The local Linux ReleaseFast fixture used 4 CPUs, 8 GiB, a 300 read IOPS
+cap, 4,096 initial vectors and nine windows of 2,048 inserts each. Each
+load ran in both arm orders. The candidate used packed row updates,
+adaptive idle repacking, inherited scans, edge retention, cached nodes
+and the compact reranker. The optional row lookup remained off.
+The exact distance loader used memory. Physical counts below come from
+the guest block device and exclude an external vector store.
+
+| Measurement | Current PR defaults | Incremental candidate |
+|---|---:|---:|
+| Peak fragmented leaves / chunks | 0 / 0 | 228 / 990 |
+| Final window p95 during ingestion, ms | 3.14–3.51 | 1.30–1.36 |
+| Final window warm p95 before drain, ms | 1.70–1.83 | 1.08–1.20 |
+| Worker overlap p95, continuous traffic, ms | 1.54–1.63 | 1.05–1.09 |
+| Worker overlap p95, intermittent traffic, ms | 1.57–1.58 | 2.26–2.31 |
+| Final window warm p95 after drain, ms | 1.34–1.69 | 0.92–1.00 |
+| Active consolidation across windows, s | 3.69–3.82 | 0.21–0.27 |
+| Additional eligibility waits, s | 0 | 4.50–4.55 |
+| Apply and drain including waits, rows/s | 2,754–2,905 | 3,376–3,442 |
+| Guest read operations | 3,289–3,290 | 270 |
+| Guest write operations | 104–112 | 103–116 |
+| Guest bytes written | 26,910,720 | 27,090,944 |
+| Guest write bytes per WAL byte | 2.666 | 2.300 |
+
+All four traces matched the prior ordered results, including restart.
+Recall was 549/800 for each arm. All 36 drained windows and both paired
+warm checks per run passed the strict less-than-5% regression gate.
+The prior candidate also passed, so this comparison cannot attribute
+the overall gain to the owner lookup alone. WAL denominators differ.
+The candidate wrote 0.67% more bytes for the same inserts.
+
+During intermittent traffic, matching by window, query and position
+still gave first-cycle p95 of 2.49–2.56 ms versus 1.62–1.66 ms for
+defaults. Neither arm recorded a major fault in those paired probes.
+Keep the candidate experimental. The steady-state gate alone cannot
+establish safe concurrent serving.
+
+Set `ANTFLY_BENCH_FOREGROUND_QUERY=1` to bracket direct HBC searches
+with database foreground sessions in both arms, including the pinned
+ingestion reader. Record worker pacing separately from eligibility waits.
+The first matched cycle starts at query zero after worker admission.
+Earlier overlapping samples still count in the pooled distribution.
+Admission pauses precede worker execution. Subsequent pauses count
+toward worker elapsed time. Both are already charged to wall time. The comparison rejects mismatched
+request profiles and incomplete pacing counters.
