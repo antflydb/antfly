@@ -744,12 +744,7 @@ pub fn resolveMetadataDeltasFiltered(deltas: []VerifiedReader, ids: []const u64,
                 resolved[i] = true;
                 continue;
             }
-            const reader = &deltas[remaining];
-            const index = (try reader.reader.latestMetadataIndex(id)) orelse continue;
-            const entry = try reader.reader.indexEntry(index);
-            const value = try reader.verifiedValue(index, entry);
-            values[i] = if (entry.kind == .vector_metadata) value else null;
-            resolved[i] = true;
+            resolved[i] = try deltas[remaining].resolveMetadata(id, &values[i]);
         }
     }
 }
@@ -801,6 +796,16 @@ pub const VerifiedReader = struct {
     pub fn getPostingState(self: *VerifiedReader, posting_id: PostingId) !?[]const u8 {
         const result = try self.getLatest(posting_id, .posting_state);
         return if (result) |found| found.value else null;
+    }
+
+    /// A miss leaves the slot untouched so the caller can consult an older
+    /// generation. A verified tombstone resolves to null and stops the walk.
+    pub fn resolveMetadata(self: *VerifiedReader, id: PostingId, slot: *?[]const u8) !bool {
+        const index = (try self.reader.latestMetadataIndex(id)) orelse return false;
+        const entry = try self.reader.indexEntry(index);
+        const value = try self.verifiedValue(index, entry);
+        slot.* = if (entry.kind == .vector_metadata) value else null;
+        return true;
     }
 
     pub fn getValue(self: *VerifiedReader, id: PostingId, kind: EntryKind) !?[]const u8 {
@@ -1460,6 +1465,17 @@ test "immutable metadata lookup matches two point probes through mixed records a
         const expected = (try reader.reader.latestIndex(id, .vector_metadata)) orelse
             try reader.reader.latestIndex(id, .vector_metadata_tombstone);
         try std.testing.expectEqual(expected, try reader.reader.latestMetadataIndex(id));
+        if (id != 258) {
+            var slot: ?[]const u8 = "untouched";
+            try std.testing.expectEqual(expected != null, try reader.resolveMetadata(id, &slot));
+            if (id < 256 and id % 7 == 0) {
+                try std.testing.expectEqualStrings("newer", slot.?);
+            } else if (id < 256 and id % 5 == 0) {
+                try std.testing.expect(slot == null);
+            } else {
+                try std.testing.expectEqualStrings("untouched", slot.?);
+            }
+        }
     }
     const entry = try reader.reader.indexEntry((try reader.reader.latestMetadataIndex(258)).?);
     bytes[entry.offset] ^= 1;
