@@ -182,6 +182,9 @@ type QueryRequest struct {
 	// Deprecated: v0.4 alias; use a semantic retriever's max_distance.
 	DistanceUnder *float32 `json:"distance_under,omitempty"`
 
+	// Profile includes execution details and per-index contributions in the response.
+	Profile bool `json:"profile,omitempty"`
+
 	// IndexDistanceBounds limits candidates before grouping and fusion. Keys
 	// are selected dense index names. Omit DistanceUnder and DistanceOver.
 	IndexDistanceBounds map[string]IndexDistanceBounds `json:"index_distance_bounds,omitempty"`
@@ -310,6 +313,7 @@ func (q QueryRequest) MarshalJSON() ([]byte, error) {
 		Count:               q.Count,
 		DistanceOver:        q.DistanceOver,
 		DistanceUnder:       q.DistanceUnder,
+		Profile:             q.Profile,
 		IndexDistanceBounds: q.IndexDistanceBounds,
 		Embeddings:          q.Embeddings,
 		Aggregations:        q.Aggregations,
@@ -437,6 +441,7 @@ func (q *QueryRequest) UnmarshalJSON(data []byte) error {
 	q.Count = oapiReq.Count
 	q.DistanceOver = oapiReq.DistanceOver
 	q.DistanceUnder = oapiReq.DistanceUnder
+	q.Profile = oapiReq.Profile
 	q.IndexDistanceBounds = oapiReq.IndexDistanceBounds
 	q.Embeddings = oapiReq.Embeddings
 	q.Aggregations = oapiReq.Aggregations

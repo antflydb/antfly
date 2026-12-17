@@ -2593,6 +2593,7 @@ fn applyCommonSearchRequestOptions(
     req: *db_mod.types.SearchRequest,
     projection_owner: *?*field_projection.Plan,
 ) !void {
+    try validateIndexDistanceBounds(alloc, request);
     if (request.limit) |limit| req.limit = @intCast(limit);
     if (comptime @hasField(@TypeOf(request), "evaluate")) {
         if (request.evaluate) |evaluation| {
@@ -3438,12 +3439,13 @@ fn parseQueryRequestWithDeadlineCore(
     var wire_filters: WireFilters = .{};
     errdefer wire_filters.deinit(alloc);
     try parseInternalFilterQueryJsonAlloc(alloc, effective_body, &req, &wire_filters);
-    req.doc_filter_bindings = try parsePublicDocFilterBindingsAlloc(
+    const bindings = try parsePublicDocFilterBindingsAlloc(
         alloc,
         effective_body,
         req.limit,
         execution_deadline_ns,
     );
+    req.doc_filter_bindings = bindings;
     try validatePublicDocFilterRootRefsAlloc(
         alloc,
         req.doc_filter_bindings,
@@ -3461,17 +3463,10 @@ fn parseQueryRequestWithDeadlineCore(
     // instead of forwarding unresolved text downstream.
     req.filter_query_json = try embedSimilarTextLeavesAlloc(alloc, semantic_resolver, table_name, req.filter_query_json);
     req.exclusion_query_json = try embedSimilarTextLeavesAlloc(alloc, semantic_resolver, table_name, req.exclusion_query_json);
-    if (req.doc_filter_bindings.len > 0) {
-        const old_bindings = req.doc_filter_bindings;
-        const rewritten_bindings = try alloc.alloc(db_mod.types.NamedDocFilterBinding, old_bindings.len);
-        for (old_bindings, rewritten_bindings) |binding, *out| {
-            out.* = .{
-                .name = binding.name,
-                .filter_query_json = try embedSimilarTextLeavesAlloc(alloc, semantic_resolver, table_name, binding.filter_query_json),
-            };
-        }
-        alloc.free(old_bindings);
-        req.doc_filter_bindings = rewritten_bindings;
+    // Each successful rewrite consumes its old JSON. Update the owned
+    // slot immediately so a later resolver failure frees exactly the live data.
+    for (bindings) |*binding| {
+        binding.filter_query_json = try embedSimilarTextLeavesAlloc(alloc, semantic_resolver, table_name, binding.filter_query_json);
     }
 
     {
@@ -3482,7 +3477,6 @@ fn parseQueryRequestWithDeadlineCore(
         req.sparse_queries = vector_queries.sparse;
     }
     try normalizeVectorMatchAllComponent(alloc, request, &req);
-    try applyIndexDistanceBounds(request, req.dense_queries);
     if (contract_fields.has_embedding_limits)
         try applyInternalEmbeddingLimits(alloc, effective_body, &req);
     req.graph_queries = try buildGraphQueries(alloc, request);
@@ -3491,21 +3485,24 @@ fn parseQueryRequestWithDeadlineCore(
     if (req.graph_queries.len > 0) {
         req.graph_query_transport = try captureGraphQueryTransportAlloc(alloc, effective_body, req.graph_queries);
     }
-    if (contract_fields.has_list_filters) req.list_filters = try parseListFiltersAlloc(alloc, effective_body);
+    if (contract_fields.has_list_filters) {
+        const filters = try parseListFiltersAlloc(alloc, effective_body);
+        req.list_filters = filters;
+        for (filters) |*entry| {
+            // Inference and alias binding can introduce a collision after
+            // lowering, even when the original names were distinct.
+            const text = for (req.full_text_queries) |named| {
+                if (std.mem.eql(u8, named.name, entry.list)) break true;
+            } else req.full_text != null and std.mem.eql(u8, entry.list, "$full_text_results");
+            if (text) {
+                for (req.dense_queries) |named| if (std.mem.eql(u8, named.index_name, entry.list)) return error.InvalidQueryRequest;
+                for (req.sparse_queries) |named| if (std.mem.eql(u8, named.index_name, entry.list)) return error.InvalidQueryRequest;
+            }
+            entry.filter_query_json = try embedSimilarTextLeavesAlloc(alloc, semantic_resolver, table_name, entry.filter_query_json);
+        }
+    }
     if (contract_fields.has_relation_aggregations) req.relation_aggregations_json = try parseRelationAggregationsAlloc(alloc, effective_body, &req.relation_aggregation_sources);
     if (req.relation_aggregations_json.len > 0 or req.graph_queries.len > 0) req.captured_relations = try capturedRelationsAlloc(alloc, req.graph_queries, req.relation_aggregations_json, &req.relation_aggregation_sources);
-    if (req.list_filters.len > 0) {
-        const old_list_filters = req.list_filters;
-        const rewritten_list_filters = try alloc.alloc(db_mod.types.ListFilter, old_list_filters.len);
-        for (old_list_filters, rewritten_list_filters) |entry, *out| {
-            out.* = .{
-                .list = entry.list,
-                .filter_query_json = try embedSimilarTextLeavesAlloc(alloc, semantic_resolver, table_name, entry.filter_query_json),
-            };
-        }
-        alloc.free(old_list_filters);
-        req.list_filters = rewritten_list_filters;
-    }
     if (contract_fields.has_graph_retrievers) {
         const retrievers = try parseGraphRetrieversAlloc(alloc, effective_body);
         req.graph_retrievers = retrievers.items;
@@ -4074,7 +4071,6 @@ fn buildPreflightSearchRequestAlloc(
     const vector_queries = try buildPreflightSemanticVectorQueries(alloc, request, if (req.hasHitEvaluation()) req.evaluation_limit else req.limit);
     req.dense_queries = vector_queries.dense;
     req.sparse_queries = vector_queries.sparse;
-    try applyIndexDistanceBounds(request, req.dense_queries);
     try normalizeVectorMatchAllComponent(alloc, request, &req);
     req.graph_queries = try buildGraphQueries(alloc, request);
     try applyDecisionGraphInputProjection(alloc, &req);
@@ -4297,6 +4293,7 @@ fn tryParseFastDensePublicQueryRequest(
     defer parsed.deinit();
 
     const request = parsed.value;
+    try validateIndexDistanceBounds(alloc, request);
     const embeddings = request.embeddings orelse return null;
     if (embeddings.map.count() == 0) return error.UnsupportedQueryRequest;
     if ((request.offset orelse 0) > 0) return error.UnsupportedQueryRequest;
@@ -4349,9 +4346,9 @@ fn tryParseFastDensePublicQueryRequest(
     for (index_names, 0..) |index_name, i| {
         const embedding = embeddings.map.get(index_name) orelse return error.UnsupportedQueryRequest;
         dense_queries[i] = try cloneFastDenseQueryAlloc(alloc, index_name, embedding, req.limit);
+        bindIndexDistanceBounds(request, index_name, &dense_queries[i].query);
         dense_queries_initialized += 1;
     }
-    try applyIndexDistanceBounds(request, dense_queries);
     req.dense_queries = dense_queries;
 
     return .{
@@ -7549,41 +7546,46 @@ fn denseIndexProfiles(
     alloc: std.mem.Allocator,
     req: db_mod.types.SearchRequest,
     result: db_mod.types.SearchResult,
-) !?std.json.ArrayHashMap(std.json.Value) {
+) !?std.json.ObjectMap {
     if (!req.profile or req.dense_queries.len == 0) return null;
-    var profiles: std.json.ArrayHashMap(std.json.Value) = .{};
+    var profiles = std.json.ObjectMap.empty;
     const single = req.dense_queries.len == 1 and req.full_text == null and req.full_text_queries.len == 0 and
-        req.sparse == null and req.sparse_queries.len == 0;
+        req.sparse == null and req.sparse_queries.len == 0 and req.graph_metric_queries.len == 0 and req.graph_retrievers.len == 0;
     for (req.dense_queries) |named| {
-        var page_hits: usize = 0;
-        var contributions = std.json.Array.init(alloc);
-        for (result.hits, 1..) |hit, position| {
-            if (single and hit.index_scores.len == 0) {
-                page_hits += 1;
-                continue;
-            }
-            for (hit.index_scores) |score| {
-                if (std.mem.eql(u8, score.index_name, named.index_name)) {
-                    page_hits += 1;
-                    if (score.rank != 0) {
-                        var item = std.json.ObjectMap.empty;
-                        try item.put(alloc, "position", .{ .integer = @intCast(position) });
-                        try item.put(alloc, "rank", .{ .integer = score.rank });
-                        try item.put(alloc, "score", .{ .float = score.score });
-                        try item.put(alloc, "contribution", .{ .float = score.contribution });
-                        try contributions.append(.{ .object = item });
-                    }
-                    break;
-                }
-            }
-        }
         var obj = std.json.ObjectMap.empty;
         try obj.put(alloc, "k", .{ .integer = named.query.k });
-        try obj.put(alloc, "page_hits", .{ .integer = @intCast(page_hits) });
-        if (contributions.items.len > 0) try obj.put(alloc, "contributions", .{ .array = contributions });
+        try obj.put(alloc, "page_hits", .{ .integer = 0 });
         if (named.query.min_distance orelse req.distance_over) |v| try obj.put(alloc, "min_distance", .{ .float = v });
         if (named.query.max_distance orelse req.distance_under) |v| try obj.put(alloc, "max_distance", .{ .float = v });
-        try profiles.map.put(alloc, named.index_name, .{ .object = obj });
+        try profiles.put(alloc, named.index_name, .{ .object = obj });
+    }
+    // Visit each returned score once. A hit with a vote from every
+    // retriever should not require rescanning the page for every index.
+    const last_position = try alloc.alloc(usize, profiles.count());
+    defer alloc.free(last_position);
+    @memset(last_position, 0);
+    for (result.hits, 1..) |hit, position| {
+        if (single and hit.index_scores.len == 0) {
+            profiles.values()[0].object.getPtr("page_hits").?.integer += 1;
+            continue;
+        }
+        for (hit.index_scores) |score| {
+            const index = profiles.getIndex(score.index_name) orelse continue;
+            const profile = &profiles.values()[index];
+            if (last_position[index] != position) {
+                profile.object.getPtr("page_hits").?.integer += 1;
+                last_position[index] = position;
+            }
+            if (score.rank == 0) continue;
+            const rows = try profile.object.getOrPut(alloc, "contributions");
+            if (!rows.found_existing) rows.value_ptr.* = .{ .array = std.json.Array.init(alloc) };
+            var item = std.json.ObjectMap.empty;
+            try item.put(alloc, "position", .{ .integer = @intCast(position) });
+            try item.put(alloc, "rank", .{ .integer = score.rank });
+            try item.put(alloc, "score", .{ .float = score.score });
+            try item.put(alloc, "contribution", .{ .float = score.contribution });
+            try rows.value_ptr.array.append(.{ .object = item });
+        }
     }
     return profiles;
 }
@@ -7621,12 +7623,15 @@ fn buildProfileValue(
             .semantic_hits = if (req.dense_queries.len > 0 or req.sparse_queries.len > 0) result.total_hits else 0,
             .duration_ms = meta.took_ms,
         } else null,
-        .dense_indexes = try denseIndexProfiles(alloc, req, result),
         .graph_metrics = try buildGraphMetricProfiles(alloc, req, result),
     };
     const encoded = try jsonStringifyAlloc(alloc, profile);
     defer alloc.free(encoded);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded, .{});
+    // Keep the potentially large page trace out of the metadata JSON round trip.
+    if (try denseIndexProfiles(alloc, req, result)) |indexes| {
+        try parsed.value.object.put(alloc, "dense_indexes", .{ .object = indexes });
+    }
     if (meta.dense_search) |dense_search| {
         if (parsed.value != .object) return error.InvalidQueryRequest;
         const dense_json = try jsonStringifyAlloc(alloc, dense_search);
@@ -10578,7 +10583,7 @@ fn buildVectorQueries(alloc: std.mem.Allocator, request: anytype, limit: u32, pl
         sparse.deinit(alloc);
     }
     for (index_names) |index_name| {
-        const query: SemanticQuery = if (parsed_embeddings.find(index_name)) |embedding| switch (embedding.query) {
+        var query: SemanticQuery = if (parsed_embeddings.find(index_name)) |embedding| switch (embedding.query) {
             .dense => |q| .{ .dense = .{ .vector = try alloc.dupe(f32, q.vector), .k = q.k } },
             .sparse => |q| blk: {
                 const indices = try alloc.dupe(u32, q.indices);
@@ -10597,6 +10602,12 @@ fn buildVectorQueries(alloc: std.mem.Allocator, request: anytype, limit: u32, pl
             }
         };
         errdefer query.deinit(alloc);
+        switch (query) {
+            .dense => |*dense_query| bindIndexDistanceBounds(request, index_name, dense_query),
+            .sparse => if (request.index_distance_bounds) |bounds| {
+                if (bounds.map.contains(index_name)) return invalidQueryField("/index_distance_bounds", "Distance bounds require a dense index.");
+            },
+        }
         const name = try alloc.dupe(u8, index_name);
         errdefer alloc.free(name);
         const index = try alloc.dupe(u8, index_name);
@@ -12086,15 +12097,18 @@ fn captureGraphQueryTransportAlloc(
 
 /// Parses `_list_filters`: `{list: structured filter}`. Each filter must be a
 /// row-decidable structured filter; text-index clauses cannot narrow one list.
-fn parseListFiltersAlloc(alloc: std.mem.Allocator, body: []const u8) ![]const db_mod.types.ListFilter {
+fn parseListFiltersAlloc(alloc: std.mem.Allocator, body: []const u8) ![]db_mod.types.ListFilter {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
     const filters = parsed.value.object.get(query_shape.list_filters_field) orelse return error.InvalidQueryRequest;
     if (filters != .object or filters.object.count() == 0 or filters.object.count() > 32) return error.InvalidQueryRequest;
     var out = std.ArrayListUnmanaged(db_mod.types.ListFilter).empty;
     errdefer {
-        freeListFilters(alloc, out.items);
-        if (out.items.len == 0) out.deinit(alloc);
+        for (out.items) |entry| {
+            alloc.free(entry.list);
+            alloc.free(entry.filter_query_json);
+        }
+        out.deinit(alloc);
     }
     var it = filters.object.iterator();
     while (it.next()) |entry| {
@@ -12303,8 +12317,12 @@ fn parseNamedFullTextQueriesAlloc(
     if (lists != .array or lists.array.items.len == 0 or lists.array.items.len > 16) return error.InvalidQueryRequest;
     var out = std.ArrayListUnmanaged(db_mod.types.NamedFullTextQuery).empty;
     errdefer {
-        freeNamedFullTextQueries(alloc, out.items);
-        if (out.items.len == 0) out.deinit(alloc);
+        for (out.items) |item| {
+            alloc.free(item.name);
+            alloc.free(item.index_name);
+            freeTextQuery(alloc, item.query);
+        }
+        out.deinit(alloc);
     }
     for (lists.array.items) |item| {
         if (item != .object) return error.InvalidQueryRequest;
@@ -13710,7 +13728,7 @@ fn parsePublicDocFilterBindingsAlloc(
     body: []const u8,
     limit: u32,
     deadline_ns: ?u64,
-) ![]const db_mod.types.NamedDocFilterBinding {
+) ![]db_mod.types.NamedDocFilterBinding {
     if (std.mem.indexOf(u8, body, "\"with\"") == null) return &.{};
 
     var deadline = QueryDeadlinePoller{ .deadline_ns = deadline_ns };
@@ -14147,30 +14165,45 @@ fn parseInternalFilterJsonStringAlloc(alloc: std.mem.Allocator, value: std.json.
     return try alloc.dupe(u8, value.string);
 }
 
-fn applyIndexDistanceBounds(request: anytype, dense: []const db_mod.types.NamedDenseQuery) !void {
+/// Validate before resolving text. Match by key in linear time even when
+/// the explicit selection is a reordered subset of the supplied vectors.
+fn validateIndexDistanceBounds(alloc: std.mem.Allocator, request: anytype) !void {
     const bounds = request.index_distance_bounds orelse return;
     if (request.distance_under != null or request.distance_over != null)
         return invalidQueryField("/index_distance_bounds", "Use either per-index or global distance bounds.");
     if (bounds.map.count() == 0)
         return invalidQueryField("/index_distance_bounds", "Specify at least one dense index.");
-    var it = bounds.map.iterator();
-    while (it.next()) |entry| {
-        const b = entry.value_ptr.*;
+    const invalid_target = "Every key must select exactly one dense index in this query.";
+    if (request.indexes) |indexes| {
+        if (indexes.len < bounds.map.count()) return invalidQueryField("/index_distance_bounds", invalid_target);
+        const seen = try alloc.alloc(bool, bounds.map.count());
+        defer alloc.free(seen);
+        @memset(seen, false);
+        for (indexes) |name| {
+            const pos = bounds.map.getIndex(name) orelse continue;
+            if (seen[pos]) return invalidQueryField("/index_distance_bounds", invalid_target);
+            seen[pos] = true;
+        }
+        if (std.mem.indexOfScalar(bool, seen, false) != null) return invalidQueryField("/index_distance_bounds", invalid_target);
+    }
+    for (bounds.map.keys(), bounds.map.values()) |name, b| {
+        const supplied = if (request.embeddings) |embeddings| embeddings.map.contains(name) else false;
+        const resolve_text = if (@hasField(@TypeOf(request), "semantic_search")) request.semantic_search != null and request.indexes != null else false;
+        if (name.len == 0 or (!supplied and !resolve_text))
+            return invalidQueryField("/index_distance_bounds", invalid_target);
         if ((b.min_distance == null and b.max_distance == null) or
             (b.min_distance != null and !std.math.isFinite(b.min_distance.?)) or
             (b.max_distance != null and !std.math.isFinite(b.max_distance.?)) or
             (b.min_distance != null and b.max_distance != null and b.min_distance.? >= b.max_distance.?))
             return invalidQueryField("/index_distance_bounds", "Supply finite bounds with min_distance strictly below max_distance.");
-        var target: ?*db_mod.types.DenseKnnQuery = null;
-        for (@constCast(dense)) |*named| {
-            if (!std.mem.eql(u8, named.index_name, entry.key_ptr.*)) continue;
-            if (target != null) return error.InvalidQueryRequest;
-            target = &named.query;
-        }
-        const query = target orelse return invalidQueryField("/index_distance_bounds", "Every key must select a dense index in this query.");
-        query.min_distance = b.min_distance;
-        query.max_distance = b.max_distance;
     }
+}
+
+fn bindIndexDistanceBounds(request: anytype, name: []const u8, dense: *db_mod.types.DenseKnnQuery) void {
+    const bounds = request.index_distance_bounds orelse return;
+    const b = bounds.map.get(name) orelse return;
+    dense.min_distance = b.min_distance;
+    dense.max_distance = b.max_distance;
 }
 
 fn applyInternalEmbeddingLimits(alloc: std.mem.Allocator, body: []const u8, req: *db_mod.types.SearchRequest) !void {
@@ -21664,6 +21697,19 @@ test "api query contract per-index distances resolve each text embedding once" {
     var calls: u8 = 0;
     const resolver = SemanticResolver{ .ptr = &calls, .vtable = &.{ .resolve_dense_query = Fixture.resolve } };
     for ([_][]const u8{
+        \\{"semantic_search":"headshot","indexes":["frames"],"index_distance_bounds":{"missing":{"max_distance":1}}}
+        ,
+        \\{"semantic_search":"headshot","indexes":["frames","frames"],"index_distance_bounds":{"frames":{"max_distance":1}}}
+        ,
+        \\{"semantic_search":"headshot","indexes":["frames"],"index_distance_bounds":{"frames":{"max_distance":0,"min_distance":1}}}
+        ,
+        \\{"semantic_search":"headshot","indexes":["frames"],"distance_over":0,"index_distance_bounds":{"frames":{"max_distance":1}}}
+        ,
+    }) |body| {
+        try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(alloc, resolver, "docs", body));
+        try std.testing.expectEqual(0, calls);
+    }
+    for ([_][]const u8{
         \\{"semantic_search":"headshot","indexes":["frames","body"],"index_distance_bounds":{"frames":{"max_distance":0.3},"body":{"max_distance":0.6}}}
         ,
         \\{"retrievers":{"video":{"semantic":{"index":"frames","text":"headshot","max_distance":0.3}},"text":{"semantic":{"index":"body","text":"headshot","max_distance":0.6}}}}
@@ -21679,4 +21725,51 @@ test "api query contract per-index distances resolve each text embedding once" {
             try std.testing.expectEqual(expected, named.query.max_distance.?);
         }
     }
+}
+
+test "api query contract per-index distances release rewritten list filters when a later embedding fails" {
+    const Fixture = struct {
+        fn resolve(ctx: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8, _: ?[]const u8, k: u32) !db_mod.types.DenseKnnQuery {
+            const calls: *u8 = @ptrCast(ctx);
+            calls.* += 1;
+            if (calls.* == 2) return error.TestResolverFailed;
+            return .{ .vector = try a.dupe(f32, &.{ 1, 0 }), .k = k };
+        }
+    };
+    var calls: u8 = 0;
+    const resolver = SemanticResolver{ .ptr = &calls, .vtable = &.{ .resolve_dense_query = Fixture.resolve } };
+    try std.testing.expectError(error.TestResolverFailed, parsePublicQueryRequest(std.testing.allocator, resolver, "docs",
+        \\{"retrievers":{
+        \\ "a":{"semantic":{"index":"a","vector":[1,0]},"filter":{"similar":{"index":"a","text":"one","max_distance":0.4}}},
+        \\ "b":{"semantic":{"index":"b","vector":[1,0]},"filter":{"similar":{"index":"b","text":"two","max_distance":0.4}}}}}
+    ));
+    try std.testing.expectEqual(2, calls);
+    try std.testing.expectError(error.InvalidQueryRequest, parseListFiltersAlloc(std.testing.allocator,
+        \\{"_list_filters":{"a":{"doc_id":["one"]},"":{"doc_id":["two"]}}}
+    ));
+}
+
+test "api query contract rejects a filtered vector colliding with a text list after catalog binding" {
+    try std.testing.expectError(error.InvalidQueryRequest, parseQueryRequest(std.testing.allocator, null, "docs",
+        \\{"embeddings":{"live":[1,0]},"_list_filters":{"live":{"doc_id":["a"]}},
+        \\ "_full_text_queries":[{"name":"live","query":{"match":{"field":"body","text":"one"}}}]}
+    ));
+}
+
+test "api query contract dense profile counts each page position once per index" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var scores = [_]fusion_mod.IndexScore{
+        .{ .index_name = "frames", .score = 0.85, .rank = 1 },
+        .{ .index_name = "frames", .score = 0.75, .rank = 2 },
+    };
+    var hits = [_]db_mod.types.SearchHit{.{ .id = &.{}, .index_scores = &scores }};
+    const profiles = (try denseIndexProfiles(alloc, .{
+        .profile = true,
+        .dense_queries = &.{.{ .name = "frames", .index_name = "frames", .query = .{ .vector = &.{1} } }},
+    }, .{ .alloc = alloc, .hits = &hits, .total_hits = 1 })).?;
+    const frames = profiles.get("frames").?.object;
+    try std.testing.expectEqual(1, frames.get("page_hits").?.integer);
+    try std.testing.expectEqual(2, frames.get("contributions").?.array.items.len);
 }

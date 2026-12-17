@@ -786,6 +786,17 @@ const Lowering = struct {
                 .semantic => retriever.list_name,
                 .graph_metric, .traverse => return error.UnsupportedQueryRequest,
             };
+            // Two retrievers can have distinct public names and still
+            // lower to the same list key. Never silently replace a filter.
+            for (self.retrievers.items) |other| {
+                if (other.kind == retriever.kind) continue;
+                const other_list = switch (other.kind) {
+                    .text => if (text_count == 1) "$full_text_results" else other.name,
+                    .semantic => other.list_name,
+                    else => continue,
+                };
+                if (std.mem.eql(u8, list, other_list)) return error.InvalidQueryRequest;
+            }
             try filters.put(self.arena, list, filter);
         }
         if (filters.count() == 0) return;
@@ -1615,5 +1626,13 @@ test "api query contract per-index distances lower independently of k and effort
     );
     try std.testing.expectError(error.InvalidQueryRequest, lowerAlloc(std.testing.allocator,
         \\{"retrievers":{"a":{"semantic":{"index":"a","vector":[1,0]}}},"index_distance_bounds":{"a":{"max_distance":0.3}}}
+    ));
+}
+
+test "api query contract rejects ambiguous filter targets before binding" {
+    try std.testing.expectError(error.InvalidQueryRequest, lowerAlloc(std.testing.allocator,
+        \\{"retrievers":{"frames":{"text":{"query":{"match_all":{}}},"filter":{"doc_id":["one"]}},
+        \\ "body":{"text":{"query":{"match_all":{}}}},
+        \\ "video":{"semantic":{"index":"frames","vector":[1,0]}}}}
     ));
 }

@@ -234,6 +234,30 @@ describe("Search", () => {
     });
   });
 
+  it("keeps an invalid distance in the form until corrected instead of exporting an unbounded request", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search?q=water&index=by_meaning&threshold=by_meaning:-1");
+    const input = await screen.findByLabelText("Distance below for by_meaning");
+    const edit = screen.getByRole("switch", { name: "Edit as JSON" });
+    fireEvent.click(edit);
+    expect(screen.queryByLabelText("Search request as JSON")).toBeNull();
+    expect(searches(server)).toHaveLength(0);
+    fireEvent.change(input, { target: { value: "0" } });
+    fireEvent.click(edit);
+    const editor = screen.getByLabelText("Search request as JSON") as HTMLTextAreaElement;
+    expect(JSON.parse(editor.value).index_distance_bounds).toEqual({
+      by_meaning: { max_distance: 0 },
+    });
+  });
+
+  it("does not run a saved threshold if its dense index is gone", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search?q=water&index=gone&threshold=gone:0.7");
+    await ready();
+    expect(screen.getByText(/threshold for gone requires a dense index/i)).toBeTruthy();
+    expect(searches(server)).toHaveLength(0);
+  });
+
   it("says a table has no vector index", async () => {
     fakeTablesServer({ docs: { ...DOCS, indexes: { full_text_index_v1: { type: "full_text" } } } });
     renderConsole(ROUTES, "/tables/docs/search");

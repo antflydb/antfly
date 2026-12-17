@@ -569,7 +569,7 @@ function thresholdsOfRequest(
 export function requestOfForm(
   form: SearchForm,
   context: SearchContext
-): { request: SearchRequest; needs: string | null } {
+): { request: SearchRequest; needs: string | null; invalidThreshold?: true } {
   const artifacts = artifactDefaults(form, context);
   const filter = queryFromGroup(form.filter);
   const request = buildTableQueryRequest({
@@ -590,13 +590,22 @@ export function requestOfForm(
     returnArtifactMatches: artifacts?.returnMatches,
     requireSafeProjection: tableRequiresSafeProjection(context.indexes, context.table),
   });
-  if (request.semantic_search) {
+  if (Object.keys(form.thresholds).length) {
+    const metrics = new Map(
+      vectorIndexes(context.indexes).map(({ name, metric }) => [name, metric])
+    );
     const bounds = new Map<string, { max_distance: number }>();
-    for (const { name, metric } of vectorIndexes(context.indexes)) {
-      if (!metric || !form.vectorIndexes.includes(name) || !Object.hasOwn(form.thresholds, name))
-        continue;
-      const value = form.thresholds[name];
+    for (const [name, value] of Object.entries(form.thresholds)) {
       if (!value.trim()) continue;
+      const metric = metrics.get(name);
+      if (!metric) {
+        return {
+          request,
+          needs: `The threshold for ${name} requires a dense index. Change the index selection or reset the request.`,
+          invalidThreshold: true,
+        };
+      }
+      if (!form.vectorIndexes.includes(name)) continue;
       const distance = maxDistance(metric, value);
       if (distance === null) {
         const range =
@@ -605,11 +614,12 @@ export function requestOfForm(
             : metric === "l2_squared"
               ? "a nonnegative distance"
               : "a finite distance";
-        return { request, needs: `Enter ${range} for ${name}.` };
+        return { request, needs: `Enter ${range} for ${name}.`, invalidThreshold: true };
       }
       bounds.set(name, { max_distance: distance });
     }
-    if (bounds.size) request.index_distance_bounds = Object.fromEntries(bounds);
+    if (request.semantic_search && bounds.size)
+      request.index_distance_bounds = Object.fromEntries(bounds);
   }
   const selection = searchKind(form) === "semantic" ? artifacts?.selectionError : undefined;
   return { request, needs: formProblem(form) ?? selection ?? null };
