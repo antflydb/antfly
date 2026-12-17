@@ -1093,6 +1093,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     unlockProfiledApply(self, profile, &apply_mutex_held, apply_lock_acquired_ns);
                     return;
                 };
+            } else {
+                // Under apply admission, direct row producers cannot skip
+                // the owner clock after installation of the durable baseline.
+                var probe = try S.ownerField(self, "core").*.store.beginProbeTxn();
+                defer probe.abort();
+                try @import("../statement_range.zig").requireLegacyMutation(&probe);
             }
 
             var merge_page_value: ?[]u8 = null;

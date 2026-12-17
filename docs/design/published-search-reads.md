@@ -26,6 +26,29 @@ lineage, idle leader admission, mismatched recovery evidence and refusal
 of version-only resolution. The Raft sender, elected recovery adapter and
 background close scheduler still gate activation.
 
+- [x] **Equal-revision admission.** Hold text and namespace-vector readers
+  across an idle close. New readers must observe the later close while the
+  original proof stays unchanged. At identical vote and replay positions
+  a resolved abort may restore coverage. A committed row change must
+  never certify the earlier reader. Validate both branches with
+  `statement-admission-test` and `antfly-api-ranked-cohort-test`.
+  Together with `antfly-statement-apply-test` and `statement-recovery-test`,
+  68 executions passed on main and 67 on v0.3.x without skips or leaks.
+  The cold coordinator regression exposed a missing transaction ID in
+  the v0.3.x legacy prepare guard. Both branches now reject unclocked
+  prepare under the durable activation head before staging any intents.
+- [ ] **Snapshot authority.** Reject an activated table from a different
+  incarnation on cold install. Under the install lock reject missing or
+  changed activation on a surviving ID. Prove cold install, upgrade and
+  drop/recreation through the Raft snapshot API on each branch.
+  A real snapshot install, attempted rollback, cold reopen and retry at
+  the same rejected log position passed. The test seeds an active owner
+  record directly. Proving drop and recreation through live activation
+  remains outstanding.
+- [ ] **Ordered transport.** Reject stale ranges, unsupported formats,
+  malformed clocks and wrong physical owners without moving the receipt.
+  Exercise both linked and embedded dispatch after leader replacement.
+
 - [ ] **Commit ordering.** Fast writes and distributed decisions share
   a visibility timeline. Prove delayed resolution, clock rollback,
   stale proposals, restore and splits cannot reopen a closed instant.
@@ -189,21 +212,34 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
   negotiates the new lineage. Prove idle closes advance with no queries,
   then restart owners mid-decision and repeat the hourly workload.
   Legacy workload results cannot qualify the new protocol.
-- [ ] Release an unsuccessful first page before a different revision
+- [x] Release an unsuccessful standalone rerank page before a different revision
   needs the same retained slot. On both branches a forced reranker 500
   produced a 503 and left one binding. With capacity one the next query
   returned 422. The strict reproduction requires the second request to
   succeed without waiting for expiry. It then checks that a third revision
   cannot displace the delivered token and the token still resumes.
-  From `zig/` run `uv run --project e2e/antfly pytest -q e2e/antfly/repro_native_rerank_budget.py`.
-  This explicit regression still fails on both earlier local server builds
-  at the second request. Promote it to default discovery with the fix.
+  From `zig/` run `uv run --project e2e/antfly pytest -q e2e/antfly/test_native_rerank_budget.py`.
+  The original builds failed on the second request. The new regression
+  limits both caches to one, checks three consecutive quota denials,
+  and resumes the issued cursor. It and both rejected-sort tests passed.
+- [ ] **Remaining retention cases.**
   The ordinary statement reader and the durable cursor slot have separate
   lifetimes. Release the provisional physical generation only after
   excluding delayed publication, active readers and aliases. Retain any
-  cursor with uncertain delivery through expiry.
+  cursor with uncertain delivery through expiry. Cancel after reservation
+  but before linking and admit a new first page immediately. A competing
+  chunk upload must remain charged. Exercise each composed leaf through
+  response encoding, plus cancellation before dispatch and during handoff.
 
 ## Connector qualification
+
+**Read-only production check, December 17.** Nectar reports all four
+Google source configurations reconciled. The most recent Engineering run
+succeeded but the status endpoint reports unknown consistency. Gmail and
+personal Drive ended partial, Calendar failed, and none of the three
+reports search readiness. Both Slack connections are active. These are
+control-plane observations only. Require successful per-user retrieval
+and revocation checks on the qualified release before closing this gate.
 
 Colony `441b74e3c` with Antfly `9dca2cb321` passed the Sources package,
 Slack provider tests, 16 PostgreSQL permission tests and 47 dashboard
@@ -291,8 +327,8 @@ retention, composed Lake and distributed finalization selection passed
 11/11 on main and 10/11 on release. The release published Lake receipt
 barrier returned a storage 503 with no change to the Lake-specific
 unavailable counters. Both Lake cases passed in isolation on rerun.
-Keep this gate open. An independent failure after reranking can leave
-a retained binding and exhaust capacity for a subsequent query.
+Keep the Lake gate open until repeated combined runs pass. The standalone
+reranker regression and remaining retention cases are tracked above.
 
 ### December 17, statement retention and source scope
 

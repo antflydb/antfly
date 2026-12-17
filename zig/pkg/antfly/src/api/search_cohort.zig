@@ -1872,3 +1872,7 @@ test "retained read client search cohort selects complete logical history withou
 test "retained read client search cohort checks idle close leadership and active ownership" {
     try @import("../data/statement_close.zig").checkAdmission();
 }
+
+test "retained read client search cohort requires a bound ordered statement envelope" {
+    try @import("../data/statement_entry.zig").checkOrderedEnvelope();
+}

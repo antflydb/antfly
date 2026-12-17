@@ -45687,6 +45687,25 @@ pub const DB = struct {
     // A native snapshot may contain durable rows whose logical commit
     // is still open. Check the actual pinned primary before execution,
     // inside admission so at_least can release it before waiting.
+    /// A publication owns its primary mapping and immutable index readers.
+    /// Freeze visibility separately at admission. An idle close can change
+    /// the safe interval without changing any of those reader generations.
+    fn statementWindowLocked(self: *DB, txn: *docstore_mod.DocStore.Txn, revision: u64, target: u64, generation: u64) !?@import("../statement_timeline.zig").Window {
+        const visibility = apply_receipts.visibility;
+        const binding = self.statementBinding();
+        var current = try self.core.store.beginReadTxn();
+        defer current.abort();
+        const same_generation = revision == target and generation == try self.currentIdentityReadGeneration() and
+            try self.core.store.lastReplaySequenceFromTxn(txn, 0) == revision and
+            try self.core.store.lastReplaySequenceFromTxn(&current, 0) == revision;
+        return visibility.admissionWindow(txn, &current, binding, same_generation);
+    }
+
+    fn requireStatementWindow(self: *DB, window: ?@import("../statement_timeline.zig").Window) !void {
+        if (window) |value| if (try value.interval(self.statementBinding().domain() orelse return error.IncompatibleTimeline) == null)
+            return error.IndexRebuilding;
+    }
+
     fn requireDirectInstant(self: *DB, txn: *docstore_mod.DocStore.Txn) !void {
         const domain = self.statementBinding().domain();
         const window = try apply_receipts.visibility.pinnedWindow(txn, domain) orelse return;
@@ -50770,6 +50789,7 @@ pub const DB = struct {
         passages: bool = false,
         generation: u64,
         revision: u64,
+        admitted_window: ?@import("../statement_timeline.zig").Window = null,
         target: u64,
         request: types.SearchRequest,
 
@@ -51582,7 +51602,7 @@ pub const DB = struct {
         }
 
         pub fn visibilityWindow(statement: *@This()) !?@import("../statement_timeline.zig").Window {
-            return apply_receipts.visibility.pinnedWindow(&statement.reader.txn, statement.sequenceDomain());
+            return statement.reader.admitted_window;
         }
 
         pub fn publicationId(statement: *const @This()) ?[16]u8 {
@@ -52466,6 +52486,7 @@ pub const DB = struct {
             errdefer input.reader.release();
             errdefer for (input.pins) |*pin| pin.deinit();
             try self.bindStatementFence(&input.reader, fence.?);
+            input.reader.admitted_window = try self.statementWindowLocked(&input.reader.txn, input.reader.revision, input.reader.target, input.reader.generation);
             return .{ .vector_only = true, .owner_range = input.owner_range, .reader = input.reader, .arena = arena, .aggregates = aggregates, .vectors = input.pins, .term = term, .direct = false };
         }
         var projection: ?@import("../query.zig").TemporalProjection = null;
@@ -52547,12 +52568,13 @@ pub const DB = struct {
         errdefer for (vectors) |*pin| pin.deinit();
         const owner_range = try self.captureOwnerRange(arena.allocator());
         if (fence) |held_fence| try self.bindStatementFence(&reader, held_fence);
+        reader.admitted_window = try self.statementWindowLocked(&reader.txn, reader.revision, reader.target, reader.generation);
         const reserved_vectors: []VectorPin = if (fence != null) try self.reserveStatementVectors(arena.allocator(), &reader, vectors) else &.{};
         self.core.unlockApplyShared();
         held = false;
         if (fence == null) {
             reader.discardReservations();
-            try self.requireDirectInstant(&reader.txn);
+            try self.requireStatementWindow(reader.admitted_window);
         }
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.captured = platform_time.monotonicNs();
@@ -53176,9 +53198,10 @@ pub const DB = struct {
         var capture = try self.captureVectorListsLocked(a, arena, req) orelse return null;
         defer capture.reader.release();
         defer for (capture.pins) |*pin| pin.deinit();
+        const window = try self.statementWindowLocked(&capture.reader.txn, capture.reader.revision, capture.reader.target, capture.reader.generation);
         self.core.unlockApplyShared();
         apply_held.* = false;
-        try self.requireDirectInstant(&capture.reader.txn);
+        try self.requireStatementWindow(window);
         executing.* = true;
         return try self.executeVectorLists(a, arena.allocator(), &capture.reader, capture.pins, capture.owner_range, false);
     }
@@ -53470,9 +53493,10 @@ pub const DB = struct {
         defer if (schema_view) |*view| view.release();
         // Every mutable input is now captured; index lifetime remains protected
         // by the catalog lease until result metadata is fully materialized.
+        const window = if (pin_primary) try self.statementWindowLocked(try captured.documentReadTxn(), captured.ann.sourceSequence(), target, snapshot_req.identity_read_generation.?) else null;
         self.core.unlockApplyShared();
         apply_held = false;
-        if (pin_primary) try self.requireDirectInstant(try captured.documentReadTxn());
+        try self.requireStatementWindow(window);
         const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(privacy_arena.allocator(), req.aggregations_json);
         if (reducing and (aggregates.len == 0 or !aggregations_mod.supportsStatementRows(aggregates))) return declineDenseSnapshot("aggregation_kind");
         scope.req.aggregations_json = "";
@@ -167854,6 +167878,116 @@ test "privacy local completed source replay rearms missing consumer receipts wit
     try std.testing.expect(try db.privacyLocalIndexSourcesComplete(a, &read, left.name, left.kind, final_plan.plan()));
     try std.testing.expect(try db.privacyLocalIndexSourcesComplete(a, &read, right.name, right.kind, final_plan.plan()));
     try std.testing.expectEqual(generation, db.core.index_manager.coverageGenerationForIndex(left.name).?);
+}
+
+test "storage.db snapshot admission distinguishes abort and commit at identical journal and vote" {
+    const T = @import("../statement_timeline.zig").Time;
+    const range = apply_receipts.visibility;
+    for ([_]bool{ true, false }) |commit| {
+        var tmp = try TestDirectory.init("same-vote");
+        defer tmp.cleanup();
+        var database = try DB.open(std.testing.allocator, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+        defer database.close();
+        const binding = database.statementBinding();
+        const owner = range.Owner{ .lineage = @splat(5), .incarnation = binding.domain().? };
+        const id: [16]u8 = @splat(8);
+        const commands = [_]range.Command{
+            .{ .baseline = T.tick(1) },
+            .{ .prepare = .{ .id = id, .vote = .{ .physical = 2, .dependency = T.tick(1), .proposed = T.tick(2) } } },
+            .{ .close = T.tick(4) },
+            .{ .resolve = .{ .id = id, .commit = if (commit) T.tick(2) else null } },
+        };
+        var baseline: ?docstore_mod.DocStore.Txn = null;
+        defer if (baseline) |*read| read.abort();
+        var pinned: ?docstore_mod.DocStore.Txn = null;
+        defer if (pinned) |*read| read.abort();
+        for (commands, 0..) |command, i| {
+            var w = try database.core.store.beginWriteTxn();
+            errdefer w.abort();
+            _ = try apply_receipts.stageVisibility(&w, .{ .owner = owner, .term = 1, .index = i + 1, .predecessor = i }, command);
+            if (i == 3 and commit) try w.put("row", "new");
+            try w.commit();
+            if (i == 0) {
+                try std.testing.expectError(error.MissingTimelineClock, database.batch(.{ .writes = &.{.{ .key = "bad", .value = "{}" }} }));
+                baseline = try database.core.store.beginReadTxn();
+            }
+            if (i == 2) {
+                var pending = try database.core.store.beginReadTxn();
+                defer pending.abort();
+                const old = (try range.admissionWindow(&baseline.?, &pending, binding, true)).?;
+                try std.testing.expectEqual(@as(u64, 1), old.applied_position);
+                try std.testing.expect(try old.interval(owner.incarnation) != null);
+                try std.testing.expectError(error.IncompatibleTimeline, range.admissionWindow(&pending, &baseline.?, binding, false));
+            }
+
+            if (i == 2) pinned = try database.core.store.beginReadTxn();
+        }
+        var current = try database.core.store.beginReadTxn();
+        defer current.abort();
+        const proof = (try range.admissionWindow(&pinned.?, &current, binding, true)).?;
+        try std.testing.expectEqual(@as(u64, if (commit) 3 else 4), proof.applied_position);
+        try std.testing.expect((try proof.interval(owner.incarnation) != null) == !commit);
+        try std.testing.expectError(error.NotFound, pinned.?.get("row"));
+        if (commit) try std.testing.expectEqualStrings("new", try current.get("row"));
+    }
+}
+
+test "storage.db snapshot admission sees idle closes on cached text and dense publications" {
+    const a = std.testing.allocator;
+    const T = @import("../statement_timeline.zig").Time;
+    const Harness = struct {
+        fn capture(db: *DB, req: types.SearchRequest) !DB.RankedStatement {
+            var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+            defer fence.release();
+            return db.captureRankedStatementAtFence(std.testing.allocator, req, &fence);
+        }
+    };
+    inline for (.{ false, true }) |vector| {
+        var tmp = try TestDirectory.init(if (vector) "idle-vector" else "idle-text");
+        defer tmp.cleanup();
+        var opts = OpenOptions{ .ttl_cleanup = .{ .enabled = false } };
+        if (vector) opts.table_storage = .{ .dense_embeddings = .vector_store };
+        var db = try DB.open(a, tmp.path(), opts);
+        defer db.close();
+        try db.setSchemaJson(a,
+            \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+        );
+        if (vector) {
+            try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
+        } else try db.addIndex(.{ .name = "body", .kind = .full_text, .config_json = "{}" });
+        const owner = apply_receipts.visibility.Owner{ .lineage = @splat(1), .incarnation = db.statementBinding().domain().? };
+        {
+            var w = try db.core.store.beginWriteTxn();
+            errdefer w.abort();
+            _ = try apply_receipts.stageVisibility(&w, .{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, .{ .baseline = T.tick(1) });
+            try w.commit();
+        }
+        try db.applyTimelineRows(&.{.{ .key = "a", .value = if (vector) "{\"body\":\"manual\",\"_embeddings\":{\"vec\":[1,0]}}" else "{\"body\":\"manual\"}" }}, &.{}, .{
+            .entry = .{ .owner = owner, .term = 1, .index = 2, .predecessor = 1 },
+            .assignment = .{ .physical = 2, .dependency = T.tick(1), .proposed = T.tick(2) },
+        }, false);
+        try waitForDerivedReplayTarget(&db);
+        const req = if (vector) types.SearchRequest{
+            .dense_queries = &.{.{ .name = "nearest", .index_name = "vec", .query = .{ .vector = &.{ 1, 0 }, .k = 1 } }},
+            .limit = 1,
+        } else types.SearchRequest{
+            .index_name = "body",
+            .full_text = .{ .match = .{ .field = "body", .text = "manual" } },
+            .limit = 1,
+        };
+        var held = try Harness.capture(&db, req);
+        defer held.deinit();
+        const old = (try held.visibilityWindow()).?;
+        try std.testing.expect(try old.interval(owner.incarnation) == null);
+        try db.applyOrderedTimelineClose(.{ .term = 1, .index = 3 }, owner, T.tick(9));
+        var next = try Harness.capture(&db, req);
+        defer next.deinit();
+        try std.testing.expectEqual(held.reader.revision, next.reader.revision);
+        try std.testing.expectEqualDeep(old, (try held.visibilityWindow()).?);
+        const fresh = (try next.visibilityWindow()).?;
+        try std.testing.expectEqual(3, fresh.applied_position);
+        try std.testing.expectEqual(try T.tick(9).next(), (try fresh.interval(owner.incarnation)).?.upper);
+    }
 }
 
 test "storage.db snapshot admission orders row changes with closes without moving existing readers" {

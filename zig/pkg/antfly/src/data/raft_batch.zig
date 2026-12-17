@@ -151,6 +151,10 @@ pub fn decode(alloc: std.mem.Allocator, payload: []const u8) !OwnedReplicatedBat
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidReplicatedBatch;
+    // A timeline entry requires authenticated range dispatch. It cannot
+    // be projected, replayed or downgraded as a legacy row or barrier.
+    if (parsed.value.object.contains("statement_v1") or parsed.value.object.contains("statement_rows"))
+        return error.UnsupportedRaftBatchProtocolVersion;
     const root = parsed.value.object;
     const table_value = root.get("table") orelse return error.InvalidReplicatedBatch;
     if (table_value != .string) return error.InvalidReplicatedBatch;

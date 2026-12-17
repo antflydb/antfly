@@ -1118,7 +1118,7 @@ pub const TxnManager = struct {
         }
         try writes.appendSlice(self.alloc, extra_batch.writes);
 
-        try self.applyBatchWithReservation(writes.items, extra_batch.deletes, null, .{ .previous = if (previous_admission) |old| old.reservation() else 0, .next = admission.reservation(), .timeline = timeline_effect });
+        try self.applyBatchWithReservation(writes.items, extra_batch.deletes, null, .{ .previous = if (previous_admission) |old| old.reservation() else 0, .next = admission.reservation(), .timeline_id = txn_id, .timeline = timeline_effect });
 
         self.traceWriteIntentSuccess(txn_id, intents, predicates);
     }
@@ -5043,6 +5043,7 @@ test "docstore statement timeline cold coordinator rejects a partial batch and r
             try w.commit();
         }
         try mgr.initTransactionWithParticipantsCreatedAtAndRole(id, 100, 100, &roster, i == 0);
+        try std.testing.expectError(error.TimelineDecisionRequired, mgr.writeIntentsExtraBatch(id, &.{.{ .key = "batch", .value = "invalid" }}, &.{}, .{}));
         try mgr.writeIntentsExtraBatch(id, &.{.{ .key = "batch", .value = "new" }}, &.{}, .{ .timeline_vote = .{
             .entry = Harness.entry(i, 2),
             .assignment = .{ .dependency = tl.Time.tick(1), .physical = 1, .proposed = votes[i].at },
