@@ -16,6 +16,7 @@
 //! One admitted native training job. Each invocation owns a new output
 //! directory; resume reads the durable optimizer checkpoint into a fresh owner.
 //! The checkpoint is authoritative when progress output is interrupted.
+const parallel = @import("../../ops/cuda/data_parallel.zig");
 const std = @import("std");
 const platform = @import("antfly_platform");
 const run = @import("boundary_run.zig");
@@ -100,6 +101,7 @@ pub const Config = struct {
     memory: Memory = .{},
     training_limits: limits_mod.Config = .{},
     checkpoint_every_microbatches: u32 = 100,
+    defer_gradient_sync: bool = false,
     timeout_seconds: u32 = 4 * 60 * 60,
     /// Cap on `progress.jsonl`. Null sizes it to the run: every remaining
     /// report at the per-line maximum, so the log can never stop a run early.
@@ -283,11 +285,15 @@ fn executeOwned(a: Allocator, io: std.Io, config: Config, admission: *memory.Adm
     bounded_control.deadline_ns = @min(deadline, bounded_control.deadline_ns orelse deadline);
     const control: ?Control = bounded_control;
     try check(control);
-    // Reject reuse before acquiring a model reservation or reading datasets.
-    // createDir below remains the exclusive publication guard against races.
-    if (std.Io.Dir.cwd().access(io, config.output_dir, .{})) |_| {
-        return error.PathAlreadyExists;
-    } else |err| if (err != error.FileNotFound) return err;
+    const world = try parallel.World.load();
+    if (world.size > 1 and config.execution != .resident_cuda) return error.UnsupportedBoundaryTrainingBackend;
+    if (world.rank == 0) {
+        // Reject reuse before acquiring a model reservation or reading datasets.
+        // createDir below remains the exclusive publication guard against races.
+        if (std.Io.Dir.cwd().access(io, config.output_dir, .{})) |_| {
+            return error.PathAlreadyExists;
+        } else |err| if (err != error.FileNotFound) return err;
+    }
     const source_reserved = try source_mod.reservation(io, config.source_dir, config.source_limits, control);
     // A distillation teacher is a second, immutable source owner.
     const teacher_reserved: usize = if (config.distillation) |value| try source_mod.reservation(io, value.teacher_dir, config.source_limits, control) else 0;
@@ -363,7 +369,39 @@ fn executeOwned(a: Allocator, io: std.Io, config: Config, admission: *memory.Adm
         .limits = trainer_limits,
     }, control);
     defer trainer.deinit();
+    var group: ?parallel.Group = null;
+    defer if (group) |*active| active.deinit();
+    if (config.execution == .resident_cuda) {
+        try world.validate(trainer.run_plan.data.examples, config.run.batch_size);
+        const ctx = &trainer.backend.cuda_backend.?.ctx;
+        try ctx.makeCurrent();
+        group = try parallel.Group.init(world, ctx.stream);
+        if (world.size > 1) {
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            hash.update(&trainer.fingerprint);
+            world.bind(&hash);
+            if (config.defer_gradient_sync) hash.update("defer-gradient-sync-v1");
+            trainer.optimizer.defer_gradient_sync = config.defer_gradient_sync;
+            trainer.fingerprint = hash.finalResult();
+        }
+        if (group) |*active| trainer.optimizer.collective = active;
+    }
     const restore_receipt = if (config.resume_from) |path| try trainer.restorePinned(path, config.expected_restore_state_sha256, control) else null;
+    if (group) |*active| {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(&trainer.fingerprint);
+        if (restore_receipt) |receipt| hash.update(&receipt.state_sha256);
+        try active.agree(&trainer.backend.cuda_backend.?.ctx, hash.finalResult());
+    }
+    const initial_microbatch = trainer.optimizer.identity().microbatch_step;
+    if (world.rank != 0) {
+        while (!(try trainer.position()).complete) {
+            if (try shouldPause(trainer, execution, initial_microbatch)) break;
+            _ = try distributedStep(trainer, control, config.checkpoint_every_microbatches);
+        }
+        const agreed = try checkedState(trainer, control);
+        return .{ .status = if ((try trainer.position()).complete) .complete else .paused, .identity = trainer.optimizer.identity(), .accumulated_microbatches = trainer.optimizer.owner.accum_count, .run_fingerprint = trainer.fingerprint, .state_sha256 = agreed };
+    }
     const executable_path = try std.process.executablePathAlloc(io, scratch);
     defer scratch.free(executable_path);
     const executable_digest = try snapshots.digest(io, std.Io.Dir.cwd(), executable_path, 1024 * mib, control);
@@ -413,22 +451,22 @@ fn executeOwned(a: Allocator, io: std.Io, config: Config, admission: *memory.Adm
     }, control);
     const progress = try std.Io.Dir.cwd().createFile(io, progress_path, .{ .exclusive = true });
     defer progress.close(io);
-    const initial_microbatch = trainer.optimizer.identity().microbatch_step;
     var log_bytes: usize = 0;
     var last_checkpoint: ?Identity = null;
     while (true) {
         try check(control);
         const identity = trainer.optimizer.identity();
         if ((try trainer.position()).complete) break;
-        if (pauseRequested(execution, identity.microbatch_step - initial_microbatch)) {
+        if (try shouldPause(trainer, execution, initial_microbatch)) {
+            const agreed = try checkedState(trainer, control);
             try save(trainer, checkpoint_path, checkpoint_bytes, config.disk_headroom_bytes, control);
             try progress.sync(io);
-            const result = Result{ .status = .paused, .identity = identity, .accumulated_microbatches = trainer.optimizer.owner.accum_count, .run_fingerprint = trainer.fingerprint, .state_sha256 = try trainer.optimizer.stateFingerprint(trainer.fingerprint, control) };
+            const result = Result{ .status = .paused, .identity = identity, .accumulated_microbatches = trainer.optimizer.owner.accum_count, .run_fingerprint = trainer.fingerprint, .state_sha256 = agreed };
             try writeJson(scratch, io, result_path, result, control);
             return result;
         }
         if (progress_budget - log_bytes < max_progress_line) return error.BoundaryTrainingProgressLimitExceeded;
-        const report = try trainer.next(control) orelse break;
+        const report = try distributedStep(trainer, control, config.checkpoint_every_microbatches);
         const bytes = try std.json.Stringify.valueAlloc(scratch, report, .{});
         defer scratch.free(bytes);
         if (bytes.len + 1 > max_progress_line) return error.BoundaryTrainingProgressLimitExceeded;
@@ -444,13 +482,14 @@ fn executeOwned(a: Allocator, io: std.Io, config: Config, admission: *memory.Adm
         if (execution.report_fn) |callback| try callback(execution.report_context, report);
     }
     const final_identity = trainer.optimizer.identity();
+    const agreed = try checkedState(trainer, control);
     if (last_checkpoint == null or !std.meta.eql(last_checkpoint.?, final_identity)) try save(trainer, checkpoint_path, checkpoint_bytes, config.disk_headroom_bytes, control);
     try progress.sync(io);
     const model_path = try std.fs.path.join(scratch, &.{ config.output_dir, "model" });
     defer scratch.free(model_path);
     try disk(model_path, export_bytes, config.disk_headroom_bytes);
     const portable = try trainer.exportSnapshot(scratch, io, source, model_path, config.source_dir, config.export_limits, control);
-    const result = Result{ .status = .complete, .identity = final_identity, .accumulated_microbatches = 0, .run_fingerprint = trainer.fingerprint, .state_sha256 = try trainer.optimizer.stateFingerprint(trainer.fingerprint, control), .portable_model = portable };
+    const result = Result{ .status = .complete, .identity = final_identity, .accumulated_microbatches = 0, .run_fingerprint = trainer.fingerprint, .state_sha256 = agreed, .portable_model = portable };
     try writeJson(scratch, io, result_path, result, control);
     return result;
 }
@@ -465,6 +504,36 @@ fn openDataset(a: Allocator, path: []const u8, limits: dataset_mod.Limits, split
         });
         return err;
     };
+}
+
+fn checkedState(trainer: *native.Trainer, control: ?Control) ![32]u8 {
+    try trainer.optimizer.synchronizeWindow(control);
+    const digest = try trainer.optimizer.stateFingerprint(trainer.fingerprint, control);
+    if (trainer.optimizer.collective) |group| try group.agree(&trainer.backend.cuda_backend.?.ctx, digest);
+    return digest;
+}
+
+fn distributedStep(trainer: *native.Trainer, control: ?Control, interval: u64) !native.Report {
+    var report = try trainer.next(control) orelse return error.InvalidBoundaryTrainingProgress;
+    const group = trainer.optimizer.collective orelse return report;
+    if (group.world.size == 1) return report;
+    if (report.terms) |*terms| {
+        const fields = @typeInfo(@TypeOf(terms.*)).@"struct".field_names;
+        var values: [fields.len]f32 = undefined;
+        inline for (fields, 0..) |name, i| values[i] = @field(terms, name);
+        try group.hostReduce(&trainer.backend.cuda_backend.?.ctx, &values, .sum);
+        inline for (fields, 0..) |name, i| @field(terms, name) = values[i] / @as(f32, @floatFromInt(group.world.size));
+        report.optimizer.loss = terms.total;
+        report.examples *= @intCast(group.world.size);
+    }
+    if (trainer.optimizer.identity().microbatch_step % interval == 0) _ = try checkedState(trainer, control);
+    return report;
+}
+
+fn shouldPause(trainer: *native.Trainer, execution: Execution, initial: u64) !bool {
+    const requested = pauseRequested(execution, trainer.optimizer.identity().microbatch_step - initial);
+    if (trainer.optimizer.collective) |group| return group.pause(&trainer.backend.cuda_backend.?.ctx, requested);
+    return requested;
 }
 
 fn pauseRequested(execution: Execution, completed_microbatches: u64) bool {

@@ -622,6 +622,10 @@ pub const CublasLt = struct {
         _ = try self.matmulWeightOut(ctx, dst, input_f16, weight_f16, workspace, rows, in_dim, out_dim, CUDA_R_16F, CUDA_R_32F, .{}, .dense, null);
     }
 
+    pub fn matmulF16WeightInputGradientF32Out(self: *CublasLt, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, gradient: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, workspace: buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize) Error!void {
+        _ = try self.matmulWeightOut(ctx, dst, gradient, weight, workspace, rows, in_dim, out_dim, CUDA_R_16F, CUDA_R_32F, .{}, .dense_input_gradient, null);
+    }
+
     pub fn matmulF16WeightBiasF32Out(self: *CublasLt, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, bias: buffer_mod.DeviceBuffer, workspace: buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize) Error!void {
         _ = try self.matmulWeightOut(ctx, dst, input, weight, workspace, rows, in_dim, out_dim, CUDA_R_16F, CUDA_R_32F, .{}, .dense_bias, bias);
     }

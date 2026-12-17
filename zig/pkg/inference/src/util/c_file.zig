@@ -249,6 +249,13 @@ pub const MmapRegion = struct {
         advise(@constCast(bytes.ptr), bytes.len, .dont_need);
     }
 
+    /// For bounded importers that fund a single transfer window. A failed
+    /// release must stop the importer before it starts the next window.
+    pub fn releaseMappedPages(bytes: []const u8) !void {
+        if (bytes.len != 0 and !tryAdvise(@constCast(bytes.ptr), bytes.len, .dont_need))
+            return error.MappedPageReleaseFailed;
+    }
+
     /// Release clean pages for a consumed file-backed range. The mapping stays
     /// valid: a later access faults the bytes back from the file. This is an
     /// advisory Linux optimization and deliberately cannot fail allocation or
@@ -934,6 +941,10 @@ fn writeAllAt(fd: std.posix.fd_t, bytes: []const u8, offset: u64) !void {
 }
 
 fn advise(ptr: [*]u8, len: usize, advice: Advice) void {
+    _ = tryAdvise(ptr, len, advice);
+}
+
+fn tryAdvise(ptr: [*]u8, len: usize, advice: Advice) bool {
     if (comptime builtin.link_libc) {
         const c_advice: u32 = switch (advice) {
             .sequential => c.MADV_SEQUENTIAL,
@@ -941,16 +952,17 @@ fn advise(ptr: [*]u8, len: usize, advice: Advice) void {
             .dont_need => c.MADV_DONTNEED,
             // Linux UAPI MADV_POPULATE_READ, introduced in 5.14. The Zig
             // standard library currently exposes the constants through PAGEOUT.
-            .populate_read => if (comptime supports_posix_file_advice) 22 else return,
+            .populate_read => if (comptime supports_posix_file_advice) 22 else return false,
         };
-        const page_size = std.heap.page_size_min;
+        const page_size = std.heap.pageSize();
         const start = @intFromPtr(ptr);
         const aligned_start = std.mem.alignBackward(usize, start, page_size);
         const prefix = start - aligned_start;
         const advised_len = len + prefix;
-        const aligned_ptr: *align(page_size) anyopaque = @ptrFromInt(aligned_start);
-        _ = c.madvise(aligned_ptr, advised_len, c_advice);
+        const aligned_ptr: *align(std.heap.page_size_min) anyopaque = @ptrFromInt(aligned_start);
+        return c.madvise(aligned_ptr, advised_len, c_advice) == 0;
     }
+    return false;
 }
 
 /// Join a directory and filename, then check existence.
@@ -1163,6 +1175,10 @@ test "Gemma4 CUDA uploaded mapping advice preserves unaligned bytes and neighbor
     for (bytes, 0..) |*byte, i| byte.* = @truncate(i * 37);
     var region = try mmapTempCopy(a, "uploaded-mapping", bytes);
     defer region.deinit();
+    if (comptime supports_posix_file_advice) {
+        try MmapRegion.releaseMappedPages(region.data[13..8197]);
+        try MmapRegion.releaseMappedPages(&.{});
+    }
     MmapRegion.adviseBytesDontNeed(region.data[13..8197]);
     MmapRegion.adviseBytesDontNeed(&.{});
     try std.testing.expectEqualSlices(u8, bytes, region.data);

@@ -64,6 +64,11 @@ const cases = [
   { entry: 'gqaCached', batch: 1, qLen: 1, kvLen: 2500, heads: 8, kvHeads: 2, headDim: 64, causal: true },
   { entry: 'gqaCached', batch: 2, qLen: 6, kvLen: 90, heads: 4, kvHeads: 1, headDim: 256, causal: true },
   { entry: 'gqaCached', batch: 2, qLen: 3, kvLen: 130, heads: 4, kvHeads: 2, headDim: 72, causal: true },
+  // A planned step's cache read (gpu_flash_attention): the cache holds more
+  // rows than the step attends over, with grouped heads and sliding windows.
+  { entry: 'flashCache', batch: 1, qLen: 1, kvLen: 300, capacity: 512, heads: 8, kvHeads: 2, headDim: 128, causal: true },
+  { entry: 'flashCache', batch: 1, qLen: 1, kvLen: 1500, capacity: 2048, heads: 8, kvHeads: 1, headDim: 256, causal: true, window: 512 },
+  { entry: 'flashCache', batch: 1, qLen: 3, kvLen: 70, capacity: 128, heads: 4, kvHeads: 2, headDim: 64, causal: true, window: 16 },
   { entry: 'cross', batch: 2, qLen: 9, kvLen: 75, heads: 4, kvHeads: 4, headDim: 64, mask: true },
   { entry: 'cross', batch: 1, qLen: 20, kvLen: 3, heads: 2, kvHeads: 2, headDim: 96 },
 ];
@@ -103,8 +108,9 @@ try {
     for (const c of cases) {
       const { batch, qLen, kvLen, heads, kvHeads, headDim: d } = c;
       const q = Float32Array.from({ length: batch * qLen * heads * d }, random);
-      const k = Float32Array.from({ length: batch * kvLen * kvHeads * d }, random);
-      const v = Float32Array.from({ length: batch * kvLen * kvHeads * d }, random);
+      const rows = c.capacity ?? kvLen;
+      const k = Float32Array.from({ length: batch * rows * kvHeads * d }, random);
+      const v = Float32Array.from({ length: batch * rows * kvHeads * d }, random);
       // Every other batch row masks a third of its keys, and one row masks all.
       const mask = c.mask ? Uint32Array.from({ length: batch * kvLen }, (_, i) => (Math.floor(i / kvLen) === 1 ? 0 : Number(i % 3 !== 0))) : null;
       const ids = [upload(q), upload(k), upload(v)];
@@ -117,6 +123,7 @@ try {
         case 'gqaCausal': gpu._dispatchGqaCausalAttention(ids[0], ids[1], ids[2], outId, batch, qLen, heads, kvHeads, d); break;
         case 'gqaCached': gpu._dispatchGqaCachedAttention(ids[0], ids[1], ids[2], outId, batch, qLen, kvLen, heads, kvHeads, d); break;
         case 'cross': gpu._dispatchCrossAttention(ids[0], ids[1], ids[2], maskId, outId, batch, qLen, kvLen, heads, d); break;
+        case 'flashCache': gpu._dispatchFlashAttention({ q: ids[0], k: ids[1], v: ids[2], out: outId, batch, qLen, kvLen, heads, kvHeads, headDim: d, causal: true, window: c.window ?? 0 }); break;
       }
       const actual = await download(outId, q.length);
       const causal = c.entry === 'causal' || c.causal;

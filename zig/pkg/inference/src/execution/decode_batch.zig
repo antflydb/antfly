@@ -25,7 +25,7 @@ pub const OwnedContext = struct {
     allocator: ?std.mem.Allocator,
     kv_batch: ?[]gpt_arch.DecodeContext.KvBatchView = null,
     mrope_positions: ?[]u32 = null,
-    qwen35_linear_batch: ?[]?*gpt_arch.Qwen35LinearCache = null,
+    qwen35_linear_batch: ?[]?*gpt_arch.RecurrentStateCache = null,
     context: gpt_arch.DecodeContext,
 
     pub fn deinit(self: *OwnedContext) void {
@@ -72,7 +72,7 @@ pub const PackedDecodeWorkspace = struct {
     const unit_lengths: [capacity]usize = @splat(1);
 
     batch: [capacity]gpt_arch.DecodeContext.KvBatchView = undefined,
-    caches: [capacity]?*gpt_arch.Qwen35LinearCache = undefined,
+    caches: [capacity]?*gpt_arch.RecurrentStateCache = undefined,
     positions: [3 * capacity]u32 = undefined,
 
     pub fn build(self: *PackedDecodeWorkspace, items: []const Item) !gpt_arch.DecodeContext {
@@ -129,20 +129,20 @@ fn assemble(comptime mixed: bool, storage: anytype, source: Source(mixed), seq_l
     var max_query: usize = if (mixed) 0 else first.query_sequence_len;
     var max_total: usize = if (mixed) 0 else first.total_sequence_len;
     var max_kv: usize = if (mixed) 0 else first.kv_sequence_len;
-    var has_caches = if (mixed) false else first.qwen35_linear_cache != null;
+    var has_caches = if (mixed) false else first.recurrent_state_cache != null;
     var has_positions = if (mixed) false else first.mrope_positions != null;
     if (mixed) for (source) |item| {
         max_query = @max(max_query, item.query_sequence_len);
         max_total = @max(max_total, item.total_sequence_len);
         max_kv = @max(max_kv, item.kv_sequence_len);
-        has_caches = has_caches or item.state.qwen35_linear_cache != null;
+        has_caches = has_caches or item.state.recurrent_state_cache != null;
         has_positions = has_positions or item.state.qwen3vl_mrope_position_delta != null;
     };
     const physical_rows = if (uses_workspace) source.len else if (packed_lengths) |lengths| try gpt_arch.packedQueryRowCount(lengths) else try std.math.mul(usize, source.len, max_query);
     if (mixed and full_positions == null and has_positions and max_query != 1) return error.Qwen3VlMixedBatchMropeUnsupported;
     if (full_positions) |positions| if (positions.len != try std.math.mul(usize, physical_rows, 3)) return error.InvalidQwen3VlMropeShape;
     const needs_positions = full_positions != null or has_positions or (uses_workspace and packed_lengths != null);
-    const caches: ?[]?*gpt_arch.Qwen35LinearCache = if (!has_caches) null else if (comptime uses_workspace) storage.caches[0..source.len] else try allocator.?.alloc(?*gpt_arch.Qwen35LinearCache, source.len);
+    const caches: ?[]?*gpt_arch.RecurrentStateCache = if (!has_caches) null else if (comptime uses_workspace) storage.caches[0..source.len] else try allocator.?.alloc(?*gpt_arch.RecurrentStateCache, source.len);
     errdefer if (allocator) |owner| if (caches) |owned| owner.free(owned);
     const batch = if (comptime uses_workspace) storage.batch[0..source.len] else try allocator.?.alloc(gpt_arch.DecodeContext.KvBatchView, source.len);
     errdefer if (allocator) |owner| owner.free(batch);
@@ -153,13 +153,13 @@ fn assemble(comptime mixed: bool, storage: anytype, source: Source(mixed), seq_l
         if (!context.usesPagedKv()) return error.MixedBatchDecodeModes;
         if (!mixed) {
             if (context.total_sequence_len != first.total_sequence_len or context.query_sequence_len != first.query_sequence_len or context.kv_sequence_len != first.kv_sequence_len or context.kv_position_offset != first.kv_position_offset or
-                (context.qwen35_linear_cache != null) != (caches != null) or (context.mrope_positions != null) != (positions != null)) return error.IncompatibleBatchDecodeContext;
+                (context.recurrent_state_cache != null) != (caches != null) or (context.mrope_positions != null) != (positions != null)) return error.IncompatibleBatchDecodeContext;
         }
         if (full_positions == null) if (positions) |owned| {
             const axes = context.mrope_positions orelse return error.Qwen3VlMropePositionsRequired;
             for (0..3) |axis| owned[axis * source.len + index] = axes[axis];
         };
-        if (caches) |owned| owned[index] = context.qwen35_linear_cache;
+        if (caches) |owned| owned[index] = context.recurrent_state_cache;
         // Copy the complete physical KV view once for every layout. Task
         // adapters never reconstruct pool, ring or storage ownership metadata.
         batch[index] = .{
@@ -212,13 +212,13 @@ test "decode batch metadata unwinds allocations without retiring borrowed KV or 
     defer first.deinit();
     var second = NativeDecodeState.initPaged(a, &manager, pool, null);
     defer second.deinit();
-    try first.ensureQwen35LinearCache(config);
-    try second.ensureQwen35LinearCache(config);
+    try first.ensureRecurrentStateCache(config);
+    try second.ensureRecurrentStateCache(config);
     try first.notePrefill(6);
     try second.notePrefill(6);
     first.qwen3vl_mrope_position_delta = -3;
     second.qwen3vl_mrope_position_delta = -2;
-    second.qwen35_linear_cache.?.layers[0].recurrent[0] = 99;
+    second.recurrent_state_cache.?.layers[0].recurrent[0] = 99;
     const Check = struct {
         fn run(allocator: std.mem.Allocator, states: []const *NativeDecodeState) !void {
             var uniform = try buildUniform(allocator, states, 7, 1);
@@ -236,7 +236,7 @@ test "decode batch metadata unwinds allocations without retiring borrowed KV or 
         }
     };
     try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Check.run, .{@as([]const *NativeDecodeState, &.{ &first, &second })});
-    try std.testing.expectEqual(@as(f32, 99), second.qwen35_linear_cache.?.layers[0].recurrent[0]);
+    try std.testing.expectEqual(@as(f32, 99), second.recurrent_state_cache.?.layers[0].recurrent[0]);
     try first.appendGeneratedToken();
     try std.testing.expectEqual(@as(usize, 7), first.total_tokens);
 }

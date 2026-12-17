@@ -86,6 +86,8 @@ pub const regions = r.regions(&.{
     r.shared(r.metalFamily("reduce.rows", @import("native/metal_reduce_rows.zig")), &.{.{ .operation = "statistics.tree", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .precision = "F32 maximum/sum; original nonfinite and empty-row policy", .schedule = "256-lane halving shared tree; native softmax/log-softmax and reduction epilogues" }}),
     r.metalFamily("reduce.scan", @import("native/metal_reduce_scan.zig")),
     r.metalFamily("reduce.gated_delta_norm", @import("native/metal_reduce_gated_delta_norm.zig")),
+    r.metalFamily("recurrence.gated_delta_step", @import("native/metal_gated_delta_step.zig")),
+    r.cudaFamily("recurrence.gated_delta_step", @import("native/cuda_gated_delta_step.zig")),
     r.metalFamily("reduce.recurrent_norm", @import("native/metal_reduce_recurrent_norm.zig")),
     r.metalFamily("reduce.recurrent_norm_cached", @import("native/metal_reduce_recurrent_norm_cached.zig")),
     r.shared(r.metalFamily("reduce.sample", @import("native/metal_reduce_sample.zig")), &.{
@@ -129,6 +131,8 @@ pub const regions = r.regions(&.{
     r.metalFamily("quant_metal.dense_f32_1x", @import("native/metal_quant_metal_dense_f32_1x.zig")),
     r.metalFamily("quant_metal.dense_f16_1x", @import("native/metal_quant_metal_dense_f16_1x.zig")),
     r.metalFamily("quant_metal.dense_bf16_1x", @import("native/metal_quant_metal_dense_bf16_1x.zig")),
+    r.metalFamily("quant_metal.dense_gemv", @import("native/metal_quant_metal_dense_gemv.zig")),
+    r.metalFamily("quant_metal.row_gemv", @import("native/metal_quant_metal_row_gemv.zig")),
     r.metalFamily("quant_metal.dense_f32_multi_row", @import("native/metal_quant_metal_dense_f32_multi_row.zig")),
     r.metalFamily("quant_metal.dense_f16_multi_row", @import("native/metal_quant_metal_dense_f16_multi_row.zig")),
     r.metalFamily("quant_metal.dense_bf16_multi_row", @import("native/metal_quant_metal_dense_bf16_multi_row.zig")),
@@ -141,6 +145,8 @@ pub const regions = r.regions(&.{
     r.cudaFamily("quant_cuda.linear_f32_tile", @import("native/cuda_quant_cuda_linear_f32_tile.zig")),
     r.cudaFamily("quant_cuda.q8_0_tile", @import("native/cuda_quant_cuda_q8_0_tile.zig")),
     r.cudaFamily("quant_cuda.quantize_q8_1", @import("native/cuda_quant_cuda_quantize_q8_1.zig")),
+    r.cudaFamily("quant_cuda.q4_q8", @import("native/cuda_quant_cuda_q4_q8.zig")),
+    r.cudaFamily("quant_cuda.q6_q8_head", @import("native/cuda_quant_cuda_q6_q8_head.zig")),
     r.cudaFamily("quant_cuda.q4_0_tile", @import("native/cuda_quant_cuda_q4_0_tile.zig")),
     r.cudaFamily("quant_cuda.tc_hmma", @import("native/cuda_quant_cuda_tc_hmma.zig")),
     r.cudaFamily("quant_cuda.k_quant", @import("native/cuda_quant_cuda_k_quant.zig")),
@@ -163,10 +169,16 @@ pub const regions = r.regions(&.{
     r.metalFamily("attention.shifted_window", @import("native/metal_attention_shifted_window.zig")),
     r.metalFamily("attention.dense_causal_sg", @import("native/metal_attention_dense_causal_sg.zig")),
     r.metalFamily("attention.gqa_split", @import("native/metal_attention_gqa_split.zig")),
+    r.metalFamily("attention.decode_wide", @import("native/metal_attention_decode_wide.zig")),
+    // Single-query decode attention as the schedule every backend shares
+    // (lib/tile/src/decode_attention.zig).
+    r.metalSourceFamily("attention.decode_shared", @import("antfly_tile").decode_attention.renderEntries(.{ .name = "antfly_decode_attention_f16" }, .metal)),
     r.cudaFamily("attention.block", @import("native/cuda_attention_block.zig")),
     r.cudaFamily("attention.f32_hd64_prefill", @import("native/cuda_attention_f32_hd64_prefill.zig")),
     r.cudaFamily("attention.gqa_fast", @import("native/cuda_attention_gqa_fast.zig")),
     r.cudaFamily("attention.gqa_decode", @import("native/cuda_attention_gqa_decode.zig")),
+    r.cudaFamily("attention.gqa_decode_wide", @import("native/cuda_attention_decode_wide.zig")),
+    r.cudaSourceFamily("attention.decode_shared_cuda", @import("antfly_tile").decode_attention.renderEntries(.{ .name = "antfly_decode_attention_f16" }, .cuda)),
     r.cudaFamily("attention.qkv_tiled", @import("native/cuda_attention_qkv_tiled.zig")),
     r.cudaFamily("attention.warp", @import("native/cuda_attention_warp.zig")),
     r.cudaFamily("attention.ragged_tc", @import("native/cuda_attention_ragged_tc.zig")),
@@ -183,7 +195,7 @@ pub const regions = r.regions(&.{
     r.cudaSourceFamily("sampling.categorical", @embedFile("native/cuda/categorical_entropy.cu")),
     r.cudaSourceFamily("kv.storage.direct", @embedFile("native/cuda/kv_storage.cu")),
     r.cudaSourceFamily("normalization.direct", @embedFile("native/cuda/normalization_direct.cu")),
-    r.cudaSourceFamily("projection.q4q8.rows", program.render(@embedFile("native/cuda/q4_q8_rows.cu"), cuda_phases.projection)),
+    r.cudaSourceFamily("projection.q4q8.rows", program.render(@import("antfly_tile").q4_q8_projection.rows_impl_source, cuda_phases.projection)),
     r.shared(r.shared(r.cudaSourceFamily("projection.direct", program.render(@embedFile("native/cuda/projection_direct.cu"), cuda_phases.projection)), &.{ .{ .operation = "statistics.tree", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .source_index = 21, .export_name = "antfly_linear_q4_k_qkv_nobias_f32_tiled", .precision = "F32 existing tree association and nonfinite policy", .schedule = "native scratch publication and exact halving stages" }, .{ .operation = "statistics.tree", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .source_index = 22, .export_name = "antfly_linear_q4_k_q4_k_f32_qkv_nobias_tiled", .precision = "F32 existing tree association and nonfinite policy", .schedule = "native scratch publication and exact halving stages" } }), &.{ pairedProjectionUse(11, "antfly_linear_q4_0_pair_activation_f32_tile4_w4"), pairedProjectionUse(12, "antfly_linear_q4_0_pair_activation_q8_1_f32_tile8") }),
     // Preserve existing source keys after retiring the unused single-block selector.
     r.cudaFamily("selection.direct.0", struct {

@@ -592,9 +592,18 @@ pub const Trainer = struct {
         return self.nextOwned(control) catch |err| return self.memory_failures.report(err);
     }
 
+    fn localPosition(self: *const Trainer, pos: run.Position) run.Position {
+        const group = self.optimizer.collective orelse return pos;
+        const slice = group.world.slice(pos.offset, pos.offset + pos.count);
+        var local = pos;
+        local.offset = @intCast(slice.start);
+        local.count = @intCast(slice.end - slice.start);
+        return local;
+    }
+
     fn nextOwned(self: *Trainer, control: ?Control) !?Report {
         try check(control);
-        const pos = try self.run_plan.position(self.optimizer.identity(), self.optimizer.owner.accum_count);
+        const pos = self.localPosition(try self.run_plan.position(self.optimizer.identity(), self.optimizer.owner.accum_count));
         if (pos.complete) return null;
         if (pos.requires_flush) {
             self.memory_failures.begin(.optimizer);
@@ -712,6 +721,17 @@ pub const Trainer = struct {
                 };
                 try observe(fixture.observer_context, .{ .backend = &self.cb, .prepared = prepared, .result = &result, .gradients = gradients, .optimizer_loss = optimizer_loss, .zero_loss_fallback = zero_loss_fallback });
             };
+        }
+        // A rank missing an optional head contributes zeros only if a peer
+        // used that head. Globally absent slots retain their Adam step/moments.
+        if (self.optimizer.collective) |group| {
+            const presence = try scratch.alloc(f32, routes.len);
+            defer scratch.free(presence);
+            for (routes, presence) |route, *flag| flag.* = if (route.kind == .absent) 0 else 1;
+            try group.control(&self.backend.cuda_backend.?.ctx, presence);
+            for (routes, presence) |*route, flag| {
+                if (flag != 0 and route.kind == .absent) route.* = .{ .kind = .computed_zero };
+            }
         }
         var gradient_control_bytes: usize = 0;
         const updated = if (self.options.execution == .native) cpu: {
@@ -843,7 +863,7 @@ pub const Trainer = struct {
             pos = self.run_plan.position(following, accum) catch return null;
         }
         if (pos.complete or pos.count == 0) return null;
-        return pos;
+        return self.localPosition(pos);
     }
 
     fn encodeTeacher(teacher: Teacher, a: Allocator, inputs: []const processor.Item, prepared: *const processor.PreparedBatch) anyerror!TeacherStates {

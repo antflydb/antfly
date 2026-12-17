@@ -29,7 +29,7 @@ pub const Layout = struct {
     pub fn init(config: Config, header_size: usize, header_alignment: usize) !Layout {
         if (header_alignment == 0 or !std.math.isPowerOfTwo(header_alignment) or header_size % header_alignment != 0) return error.InvalidModelConfig;
         var linear: usize = 0;
-        for (0..config.num_hidden_layers) |layer| if (config.layerUsesQwen35LinearAttention(layer) and !config.qwen35_device_only_state) {
+        for (0..config.num_hidden_layers) |layer| if (config.layerUsesQwen35LinearAttention(layer) and !config.recurrent_device_only_state) {
             linear += 1;
         };
         const key = try std.math.mul(usize, config.qwen35_linear_num_key_heads, config.qwen35_linear_key_head_dim);

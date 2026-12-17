@@ -74,6 +74,33 @@ python3 "$bench" --engine vllm --model "$model" --runs 3 --prompt-seed qwen4-nvf
 
 To include four simultaneous 9K prompts, start the native worker with `--max-work-units 96` and add `--concurrent-long` to both benchmark commands. Both engines receive the same four seeded prompts. Each concurrent reply is checked against its serial replay.
 
+## Fine-tune the vocabulary head on GB10
+
+The trainer fits a text LoRA adapter for the BF16 `lm_head` of `RadixArk/Qwen4-35B-A3B-NVFP4`. The native CUDA decoder computes the hidden state that predicts each token of the final assistant reply, including the turn-end token. It uses the serving chat template with reasoning off and teacher-forces the reply through the frozen decoder. Prompt plus reply must fit the 2,048-position F16 cache. The Zig trainer updates both FP32 adapter matrices with the repository’s CUDA training kernels and cuBLASLt. Training and merging require no Python packages.
+
+Use UTF-8 JSONL for training and evaluation, with one conversation per line and up to 64 MiB per file. Earlier assistant turns supply context. The last message supplies the labels.
+
+```json
+{"messages":[{"role":"user","content":"What word labels a blue square?"},{"role":"assistant","content":"Cobalt"}]}
+```
+
+Run the Zig executable from the repository root. Set `MODEL_DIR` to the downloaded ModelOpt checkpoint directory containing `model.safetensors.index.json` and the compatibility tokenizer.
+
+```sh
+(cd zig && zig build inference-qwen4-train-cuda -Dcuda=true -Doptimize=ReleaseFast)
+trainer=zig/zig-out/bin/antfly-inference-qwen4-train-cuda
+"$trainer" train "$MODEL_DIR" train.jsonl adapter \
+  --eval-dataset eval.jsonl --rank 8 --steps 32 --batch-size 16
+"$trainer" merge "$MODEL_DIR" adapter merged-qwen4
+antfly inference chat "$PWD/merged-qwen4" --backend cuda --temperature 0 --reasoning-effort off
+```
+
+Both commands create a fresh output directory. `--batch-size` counts supervised tokens per update. Training caches one FP32 feature row and label per supervised token on disk (8,196 bytes), reuses the rows across updates, and removes the cache on exit. The adapter directory contains `adapter_model.safetensors`, `adapter_config.json`, and `result.json` with token counts, mean token loss before and after fitting, and the frozen head fingerprint used by the merge command.
+
+Merging adds `B @ A` to the original vocabulary head and rounds it to BF16. It creates a private copy of the shard containing the head and hard-links the other shards when the filesystem supports it, falling back to copies across filesystems. Before publishing, the merger validates the SafeTensors layout of every staged shard and checks that each indexed tensor exists in its assigned shard. The resulting model directory can be loaded by the native CUDA chat or HTTP runtime.
+
+On the GB10, a rank-4 adapter trained for 16 updates with `--learning-rate 0.01` on the one-line example above. Held-out mean token loss fell from 3.3514 to 0.0000038. On the held-out wording `Name the label for a blue square.`, greedy native chat with the merged checkpoint returned `Cobalt` and emitted the turn-end token. The base checkpoint began `Here are some label options for a blue square:`. This smoke test checks the training-to-serving path on one label.
+
 ## Reasoning effort
 
 Qwen4 accepts `off`, `low`, `high`, and `xhigh`. Antfly defaults to `off` for compatibility. For the qualification runner, add `--reasoning-effort high` to a `--question` command. For interactive chat with a local GGUF model directory:

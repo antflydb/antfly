@@ -3257,6 +3257,7 @@ fn addCompatibilityManifestFacts(
         @intFromBool(man.isClipclapGgufBundle()),
         @intFromBool(man.glide_declared),
         @intFromBool(man.glide_unsupported),
+        @intFromBool(man.glide_midloop),
         @backingInt(man.glide_backbone),
     });
 }
@@ -4814,6 +4815,12 @@ pub const Node = struct {
     transcription_sessions: transcription_sessions.Registry,
     /// Coalesce cold VAD construction independently of the warm cache lock.
     silero_load_lock: std.atomic.Mutex = .unlocked,
+    /// Loaded shot-boundary models, one per installed publication. Entries
+    /// stay until shutdown because chunk requests borrow them; a model is a
+    /// few tens of MB and a new entry appears only when one is republished.
+    shot_models: std.ArrayList(*ShotModel) = .empty,
+    /// Guards `shot_models` and serializes shot-model inference.
+    shot_model_lock: std.atomic.Mutex = .unlocked,
     /// Lazily allocates only while compatible native executor work is queued.
     /// Ownership is here, rather than the storage BackendRuntime, because Node
     /// owns resolved model generations and concrete fused executor callbacks.
@@ -5127,6 +5134,8 @@ pub const Node = struct {
         // Release session-owned PCM and VAD residency before runtime teardown.
         self.transcription_sessions.deinit();
         self.host_caches.silero_weights.deinit(self.allocator);
+        for (self.shot_models.items) |entry| entry.destroy(self.allocator);
+        self.shot_models.deinit(self.allocator);
         self.allocator.destroy(self.host_caches);
         // The refresher borrows Node, its allocator, and the models directory.
         // Cancel and join it before releasing any of those dependencies.
@@ -9974,7 +9983,7 @@ pub const Node = struct {
                 var serial = try qwen3vl_projector.encodeProjectedImagesResidentWithPublication(&cb, a, cfg, &.{bytes}, .{}, feature_admission);
                 defer serial.deinitWithCleanup(publication_current);
                 const tensor = serial.device_embeddings orelse return error.ExpectedResidentVisionFeatures;
-                if (comptime build_options.enable_cuda) if (cb.kind() == .cuda) {
+                if (comptime build_options.enable_cuda) if (cb.isDirect(.cuda)) {
                     const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
                     try std.testing.expectEqual(download_before, compute.stats.d2h_bytes);
                     const actual: *const @import("../ops/cuda/cuda_compute.zig").CudaTensor = @ptrCast(@alignCast(tensor));
@@ -10571,8 +10580,8 @@ pub const Node = struct {
         var cfg = session_factory.getGptConfig(model.session) orelse return error.UnsupportedGeneratorProvider;
         cfg.compact_qwen35_kv = metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_COMPACT_KV");
         const backend: runtime.kv.pool.BackendKind = if (model.session.backend() == .cuda) .cuda else .metal;
-        cfg.qwen35_device_only_state = cfg.hasQwen35VisionArchitectureContract() and
-            ((backend == .cuda and cfg.qwen35_device_only_state) or
+        cfg.recurrent_device_only_state = cfg.hasQwen35VisionArchitectureContract() and
+            ((backend == .cuda and cfg.recurrent_device_only_state) or
                 (metal_runtime.appleSimdgroupDeviceDefault() and metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_DEVICE_RECURRENT_STATE")));
         // Resident vision has its own fail-closed execution contract. A single
         // ordinary Metal page need not enable batched decoder or frame tuning.
@@ -11282,7 +11291,7 @@ pub const Node = struct {
         };
         // Charge CUDA histories and side weights to the device envelope, and
         // omit host matrices that this explicitly selected core cannot use.
-        if (backend == .cuda) cfg.qwen35_device_only_state = true;
+        if (backend == .cuda) cfg.recurrent_device_only_state = true;
         const kv_dtype = first.control.reader_cache_dtype orelse session_factory.recommendedKvDTypeForSession(model.session, backend);
         var group_control = executor_microbatch.ExecutionControl{ .items = items };
         const control = self.bindExecutionControl(items[0].control.io, .{ .ptr = &group_control, .check_fn = executor_microbatch.ExecutionControl.check });
@@ -11436,7 +11445,7 @@ pub const Node = struct {
         start.store(true, .release);
         for (threads[0..spawned]) |thread| thread.join();
         if (comptime build_options.enable_metal) {
-            if (cb.kind() == .metal and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
+            if (cb.isDirect(.metal) and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
                 const metal: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
                 const raw = metal.provider_impl.raw_decode_runtime;
                 const usage = metal_runtime.runtimeMemorySnapshot(raw);
@@ -13407,6 +13416,114 @@ pub const Node = struct {
         return handle;
     }
 
+    const native_transnetv2_mod = @import("../native_transnetv2.zig");
+
+    /// The shot-boundary model chunk requests use for `video_shot_cuts`.
+    pub const default_shot_model = "transnetv2";
+
+    const ShotModel = struct {
+        path: []u8,
+        publication: @FieldType(ResolvedModel, "publication"),
+        /// SHA-256 of the ONNX export; the recipe identity in plan identity.
+        digest: [64]u8,
+        model: native_transnetv2_mod.Model,
+        admission: ?runtime.tier.memory.AdmissionLease,
+
+        fn destroy(self: *ShotModel, a: std.mem.Allocator) void {
+            self.model.deinit();
+            if (self.admission) |*lease| lease.release();
+            a.free(self.path);
+            a.destroy(self);
+        }
+    };
+
+    /// Resolve and load the shot-boundary model, reusing a loaded copy of
+    /// the same publication. The returned model lives until shutdown.
+    fn shotModel(self: *Node, a: std.mem.Allocator, io: std.Io, control: InferenceExecutionControl) !*ShotModel {
+        const selected = self.resolveRequestModelSelection(a, io, default_shot_model, "classifiers") catch |err| switch (requestModelResolutionErrorKind(err)) {
+            .missing => return error.ShotModelUnavailable,
+            else => return err,
+        };
+        defer a.free(selected.path);
+        try selected.verify(a, io);
+        try control.lockWithPoll(&self.shot_model_lock, 100 * std.time.ns_per_us);
+        defer self.shot_model_lock.unlock();
+        for (self.shot_models.items) |entry| {
+            if (std.mem.eql(u8, entry.path, selected.path) and std.meta.eql(entry.publication, selected.publication)) return entry;
+        }
+        var publication_lease = try @import("../registry/publication_lease.zig").Lease.shared(a, io, selected.path);
+        defer publication_lease.deinit(io);
+        var artifacts = try @import("../registry/published_artifacts.zig").PublishedArtifacts.init(a, io, selected.path, .{ .publication = selected.publication });
+        defer artifacts.deinit();
+        const max_bytes = 128 * 1024 * 1024;
+        for ([_][]const u8{ "transnetv2.onnx", "onnx/model.onnx", "model.onnx" }) |candidate| {
+            const path = (try artifacts.resolve(candidate)) orelse continue;
+            a.free(path);
+            const bytes = artifacts.read(candidate, max_bytes) catch |err| switch (err) {
+                error.FileNotFound => return error.ModelArtifactsChanging,
+                else => return err,
+            };
+            defer a.free(bytes);
+            var admission = try self.model_manager.admitHostWeights(bytes.len * 3 + 8 * 1024 * 1024);
+            errdefer admission.release();
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+            // A listed file is authoritative: a corrupt export fails here
+            // rather than falling through to a sibling.
+            var model = native_transnetv2_mod.Model.loadFromBytes(self.allocator, io, bytes, .native) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.UnsupportedShotModel,
+            };
+            errdefer model.deinit();
+            try admission.retain(.{ .host_weight_bytes = model.weight_bytes });
+            const entry = try self.allocator.create(ShotModel);
+            errdefer self.allocator.destroy(entry);
+            entry.* = .{ .path = try self.allocator.dupe(u8, selected.path), .publication = selected.publication, .digest = std.fmt.bytesToHex(digest, .lower), .model = model, .admission = admission };
+            errdefer self.allocator.free(entry.path);
+            try self.shot_models.append(self.allocator, entry);
+            return entry;
+        }
+        return error.UnsupportedShotModel;
+    }
+
+    /// One chunk request's shot analysis (`policy.video_shot_cuts`). The
+    /// source is decoded and analyzed only as far as window placement asks.
+    const ShotChunkAnalysis = struct {
+        node: *Node,
+        allocator: std.mem.Allocator,
+        control: InferenceExecutionControl,
+        model: *ShotModel,
+        recipe: [80]u8 = undefined,
+        recipe_len: usize = 0,
+        analysis: ?native_transnetv2_mod.Analysis = null,
+        source_len: usize = 0,
+
+        fn init(node: *Node, a: std.mem.Allocator, io: std.Io, control: InferenceExecutionControl) !ShotChunkAnalysis {
+            var result = ShotChunkAnalysis{ .node = node, .allocator = a, .control = control, .model = try node.shotModel(a, io, control) };
+            result.recipe_len = (try std.fmt.bufPrint(&result.recipe, "transnetv2-v1:{s}", .{result.model.digest})).len;
+            return result;
+        }
+
+        fn deinit(self: *ShotChunkAnalysis) void {
+            if (self.analysis) |*analysis| analysis.deinit();
+        }
+
+        fn hook(self: *ShotChunkAnalysis) @import("../pipelines/media_chunking.zig").ShotAnalysis {
+            return .{ .context = self, .cut = cut, .recipe_id = self.recipe[0..self.recipe_len] };
+        }
+
+        fn cut(raw: *anyopaque, encoded: []const u8, from: i64, before: i64) anyerror!?i64 {
+            const self: *ShotChunkAnalysis = @ptrCast(@alignCast(raw));
+            try self.control.lockWithPoll(&self.node.shot_model_lock, 100 * std.time.ns_per_us);
+            defer self.node.shot_model_lock.unlock();
+            if (self.analysis == null) {
+                self.analysis = try native_transnetv2_mod.Analysis.init(self.allocator, &self.model.model, .{});
+                self.source_len = encoded.len;
+            } else if (encoded.len != self.source_len) return error.InvalidChunkCoordinates;
+            return self.analysis.?.cut(encoded, self.control, from, before);
+        }
+    };
+
     /// Diarize a whole recording into a region timeline. `options` name the
     /// diarizer and speaker limit; the control's audio execution pin, when
     /// present, fixes the diarizer revision. Caller deinits the timeline.
@@ -13673,6 +13790,7 @@ pub const Node = struct {
         request: @import("antfly_decisions").Request,
         selected: ResolvedModel,
         max_input_tokens: ?usize,
+        max_decoded_pixels: ?u64,
     };
     const ExtractionV2Input = union(enum) {
         json: []const u8,
@@ -13908,7 +14026,10 @@ pub const Node = struct {
         const loaded = handle.get();
         const head = session_factory.getGlideHead(loaded.session) orelse return error.UnsupportedDecideModel;
         glide_pipeline.trace.mark("acquire model");
+        var media = try @import("../pipelines/glide_images.zig").prepare(a, scratch, loaded.session, session_factory.getGptConfig(loaded.session), request.items, states, decision.max_decoded_pixels, effective);
+        defer media.deinit();
         const options = glide_pipeline.Options{
+            .images = media.rows,
             .max_input_tokens = decision.max_input_tokens,
             // Native forwards allocate their activations on the bounded
             // request heap. Leave half of it for prompts and results (as
@@ -17030,6 +17151,9 @@ pub const Node = struct {
         // is separate from per-window model scratch and buffered result ownership.
         var source_permit = try self.model_manager.admitHostPreflight(request.native_transport_bytes);
         defer source_permit.release();
+        var shot_analysis: ?ShotChunkAnalysis = if (request.policy.video_shot_cuts) try ShotChunkAnalysis.init(self, a, io, control) else null;
+        defer if (shot_analysis) |*state| state.deinit();
+        if (shot_analysis) |*state| request.shot_analysis = state.hook();
         var runner = try chunks.Runner.init(bounded_source.allocator(), request, .{ .context = &adapter, .video_session = if (loaded) |model| model.session else null, .model = .{ .planning_identity = planning_identity, .context_tokens = capacity, .max_text_bytes = contract.batch.max_text_bytes_per_item orelse 16 * 1024 * 1024, .min_audio_ns = if (manifest.embedding_style == .embedding_gemma2) 11 * std.time.ns_per_ms else 0 }, .describe = Adapter.describe, .count_text = Adapter.count, .count_overlap = Adapter.overlap, .audio_tokens = Adapter.audioTokens, .preflight = Adapter.preflight, .embed = Adapter.embed, .embed_video_batch = if (manifest.embedding_style == .embedding_gemma2) Adapter.embedVideoBatch else null, .prepare_video_outputs = if (observe_frames) MediaOutputExecution.prepareVideo else null, .start_video = if (!observe_frames) Adapter.startVideo else null }, control, sink);
         var failure: ?anyerror = null;
         const summary = runner.run() catch |err| blk: {
@@ -17087,6 +17211,7 @@ pub const Node = struct {
                 writer.close() catch {};
                 return ctx.response.build();
             }
+            if (err == error.ShotModelUnavailable or err == error.UnsupportedShotModel) return ctx.status(422).json(.{ .@"error" = @errorName(err), .message = "video_shot_cuts requires the local TransNet V2 shot-boundary model; pull transnetv2" });
             return ctx.status(if (err == error.StaleChunkContinuation or err == error.EmbeddingIdentityMismatch or err == error.SourceVersionChanged) @as(u16, 409) else if (err == error.MemoryBudgetExceeded or err == error.ResourceTemporarilyUnavailable) @as(u16, 503) else @as(u16, 400)).json(.{ .@"error" = @errorName(err), .message = "model-aware chunk request could not be initialized" });
         };
         return results.finish(ctx, try results.response(request, if (boundary) |value| .{ .model = value.model, .task_type = if (value.kind == .diarize) "DIARIZE" else if (value.kind == .transcribe) "TRANSCRIBE" else value.task_type, .dimensions = value.dimensions, .model_identity = value.model_identity } else target, execution));
@@ -20542,6 +20667,38 @@ pub const Node = struct {
                                 } else {
                                     return error.UnsupportedGenerateMediaMimeType;
                                 }
+                            } else if (std.mem.eql(u8, ptype, "input_audio")) {
+                                // OpenAI's audio part: base64 data and its format.
+                                media_part_count += 1;
+                                if (media_part_count > max_generate_media_parts_per_item)
+                                    return error.GenerateMediaPartLimitExceeded;
+                                const input = obj.get("input_audio") orelse return error.GenerateMediaContentPartMissingData;
+                                if (input != .object) return error.GenerateMediaContentPartMissingData;
+                                const data_value = input.object.get("data") orelse return error.GenerateMediaContentPartMissingData;
+                                if (data_value != .string) return error.GenerateMediaContentPartMissingData;
+                                if (input.object.get("format")) |format| {
+                                    if (format != .string) return error.UnsupportedGenerateMediaMimeType;
+                                    const known = [_][]const u8{ "wav", "mp3", "m4a", "mp4", "aac", "ogg", "opus", "flac", "webm" };
+                                    for (known) |name| {
+                                        if (std.ascii.eqlIgnoreCase(name, format.string)) break;
+                                    } else return error.UnsupportedGenerateMediaMimeType;
+                                }
+                                const decoded_payload = decodeMediaDataWithBudget(allocator, data_value.string, media_budget) catch |err| switch (err) {
+                                    error.OutOfMemory, error.RemoteContentTooLarge => return err,
+                                    else => return error.InvalidGenerateMediaBase64,
+                                };
+                                defer if (decoded_payload.mime_type) |mime_type| allocator.free(mime_type);
+                                var owns_decoded_data = true;
+                                errdefer if (owns_decoded_data) allocator.free(decoded_payload.data);
+                                if (decoded_payload.mime_type) |mime_type| if (!std.ascii.startsWithIgnoreCase(mime_type, "audio/"))
+                                    return error.GenerateMediaDataMimeTypeMismatch;
+                                try decoded_audio.ensureUnusedCapacity(allocator, 1);
+                                try decoded_audio_owned.ensureUnusedCapacity(allocator, 1);
+                                decoded_audio.appendAssumeCapacity(decoded_payload.data);
+                                decoded_audio_owned.appendAssumeCapacity(true);
+                                owns_decoded_data = false;
+                                try msg_audio.append(allocator, decoded_payload.data);
+                                try msg_parts.append(allocator, .{ .audio = msg_audio.items.len - 1 });
                             } else {
                                 return error.UnsupportedGenerateContentPart;
                             }
@@ -28831,7 +28988,7 @@ pub const Node = struct {
             // Legacy typed requests do not carry a redundant method field.
             _ = envelope.object.swapRemove("decision_method");
         };
-        const public_request = try decision_api.parseValue(a, envelope);
+        const public_request = try decision_api.parseValueWithImageEvidence(a, envelope);
         const request = public_request.inner;
         glide_trace.mark("parse");
         var owned_io: ?std.Io.Threaded = null;
@@ -28848,6 +29005,7 @@ pub const Node = struct {
             try self.loadBoundManifest(a, path, true, selected_control);
         defer manifest.deinit();
         glide_trace.mark("manifest");
+        try validateDecisionMessageEvidence(&manifest, public_request.items);
         if (manifest.embedding_style == .embedding_gemma2) {
             if (request.long_document.mode == .window) return error.UnsupportedDecisionWindowing;
             return self.decideEmbeddingSimilarity(allocator, a, path, public_request, owner, selected_control);
@@ -28864,12 +29022,28 @@ pub const Node = struct {
             for (request.questions) |question| max_labels = @max(max_labels, question.labels.len);
             const texts = try a.alloc([]const u8, public_request.items.len);
             for (public_request.items, texts) |item, *text| text.* = item.input;
-            try validateTextExecutorInvocation(contract, texts.len, texts, 0, 0, max_labels, glide_input.schema_bytes);
+            var media_bytes: usize = 0;
+            var max_images: usize = 0;
+            for (public_request.items) |item| {
+                max_images = @max(max_images, item.images.len);
+                for (item.images) |image| media_bytes += try std.base64.standard.Decoder.calcSizeForSlice(image.encoded);
+            }
+            try validateInferenceExecutorInvocation(contract, .{
+                .item_count = texts.len,
+                .text_bytes_per_item = maxTextBytes(texts),
+                .media_parts_per_item = max_images,
+                .encoded_media_bytes = media_bytes,
+                .has_text = true,
+                .has_image = max_images > 0,
+                .candidates_per_request = max_labels,
+                .schema_bytes = glide_input.schema_bytes,
+            });
             glide_trace.mark("contract");
             var extraction = try self.extractV2WithAdmission(a, .{ .decide_glide = .{
                 .request = public_request,
                 .selected = selected,
                 .max_input_tokens = contract.batch.max_input_tokens_per_item,
+                .max_decoded_pixels = contract.batch.max_decoded_pixels,
             } }, owner, selected_control, failure, null, "decide");
             defer extraction.deinit();
             glide_trace.mark("admission teardown");
@@ -29809,7 +29983,12 @@ pub const Node = struct {
         return switch (err) {
             error.EmbeddingIdentityMismatch => ctx.status(409).json(.{ .@"error" = "MODEL_IDENTITY_MISMATCH", .message = @errorName(err) }),
             error.InvalidEmbeddingCalibration, error.EmbeddingCalibrationMismatch, error.UnqualifiedEmbeddingCalibration => ctx.status(400).json(.{ .@"error" = "INVALID_CALIBRATION", .message = @errorName(err) }),
-            error.DecideRequestLimitExceeded => ctx.status(413).json(.{ .@"error" = "REQUEST_TOO_LARGE", .message = @errorName(err) }),
+            error.DecideRequestLimitExceeded, error.DecisionLimitExceeded, error.VisionAdmissionExceeded => ctx.status(413).json(.{ .@"error" = "REQUEST_TOO_LARGE", .message = @errorName(err) }),
+            error.ImageDecodeFailed, error.ImageTooLarge => readImageErrorResponse(ctx, err),
+            error.InvalidDecisionSpecification,
+            error.UnsupportedGlideImages,
+            error.ImagePlaceholderCountMismatch,
+            error.ImageTokenCountMismatch,
             error.InvalidDecideRequest,
             error.InvalidGeneratorConfig,
             error.InvalidConstrainedGenerationConfig,
@@ -34207,7 +34386,7 @@ pub fn resolvedExecutorModalities(
         .text = manifest_text,
         .image = executor_kind.scoresRerankImages(),
     };
-    if (std.mem.eql(u8, resolved_task, "decide")) return .{ .text = manifest_text };
+    if (std.mem.eql(u8, resolved_task, "decide")) return .{ .text = manifest_text, .image = manifest_image and executor_kind == .native_vision_decisions };
     if (std.mem.eql(u8, resolved_task, "extract")) return .{
         .text = manifest_text,
         .image = manifest_image,
@@ -34867,6 +35046,7 @@ pub const ResolvedExecutorBatchImplementation = struct {
 /// loops cannot accidentally advertise native batching.
 pub const ResolvedExecutorKind = enum {
     native_generation,
+    native_vision_decisions,
     inkling2_generation,
     compatibility,
     /// Ordered groups are executed serially, with one vector per group.
@@ -34953,13 +35133,16 @@ fn resolvedExecutorKindForNode(node: *const Node, task: []const u8, manifest: *c
         node.lightOnCudaBatchEnabled() and node.lightOnReaderRows() > 1 and
         platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_BATCH", true))
         return .native_lighton_reader;
-    return resolvedExecutorKind(task, manifest);
+    const kind = resolvedExecutorKind(task, manifest);
+    if (kind == .native_vision_decisions and node.session_manager.required_backend != null and node.session_manager.required_backend != .cuda) return .compatibility;
+    return kind;
 }
 
 pub fn resolvedExecutorKind(
     resolved_task: []const u8,
     manifest: *const manifest_mod.ModelManifest,
 ) ResolvedExecutorKind {
+    if (build_options.enable_cuda and manifest.glide_vision and std.mem.eql(u8, resolved_task, "decide")) return .native_vision_decisions;
     if (std.mem.eql(u8, resolved_task, "generate") and manifest.isInkling2())
         return .inkling2_generation;
     if (std.mem.eql(u8, resolved_task, "generate") and
@@ -35052,6 +35235,7 @@ pub fn resolvedExecutorBatchImplementation(
         .max_items = max_items,
         .per_item_failures = std.mem.eql(u8, resolved_task, "generate") or executor_kind == .grouped_dense_embedding,
         .max_media_parts_per_item = switch (executor_kind) {
+            .native_vision_decisions => @import("../architectures/glide_decoder.zig").image_names.len,
             .grouped_dense_embedding => 64,
             else => null,
         },
@@ -35554,12 +35738,39 @@ fn resolvedSelectedExecutorContract(node: *Node, allocator: std.mem.Allocator, s
 
 fn executorMaxImages(resolved_task: []const u8) usize {
     if (std.mem.eql(u8, resolved_task, "read")) return max_read_batch_images;
+    if (std.mem.eql(u8, resolved_task, "decide")) return resolvedTaskMaxItems(resolved_task) * @import("../architectures/glide_decoder.zig").image_names.len;
     if (std.mem.eql(u8, resolved_task, "generate"))
         return std.math.mul(usize, max_generate_batch_items, max_generate_media_parts_per_item) catch
             std.math.maxInt(usize);
     if (std.mem.eql(u8, resolved_task, "embed")) return 64;
     if (std.mem.eql(u8, resolved_task, "extract")) return max_serial_family_batch_items;
     return 1;
+}
+
+/// Direct typed decisions accept message evidence only with a vision-capable GLiDE model.
+fn validateDecisionMessageEvidence(manifest: *const manifest_mod.ModelManifest, items: []const @import("antfly_decisions").Item) !void {
+    for (items) |item| {
+        if (!item.from_messages) continue;
+        if (!manifest.glide_vision) return error.UnsupportedInferenceFeature;
+        for (item.images) |image| {
+            if (!manifestAcceptsExecutorMime(manifest, image.mime)) return error.UnsupportedInferenceMimeType;
+        }
+    }
+}
+
+test "direct GLiDE decision messages require the appropriate model and media capabilities" {
+    var manifest = manifest_mod.ModelManifest{ .allocator = std.testing.allocator, .model_type = .classifier };
+    const Item = @import("antfly_decisions").Item;
+    const text_messages = Item{ .input = "hello", .from_messages = true };
+    try validateDecisionMessageEvidence(&manifest, &.{.{ .input = "hello" }});
+    try std.testing.expectError(error.UnsupportedInferenceFeature, validateDecisionMessageEvidence(&manifest, &.{text_messages}));
+    manifest.glide_vision = true;
+    try validateDecisionMessageEvidence(&manifest, &.{text_messages});
+    const gif = Item{ .input = "", .images = &.{.{ .mime = "image/gif", .encoded = "AA==" }}, .from_messages = true };
+    try std.testing.expectError(error.UnsupportedInferenceMimeType, validateDecisionMessageEvidence(&manifest, &.{gif}));
+    var caps = [_][]const u8{"inference.mime_type=image/gif"};
+    manifest.capabilities = &caps;
+    try validateDecisionMessageEvidence(&manifest, &.{gif});
 }
 
 fn manifestAcceptsExecutorMime(
@@ -35644,17 +35855,13 @@ test "framed transcription canonicalizes generic audio MIME from physical bytes"
 }
 
 fn validateEncodedImageMime(declared_mime_type: []const u8, bytes: []const u8) !void {
-    const physical = image_pipeline.mimeEssenceForEncoded(bytes) orelse return error.InvalidInferenceMedia;
-    try validateImageMimeEssence(declared_mime_type, physical);
+    const declared = data_uri_mod.mediaTypeEssence(declared_mime_type) catch return error.InvalidInferenceMedia;
+    try image_pipeline.validateEncodedMimeEssence(declared, bytes);
 }
 
 fn validateImageMimeEssence(declared_mime_type: []const u8, physical: []const u8) !void {
     const declared = data_uri_mod.mediaTypeEssence(declared_mime_type) catch return error.InvalidInferenceMedia;
-    if (!std.mem.eql(u8, declared, physical) and
-        !(std.mem.eql(u8, declared, "image/jpg") and std.mem.eql(u8, physical, "image/jpeg")))
-    {
-        return error.InvalidInferenceMedia;
-    }
+    try image_pipeline.validateMimeEssence(declared, physical);
 }
 
 fn measureExecutorDecodedImages(
@@ -37789,6 +37996,29 @@ test "generate parser consumes generic image and audio media parts strictly" {
     try std.testing.expectEqual(@as(usize, 3), messages.messages[0].content_parts.?.len);
     try std.testing.expect(messages.messages[0].content_parts.?[1] == .image);
     try std.testing.expect(messages.messages[0].content_parts.?[2] == .audio);
+
+    // OpenAI's audio part goes where it appears, like a generic one.
+    const input_audio_json =
+        \\{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AwQ=","format":"wav"}},{"type":"text","text":"transcribe"}]}]}
+    ;
+    var input_audio = try std.json.parseFromSlice(api.GenerateRequest, alloc, input_audio_json, .{ .ignore_unknown_fields = true });
+    defer input_audio.deinit();
+    var input_audio_budget = RequestMediaBudget.init(128);
+    var input_audio_messages = try node.parseGenerateMessagesWithBudget(alloc, input_audio.value, &input_audio_budget);
+    defer input_audio_messages.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 3, 4 }, input_audio_messages.messages[0].audio_bytes.?[0]);
+    try std.testing.expect(input_audio_messages.messages[0].content_parts.?[0] == .audio);
+    try std.testing.expectEqualStrings("transcribe", input_audio_messages.messages[0].content_parts.?[1].text);
+    const input_audio_shape = generateRequestMediaShape(input_audio.value);
+    try std.testing.expect(input_audio_shape.has_audio);
+    try std.testing.expectEqual(@as(usize, "AwQ=".len), input_audio_shape.inline_transport_bytes);
+    const bad_format_json =
+        \\{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AwQ=","format":"midi"}}]}]}
+    ;
+    var bad_format = try std.json.parseFromSlice(api.GenerateRequest, alloc, bad_format_json, .{ .ignore_unknown_fields = true });
+    defer bad_format.deinit();
+    var bad_format_budget = RequestMediaBudget.init(128);
+    try std.testing.expectError(error.UnsupportedGenerateMediaMimeType, node.parseGenerateMessagesWithBudget(alloc, bad_format.value, &bad_format_budget));
 
     const unknown_json =
         \\{"model":"m","messages":[{"role":"user","content":[{"type":"metadata"}]}]}
@@ -42444,7 +42674,7 @@ test "extraction diagnostics preserve error codes and report limit counts and fe
     try std.testing.expect(std.mem.indexOf(u8, response.body.?, "sensitive") == null);
 }
 
-test "decide maps model resolution errors to client responses" {
+test "decide maps model resolution and invalid image evidence errors to client responses" {
     const cases = [_]struct { anyerror, u16, []const u8 }{
         .{ error.InvalidModelIdentifier, 400, "INVALID_REQUEST" },
         .{ error.ModelOutsideModelsDir, 400, "INVALID_REQUEST" },
@@ -42455,6 +42685,14 @@ test "decide maps model resolution errors to client responses" {
         .{ error.UnsupportedGlinerDecisionArtifact, 400, "INVALID_MODEL" },
         .{ error.UnsupportedGlinerDecisionBackend, 400, "INVALID_MODEL" },
         .{ error.UnsupportedGlinerDecisionGeometry, 413, "EXTRACTION_LIMIT_EXCEEDED" },
+        .{ error.InvalidDecisionSpecification, 400, "INVALID_REQUEST" },
+        .{ error.ImagePlaceholderCountMismatch, 400, "INVALID_REQUEST" },
+        .{ error.ImageTokenCountMismatch, 400, "INVALID_REQUEST" },
+        .{ error.UnsupportedGlideImages, 400, "INVALID_REQUEST" },
+        .{ error.ImageDecodeFailed, 400, "INVALID_IMAGE" },
+        .{ error.ImageTooLarge, 413, "IMAGE_TOO_LARGE" },
+        .{ error.DecisionLimitExceeded, 413, "REQUEST_TOO_LARGE" },
+        .{ error.VisionAdmissionExceeded, 413, "REQUEST_TOO_LARGE" },
         .{ error.InvalidDecideOutput, 500, "INFERENCE_FAILED" },
     };
     for (cases) |case| {
@@ -47892,6 +48130,15 @@ fn generateRequestMediaShapeWithAttachments(
                 shape.addImageUrl(image_url);
                 continue;
             }
+            if (std.mem.eql(u8, part_type.string, "input_audio")) {
+                const input = part.object.get("input_audio") orelse continue;
+                if (input != .object) continue;
+                const data = input.object.get("data") orelse continue;
+                if (data != .string) continue;
+                shape.addEncodedInline(data.string, false);
+                shape.has_audio = true;
+                continue;
+            }
             if (!std.mem.eql(u8, part_type.string, "media")) continue;
             const data = part.object.get("data") orelse continue;
             const mime = part.object.get("mime_type") orelse continue;
@@ -52593,6 +52840,7 @@ fn documentFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
     if (err == error.ReadTransientFailure) return ctx.status(502).json(.{ .@"error" = @errorName(err) });
     if (err == error.AudioTooLong) return audioDurationLimitResponse(ctx);
     if (err == error.SpeakerModelUnavailable) return ctx.status(422).json(.{ .@"error" = "SpeakerModelUnavailable", .message = "Diarization requires the local diarization model; pull nvidia/Nemotron-3-Diarization" });
+    if (err == error.ShotModelUnavailable or err == error.UnsupportedShotModel) return ctx.status(422).json(.{ .@"error" = @errorName(err), .message = "video_shot_cuts requires the local TransNet V2 shot-boundary model; pull transnetv2" });
     if (remoteContentRequestFailure(err)) |_| return remoteContentErrorResponse(ctx, err);
     if (isTransientInferenceCapacityError(err) or err == error.ResourceLimitExceeded or err == error.MemoryBudgetExceeded or err == error.Cancelled or err == error.Canceled or err == error.OutOfMemory) return inferenceFailureResponse(ctx, err);
     const name = @errorName(err);
@@ -53699,7 +53947,7 @@ test "LightOnOCR3 cohorts reserve one serialized vision peak and every retained 
 }
 
 test "LightOnOCR3 shared decoder envelope retains independent page state and outputs" {
-    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
+    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
     const decoder = runtime.tier.memory.AdmissionAmounts{ .backend_kv_bytes = 1234, .backend_scratch_bytes = 64 * 1024 * 1024 };
     const vision = runtime.tier.memory.AdmissionAmounts{ .host_scratch_bytes = 9012, .backend_scratch_bytes = 3456 };
     var ordinary = Node.LightOnCohortMemory{};
@@ -53729,7 +53977,7 @@ test "LightOnOCR3 shared decoder envelope retains independent page state and out
 }
 
 test "LightOnOCR3 batched prefill reserves its complete shared peak and independent page state" {
-    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
+    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
     const decoder = runtime.tier.memory.AdmissionAmounts{ .backend_kv_bytes = 1234, .backend_scratch_bytes = 64 * 1024 * 1024 };
     const vision = runtime.tier.memory.AdmissionAmounts{ .host_scratch_bytes = 9012, .backend_scratch_bytes = 3456 };
     var single = Node.LightOnCohortMemory{ .share_decoder_scratch = true, .decoder_rows = 64 };
@@ -53865,13 +54113,13 @@ test "LightOnOCR3 device recurrent admission preserves GPU state KV and per-page
     var ordinary = Node.LightOnCohortMemory{};
     try ordinary.add(cfg, 432, 256, decoder, vision);
     var resident_cfg = cfg;
-    resident_cfg.qwen35_device_only_state = true;
+    resident_cfg.recurrent_device_only_state = true;
     var resident = Node.LightOnCohortMemory{};
     try resident.add(resident_cfg, 432, 256, decoder, vision);
     // Only omitted CPU arrays change. Device histories, side weights, KV,
     // queued inputs, descriptors and outputs stay charged for every page.
     const omitted_cpu = @as(usize, 24) * ((2 * 16 + 32) * 128 * 4 * 4 + 32 * 128 * 128 * 4);
-    const descriptors_and_output = 32 * @sizeOf(@import("../architectures/gpt.zig").Qwen35LinearLayerState) + 248320 * @sizeOf(f32);
+    const descriptors_and_output = 32 * @sizeOf(@import("../architectures/gpt.zig").RecurrentLayerState) + 248320 * @sizeOf(f32);
     try std.testing.expectEqual(ordinary.amounts.host_scratch_bytes + descriptors_and_output, resident.amounts.host_scratch_bytes + omitted_cpu);
     try std.testing.expectEqual(ordinary.amounts.backend_scratch_bytes, resident.amounts.backend_scratch_bytes);
     try std.testing.expectEqual(ordinary.amounts.backend_kv_bytes, resident.amounts.backend_kv_bytes);
@@ -54254,7 +54502,7 @@ test "LightOnOCR3 queued phase priority drains counts and preserves decode-depen
 }
 
 test "LightOnOCR3 mixed decoder envelope admits the prefill and physical decode rows together" {
-    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
+    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
     const decoder = runtime.tier.memory.AdmissionAmounts{ .backend_kv_bytes = 1234, .backend_scratch_bytes = 64 * 1024 * 1024 };
     var ordinary = Node.LightOnCohortMemory{ .share_decoder_scratch = true, .decoder_rows = 64 };
     var mixed = Node.LightOnCohortMemory{ .share_decoder_scratch = true, .decoder_rows = 64, .packed_mixed = true };
@@ -54290,7 +54538,7 @@ test "LightOnOCR3 mixed decoder envelope admits the prefill and physical decode 
 
 test "LightOnOCR3 chunk groups retain complete pages and admit both bounded working sets" {
     const memory = runtime.tier.memory;
-    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_attention_heads = 16, .num_key_value_heads = 4, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .compact_qwen35_kv = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
+    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_attention_heads = 16, .num_key_value_heads = 4, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .compact_qwen35_kv = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
     for ([_]usize{ 432, 554, 662 }) |prompt| {
         const full = try memory.estimateGptGeneration(.metal, .f16, cfg, prompt, 256, prompt);
         const decoder = try memory.AdmissionAmounts.fromEstimate(full);
@@ -54328,7 +54576,7 @@ test "LightOnOCR3 chunk groups retain complete pages and admit both bounded work
 
 test "LightOnOCR3 packed shared frame excludes split and retained-prefill lifetimes" {
     const Features = Node.LightOnStreamContext.ExecutionFeatures;
-    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4, .qwen35_device_only_state = true, .num_attention_heads = 16, .attention_head_dim = 256, .rope_partial_factor = 0.25, .mrope_interleaved = true, .mrope_section = .{ 11, 11, 10 }, .image_token_index = 100, .boi_token_index = 101, .eoi_token_index = 102, .vision_patch_size = 16, .vision_embed_dim = 1280, .vision_num_hidden_layers = 24, .vision_num_attention_heads = 16, .vision_spatial_merge_size = 2, .vision_temporal_patch_size = 2, .vision_num_position_embeddings = 2304, .vision_out_hidden_size = 2560 };
+    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4, .recurrent_device_only_state = true, .num_attention_heads = 16, .attention_head_dim = 256, .rope_partial_factor = 0.25, .mrope_interleaved = true, .mrope_section = .{ 11, 11, 10 }, .image_token_index = 100, .boi_token_index = 101, .eoi_token_index = 102, .vision_patch_size = 16, .vision_embed_dim = 1280, .vision_num_hidden_layers = 24, .vision_num_attention_heads = 16, .vision_spatial_merge_size = 2, .vision_temporal_patch_size = 2, .vision_num_position_embeddings = 2304, .vision_out_hidden_size = 2560 };
     const eligible = Features{ .packed_mixed = true, .single_frame = true, .shared_decoder_scratch = true };
     try std.testing.expect(eligible.packedSharedFrameEligible(cfg));
     var changed = eligible;
@@ -54350,7 +54598,7 @@ test "LightOnOCR3 packed shared frame excludes split and retained-prefill lifeti
     changed.single_frame = false;
     try std.testing.expect(!changed.packedSharedFrameEligible(cfg));
     var host_state = cfg;
-    host_state.qwen35_device_only_state = false;
+    host_state.recurrent_device_only_state = false;
     try std.testing.expect(!eligible.packedSharedFrameEligible(host_state));
     try std.testing.expect(!eligible.packedSharedFrameEligible(.{}));
     changed = eligible;
@@ -54361,7 +54609,7 @@ test "LightOnOCR3 packed shared frame excludes split and retained-prefill lifeti
 
 test "LightOnOCR3 packed output admission retains complete projected inputs and page state" {
     const memory = runtime.tier.memory;
-    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
+    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
     const decoder = memory.AdmissionAmounts{ .backend_kv_bytes = 1234, .backend_scratch_bytes = 64 * 1024 * 1024, .host_scratch_bytes = 5678 };
     const vision = memory.AdmissionAmounts{ .host_scratch_bytes = 9012, .backend_scratch_bytes = 3456 };
     for ([_]usize{ 432, 554, 662 }) |prompt| {
@@ -54413,7 +54661,7 @@ test "LightOnOCR3 CUDA bounded vision charges full shared peaks without widening
 }
 
 test "LightOnOCR3 CUDA sixteen prefix admission keeps all per page state and reserves both working sets" {
-    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_attention_heads = 16, .num_key_value_heads = 4, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .compact_qwen35_kv = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
+    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_attention_heads = 16, .num_key_value_heads = 4, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .compact_qwen35_kv = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
     const decoder = runtime.tier.memory.AdmissionAmounts{ .backend_kv_bytes = 123456, .backend_scratch_bytes = 64 * 1024 * 1024 };
     var group = Node.LightOnCohortMemory{ .backend = .cuda, .share_decoder_scratch = true, .decoder_rows = 128, .packed_mixed = true, .max_prefill_batch_items = 16, .prefill_query_chunk_rows = 256 };
     if (!cudaLightOnBatchProfileEnabled() or !platform.env.getenvBool("ANTFLY_LIGHTONOCR3_CUDA_WIDE_MICROBATCHES")) {
@@ -56295,38 +56543,15 @@ const MediaOutputExecution = struct {
         const scratch = self.speaker_scratch;
         try self.ensureAnalyzer(state, i, work);
         const analyzer = &state.analyzer.?;
-        const rate = provider.sample_rate;
-        const known_total: ?u64 = if (provider.final_samples) |length| length(provider.context) else provider.samples;
-        var total16: ?u64 = if (known_total) |samples| analysis.resampledLength(samples, rate) else null;
-        var wanted = analyzer.need(speaker_step_frames, total16);
-        var source = analysis.sourceRange(wanted.first, wanted.end, rate);
-        if (known_total) |samples| source.end = @min(source.end, samples);
-        const source_first = std.math.cast(usize, source.first) orelse return error.TimestampOverflow;
-        const source_end = std.math.cast(usize, source.end) orelse return error.TimestampOverflow;
-        var lease = try provider.read(provider.context, scratch, source_first, source_end);
-        defer lease.deinit(scratch);
-        const got = lease.pcm.samples;
-        for (got) |sample| if (!std.math.isFinite(sample)) return error.InvalidAudio;
-        // A short read is the end of an open-ended source.
-        var total = known_total;
-        if (total == null and got.len < source_end - source_first) {
-            total = source_first + got.len;
-            total16 = analysis.resampledLength(total.?, rate);
-            wanted = analyzer.need(speaker_step_frames, total16);
-        }
-        if (total16) |t| wanted.end = @min(wanted.end, t);
-        const pcm = if (wanted.end > wanted.first)
-            try analysis.resampleRange(scratch, got, source.first, rate, total, wanted.first, wanted.end)
-        else
-            try scratch.alloc(f32, 0);
-        defer scratch.free(pcm);
+        const step = try analysis.readStep(analyzer, provider, scratch, speaker_step_frames);
+        defer scratch.free(step.pcm);
         _ = self.node.speaker_analysis_preprocess_runs.fetchAdd(1, .monotonic);
         var regions: std.ArrayListUnmanaged(speakers.Span) = .empty;
         defer regions.deinit(self.allocator);
         while (true) {
             const backend = try self.analysisBackend(state);
             _ = self.node.speaker_analysis_model_runs.fetchAdd(1, .monotonic);
-            analyzer.advance(backend, pcm, wanted.first, total16, speaker_step_frames, &regions) catch |err| {
+            analyzer.advance(backend, step.pcm, step.first, step.total, speaker_step_frames, &regions) catch |err| {
                 if (!self.reclaimForRequiredSpeaker(work, err)) return err;
                 continue;
             };
@@ -56337,10 +56562,10 @@ const MediaOutputExecution = struct {
         self.allocator.free(state.analysis);
         state.analysis = encoded;
         state.next_window += 1;
-        state.total_samples = total orelse state.total_samples;
+        state.total_samples = step.source_total orelse state.total_samples;
         state.complete = analyzer.finished;
         const covered_ns: u128 = @intCast(speakerCoverage(state));
-        state.covered_samples = if (state.complete) state.total_samples.? else @intCast(covered_ns * rate / std.time.ns_per_s);
+        state.covered_samples = if (state.complete) state.total_samples.? else @intCast(covered_ns * provider.sample_rate / std.time.ns_per_s);
         state.valid = true;
     }
 
@@ -58338,7 +58563,7 @@ test "audio read HTTP leaf shares request admission and releases work on decode 
 
 test "LightOnOCR3 serial and cohort CUDA admission charge persistent recurrent state exactly once" {
     var cfg = try gpt_model_mod.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config-4b.json"));
-    cfg.qwen35_device_only_state = true;
+    cfg.recurrent_device_only_state = true;
     const memory = runtime.tier.memory;
     const estimate = try memory.estimateGptGeneration(.cuda, .f16, cfg, 128, 64, 128);
     const decoder = try memory.AdmissionAmounts.fromEstimate(estimate);
@@ -60400,7 +60625,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             defer probe.observe_gate = false;
             try domain.controller.configureResourceBudget(.{ .context = &probe, .try_reserve = Probe.reserve, .retain = Probe.retain, .release = Probe.release });
             var cfg = session_factory.getGptConfig(session) orelse return error.MissingActualReaderConfig;
-            cfg.qwen35_device_only_state = true;
+            cfg.recurrent_device_only_state = true;
             try std.testing.expect(cfg.hasQwen35VisionArchitectureContract());
             try std.testing.expectEqual(@as(usize, 1024), cfg.hidden_size);
             try std.testing.expectEqual(@as(usize, 128), cfg.intermediate_size);
@@ -60514,7 +60739,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
                 state[row].qwen3vl_mrope_position_delta = if (scalar) -5 else 0;
                 state[row].qwen3vl_text_only = true;
                 state_count += 1;
-                state[row].ensureQwen35LinearCache(cfg) catch |err| return failure(err, graph_enabled, "cold_state");
+                state[row].ensureRecurrentStateCache(cfg) catch |err| return failure(err, graph_enabled, "cold_state");
             }
             var executor = Executor{ .context = .{ .allocator = allocator, .cb = cb, .gpt_config = &cfg, .session = session, .kv_dtype = dtype, .execution_control = factory.control }, .pad_token = 0, .continuation = factory.control, .access = .{ .mutex = &actual.step_mutex, .pause = &actual.execution_pause, .gate = if (actual.gate_events) &actual.step_gate else null, .io = std.testing.io, .control = factory.control, .contention_wait_ns = actual.execution_gate_wait_ns }, .prepared_lighton_decode = features.prepared, .packed_prefill_items = features.packed_prefill_items, .prepared_qwen_prefill_chunk_rows = features.prepared_prefill_chunk_rows, .packed_shared_frame = features.packed_shared_frame, .single_frame_lighton_decode = features.single_frame, .gpu_token_burst_lighton_decode = features.gpu_token_burst, .verify_greedy_pair = features.verify_greedy_pair, .gpu_token_burst_width = features.gpu_token_burst_width, .gpu_greedy_stream_lighton_decode = features.gpu_greedy_stream, .lighton_cuda_execution_id = actual.execution_id };
             actual.configureGraphAdmission(&executor);
@@ -60780,7 +61005,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             const terminal_profile = try page[0].cudaProfileSnapshot(actual);
             try std.testing.expectEqual(compute.stats.profile_collection_failures, terminal_profile.profile_collection_failures);
             actual.unlockStep();
-            for (state[0..rows]) |*value| try std.testing.expect(value.sequence_id == null and value.qwen35_linear_cache == null);
+            for (state[0..rows]) |*value| try std.testing.expect(value.sequence_id == null and value.recurrent_state_cache == null);
             executor.endEpoch();
             epoch_live = false;
             probe.primary = null;
@@ -61093,7 +61318,7 @@ test "CUDA actual standalone generation original admission and optional attentio
             // publication/admission. Preserve that exact default and its full
             // original generation envelope; no extra persistent-state bank.
             const placement = Arch.getRecurrentExecution(session) orelse return error.MissingActualRecurrentPlacement;
-            try std.testing.expect(placement.placement == .cuda and cfg.qwen35_device_only_state);
+            try std.testing.expect(placement.placement == .cuda and cfg.recurrent_device_only_state);
             try std.testing.expect(cfg.hasQwen35VisionArchitectureContract());
             try session.installOwnedExecutionGate(allocator);
             var scheduler = @import("../runtime/embedding_scheduler.zig").Scheduler{};
@@ -61183,8 +61408,8 @@ test "CUDA actual standalone generation original admission and optional attentio
             // Match executePreparedQwen3VlPrefill's resetRecurrentPrompt BEFORE
             // its optional batch hook. This low-level batch entry assumes the
             // independently owned paged states were prepared by that caller.
-            try state.ensureQwen35LinearCache(cfg);
-            state.resetQwen35LinearCache();
+            try state.ensureRecurrentStateCache(cfg);
+            state.resetRecurrentStateCache();
             var pipeline = generation.NativeGenerationPipeline{ .allocator = allocator, .io = std.testing.io, .session = session, .cb = cb, .gpt_config = cfg, .kv_dtype = dtype, .tokenizer = hf.tokenizer(), .decode_state = &state, .execution_control = control, .execution_cleanup_owner = if (locked) |request| request.cleanupOwner() else &raw_cleanup };
             defer pipeline.deinit();
             const Gpt = @import("../architectures/gpt.zig");
@@ -61203,7 +61428,7 @@ test "CUDA actual standalone generation original admission and optional attentio
             for (rows[0]) |value| try std.testing.expect(std.math.isFinite(value));
             const calls = compute.lighton.recurrent.bf16_prefill.?.attention.?.calls - before_calls;
             try std.testing.expect(calls > 0);
-            if (managed) for (state.qwen35_linear_cache.?.layers, 0..) |layer, index| if (cfg.layerUsesQwen35LinearAttention(index)) {
+            if (managed) for (state.recurrent_state_cache.?.layers, 0..) |layer, index| if (cfg.layerUsesQwen35LinearAttention(index)) {
                 try std.testing.expect(layer.device_only and layer.cuda_device.ctx != null and layer.cuda_device.admission == null and layer.cuda_device.temporary_budget == null);
             };
             try std.testing.expect(!probe.failure);
@@ -61265,7 +61490,7 @@ test "Native generation cold recurrent state uses same additive primary actual F
             var session = try session_factory.createNativeSession(a, model_path);
             defer session.close();
             const cfg = session_factory.getGptConfig(session) orelse return error.MissingActualGenerationConfig;
-            try std.testing.expect(session.backend() == .native and cfg.isQwen35() and !cfg.qwen35_device_only_state);
+            try std.testing.expect(session.backend() == .native and cfg.isQwen35() and !cfg.recurrent_device_only_state);
             try session.installOwnedExecutionGate(a);
             var probe = Probe{ .gate = session.execution_gate };
             defer std.testing.expect(!probe.failure) catch @panic("Native recurrent supplier observed actual held Model gate");
@@ -61312,16 +61537,16 @@ test "Native generation cold recurrent state uses same additive primary actual F
             defer cb.deinitWithCleanup(current);
             var state = generation.NativeDecodeState.initContiguous(a);
             defer state.deinitWithCleanup(current) catch platform.inference_process_supervisor.restartWorker();
-            if (host) |owned| try owned.adopt(&state, cfg, current) else try state.ensureQwen35LinearCache(cfg);
-            const layers = state.qwen35_linear_cache.?.layers.ptr;
-            const recurrent = state.qwen35_linear_cache.?.layers[0].recurrent.ptr;
-            var context = Gpt.DecodeContext{ .total_sequence_len = 4, .query_sequence_len = 4, .kv_sequence_len = 4, .qwen35_linear_cache = &state.qwen35_linear_cache.? };
+            if (host) |owned| try owned.adopt(&state, cfg, current) else try state.ensureRecurrentStateCache(cfg);
+            const layers = state.recurrent_state_cache.?.layers.ptr;
+            const recurrent = state.recurrent_state_cache.?.layers[0].recurrent.ptr;
+            var context = Gpt.DecodeContext{ .total_sequence_len = 4, .query_sequence_len = 4, .kv_sequence_len = 4, .recurrent_state_cache = &state.recurrent_state_cache.? };
             const first = try Gpt.forward(&cb, a, cfg, &.{ 1, 2, 3, 4 }, 1, 4, &context);
             errdefer a.free(first);
             if (reference) |expected| try std.testing.expectEqualSlices(f32, expected, first);
-            state.resetQwen35LinearCache();
-            try std.testing.expectEqual(layers, state.qwen35_linear_cache.?.layers.ptr);
-            try std.testing.expectEqual(recurrent, state.qwen35_linear_cache.?.layers[0].recurrent.ptr);
+            state.resetRecurrentStateCache();
+            try std.testing.expectEqual(layers, state.recurrent_state_cache.?.layers.ptr);
+            try std.testing.expectEqual(recurrent, state.recurrent_state_cache.?.layers[0].recurrent.ptr);
             const second = try Gpt.forward(&cb, a, cfg, &.{ 1, 2, 3, 4 }, 1, 4, &context);
             defer a.free(second);
             try std.testing.expectEqualSlices(f32, first, second);

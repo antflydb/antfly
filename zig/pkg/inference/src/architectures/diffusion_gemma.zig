@@ -157,7 +157,7 @@ fn loadDeviceWeight(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
     tracePhase("read", name);
     defer loaded.deinit();
     if (!std.mem.eql(i64, shape, loaded.tensor.shape)) return error.InvalidTensorShape;
-    if (@import("build_options").enable_cuda and cb.kind() == .cuda and shape.len == 2 and
+    if (@import("build_options").enable_cuda and cb.isDirect(.cuda) and shape.len == 2 and
         loaded.tensor.dtype == .bf16 and cudaCompactProjection(name))
     {
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
@@ -169,7 +169,7 @@ fn loadDeviceWeight(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
         defer cb.free(bank);
         return compute.bf16BankSlice(bank, 0, shape, .bf16);
     }
-    if (@import("build_options").enable_metal and cb.kind() == .metal and loaded.tensor.dtype == .bf16 and std.mem.eql(u8, name, "token_embd.weight")) {
+    if (@import("build_options").enable_metal and cb.isDirect(.metal) and loaded.tensor.dtype == .bf16 and std.mem.eql(u8, name, "token_embd.weight")) {
         const compute: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return compute.uploadBf16AsSharedF32(&loaded.tensor);
     }
@@ -180,7 +180,7 @@ fn uploadWeightF32(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, 
     if (tensor.shape.len > 2) return error.InvalidTensorShape;
     var dims: [2]i32 = undefined;
     for (tensor.shape, 0..) |d, i| dims[i] = std.math.cast(i32, d) orelse return error.InvalidTensorShape;
-    if (@import("build_options").enable_cuda and cb.kind() == .cuda and tensor.dtype == .bf16) {
+    if (@import("build_options").enable_cuda and cb.isDirect(.cuda) and tensor.dtype == .bf16) {
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
         return compute.upload16BitAsF32(tensor);
     }
@@ -296,7 +296,7 @@ const ExpertMatrix = struct {
         const end = try std.math.add(u64, t.data_offset, length);
         if (end > bytes.len) return error.InvalidCheckpoint;
         var matrix: ExpertMatrix = .{ .bytes = bytes[@intCast(t.data_offset)..@intCast(end)], .mapping = store.ggufMappedArtifactBytes(), .fd = store.streamedGgufDescriptor(), .file_offset = t.data_offset, .dtype = t.tensor_type, .columns = columns, .rows = rows };
-        if (@import("build_options").enable_cuda and cb.kind() == .cuda and cudaResidentBf16ExpertSources() and
+        if (@import("build_options").enable_cuda and cb.isDirect(.cuda) and cudaResidentBf16ExpertSources() and
             t.tensor_type == .known and t.tensor_type.known == .BF16)
         {
             const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
@@ -2570,7 +2570,7 @@ fn compareCheckpointRefinement(cb: *const ops.ComputeBackend, fixture: []const u
     // resident weight reservation that funds mapped banks in CLI generation.
     const memory = @import("../runtime/tier/memory.zig");
     var bank_budget = memory.RunBudget.init(.{});
-    if (@import("build_options").enable_cuda and cb.kind() == .cuda and
+    if (@import("build_options").enable_cuda and cb.isDirect(.cuda) and
         @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_MAPPED_EXPERT_SOURCE"))
     {
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
@@ -2578,7 +2578,7 @@ fn compareCheckpointRefinement(cb: *const ops.ComputeBackend, fixture: []const u
         _ = try bank_budget.tryReserveWeight(.backend, plan.backend_weights);
         compute.mapped_bf16_funding = .{ .run = &bank_budget };
     }
-    defer if (@import("build_options").enable_cuda and cb.kind() == .cuda) {
+    defer if (@import("build_options").enable_cuda and cb.isDirect(.cuda)) {
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
         compute.mapped_bf16_funding = null;
     };

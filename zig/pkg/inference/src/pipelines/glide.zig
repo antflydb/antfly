@@ -43,6 +43,8 @@ pub const trace = glide.trace;
 
 pub const Options = struct {
     token_budget: usize = default_token_budget,
+    /// One patch tensor per image for each state, borrowed for the prepared plan.
+    images: []const []const Tensor = &.{},
     /// Per-prompt token ceiling from the resolved executor contract. As for
     /// Laya, it bounds the model's input sequence: the rendered prompt
     /// (input, instructions and options), after encoder truncation.
@@ -70,7 +72,12 @@ pub fn promptBytes(codes: []const []const u8, state: []const u8, question: promp
     return bytes;
 }
 
-const Prepared = struct { ids: []i32 };
+const Prepared = struct {
+    ids: []i32,
+    images: []const Tensor,
+    /// Zero groups ordinary text; every image state owns its own group.
+    image_group: usize,
+};
 
 /// Rendered and tokenized prompts, length-ordered for micro-batching. The
 /// prepared ids and ordering live in `scratch` (a freeing allocator, so
@@ -146,7 +153,7 @@ pub fn prepare(
     control: ?Control,
     options: Options,
 ) !Plan {
-    if (states.len == 0 or questions.len == 0) return error.InvalidGlideRequest;
+    if (states.len == 0 or questions.len == 0 or (options.images.len != 0 and options.images.len != states.len)) return error.InvalidGlideRequest;
     for (questions) |question| if (question.options.len == 0 or question.options.len > glide.max_options or question.options.len > config.codes.len) return error.InvalidGlideQuestion;
     const total = std.math.mul(usize, states.len, questions.len) catch return error.ExtractionRequestLimitExceeded;
 
@@ -192,7 +199,8 @@ pub fn prepare(
         text.clearRetainingCapacity();
         try prompt.renderInto(scratch, &text, config.codes, state, question);
         const ids = try prompt.encode(scratch, tok, config, text.items);
-        plan.prepared[plan.prepared_count] = .{ .ids = ids };
+        const images: []const Tensor = if (options.images.len > 0) options.images[item] else &.{};
+        plan.prepared[plan.prepared_count] = .{ .ids = ids, .images = images, .image_group = if (images.len > 0) item + 1 else 0 };
         plan.prepared_count += 1;
         if (options.max_input_tokens) |limit| if (ids.len > limit) return error.InferenceInputTokensExceeded;
         item_tokens[item] += ids.len;
@@ -205,6 +213,7 @@ pub fn prepare(
     for (order, 0..) |*index, i| index.* = i;
     std.sort.pdq(usize, order, @as([]const Prepared, prepared), struct {
         fn less(rows: []const Prepared, l: usize, r: usize) bool {
+            if (rows[l].image_group != rows[r].image_group) return rows[l].image_group < rows[r].image_group;
             return if (rows[l].ids.len == rows[r].ids.len) l < r else rows[l].ids.len < rows[r].ids.len;
         }
     }.less);
@@ -240,7 +249,10 @@ pub fn run(
     var start: usize = 0;
     while (start < total) {
         if (control) |active| try active.check();
-        const end = prompt.microBatchEnd(lengths, start, options.token_budget, max_batch_rows);
+        const group = prepared[order[start]].image_group;
+        var group_end = start + 1;
+        while (group_end < total and prepared[order[group_end]].image_group == group and group_end - start < max_batch_rows) group_end += 1;
+        const end = prompt.microBatchEnd(lengths[0..group_end], start, options.token_budget, max_batch_rows);
         trace.mark("chunk plan");
         var admitted = try admitChunk(session, prepared, order[start..end], retained, options.max_workspace_bytes);
         defer admitted.permit.deinit();
@@ -266,15 +278,27 @@ const AdmittedChunk = struct { count: usize, permit: sessions.RunPermit };
 fn chunkPlan(session: Session, prepared: []const Prepared, rows: []const usize, retained: usize) !sessions.RunRequest {
     const batch: i64 = @intCast(rows.len);
     const sequence: i64 = @intCast(prepared[rows[rows.len - 1]].ids.len);
-    var request = try session.planShapes(&.{
-        .{ .name = "input_ids", .dtype = .i64, .shape = &.{ batch, sequence } },
-        .{ .name = "attention_mask", .dtype = .i64, .shape = &.{ batch, sequence } },
-        .{ .name = "readout_index", .dtype = .i64, .shape = &.{batch} },
-    }, rows.len);
+    const image_names = @import("../architectures/glide_decoder.zig").image_names;
+    const images = prepared[rows[0]].images;
+    if (images.len > image_names.len) return error.InvalidInputShape;
+    var shapes: [3 + image_names.len]@import("../backends/tensor.zig").TensorInfo = undefined;
+    const ids_shape: [2]i64 = .{ batch, sequence };
+    const index_shape: [1]i64 = .{batch};
+    shapes[0..3].* = .{
+        .{ .name = "input_ids", .dtype = .i64, .shape = &ids_shape },
+        .{ .name = "attention_mask", .dtype = .i64, .shape = &ids_shape },
+        .{ .name = "readout_index", .dtype = .i64, .shape = &index_shape },
+    };
+    var image_bytes: usize = 0;
+    for (images, 0..) |image, i| {
+        shapes[3 + i] = .{ .name = image.name, .dtype = image.dtype, .shape = image.shape };
+        image_bytes += image.data.len;
+    }
+    var request = try session.planShapes(shapes[0 .. 3 + images.len], rows.len);
     // Tensor constructors copy the padded inputs; the preprocessing permit
     // already owns the prepared ids and accumulated results.
-    request.host_preprocess_bytes = try std.math.add(usize, retained, request.input_bytes);
-    request.pre_admitted_host_bytes = retained;
+    request.host_preprocess_bytes = try std.math.add(usize, retained, request.input_bytes - image_bytes);
+    request.pre_admitted_host_bytes = try std.math.add(usize, retained, image_bytes);
     return request;
 }
 
@@ -327,7 +351,7 @@ fn runChunk(
     for (rows, 0..) |row, b| {
         readout[b] = try prompt.packReadoutRow(config, prepared[row].ids, pad, ids[b * seq ..][0..seq], mask[b * seq ..][0..seq]);
     }
-    var inputs: [3]Tensor = undefined;
+    var inputs: [3 + @import("../architectures/glide_decoder.zig").image_names.len]Tensor = undefined;
     var initialized: usize = 0;
     defer for (inputs[0..initialized]) |*input| input.deinit();
     inputs[0] = try Tensor.initInt64(chunk, "input_ids", &.{ @intCast(batch), @intCast(seq) }, ids);
@@ -337,7 +361,9 @@ fn runChunk(
     inputs[2] = try Tensor.initInt64(chunk, "readout_index", &.{@intCast(batch)}, readout);
     initialized += 1;
     trace.mark("batch tensors");
-    const outputs = try permit.runWithControl(&inputs, scratch, control);
+    const images = prepared[rows[0]].images;
+    for (images, 0..) |image, i| inputs[3 + i] = image.borrowedView(image.name);
+    const outputs = try permit.runWithControl(inputs[0 .. 3 + images.len], scratch, control);
     trace.mark("session run");
     defer {
         for (outputs) |*output| output.deinit();

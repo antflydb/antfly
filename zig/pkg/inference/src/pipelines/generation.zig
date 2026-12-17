@@ -35,6 +35,7 @@ const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 const tokenizer_mod = @import("inference_tokenizer");
 const gpt_arch = @import("../architectures/gpt.zig");
+const plan_mod = @import("../plan/root.zig");
 const gemma4_runtime = @import("../architectures/gemma4_runtime.zig");
 const gpt_mod = @import("../models/gpt.zig");
 const ops = @import("../ops/ops.zig");
@@ -2552,12 +2553,111 @@ pub const DecoderStepPublication = NativeGenerationPipeline.StepPublication;
 const ExecutionScope = @import("../ops/execution_scope.zig").Scope;
 pub const selectPjrtDecoderCache = @import("../execution/resident_decoder.zig").select;
 
+/// Planned decode state of a pipeline (`plainKvLogits`): views of the
+/// sequence's paged KV and the plan its steps run through.
+const PlainKvDecode = struct {
+    cache: gpt_arch.PlainKvCache,
+    /// Recurrent layers' state for planned steps (`PlainRecurrentState`).
+    recurrent: ?gpt_arch.PlainRecurrentState = null,
+    /// The sequence's M-RoPE text position minus its cache row.
+    position_delta: i64 = 0,
+    plan: *plan_mod.PlanCompute,
+    /// The paged sequence the views stand for.
+    sequence_id: runtime.kv.manager.SequenceId,
+    /// A greedy step submitted ahead of its caller (`plainKvPipelinedStep`).
+    pending: ?Pending = null,
+    /// The token slot the next pipelined step stages into.
+    next_slot: usize = 0,
+    /// A pipelined step declined; this sequence takes ordinary steps.
+    pipeline_declined: bool = false,
+    /// The last pipelined step's forward ran unguided, so its final
+    /// segment was not framed and could not stage the token; the next
+    /// step, guided by it, can.
+    pipeline_unguided: bool = false,
+
+    const Pending = struct {
+        /// The token after the first `length` ids, on the device.
+        token: ops.CT,
+        /// The mapped slot its frame copies the token into.
+        slot: usize,
+        length: usize,
+        /// The id the step was fed, `ids[length - 1]`.
+        input: i64,
+    };
+
+    /// Pipelined greedy steps: the backend submits frames without waiting
+    /// and stages a chosen token into mapped memory. `ANTFLY_GPT_PLAIN_KV_PIPELINE=0`
+    /// turns them off.
+    fn pipelines(cb: *const ComputeBackend) bool {
+        if (!platform.env.getenvBoolDefault("ANTFLY_GPT_PLAIN_KV_PIPELINE", true)) return false;
+        const commands = cb.vtable.regions.commands;
+        const decoder = cb.vtable.regions.decoder;
+        return commands.submitFrame != null and commands.waitSubmittedFrame != null and
+            decoder.stageToken != null and decoder.stagedToken != null and cb.vtable.argmaxTokenTensor != null;
+    }
+
+    /// Wait for a step in flight and drop its token. Its cache row is
+    /// rewritten by whichever step next writes that position.
+    fn drain(self: *PlainKvDecode, cb: *const ComputeBackend) void {
+        const pending = self.pending orelse return;
+        self.pending = null;
+        self.plan.waitSubmitted() catch {};
+        cb.free(pending.token);
+    }
+
+    /// Whether a model such a step serves (`gpt.plainKvServes`) decodes with
+    /// planned steps. Unset, a sequence that has the backend to itself takes
+    /// them where they beat the backend's own decode on release timing
+    /// (`BackendTraits.planned_decode`). `ANTFLY_GPT_PLAIN_KV=0` turns them
+    /// off, and `1` turns them on for a backend whose trait is off.
+    fn enabled(cb: *const ComputeBackend, serves: bool, alone: bool) bool {
+        if (!serves) return false;
+        const value = platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse
+            return alone and cb.traits().planned_decode;
+        return std.mem.eql(u8, value, "1");
+    }
+
+    /// Which `PlainRecurrentState` slot a step at `position` reads: each parity
+    /// is its own recording. 2 for a model without recurrent state.
+    fn recurrentParity(self: *const PlainKvDecode, position: usize) u64 {
+        return if (self.recurrent != null) position % 2 else 2;
+    }
+
+    /// Return the recurrent state to the sequence's eager cache and stop
+    /// using the slots, before an eager step or at the end of the request.
+    fn finishRecurrent(self: *PlainKvDecode, cb: *const ComputeBackend) void {
+        const linear = if (self.recurrent) |*value| value else return;
+        self.drain(cb);
+        linear.writeBack(cb) catch |err| {
+            std.log.err("plain kv: recurrent state write-back failed: {s}", .{@errorName(err)});
+            platform.inference_process_supervisor.restartWorker();
+        };
+        linear.deinit(cb);
+        self.recurrent = null;
+    }
+
+    fn deinit(self: *PlainKvDecode, cb: *const ComputeBackend) void {
+        self.drain(cb);
+        self.finishRecurrent(cb);
+        self.plan.setPipelined(false) catch {};
+        if (plan_mod.stats_requested()) plan_mod.logStats(self.plan);
+        self.plan.destroy();
+        self.cache.deinit(cb);
+    }
+};
+
 pub const NativeGenerationPipeline = struct {
     /// Token publication is bounded; GPU steps reuse two frame/logit banks.
     pub const max_gpu_token_burst_width: usize = pending_step.AcceptedTokens.max_count;
     allocator: std.mem.Allocator,
     io: ?std.Io = null,
     cb: ComputeBackend,
+    /// Batch-1 planned decode over views of the sequence's paged KV
+    /// (`ANTFLY_GPT_PLAIN_KV`), made on the first step.
+    plain_kv: ?*PlainKvDecode = null,
+    /// The scheduler's decode-only steps as planned forwards, made on the
+    /// first step that can take them.
+    planned_batch: ?*@import("../execution/planned_batch.zig").PlannedBatch = null,
     memory_trace_plan: ?runtime.tier.memory.AdmissionAmounts = null,
     session: ?backends.Session = null,
     pjrt_decoder_cache: ?bool = null,
@@ -2989,6 +3089,9 @@ pub const NativeGenerationPipeline = struct {
         on_token_fn: ?TokenCallback,
         on_token_ctx: ?*anyopaque,
     ) !GenerationResult {
+        // The plain KV cache holds this request's sequence; its device
+        // tensors must not outlive the request (the backend may close first).
+        defer self.releasePlainKv();
         var compiled_prefix: ?@import("../execution/media_prefix.zig").Prefix = null;
         var compiled_decoder: ?@import("../execution/resident_decoder.zig").Decoder = null;
         const previous_compiled_decoder = self.compiled_decoder;
@@ -3495,6 +3598,10 @@ pub const NativeGenerationPipeline = struct {
             .allow_default = gemma4DefaultReplayConfigEligible(config, false) and
                 (!self.gpt_config.usesMoe() or (!has_images and !has_audio and video_bytes == null)),
         }, prompt_token_count, max_tokens);
+        decode_state.kv_reserve_ahead_tokens = if (self.plainKvEnabled())
+            platform.env.getenvUsize("ANTFLY_INFERENCE_PLANNED_STEP_RESERVE_TOKENS") orelse self.cb.traits().planned_step_reserve_tokens
+        else
+            0;
         try decoder_storage.validateSelectedTokenBudget(config.kv_cache_mode == .select_v1, max_seq, config.kv_protected_spans);
         var token_ids = try allocator.alloc(i64, max_seq);
         defer allocator.free(token_ids);
@@ -3527,6 +3634,16 @@ pub const NativeGenerationPipeline = struct {
             std.debug.print("native_work_incomplete: pipeline={d}\n", .{@intFromPtr(self)});
         };
         if (native_checkpoint) try decoder_checkpoint.validateAppendCapacity(seq_len, max_tokens);
+        // Qwen3 text prompts take Metal's chunked flash prefill and its
+        // multi-row Q4_K/Q6_K matrix kernels: release runs at 3.6k and 14.4k
+        // tokens kept the tokens and prefilled several times faster.
+        if (comptime build_options.enable_metal) {
+            const Metal = @import("../ops/metal_compute.zig").MetalCompute;
+            if (self.gpt_config.family == .qwen3 and Metal.owns(&self.cb)) {
+                _ = Metal.setPrefillSgAttention(&self.cb, true);
+                _ = Metal.setHighRowQuantMatmul(&self.cb, true);
+            }
+        }
         debugGenerationStage(
             "starting prefill prompt_token_count={d} seq_len={d} multimodal={}",
             .{ prompt_token_count, seq_len, prepared_multimodal_prompt != null or prepared_qwen3vl_prompt != null },
@@ -5297,7 +5414,13 @@ pub const NativeGenerationPipeline = struct {
             "standardDecode enter seq_len={d} max_tokens={d} prefill_cached={}",
             .{ seq_len.*, max_tokens, prefill_last_logits.* != null },
         );
-        if (initial_tokens_generated == 0 and self.execution_lock == null) {
+        // The plain KV decode replaces the device decode loops it is asked
+        // to stand in for.
+        // Its views stand for the sequence's paged KV, which a compiled
+        // whole-model prefill does not fill (that runtime keeps its own).
+        const plain_kv = self.plainKvEnabled() and !self.compiledWholeModel() and decode_state.kv_manager != null and
+            decode_state.sequence_id != null and decode_state.pool_id != null;
+        if (!plain_kv and initial_tokens_generated == 0 and self.execution_lock == null) {
             if (try self.standardDecodeCudaPendingTokenReadback(
                 token_ids,
                 seq_len,
@@ -5351,7 +5474,7 @@ pub const NativeGenerationPipeline = struct {
                 "standardDecode iter={d} seq_len={d} device_token_handoff={}",
                 .{ tokens_generated, seq_len.*, device_token.tensor != null },
             );
-            if (tokens_generated > 0 and self.pipelinedGreedyEligible(config, token_table, json_grammar, gbnf_grammar, decode_state)) {
+            if (!plain_kv and tokens_generated > 0 and self.pipelinedGreedyEligible(config, token_table, json_grammar, gbnf_grammar, decode_state)) {
                 if (try self.runPipelinedGreedyTail(
                     token_ids,
                     seq_len,
@@ -5399,7 +5522,7 @@ pub const NativeGenerationPipeline = struct {
                     const scheduled = try self.runScheduledDecodeBatch(self.scheduler.?, self.scheduler_lease.?, self.io.?, decode_state, token_ids[seq_len.* - 1], seq_len.*, true);
                     break :blk .{ .token = scheduled.token orelse return error.InvalidBatchDecodeState, .grammar_complete = false };
                 }
-                const allow_direct_device_decode = !route_decode_through_scheduler;
+                const allow_direct_device_decode = !route_decode_through_scheduler and !plain_kv;
                 if (!has_cached_prefill_logits and allow_direct_device_decode and self.compiled_media_prefix == null) {
                     const direct_token = direct_token_blk: {
                         // Above the batching rollout cap the scheduler emits
@@ -5465,6 +5588,25 @@ pub const NativeGenerationPipeline = struct {
                         owns_last_logits = true;
                         break :logits_blk try @import("../execution/media_prefix.zig").runStep(self.session.?, self.compiled_decoder, self.compiled_media_prefix, .decode, token_ids[0..seq_len.*], self.allocator, self.execution_control);
                     }
+
+                    if (plain_kv and plainKvStepServes(decode_state, seq_len.*)) {
+                        const phase_timer = @import("antfly_readers").pipeline_metrics.start(.decode);
+                        defer phase_timer.finish();
+                        // A greedy step picks its token on the device and reads
+                        // back one id rather than the vocabulary's logits.
+                        const greedy = isPureGreedyConfig(config) and config.kv_cache_mode != .select_v1 and config.grammar == null and
+                            token_table == null and json_grammar.* == null and gbnf_grammar == null;
+                        switch (try self.plainKvStep(allocator, token_ids[0..seq_len.*], decode_state, greedy)) {
+                            .token => |token| break :blk .{ .token = token, .grammar_complete = false },
+                            .logits => |logits| {
+                                owns_last_logits = true;
+                                break :logits_blk logits;
+                            },
+                        }
+                    }
+
+                    // An eager step reads the sequence's own recurrent state.
+                    if (self.plain_kv) |plain| plain.finishRecurrent(&self.cb);
 
                     if (self.scheduler) |scheduler| {
                         if (self.scheduler_lease) |lease| {
@@ -6161,6 +6303,242 @@ pub const NativeGenerationPipeline = struct {
             };
         };
         return activation.cachedTargetEmbedding(self.physicalDecoder(), &draft_pipeline.gpt_config, token_id);
+    }
+
+    const PlainKvOutput = union(enum) { logits: []f32, token: u32 };
+
+    /// The logits for the last of `ids`, from a planned step over views of
+    /// the sequence's paged KV.
+    fn plainKvLogits(self: *NativeGenerationPipeline, allocator: std.mem.Allocator, ids: []const i64, decode_state: *NativeDecodeState) ![]f32 {
+        return (try self.plainKvStep(allocator, ids, decode_state, false)).logits;
+    }
+
+    /// A planned step over views of the sequence's paged KV. The storage
+    /// holds every earlier row, so the step runs the newest token; its plan
+    /// takes the cache position and length as dynamic inputs. With `greedy`
+    /// the step picks the token on the backend where it can (the final
+    /// softcap keeps the order, so the choice is the logits' argmax).
+    fn plainKvStep(self: *NativeGenerationPipeline, allocator: std.mem.Allocator, ids: []const i64, decode_state: *NativeDecodeState, greedy: bool) !PlainKvOutput {
+        const sequence_id = decode_state.sequence_id orelse return error.InvalidPagedKvState;
+        // The prefill already filled this sequence's paged KV; a new
+        // sequence makes new views.
+        if (self.plain_kv) |plain| if (plain.sequence_id != sequence_id) {
+            // The earlier sequence's decode state may be gone: drop its
+            // recurrent slots rather than write them back.
+            plain.drain(&self.cb);
+            if (plain.recurrent) |*state| state.deinit(&self.cb);
+            plain.recurrent = null;
+            self.releasePlainKv();
+        };
+        const plain = self.plain_kv orelse made: {
+            const made = try self.allocator.create(PlainKvDecode);
+            errdefer self.allocator.destroy(made);
+            const manager = decode_state.kv_manager orelse return error.InvalidPagedKvState;
+            const pool_id = decode_state.pool_id orelse return error.InvalidPagedKvState;
+            var cache = (try gpt_arch.PlainKvCache.initPaged(&self.cb, self.allocator, &self.gpt_config, manager, decode_state.kv_storage, sequence_id, pool_id, if (decode_state.kv_view) |view| .{ .max_inflight_tokens = view.max_inflight_tokens, .allow_swa_ring = view.allow_swa_ring } else .{})) orelse return error.UnsupportedOperation;
+            errdefer cache.deinit(&self.cb);
+            var options = plan_mod.optionsFor(&self.cb);
+            options.adopt_foreign = true;
+            made.* = .{ .cache = cache, .plan = try plan_mod.PlanCompute.create(self.allocator, self.cb, options), .sequence_id = sequence_id };
+            self.plain_kv = made;
+            if (plan_mod.stats_requested()) std.log.info("plain kv: sequence {d} at {d} tokens, reserving {d} ahead, {d} blocks with reservations", .{
+                sequence_id, decode_state.total_tokens, decode_state.kv_reserve_ahead_tokens, manager.logicalBlocksWithReservationsCount(sequence_id) catch 0,
+            });
+            break :made made;
+        };
+        plain.position_delta = decode_state.qwen3vl_mrope_position_delta orelse 0;
+        if (plain.position_delta != 0 and self.gpt_config.family != .qwen3_5) return error.UnsupportedOperation;
+        if (self.gpt_config.family == .qwen3_5) {
+            const cache = if (decode_state.recurrent_state_cache) |*value| value else return error.UnsupportedOperation;
+            if (plain.recurrent == null) plain.recurrent = (try gpt_arch.PlainRecurrentState.borrow(&self.cb, self.allocator, &self.gpt_config, cache, ids.len - 1)) orelse return error.UnsupportedOperation;
+        }
+        // A recurrent model's pipelined steps run at a tenth of its ordinary
+        // planned steps on Metal (LightOnOCR-3: 13 against 157 tok/s), so it
+        // takes those unless `ANTFLY_GPT_PLAIN_KV_RECURRENT_PIPELINE=1`.
+        const recurrent_pipeline = plain.recurrent == null or platform.env.getenvBool("ANTFLY_GPT_PLAIN_KV_RECURRENT_PIPELINE");
+        if (greedy and recurrent_pipeline and !plain.pipeline_declined and PlainKvDecode.pipelines(&self.cb)) {
+            if (try self.plainKvPipelinedStep(plain, allocator, ids, decode_state)) |token| {
+                if (plain.recurrent) |*state| state.committed = ids.len;
+                return .{ .token = token };
+            }
+            // A model whose steps cannot hand their token over on the device
+            // (a table the backend cannot gather from a device index)
+            // declines every step the same way. A step whose forward was
+            // still unguided only declines itself.
+            if (plain.pipeline_unguided) {
+                plain.pipeline_unguided = false;
+            } else {
+                debugGenerationStage("plain kv pipeline declined for the sequence", .{});
+                plain.pipeline_declined = true;
+            }
+        }
+        // An unpipelined step waits for its frame; one in flight finishes first.
+        plain.drain(&self.cb);
+        try plain.plan.setPipelined(false);
+        const start = ids.len - 1;
+        plain.cache.positions = start;
+        const ctx = gpt_arch.DecodeContext{ .total_sequence_len = ids.len, .query_sequence_len = 1, .kv_sequence_len = ids.len, .plain_kv = &plain.cache, .plain_recurrent = if (plain.recurrent) |*state| state else null, .position_delta = plain.position_delta };
+        const plan = plain.plan;
+        const logits = planned: {
+            var forward = plan.backend();
+            // A step that diverged from its plan, or whose frame the backend
+            // declined, runs again: it writes the same cache rows.
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                plan.beginStepShifted(plan_mod.key("gpt-plain-step", &.{ @intFromBool(greedy), plain.recurrentParity(start) }), start, ids.len, plain.position_delta);
+                const failure: anyerror = blk: {
+                    const out = self.plainKvForward(&forward, allocator, ids[start..], &ctx, greedy) catch |err| break :blk err;
+                    plan.end() catch |err| {
+                        if (out == .logits) allocator.free(out.logits);
+                        break :blk err;
+                    };
+                    if (plan_mod.stats_requested() and plan.stats.forwards % 16 == 0) plan_mod.logStats(plan);
+                    break :planned out;
+                };
+                plan.abandon();
+                if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
+                if (failure == error.PlanDiverged and attempt == 0) continue;
+                return failure;
+            }
+        };
+        plain.cache.positions = ids.len;
+        if (plain.recurrent) |*state| state.committed = ids.len;
+        return logits;
+    }
+
+    /// A greedy step whose frame is submitted before the token of the step
+    /// ahead of it is read: the host encodes step N+1 while the device runs
+    /// step N, and reads N's token from a mapped slot. Each call returns the
+    /// token after `ids` and leaves the next step in flight, fed with that
+    /// token on the device. Null declines to the ordinary step.
+    fn plainKvPipelinedStep(self: *NativeGenerationPipeline, plain: *PlainKvDecode, allocator: std.mem.Allocator, ids: []const i64, decode_state: *NativeDecodeState) !?u32 {
+        const length = ids.len;
+        if (plain.pending) |pending| {
+            if (pending.length != length or pending.input != ids[length - 1]) {
+                debugGenerationStage("plain kv pipeline miss pending_length={d} length={d} pending_input={d} last={d}", .{ pending.length, length, pending.input, ids[length - 1] });
+                plain.drain(&self.cb);
+            }
+        }
+        if (plain.pending == null) {
+            const token = (try self.plainKvTokenStep(plain, allocator, .{ .id = ids[length - 1] }, length)) orelse return null;
+            plain.pending = token;
+        }
+        const pending = plain.pending.?;
+        // The step after this one writes cache row `length`, which must
+        // already be reserved for the sequence.
+        const manager = decode_state.kv_manager orelse return null;
+        const reserved = manager.reservedTokenCapacity(plain.sequence_id) catch 0;
+        var next: ?PlainKvDecode.Pending = null;
+        debugGenerationStage("plain kv pipeline length={d} reserved={d}", .{ length, reserved });
+        if (reserved > length) {
+            next = self.plainKvTokenStep(plain, allocator, .{ .tensor = pending.token }, length + 1) catch |err| blk: {
+                if (err == error.PlanDiverged) break :blk null;
+                return err;
+            };
+        }
+        // The step ahead has finished once its successor was handed over;
+        // without one, wait for it here.
+        if (next == null) try plain.plan.waitSubmitted();
+        plain.pending = null;
+        defer self.cb.free(pending.token);
+        const value = self.cb.decoderRuntimeStagedToken(pending.slot) orelse {
+            if (next) |step| {
+                plain.plan.waitSubmitted() catch {};
+                self.cb.free(step.token);
+            }
+            return error.InvalidModelOutput;
+        };
+        if (!(value >= 0) or value >= @as(f32, @floatFromInt(self.gpt_config.vocab_size))) return error.InvalidModelOutput;
+        const token: u32 = @intFromFloat(value);
+        if (next) |step| {
+            var ahead = step;
+            ahead.input = token;
+            plain.pending = ahead;
+        }
+        plain.cache.positions = length;
+        return token;
+    }
+
+    /// Record and submit one pipelined greedy step at cache row `length - 1`,
+    /// attending over `length` rows. The frame copies its token into the
+    /// next token slot; null when it could not (the step is dropped).
+    fn plainKvTokenStep(self: *NativeGenerationPipeline, plain: *PlainKvDecode, allocator: std.mem.Allocator, input: gpt_arch.StepInput, length: usize) !?PlainKvDecode.Pending {
+        const plan = plain.plan;
+        try plan.setPipelined(true);
+        plain.cache.positions = length - 1;
+        const ctx = gpt_arch.DecodeContext{ .total_sequence_len = length, .query_sequence_len = 1, .kv_sequence_len = length, .plain_kv = &plain.cache, .plain_recurrent = if (plain.recurrent) |*state| state else null, .position_delta = plain.position_delta };
+        var forward = plan.backend();
+        const slot = plain.next_slot;
+        // A host id goes up as the same kind of token tensor a step chooses,
+        // so every step makes one call sequence and one recording guides all.
+        const uploaded: ?ops.CT = switch (input) {
+            .id => |id| uploaded: {
+                const value = std.math.cast(i32, id) orelse return null;
+                break :uploaded (try self.cb.fromConstantBytes(std.mem.asBytes(&value), .i32, &.{1})) orelse return null;
+            },
+            .tensor => null,
+        };
+        defer if (uploaded) |tensor| self.cb.free(tensor);
+        const source = uploaded orelse input.tensor;
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            plan.beginStepShifted(plan_mod.key("gpt-plain-token-step", &.{plain.recurrentParity(length - 1)}), length - 1, length, plain.position_delta);
+            const guided_before = plan.stats.guided_forwards;
+            const failure: anyerror = blk: {
+                const step_input: gpt_arch.StepInput = .{ .tensor = plan.adoptAs(source, 1) catch |err| break :blk err };
+                defer forward.free(step_input.tensor);
+                const chosen = (gpt_arch.forwardGreedyTokenTensor(&forward, allocator, self.gpt_config, step_input, length, &ctx) catch |err| break :blk err) orelse {
+                    debugGenerationStage("plain kv pipeline declined: no device token at length={d}", .{length});
+                    plan.abandon();
+                    _ = plan.takeTokenStaged();
+                    return null;
+                };
+                plan.stageToken(chosen, slot) catch |err| {
+                    forward.free(chosen);
+                    break :blk err;
+                };
+                const token = plan.detach(chosen) catch |err| {
+                    forward.free(chosen);
+                    break :blk err;
+                };
+                plan.end() catch |err| {
+                    self.cb.free(token);
+                    break :blk err;
+                };
+                if (!plan.takeTokenStaged()) {
+                    // The token's frame did not carry the copy (the step ran
+                    // unframed); this step cannot be pipelined.
+                    plain.pipeline_unguided = plan.stats.guided_forwards == guided_before;
+                    debugGenerationStage("plain kv pipeline declined: token not staged at length={d} unguided={}", .{ length, plain.pipeline_unguided });
+                    plan.waitSubmitted() catch {};
+                    self.cb.free(token);
+                    return null;
+                }
+                plain.next_slot = (slot + 1) % 2;
+                return .{ .token = token, .slot = slot, .length = length, .input = if (input == .id) input.id else -1 };
+            };
+            plan.abandon();
+            _ = plan.takeTokenStaged();
+            if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
+            if (failure == error.PlanDiverged and attempt == 0) continue;
+            debugGenerationStage("plain kv pipelined step failed at length={d}: {s}", .{ length, @errorName(failure) });
+            return failure;
+        }
+    }
+
+    fn plainKvForward(self: *NativeGenerationPipeline, forward: *const ComputeBackend, allocator: std.mem.Allocator, ids: []const i64, ctx: *const gpt_arch.DecodeContext, greedy: bool) !PlainKvOutput {
+        if (!greedy) return .{ .logits = try gpt_arch.forward(forward, allocator, self.gpt_config, ids, 1, 1, ctx) };
+        const logits = try gpt_arch.forwardLogitsTensor(forward, allocator, self.gpt_config, ids, 1, 1, ctx);
+        defer forward.free(logits);
+        const vocab = self.gpt_config.vocab_size;
+        if (try forward.argmaxRowsSuppress(logits, 0, 1, vocab, self.gpt_config.suppressTokenIds(), allocator)) |picked| {
+            defer allocator.free(picked);
+            if (picked.len != 1) return error.UnexpectedOutputShape;
+            return .{ .token = picked[0] };
+        }
+        const values = try forward.toFloat32(logits, allocator);
+        gpt_arch.applyFinalLogitSoftcapInPlace(self.gpt_config, values);
+        return .{ .logits = values };
     }
 
     fn physicalDecoder(self: *NativeGenerationPipeline) decoder_forward.Runtime {
@@ -7613,7 +7991,59 @@ pub const NativeGenerationPipeline = struct {
         );
     }
 
+    /// Unset, a model whose step is its cache and nothing else takes planned
+    /// steps while it has the backend to itself: a shared model's steps
+    /// belong to the scheduler, which batches them across requests.
+    /// A compiled whole-model runtime keeps its own KV, so its sequences'
+    /// paged storage holds no rows for planned steps to read.
+    fn compiledWholeModel(self: *const NativeGenerationPipeline) bool {
+        return self.compiled_partition_backend != null and self.compiled_attachment_target == .whole_model and self.graph_cache != null;
+    }
+
+    fn plainKvEnabled(self: *const NativeGenerationPipeline) bool {
+        return PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), self.execution_lock == null);
+    }
+
+    /// Whether this model decodes through planned steps by default. Gemma 4's
+    /// step decodes at its gated decoder's speed and pays its first recording
+    /// in every new process (about 9 ms on E2B), so it runs only when asked
+    /// for (`ANTFLY_GPT_PLAIN_KV=1`).
+    fn plannedStepServes(self: *const NativeGenerationPipeline) bool {
+        const gemma_requested = self.gpt_config.family != .gemma or
+            std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1");
+        // Qwen 3.5's step (LightOnOCR-3) is the default on Metal, where it
+        // decodes 155 tok/s against the eager decode's 144 with the same
+        // tokens (M4 Max, 0.8B, text and image prompts). Elsewhere it is
+        // opt-in until measured. ANTFLY_GPT_PLAIN_KV_QWEN35=0/1 overrides.
+        if (gpt_arch.qwen35PlainStepServes(&self.gpt_config)) {
+            const choice = platform.env.getenv("ANTFLY_GPT_PLAIN_KV_QWEN35") orelse
+                return self.cb.kind() == .metal;
+            return std.mem.eql(u8, choice, "1");
+        }
+        return gpt_arch.plainKvServes(&self.gpt_config) and gemma_requested;
+    }
+
+    /// Paged views read cache row `r` as position `r`: a sequence whose
+    /// stored rows were trimmed or selected decodes through its own
+    /// attention.
+    fn plainKvStepServes(decode_state: *const NativeDecodeState, seq_len: usize) bool {
+        const view = decode_state.kvView() orelse return false;
+        return view.position_offset == 0 and !decode_state.selection_capture_enabled and
+            ((decode_state.qwen3vl_mrope_position_delta orelse 0) == 0 or decode_state.recurrent_state_cache != null) and
+            view.token_count <= seq_len and view.token_count + 1 >= seq_len;
+    }
+
+    fn releasePlainKv(self: *NativeGenerationPipeline) void {
+        const plain = self.plain_kv orelse return;
+        plain.deinit(&self.cb);
+        self.allocator.destroy(plain);
+        self.plain_kv = null;
+    }
+
     pub fn deinit(self: *NativeGenerationPipeline) void {
+        self.releasePlainKv();
+        if (self.planned_batch) |batch| batch.destroy();
+        self.planned_batch = null;
         decoder_step_executor.endDecodeEpoch(&self.cb, self.lighton_cuda_execution_id, self.lighton_graph_attempts, self.lighton_graph_declines);
         // ComputeBackend and tokenizer are borrowed — caller manages their lifetime.
     }
@@ -7903,7 +8333,19 @@ pub const NativeGenerationPipeline = struct {
             .packed_prefill_items = self.packed_prefill_items,
             .packed_shared_frame = self.packed_shared_frame,
             .prepared_qwen_prefill_chunk_rows = self.prepared_qwen_prefill_chunk_rows,
+            .planned_batch = self.plannedBatch(),
         };
+    }
+
+    /// Scheduled steps take planned forwards where a planned step serves the
+    /// model and the backend's trait (or `ANTFLY_GPT_PLAIN_KV=1`) asks for
+    /// them; the scheduler shares the backend, so unlike `plainKvEnabled`
+    /// this does not ask for it alone.
+    fn plannedBatch(self: *NativeGenerationPipeline) ?*@import("../execution/planned_batch.zig").PlannedBatch {
+        if (self.planned_batch) |batch| return batch;
+        if (self.compiledWholeModel() or !PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), true)) return null;
+        self.planned_batch = @import("../execution/planned_batch.zig").PlannedBatch.create(self.allocator, self.cb) catch return null;
+        return self.planned_batch;
     }
 
     fn completeClaimedStepBeforePublish(
@@ -13378,24 +13820,24 @@ test "LightOnOCR3 decoder cohorts preserve page caches and heterogeneous image p
     defer first.deinit();
     var second = NativeDecodeState.initPaged(allocator, &manager, pool, null);
     defer second.deinit();
-    try first.ensureQwen35LinearCache(cfg);
-    try second.ensureQwen35LinearCache(cfg);
+    try first.ensureRecurrentStateCache(cfg);
+    try second.ensureRecurrentStateCache(cfg);
     try first.notePrefill(6);
     try second.notePrefill(10);
     first.qwen3vl_mrope_position_delta = -3;
     second.qwen3vl_mrope_position_delta = -6;
-    first.qwen35_linear_cache.?.layers[0].recurrent[0] = 42;
-    second.qwen35_linear_cache.?.layers[0].recurrent[0] = 99;
+    first.recurrent_state_cache.?.layers[0].recurrent[0] = 42;
+    second.recurrent_state_cache.?.layers[0].recurrent[0] = 99;
     var cohort = try decode_batch.buildMixed(allocator, &.{
         .{ .state = &first, .total_sequence_len = 7, .query_sequence_len = 1, .kv_sequence_len = 6, .kv_position_offset = 0, .attention_mode = .paged_decode },
         .{ .state = &second, .total_sequence_len = 11, .query_sequence_len = 1, .kv_sequence_len = 10, .kv_position_offset = 0, .attention_mode = .paged_decode },
     });
     defer cohort.deinit();
     try std.testing.expectEqualSlices(u32, &.{ 3, 4, 3, 4, 3, 4 }, cohort.context.mrope_positions.?);
-    try std.testing.expectEqual(&first.qwen35_linear_cache.?, cohort.context.qwen35_linear_batch.?[0].?);
-    try std.testing.expectEqual(&second.qwen35_linear_cache.?, cohort.context.qwen35_linear_batch.?[1].?);
+    try std.testing.expectEqual(&first.recurrent_state_cache.?, cohort.context.qwen35_linear_batch.?[0].?);
+    try std.testing.expectEqual(&second.recurrent_state_cache.?, cohort.context.qwen35_linear_batch.?[1].?);
     cohort.context.qwen35_linear_batch.?[0].?.reset();
-    try std.testing.expectEqual(@as(f32, 99), second.qwen35_linear_cache.?.layers[0].recurrent[0]);
+    try std.testing.expectEqual(@as(f32, 99), second.recurrent_state_cache.?.layers[0].recurrent[0]);
     const prefill_items = [_]MixedBatchDecodeItem{
         .{ .state = &first, .total_sequence_len = 9, .query_sequence_len = 3, .kv_sequence_len = 6, .kv_position_offset = 0, .attention_mode = .paged_prefill },
         .{ .state = &second, .total_sequence_len = 13, .query_sequence_len = 3, .kv_sequence_len = 10, .kv_position_offset = 0, .attention_mode = .paged_prefill },
@@ -13407,8 +13849,8 @@ test "LightOnOCR3 decoder cohorts preserve page caches and heterogeneous image p
     complete_positions[0] = 999;
     try std.testing.expectEqualSlices(u32, &expected_positions, prefill.context.mrope_positions.?);
     try std.testing.expect(prefill.context.kv_batch.?[0].kv_cache.sequence_id != prefill.context.kv_batch.?[1].kv_cache.sequence_id);
-    try std.testing.expectEqual(&first.qwen35_linear_cache.?, prefill.context.qwen35_linear_batch.?[0].?);
-    try std.testing.expectEqual(&second.qwen35_linear_cache.?, prefill.context.qwen35_linear_batch.?[1].?);
+    try std.testing.expectEqual(&first.recurrent_state_cache.?, prefill.context.qwen35_linear_batch.?[0].?);
+    try std.testing.expectEqual(&second.recurrent_state_cache.?, prefill.context.qwen35_linear_batch.?[1].?);
     try std.testing.expectError(error.InvalidQwen3VlMropeShape, buildOwnedMixedBatchDecodeContextWithMrope(allocator, &prefill_items, complete_positions[0..17]));
     try std.testing.expectError(error.Qwen3VlMixedBatchMropeUnsupported, decode_batch.buildMixed(allocator, &prefill_items));
     const packed_items = [_]MixedBatchDecodeItem{
@@ -13432,17 +13874,17 @@ test "LightOnOCR3 decoder cohorts preserve page caches and heterogeneous image p
     });
     defer tail.deinit();
     try std.testing.expect(tail.context.kv_batch == null);
-    try std.testing.expectEqual(&second.qwen35_linear_cache.?, tail.context.qwen35_linear_cache.?);
+    try std.testing.expectEqual(&second.recurrent_state_cache.?, tail.context.recurrent_state_cache.?);
     try std.testing.expectEqualSlices(u32, &.{ 5, 5, 5 }, tail.context.mrope_positions.?);
     var peer = NativeDecodeState.initPaged(allocator, &manager, pool, null);
     defer peer.deinit();
-    try peer.ensureQwen35LinearCache(cfg);
+    try peer.ensureRecurrentStateCache(cfg);
     try peer.notePrefill(6);
     peer.qwen3vl_mrope_position_delta = -1;
     var uniform = try decode_batch.buildUniform(allocator, &.{ &first, &peer }, 7, 1);
     defer uniform.deinit();
     try std.testing.expectEqualSlices(u32, &.{ 3, 5, 3, 5, 3, 5 }, uniform.context.mrope_positions.?);
-    try std.testing.expectEqual(&peer.qwen35_linear_cache.?, uniform.context.qwen35_linear_batch.?[1].?);
+    try std.testing.expectEqual(&peer.recurrent_state_cache.?, uniform.context.qwen35_linear_batch.?[1].?);
 }
 
 test "LightOnOCR3 dedicated executor publishes without request-side execution" {
@@ -15634,6 +16076,8 @@ test "execution batch phase metrics include coordinator backed direct prefill an
     var scheduler = runtime.scheduler.native_generate.NativeGenerateCoordinator.init(a);
     defer scheduler.deinit();
     var pipeline = model.pipeline(a, .{ .family = .llama, .hidden_size = 4, .vocab_size = 2, .num_hidden_layers = 0, .position_encoding = .rope });
+    // The decode step makes the pipeline's plan.
+    defer pipeline.deinit();
     pipeline.scheduler = &scheduler;
     var manager = runtime.kv.manager.KvManager.init(a);
     defer manager.deinit();

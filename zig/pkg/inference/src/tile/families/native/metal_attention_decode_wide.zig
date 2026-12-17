@@ -1,0 +1,172 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Single-query paged attention over F16 K/V for any power-of-two head width
+//! from 32 to 512. Every thread scores its own keys with four-wide loads, so a
+//! context of N keys costs N / threads serial iterations instead of one SIMD
+//! group per key, and the value sum splits the keys of each four-wide output
+//! block across the threads that own it. Sums join with `simd_sum`, so the
+//! summation order differs from the ordered decode kernel.
+//!
+//! A cache longer than `chunk_keys` takes the chunked variants, which join
+//! chunks with an online softmax: each chunk's weights are relative to the
+//! maximum seen so far, and the running value sum rescales when a later chunk
+//! raises it. The chunk loop is a compile-time choice because it costs a
+//! narrow-head dispatch about 1.5 microseconds even when it runs once.
+//!
+//! Threadgroup memory: `5 * threads / 32 + 2 * min(kv_tokens, chunk_keys)`
+//! floats.
+
+const program = @import("../../native_program.zig");
+
+const helpers =
+    \\inline float4 antfly_decode_wide_query4(device const float *q) { return float4(*reinterpret_cast<device const packed_float4 *>(q)); }
+    \\inline float4 antfly_decode_wide_cache4(device const half *kv) { return float4(half4(*reinterpret_cast<device const packed_half4 *>(kv))); }
+    \\template<uint NT, bool Chunked> __attribute__((always_inline)) inline void antfly_paged_decode_wide_body(device const float *q, device const uchar *encoded_key, device const uchar *v_bytes, device const uint *block_table, device float *output, constant antfly_metal_paged_attention_params &p, threadgroup float *shmem, uint tid, uint lane, uint sg, uint2 tg) {
+    \\    const uint qi = tg.x; const uint h = tg.y;
+    \\    if (qi >= p.q_len || h >= p.num_heads || p.format != 3u || p.page_size == 0u || p.num_kv_heads == 0u) return;
+    \\    const uint NSG = NT / 32u;
+    \\    const uint kv_head_base = (h / (p.num_heads / p.num_kv_heads)) * p.head_dim;
+    \\    const uint row_base = qi * p.num_heads * p.head_dim + h * p.head_dim;
+    \\    const uint query_pos = p.query_position_offset + qi;
+    \\    const uint oldest_delta = query_pos - p.kv_position_offset;
+    \\    const bool all_tokens_allowed = p.kv_tokens != 0u && query_pos >= p.kv_position_offset && oldest_delta >= p.kv_tokens - 1u && (p.sliding_window == 0u || oldest_delta < p.sliding_window);
+    \\    threadgroup float *partials = shmem;
+    \\    threadgroup float *block_partials = partials + NSG;
+    \\    threadgroup float *weights = block_partials + 4u * NSG;
+    \\    const uint chunk = Chunked ? min(p.kv_tokens, {{chunk_keys}}u) : p.kv_tokens;
+    \\    threadgroup float *tokens = weights + chunk;
+    \\    const float scale = rsqrt(float(p.head_dim));
+    \\    const device float *query = q + row_base;
+    \\    // Each four-wide output block belongs to NT / (head_dim / 4) threads,
+    \\    // which stride the keys between them.
+    \\    const uint block_threads = NT / (p.head_dim / 4u);
+    \\    const uint block = tid / block_threads;
+    \\    const uint part = tid - block * block_threads;
+    \\    const device half *value_column = reinterpret_cast<const device half *>(v_bytes) + kv_head_base + block * 4u;
+    \\    float best = -3.402823466e+38f;
+    \\    float total_weight = 0.0f;
+    \\    float4 value = float4(0.0f);
+    \\    uint base = 0u;
+    \\    do {
+    \\        const uint count = min(chunk, p.kv_tokens - base);
+    \\        // The previous chunk's value sums have read its weights.
+    \\        if (Chunked && base != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        float local_best = -3.402823466e+38f;
+    \\        for (uint slot = tid; slot < count; slot += NT) {
+    \\            const uint ki = base + slot;
+    \\            bool allowed = all_tokens_allowed;
+    \\            if (!allowed) {
+    \\                const uint key_pos = p.kv_position_offset + ki;
+    \\                allowed = key_pos <= query_pos;
+    \\                if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window;
+    \\            }
+    \\            uint token = allowed ? antfly_paged_attention_1x_page_token(block_table, p, ki) : 0xffffffffu;
+    \\            if (token == 0xffffffffu) { allowed = false; token = 0u; }
+    \\            float score = -3.402823466e+38f;
+    \\            if (allowed) {
+    \\                const device half *key = reinterpret_cast<const device half *>(encoded_key + token * p.key_row_bytes) + kv_head_base;
+    \\                float4 acc = float4(0.0f);
+    \\                for (uint d = 0u; d < p.head_dim; d += 4u) acc += antfly_decode_wide_query4(query + d) * antfly_decode_wide_cache4(key + d);
+    \\                score = dot(acc, float4(1.0f)) * scale;
+    \\                if (!isfinite(score)) score = -3.402823466e+38f;
+    \\            }
+    \\            weights[slot] = score;
+    \\            tokens[slot] = as_type<float>(token);
+    \\            local_best = max(local_best, score);
+    \\        }
+    \\        local_best = simd_max(local_best);
+    \\        if (lane == 0u) partials[sg] = local_best;
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        float chunk_best = simd_max(lane < NSG ? partials[lane] : -3.402823466e+38f);
+    \\        if (Chunked) {
+    \\            // Earlier chunks rescale to the maximum seen so far.
+    \\            chunk_best = max(best, chunk_best);
+    \\            const float carry = best > -3.0e+38f ? exp(best - chunk_best) : 0.0f;
+    \\            value *= carry;
+    \\            total_weight *= carry;
+    \\        }
+    \\        best = chunk_best;
+    \\        float local_sum = 0.0f;
+    \\        for (uint slot = tid; slot < count; slot += NT) {
+    \\            const float score = weights[slot];
+    \\            float e = (best > -3.0e+38f && score > -3.0e+38f) ? exp(score - best) : 0.0f;
+    \\            e = isfinite(e) ? e : 0.0f;
+    \\            weights[slot] = e;
+    \\            local_sum += e;
+    \\        }
+    \\        local_sum = simd_sum(local_sum);
+    \\        // Every SIMD group must load the maximum before its slot is reused.
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        if (lane == 0u) partials[sg] = local_sum;
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        total_weight += simd_sum(lane < NSG ? partials[lane] : 0.0f);
+    \\        for (uint slot = part; slot < count; slot += block_threads) {
+    \\            const float weight = weights[slot];
+    \\            // A zero weight must not admit a non-finite cached value.
+    \\            value += weight * select(antfly_decode_wide_cache4(value_column + as_type<uint>(tokens[slot]) * p.v_row_stride), float4(0.0f), bool4(weight == 0.0f));
+    \\        }
+    \\        base += chunk;
+    \\    } while (Chunked && base < p.kv_tokens);
+    \\    const float inv_sum = total_weight > 0.0f ? 1.0f / total_weight : 0.0f;
+    \\    device float *out = output + row_base;
+    \\    if (block_threads <= 32u) {
+    \\        const uint group_blocks = 32u / block_threads;
+    \\        const uint mine = lane / block_threads;
+    \\        for (uint b = 0u; b < group_blocks; ++b) {
+    \\            const float4 total = simd_sum(select(float4(0.0f), value, bool4(mine == b))) * inv_sum;
+    \\            if (lane == b * block_threads) {
+    \\                const uint d = (sg * group_blocks + b) * 4u;
+    \\                out[d] = total.x; out[d + 1u] = total.y; out[d + 2u] = total.z; out[d + 3u] = total.w;
+    \\            }
+    \\        }
+    \\        return;
+    \\    }
+    \\    const float4 group_total = simd_sum(value);
+    \\    if (lane == 0u) {
+    \\        block_partials[sg * 4u] = group_total.x; block_partials[sg * 4u + 1u] = group_total.y;
+    \\        block_partials[sg * 4u + 2u] = group_total.z; block_partials[sg * 4u + 3u] = group_total.w;
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const uint block_groups = block_threads / 32u;
+    \\    if (lane == 0u && sg % block_groups == 0u) {
+    \\        float4 total = float4(0.0f);
+    \\        for (uint g = sg; g < sg + block_groups; ++g) total += float4(block_partials[g * 4u], block_partials[g * 4u + 1u], block_partials[g * 4u + 2u], block_partials[g * 4u + 3u]);
+    \\        total *= inv_sum;
+    \\        const uint d = block * 4u;
+    \\        out[d] = total.x; out[d + 1u] = total.y; out[d + 2u] = total.z; out[d + 3u] = total.w;
+    \\    }
+    \\}
+    \\
+;
+
+const entry =
+    \\kernel void {{name}}(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+    \\    antfly_paged_decode_wide_body<{{threads}}u, {{chunked}}>(q, encoded_key, v_bytes, block_table, output, p, shmem, uint(tid), uint(lane), uint(sgitg), tg);
+    \\}
+    \\
+;
+
+/// Keys per chunk: `ANTFLY_METAL_DECODE_WIDE_CHUNK_KEYS` on the host, which
+/// sizes the threadgroup memory.
+const chunk_keys = "3072";
+
+pub const source_0 = program.metal(program.join(&.{
+    program.render(helpers, .{ .chunk_keys = chunk_keys }),
+    program.render(entry, .{ .name = "antfly_paged_attention_f16_decode_wide", .threads = "256", .chunked = "false" }),
+    program.render(entry, .{ .name = "antfly_paged_attention_f16_decode_wide_nt1024", .threads = "1024", .chunked = "false" }),
+    program.render(entry, .{ .name = "antfly_paged_attention_f16_decode_wide_chunked", .threads = "256", .chunked = "true" }),
+    program.render(entry, .{ .name = "antfly_paged_attention_f16_decode_wide_chunked_nt1024", .threads = "1024", .chunked = "true" }),
+}));

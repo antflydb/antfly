@@ -51,17 +51,39 @@ pub const OptimizerConfig = struct {
     }
 };
 
+const Binding = struct {
+    pub const Buffer = DeviceBuffer;
+    compute: *CudaCompute,
+    pub fn allocate(b: Binding, count: usize, mirror: bool) !Buffer {
+        return b.compute.allocEmbeddingGemma2TrainingBuffer(try std.math.mul(usize, count, if (mirror) @sizeOf(u16) else @sizeOf(f32)));
+    }
+    pub fn release(b: Binding, value: *Buffer) void {
+        b.compute.releaseEmbeddingGemma2TrainingBuffer(value);
+    }
+    pub fn zero(b: Binding, value: Buffer, count: usize) !void {
+        try b.compute.fillEmbeddingGemma2TrainingF32(value, count, 0);
+    }
+    pub fn sync(b: Binding) !void {
+        try b.compute.synchronizeEmbeddingGemma2Training();
+    }
+    pub fn convert(b: Binding, out: Buffer, input: Buffer, count: usize) !void {
+        try b.compute.convertEmbeddingGemma2TrainingF32ToBf16(out, input, count);
+    }
+    pub fn borrow(_: Binding, tensor: @import("../ops/ops.zig").CT) Buffer {
+        return CudaCompute.embeddingGemma2Tensor(tensor).buffer;
+    }
+    pub fn take(b: Binding, tensor: @import("../ops/ops.zig").CT) Buffer {
+        return takeBuffer(&b.compute.computeBackend(), tensor);
+    }
+};
+const Packed = @import("packed_adam.zig").PackedAdam(Binding);
+
 pub const ResidentAdapterState = struct {
     allocator: std.mem.Allocator,
     compute: *CudaCompute,
     layout: adapter_state.Layout,
     admission: planning.Admission,
-    master: DeviceBuffer,
-    grad_accum: DeviceBuffer,
-    current_grad: DeviceBuffer,
-    first_moment: DeviceBuffer,
-    second_moment: DeviceBuffer,
-    bf16: DeviceBuffer,
+    buffers: Packed = .{},
     optimizer_step: u64 = 0,
     microbatch_step: u64 = 0,
     generation: u64 = 0,
@@ -87,45 +109,23 @@ pub const ResidentAdapterState = struct {
         const admission = try planning.plan(config, plan, microbatch, sequence, limits);
         const count = std.math.cast(usize, layout.total_parameter_elements) orelse return error.EmbeddingGemma2TrainingLimitExceeded;
         if (count != admission.adapter_elements) return error.InvalidEmbeddingGemma2AdapterLayout;
-        const f32_bytes = std.math.mul(usize, count, @sizeOf(f32)) catch return error.EmbeddingGemma2TrainingLimitExceeded;
-        const bf16_bytes = std.math.mul(usize, count, @sizeOf(u16)) catch return error.EmbeddingGemma2TrainingLimitExceeded;
+        const device = Binding{ .compute = compute };
         var result = ResidentAdapterState{
             .allocator = allocator,
             .compute = compute,
             .layout = layout,
             .admission = admission,
-            .master = .{},
-            .grad_accum = .{},
-            .current_grad = .{},
-            .first_moment = .{},
-            .second_moment = .{},
-            .bf16 = .{},
+            .buffers = try Packed.init(device, count),
         };
         errdefer result.deinit();
-        result.master = try compute.allocEmbeddingGemma2TrainingBuffer(f32_bytes);
-        result.grad_accum = try compute.allocEmbeddingGemma2TrainingBuffer(f32_bytes);
-        result.current_grad = try compute.allocEmbeddingGemma2TrainingBuffer(f32_bytes);
-        result.first_moment = try compute.allocEmbeddingGemma2TrainingBuffer(f32_bytes);
-        result.second_moment = try compute.allocEmbeddingGemma2TrainingBuffer(f32_bytes);
-        result.bf16 = try compute.allocEmbeddingGemma2TrainingBuffer(bf16_bytes);
-        try compute.fillEmbeddingGemma2TrainingF32(result.master, count, 0);
-        try compute.fillEmbeddingGemma2TrainingF32(result.grad_accum, count, 0);
-        try compute.fillEmbeddingGemma2TrainingF32(result.current_grad, count, 0);
-        try compute.fillEmbeddingGemma2TrainingF32(result.first_moment, count, 0);
-        try compute.fillEmbeddingGemma2TrainingF32(result.second_moment, count, 0);
+        errdefer device.sync() catch {};
         try result.initializeA(seed);
-        try compute.convertEmbeddingGemma2TrainingF32ToBf16(result.bf16, result.master, count);
-        try compute.synchronizeEmbeddingGemma2Training();
+        try Packed.refresh(device, result.buffers.weights, count);
         return result;
     }
 
     pub fn deinit(self: *ResidentAdapterState) void {
-        self.compute.releaseEmbeddingGemma2TrainingBuffer(&self.bf16);
-        self.compute.releaseEmbeddingGemma2TrainingBuffer(&self.second_moment);
-        self.compute.releaseEmbeddingGemma2TrainingBuffer(&self.first_moment);
-        self.compute.releaseEmbeddingGemma2TrainingBuffer(&self.current_grad);
-        self.compute.releaseEmbeddingGemma2TrainingBuffer(&self.grad_accum);
-        self.compute.releaseEmbeddingGemma2TrainingBuffer(&self.master);
+        self.buffers.deinit(.{ .compute = self.compute });
     }
 
     /// Deterministic LoRA initialization: A is uniform in
@@ -150,7 +150,7 @@ pub const ResidentAdapterState = struct {
                 }
                 const byte_offset = std.math.mul(usize, base + offset, @sizeOf(f32)) catch return error.EmbeddingGemma2TrainingLimitExceeded;
                 const byte_len = std.math.mul(usize, len, @sizeOf(f32)) catch return error.EmbeddingGemma2TrainingLimitExceeded;
-                const upload_view = DeviceBuffer{ .ptr = self.master.ptr + byte_offset, .len = byte_len };
+                const upload_view = DeviceBuffer{ .ptr = self.buffers.weights.master.ptr + byte_offset, .len = byte_len };
                 try upload_view.copyFromHost(self.compute.embeddingGemma2TrainingContext(), std.mem.sliceAsBytes(host[0..len]));
                 offset += len;
             }
@@ -162,7 +162,7 @@ pub const ResidentAdapterState = struct {
             return error.StaleEmbeddingGemma2TrainingEpoch;
         if (self.accumulated_microbatches != 0 or self.logical_batch_active) return error.EmbeddingGemma2LogicalBatchActive;
         const count = std.math.cast(usize, self.layout.total_parameter_elements) orelse return error.EmbeddingGemma2TrainingLimitExceeded;
-        try self.compute.fillEmbeddingGemma2TrainingF32(self.current_grad, count, 0);
+        try self.compute.fillEmbeddingGemma2TrainingF32(self.buffers.current_grad, count, 0);
         self.logical_batch_active = true;
     }
 
@@ -172,7 +172,7 @@ pub const ResidentAdapterState = struct {
             self.logical_batch_active = false;
             return;
         };
-        self.compute.fillEmbeddingGemma2TrainingF32(self.current_grad, count, 0) catch {};
+        self.compute.fillEmbeddingGemma2TrainingF32(self.buffers.current_grad, count, 0) catch {};
         self.compute.synchronizeEmbeddingGemma2Training() catch {};
         self.logical_batch_active = false;
     }
@@ -186,15 +186,15 @@ pub const ResidentAdapterState = struct {
         const count = std.math.cast(usize, self.layout.total_parameter_elements) orelse return error.EmbeddingGemma2TrainingLimitExceeded;
         if (count > std.math.maxInt(i32)) return error.EmbeddingGemma2TrainingLimitExceeded;
         var backend = self.compute.computeBackend();
-        const weight = try self.compute.borrowEmbeddingGemma2TrainingF32(self.master, count);
+        const weight = try self.compute.borrowEmbeddingGemma2TrainingF32(self.buffers.weights.master, count);
         defer backend.free(weight);
-        const accumulation = try self.compute.borrowEmbeddingGemma2TrainingF32(self.grad_accum, count);
+        const accumulation = try self.compute.borrowEmbeddingGemma2TrainingF32(self.buffers.grad_accum, count);
         defer backend.free(accumulation);
-        const first = try self.compute.borrowEmbeddingGemma2TrainingF32(self.first_moment, count);
+        const first = try self.compute.borrowEmbeddingGemma2TrainingF32(self.buffers.weights.first_moment, count);
         defer backend.free(first);
-        const second = try self.compute.borrowEmbeddingGemma2TrainingF32(self.second_moment, count);
+        const second = try self.compute.borrowEmbeddingGemma2TrainingF32(self.buffers.weights.second_moment, count);
         defer backend.free(second);
-        const gradient = try self.compute.borrowEmbeddingGemma2TrainingF32(self.current_grad, count);
+        const gradient = try self.compute.borrowEmbeddingGemma2TrainingF32(self.buffers.current_grad, count);
         defer backend.free(gradient);
         const shape = [_]i32{@intCast(count)};
         const slots = [_]device_transaction.Slot{.{
@@ -235,44 +235,9 @@ pub const ResidentAdapterState = struct {
             .gradients = &gradients,
         }, .{ .max_device_bytes = self.admission.device_upper_bound_bytes }, control);
         defer pending.deinit();
-        var prepared_bf16 = DeviceBuffer{};
-        errdefer self.compute.releaseEmbeddingGemma2TrainingBuffer(&prepared_bf16);
-        if (pending.replacements[0].weight) |next_weight| {
-            prepared_bf16 = try self.compute.allocEmbeddingGemma2TrainingBuffer(try std.math.mul(usize, count, @sizeOf(u16)));
-            const next_master_tensor = CudaCompute.embeddingGemma2Tensor(next_weight);
-            try self.compute.convertEmbeddingGemma2TrainingF32ToBf16(prepared_bf16, next_master_tensor.buffer, count);
-            try self.compute.synchronizeEmbeddingGemma2Training();
-        }
-        // Complete every fallible device operation before taking replacement
-        // ownership or publishing any live optimizer state. Pending.prepare
-        // has finished consuming current_grad when it returns.
-        try self.compute.fillEmbeddingGemma2TrainingF32(self.current_grad, count, 0);
-        try self.compute.synchronizeEmbeddingGemma2Training();
-        if (control) |active| try active.check();
-        const replacement = pending.take(0);
-        const next_accumulation = takeBuffer(&backend, replacement.grad_accum.?);
-        var old_accumulation = self.grad_accum;
-        self.grad_accum = next_accumulation;
-        self.compute.releaseEmbeddingGemma2TrainingBuffer(&old_accumulation);
-        if (replacement.weight) |next_weight| {
-            const next_master = takeBuffer(&backend, next_weight);
-            const next_first = takeBuffer(&backend, replacement.m.?);
-            const next_second = takeBuffer(&backend, replacement.v.?);
-            var old_master = self.master;
-            var old_first = self.first_moment;
-            var old_second = self.second_moment;
-            var old_bf16 = self.bf16;
-            self.master = next_master;
-            self.first_moment = next_first;
-            self.second_moment = next_second;
-            self.bf16 = prepared_bf16;
-            prepared_bf16 = .{};
-            self.compute.releaseEmbeddingGemma2TrainingBuffer(&old_master);
-            self.compute.releaseEmbeddingGemma2TrainingBuffer(&old_first);
-            self.compute.releaseEmbeddingGemma2TrainingBuffer(&old_second);
-            self.compute.releaseEmbeddingGemma2TrainingBuffer(&old_bf16);
-            self.generation +%= 1;
-        }
+        const updated = pending.receipt.optimizer_stepped;
+        try self.buffers.commit(.{ .compute = self.compute }, pending, count, control);
+        if (updated) self.generation +%= 1;
         self.optimizer_step = pending.receipt.identity.optimizer_step;
         self.microbatch_step = pending.receipt.identity.microbatch_step;
         self.accumulated_microbatches = pending.receipt.accumulated_microbatches;
@@ -284,17 +249,17 @@ pub const ResidentAdapterState = struct {
         if (index >= self.layout.descriptors.len) return error.InvalidEmbeddingGemma2AdapterIndex;
         const descriptor = self.layout.descriptors[index];
         return .{
-            .a_master = view(self.master, descriptor.a_offset, descriptor.aElements(), @sizeOf(f32)),
-            .b_master = view(self.master, descriptor.b_offset, descriptor.bElements(), @sizeOf(f32)),
-            .a_bf16 = view(self.bf16, descriptor.a_offset, descriptor.aElements(), @sizeOf(u16)),
-            .b_bf16 = view(self.bf16, descriptor.b_offset, descriptor.bElements(), @sizeOf(u16)),
+            .a_master = view(self.buffers.weights.master, descriptor.a_offset, descriptor.aElements(), @sizeOf(f32)),
+            .b_master = view(self.buffers.weights.master, descriptor.b_offset, descriptor.bElements(), @sizeOf(f32)),
+            .a_bf16 = view(self.buffers.weights.mirror, descriptor.a_offset, descriptor.aElements(), @sizeOf(u16)),
+            .b_bf16 = view(self.buffers.weights.mirror, descriptor.b_offset, descriptor.bElements(), @sizeOf(u16)),
         };
     }
 
     pub fn gradientSlice(self: *const ResidentAdapterState, index: usize, accumulated: bool) !struct { a: DeviceBuffer, b: DeviceBuffer } {
         if (index >= self.layout.descriptors.len) return error.InvalidEmbeddingGemma2AdapterIndex;
         const descriptor = self.layout.descriptors[index];
-        const storage = if (accumulated) self.grad_accum else self.current_grad;
+        const storage = if (accumulated) self.buffers.grad_accum else self.buffers.current_grad;
         return .{
             .a = view(storage, descriptor.a_offset, descriptor.aElements(), @sizeOf(f32)),
             .b = view(storage, descriptor.b_offset, descriptor.bElements(), @sizeOf(f32)),
@@ -409,7 +374,7 @@ pub const ResidentAdapterState = struct {
                 .{ "lora_A.weight", descriptor.a_offset, descriptor.aElements(), [_]usize{ @intCast(descriptor.rank), @intCast(descriptor.input_dim) } },
                 .{ "lora_B.weight", descriptor.b_offset, descriptor.bElements(), [_]usize{ @intCast(descriptor.output_dim), @intCast(descriptor.rank) } },
             }) |parameter| {
-                inline for (.{ .{ "", self.master }, .{ "exp_avg", self.first_moment }, .{ "exp_avg_sq", self.second_moment } }) |state| {
+                inline for (.{ .{ "", self.buffers.weights.master }, .{ "exp_avg", self.buffers.weights.first_moment }, .{ "exp_avg_sq", self.buffers.weights.second_moment } }) |state| {
                     const name = if (state[0].len == 0)
                         try std.fmt.allocPrint(allocator, "{s}.{s}", .{ stem, parameter[0] })
                     else
@@ -439,18 +404,10 @@ pub const ResidentAdapterState = struct {
         if (self.accumulated_microbatches != 0 or self.logical_batch_active or loaded.tensors.len != adapter_state.adapter_count * 6)
             return error.InvalidEmbeddingGemma2CheckpointLayout;
         const count = std.math.cast(usize, self.layout.total_parameter_elements) orelse return error.EmbeddingGemma2TrainingLimitExceeded;
-        const f32_bytes = try std.math.mul(usize, count, @sizeOf(f32));
-        const bf16_bytes = try std.math.mul(usize, count, @sizeOf(u16));
-        var next_master = try self.compute.allocEmbeddingGemma2TrainingBuffer(f32_bytes);
-        errdefer self.compute.releaseEmbeddingGemma2TrainingBuffer(&next_master);
-        var next_first = try self.compute.allocEmbeddingGemma2TrainingBuffer(f32_bytes);
-        errdefer self.compute.releaseEmbeddingGemma2TrainingBuffer(&next_first);
-        var next_second = try self.compute.allocEmbeddingGemma2TrainingBuffer(f32_bytes);
-        errdefer self.compute.releaseEmbeddingGemma2TrainingBuffer(&next_second);
-        var next_bf16 = try self.compute.allocEmbeddingGemma2TrainingBuffer(bf16_bytes);
-        errdefer self.compute.releaseEmbeddingGemma2TrainingBuffer(&next_bf16);
-        var queued = false;
-        errdefer if (queued) self.compute.synchronizeEmbeddingGemma2Training() catch {};
+        const device = Binding{ .compute = self.compute };
+        var next = try Packed.Weights.init(device, count);
+        defer next.deinit(device);
+        errdefer device.sync() catch {};
         var tensor_index: usize = 0;
         var name_buffer: [256]u8 = undefined;
         for (self.layout.descriptors) |descriptor| {
@@ -461,7 +418,7 @@ pub const ResidentAdapterState = struct {
                 .{ "lora_A.weight", descriptor.a_offset, descriptor.aElements(), [_]usize{ @intCast(descriptor.rank), @intCast(descriptor.input_dim) } },
                 .{ "lora_B.weight", descriptor.b_offset, descriptor.bElements(), [_]usize{ @intCast(descriptor.output_dim), @intCast(descriptor.rank) } },
             }) |parameter| {
-                inline for (.{ .{ "", next_master }, .{ "exp_avg", next_first }, .{ "exp_avg_sq", next_second } }) |state| {
+                inline for (.{ .{ "", next.master }, .{ "exp_avg", next.first_moment }, .{ "exp_avg_sq", next.second_moment } }) |state| {
                     const tensor = loaded.tensors[tensor_index];
                     var expected_name: [320]u8 = undefined;
                     const expected = if (state[0].len == 0)
@@ -473,30 +430,11 @@ pub const ResidentAdapterState = struct {
                     for (tensor.data) |value| if (!std.math.isFinite(value)) return error.NonFiniteCheckpointTensor;
                     const destination = view(state[1], parameter[1], parameter[2], @sizeOf(f32));
                     try destination.copyFromHost(self.compute.embeddingGemma2TrainingContext(), std.mem.sliceAsBytes(tensor.data));
-                    queued = true;
                     tensor_index += 1;
                 }
             }
         }
-        try self.compute.convertEmbeddingGemma2TrainingF32ToBf16(next_bf16, next_master, count);
-        try self.compute.synchronizeEmbeddingGemma2Training();
-        queued = false;
-        var old_master = self.master;
-        var old_first = self.first_moment;
-        var old_second = self.second_moment;
-        var old_bf16 = self.bf16;
-        self.master = next_master;
-        self.first_moment = next_first;
-        self.second_moment = next_second;
-        self.bf16 = next_bf16;
-        next_master = .{};
-        next_first = .{};
-        next_second = .{};
-        next_bf16 = .{};
-        self.compute.releaseEmbeddingGemma2TrainingBuffer(&old_master);
-        self.compute.releaseEmbeddingGemma2TrainingBuffer(&old_first);
-        self.compute.releaseEmbeddingGemma2TrainingBuffer(&old_second);
-        self.compute.releaseEmbeddingGemma2TrainingBuffer(&old_bf16);
+        try self.buffers.restore(device, &next, count);
         self.optimizer_step = loaded.state.optimizer_step;
         self.microbatch_step = loaded.state.optimizer_step;
         self.generation = loaded.state.generation;
@@ -540,12 +478,6 @@ test "EmbeddingGemma2 checkpoint specifications exactly cover optimizer state" {
         .compute = undefined,
         .layout = layout,
         .admission = undefined,
-        .master = .{},
-        .grad_accum = .{},
-        .current_grad = .{},
-        .first_moment = .{},
-        .second_moment = .{},
-        .bf16 = .{},
     };
     var specs = try state.checkpointSpecs(std.testing.allocator);
     defer specs.deinit();

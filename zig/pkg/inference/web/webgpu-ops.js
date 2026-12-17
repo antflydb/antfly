@@ -36,6 +36,7 @@ const SHADER_PATHS = {
   tileRelativeAttention128: './shaders/generated/tile_relative_attention_128.wgsl',
   tileFlashAttention: './shaders/generated/tile_flash_attention.wgsl',
   tileFlashAttentionDecode: './shaders/generated/tile_flash_attention_decode.wgsl',
+  tileDecodeAttention: './shaders/generated/tile_decode_attention.wgsl',
   matmulTransBIQ4_NL: './shaders/matmul_transb_iq4_nl.wgsl',
   matmulTransBIQ4_XS: './shaders/matmul_transb_iq4_xs.wgsl',
   matmulTransBI2_S: './shaders/matmul_transb_i2_s.wgsl',
@@ -116,6 +117,10 @@ const GQA_K_FORMAT_TURBO3 = 2;
 const GQA_V_FORMAT_F32 = 0;
 const GQA_CACHED_ATTN_MAX_KV = 2048;
 const FLASH_ATTENTION_MAX_HEAD_DIM = 256;
+// Keys per chunk of the shared decode attention (DecodeAttention.chunk_keys).
+const SHARED_DECODE_CHUNK_KEYS = 128;
+// Chunks its combine joins (DecodeAttention.max_chunks).
+const SHARED_DECODE_MAX_CHUNKS = 1024;
 
 function toJsIndex(value, label) {
   if (typeof value === 'bigint') {
@@ -452,6 +457,11 @@ export class WebGPUOps {
       layout: attnPipelineLayout,
       compute: { module: this.device.createShaderModule({ code: shaderSources.tileFlashAttentionDecode }), entryPoint: 'tile_flash_attention_decode' },
     });
+    // One query row over a cache: the decode schedule Metal and CUDA share
+    // (lib/tile/src/decode_attention.zig).
+    const sharedDecode = this.device.createShaderModule({ code: shaderSources.tileDecodeAttention });
+    this.pipelines.sharedDecodePartial = this.device.createComputePipeline({ layout: 'auto', compute: { module: sharedDecode, entryPoint: 'tile_decode_attention_partial' } });
+    this.pipelines.sharedDecodeCombine = this.device.createComputePipeline({ layout: 'auto', compute: { module: sharedDecode, entryPoint: 'tile_decode_attention_combine' } });
 
 
     this.debertaAttnBindGroupLayout = this.device.createBindGroupLayout({
@@ -785,6 +795,8 @@ export class WebGPUOps {
       gpu_conv1d_im2col: (...args) => this._dispatchConv1dIm2col(...args),
       gpu_relative_attention: (...args) => this._dispatchRelativeAttention(...args),
       gpu_attention_local: (...args) => this._dispatchAttention(...args),
+      gpu_flash_attention: (q, k, v, out, batch, qLen, kvLen, heads, kvHeads, headDim, causal, window) =>
+        this._dispatchFlashAttention({ q, k, v, out, batch, qLen, kvLen, heads, kvHeads, headDim, causal: causal !== 0, window }),
 
       gpu_add: (aId, bId, outId, len) => {
         this._dispatchVectorBinary('add', aId, bId, outId, len);
@@ -1295,6 +1307,10 @@ export class WebGPUOps {
     if (mask !== 0 && maskBuf.size < batch * kvLen * Uint32Array.BYTES_PER_ELEMENT) {
       throw new RangeError(`attention mask requires ${batch * kvLen} u32 entries`);
     }
+    if (qLen === 1 && batch === 1 && mask === 0 && kvLen > 0 && kvLen <= SHARED_DECODE_CHUNK_KEYS * SHARED_DECODE_MAX_CHUNKS && headDim >= 32 && (headDim & (headDim - 1)) === 0) {
+      this._dispatchSharedDecode(qBuf, kBuf, vBuf, outBuf, kvLen, heads, kvHeads, headDim, window);
+      return;
+    }
     const paramsAB = new ArrayBuffer(48);
     const paramsU32 = new Uint32Array(paramsAB);
     paramsU32.set([qLen, kvLen, heads, kvHeads, headDim, 0, causal ? 1 : 0, window, mask === 0 ? 0 : 1]);
@@ -1309,6 +1325,46 @@ export class WebGPUOps {
     pass.setPipeline(decode ? this.pipelines.flashAttentionDecode : this.pipelines.flashAttention);
     pass.setBindGroup(0, bindGroup);
     pass.dispatchWorkgroups(decode ? qLen : Math.ceil(qLen / 16), heads, batch);
+    this._recorded();
+  }
+
+  /**
+   * The newest query of each head over a dense cache of `kvLen` rows: chunks
+   * of `SHARED_DECODE_CHUNK_KEYS` keys in parallel, then a pass joining them.
+   */
+  _dispatchSharedDecode(qBuf, kBuf, vBuf, outBuf, kvLen, heads, kvHeads, headDim, window) {
+    const chunks = Math.ceil(kvLen / SHARED_DECODE_CHUNK_KEYS);
+    const scratchBytes = Math.max(16, chunks > 1 ? heads * chunks * (headDim + 2) * 4 : 0);
+    if (!this._sharedDecodeScratch || this._sharedDecodeScratch.size < scratchBytes) {
+      if (this._sharedDecodeScratch) this._retire(this._sharedDecodeScratch);
+      this._sharedDecodeScratch = this.device.createBuffer({ size: Math.max(scratchBytes, (this._sharedDecodeScratch?.size ?? 0) * 2), usage: GPUBufferUsage.STORAGE });
+      // A dense cache reads no page table and the host gives the length, so
+      // both bindings take this small buffer.
+      this._sharedDecodeUnused ??= this.device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE });
+    }
+    const paramsAB = new ArrayBuffer(64);
+    const row = kvHeads * headDim;
+    new Uint32Array(paramsAB).set([kvLen, heads, kvHeads, headDim, row, row, 0, 0, window, chunks, 0, 0, 1, 0, 0, 0]);
+    new Float32Array(paramsAB)[10] = 1.0 / Math.sqrt(headDim);
+    const params = this._uniform(paramsAB);
+    const scratch = this._sharedDecodeScratch;
+    const unused = this._sharedDecodeUnused;
+    const pass = this._computePass();
+    pass.setPipeline(this.pipelines.sharedDecodePartial);
+    pass.setBindGroup(0, this._bindGroup({
+      layout: this.pipelines.sharedDecodePartial.getBindGroupLayout(0),
+      entries: [qBuf, kBuf, vBuf, unused, outBuf, scratch, unused].map((buffer, binding) => ({ binding, resource: { buffer } }))
+        .concat([{ binding: 7, resource: params }]),
+    }));
+    pass.dispatchWorkgroups(chunks, heads);
+    if (chunks > 1) {
+      pass.setPipeline(this.pipelines.sharedDecodeCombine);
+      pass.setBindGroup(0, this._bindGroup({
+        layout: this.pipelines.sharedDecodeCombine.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: { buffer: scratch } }, { binding: 1, resource: { buffer: outBuf } }, { binding: 2, resource: params }],
+      }));
+      pass.dispatchWorkgroups(1, heads);
+    }
     this._recorded();
   }
 
@@ -1597,6 +1653,9 @@ export class WebGPUOps {
         break;
       case 'attention_local':
         this._dispatchAttention(msg.q, msg.k, msg.v, msg.mask, msg.out, msg.batch, msg.seqLen, msg.numHeads, msg.headDim, msg.window);
+        break;
+      case 'flash_attention':
+        this._dispatchFlashAttention({ q: msg.q, k: msg.k, v: msg.v, out: msg.out, batch: msg.batch, qLen: msg.qLen, kvLen: msg.kvLen, heads: msg.heads, kvHeads: msg.kvHeads, headDim: msg.headDim, causal: msg.causal !== 0, window: msg.window });
         break;
 
       case 'create_buffer': {

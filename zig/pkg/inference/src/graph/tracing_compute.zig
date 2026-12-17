@@ -35,6 +35,7 @@ const Shape = ml.graph.Shape;
 const DType = ml.graph.DType;
 const OpCode = ml.graph.OpCode;
 
+const plan = @import("../plan/compute.zig");
 const CT = contracts.CT;
 const ComputeBackend = ops.ComputeBackend;
 const BackendKind = contracts.BackendKind;
@@ -96,6 +97,7 @@ pub const TracingCompute = struct {
     runtime_inputs: std.ArrayListUnmanaged(RuntimeInput) = .empty,
     /// Shared program capture cannot observe provisional host values.
     require_resident_outputs: bool = false,
+    differentiable: bool = false,
     precision: @import("../execution/precision.zig").Policy = .f32,
     residual_storage: @import("../execution/precision.zig").ResidualStorage = .activation,
     resident_decoder: bool = false,
@@ -117,6 +119,7 @@ pub const TracingCompute = struct {
 
     pub fn initWithWeights(allocator: std.mem.Allocator, weights: []const WeightShape) !TracingCompute {
         var tc = init(allocator);
+        errdefer tc.deinit();
         for (weights) |w| {
             try tc.putWeightShape(w.name, w.shape);
         }
@@ -191,11 +194,15 @@ pub const TracingCompute = struct {
     }
     pub fn namedRuntimeInput(cb: *const ops.ComputeBackend, name: []const u8, shape: Shape) !CT {
         if (cb.kind() != .graph) return error.UnsupportedProgramTransport;
-        const self = fromCtx(cb.ptr);
+        const recorder = plan.PlanCompute.fromBackend(cb);
+        const inner = if (recorder) |p| &p.inner else cb;
+        if (inner.vtable != &vtable) return error.UnsupportedProgramTransport;
+        const self = fromCtx(inner.ptr);
         for (self.runtime_inputs.items) |input| {
             if (!std.mem.eql(u8, self.graph.parameterName(self.graph.node(input.node)), name)) continue;
             if (!input.shape.eq(shape)) return error.InvalidInputShape;
-            return self.makeHandle(input.node);
+            const value = try self.makeHandle(input.node);
+            return if (recorder) |p| p.adopt(value) else value;
         }
         return error.MissingProgramInput;
     }
@@ -225,7 +232,7 @@ pub const TracingCompute = struct {
         return .{ .node = try self.lessNode(zero, value, shape), .dynamic = runtime != null };
     }
 
-    pub fn markOutput(self: *TracingCompute, value: CT) !NodeId {
+    fn checkedNode(self: *TracingCompute, value: CT) !NodeId {
         var owned = false;
         for (self.handles.items) |handle| if (@as(CT, @ptrCast(handle)) == value) {
             owned = true;
@@ -234,6 +241,11 @@ pub const TracingCompute = struct {
         if (!owned) return error.InvalidProgramBinding;
         const node = nodeIdFromCT(value);
         if (node >= self.graph.nodeCount()) return error.InvalidProgramBinding;
+        return node;
+    }
+
+    pub fn markOutput(self: *TracingCompute, value: CT) !NodeId {
+        const node = try self.checkedNode(value);
         try self.graph.markOutput(node);
         return node;
     }
@@ -245,6 +257,75 @@ pub const TracingCompute = struct {
         const g = self.graph;
         self.graph = Graph.init(self.allocator);
         return g;
+    }
+
+    /// Use the same generated vtable and segment recorder as eager model
+    /// execution. Each segment lowers directly into this graph's Builder.
+    /// Device fusion belongs after differentiation/optimization. Guides
+    /// must be scoped to the same model, shape and tracing capabilities.
+    pub fn record(self: *TracingCompute, a: std.mem.Allocator, key: u64, guides: ?*plan.Guides) !*plan.PlanCompute {
+        const recorder = try plan.PlanCompute.create(a, self.backend(), .{
+            .preserve_host_identity = true,
+            .fuse = false,
+            .guides = guides,
+        });
+        recorder.begin(key);
+        return recorder;
+    }
+
+    /// Insert a backend-authored region into an explicit forward graph.
+    /// Borrow producer IDs directly so differentiation can cross the boundary
+    /// and tied parameters keep their identity. The caller owns graph outputs.
+    /// As with Builder, discard the partial graph if construction fails.
+    pub fn appendTraining(g: *Graph, inputs: []const NodeId, model: anytype) !NodeId {
+        for (inputs) |id| if (id >= g.nodeCount()) return error.InvalidProgramBinding;
+        var tc = init(g.allocator);
+        defer tc.deinit();
+        tc.graph = g.*;
+        g.* = Graph.init(tc.allocator);
+        defer g.* = tc.extractGraph();
+        return tc.recordTraining(0, null, model, .region, inputs);
+    }
+
+    /// Record one differentiable output, either a scalar loss or an
+    /// activation that will receive an external cotangent. Keep the graph
+    /// and runtime binding IDs in the tracer until the caller compiles it.
+    pub fn captureTraining(self: *TracingCompute, key: u64, guides: ?*plan.Guides, model: anytype, comptime entry: enum { forward, forwardLoss }) !NodeId {
+        if (self.graph.outputs.items.len != 0) return error.TrainingOutputAlreadyBound;
+        const node = switch (entry) {
+            .forward => try self.recordTraining(key, guides, model, .forward, &.{}),
+            .forwardLoss => try self.recordTraining(key, guides, model, .forwardLoss, &.{}),
+        };
+        try self.graph.markOutput(node);
+        return node;
+    }
+
+    fn recordTraining(self: *TracingCompute, key: u64, guides: ?*plan.Guides, model: anytype, comptime entry: enum { forward, forwardLoss, region }, inputs: []const NodeId) !NodeId {
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const recorder = try self.record(scratch.allocator(), key, guides);
+        defer recorder.destroy();
+        const previous = self.require_resident_outputs;
+        const was_differentiable = self.differentiable;
+        self.require_resident_outputs = true;
+        self.differentiable = true;
+        defer {
+            self.require_resident_outputs = previous;
+            self.differentiable = was_differentiable;
+        }
+        const cb = recorder.backend();
+        const output = switch (entry) {
+            .forward => try model.forward(&cb),
+            .forwardLoss => try model.forwardLoss(&cb),
+            .region => blk: {
+                const args = try scratch.allocator().alloc(CT, inputs.len);
+                for (inputs, args) |id, *arg| arg.* = try recorder.adopt(try self.makeHandleExact(id));
+                break :blk try model.forward(&cb, args);
+            },
+        };
+        defer cb.free(output);
+        try recorder.end();
+        return self.checkedNode(try recorder.borrow(output));
     }
 
     /// Return the ComputeBackend interface wrapping this tracer.
@@ -286,107 +367,13 @@ pub const TracingCompute = struct {
 
     // ── VTable implementation ─────────────────────────────────────────
 
-    const vtable = ComputeBackend.VTable{
-        .backendKind = &backendKind,
-        .deinitBackend = &deinitBackend,
-        .freeTensor = &freeTensor,
-        .getWeight = &getWeight,
-        .acquireWeight = &getWeight,
-        .prefetchWeightHint = &prefetchWeightHint,
-        .drainPrefetchBudget = &drainPrefetchBudget,
-        .embeddingLookup = &embeddingLookup,
-        .linear = &linearOp,
-        .linearNoBias = &linearNoBiasOp,
-        .layerNorm = &layerNormOp,
-        .rmsNorm = &rmsNormOp,
-        .gelu = &geluOp,
-        .geluExact = &geluExactOp,
-        .relu = &reluOp,
-        .silu = &siluOp,
-        .quickGelu = &quickGeluOp,
-        .sigmoid = &sigmoidOp,
-        .tanh_act = &tanhActOp,
-        .concat = &concatOp,
-        .add = &addOp,
-        .residual = &residualOp,
-        .addMultiplyScalarTensor = &addMultiplyScalarTensorOp,
-        .scaledDotProductAttention = &sdpaOp,
-        .causalSelfAttention = &causalSelfAttentionOp,
-        .crossAttention = &crossAttentionOp,
-        .relativePositionBias = &relativePositionBiasOp,
-        .disentangledRelativeAttention = &debertaOp,
-        .disentangledRelativeAttentionBackward = &debertaBackwardOp,
-        .windowedSelfAttention = &windowedSelfAttentionOp,
-        .channelSelfAttention = &channelSelfAttentionOp,
-        .segmentAttention = &segmentAttentionOp,
-        .segmentAttentionGrouped = &segmentAttentionGroupedOp,
-        .tokenGridConv2d = &tokenGridConv2dOp,
-        .multiply = &multiplyOp,
-        .conv1d = &conv1dOp,
-        .conv2d = &conv2dOp,
-        .channelLayerNormRelu = &channelNormReluOp,
-        .flattenChannelsTimeFreq = &flattenChannelsOp,
-        .gluRows = &gluRowsOp,
-        .clampScalar = &clampScalarOp,
-        .depthwiseCausalConv1d = &depthwiseCausalOp,
-        .depthwiseGatedDelta = &depthwiseGatedDeltaOp,
-        .regions = .{ .audio_attention = .{ .localRelative = &localRelativeOp } },
-        .rope = &ropeOp,
-        .ropePerItem = &ropePerItemOp,
-        .visionRope = &visionRopeOp,
-        .mrope = &mropeOp,
-        .gqaCausalAttention = &gqaCausalAttentionOp,
-        .gqaPagedAttention = &gqaPagedAttentionOp,
-        .fromFloat32 = &fromFloat32Op,
-        .fromFloat32Shape = &fromFloat32ShapeOp,
-        .toFloat32 = &toFloat32Op,
-        .multiplyScalar = &multiplyScalarOp,
-        .maskedMeanBatch = &maskedMeanBatchOp,
-        .tensorShape = &tensorShapeOp,
-        .tensorShapeMatches = &tensorShapeMatchesOp,
-        .tensorDType = &tensorDTypeOp,
-        .convertDType = &convertDTypeOp,
-        .takeRows = &takeRowsOp,
-        .zeroTensor = &zeroTensorOp,
-        .reshape2d = &reshape2dOp,
-        .cloneTensorShape = &cloneTensorShapeOp,
-        .sliceLastDim = &sliceLastDimOp,
-        .linearNoBiasPair = &linearNoBiasPairOp,
-        .linearNoBiasQkv = &linearNoBiasQkvOp,
-        .mulMatId = &moeLinearNoBiasOp,
-        .moeLinearNoBias = &moeLinearNoBiasOp,
-        .moeLinearNoBiasPair = &moeLinearNoBiasPairOp,
-        .moeScatterAdd = &moeScatterAddOp,
-        .moeSelectRoutes = &moeSelectRoutesOp,
-        .setMoeExpertScale = &setMoeExpertScaleOp,
-        .evalTensor = &evalTensorOp,
-        .argmaxLastRow = &argmaxLastRowOp,
-        .negate = &primitiveNegate,
-        .sqrtOp = &primitiveSqrtOp,
-        .rsqrtOp = &primitiveRsqrtOp,
-        .expOp = &primitiveExpOp,
-        .logOp = &primitiveLogOp,
-        .sinOp = &primitiveSinOp,
-        .cosOp = &primitiveCosOp,
-        .tanhOp = &primitiveTanhOp,
-        .erfOp = &primitiveErfOp,
-        .absOp = &primitiveAbsOp,
-        .subtract = &primitiveSubtract,
-        .divide = &primitiveDivide,
-        .reduceSumOp = &primitiveReduceSumOp,
-        .reduceMaxOp = &primitiveReduceMaxOp,
-        .reduceMeanOp = &primitiveReduceMeanOp,
-        .sliceRows2D = &sliceRows2DOp,
-        .fromInt32Shape = &fromInt32ShapeOp,
-        .fromConstantBytes = &fromConstantBytesOp,
-        .gatherOp = &primitiveGather,
-        .lessThan = &primitiveLessThan,
-        .whereSelect = &primitiveWhereSelect,
-        .reshapeOp = &primitiveReshape,
-        .transposeOp = &primitiveTranspose,
-        .broadcastInDimOp = &primitiveBroadcast,
-        .concatPrimOp = &primitiveConcat,
-    };
+    // The plan entry catalog selects the lowering. Keep the callbacks
+    // private and check each signature against the actual backend field.
+    fn callback(comptime name: []const u8, comptime F: type) F {
+        return &@field(TracingCompute, name);
+    }
+
+    const vtable = plan.traceVTable(callback);
 
     fn fromCtx(ctx: *anyopaque) *TracingCompute {
         return @ptrCast(@alignCast(ctx));
@@ -716,6 +703,13 @@ pub const TracingCompute = struct {
         return std.mem.eql(i64, shape.dims[0..shape.rank()], dims);
     }
 
+    fn roundBf16F32Op(ctx: *anyopaque, value: CT) anyerror!?CT {
+        const tc = fromCtx(ctx);
+        var builder = Builder.init(&tc.graph);
+        const narrowed = try builder.convertDtype(nodeIdFromCT(value), .bf16);
+        return try tc.makeHandleExact(try builder.convertDtype(narrowed, .f32));
+    }
+
     fn convertDTypeOp(ctx: *anyopaque, value: CT, target: ops.GraphDType) anyerror!?CT {
         const tc = fromCtx(ctx);
         var builder = Builder.init(&tc.graph);
@@ -849,6 +843,12 @@ pub const TracingCompute = struct {
     fn layerNormOp(ctx: *anyopaque, input: CT, gamma: CT, beta: CT, dim: usize, eps: f32) anyerror!CT {
         const tc = fromCtx(ctx);
         const in_id = nodeIdFromCT(input);
+        if (tc.differentiable) {
+            // Keep a primitive alternate for reverse mode. Inference uses
+            // the smaller opaque layer norm without a backward graph.
+            var b = Builder.init(tc.getGraphMut());
+            return tc.makeHandle(try b.layerNorm(in_id, nodeIdFromCT(gamma), nodeIdFromCT(beta), @intCast(dim), eps));
+        }
         const in_shape = tc.graph.node(in_id).output_shape;
         const id = try tc.graph.addNode(.{
             .op = .{ .fused_layer_norm = .{ .dim = @intCast(dim), .eps = eps } },
@@ -1231,18 +1231,7 @@ pub const TracingCompute = struct {
             num_inputs = 4;
         }
         const id = try tc.graph.addNode(.{
-            .op = .{ .fused_gqa_causal_attention = .{
-                .batch = @intCast(batch),
-                .seq_len = @intCast(attention.query_sequence_len),
-                .kv_seq_len = @intCast(attention.kv_sequence_len),
-                .functional_kv = attention.mode == .dense_causal and attention.kv_cache == null,
-                .num_heads = @intCast(num_heads),
-                .num_kv_heads = @intCast(num_kv_heads),
-                .head_dim = @intCast(head_dim),
-                .layer_index = @intCast(attention.layer_index),
-                .skip_kv_write = attention.skip_kv_write,
-                .sliding_window = std.math.cast(u32, attention.sliding_window) orelse return error.UnsupportedShape,
-            } },
+            .op = .{ .fused_gqa_causal_attention = try @import("tensor_dispatch.zig").pagedAttrs(attention, batch, num_heads, num_kv_heads, head_dim) },
             .output_shape = out_shape,
             .inputs = inputs,
             .num_inputs = num_inputs,
@@ -1584,12 +1573,11 @@ pub const TracingCompute = struct {
     fn segmentAttentionGroupedOp(ctx: *anyopaque, q: CT, k: CT, v: CT, request: *const ops.SegmentAttentionGrouped) anyerror!?CT {
         const tc = fromCtx(ctx);
         if (!tc.require_resident_outputs) return null;
-        if (request.num_kv_heads == 0 or request.visibility.num_heads % request.num_kv_heads != 0 or !std.math.isFinite(request.score_scale)) return error.InvalidAttentionShape;
         return recordSegmentAttention(tc, q, k, v, &request.visibility, request.num_kv_heads, request.score_scale, request.bf16_probability or tc.precision == .bf16);
     }
 
     fn recordSegmentAttention(tc: *TracingCompute, q: CT, k: CT, v: CT, request: *const ops.SegmentAttention, kv_heads: usize, score_scale: ?f32, bf16_probability: bool) !CT {
-        if (request.ranges.len != try std.math.mul(usize, request.queries, 6) or request.query_positions.len != request.queries or request.key_positions.len != request.keys or request.num_heads == 0 or request.head_dim == 0) return error.InvalidAttentionShape;
+        const attrs = try @import("tensor_dispatch.zig").segmentAttrs(request, kv_heads, score_scale, bf16_probability);
         const metadata_len = try std.math.add(usize, request.ranges.len, try std.math.add(usize, request.queries, request.keys));
         const metadata = try tc.allocator.alloc(i32, metadata_len);
         defer tc.allocator.free(metadata);
@@ -1599,7 +1587,7 @@ pub const TracingCompute = struct {
         const loc = try tc.graph.internConstantBytes(std.mem.sliceAsBytes(metadata), .i32);
         const visibility = try tc.graph.addNode(.{ .op = .{ .constant = .{ .data_offset = loc.offset, .data_len = loc.len } }, .output_shape = Shape.init(.i32, &.{@intCast(metadata_len)}) });
         const node = try tc.graph.addNode(.{
-            .op = .{ .fused_segment_attention = .{ .queries = @intCast(request.queries), .keys = @intCast(request.keys), .num_heads = @intCast(request.num_heads), .head_dim = @intCast(request.head_dim), .window = request.window, .num_kv_heads = @intCast(kv_heads), .bf16_probability = bf16_probability, .score_scale = score_scale } },
+            .op = .{ .fused_segment_attention = attrs },
             .output_shape = Shape.init(.f32, &.{ @intCast(request.queries), @intCast(try std.math.mul(usize, request.num_heads, request.head_dim)) }),
             .inputs = .{ nodeIdFromCT(q), nodeIdFromCT(k), nodeIdFromCT(v), visibility },
             .num_inputs = 4,
@@ -2246,5 +2234,34 @@ test "model program F32 residual preserves small BF16 branch updates" {
         const values = try backend.toFloat32(output, a);
         defer a.free(values);
         try std.testing.expectEqual(value, values[0]);
+    }
+}
+
+test "plan compute graph recording preserves runtime embedding identity and guides" {
+    const a = std.testing.allocator;
+    var guides = plan.Guides.init(a);
+    defer guides.deinit();
+    for (0..2) |run| {
+        var tc = try TracingCompute.initWithWeights(a, &.{.{ .name = "table", .shape = Shape.init(.f32, &.{ 8, 4 }) }});
+        defer tc.deinit();
+        var ids = [_]i64{@intCast(run)};
+        tc.setRuntimeEmbeddingIds(&ids);
+        const recorder = try tc.record(a, 17, &guides);
+        defer recorder.destroy();
+        const cb = recorder.backend();
+        const weight = try cb.getWeight("table");
+        defer cb.free(weight);
+        const x = try cb.embeddingLookup(weight, &ids, 1, 4);
+        defer cb.free(x);
+        const y = try cb.relu(x);
+        defer cb.free(y);
+        try recorder.end();
+        _ = try tc.markOutput(try recorder.borrow(y));
+        var placeholders: usize = 0;
+        for (tc.getGraph().nodes.items) |node| if (node.op == .fused_from_float32) {
+            placeholders += 1;
+        };
+        try std.testing.expectEqual(1, placeholders);
+        try std.testing.expectEqual(1, guides.count());
     }
 }

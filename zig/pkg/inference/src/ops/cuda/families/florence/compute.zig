@@ -105,7 +105,7 @@ pub const State = struct {
 
 pub fn florenceBartFfn(cb: *const ops.ComputeBackend, input_ct: CT, weights: [6]CT, rows: usize, dim: usize, hidden: usize) !?CT {
     if (comptime !cuda_enabled) return null;
-    if (cb.kind() != .cuda) return null;
+    if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (self.capability_profile != .florence2 or !self.florence.bart_ffn_enabled or !self.florence.f16_weights_enabled or !self.florence.fused_bias_enabled or
         self.ctx.info.compute_major < 8 or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
@@ -162,7 +162,7 @@ pub fn florenceBartFfn(cb: *const ops.ComputeBackend, input_ct: CT, weights: [6]
 /// storage at its two GEMM inputs. All scratch belongs to this invocation.
 pub fn florenceMlp(cb: *const ops.ComputeBackend, input: CT, weights: [6]CT, rows: usize, dim: usize, hidden: usize) !?CT {
     if (comptime !cuda_enabled) return null;
-    if (cb.kind() != .cuda) return null;
+    if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (self.capability_profile != .florence2 or !self.florence.fused_mlp_enabled or
         !self.florence.f16_weights_enabled or !canUseF16TensorCoreWeights(self) or
@@ -218,7 +218,7 @@ pub fn florenceMlp(cb: *const ops.ComputeBackend, input: CT, weights: [6]CT, row
 
 pub fn florenceAppendSelfCachePair(cb: *const ops.ComputeBackend, slabs: [2]CT, next: [2]CT, batch: usize, capacity: usize, old_len: usize, dim: usize) !?[2]CT {
     if (comptime !cuda_enabled) return null;
-    if (cb.kind() != .cuda) return null;
+    if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (self.capability_profile != .florence2 or !self.florence.fused_append_enabled or self.ctx.info.compute_major < 8) return null;
     if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return error.CudaGraphCaptureUnsafeTempAlloc;

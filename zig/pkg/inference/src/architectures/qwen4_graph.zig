@@ -738,6 +738,11 @@ pub fn Graph(comptime Gpu: type) type {
             try d.batchProj(try d.mat(l, "ffn_down_shexp.weight"), d.buf(.sd), r);
             try d.kernel(.combine, 8, r, 256, &.{ d.buf(.ed), d.buf(.weights), d.buf(.shared_gate), d.buf(.sd) });
         }
+        /// The final F32 vocabulary projection input survives token selection.
+        pub fn headInput(d: *Decode) DevicePtr {
+            return d.buf(.mixed);
+        }
+
         fn selectLogits(d: *Decode, gpu: *Gpu, logits: DevicePtr, rows: u32) !void {
             try gpu.run(.argmax_parts, 970, 1, 256, &.{ logits, d.buf(.parts), d.buf(.part_ids), vocab_size });
             try gpu.run(.finish, 1, 1, 32, &.{ d.buf(.parts), d.buf(.part_ids), d.pos, d.tokens, rows, d.predictions, d.reference, @intFromBool(d.teacher) });
@@ -806,7 +811,7 @@ pub fn Graph(comptime Gpu: type) type {
                 try batch.add(batch.buf(.res), batch.moeOutput(), batch.buf(.low), count);
             }
             try batch.mix(null, "output_hc", batch.buf(.res), count);
-            try batch.proj(try batch.mat(null, "output.weight"), batch.buf(.mixed), batch.buf(.logits), 2048, count);
+            try batch.proj(try batch.mat(null, "output.weight"), batch.headInput(), batch.buf(.logits), 2048, count);
             for (members, 0..) |member, i| try member.selectLogits(batch.gpu, batch.buf(.logits) + i * vocab_size * 4, 1);
             capturing = false;
             return batch.gpu.endCapture();
@@ -821,34 +826,85 @@ pub fn Graph(comptime Gpu: type) type {
         }
 
         pub fn forward(d: *Decode, rows: u32) !void {
+            try d.embedStage(rows);
+            for (0..40) |l| if (!try d.layerStage(@intCast(l), rows)) return;
+            try d.headStage(rows);
+        }
+
+        /// The stages of one forward, in order: the embedding (0), each
+        /// layer (1 to 40), then the head and token selection (41). A
+        /// single-row step through `stage` launches what `forward(1)` does.
+        pub const stages: u32 = 42;
+
+        pub fn stage(d: *Decode, index: u32) !void {
+            if (index == 0) return d.embedStage(1);
+            if (index <= 40) {
+                if (!try d.layerStage(index - 1, 1)) return error.InvalidStage;
+                return;
+            }
+            if (index == stages - 1) return d.headStage(1);
+            return error.InvalidStage;
+        }
+
+        fn embedStage(d: *Decode, rows: u32) !void {
             d.r = rows;
             try d.kernel(if (d.model.* == .modelopt) .embed_bf16 else .embed, 8, rows, 256, &.{ try d.weight(null, "token_embd.weight"), d.tokens, d.pos, d.buf(.res) });
-            for (0..40) |l| {
-                if (l == 1) try d.ple(l);
-                try d.mix(l, "hc_attn", d.buf(.res), rows);
-                if (l == 39 and d.prefill_continues) {
-                    // Only retained FP8 prompts span multiple graphs. Later chunks
-                    // read this layer's KV and pooled index, never its activations.
-                    std.debug.assert(d.fp8);
-                    try d.projectGroup(l, d.buf(.mixed), 2048, &.{ .{ "attn_k.weight", .key }, .{ "attn_v.weight", .value } });
-                    try d.retainedAttention(l, true);
-                    try d.kernel(.advance_position, 1, 1, 1, &.{ d.pos, rows });
-                    return;
-                }
-                try d.projectAttentionInputs(l);
-                if (l % 4 == 3) try d.attentionState(l) else try d.recurrentState(l);
-                try d.projectAttentionOutput(l);
-                const last_only = l == 39 and rows > 1;
-                const skip: DevicePtr = if (last_only) rows - 1 else 0;
-                const res = d.buf(.res) + skip * 8192 * 4;
-                d.r = if (last_only) 1 else rows;
-                try d.add(res, d.buf(.update) + skip * 2048 * 4, d.buf(.low) + skip * 260 * 4, d.r);
-                try d.mix(l, "hc_ffn", res, d.r);
-                try d.moe(l);
-                try d.add(res, d.moeOutput(), d.buf(.low), d.r);
+        }
+
+        /// `ANTFLY_QWEN4_DUMP=1` on an uncaptured forward: row 0's stage
+        /// statistics, in the format of `qwen4_ops`'s trace.
+        fn dump(d: *Decode, layer: u32, label: []const u8, ptr: DevicePtr, width: usize) !void {
+            if (comptime !@hasDecl(Gpu, "debugRead")) return;
+            if (!@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_DUMP")) return;
+            var values: [8192]f32 = undefined;
+            const row = @import("antfly_platform").env.getenvUsize("ANTFLY_QWEN4_DUMP_ROW") orelse 0;
+            if (row >= d.r) return;
+            try d.gpu.debugRead(ptr + row * width * @sizeOf(f32), values[0..width]);
+            var sum: f64 = 0;
+            var squares: f64 = 0;
+            for (values[0..width]) |v| {
+                sum += v;
+                squares += @as(f64, v) * v;
             }
+            std.debug.print("qwen4 trace: layer={d} {s} n={d} sum={e:.6} l2={e:.6} nonfinite=0 first={any}\n", .{ layer, label, width, sum, @sqrt(squares), values[0..4] });
+        }
+
+        /// False where a prefill chunk that continues stops early.
+        fn layerStage(d: *Decode, l: u32, rows: u32) !bool {
+            d.r = rows;
+            if (l == 1) try d.ple(l);
+            try d.dump(l, "res", d.buf(.res), 8192);
+            try d.mix(l, "hc_attn", d.buf(.res), rows);
+            try d.dump(l, "attn_mixed", d.buf(.mixed), 2048);
+            if (l == 39 and d.prefill_continues) {
+                // Only retained FP8 prompts span multiple graphs. Later chunks
+                // read this layer's KV and pooled index, never its activations.
+                std.debug.assert(d.fp8);
+                try d.projectGroup(l, d.buf(.mixed), 2048, &.{ .{ "attn_k.weight", .key }, .{ "attn_v.weight", .value } });
+                try d.retainedAttention(l, true);
+                try d.kernel(.advance_position, 1, 1, 1, &.{ d.pos, rows });
+                return false;
+            }
+            try d.projectAttentionInputs(l);
+            if (l % 4 == 3) try d.attentionState(l) else try d.recurrentState(l);
+            try d.projectAttentionOutput(l);
+            try d.dump(l, "mixer_out", d.buf(.update), 2048);
+            const last_only = l == 39 and rows > 1;
+            const skip: DevicePtr = if (last_only) rows - 1 else 0;
+            const res = d.buf(.res) + skip * 8192 * 4;
+            d.r = if (last_only) 1 else rows;
+            try d.add(res, d.buf(.update) + skip * 2048 * 4, d.buf(.low) + skip * 260 * 4, d.r);
+            try d.mix(l, "hc_ffn", res, d.r);
+            if (!last_only) try d.dump(l, "ffn_mixed", d.buf(.mixed), 2048);
+            try d.moe(l);
+            if (!last_only) try d.dump(l, "moe_out", d.moeOutput(), 2048);
+            try d.add(res, d.moeOutput(), d.buf(.low), d.r);
+            return true;
+        }
+
+        fn headStage(d: *Decode, rows: u32) !void {
             try d.mix(null, "output_hc", d.buf(.res) + @as(DevicePtr, rows - 1) * 8192 * 4, 1);
-            try d.proj(try d.mat(null, "output.weight"), d.buf(.mixed), d.buf(.logits), 2048, 1);
+            try d.proj(try d.mat(null, "output.weight"), d.headInput(), d.buf(.logits), 2048, 1);
             try d.selectLogits(d.gpu, d.buf(.logits), rows);
         }
     };

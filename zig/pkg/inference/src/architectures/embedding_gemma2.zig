@@ -1888,7 +1888,7 @@ test "embeddinggemma2 rejects incompatible checkpoint semantics" {
 
 fn checkPooledProjection(cb: ComputeBackend, _: ComputeBackend) !void {
     if (comptime @import("build_options").enable_metal) {
-        if (cb.kind() == .metal) {
+        if (cb.isDirect(.metal)) {
             const compute: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
             compute.require_f32_linears = true;
         }

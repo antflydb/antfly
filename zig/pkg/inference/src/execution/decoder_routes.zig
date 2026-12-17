@@ -75,7 +75,7 @@ pub fn supportsSpeculativeTargetVerification(
 }
 
 pub fn supportsCudaVerifiedGreedyPair(config: *const gpt_mod.Config) bool {
-    return config.hasQwen35VisionArchitectureContract() and config.qwen35_device_only_state and
+    return config.hasQwen35VisionArchitectureContract() and config.recurrent_device_only_state and
         config.hidden_size == 1024 and config.vocab_size == 248320 and config.num_attention_heads == 8 and
         config.effectiveKVHeads() == 2 and config.headDim() == 256 and config.sliding_window == 0 and
         @import("../ops/cuda/gated_delta.zig").packetGeometrySupported(config.qwen35_linear_num_key_heads, config.qwen35_linear_num_value_heads, config.qwen35_linear_key_head_dim, config.qwen35_linear_value_head_dim, config.qwen35_linear_conv_kernel_dim);
@@ -83,7 +83,7 @@ pub fn supportsCudaVerifiedGreedyPair(config: *const gpt_mod.Config) bool {
 
 test "verified pair route checks the released decoder geometry and resident state" {
     var small = try gpt_mod.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config.json"));
-    small.qwen35_device_only_state = true;
+    small.recurrent_device_only_state = true;
     try std.testing.expect(supportsCudaVerifiedGreedyPair(&small));
     const storage = @import("decoder_storage.zig");
     var pool = storage.requestMetadataPool(storage.poolPlan(.cuda, .f16, &small, .{}));
@@ -93,10 +93,10 @@ test "verified pair route checks the released decoder geometry and resident stat
     try std.testing.expect(!pool.retainsFullPrefix(@as(usize, small.max_position_embeddings) + 1));
     pool.sliding_window_size = null;
     try std.testing.expect(pool.retainsFullPrefix(std.math.maxInt(usize)));
-    small.qwen35_device_only_state = false;
+    small.recurrent_device_only_state = false;
     try std.testing.expect(!supportsCudaVerifiedGreedyPair(&small));
     var large = try gpt_mod.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config-4b.json"));
-    large.qwen35_device_only_state = true;
+    large.recurrent_device_only_state = true;
     try std.testing.expect(!supportsCudaVerifiedGreedyPair(&large));
 }
 

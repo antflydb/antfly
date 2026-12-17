@@ -94,6 +94,9 @@ pub const NativeDecodeState = struct {
     pool_id: ?runtime.kv.block.KvPoolId = null,
     total_tokens: usize = 0,
     cuda_request_replay_capacity: ?usize = null,
+    /// Paged KV is reserved ahead of the live length, to the next multiple
+    /// of this many tokens (`BackendTraits.planned_step_reserve_tokens`).
+    kv_reserve_ahead_tokens: usize = 0,
     kv_view: ?KvView = null,
     kv_compacted: bool = false,
     kv_block_ids: view_metadata.Table = .empty,
@@ -103,7 +106,7 @@ pub const NativeDecodeState = struct {
     retired_kv_block_ids: view_metadata.History = .empty,
     moe_runtime: runtime.moe.runtime.MoeRuntime,
     shared_moe_cache: ?*runtime.moe.shared.SharedExpertCache = null,
-    qwen35_linear_cache: ?gpt_arch.Qwen35LinearCache = null,
+    recurrent_state_cache: ?gpt_arch.RecurrentStateCache = null,
     batched_decode_steps: usize = 0,
     /// Largest successfully executed decoder step for this sequence.
     max_native_step_items: usize = 0,
@@ -177,6 +180,7 @@ pub const NativeDecodeState = struct {
     pub fn configureForGptConfig(self: *NativeDecodeState, config: gpt_mod.Config) void {
         self.force_full_recompute = false;
         self.cuda_request_replay_capacity = null;
+        self.kv_reserve_ahead_tokens = 0;
         if (self.total_tokens == 0) self.kv_max_inflight_tokens = 0;
         self.allow_swa_ring = config.supportsSplitSwaGlobalKvRing();
         if (config.family != .gemma) self.gemma4_layer_spec_cache.reset();
@@ -547,9 +551,26 @@ pub const NativeDecodeState = struct {
         return self.cuda_request_replay_capacity;
     }
 
+    /// The capacity an append to `total` tokens reserves: what a replay
+    /// asked for, or the planned step's reservation where that is more.
+    fn reserveCapacityTokens(self: *const NativeDecodeState, total: usize) usize {
+        const replay = self.cudaPagedKvReplayCapacityTokens() orelse 0;
+        const chunk = self.kv_reserve_ahead_tokens;
+        if (chunk == 0) return replay;
+        // Past `total`, so the step that writes the next token finds its
+        // page already there.
+        const ahead = std.mem.alignForward(usize, total + 1, chunk);
+        // A pool's window is the model's context bound where it slides
+        // nothing; a view that reaches it trims, and holds no growth to get
+        // ahead of.
+        if (self.kvSlidingWindowTokens()) |window| if (ahead > window) return replay;
+        return @max(replay, ahead);
+    }
+
     fn reservePagedKvReplayCapacity(self: *NativeDecodeState) !void {
         self.kv_block_ids_synchronized = false;
-        const token_capacity = self.cudaPagedKvReplayCapacityTokens() orelse return;
+        const token_capacity = self.reserveCapacityTokens(self.total_tokens);
+        if (token_capacity == 0) return;
         const sequence_id = self.sequence_id orelse return;
         const manager = self.kv_manager orelse return;
         try manager.reserveTokenCapacity(sequence_id, token_capacity);
@@ -724,7 +745,7 @@ pub const NativeDecodeState = struct {
     pub fn deinitWithCleanup(self: *NativeDecodeState, current: Cleanup) !void {
         if (current.outside_execution) {
             var typed_cuda_owner = if (self.kv_storage) |storage| if (storage.device_write_hook) |hook| hook.vtable.prepareMutationWithCleanup != null else false else false;
-            if (comptime @import("build_options").enable_cuda) if (self.qwen35_linear_cache) |cache| for (cache.layers) |layer| {
+            if (comptime @import("build_options").enable_cuda) if (self.recurrent_state_cache) |cache| for (cache.layers) |layer| {
                 typed_cuda_owner = typed_cuda_owner or layer.cuda_device.prepare_release_with_cleanup != null;
             };
             if (typed_cuda_owner) {
@@ -743,7 +764,7 @@ pub const NativeDecodeState = struct {
         return self.deinitUsing(current, current);
     }
     fn deinitUsing(self: *NativeDecodeState, kv_current: Cleanup, resource_current: Cleanup) !void {
-        if (self.qwen35_linear_cache) |*cache| try cache.validateCleanup(resource_current);
+        if (self.recurrent_state_cache) |*cache| try cache.validateCleanup(resource_current);
         {
             const lock = self.lockPagedKv();
             defer if (lock) |mutex| mutex.unlock();
@@ -760,9 +781,9 @@ pub const NativeDecodeState = struct {
         }
         // Recurrent quota callbacks on an explicit outside path must not run
         // while this request's KV mutex remains held.
-        if (self.qwen35_linear_cache) |*cache| {
+        if (self.recurrent_state_cache) |*cache| {
             try cache.deinitWithCleanup(resource_current);
-            self.qwen35_linear_cache = null;
+            self.recurrent_state_cache = null;
         }
         // No irreversible host metadata is destroyed until every fallible SDK
         // root has died or transferred its independently funded cache custody.
@@ -779,7 +800,7 @@ pub const NativeDecodeState = struct {
         self.sequence_id = null;
         self.kv_view = null;
         self.kv_compacted = false;
-        self.qwen35_linear_cache = null;
+        self.recurrent_state_cache = null;
         self.dense_ffn_program = null;
         self.deepseek_v4_compressed_cache = null;
         self.kv_storage = null;
@@ -799,7 +820,7 @@ pub const NativeDecodeState = struct {
             }
         }
         self.moe_runtime.deinit();
-        if (self.qwen35_linear_cache) |*cache| cache.deinit();
+        if (self.recurrent_state_cache) |*cache| cache.deinit();
         self.gemma4_layer_spec_cache.deinit(self.allocator);
         if (self.deepseek_v4_compressed_cache) |*cache| cache.deinit();
         self.clearSelectionQueries();
@@ -810,20 +831,20 @@ pub const NativeDecodeState = struct {
         self.sequence_id = null;
         self.kv_view = null;
         self.kv_compacted = false;
-        self.qwen35_linear_cache = null;
+        self.recurrent_state_cache = null;
         self.dense_ffn_program = null;
         self.deepseek_v4_compressed_cache = null;
     }
 
-    pub fn ensureQwen35LinearCache(self: *NativeDecodeState, config: gpt_mod.Config) !void {
+    pub fn ensureRecurrentStateCache(self: *NativeDecodeState, config: gpt_mod.Config) !void {
         if (!config.isQwen35() or !config.qwen35_has_linear_attention) return;
-        if (self.qwen35_linear_cache == null) {
-            self.qwen35_linear_cache = try gpt_arch.Qwen35LinearCache.init(self.allocator, config);
+        if (self.recurrent_state_cache == null) {
+            self.recurrent_state_cache = try gpt_arch.RecurrentStateCache.init(self.allocator, config);
         }
     }
 
-    pub fn resetQwen35LinearCache(self: *NativeDecodeState) void {
-        if (self.qwen35_linear_cache) |*cache| cache.reset();
+    pub fn resetRecurrentStateCache(self: *NativeDecodeState) void {
+        if (self.recurrent_state_cache) |*cache| cache.reset();
     }
 
     /// Prepare a normal full/chunk prefill without publishing a fresh paired
@@ -847,7 +868,7 @@ pub const NativeDecodeState = struct {
             }
         }
         const total = if (replace_total) count else try std.math.add(usize, self.total_tokens, count);
-        const replay = self.cudaPagedKvReplayCapacityTokens() orelse 0;
+        const replay = self.reserveCapacityTokens(total);
         var attachment = if (self.sequence_id == null) try PairedAttachment.prepare(self) else null;
         defer if (attachment) |*pending| pending.abort();
         const sequence = if (attachment) |*pending| blk: {
@@ -1004,7 +1025,7 @@ pub const NativeDecodeState = struct {
             }
         }
         const total = try std.math.add(usize, self.total_tokens, count);
-        const replay_capacity = self.cudaPagedKvReplayCapacityTokens() orelse 0;
+        const replay_capacity = self.reserveCapacityTokens(total);
         var attachment = if (self.sequence_id == null) try PairedAttachment.prepare(self) else null;
         defer if (attachment) |*pending| pending.abort();
         const sequence = if (attachment) |*pending| blk: {
@@ -1242,7 +1263,7 @@ pub const NativeDecodeState = struct {
                 .kv_position_offset = 0,
                 .moe_runtime = &self.moe_runtime,
                 .dense_ffn_program = self.dense_ffn_program,
-                .qwen35_linear_cache = if (self.qwen35_linear_cache) |*cache| cache else null,
+                .recurrent_state_cache = if (self.recurrent_state_cache) |*cache| cache else null,
                 .gemma4_layer_spec_cache = &self.gemma4_layer_spec_cache,
                 .deepseek_v4_compressed_cache = if (self.deepseek_v4_compressed_cache) |*cache| cache else null,
                 .mrope_positions = decode_positions,
@@ -1262,7 +1283,7 @@ pub const NativeDecodeState = struct {
             .kv_storage = self.kv_storage,
             .moe_runtime = &self.moe_runtime,
             .dense_ffn_program = self.dense_ffn_program,
-            .qwen35_linear_cache = if (self.qwen35_linear_cache) |*cache| cache else null,
+            .recurrent_state_cache = if (self.recurrent_state_cache) |*cache| cache else null,
             .gemma4_layer_spec_cache = &self.gemma4_layer_spec_cache,
             .deepseek_v4_compressed_cache = if (self.deepseek_v4_compressed_cache) |*cache| cache else null,
             .mrope_positions = decode_positions,
@@ -1482,6 +1503,35 @@ test "decode state runtime paged prefill and decode step" {
     const step = try ds.beginDecodeStepForMode(4, .paged_decode);
     try std.testing.expectEqual(@as(usize, 5), step.seq_len);
     try std.testing.expectEqual(@as(usize, 1), step.decode_context.query_sequence_len);
+}
+
+test "decode state reserves KV ahead in whole chunks for planned steps" {
+    const a = std.testing.allocator;
+    // A pool without a sliding window still carries the model's context
+    // bound as its window.
+    for ([_]bool{ false, true }) |paired| for ([_]?u32{ null, 40960 }) |window| {
+        var manager = runtime.kv.manager.KvManager.init(a);
+        defer manager.deinit();
+        const config = runtime.kv.pool.KvPoolConfig{ .backend = .native, .dtype = .f32, .page_size_tokens = 16, .num_layers_packed = 1, .num_kv_heads = 1, .head_dim = 2, .sliding_window_size = window };
+        const pool = try manager.addPool(config);
+        var storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(a, config);
+        defer storage.deinit();
+        var state = NativeDecodeState.initPaged(a, &manager, pool, null);
+        defer state.deinit();
+        if (paired) state.kv_storage = &storage;
+        state.kv_reserve_ahead_tokens = 64;
+        try state.notePrefill(5);
+        const sequence = state.sequence_id orelse return error.MissingActualKvSequence;
+        // A planned step's block table keeps its length, and so its kernels
+        // their arguments, until the tokens reach the next chunk.
+        while (state.total_tokens < 64) {
+            try std.testing.expectEqual(@as(usize, 4), try manager.logicalBlocksWithReservationsCount(sequence));
+            if (paired) try std.testing.expectEqual(@as(usize, 4), (try storage.logicalBlocksWithReservations(sequence)).len);
+            try state.appendGeneratedToken();
+        }
+        try std.testing.expectEqual(@as(usize, 8), try manager.logicalBlocksWithReservationsCount(sequence));
+        if (paired) try std.testing.expectEqual(@as(usize, 8), (try storage.logicalBlocksWithReservations(sequence)).len);
+    };
 }
 
 test "decode state runtime preserves Qwen3-VL text-only M-RoPE contract" {

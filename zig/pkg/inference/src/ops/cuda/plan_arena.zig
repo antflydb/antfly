@@ -1,0 +1,208 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The planned device arena of CUDA plan forwards.
+//!
+//! The plan executor brackets each guided forward with
+//! `regions.plan_segment.begin_forward` and `end_forward`. Inside one,
+//! tensor and operation-scratch allocations go through a `layout.Planner`:
+//! the first forward under a key records them, later ones take their planned
+//! offsets in one device buffer. Released places are free for the next
+//! allocation at once, which is safe because the backend runs on one stream.
+//!
+//! This is what lets plan segments be captured as CUDA graphs: an allocation
+//! from the arena never calls `cuMemAlloc`, which a capture cannot record.
+//! `ANTFLY_INFERENCE_PLAN_CUDA_ARENA=0` turns the arena off.
+
+const std = @import("std");
+const platform = @import("antfly_platform");
+const buffer_mod = @import("buffer.zig");
+const layout = @import("../../plan/layout.zig");
+const cuda_compute = @import("cuda_compute.zig");
+const plan_frame = @import("plan_frame.zig");
+const CudaCompute = cuda_compute.CudaCompute;
+
+pub const Stats = layout.Stats;
+
+pub const State = struct {
+    lock: std.atomic.Mutex = .unlocked,
+    planner: ?layout.Planner = null,
+    buffer: buffer_mod.DeviceBuffer = .{},
+};
+
+fn enabled() bool {
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_CUDA_ARENA") orelse return true;
+    return !std.mem.eql(u8, value, "0");
+}
+
+fn compute(ctx: *anyopaque) *CudaCompute {
+    return @ptrCast(@alignCast(ctx));
+}
+
+const Owner = struct {
+    self: *CudaCompute,
+
+    pub fn grow(owner: Owner, bytes: usize) ?u64 {
+        const self = owner.self;
+        const grown = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, bytes, .command_workspace) catch return null;
+        var old = self.plan_arena.buffer;
+        self.plan_arena.buffer = grown;
+        if (old.ptr != 0) cuda_compute.retireDeviceBuffer(self, &old);
+        return grown.ptr;
+    }
+};
+
+/// False while the forward is being recorded: its allocations still go to
+/// the allocation cache, which a capture cannot grow.
+pub fn beginForward(ctx: *anyopaque, key: u64) bool {
+    const self = compute(ctx);
+    if (!enabled()) return true;
+    const state = &self.plan_arena;
+    platform.sync.lockYielding(&state.lock);
+    defer state.lock.unlock();
+    if (state.planner == null) state.planner = .init(self.allocator, buffer_mod.DeviceBuffer.allocation_alignment);
+    const planner = &state.planner.?;
+    planner.begin(key, Owner{ .self = self });
+    return !planner.recording();
+}
+
+pub fn endForward(ctx: *anyopaque, keep: bool) void {
+    const state = &compute(ctx).plan_arena;
+    platform.sync.lockYielding(&state.lock);
+    defer state.lock.unlock();
+    if (state.planner) |*planner| planner.end(keep);
+}
+
+pub fn forgetForward(ctx: *anyopaque, key: u64) void {
+    const state = &compute(ctx).plan_arena;
+    platform.sync.lockYielding(&state.lock);
+    defer state.lock.unlock();
+    if (state.planner) |*planner| planner.forget(key);
+}
+
+pub fn stats(self: *CudaCompute) Stats {
+    return if (self.plan_arena.planner) |planner| planner.stats else .{};
+}
+
+/// A place for an allocation of a replayed forward, or null to allocate it
+/// as usual.
+pub fn place(self: *CudaCompute, len: usize) ?buffer_mod.DeviceBuffer {
+    const state = &self.plan_arena;
+    const planner = if (state.planner) |*planner| planner else return null;
+    if (planner.idle()) return null;
+    platform.sync.lockYielding(&state.lock);
+    defer state.lock.unlock();
+    const address = planner.place(len, buffer_mod.DeviceBuffer.allocation_alignment) orelse {
+        plan_frame.notePlaceMissed(self);
+        return null;
+    };
+    plan_frame.notePlace(self, len, address);
+    return .{ .ptr = address, .len = len, .borrowed = true };
+}
+
+/// An allocation a recorded forward made as usual.
+pub fn record(self: *CudaCompute, buffer: buffer_mod.DeviceBuffer, len: usize) void {
+    const state = &self.plan_arena;
+    const planner = if (state.planner) |*planner| planner else return;
+    plan_frame.noteOrdinaryAllocation(self);
+    if (!planner.recording() or buffer.ptr == 0) return;
+    platform.sync.lockYielding(&state.lock);
+    defer state.lock.unlock();
+    planner.record(buffer.ptr, len, buffer_mod.DeviceBuffer.allocation_alignment);
+}
+
+/// True when `buffer` was placed in the arena: its place is free again and
+/// it must not be freed. Otherwise a recording notes the release.
+pub fn release(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer) bool {
+    const state = &self.plan_arena;
+    const planner = if (state.planner) |*planner| planner else return false;
+    if (!planner.owns(buffer.ptr) and !planner.recording()) {
+        plan_frame.noteOrdinaryRelease(self);
+        return false;
+    }
+    platform.sync.lockYielding(&state.lock);
+    defer state.lock.unlock();
+    if (!planner.release(buffer.ptr)) {
+        plan_frame.noteOrdinaryRelease(self);
+        return false;
+    }
+    plan_frame.noteRelease(self, buffer.ptr);
+    buffer.* = .{};
+    return true;
+}
+
+/// The planner's state (`layout.Planner.state`), or null outside a
+/// replayed forward.
+pub fn plannerState(self: *CudaCompute) ?u64 {
+    const state = &self.plan_arena;
+    const planner = if (state.planner) |*planner| planner else return null;
+    platform.sync.lockYielding(&state.lock);
+    defer state.lock.unlock();
+    if (planner.idle() or planner.recording()) return null;
+    return planner.state();
+}
+
+/// The planner's replay position, to put back with `replayRestore` or
+/// drop with `replayKeep`.
+pub fn replayCheckpoint(self: *CudaCompute) ?layout.Planner.Checkpoint {
+    const state = &self.plan_arena;
+    const planner = if (state.planner) |*planner| planner else return null;
+    platform.sync.lockYielding(&state.lock);
+    defer state.lock.unlock();
+    return planner.checkpoint() catch null;
+}
+
+pub fn replayRestore(self: *CudaCompute, saved: layout.Planner.Checkpoint) void {
+    const state = &self.plan_arena;
+    platform.sync.lockYielding(&state.lock);
+    defer state.lock.unlock();
+    state.planner.?.restore(saved);
+}
+
+pub fn replayKeep(self: *CudaCompute, saved: layout.Planner.Checkpoint) void {
+    self.plan_arena.planner.?.drop(saved);
+}
+
+/// Take the next planned place, as `place` would, without noting it.
+pub fn replayPlace(self: *CudaCompute, len: usize) ?u64 {
+    const state = &self.plan_arena;
+    const planner = if (state.planner) |*planner| planner else return null;
+    platform.sync.lockYielding(&state.lock);
+    defer state.lock.unlock();
+    return planner.place(len, buffer_mod.DeviceBuffer.allocation_alignment);
+}
+
+/// Free a planned place, as `release` would, without noting it.
+pub fn replayRelease(self: *CudaCompute, address: u64) bool {
+    const state = &self.plan_arena;
+    const planner = if (state.planner) |*planner| planner else return false;
+    platform.sync.lockYielding(&state.lock);
+    defer state.lock.unlock();
+    return planner.owns(address) and planner.release(address);
+}
+
+pub fn deinit(self: *CudaCompute) void {
+    const state = &self.plan_arena;
+    var busy = false;
+    if (state.planner) |*planner| {
+        busy = planner.busy();
+        planner.deinit();
+        state.planner = null;
+    }
+    // Tensors that outlive the backend keep pointing at the buffer; they
+    // release it as borrowed storage.
+    if (!busy and state.buffer.ptr != 0) cuda_compute.retireDeviceBuffer(self, &state.buffer);
+    state.buffer = .{};
+}

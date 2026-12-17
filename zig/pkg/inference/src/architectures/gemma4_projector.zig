@@ -350,7 +350,7 @@ pub const ProjectedVideo = struct {
 /// Both decoders resize displayed RGB with this video-specific policy.
 fn videoResample(cb: *const ComputeBackend, cfg: Config) image.Resample {
     if (comptime !@import("build_options").enable_cuda) return .bilinear;
-    if (cb.kind() != .cuda or cfg.patch_size != 16 or
+    if (!cb.isDirect(.cuda) or cfg.patch_size != 16 or
         !std.mem.eql(f32, &cfg.image_mean, &.{ 0, 0, 0 }) or
         !std.mem.eql(f32, &cfg.image_std, &.{ 1, 1, 1 })) return .bilinear;
     const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
@@ -398,7 +398,7 @@ pub fn encodeProjectedVideoWithBudget(
     run_budget: ?*memory.RunBudget,
 ) !ProjectedVideo {
     if (comptime !@import("build_options").enable_cuda or @import("builtin").os.tag != .linux) return error.UnsupportedVideoBackend;
-    if (cb.kind() != .cuda or !cb.supportsCopyRows2D()) return error.UnsupportedVideoBackend;
+    if (!cb.isDirect(.cuda) or !cb.supportsCopyRows2D()) return error.UnsupportedVideoBackend;
     const video = @import("../ops/cuda/video.zig");
     const cuda = @import("../ops/cuda/cuda_compute.zig");
     const compute: *cuda.CudaCompute = @ptrCast(@alignCast(cb.ptr));
@@ -2564,6 +2564,14 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
     if (features_list.len == 0 or features_list.len > 4 or (lengths != null and lengths.?.len != features_list.len)) return error.InvalidInputShape;
     const features = features_list[0];
     const cohort = features_list.len > 1;
+
+    // As for the vision tower: Gemma 4 generation reduces norm rows across a
+    // SIMD group; EmbeddingGemma 2 keeps its qualified scalar row order.
+    const Metal = @import("../ops/metal_compute.zig").MetalCompute;
+    const audio_row_norm = if (comptime @import("build_options").enable_metal) store.gguf != null and Metal.setVisionRowNorm(cb, true) else false;
+    defer if (comptime @import("build_options").enable_metal) if (audio_row_norm) {
+        _ = Metal.setVisionRowNorm(cb, false);
+    };
 
     var profile = AudioProfile{ .cb = cb };
     const profile_enabled = gemma4AudioMetalProfileEnabled();
@@ -4867,6 +4875,24 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
         cache_scope = try stage.visionCache(cb, .{ .batch = batch, .grid_x = geometry.grid_x, .grid_y = geometry.grid_y, .source_sequence = source_sequence, .allow_yield = output == null }, &.{&hidden});
     };
     defer cache_scope.close();
+    // Gemma 4 generation towers reduce wide norm rows across a SIMD group;
+    // EmbeddingGemma 2 keeps its qualified scalar row order.
+    const Metal = @import("../ops/metal_compute.zig").MetalCompute;
+    const vision_row_norm = if (comptime @import("build_options").enable_metal) store.gguf != null and Metal.setVisionRowNorm(cb, true) else false;
+    defer if (comptime @import("build_options").enable_metal) if (vision_row_norm) {
+        _ = Metal.setVisionRowNorm(cb, false);
+    };
+    // The tower's projections take the MPP tensor-op tiles: warm image TTFT
+    // on an M4 Max E2B 300 -> 269 ms, E4B 425 -> 395 ms, the same text.
+    // ANTFLY_METAL_GEMMA4_VISION_MPP=0 keeps the SIMD-group BF16 kernels.
+    const vision_mpp = if (comptime @import("build_options").enable_metal)
+        vision_row_norm and !std.mem.eql(u8, platform.env.getenv("ANTFLY_METAL_GEMMA4_VISION_MPP") orelse "", "0") and
+            Metal.setVisionMppProjections(cb, true)
+    else
+        false;
+    defer if (comptime @import("build_options").enable_metal) if (vision_mpp) {
+        _ = Metal.setVisionMppProjections(cb, false);
+    };
     if (cfg.embedding_gemma2_f32_attention) if (cb.vtable.embeddingRotaryPrepare) |prepare| try prepare(cb.ptr, .{ .vision = true, .dim = @intCast(cfg.vision_hidden / cfg.head_count), .x = @intCast(geometry.grid_x), .y = @intCast(geometry.grid_y), .theta = cfg.rope_theta });
     const previous = cb.requireVisionWorkspace(cfg.require_prepared_vision);
     defer _ = cb.requireVisionWorkspace(previous);
@@ -5252,7 +5278,7 @@ const AudioLayerInputs = struct {
         if (store == null and per_dim_scales.len != cfg.block_count) return error.InvalidTensorShape;
         const projector_identity = if (store) |weights| identity: {
             if (comptime @import("build_options").enable_cuda) {
-                if (weights.gguf != null and weights.owner != null and cb.kind() == .cuda and ProjectorAudioParameters.Cuda.projectorAudioPolicy(cb) != null) {
+                if (weights.gguf != null and weights.owner != null and cb.isDirect(.cuda) and ProjectorAudioParameters.Cuda.projectorAudioPolicy(cb) != null) {
                     const compute: *ProjectorAudioParameters.Cuda = @ptrCast(@alignCast(cb.ptr));
                     if (compute.projector_audio_prepared) break :identity weights.owner.?.cache_identity;
                 }
@@ -8061,9 +8087,9 @@ const VisionProfile = struct {
 
     fn phase(self: *VisionProfile, cb: *const ComputeBackend, label: []const u8) !void {
         if (!self.enabled) return;
-        if (cb.kind() == .metal and cb.decoderRuntimeHasActiveFrame()) try cb.decoderRuntimeFlushActiveFrame();
+        if (cb.isDirect(.metal) and cb.decoderRuntimeHasActiveFrame()) try cb.decoderRuntimeFlushActiveFrame();
         if (comptime @import("build_options").enable_cuda) {
-            if (cb.kind() == .cuda) {
+            if (cb.isDirect(.cuda)) {
                 const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
                 try compute.ctx.synchronize();
             }
@@ -9051,7 +9077,7 @@ pub fn loadWeightCt(
     var tensor = try loadTensorF32(store, name);
     defer tensor.deinit();
     if (comptime @import("build_options").enable_cuda) {
-        if (cb.kind() == .cuda and tensor.converted == null) {
+        if (cb.isDirect(.cuda) and tensor.converted == null) {
             const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
             if (compute.gemma4.e4b_sm89_qualified) if (tensor.weight) |*weight| {
                 const result = try compute.uploadProjectorWeight(&weight.tensor);
@@ -11277,7 +11303,7 @@ fn populateAudioCohortWeights(store: *@import("../ops/native_compute.zig").Weigh
 fn checkAudioCohort(cb: ComputeBackend, reference: ComputeBackend) !void {
     const a = std.testing.allocator;
     if (comptime @import("build_options").enable_metal) {
-        if (cb.kind() == .metal) {
+        if (cb.isDirect(.metal)) {
             const compute: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
             compute.require_f32_linears = true;
         }
@@ -11560,7 +11586,7 @@ test "embeddinggemma2 CUDA segmented audio kernels match isolated clips with fin
 
 fn checkSpatialPoolPreparation(cb: ComputeBackend, reference: ComputeBackend) !void {
     _ = reference;
-    if (cb.kind() == .cuda) {
+    if (cb.isDirect(.cuda)) {
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
         compute.capability_profile = .embedding_gemma2;
         compute.embedding_gemma2.policy.spatial_pool = true;
@@ -11866,7 +11892,7 @@ test "embeddinggemma2 CUDA batch patches write final row spans and one projectio
 
 fn checkAudioFrontend(cb: ComputeBackend, _: ComputeBackend) !void {
     const a = std.testing.allocator;
-    if (comptime @import("build_options").enable_cuda) if (cb.kind() == .cuda) {
+    if (comptime @import("build_options").enable_cuda) if (cb.isDirect(.cuda)) {
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
         compute.capability_profile = .embedding_gemma2;
     };
@@ -11934,11 +11960,11 @@ fn checkSubsampleBatch(cb: ComputeBackend, reference: ComputeBackend) !void {
 }
 fn checkSubsampleBatchGeometry(cb: ComputeBackend, _: ComputeBackend, base_frames: usize) !void {
     const a = std.testing.allocator;
-    if (comptime @import("build_options").enable_cuda) if (cb.kind() == .cuda) {
+    if (comptime @import("build_options").enable_cuda) if (cb.isDirect(.cuda)) {
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
         compute.capability_profile = .embedding_gemma2;
     };
-    if (comptime @import("build_options").enable_metal) if (cb.kind() == .metal) {
+    if (comptime @import("build_options").enable_metal) if (cb.isDirect(.metal)) {
         const compute: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
         compute.require_f32_linears = true;
     };
@@ -12083,7 +12109,7 @@ test "embeddinggemma2 audio subsample batch capacity bounds retained convolution
 
 fn checkPlannedFft(cb: ComputeBackend, _: ComputeBackend) !void {
     const a = std.testing.allocator;
-    if (comptime @import("build_options").enable_cuda) if (cb.kind() == .cuda) {
+    if (comptime @import("build_options").enable_cuda) if (cb.isDirect(.cuda)) {
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
         compute.capability_profile = .embedding_gemma2;
         compute.embedding_gemma2.policy.audio_fft = true;
@@ -12252,7 +12278,7 @@ test "embeddinggemma2 completed spectrum benchmark compares planned FFT and DFT"
 
 fn checkFusedLogMel(cb: ComputeBackend, _: ComputeBackend) !void {
     const a = std.testing.allocator;
-    if (comptime @import("build_options").enable_cuda) if (cb.kind() == .cuda) {
+    if (comptime @import("build_options").enable_cuda) if (cb.isDirect(.cuda)) {
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
         compute.capability_profile = .embedding_gemma2;
         compute.embedding_gemma2.policy.audio_frontend_fused = true;

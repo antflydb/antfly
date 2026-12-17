@@ -94,6 +94,9 @@ pub const FriendlyAlias = struct {
 
 pub const bge_m3_pinned_revision = "84790c1a606f60d06c6932e4ecdd174b466d84ac";
 pub const bge_m3_pinned_ref = "BAAI/bge-m3:safetensors@" ++ bge_m3_pinned_revision;
+/// TransNet V2 shot-boundary detection (MIT): the ONNX export, pinned.
+pub const transnetv2_pinned_revision = "4b2cef0e4f246904228785e9f0a693a2363e0a6b";
+pub const transnetv2_pinned_ref = "edgetools/transnetv2:transnetv2.onnx@" ++ transnetv2_pinned_revision;
 pub const embeddinggemma2_pinned_ref = "google/embeddinggemma-2:safetensors@914f7f89142e33e77833254d9c9b90c3cef7303b";
 
 pub const friendly_aliases = [_]FriendlyAlias{
@@ -101,6 +104,7 @@ pub const friendly_aliases = [_]FriendlyAlias{
     .{ .alias = "lightonocr3-4b", .ref = lightonocr3.pinned_ref_4b },
     .{ .alias = "bge-m3", .ref = "BAAI/bge-m3" },
     .{ .alias = "nemotron-3-diarization", .ref = "nvidia/Nemotron-3-Diarization:safetensors" },
+    .{ .alias = "transnetv2", .ref = transnetv2_pinned_ref },
     .{ .alias = "gemma4-e2b", .ref = "google/gemma-4-E2B-it-qat-q4_0-gguf:gguf" },
     .{ .alias = "gemma-4-e2b", .ref = "google/gemma-4-E2B-it-qat-q4_0-gguf:gguf" },
     .{ .alias = "gemma4-e2b-it", .ref = "google/gemma-4-E2B-it-qat-q4_0-gguf:gguf" },
@@ -155,6 +159,13 @@ test "friendly alias refs parse as public model refs" {
             try std.testing.expect(immutableHubRevision(selection.revision.?));
             const expected_revision = if (std.mem.eql(u8, entry.alias, "lightonocr3-0.8b")) lightonocr3.revision else if (std.mem.eql(u8, entry.alias, "lightonocr3-4b")) lightonocr3.revision_4b else return error.UnexpectedLightOnAlias;
             try std.testing.expectEqualStrings(expected_revision, selection.revision.?);
+        } else if (std.mem.eql(u8, entry.alias, "nemotron-3-diarization")) {
+            try std.testing.expectEqualStrings("safetensors", ref.variant);
+        } else if (std.mem.eql(u8, entry.alias, "transnetv2")) {
+            const selection = try download.parseVariantRevision(ref.variant);
+            try std.testing.expectEqualStrings("transnetv2.onnx", selection.variant);
+            try std.testing.expectEqualStrings(transnetv2_pinned_revision, selection.revision.?);
+            try std.testing.expect(immutableHubRevision(selection.revision.?));
         } else {
             try std.testing.expectEqualStrings("gguf", ref.variant);
         }

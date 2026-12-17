@@ -217,13 +217,20 @@ pub fn trace(allocator: std.mem.Allocator, forward: Forward, inputs: []const Inp
             try tracer.bindRuntimeInput(input.tensor.name, shape, input.tensor.data);
         try bindings.append(allocator, .{ .name = input.tensor.name, .node_id = node, .kind = if (input.state) .state_input else .input });
     }
-    const backend = tracer.backend();
+    // Scope the plan handles to this cold capture, including abandoned
+    // handles when an architecture returns an error halfway through.
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const recorder = try tracer.record(scratch.allocator(), forward.fingerprint, null);
+    defer recorder.destroy();
+    const backend = recorder.backend();
     const outputs = try forward.run(forward.context, &backend, allocator, inputs);
     defer allocator.free(outputs);
     defer for (outputs) |output| backend.free(output.value);
     if (outputs.len == 0) return error.NoModelProgramOutputs;
+    try recorder.end();
     for (outputs) |output| {
-        var id = try tracer.markOutput(output.value);
+        var id = try tracer.markOutput(try recorder.borrow(output.value));
         if (output.float32_transform) |transform| {
             var builder = ml.graph.Builder.init(tracer.getGraphMut());
             if (transform.scale != 1) id = try builder.mul(id, try builder.scalarConst(.f32, transform.scale));

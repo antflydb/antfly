@@ -1612,6 +1612,7 @@ pub fn build(b: *std.Build) void {
 
     workflows_benches.addCudaFlashPrefill(workflow_ctx);
     workflows_benches.addPagedAttention(workflow_ctx);
+    if (workflow_ctx.backend.enable_cuda) workflows_benches.addPlanInference(workflow_ctx);
 
     const turboquant_distortion_bench_exe = b.addExecutable(.{
         .name = "antfly-inference-turboquant-distortion-bench",
@@ -1804,7 +1805,7 @@ pub fn build(b: *std.Build) void {
     glide_bench_step.dependOn(&run_glide_bench.step);
     const glide_cuda_tests = b.addTest(.{
         .name = "glide-cuda-tests",
-        .max_rss = 6 * 1024 * 1024 * 1024,
+        .max_rss = 8 * 1024 * 1024 * 1024,
         .filters = &.{"GLiDE CUDA"},
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/test_glide_cuda.zig"),
@@ -1822,7 +1823,7 @@ pub fn build(b: *std.Build) void {
     // GLiDE config, prompt, token-wrap and public-contract tests without the
     // model runtime. ANTFLY_GLIDE_REFERENCE enables reference prompt/id parity.
     const glide_tests = b.addTest(.{
-        .filters = &.{ "models.glide.test.", "architectures.glide_residual.test.", "pipelines.glide_prompt.test.", "pipelines.glide_parity_test.test." },
+        .filters = &.{ "models.glide.test.", "finetune.glide_merge.test.", "architectures.glide_residual.test.", "pipelines.glide_prompt.test.", "pipelines.glide_parity_test.test." },
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/test_glide.zig"),
             .target = target,
@@ -1833,6 +1834,8 @@ pub fn build(b: *std.Build) void {
     glide_tests.root_module.addImport("inference_tokenizer", inference_tokenizer_mod);
     glide_tests.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
     glide_tests.root_module.addImport("antfly_platform", configured_platform_mod);
+    glide_tests.root_module.addImport("antfly_runtime_abi", runtime_graph.runtime_abi_mod);
+    glide_tests.root_module.addImport("antfly_document_runs", runtime_graph.document_runs_mod);
     glide_tests.root_module.addImport("antfly_decisions", b.modules.get("antfly_decisions").?);
     b.step("test-glide", "Run GLiDE prompt/token parity and decision contract tests").dependOn(&b.addRunArtifact(glide_tests).step);
 
@@ -2043,6 +2046,15 @@ pub fn build(b: *std.Build) void {
     install_media_chunks.dependOn(&b.addInstallArtifact(chunk_audio_tests, .{ .dest_sub_path = "media-chunk-audio-tests" }).step);
     install_media_chunks.dependOn(&b.addInstallArtifact(chunk_planning_tests, .{ .dest_sub_path = "media-chunk-planning-tests" }).step);
     install_media_chunks.dependOn(&b.addInstallArtifact(chunk_sampling_tests, .{ .dest_sub_path = "media-chunk-sampling-tests" }).step);
+    // Shot-boundary detection and plan execution: geometry, windowing,
+    // timeline and plan tests always run; ONNX parity, plan conformance and
+    // accelerated-backend checks run when ANTFLY_TRANSNETV2_MODEL (or the
+    // default model path) names the weights.
+    const shot_tests = b.addTest(.{ .root_module = video_model_root, .filters = &.{ "transnetv2", "shot detector", "shot timeline", "model aware media video windows close at shot", "plan compute", "diarization plan", "log-mel graph", "parakeet plan", "arena placement", "layout planner", "nemotron3 diarization accelerated", "diarization plan speed", "streamed segments", "streamed diarization", "incremental analysis", "ranged resampling", "row argmax", "whisper decode steps through a plan", "parakeet windowed TDT" } });
+    const run_shot_tests = b.addRunArtifact(shot_tests);
+    run_shot_tests.has_side_effects = true;
+    b.step("test-shot-boundaries", "Qualify native shot-boundary detection, windowing and shot-cut chunk placement").dependOn(&run_shot_tests.step);
+    b.step("test-plan", "Qualify plan execution: deferred segments, rewrites, guides and memory planning").dependOn(&run_shot_tests.step);
     const run_video_model_tests = b.addRunArtifact(video_model_tests);
     // Device availability and producer/consumer lifetimes must be checked on
     // each qualification run, even when the executable itself is cached.
@@ -2062,7 +2074,30 @@ pub fn build(b: *std.Build) void {
     cli_test_step.dependOn(&run_cli_tests.step);
 
     const finetune_ctx = finetune_common.fromWorkflow(workflow_ctx);
-    _ = finetune_tools.register(finetune_ctx);
+    const training_commands = finetune_tools.register(finetune_ctx);
+    if (enable_cuda) {
+        const install = b.step("install-cuda-trainers", "Install resident CUDA training commands for distributed launches");
+        if (target.result.os.tag == .linux) {
+            const launcher = b.addExecutable(.{
+                .name = "cuda-train-launch",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("src/cuda_train_launch.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .link_libc = true,
+                }),
+            });
+            const install_launcher = b.addInstallArtifact(launcher, .{});
+            b.step("cuda-train-launch", "Build the native Linux NCCL training launcher").dependOn(&install_launcher.step);
+            install.dependOn(&install_launcher.step);
+        }
+        for (training_commands) |command| {
+            const name = command.executable.name;
+            if (std.mem.eql(u8, name, "train-glide") or std.mem.eql(u8, name, "merge-glide") or
+                std.mem.eql(u8, name, "train-embeddinggemma2") or std.mem.eql(u8, name, "train-gliner25"))
+                install.dependOn(&b.addInstallArtifact(command.executable, .{}).step);
+        }
+    }
     _ = finetune_workflows.register(finetune_ctx);
     const finetune_test_step = finetune_tests.addTests(finetune_ctx, "test-finetune");
     finetune_test_step.dependOn(finetune_common.addCommandChecks(finetune_ctx, &(finetune_tools.specs ++ finetune_workflows.specs)));

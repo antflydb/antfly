@@ -44,6 +44,7 @@ fn metalTree(comptime lane: []const u8, comptime threads: []const u8, comptime p
     return Tree.native(.{ .integer = "uint", .lane = lane, .threads = threads, .barrier = metal_barrier, .planes = planes, .operation = operation });
 }
 pub const metal_direct = .{
+    .qkv_heads = @import("antfly_tile").qkv_heads.render(.metal),
     .pool_count = Tree.broadcast("shmem[0]", "count", metal_barrier),
     .pool_squares = metalTree("tid", "threads", &.{.{ .partial = "shmem", .value = "local_sq" }}, .sum),
     .embedding_peak = metalTree("t", "n", &.{.{ .partial = "scratch", .value = "peak" }}, .maximum),

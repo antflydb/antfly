@@ -228,20 +228,20 @@ pub const NativeHostState = struct {
     const State = @import("decode_state_runtime.zig").NativeDecodeState;
     const Owner = @import("cleanup_owner.zig").Owner;
     const Control = @import("../execution_control.zig").InferenceExecutionControl;
-    const Alignment = std.mem.Alignment.of(Gpt.Qwen35LinearLayerState);
+    const Alignment = std.mem.Alignment.of(Gpt.RecurrentLayerState);
 
     metadata: std.mem.Allocator,
-    backing: []align(@alignOf(Gpt.Qwen35LinearLayerState)) u8,
+    backing: []align(@alignOf(Gpt.RecurrentLayerState)) u8,
     fixed: std.heap.FixedBufferAllocator,
     geometry: Geometry,
     cleanup: Owner,
-    cache: ?Gpt.Qwen35LinearCache = null,
+    cache: ?Gpt.RecurrentStateCache = null,
     live_allocations: usize = 0,
     borrowed: bool = false,
 
     pub fn requiredBytes(config: Config) !usize {
-        if (!config.isQwen35() or !config.qwen35_has_linear_attention or config.qwen35_device_only_state) return 0;
-        const layout = try Geometry.init(config, @sizeOf(Gpt.Qwen35LinearLayerState), @alignOf(Gpt.Qwen35LinearLayerState));
+        if (!config.isQwen35() or !config.qwen35_has_linear_attention or config.recurrent_device_only_state) return 0;
+        const layout = try Geometry.init(config, @sizeOf(Gpt.RecurrentLayerState), @alignOf(Gpt.RecurrentLayerState));
         if (layout.layers == 0) return 0;
         return std.math.add(usize, layout.backing_bytes, @sizeOf(NativeHostState) + @import("retirement_sink.zig").Ref.requestedMetadataBytes());
     }
@@ -266,7 +266,7 @@ pub const NativeHostState = struct {
     }
 
     fn prepareWithAllocator(a: std.mem.Allocator, config: Config) !*NativeHostState {
-        const layout = try Geometry.init(config, @sizeOf(Gpt.Qwen35LinearLayerState), @alignOf(Gpt.Qwen35LinearLayerState));
+        const layout = try Geometry.init(config, @sizeOf(Gpt.RecurrentLayerState), @alignOf(Gpt.RecurrentLayerState));
         const self = try a.create(NativeHostState);
         errdefer a.destroy(self);
         const bytes = try a.alignedAlloc(u8, Alignment, layout.backing_bytes);
@@ -278,7 +278,7 @@ pub const NativeHostState = struct {
         cleanup.outside_cleanup = false;
         errdefer cleanup.finishAfterUnlock();
         self.* = .{ .metadata = a, .backing = bytes, .fixed = .init(bytes), .geometry = layout, .cleanup = cleanup };
-        self.cache = try Gpt.Qwen35LinearCache.init(self.childAllocator(), config);
+        self.cache = try Gpt.RecurrentStateCache.init(self.childAllocator(), config);
         self.cache.?.host_cleanup = .{ .ptr = self, .access = accessHostStorage };
         std.debug.assert(self.fixed.end_index == layout.backing_bytes);
         return self;
@@ -292,16 +292,16 @@ pub const NativeHostState = struct {
         const actual = current.boundary orelse return error.MissingCurrentCleanupEpoch;
         const expected_epoch = self.cleanup.epoch() orelse return error.MissingCurrentCleanupEpoch;
         if (current.outside_execution or actual.record != expected_epoch.record or actual.nonce != expected_epoch.nonce or try actual.isSealed()) return error.ForeignRecurrentStateCleanup;
-        const expected = try Geometry.init(config, @sizeOf(Gpt.Qwen35LinearLayerState), @alignOf(Gpt.Qwen35LinearLayerState));
+        const expected = try Geometry.init(config, @sizeOf(Gpt.RecurrentLayerState), @alignOf(Gpt.RecurrentLayerState));
         if (!std.meta.eql(expected, self.geometry)) return error.NativeRecurrentGeometryChanged;
-        if (self.borrowed or state.qwen35_linear_cache != null) return error.NativeRecurrentStateAlreadyPublished;
+        if (self.borrowed or state.recurrent_state_cache != null) return error.NativeRecurrentStateAlreadyPublished;
         const value = self.cache orelse return error.NativeRecurrentStateAlreadyPublished;
-        state.qwen35_linear_cache = value;
+        state.recurrent_state_cache = value;
         self.cache = null;
         self.borrowed = true;
     }
 
-    fn accessHostStorage(raw: *anyopaque, action: Gpt.Qwen35LinearCache.HostCleanup.Access) !void {
+    fn accessHostStorage(raw: *anyopaque, action: Gpt.RecurrentStateCache.HostCleanup.Access) !void {
         switch (action) {
             .cleanup => |current| try validateHostCleanup(raw, current),
             .observe_preexisting_payload => {
@@ -391,21 +391,21 @@ test "Native recurrent cold backing keeps exact child pointers across reset and 
     var state_live = true;
     defer if (state_live) state.deinitWithCleanup(.{ .boundary = owner.cleanupOwner().epoch() }) catch unreachable;
     try std.testing.expectError(error.ForeignRecurrentStateCleanup, owner.adopt(&state, native_host_test_config, .{ .boundary = other.epoch() }));
-    try std.testing.expect(state.qwen35_linear_cache == null and !owner.borrowed);
+    try std.testing.expect(state.recurrent_state_cache == null and !owner.borrowed);
     const current = Cleanup{ .boundary = owner.cleanupOwner().epoch() };
     try owner.adopt(&state, native_host_test_config, current);
-    const layers = state.qwen35_linear_cache.?.layers.ptr;
-    const conv = state.qwen35_linear_cache.?.layers[0].conv.ptr;
-    const recurrent = state.qwen35_linear_cache.?.layers[0].recurrent.ptr;
-    state.qwen35_linear_cache.?.layers[0].conv[0] = 17;
-    state.qwen35_linear_cache.?.layers[0].recurrent[0] = 19;
+    const layers = state.recurrent_state_cache.?.layers.ptr;
+    const conv = state.recurrent_state_cache.?.layers[0].conv.ptr;
+    const recurrent = state.recurrent_state_cache.?.layers[0].recurrent.ptr;
+    state.recurrent_state_cache.?.layers[0].conv[0] = 17;
+    state.recurrent_state_cache.?.layers[0].recurrent[0] = 19;
     const allocations = counted.alloc_index;
-    for (0..3) |_| state.resetQwen35LinearCache();
+    for (0..3) |_| state.resetRecurrentStateCache();
     try std.testing.expectEqual(allocations, counted.alloc_index);
-    try std.testing.expectEqual(layers, state.qwen35_linear_cache.?.layers.ptr);
-    try std.testing.expectEqual(conv, state.qwen35_linear_cache.?.layers[0].conv.ptr);
-    try std.testing.expectEqual(recurrent, state.qwen35_linear_cache.?.layers[0].recurrent.ptr);
-    try std.testing.expectEqual(@as(f32, 0), state.qwen35_linear_cache.?.layers[0].recurrent[0]);
+    try std.testing.expectEqual(layers, state.recurrent_state_cache.?.layers.ptr);
+    try std.testing.expectEqual(conv, state.recurrent_state_cache.?.layers[0].conv.ptr);
+    try std.testing.expectEqual(recurrent, state.recurrent_state_cache.?.layers[0].recurrent.ptr);
+    try std.testing.expectEqual(@as(f32, 0), state.recurrent_state_cache.?.layers[0].recurrent[0]);
     const children = owner.live_allocations;
     try std.testing.expectError(error.ForeignRecurrentStateCleanup, state.deinitWithCleanup(.{ .boundary = other.epoch() }));
     try std.testing.expectEqual(children, owner.live_allocations);
@@ -436,9 +436,9 @@ test "Native recurrent header-only cache owns exact cold storage and current B t
     const a = std.testing.allocator;
     var cfg = native_host_test_config;
     cfg.qwen35_full_attention_interval = 1;
-    const layout = try NativeHostState.Geometry.init(cfg, @sizeOf(NativeHostState.Gpt.Qwen35LinearLayerState), @alignOf(NativeHostState.Gpt.Qwen35LinearLayerState));
+    const layout = try NativeHostState.Geometry.init(cfg, @sizeOf(NativeHostState.Gpt.RecurrentLayerState), @alignOf(NativeHostState.Gpt.RecurrentLayerState));
     try std.testing.expectEqual(@as(usize, 0), layout.linear_layers);
-    try std.testing.expectEqual(@as(usize, cfg.num_hidden_layers) * @sizeOf(NativeHostState.Gpt.Qwen35LinearLayerState), layout.backing_bytes);
+    try std.testing.expectEqual(@as(usize, cfg.num_hidden_layers) * @sizeOf(NativeHostState.Gpt.RecurrentLayerState), layout.backing_bytes);
     try std.testing.expectEqual(layout.backing_bytes + @sizeOf(NativeHostState) + @import("retirement_sink.zig").Ref.requestedMetadataBytes(), try NativeHostState.requiredBytes(cfg));
     const owner = try NativeHostState.prepareWithAllocator(a, cfg);
     var live = true;
@@ -449,10 +449,10 @@ test "Native recurrent header-only cache owns exact cold storage and current B t
     defer if (state_live) state.deinitWithCleanup(current) catch unreachable;
     try owner.adopt(&state, cfg, current);
     try std.testing.expect(owner.borrowed and owner.live_allocations == 1);
-    const headers = state.qwen35_linear_cache.?.layers.ptr;
-    for (state.qwen35_linear_cache.?.layers) |layer| try std.testing.expect(layer.conv.len == 0 and layer.recurrent.len == 0);
-    for (0..3) |_| state.resetQwen35LinearCache();
-    try std.testing.expectEqual(headers, state.qwen35_linear_cache.?.layers.ptr);
+    const headers = state.recurrent_state_cache.?.layers.ptr;
+    for (state.recurrent_state_cache.?.layers) |layer| try std.testing.expect(layer.conv.len == 0 and layer.recurrent.len == 0);
+    for (0..3) |_| state.resetRecurrentStateCache();
+    try std.testing.expectEqual(headers, state.recurrent_state_cache.?.layers.ptr);
     try std.testing.expectEqual(@as(usize, 1), owner.live_allocations);
     var other = try NativeHostState.Owner.beginOutsideCleanup();
     defer other.finishAfterUnlock();
@@ -464,9 +464,9 @@ test "Native recurrent header-only cache owns exact cold storage and current B t
     try owner.destroyAfterUnlock();
     live = false;
     // True no-producer/device-only cases retain the original exclusion.
-    cfg.qwen35_device_only_state = true;
+    cfg.recurrent_device_only_state = true;
     try std.testing.expectEqual(@as(usize, 0), try NativeHostState.requiredBytes(cfg));
-    cfg.qwen35_device_only_state = false;
+    cfg.recurrent_device_only_state = false;
     cfg.num_hidden_layers = 0;
     try std.testing.expectEqual(@as(usize, 0), try NativeHostState.requiredBytes(cfg));
     cfg = native_host_test_config;
@@ -531,7 +531,7 @@ test "independent Native recurrent workers publish copied baselines only from th
             defer compute.deinitWithCleanup(.{ .boundary = self.host.cleanupOwner().epoch() }) catch unreachable;
             const cb = compute.computeBackend();
             const context = @import("../graph/execution.zig").Context{ .allocator = std.testing.allocator, .cb = &cb, .gpt_config = &self.config, .cleanup_owner = self.host.cleanupOwner(), .diagnostics_binding = .{ .diagnostics = &self.diagnostics } };
-            const decode = Gpt.DecodeContext{ .total_sequence_len = 4, .query_sequence_len = 4, .kv_sequence_len = 4, .qwen35_linear_cache = &self.state.qwen35_linear_cache.? };
+            const decode = Gpt.DecodeContext{ .total_sequence_len = 4, .query_sequence_len = 4, .kv_sequence_len = 4, .recurrent_state_cache = &self.state.recurrent_state_cache.? };
             var fallbacks: u64 = 0;
             self.result = try @import("decoder_step_executor.zig").forwardAll(&context, null, &.{ 1, 2, 3, 4 }, 1, 4, &decode, &fallbacks);
         }

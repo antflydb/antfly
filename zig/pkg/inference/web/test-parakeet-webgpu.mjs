@@ -75,7 +75,7 @@ try {
     try { await readFile(join(PARAKEET_MODEL, optional)); names.push(optional); } catch {}
   }
   await page.locator('input').setInputFiles(names.map((n) => join(PARAKEET_MODEL, n)));
-  const run = (backend) => page.evaluate(async ({ backend, profile }) => {
+  const run = (backend, plans = false) => page.evaluate(async ({ backend, profile, plans }) => {
     const { InferenceWeb } = await import('/inference-web.js');
     const files = new Map([...document.querySelector('input').files].map((f) => [f.name, f]));
     let gpu = null;
@@ -87,23 +87,40 @@ try {
     }
     const runtime = new InferenceWeb();
     await runtime.init(backend === 'webgpu' ? '/gpu.wasm' : '/cpu.wasm', { worker: true, workerUrl: '/inference-worker.js', wasmMemoryModel: 'wasm32', gpu });
-    const model = await runtime.loadParakeetBundle(files);
+    const model = await runtime.loadParakeetBundle(files, undefined, undefined, { plans });
     const audio = await (await fetch('/fixtures/whisper_quality.wav')).arrayBuffer();
     const started = performance.now();
     const { text, stats } = await runtime.transcribeParakeet({ audio });
     const elapsed = performance.now() - started;
+    // A second request runs warm, and planned, the encoder's guided plan.
+    const againStarted = performance.now();
+    const again = await runtime.transcribeParakeet({ audio });
+    const againElapsed = performance.now() - againStarted;
+    const planStats = await runtime.parakeetPlanStats();
     await runtime.unloadParakeetBundle();
-    return { model, text, rtf: elapsed / 1000 / stats.audioSeconds, profile: gpu?.profile ?? null };
-  }, { backend, profile: !!process.env.GPU_PROFILE });
+    return { model, text, again: again.text, rtf: elapsed / 1000 / stats.audioSeconds, warmRtf: againElapsed / 1000 / stats.audioSeconds, profile: gpu?.profile ?? null, planStats };
+  }, { backend, profile: !!process.env.GPU_PROFILE, plans });
   const words = (text) => new Set(text.toLowerCase().match(/\p{L}+/gu));
+  let webgpuText = null;
   for (const backend of (process.env.BACKENDS ?? (CPU_WASM ? 'webgpu,wasm' : 'webgpu')).split(',')) {
     const result = await run(backend);
-    console.log(`${backend}: ${result.model.format}, ${(result.model.weightBytes / 1e6).toFixed(0)} MB, rtf ${result.rtf.toFixed(3)}: ${result.text}`);
+    if (backend === 'webgpu') webgpuText = result.text;
+    console.log(`${backend}: ${result.model.format}, ${(result.model.weightBytes / 1e6).toFixed(0)} MB, rtf ${result.rtf.toFixed(3)} (warm ${result.warmRtf.toFixed(3)}): ${result.text}`);
     for (const word of ['quick', 'brown', 'fox', 'lazy', 'dog']) assert.ok(words(result.text).has(word), `missing ${word}`);
     if (result.profile) {
       const rows = Object.entries(result.profile).sort((a, b) => b[1].ms - a[1].ms).slice(0, 15);
       for (const [cmd, { count, ms }] of rows) console.log(`  ${cmd.padEnd(28)} ${String(count).padStart(6)} calls ${ms.toFixed(1).padStart(9)} ms`);
     }
+  }
+  if (webgpuText !== null) {
+    // The encoder through plan execution: the same transcript, guided on
+    // the second request, without divergence.
+    const planned = await run('webgpu', true);
+    console.log(`webgpu plan: rtf ${planned.rtf.toFixed(3)} (guided ${planned.warmRtf.toFixed(3)}), stats ${JSON.stringify(planned.planStats)}: ${planned.text}`);
+    assert.equal(planned.text, webgpuText);
+    assert.equal(planned.again, webgpuText);
+    assert.ok(planned.planStats && planned.planStats.guidedForwards > 0, 'guided plan forwards ran');
+    assert.equal(planned.planStats.divergences, 0);
   }
   console.log('ok');
 } finally {

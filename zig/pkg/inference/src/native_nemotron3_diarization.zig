@@ -21,6 +21,8 @@
 
 const std = @import("std");
 const platform = @import("antfly_platform");
+const plan_mod = @import("plan/root.zig");
+const log_mel_graph = @import("pipelines/log_mel_graph.zig");
 const c_file = @import("util/c_file.zig");
 const model_config = @import("models/nemotron3_diarization.zig");
 const arch = @import("architectures/nemotron3_diarization.zig");
@@ -103,6 +105,15 @@ pub const Model = struct {
     compute: ops.ComputeBackend,
     silence: []f32,
     weight_bytes: usize,
+    /// Plan execution for the embedding and step forwards
+    /// (`plan/compute.zig`), keyed by their row counts.
+    session: plan_mod.Session,
+    /// What the backend allocates from: `arena`, or `allocator`.
+    backend_allocator: std.mem.Allocator,
+    arena: ?*plan_mod.Arena,
+    /// The log-mel front end as backend operators, when forwards start
+    /// from PCM on the device (`deviceFrontend`).
+    frontend: ?log_mel_graph.Frontend = null,
 
     /// Load `model.safetensors`, or else the directory's GGUF export.
     pub fn load(allocator: std.mem.Allocator, io: ?std.Io, model_dir: []const u8, backend: Backend) !Model {
@@ -164,20 +175,34 @@ pub const Model = struct {
             config.layout = arch.detectLayout(names, Names.contains);
             try arch.validateWeights(config, names, Names.contains);
         }
+        // Host tensors of a planned forward live in one planned arena.
+        const arena: ?*plan_mod.Arena = if (backend == .native and planEnabled()) try plan_mod.Arena.create(allocator) else null;
+        errdefer if (arena) |active| active.destroy();
+        const backend_allocator = if (arena) |active| active.allocator() else allocator;
         const opened = switch (backend) {
-            .native => try openNative(allocator, io, tensor_store, &source, names),
+            .native => try openNative(backend_allocator, io, tensor_store, &source, names),
             .metal => try openMetal(allocator, io, &source, names),
             .cuda => try openCuda(allocator, tensor_store, names),
         };
-        errdefer opened.owner.deinit(allocator, opened.compute);
+        errdefer opened.owner.deinit(backend_allocator, opened.compute);
         const silence = try arch.silenceEmbedding(&opened.compute, allocator, config);
+        errdefer allocator.free(silence);
+        var frontend: ?log_mel_graph.Frontend = if (planEnabled() and deviceFrontend(opened.compute.kind()))
+            try log_mel_graph.Frontend.init(&opened.compute, allocator, featureConfigOf(config))
+        else
+            null;
+        errdefer if (frontend) |*active| active.deinit(&opened.compute);
         return .{
+            .frontend = frontend,
             .allocator = allocator,
             .config = config,
             .backend_owner = opened.owner,
             .compute = opened.compute,
             .silence = silence,
             .weight_bytes = opened.weight_bytes,
+            .session = plan_mod.Session.init(allocator, opened.compute, planEnabled(), arena),
+            .backend_allocator = backend_allocator,
+            .arena = arena,
         };
     }
 
@@ -262,25 +287,136 @@ pub const Model = struct {
     }
 
     pub fn deinit(self: *Model) void {
+        self.session.deinit();
+        if (self.frontend) |*frontend| frontend.deinit(&self.compute);
         self.allocator.free(self.silence);
-        self.backend_owner.deinit(self.allocator, self.compute);
+        self.backend_owner.deinit(self.backend_allocator, self.compute);
+        if (self.arena) |arena| arena.destroy();
     }
 
     pub fn featureConfig(self: *const Model) features_mod.LogMelConfig {
+        return featureConfigOf(self.config);
+    }
+
+    fn featureConfigOf(config: Config) features_mod.LogMelConfig {
         return .{
-            .sampling_rate = self.config.sampling_rate,
-            .n_fft = self.config.n_fft,
-            .win_length = self.config.win_length,
-            .hop_length = self.config.hop_length,
-            .num_mel_bins = self.config.num_mel_bins,
-            .preemphasis = self.config.preemphasis,
+            .sampling_rate = config.sampling_rate,
+            .n_fft = config.n_fft,
+            .win_length = config.win_length,
+            .hop_length = config.hop_length,
+            .num_mel_bins = config.num_mel_bins,
+            .preemphasis = config.preemphasis,
             .normalize = false,
         };
     }
 
+    /// Whether planned whole-recording forwards start from PCM on the backend.
+    /// Device backends do; a host backend keeps its FFT, which is cheaper
+    /// than the front end's matrix DFT. `ANTFLY_DIARIZATION_DEVICE_FRONTEND`
+    /// (`0` or `1`) overrides.
+    fn deviceFrontend(kind: ops.BackendKind) bool {
+        if (platform.env.getenv("ANTFLY_DIARIZATION_DEVICE_FRONTEND")) |value| return !std.mem.eql(u8, value, "0");
+        return switch (kind) {
+            .metal, .cuda, .webgpu => true,
+            else => false,
+        };
+    }
+
+    pub const Embedded = struct {
+        data: []f32,
+        /// Log-mel frames the embeddings came from.
+        frames: usize,
+    };
+
+    /// Encoder input embeddings of mono PCM: the log-mel front end and the
+    /// embedding as one forward on the backend, keyed by the sample count.
+    /// Without a device front end the features are computed on the host.
+    pub fn embedPcm(self: *Model, allocator: std.mem.Allocator, samples: []const f32) !Embedded {
+        if (self.frontend) |*frontend| {
+            const frames = frontend.frames(samples.len);
+            const Pcm = struct {
+                model: *Model,
+                allocator: std.mem.Allocator,
+                samples: []const f32,
+                frames: usize,
+
+                pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
+                    // The front end's constants live on the wrapped backend.
+                    const session = &f.model.session;
+                    var local = f.model.frontend.?;
+                    if (session.planned(cb)) {
+                        local.dft = try session.view(local.dft);
+                        local.dft_bias = try session.view(local.dft_bias);
+                        local.mel = try session.view(local.mel);
+                        local.guard = try session.view(local.guard);
+                    }
+                    const features = try local.features(cb, f.allocator, f.samples);
+                    defer cb.free(features);
+                    return arch.embedTensor(cb, f.allocator, f.model.config, features, f.frames);
+                }
+                pub fn discard(f: @This(), result: []f32) void {
+                    f.allocator.free(result);
+                }
+            };
+            if (self.session.run(plan_mod.key("diarization-pcm", &.{samples.len}), Pcm, Pcm{ .model = self, .allocator = allocator, .samples = samples, .frames = frames })) |data| {
+                return .{ .data = data, .frames = frames };
+            } else |err| switch (err) {
+                error.OutOfMemory, error.AudioTooShort, error.InvalidAudioSamples => return err,
+                else => {
+                    // The backend lacks an operator the front end needs:
+                    // keep to the host front end from here on.
+                    std.log.warn("diarization device front end failed ({s}); using the host front end", .{@errorName(err)});
+                    frontend.deinit(&self.compute);
+                    self.frontend = null;
+                },
+            }
+        }
+        var features = try features_mod.computeLogMel(allocator, self.featureConfig(), samples);
+        defer features.deinit(allocator);
+        return .{ .data = try self.embed(allocator, features.data, features.frames), .frames = features.frames };
+    }
+
+    /// Forwards run through plans unless `ANTFLY_INFERENCE_PLAN=0`.
+    fn planEnabled() bool {
+        return plan_mod.requested();
+    }
+
+    const Forward = struct {
+        model: *Model,
+        allocator: std.mem.Allocator,
+        input: []const f32,
+        rows: usize,
+
+        fn discard(self: @This(), result: []f32) void {
+            self.allocator.free(result);
+        }
+    };
+
+    /// Speaker logits for one step of `rows` embedded frames.
+    pub fn stepLogits(self: *Model, allocator: std.mem.Allocator, embeds: []const f32, rows: usize) ![]f32 {
+        const Step = struct {
+            pub fn run(f: Forward, cb: *const ops.ComputeBackend) ![]f32 {
+                return arch.stepLogits(cb, f.allocator, f.model.config, f.input, f.rows);
+            }
+            pub const discard = Forward.discard;
+        };
+        return self.session.run(plan_mod.key("diarization-step", &.{rows}), Step, Forward{ .model = self, .allocator = allocator, .input = embeds, .rows = rows });
+    }
+
+    /// Encoder input embeddings for `frames` log-mel frames.
+    pub fn embed(self: *Model, allocator: std.mem.Allocator, features: []const f32, frames: usize) ![]f32 {
+        const Embed = struct {
+            pub fn run(f: Forward, cb: *const ops.ComputeBackend) ![]f32 {
+                return arch.embed(cb, f.allocator, f.model.config, f.input, f.rows);
+            }
+            pub const discard = Forward.discard;
+        };
+        return self.session.run(plan_mod.key("diarization-embed", &.{frames}), Embed, Forward{ .model = self, .allocator = allocator, .input = features, .rows = frames });
+    }
+
     fn step(context: *anyopaque, allocator: std.mem.Allocator, embeds: []const f32, rows: usize) anyerror![]f32 {
         const self: *Model = @ptrCast(@alignCast(context));
-        return arch.stepLogits(&self.compute, allocator, self.config, embeds, rows);
+        return self.stepLogits(allocator, embeds, rows);
     }
 
     pub fn stepper(self: *Model) diarization.Step {
@@ -289,7 +425,7 @@ pub const Model = struct {
 
     fn embedFeatures(context: *anyopaque, allocator: std.mem.Allocator, features: []const f32, frames: usize) anyerror![]f32 {
         const self: *Model = @ptrCast(@alignCast(context));
-        return arch.embed(&self.compute, allocator, self.config, features, frames);
+        return self.embed(allocator, features, frames);
     }
 
     /// Model operations for incremental `speaker_analysis.Analyzer`s.
@@ -300,12 +436,95 @@ pub const Model = struct {
     /// Diarize mono PCM at the model's sampling rate with `profile`'s
     /// chunking. Returns `[frames, speakers]` probabilities, one frame per hop.
     pub fn diarizePcm(self: *Model, allocator: std.mem.Allocator, samples: []const f32, profile: ProfileName, check: ?*const fn () anyerror!void) !Result {
-        var features = try features_mod.computeLogMel(allocator, self.featureConfig(), samples);
-        defer features.deinit(allocator);
-        const embeds = try arch.embed(&self.compute, allocator, self.config, features.data, features.frames);
-        defer allocator.free(embeds);
-        const embed_frames = arch.embedFrames(self.config, features.frames);
-        return diarization.diarizeOffline(allocator, self.stepper(), self.config, self.config.profile(profile), embeds, embed_frames, features.frames, self.silence, check);
+        const embedded = try self.embedPcm(allocator, samples);
+        defer allocator.free(embedded.data);
+        const embed_frames = arch.embedFrames(self.config, embedded.frames);
+        return diarization.diarizeOffline(allocator, self.stepper(), self.config, self.config.profile(profile), embedded.data, embed_frames, embedded.frames, self.silence, check);
+    }
+
+    /// Diarize an encoded recording (any format `audio.decode` reads) with
+    /// `profile`, decoding and resampling it one analysis step at a time. WAV
+    /// is read by range and compressed formats through a streaming decoder,
+    /// so memory does not grow with the recording; formats without one are
+    /// decoded whole. `keep_probabilities` also keeps the activity rows.
+    pub fn diarizeEncoded(self: *Model, allocator: std.mem.Allocator, bytes: []const u8, profile: ProfileName, keep_probabilities: bool) !Streamed {
+        const providers = @import("pipelines/media_chunking_audio.zig");
+        var analyzer = try analysis.Analyzer.init(allocator, self.config, .{ .profile = profile }, self.analysisBackend());
+        defer analyzer.deinit();
+        var result: Streamed = .{};
+        errdefer result.deinit(allocator);
+        if (keep_probabilities) analyzer.probabilities = &result.probabilities;
+        if (audio.detectFormat(bytes) == .wav) {
+            var wav = providers.Wav{ .parsed = try audio.wav.parseData(bytes) };
+            try self.analyzeProvider(allocator, &analyzer, wav.provider(), &result);
+        } else if (try providers.Stream.start(allocator, bytes, .{})) |stream| {
+            defer stream.deinit();
+            try self.analyzeProvider(allocator, &analyzer, stream.provider(), &result);
+        } else {
+            var decoded = try audio.decode(allocator, bytes, .{});
+            defer decoded.deinit();
+            var pcm = providers.Pcm{ .pcm = .{ .samples = decoded.samples, .sample_rate = decoded.sample_rate } };
+            try self.analyzeProvider(allocator, &analyzer, pcm.provider(), &result);
+        }
+        result.saturated = analyzer.saturated();
+        return result;
+    }
+
+    /// Spectrogram frames per analysis step: 128 encoder frames.
+    const stream_step_frames: u64 = 1024;
+
+    fn analyzeProvider(self: *Model, allocator: std.mem.Allocator, analyzer: *analysis.Analyzer, provider: anytype, result: *Streamed) !void {
+        while (!analyzer.finished) {
+            const input = try analysis.readStep(analyzer, provider, allocator, stream_step_frames);
+            defer allocator.free(input.pcm);
+            try analyzer.advance(self.analysisBackend(), input.pcm, input.first, input.total, stream_step_frames, &result.regions);
+            if (input.total) |total| result.samples = total;
+        }
+    }
+};
+
+/// A recording diarized by `Model.diarizeEncoded`.
+pub const Streamed = struct {
+    /// The contiguous region timeline, a speaker bit set per region.
+    regions: std.ArrayListUnmanaged(analysis.Region) = .empty,
+    /// `[frames, speakers]` activity probabilities, when kept.
+    probabilities: std.ArrayListUnmanaged(f32) = .empty,
+    /// Length of the recording in 16 kHz samples.
+    samples: u64 = 0,
+    saturated: bool = false,
+
+    pub fn deinit(self: *Streamed, allocator: std.mem.Allocator) void {
+        self.regions.deinit(allocator);
+        self.probabilities.deinit(allocator);
+    }
+
+    /// Each speaker's turns, ordered by start and then speaker. Caller frees.
+    pub fn segmentsAlloc(self: *const Streamed, allocator: std.mem.Allocator) ![]diarization.Segment {
+        var out: std.ArrayListUnmanaged(diarization.Segment) = .empty;
+        errdefer out.deinit(allocator);
+        for (0..model_config.max_speakers) |speaker| {
+            const bit = @as(u8, 1) << @intCast(speaker);
+            var open: ?usize = null;
+            for (self.regions.items) |region| {
+                const start: u64 = @intCast(@divFloor(region.start_ns, std.time.ns_per_ms));
+                const end: u64 = @intCast(@divFloor(region.end_ns, std.time.ns_per_ms));
+                if (region.speakers & bit == 0) {
+                    open = null;
+                } else if (open) |index| {
+                    out.items[index].end_ms = end;
+                } else {
+                    open = out.items.len;
+                    try out.append(allocator, .{ .start_ms = start, .end_ms = end, .speaker = @intCast(speaker) });
+                }
+            }
+        }
+        std.sort.pdq(diarization.Segment, out.items, {}, struct {
+            fn less(_: void, lhs: diarization.Segment, rhs: diarization.Segment) bool {
+                if (lhs.start_ms != rhs.start_ms) return lhs.start_ms < rhs.start_ms;
+                return lhs.speaker < rhs.speaker;
+            }
+        }.less);
+        return out.toOwnedSlice(allocator);
     }
 };
 
@@ -434,19 +653,16 @@ pub fn diarizeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []con
     var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
     const out = &stdout.interface;
     for (paths.items) |path| {
-        const bytes = try c_file.readFile(allocator, path);
-        defer allocator.free(bytes);
-        var decoded = try audio.decode(allocator, bytes, .{});
-        defer decoded.deinit();
-        const pcm = try audio.copyOrResample(allocator, decoded.samples, decoded.sample_rate, model.config.sampling_rate);
-        defer allocator.free(pcm);
+        // Mapped, not read: the recording is decoded one step at a time.
+        var mapped = try c_file.MmapRegion.init(allocator, path);
+        defer mapped.deinit();
         const start = platform.time.monotonicNs();
-        var result = try model.diarizePcm(allocator, pcm, opts.profile, null);
+        var result = try model.diarizeEncoded(allocator, mapped.data, opts.profile, opts.format == .probs);
         defer result.deinit(allocator);
         const diarize_ms = msSince(start);
-        const segments = try diarization.segmentsAlloc(allocator, result, model.config.frameMs(), model.config.postProcessing(opts.profile));
+        const segments = try result.segmentsAlloc(allocator);
         defer allocator.free(segments);
-        const audio_seconds = @as(f64, @floatFromInt(pcm.len)) / @as(f64, @floatFromInt(model.config.sampling_rate));
+        const audio_seconds = @as(f64, @floatFromInt(result.samples)) / @as(f64, @floatFromInt(model.config.sampling_rate));
         switch (opts.format) {
             .rttm => {
                 const uri = std.fs.path.stem(path);
@@ -471,7 +687,10 @@ pub fn diarizeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []con
                 }
                 try out.writeAll("]}\n");
             },
-            .probs => try writeNpy(allocator, io, opts.output.?, result.probabilities, result.frames, result.speakers),
+            .probs => {
+                const speakers: usize = model.config.num_speakers;
+                try writeNpy(allocator, io, opts.output.?, result.probabilities.items, result.probabilities.items.len / speakers, speakers);
+            },
         }
         try out.flush();
     }
@@ -587,9 +806,128 @@ test "nemotron3 diarization matches the transformers reference" {
     }
 }
 
+test "diarization plan execution matches eager calls" {
+    const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    plan_mod.test_override = true;
+    defer plan_mod.test_override = null;
+    var model = try Model.load(a, null, model_dir, .native);
+    defer model.deinit();
+    const plan = model.session.plan orelse return error.TestUnexpectedResult;
+
+    // Deterministic log-mel-like features; the comparison is plan against
+    // eager, so the input only needs to exercise every layer.
+    const frames: usize = 96;
+    const features = try a.alloc(f32, frames * model.config.num_mel_bins);
+    defer a.free(features);
+    for (features, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i % 977)) * 0.37) * 2 - 3;
+
+    const eager_embeds = try arch.embed(&model.compute, a, model.config, features, frames);
+    defer a.free(eager_embeds);
+    const rows = arch.embedFrames(model.config, frames);
+    const eager_logits = try arch.stepLogits(&model.compute, a, model.config, eager_embeds, rows);
+    defer a.free(eager_logits);
+
+    for (0..3) |_| {
+        const embeds = try model.embed(a, features, frames);
+        defer a.free(embeds);
+        try std.testing.expectEqualSlices(f32, eager_embeds, embeds);
+        const logits = try model.stepLogits(a, embeds, rows);
+        defer a.free(logits);
+        try std.testing.expectEqualSlices(f32, eager_logits, logits);
+    }
+    // The plan stayed on: both forwards ran three times, guided after the first.
+    try std.testing.expect(model.session.plan != null);
+    try std.testing.expectEqual(@as(u64, 6), plan.stats.forwards);
+    try std.testing.expectEqual(@as(u64, 4), plan.stats.guided_forwards);
+    try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
+    try std.testing.expect(plan.stats.nodes > 100);
+    try std.testing.expect(plan.stats.early_frees > 0);
+    // The first guided forwards were recorded; the third ones took their
+    // host tensors from the planned arena.
+    const arena = model.arena.?.stats();
+    try std.testing.expectEqual(@as(u64, 2), arena.recorded);
+    try std.testing.expectEqual(@as(u64, 2), arena.replayed);
+    std.debug.print("diarization arena: {d} hits ({d} B), {d} misses, buffer {d} B, planned {d} B\n", .{ arena.hits, arena.hit_bytes, arena.misses, arena.buffer_bytes, arena.planned_bytes });
+    try std.testing.expect(arena.hits > arena.misses * 4);
+    // Reuse, not a fixed ratio: Nemotron 3 serves ~58x its arena, and
+    // Sortformer's convolution stem keeps larger tensors live (~5.7x).
+    try std.testing.expect(arena.buffer_bytes * 2 < arena.hit_bytes);
+    std.debug.print("diarization plan: {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} early frees, live peak {d} B, arena {d} B, total {d} B\n", .{ plan.stats.segments, plan.stats.nodes, plan.stats.eager_calls, plan.stats.fused_nodes, plan.stats.early_frees, plan.stats.peak_live_bytes, plan.stats.arena_bytes, plan.stats.total_bytes });
+}
+
+test "diarization plan from raw audio matches the host front end" {
+    const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    plan_mod.test_override = true;
+    defer plan_mod.test_override = null;
+    var model = try Model.load(a, null, model_dir, .native);
+    defer model.deinit();
+    // The native backend keeps its host front end unless asked.
+    try std.testing.expect(model.frontend == null);
+    model.frontend = try log_mel_graph.Frontend.init(&model.compute, a, model.featureConfig());
+
+    // Three seconds: two tones that take turns, over noise.
+    const samples = try a.alloc(f32, 3 * 16000 + 70);
+    defer a.free(samples);
+    var state: u32 = 11;
+    for (samples, 0..) |*sample, i| {
+        state = state *% 1664525 +% 1013904223;
+        const noise = @as(f32, @floatFromInt(state >> 8)) / 16777216.0 - 0.5;
+        const t: f32 = @floatFromInt(i);
+        const voice: f32 = if ((i / 12000) % 2 == 0) @sin(t * 0.055) else @sin(t * 0.021) + 0.5 * @sin(t * 0.13);
+        sample.* = 0.25 * voice + 0.02 * noise;
+    }
+
+    var features = try features_mod.computeLogMel(a, model.featureConfig(), samples);
+    defer features.deinit(a);
+    const host_embeds = try arch.embed(&model.compute, a, model.config, features.data, features.frames);
+    defer a.free(host_embeds);
+
+    var worst: f32 = 0;
+    var scale: f32 = 0;
+    for (host_embeds) |value| scale = @max(scale, @abs(value));
+    for (0..3) |_| {
+        const embedded = try model.embedPcm(a, samples);
+        defer a.free(embedded.data);
+        try std.testing.expect(model.frontend != null);
+        try std.testing.expectEqual(features.frames, embedded.frames);
+        try std.testing.expectEqual(host_embeds.len, embedded.data.len);
+        for (host_embeds, embedded.data) |expected, actual| worst = @max(worst, @abs(expected - actual));
+    }
+    std.debug.print("diarization raw-audio plan: embeddings max |diff| {d} (max |value| {d}) against the host front end\n", .{ worst, scale });
+    // The device FFT sums in another order; bound the error relative to the
+    // embeddings' scale, which differs between the encoders.
+    try std.testing.expect(worst < 5e-3 * @max(1, scale));
+    const plan = model.session.plan.?;
+    try std.testing.expectEqual(@as(u64, 3), plan.stats.forwards);
+    try std.testing.expectEqual(@as(u64, 2), plan.stats.guided_forwards);
+    // One segment: PCM in, embeddings out, nothing read back in between.
+    try std.testing.expectEqual(@as(u64, 3), plan.stats.segments);
+
+    // The whole pipeline agrees on who speaks when.
+    var planned = try model.diarizePcm(a, samples, .offline, null);
+    defer planned.deinit(a);
+    model.frontend.?.deinit(&model.compute);
+    model.frontend = null;
+    var reference = try model.diarizePcm(a, samples, .offline, null);
+    defer reference.deinit(a);
+    try std.testing.expectEqual(reference.probabilities.len, planned.probabilities.len);
+    var disagreements: usize = 0;
+    var drift: f32 = 0;
+    for (reference.probabilities, planned.probabilities) |expected, actual| {
+        drift = @max(drift, @abs(expected - actual));
+        if ((expected > 0.5) != (actual > 0.5)) disagreements += 1;
+    }
+    std.debug.print("diarization raw-audio plan: max |prob diff| {d}, thresholded disagreements {d}/{d}\n", .{ drift, disagreements, reference.probabilities.len });
+    try std.testing.expectEqual(@as(usize, 0), disagreements);
+}
+
 test "nemotron3 diarization accelerated backends match native" {
     const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
+    defer plan_mod.test_override = null;
+    plan_mod.test_override = false;
     var reference = try Model.load(a, null, model_dir, .native);
     defer reference.deinit();
     // Two voices from the codec fixtures, back to back.
@@ -605,28 +943,157 @@ test "nemotron3 diarization accelerated backends match native" {
     var expected = try reference.diarizePcm(a, pcm.items, .offline, null);
     defer expected.deinit(a);
     var checked: usize = 0;
+    // Each backend runs eagerly and through plans (with its device log-mel
+    // front end), both against native eager.
     inline for (.{ Backend.metal, Backend.cuda }) |backend| {
-        if (Model.load(a, null, model_dir, backend)) |loaded| {
-            var model = loaded;
-            defer model.deinit();
-            var actual = try model.diarizePcm(a, pcm.items, .offline, null);
-            defer actual.deinit(a);
-            try std.testing.expectEqual(expected.probabilities.len, actual.probabilities.len);
-            var worst: f32 = 0;
-            var disagreements: usize = 0;
-            for (expected.probabilities, actual.probabilities) |e, x| {
-                worst = @max(worst, @abs(e - x));
-                if ((e > 0.5) != (x > 0.5)) disagreements += 1;
+        for ([_]bool{ false, true }) |planned| {
+            plan_mod.test_override = planned;
+            if (Model.load(a, null, model_dir, backend)) |loaded| {
+                var model = loaded;
+                defer model.deinit();
+                // Planned: the first run records the plans, the second the
+                // device allocations, and the third replays both in frames.
+                for (0..if (planned) 3 else 1) |_| {
+                    var actual = try model.diarizePcm(a, pcm.items, .offline, null);
+                    defer actual.deinit(a);
+                    try std.testing.expectEqual(expected.probabilities.len, actual.probabilities.len);
+                    var worst: f32 = 0;
+                    var disagreements: usize = 0;
+                    for (expected.probabilities, actual.probabilities) |e, x| {
+                        worst = @max(worst, @abs(e - x));
+                        if ((e > 0.5) != (x > 0.5)) disagreements += 1;
+                    }
+                    std.debug.print("{s} {s}: max |prob diff| {d}, thresholded disagreements {d}/{d}\n", .{ @tagName(backend), if (planned) "plan" else "eager", worst, disagreements, expected.probabilities.len });
+                    try std.testing.expect(disagreements * 1000 <= expected.probabilities.len);
+                }
+                if (planned) {
+                    const plan = model.session.plan orelse return error.TestUnexpectedResult;
+                    try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
+                    try std.testing.expect(plan.stats.forwards > 0);
+                    std.debug.print("{s} plan: {d} segments, {d} as one submission, {d} declined\n", .{ @tagName(backend), plan.stats.segments, plan.stats.frames, plan.stats.declined_frames });
+                }
+                checked += 1;
+            } else |err| {
+                // Backends this build leaves out are skipped.
+                if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) {
+                    std.debug.print("{s} {s}: load failed: {s}\n", .{ @tagName(backend), if (planned) "plan" else "eager", @errorName(err) });
+                    return err;
+                }
             }
-            std.debug.print("{s}: max |prob diff| {d}, thresholded disagreements {d}/{d}\n", .{ @tagName(backend), worst, disagreements, expected.probabilities.len });
-            try std.testing.expect(disagreements * 1000 <= expected.probabilities.len);
-            checked += 1;
-        } else |err| {
-            // Backends this build leaves out are skipped.
-            if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
         }
     }
     if (checked == 0) return error.SkipZigTest;
+}
+
+test "diarization plan speed on accelerated backends" {
+    // Opt-in timing: ANTFLY_PLAN_BENCH=1 with the model directory set.
+    if (platform.env.getenv("ANTFLY_PLAN_BENCH") == null) return error.SkipZigTest;
+    const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    defer plan_mod.test_override = null;
+    const frames: usize = 800;
+    var checked: usize = 0;
+    inline for (.{ Backend.metal, Backend.cuda }) |backend| {
+        for ([_]bool{ false, true }) |planned| {
+            plan_mod.test_override = planned;
+            if (Model.load(a, null, model_dir, backend)) |loaded| {
+                var model = loaded;
+                defer model.deinit();
+                const features = try a.alloc(f32, frames * model.config.num_mel_bins);
+                defer a.free(features);
+                for (features, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i % 977)) * 0.37) * 2 - 3;
+                const rows = arch.embedFrames(model.config, frames);
+                var best_ns: u64 = std.math.maxInt(u64);
+                for (0..12) |iteration| {
+                    const start = platform.time.monotonicNs();
+                    const embeds = try model.embed(a, features, frames);
+                    defer a.free(embeds);
+                    const logits = try model.stepLogits(a, embeds, rows);
+                    a.free(logits);
+                    // The first runs warm caches and record the plan.
+                    if (iteration >= 4) best_ns = @min(best_ns, platform.time.monotonicNs() -| start);
+                }
+                const stats = if (model.session.plan) |plan| plan.stats else plan_mod.Stats{};
+                std.debug.print("{s} {s}: embed+step over {d} frames best {d:.2} ms ({d} segments, {d} as one submission, {d} declined)\n", .{ @tagName(backend), if (planned) "plan" else "eager", frames, @as(f64, @floatFromInt(best_ns)) / 1e6, stats.segments, stats.frames, stats.declined_frames });
+                checked += 1;
+            } else |err| {
+                if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
+            }
+        }
+    }
+    if (checked == 0) return error.SkipZigTest;
+}
+
+test "streamed segments follow each speaker's bit across regions" {
+    const a = std.testing.allocator;
+    var streamed: Streamed = .{};
+    defer streamed.deinit(a);
+    const ms = std.time.ns_per_ms;
+    try streamed.regions.appendSlice(a, &.{
+        .{ .start_ns = 0, .end_ns = 500 * ms, .speakers = 0 },
+        .{ .start_ns = 500 * ms, .end_ns = 900 * ms, .speakers = 0b01 },
+        .{ .start_ns = 900 * ms, .end_ns = 1200 * ms, .speakers = 0b11 },
+        .{ .start_ns = 1200 * ms, .end_ns = 1500 * ms, .speakers = 0b10 },
+        .{ .start_ns = 1500 * ms, .end_ns = 1600 * ms, .speakers = 0 },
+        .{ .start_ns = 1600 * ms, .end_ns = 2000 * ms, .speakers = 0b01 },
+    });
+    const segments = try streamed.segmentsAlloc(a);
+    defer a.free(segments);
+    try std.testing.expectEqualSlices(diarization.Segment, &.{
+        .{ .start_ms = 500, .end_ms = 1200, .speaker = 0 },
+        .{ .start_ms = 900, .end_ms = 1500, .speaker = 1 },
+        .{ .start_ms = 1600, .end_ms = 2000, .speaker = 0 },
+    }, segments);
+}
+
+/// 16 kHz samples one streamed analysis step covers.
+const stream_step_samples = Model.stream_step_frames * 160;
+
+test "streamed diarization of encoded audio matches the whole-recording pass" {
+    const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    defer plan_mod.test_override = null;
+    plan_mod.test_override = false;
+    var model = try Model.load(a, null, model_dir, .native);
+    defer model.deinit();
+    const compressed = @embedFile("testdata/video/codecs/aac-lc-speech-en.m4a");
+    // Two voices back to back, repeated past three analysis steps: a
+    // 44.1 kHz WAV read by range and resampled per step. The AAC original
+    // goes through the streaming decoder.
+    var voices: std.ArrayListUnmanaged(f32) = .empty;
+    defer voices.deinit(a);
+    while (voices.items.len <= 3 * stream_step_samples * 44100 / 16000) {
+        inline for (.{ "aac-lc-speech-en.m4a.reference.wav", "aac-lc-music.m4a.reference.wav" }) |name| {
+            var decoded = try audio.decode(a, @embedFile("testdata/video/codecs/" ++ name), .{});
+            defer decoded.deinit();
+            const samples = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, 44100);
+            defer a.free(samples);
+            try voices.appendSlice(a, samples);
+        }
+    }
+    const resampled = voices.items;
+    const wav = try audio.wav.encodeMono(a, resampled, .{ .audio_format = 3, .sample_rate = 44100, .bits_per_sample = 32 });
+    defer a.free(wav);
+    for ([_][]const u8{ wav, compressed }) |bytes| {
+        var whole_audio = try audio.decode(a, bytes, .{});
+        defer whole_audio.deinit();
+        const pcm = try audio.copyOrResample(a, whole_audio.samples, whole_audio.sample_rate, model.config.sampling_rate);
+        defer a.free(pcm);
+        var whole = try model.diarizePcm(a, pcm, .offline, null);
+        defer whole.deinit(a);
+        const expected = try diarization.segmentsAlloc(a, whole, model.config.frameMs(), model.config.postProcessing(.offline));
+        defer a.free(expected);
+        var streamed = try model.diarizeEncoded(a, bytes, .offline, true);
+        defer streamed.deinit(a);
+        const actual = try streamed.segmentsAlloc(a);
+        defer a.free(actual);
+        try std.testing.expectEqual(@as(u64, pcm.len), streamed.samples);
+        try std.testing.expectEqual(whole.probabilities.len, streamed.probabilities.items.len);
+        var worst: f32 = 0;
+        for (whole.probabilities, streamed.probabilities.items) |x, y| worst = @max(worst, @abs(x - y));
+        std.debug.print("streamed diarization: {d:.1} s, {d} segments ({d} whole), max |prob diff| {d}\n", .{ @as(f64, @floatFromInt(pcm.len)) / 16000.0, actual.len, expected.len, worst });
+        try std.testing.expectEqualSlices(diarization.Segment, expected, actual);
+    }
 }
 
 test "nemotron3 diarization loads NVIDIA's GGUF export" {

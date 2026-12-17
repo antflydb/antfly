@@ -55,6 +55,32 @@ const device_mesh = @import("device_mesh.zig");
 const multi_executor = @import("multi_executor.zig");
 const io_compat = @import("../io/compat.zig");
 
+/// Backend-authored forward shared by top-level recordings and embedded
+/// regions. Operands are x, gate, up, down or x, packed gate/up, down.
+pub const GatedMlp = struct {
+    rows: u32,
+    hidden: u32,
+    intermediate: u32,
+    layout: enum { swiglu, packed_geglu } = .swiglu,
+
+    pub fn forward(self: GatedMlp, cb: *const ComputeBackend, args: []const CT) !CT {
+        const split = self.layout == .packed_geglu;
+        if (args.len != @as(usize, if (split) 3 else 4)) return error.InvalidProgramBinding;
+        const width = self.intermediate;
+        const projected = try cb.linearNoBias(args[0], args[1], self.rows, self.hidden, if (split) try std.math.mul(u32, 2, width) else width);
+        defer cb.free(projected);
+        const gate = if (split) try cb.sliceLastDim(projected, 0, width) else projected;
+        defer if (split) cb.free(gate);
+        const up = if (split) try cb.sliceLastDim(projected, width, 2 * width) else try cb.linearNoBias(args[0], args[2], self.rows, self.hidden, width);
+        defer cb.free(up);
+        const activated = if (split) (try cb.geluExact(gate)) orelse return error.UnsupportedOperation else try cb.silu(gate);
+        defer cb.free(activated);
+        const product = try cb.multiply(activated, up);
+        defer cb.free(product);
+        return cb.linearNoBias(product, args[args.len - 1], self.rows, width, self.hidden);
+    }
+};
+
 pub const TrainStepResult = struct {
     loss: f32,
     gradients: std.StringHashMapUnmanaged([]f32), // param_name -> gradient f32 data
@@ -467,6 +493,22 @@ pub const CompiledTrainSession = struct {
     cached_cuda_constants: std.AutoHashMapUnmanaged(NodeId, CT) = .empty,
     cached_cuda_constants_backend: ?*const ComputeBackend = null,
 
+    /// Compile a ComputeBackend forward once per model/shape. The caller
+    /// predeclares the runtime inputs on a fresh tracer and retains their
+    /// original node IDs for execute(). The session owns the differentiated
+    /// graph, so the tracer and recording can be released after this call.
+    pub fn initRecorded(
+        allocator: std.mem.Allocator,
+        tracer: *@import("tracing_compute.zig").TracingCompute,
+        key: u64,
+        guides: ?*@import("../plan/compute.zig").Guides,
+        model: anytype,
+        options: TrainStepOptions,
+    ) !CompiledTrainSession {
+        const id = try tracer.captureTraining(key, guides, model, .forwardLoss);
+        return init(allocator, tracer.getGraph(), id, options);
+    }
+
     pub fn init(
         allocator: std.mem.Allocator,
         graph: *const Graph,
@@ -514,6 +556,9 @@ pub const CompiledTrainSession = struct {
             profile.peak_resident_bytes = @max(profile.peak_resident_bytes, currentResidentBytes());
             compiledDiag("checkpoint done checkpoint_ms={d:.3} rss={}", .{ nsToMs(profile.checkpoint_ns), profile.peak_resident_bytes });
         }
+
+        if (options.checkpoint_config == null)
+            try ml.graph.passes.cse.shareAdjoints(allocator, &grad_result.graph, grad_result.forward_node_count);
 
         const lowered_loss = grad_result.id_map[loss_node];
         compiledDiag("mark outputs begin lowered_loss={} existing_outputs={} rss={}", .{ lowered_loss, grad_result.graph.outputs.items.len, currentResidentBytes() });
@@ -835,6 +880,9 @@ pub const CompiledTrainSession = struct {
             &mesh,
             .{
                 .runtime_inputs = runtime_inputs,
+                // Share inference's primitive command frames on the opt-in
+                // Metal executor, including partitions with no fused region.
+                .planned_device_execution = true,
                 .skip_metal_fused_patterns = trainingGraphExecutorSkipMetalFusedPatterns(),
                 .collect_partition_stats = false,
                 .preserve_runtime_input_residency = true,
@@ -1073,6 +1121,7 @@ pub const CompiledTrainSession = struct {
                 .runtime_inputs = runtime_inputs,
                 .cached_analysis = self.analysis,
                 .cached_buffer_plan = &cached.buffer_plan,
+                .planned_device_execution = true,
                 .skip_metal_fused_patterns = trainingGraphExecutorSkipMetalFusedPatterns(),
                 .collect_partition_stats = true,
                 .preserve_runtime_input_residency = true,
@@ -2873,4 +2922,47 @@ test "trainStep emits checkpoint summary when enabled" {
 
     try std.testing.expect(result.checkpoint_summary != null);
     try std.testing.expect(result.checkpoint_summary.?.recomputable_activations > 0);
+}
+
+test "plan compute graph runs a recorded training session twice with new bindings" {
+    const tracing = @import("tracing_compute.zig");
+    const Model = struct {
+        pub fn forwardLoss(_: @This(), cb: *const ComputeBackend) !CT {
+            const x = try tracing.TracingCompute.namedRuntimeInput(cb, "x", Shape.init(.f32, &.{2}));
+            defer cb.free(x);
+            const w = try tracing.TracingCompute.namedRuntimeInput(cb, "w", Shape.init(.f32, &.{2}));
+            defer cb.free(w);
+            const y = try cb.multiply(x, w);
+            defer cb.free(y);
+            return cb.primReduceSum(y, &.{0}, &.{2});
+        }
+    };
+    const a = std.testing.allocator;
+    var session = blk: {
+        var tracer = tracing.TracingCompute.init(a);
+        defer tracer.deinit();
+        for ([_][]const u8{ "x", "w" }, 0..) |name, i| {
+            try std.testing.expectEqual(i, try tracer.bindRuntimeInputShape(name, Shape.init(.f32, &.{2})));
+        }
+        break :blk try CompiledTrainSession.initRecorded(a, &tracer, 7, null, Model{}, .{ .trainable_params = &.{"w"} });
+    };
+    defer session.deinit();
+    var ws = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &ws, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const w = try cb.fromFloat32Shape(&.{ 3, 4 }, &.{2});
+    defer cb.free(w);
+    for ([_]f32{ 2, 5 }) |v| {
+        const x = try cb.fromFloat32Shape(&.{ 1, v }, &.{2});
+        defer cb.free(x);
+        var rt = std.AutoHashMapUnmanaged(NodeId, CT){};
+        defer rt.deinit(a);
+        try rt.put(a, 0, x);
+        try rt.put(a, 1, w);
+        var result = try session.execute(&cb, rt);
+        defer result.deinit();
+        try std.testing.expectEqual(3 + 4 * v, result.loss);
+        try std.testing.expectEqualSlices(f32, &.{ 1, v }, result.gradients.get("w").?);
+    }
 }

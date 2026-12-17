@@ -78,6 +78,20 @@ test "CUDA Inkling 2 replays a captured expert backward pass" {
     try x.copyFromHost(&ctx, input);
     try dy.copyFromHost(&ctx, upstream);
     try expert.run(&blas, &layer, x, dy, dx);
+    if (env.getenvBool("ANTFLY_INKLING2_EXPERT_ADJOINT_BENCHMARK")) {
+        const events = try ctx.createProfileEventPair();
+        defer ctx.destroyProfileEventPair(events);
+        var samples: [15]u64 = undefined;
+        for (&samples) |*us| {
+            try ctx.recordProfileStart(events);
+            try expert.run(&blas, &layer, x, dy, dx);
+            try ctx.recordProfileEnd(events);
+            try ctx.synchronize();
+            us.* = try ctx.readProfileEventPairUs(events);
+        }
+        std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+        std.debug.print("expert backward rows={d} median_us={d} scratch_bytes={d}\n", .{ rows, samples[samples.len / 2], expert.storage.len });
+    }
 
     const stages = expert.backwardTrace();
     inline for (0..stages.len + 1) |i| {

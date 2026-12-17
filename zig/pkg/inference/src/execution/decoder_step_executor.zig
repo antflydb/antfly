@@ -141,7 +141,7 @@ fn forwardAllUnobserved(
 fn observeNativeStateOwnership(context: *const execution.Context, decode: *const gpt_arch.DecodeContext) void {
     if (!@import("allocation_registry.zig").enabled()) return;
     if (context.cb.kind() != .native) return;
-    if (decode.qwen35_linear_cache) |cache| cache.registerOwnershipObservation();
+    if (decode.recurrent_state_cache) |cache| cache.registerOwnershipObservation();
     if (decode.qwen35_linear_batch) |caches| for (caches) |maybe| if (maybe) |cache| cache.registerOwnershipObservation();
 }
 
@@ -184,6 +184,9 @@ pub const Executor = struct {
     lighton_cuda_execution_id: u64 = 0,
     packed_prefill_items: u8 = 1,
     packed_shared_frame: bool = false,
+    /// Decode-only steps of sequences a planned step serves run as one
+    /// planned forward (`planned_batch.zig`).
+    planned_batch: ?*@import("planned_batch.zig").PlannedBatch = null,
     prepared_qwen_prefill_chunk_rows: u16 = 0,
     lighton_graph_attempts: u64 = 0,
     lighton_graph_declines: observation.CudaDecoderDeclines.Counts = @splat(0),
@@ -526,7 +529,7 @@ pub const Executor = struct {
                 item.kv_sequence_len = next.kv_sequence_len;
                 item.kv_position_offset = next.kv_position_offset;
             }
-            const metadata_bytes = 64 * (@sizeOf(gpt_arch.DecodeContext.KvBatchView) + @sizeOf(?*gpt_arch.Qwen35LinearCache) + 3 * @sizeOf(u32)) + 128;
+            const metadata_bytes = 64 * (@sizeOf(gpt_arch.DecodeContext.KvBatchView) + @sizeOf(?*gpt_arch.RecurrentStateCache) + 3 * @sizeOf(u32)) + 128;
             var metadata: [metadata_bytes]u8 align(@alignOf(gpt_arch.DecodeContext.KvBatchView)) = undefined;
             var fba = std.heap.FixedBufferAllocator.init(&metadata);
             var owned = try decode_batch.buildMixed(fba.allocator(), items);
@@ -608,7 +611,7 @@ pub const Executor = struct {
             const state = item.state;
             if (state.kv_lock != kv_lock or state.kv_manager != manager or state.kv_storage != storage or state.sequence_id == null or
                 state.force_full_recompute or state.kv_compacted or state.allow_swa_ring or state.selection_capture_enabled or
-                state.qwen35_linear_cache == null or item.kv_position_offset != 0 or item.kv_sequence_len == 0 or
+                state.recurrent_state_cache == null or item.kv_position_offset != 0 or item.kv_sequence_len == 0 or
                 item.total_sequence_len != state.total_tokens or item.kv_sequence_len != item.total_sequence_len or
                 item.total_sequence_len >= cfg.max_position_embeddings) return null;
             for (items[0..i]) |prior| if (prior.state.sequence_id == state.sequence_id) return null;
@@ -776,7 +779,7 @@ pub const Executor = struct {
         errdefer for (items) |item| {
             // A partial queued forward is never replayable or reusable. Keep
             // failed recurrent allocations out of the healthy state pool.
-            if (item.state.qwen35_linear_cache) |cache| for (cache.layers) |*layer| {
+            if (item.state.recurrent_state_cache) |cache| for (cache.layers) |*layer| {
                 layer.cuda_device.failed = true;
             };
         };
@@ -1056,7 +1059,7 @@ pub const Executor = struct {
                     mixed.state.kv_manager != manager or mixed.state.kv_storage != storage or mixed.state.sequence_id == null or
                     mixed.state.force_full_recompute or mixed.state.kv_compacted or mixed.state.allow_swa_ring or
                     mixed.kv_position_offset != 0 or mixed.kv_sequence_len != mixed.total_sequence_len or
-                    mixed.state.qwen35_linear_cache == null) return decline(decline_code, .unsupported_lane_state);
+                    mixed.state.recurrent_state_cache == null) return decline(decline_code, .unsupported_lane_state);
                 const remaining = work.remaining_tokens;
                 minimum_remaining_tokens = @min(minimum_remaining_tokens, remaining);
                 future[i] = try graph.lastKvToken(item.total_sequence_len, remaining);
@@ -1069,7 +1072,7 @@ pub const Executor = struct {
             if (scalar) {
                 const config = self.context.gpt_config;
                 const row = items[0];
-                if (row.state.selection_capture_enabled or config.sliding_window != 0 or !config.qwen35_device_only_state)
+                if (row.state.selection_capture_enabled or config.sliding_window != 0 or !config.recurrent_device_only_state)
                     return decline(decline_code, .unsupported_lane_state);
                 const partition = C.lightOnScalarGraphPartition(self.context.cb, config.num_attention_heads, config.effectiveKVHeads(), config.headDim(), row.kv_sequence_len) orelse return decline(decline_code, .unsupported_geometry);
                 const last = graph.scalarLastToken(row.kv_sequence_len, minimum_remaining_tokens, page_size, partition) orelse return decline(decline_code, .context_or_page_capacity);
@@ -1144,7 +1147,7 @@ pub const Executor = struct {
             try key.add(vendor_workspace.ptr);
             try key.add(vendor_workspace.len);
             var attention_count: usize = 0;
-            const first_cache = &items[0].state.qwen35_linear_cache.?;
+            const first_cache = &items[0].state.recurrent_state_cache.?;
             const recurrent_page_key_start = key.len;
             for (first_cache.layers, 0..) |*layer, layer_index| {
                 if (!self.context.gpt_config.layerUsesQwen35LinearAttention(layer_index)) {
@@ -1156,7 +1159,7 @@ pub const Executor = struct {
                     continue;
                 }
                 for (items, 0..) |item, row| {
-                    const cache = &item.state.qwen35_linear_cache.?;
+                    const cache = &item.state.recurrent_state_cache.?;
                     if (cache.layers.len != first_cache.layers.len) return decline(decline_code, .incompatible_layer_state);
                     const cache_layer = &cache.layers[layer_index];
                     const state = &cache_layer.cuda_device;
@@ -1363,7 +1366,7 @@ pub const Executor = struct {
         try funding_phase.close(.{ .boundary = self.context.cleanupEpoch() });
         var state_may_have_advanced = false;
         errdefer {
-            if (state_may_have_advanced) for (items) |item| if (item.state.qwen35_linear_cache) |cache| for (cache.layers) |*layer| {
+            if (state_may_have_advanced) for (items) |item| if (item.state.recurrent_state_cache) |cache| for (cache.layers) |*layer| {
                 layer.cuda_device.failed = true;
             };
             graph.compute.bounded_decode_graph.disabled_epoch = graph.compute.bounded_decode_graph.epoch_id;
@@ -1841,7 +1844,7 @@ pub const Executor = struct {
                 .value_row_bytes = std.math.mul(usize, pool.valueValuesPerToken(), 2) catch 0,
             }).supported();
         }
-        const recurrent = self.packedQwenStepSelected(claimed) and C.raggedRecurrentItemsSupported(self.context.cb, claimed.len) and config.qwen35_device_only_state and
+        const recurrent = self.packedQwenStepSelected(claimed) and C.raggedRecurrentItemsSupported(self.context.cb, claimed.len) and config.recurrent_device_only_state and
             @import("../ops/cuda/gated_delta.zig").packetGeometrySupported(config.qwen35_linear_num_key_heads, config.qwen35_linear_num_value_heads, config.qwen35_linear_key_head_dim, config.qwen35_linear_value_head_dim, config.qwen35_linear_conv_kernel_dim);
         const F = @import("../ops/cuda/prefill_phase.zig");
         var phase: F.Phase = undefined;
@@ -1987,9 +1990,13 @@ pub const Executor = struct {
             if (self.verify_greedy_pair and cuda_lighton and max_query_seq_len == 1)
                 if (try self.tryVerifiedGreedyPair(claimed, items, input_ids)) |result| return result;
         }
-        const metadata_bytes = 64 * (@sizeOf(gpt_arch.DecodeContext.KvBatchView) + @sizeOf(?*gpt_arch.Qwen35LinearCache) + 3 * @sizeOf(u32)) + 128;
+        const metadata_bytes = 64 * (@sizeOf(gpt_arch.DecodeContext.KvBatchView) + @sizeOf(?*gpt_arch.RecurrentStateCache) + 3 * @sizeOf(u32)) + 128;
         var metadata: [metadata_bytes]u8 align(@alignOf(gpt_arch.DecodeContext.KvBatchView)) = undefined;
         var metadata_allocator = std.heap.FixedBufferAllocator.init(&metadata);
+        if (self.planned_batch) |batch| if (max_query_seq_len == 1 and !has_prefill and @import("planned_batch.zig").PlannedBatch.serves(self.context.gpt_config, items)) {
+            const logits = try batch.forward(self.context.allocator, self.context.gpt_config, items, input_ids);
+            return .{ .logits = logits, .max_query_seq_len = 1 };
+        };
         var owned_ctx = try decode_batch.buildMixed(if (prepared_decode) metadata_allocator.allocator() else self.context.allocator, items);
         try self.context.bindDecoderCleanup(&owned_ctx.context);
         defer owned_ctx.deinit();

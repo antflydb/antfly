@@ -98,6 +98,10 @@ pub const max_suppress_token_ids = 64;
 pub const max_vision_deepstack_layers = 64;
 
 pub const Config = struct {
+    /// Set by the loader when every routed expert of this model is resident
+    /// in device memory. Kernel properties that pay only with resident
+    /// experts, and the prepared decoder, follow it.
+    resident_experts: bool = false,
     family: ModelFamily = .gpt2,
     hidden_size: u32 = 768,
     num_hidden_layers: u32 = 12,
@@ -222,7 +226,7 @@ pub const Config = struct {
     qwen35_has_linear_attention: bool = false,
     /// Runtime-only resident Metal policy. Host fallback is unavailable when
     /// the page deliberately owns only device recurrent/convolution state.
-    qwen35_device_only_state: bool = false,
+    recurrent_device_only_state: bool = false,
     // Internal Metal-only vision admission contract; never loaded from model JSON.
     qwen35_metal_resident_vision: bool = false,
     qwen35_full_attention_interval: u32 = 0,
@@ -434,6 +438,12 @@ pub const Config = struct {
 
     pub fn isQwen35(self: Config) bool {
         return self.family == .qwen3_5;
+    }
+
+    /// Whether a layer keeps recurrent state (a Gated DeltaNet layer) in
+    /// place of KV rows. Each family with such layers answers here.
+    pub fn layerHasRecurrentState(self: Config, layer_index: usize) bool {
+        return self.layerUsesQwen35LinearAttention(layer_index);
     }
 
     pub fn layerUsesQwen35LinearAttention(self: Config, layer_index: usize) bool {

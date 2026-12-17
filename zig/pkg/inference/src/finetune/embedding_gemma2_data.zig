@@ -16,7 +16,7 @@
 //! Bounded, indexed retrieval data. Records are independently authenticated;
 //! neither preparation nor training reads a complete dataset into memory.
 const std = @import("std");
-const fs_support = @import("embedding_gemma2_fs.zig");
+const fs_support = @import("checkpoint_publication.zig");
 const job = @import("embedding_gemma2_job.zig");
 const unicode = @import("gliner2_unicode_tables.zig");
 const casefold = @import("embedding_gemma2_casefold_data.zig");

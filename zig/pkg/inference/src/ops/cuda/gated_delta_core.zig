@@ -42,6 +42,10 @@ const lightOnDevice = cuda_compute.lightOnDevice;
 const lightOnOwnedDecodeCapture = cuda_compute.lightOnOwnedDecodeCapture;
 const releaseDeviceBuffer = cuda_compute.releaseDeviceBuffer;
 const tensorFromCt = cuda_compute.tensorFromCt;
+const allocRetainedDeviceBuffer = cuda_compute.allocRetainedDeviceBuffer;
+const copyFromDeviceTracked = cuda_compute.copyFromDeviceTracked;
+const createTensor = cuda_compute.createTensor;
+const freeTensor = cuda_compute.freeTensor;
 const VerifiedPair = CudaCompute.VerifiedPair;
 const recurrentLayerOutput = CudaCompute.recurrentLayerOutput;
 const stageBufferOverlap = CudaCompute.stageBufferOverlap;
@@ -50,7 +54,7 @@ const validateTemporaryRecurrentBackend = CudaCompute.validateTemporaryRecurrent
 
 pub fn gatedDeltaLinearCoreBatch(cb: *const ops.ComputeBackend, states: []const *@import("gated_delta.zig").State, request: anytype) !?CT {
     if (comptime !cuda_enabled) return null;
-    if (cb.kind() != .cuda) return null;
+    if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (!self.lighton.recurrent_batch_enabled or self.capability_profile != .lightonocr3 or states.len == 0 or states.len > 64) return null;
     if (((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and !lightOnOwnedDecodeCapture(self))) return error.CudaGraphCaptureUnsafeTempAlloc;
@@ -347,7 +351,7 @@ pub fn gatedDeltaLinearCoreRaggedBatch(cb: *const ops.ComputeBackend, states: []
 
 pub fn gatedDeltaLinearCorePrefillBatch(cb: *const ops.ComputeBackend, states: []const *@import("gated_delta.zig").State, request: anytype) !?CT {
     if (comptime !cuda_enabled) return null;
-    if (cb.kind() != .cuda) return null;
+    if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const wide = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_CUDA_WIDE_MICROBATCHES");
     const item_limit: usize = if (wide) 16 else 8;
@@ -476,7 +480,7 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gate
     if (state.ctx) |ctx| {
         if (ctx != &self.ctx or state.key_heads != kh or state.value_heads != vh) return error.InvalidTensorShape;
     }
-    const glide_chunk = self.glide.cuda and !self.strict_f32_weights and !state.initialized and n >= 256 and kh == 16 and vh == 16 and
+    const glide_chunk = self.glide.cuda and !self.strict_f32_weights and !state.initialized and n >= 256 and kh == 16 and (vh == 16 or vh == 48) and
         !platform.env.getenvBool("ANTFLY_GLIDE_CUDA_DISABLE_CHUNK_CORE");
     const consume_mixed = if (@hasField(@TypeOf(request), "glide_consume_mixed")) request.glide_consume_mixed else false;
     if (glide_chunk and consume_mixed) {
@@ -539,7 +543,7 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gate
         defer if (!reuse_mixed) releaseDeviceBuffer(self, &arena);
         var regions: [5]buffer_mod.DeviceBuffer = undefined;
         for (&regions, chunk_layout.offsets, chunk_layout.sizes) |*region, offset, size| region.* = try arena.borrowRange(offset, size);
-        try self.lighton.recurrent.prepareGlide(&self.ctx, pointers, n, vh);
+        try self.lighton.recurrent.prepareGlide(&self.ctx, pointers, n, kh, vh);
         try self.glide.delta.run(&self.ctx, .{
             .conv = pointers[4],
             .gates = pointers[13],
@@ -574,6 +578,118 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gate
     state.initialized = true;
     state.failed = false;
     return output;
+}
+
+/// An f32 device copy of an immutable side weight, kept for the context's
+/// life: the step reads them every token. F32 weights are read in place.
+fn gatedDeltaStepWeight(self: *CudaCompute, weight: CT, count: usize) !?buffer_mod.DeviceBuffer {
+    const tensor = tensorFromCt(weight);
+    if (tensor.quant_type != null or tensor.elem_count != count) return error.InvalidTensorShape;
+    if (tensor.dtype == .f32) return tensor.buffer;
+    if (tensor.dtype != .bf16 and tensor.dtype != .f16) return error.UnsupportedTensorType;
+    if (self.gated_delta_step_weights.get(tensor.buffer.ptr)) |cached| return cached;
+    var owned = allocRetainedDeviceBuffer(self, count * 4) catch |err| switch (err) {
+        error.CudaGraphCaptureUnsafeTempAlloc => return null,
+        else => return err,
+    };
+    errdefer releaseDeviceBuffer(self, &owned);
+    try self.scalar_clamp_kernel.widen16Bit(&self.ctx, tensor.buffer.ptr, owned.ptr, count, tensor.dtype == .bf16);
+    try self.gated_delta_step_weights.put(self.allocator, tensor.buffer.ptr, owned);
+    return owned;
+}
+
+/// `ComputeBackend.gatedDeltaStep` over caller-owned state tensors. The
+/// recurrence reads one conv history and writes the next, as in eager
+/// decode; it advances the recurrent matrix in place, so a distinct
+/// `recurrent_out` starts as a copy of `recurrent_in`.
+pub fn gatedDeltaStepOp(ctx: *anyopaque, request: *const ops.GatedDeltaStepRequest) anyerror!?CT {
+    if (comptime !cuda_enabled) return null;
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    // The generated step (lib/tile gated_delta_step) serves every head map
+    // and gate; the qualified LightOnOCR module, grouped heads with SiLU.
+    const tile = request.head_map != .grouped or request.gate != .silu or
+        platform.env.getenvBool("ANTFLY_CUDA_GATED_DELTA_TILE");
+    if (request.key_head_dim != 128 or request.value_head_dim != 128 or request.kernel != 4) return null;
+    const n = request.rows;
+    const kh = request.key_heads;
+    const vh = request.value_heads;
+    if (n == 0 or kh == 0 or vh == 0 or vh % kh != 0 or n > 65535 or kh > 256 or vh > 256 or !std.math.isFinite(request.eps) or request.eps <= 0) return error.InvalidTensorShape;
+    const channels = (2 * kh + vh) * 128;
+    const width = vh * 128;
+    const inputs = [_]CT{ request.mixed, request.z, request.beta, request.a };
+    const counts = [_]usize{ n * channels, n * width, n * vh, n * vh };
+    for (inputs, counts) |input, count| {
+        const tensor = tensorFromCt(input);
+        try ensureF32(tensor);
+        if (tensor.elem_count != count or tensor.buffer.len < count * 4) return error.InvalidTensorShape;
+    }
+    const conv_in = tensorFromCt(request.conv_in);
+    const conv_out = tensorFromCt(request.conv_out);
+    const recurrent_in = tensorFromCt(request.recurrent_in);
+    const recurrent_state = tensorFromCt(request.recurrent_out);
+    for ([_]*const cuda_compute.CudaTensor{ conv_in, conv_out, recurrent_in, recurrent_state }) |tensor| try ensureF32(tensor);
+    if (conv_in.elem_count != channels * 4 or conv_out.elem_count != channels * 4 or
+        recurrent_in.elem_count != vh * 128 * 128 or recurrent_state.elem_count != vh * 128 * 128) return error.InvalidTensorShape;
+    if (conv_in.buffer.ptr == conv_out.buffer.ptr) return error.InvalidTensorShape;
+    var weights: [4]buffer_mod.DeviceBuffer = undefined;
+    for ([_]CT{ request.conv_weight, request.a_log, request.dt_bias, request.norm_weight }, [_]usize{ channels * 4, vh, vh, 128 }, &weights) |weight, count, *out| {
+        out.* = (try gatedDeltaStepWeight(self, weight, count)) orelse return null;
+    }
+    if (tile) {
+        const shape = [_]i32{ @intCast(n), @intCast(width) };
+        const output = (try allocUninitF32ShapeOp(self, &shape)).?;
+        errdefer freeTensor(self, output);
+        try self.kernels.launchGatedDeltaStep(&self.ctx, .{
+            tensorFromCt(request.mixed).buffer.ptr, tensorFromCt(request.z).buffer.ptr,
+            tensorFromCt(request.beta).buffer.ptr,  tensorFromCt(request.a).buffer.ptr,
+            weights[0].ptr,                         weights[1].ptr,
+            weights[2].ptr,                         weights[3].ptr,
+            conv_in.buffer.ptr,                     conv_out.buffer.ptr,
+            recurrent_in.buffer.ptr,                recurrent_state.buffer.ptr,
+            tensorFromCt(output).buffer.ptr,
+        }, @intCast(n), @intCast(kh), @intCast(vh), request.head_map == .tiled, request.gate == .sigmoid, request.eps);
+        return output;
+    }
+    try self.lighton.recurrent.init(&self.ctx);
+    const layout = try @import("gated_delta.zig").PacketScratch.init(n, channels, 0);
+    var scratch = try allocDecoderOperationScratch(self, n, layout.bytes);
+    defer releaseDeviceBuffer(self, &scratch);
+    if (recurrent_in.buffer.ptr != recurrent_state.buffer.ptr)
+        try copyFromDeviceTracked(self, recurrent_state.buffer, recurrent_in.buffer, vh * 128 * 128 * 4);
+    const shape = [_]i32{ @intCast(n), @intCast(width) };
+    const output = (try allocUninitF32ShapeOp(self, &shape)).?;
+    errdefer freeTensor(self, output);
+    const pointers = [14]driver_mod.CUdeviceptr{
+        tensorFromCt(request.mixed).buffer.ptr, weights[0].ptr,
+        conv_in.buffer.ptr,                     conv_out.buffer.ptr,
+        scratch.ptr,                            tensorFromCt(request.beta).buffer.ptr,
+        tensorFromCt(request.a).buffer.ptr,     weights[1].ptr,
+        weights[2].ptr,                         recurrent_state.buffer.ptr,
+        tensorFromCt(output).buffer.ptr,        tensorFromCt(request.z).buffer.ptr,
+        weights[3].ptr,                         tensorFromCt(output).buffer.ptr,
+    };
+    try self.lighton.recurrent.run(&self.ctx, pointers, n, kh, vh, true, request.eps, false, .serial);
+    return output;
+}
+
+/// Borrowed views of a prefilled page's current history and recurrent
+/// matrix, the state operands of `gatedDeltaStep`.
+pub fn stateViews(cb: *const ops.ComputeBackend, state: *@import("gated_delta.zig").State) !?[2]CT {
+    if (comptime !cuda_enabled) return null;
+    if (cb.kind() != .cuda or !state.initialized or state.failed or state.history[0].ptr == 0 or state.recurrent.ptr == 0) return null;
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    const channels = (2 * state.key_heads + state.value_heads) * 128;
+    var views: [2]CT = undefined;
+    for ([_]buffer_mod.DeviceBuffer{ state.history[0], state.recurrent }, [_][2]usize{ .{ channels, 4 }, .{ state.value_heads, 128 * 128 } }, &views, 0..) |buffer, dims, *view, made| {
+        errdefer for (views[0..made]) |done| freeTensor(self, done);
+        const shape = try self.allocator.alloc(i64, 2);
+        errdefer self.allocator.free(shape);
+        shape[0] = @intCast(dims[0]);
+        shape[1] = @intCast(dims[1]);
+        view.* = try createTensor(self, buffer, shape, dims[0] * dims[1]);
+        tensorFromCt(view.*).owns_buffer = false;
+    }
+    return views;
 }
 
 test "LightOnOCR3 CUDA prefills independent recurrent pages together without mixing state or widening limits" {
@@ -908,7 +1024,7 @@ test "CUDA persistent host-capable cache with actual raw recurrent producer keep
     try state.notePrefill(1);
     // Explicit host-capable persistent cache: a previously initialized CUDA
     // child may remain live even when this flag is false. Do not assume null.
-    try state.ensureQwen35LinearCache(.{ .family = .qwen3_5, .num_hidden_layers = 1, .qwen35_has_linear_attention = true, .qwen35_device_only_state = false, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 });
+    try state.ensureRecurrentStateCache(.{ .family = .qwen3_5, .num_hidden_layers = 1, .qwen35_has_linear_attention = true, .recurrent_device_only_state = false, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 });
     const mixed_values: [384]f32 = @splat(0);
     const width_values: [128]f32 = @splat(0);
     const convolution: [1536]f32 = @splat(0);
@@ -930,7 +1046,7 @@ test "CUDA persistent host-capable cache with actual raw recurrent producer keep
     defer cb.free(alog);
     const dt = try cb.fromFloat32(&scalar);
     defer cb.free(dt);
-    const recurrent = &state.qwen35_linear_cache.?.layers[0].cuda_device;
+    const recurrent = &state.recurrent_state_cache.?.layers[0].cuda_device;
     const result = (try CudaCompute.gatedDeltaLinearCore(&cb, recurrent, .{ .destination = @as(?CT, null), .device_state_admitted = false, .mixed = mixed, .z = z, .beta = beta, .a = ap, .conv_weight = conv, .a_log = alog, .dt_bias = dt, .norm_weight = norm_w, .seq_len = @as(usize, 1), .key_heads = @as(usize, 1), .value_heads = @as(usize, 1), .dim = @as(usize, 128), .value_dim = @as(usize, 128), .conv_kernel = @as(usize, 4), .eps = @as(f32, 1e-6) })) orelse return error.MissingActualRecurrentProducer;
     defer cb.free(result);
     try compute.ctx.synchronize();
@@ -1087,70 +1203,186 @@ test "GLiDE CUDA chunked linear core matches recurrence and resets row history" 
     compute.glide.cuda = true;
     compute.lighton.cached_recurrent_gates = true;
     const cb = compute.computeBackend();
-    const State = @import("gated_delta.zig").State;
-    var weights: [4]CT = undefined;
-    var loaded: usize = 0;
-    defer for (weights[0..loaded]) |w| cb.free(w);
-    for (&weights, [_]usize{ 6144 * 4, 16, 16, 128 }, 0..) |*w, count, index| {
-        const values = try a.alloc(f32, count);
-        defer a.free(values);
-        for (values, 0..) |*value, i| value.* = switch (index) {
-            0 => @sin(@as(f32, @floatFromInt(i)) * 0.13) * 0.25,
-            1 => -1,
-            2 => -2,
-            else => 1,
-        };
-        w.* = try cb.fromFloat32Shape(values, &.{@intCast(count)});
-        loaded += 1;
-    }
-    var chunk_state: State = .{};
-    defer chunk_state.deinit();
-    // Reuse the same state across unequal rows, including the chunk boundary.
-    for ([_]usize{ 256, 257, 513 }) |n| {
-        var inputs: [4]CT = undefined;
-        var filled: usize = 0;
-        defer for (inputs[0..filled]) |input| cb.free(input);
-        for (&inputs, [_]usize{ 6144, 2048, 16, 16 }, 0..) |*input, width, index| {
-            const values = try a.alloc(f32, n * width);
+    for ([_]usize{ 16, 48 }) |vh| {
+        const channels = (2 * 16 + vh) * 128;
+        const State = @import("gated_delta.zig").State;
+        var weights: [4]CT = undefined;
+        var loaded: usize = 0;
+        defer for (weights[0..loaded]) |w| cb.free(w);
+        for (&weights, [_]usize{ channels * 4, vh, vh, 128 }, 0..) |*w, count, index| {
+            const values = try a.alloc(f32, count);
             defer a.free(values);
-            for (values, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i + index * 17 + n)) * 0.031) * 0.3;
-            input.* = try cb.fromFloat32Shape(values, &.{ @intCast(n), @intCast(width) });
-            filled += 1;
+            for (values, 0..) |*value, i| value.* = switch (index) {
+                0 => @sin(@as(f32, @floatFromInt(i)) * 0.13) * 0.25,
+                1 => -1,
+                2 => -2,
+                else => 1,
+            };
+            w.* = try cb.fromFloat32Shape(values, &.{@intCast(count)});
+            loaded += 1;
         }
-        var consume_mixed: bool = false;
-        _ = &consume_mixed;
-        var request = .{ .mixed = inputs[0], .z = inputs[1], .beta = inputs[2], .a = inputs[3], .conv_weight = weights[0], .a_log = weights[1], .dt_bias = weights[2], .norm_weight = weights[3], .seq_len = n, .key_heads = @as(usize, 16), .value_heads = @as(usize, 16), .dim = @as(usize, 128), .value_dim = @as(usize, 128), .conv_kernel = @as(usize, 4), .eps = @as(f32, 1e-6), .destination = @as(?CT, null), .device_state_admitted = false, .glide_consume_mixed = consume_mixed };
-        var exact_state: State = .{};
-        defer exact_state.deinit();
-        compute.strict_f32_weights = true;
-        const exact = (try CudaCompute.gatedDeltaLinearCore(&cb, &exact_state, request)).?;
-        defer cb.free(exact);
-        compute.strict_f32_weights = false;
-        chunk_state.reset();
-        const output = (try CudaCompute.gatedDeltaLinearCore(&cb, &chunk_state, request)).?;
-        defer cb.free(output);
-        try std.testing.expect(compute.glide.delta.module != null);
-        const want = try cb.toFloat32(exact, a);
-        defer a.free(want);
-        const got = try cb.toFloat32(output, a);
-        defer a.free(got);
-        for (want, got) |expected, actual| {
-            try std.testing.expect(std.math.isFinite(actual));
-            try std.testing.expectApproxEqAbs(expected, actual, 2e-3);
+        var chunk_state: State = .{};
+        defer chunk_state.deinit();
+        // Reuse the same state across unequal rows, including the chunk boundary.
+        for ([_]usize{ 256, 257, 513 }) |n| {
+            var inputs: [4]CT = undefined;
+            var filled: usize = 0;
+            defer for (inputs[0..filled]) |input| cb.free(input);
+            for (&inputs, [_]usize{ channels, vh * 128, vh, vh }, 0..) |*input, width, index| {
+                const values = try a.alloc(f32, n * width);
+                defer a.free(values);
+                for (values, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i + index * 17 + n)) * 0.031) * 0.3;
+                input.* = try cb.fromFloat32Shape(values, &.{ @intCast(n), @intCast(width) });
+                filled += 1;
+            }
+            var consume_mixed: bool = false;
+            _ = &consume_mixed;
+            var request = .{ .mixed = inputs[0], .z = inputs[1], .beta = inputs[2], .a = inputs[3], .conv_weight = weights[0], .a_log = weights[1], .dt_bias = weights[2], .norm_weight = weights[3], .seq_len = n, .key_heads = @as(usize, 16), .value_heads = vh, .dim = @as(usize, 128), .value_dim = @as(usize, 128), .conv_kernel = @as(usize, 4), .eps = @as(f32, 1e-6), .destination = @as(?CT, null), .device_state_admitted = false, .glide_consume_mixed = consume_mixed };
+            var exact_state: State = .{};
+            defer exact_state.deinit();
+            compute.strict_f32_weights = true;
+            const exact = (try CudaCompute.gatedDeltaLinearCore(&cb, &exact_state, request)).?;
+            defer cb.free(exact);
+            compute.strict_f32_weights = false;
+            chunk_state.reset();
+            const output = (try CudaCompute.gatedDeltaLinearCore(&cb, &chunk_state, request)).?;
+            defer cb.free(output);
+            try std.testing.expect(compute.glide.delta.module != null);
+            const want = try cb.toFloat32(exact, a);
+            defer a.free(want);
+            const got = try cb.toFloat32(output, a);
+            defer a.free(got);
+            for (want, got) |expected, actual| {
+                try std.testing.expect(std.math.isFinite(actual));
+                try std.testing.expectApproxEqAbs(expected, actual, 2e-3);
+            }
+            request.glide_consume_mixed = true;
+            chunk_state.reset();
+            const aliased_z = try cb.sliceRows2D(a, inputs[0], 0, n * vh, 128);
+            defer cb.free(aliased_z);
+            var invalid = request;
+            invalid.z = aliased_z;
+            const launches = compute.ctx.stats.kernel_launches;
+            try std.testing.expectError(error.InvalidTensorShape, CudaCompute.gatedDeltaLinearCore(&cb, &chunk_state, invalid));
+            try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
+            const consumed = (try CudaCompute.gatedDeltaLinearCore(&cb, &chunk_state, request)).?;
+            defer cb.free(consumed);
+            const reused_values = try cb.toFloat32(consumed, a);
+            defer a.free(reused_values);
+            for (got, reused_values) |original, reused| try std.testing.expectEqual(original, reused);
         }
-        request.glide_consume_mixed = true;
-        chunk_state.reset();
-        const aliased_z = try cb.sliceRows2D(a, inputs[0], 0, n, 2048);
-        defer cb.free(aliased_z);
-        var invalid = request;
-        invalid.z = aliased_z;
-        const launches = compute.ctx.stats.kernel_launches;
-        try std.testing.expectError(error.InvalidTensorShape, CudaCompute.gatedDeltaLinearCore(&cb, &chunk_state, invalid));
-        try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
-        const consumed = (try CudaCompute.gatedDeltaLinearCore(&cb, &chunk_state, request)).?;
-        defer cb.free(consumed);
-        const reused_values = try cb.toFloat32(consumed, a);
-        defer a.free(reused_values);
-        for (got, reused_values) |original, reused| try std.testing.expectEqual(original, reused);
+    }
+}
+
+test "CUDA gated delta step ping-pongs caller state and matches native" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    try checkStepAgainstNative(1, 2, .grouped, .silu);
+}
+
+test "CUDA generated gated delta step takes tiled heads and a sigmoid gate" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    try checkStepAgainstNative(2, 4, .tiled, .sigmoid);
+    try checkStepAgainstNative(2, 4, .grouped, .sigmoid);
+}
+
+fn checkStepAgainstNative(comptime kh: usize, comptime vh: usize, head_map: ops.GatedDeltaStepRequest.HeadMap, gate: ops.GatedDeltaStepRequest.Gate) !void {
+    const allocator = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(allocator);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const native_mod = @import("../native_compute.zig");
+    var native_store = native_mod.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
+    defer native_store.deinitOwned();
+    var native = native_mod.NativeCompute.init(allocator, &native_store, null);
+    defer native.deinit();
+    const host = ops.ComputeBackend{ .ptr = &native, .vtable = &native_mod.vtable_impl };
+    const dim = 128;
+    const kernel = 4;
+    const rows = 8;
+    const channels = (2 * kh + vh) * dim;
+    const width = vh * dim;
+    var prng = std.Random.DefaultPrng.init(0x5eed35);
+    const random = prng.random();
+    const mixed = try allocator.alloc(f32, rows * channels);
+    defer allocator.free(mixed);
+    const z = try allocator.alloc(f32, rows * width);
+    defer allocator.free(z);
+    var beta: [rows * vh]f32 = undefined;
+    var a: [rows * vh]f32 = undefined;
+    const conv_weight = try allocator.alloc(f32, channels * kernel);
+    defer allocator.free(conv_weight);
+    var a_log: [vh]f32 = undefined;
+    var dt_bias: [vh]f32 = undefined;
+    var norm_weight: [dim]f32 = undefined;
+    for ([_][]f32{ mixed, z, &beta, &a, conv_weight, &a_log, &dt_bias, &norm_weight }) |buf| {
+        for (buf) |*v| v.* = (random.float(f32) * 2 - 1) * 0.5;
+    }
+    const results = [_][]f32{ try allocator.alloc(f32, rows * width), try allocator.alloc(f32, rows * width) };
+    defer for (results) |values| allocator.free(values);
+    var states: [2][2][]f32 = .{ .{ &.{}, &.{} }, .{ &.{}, &.{} } };
+    defer for (states) |pair| for (pair) |values| if (values.len != 0) allocator.free(values);
+    for ([_]*const ops.ComputeBackend{ &cb, &host }, results, &states) |backend, out, *state_out| {
+        const zero_conv = try allocator.alloc(f32, channels * kernel);
+        defer allocator.free(zero_conv);
+        @memset(zero_conv, 0);
+        const zero_recurrent = try allocator.alloc(f32, vh * dim * dim);
+        defer allocator.free(zero_recurrent);
+        @memset(zero_recurrent, 0);
+        const conv_states = [_]CT{ try backend.fromFloat32Shape(zero_conv, &.{ channels, kernel }), try backend.fromFloat32Shape(zero_conv, &.{ channels, kernel }) };
+        defer for (conv_states) |state| backend.free(state);
+        const recurrent_states = [_]CT{ try backend.fromFloat32Shape(zero_recurrent, &.{ vh, dim * dim }), try backend.fromFloat32Shape(zero_recurrent, &.{ vh, dim * dim }) };
+        defer for (recurrent_states) |state| backend.free(state);
+        var parity: usize = 0;
+        const weights = [_]CT{
+            try backend.fromFloat32Shape(conv_weight, &.{ channels, kernel }),
+            try backend.fromFloat32Shape(&a_log, &.{vh}),
+            try backend.fromFloat32Shape(&dt_bias, &.{vh}),
+            try backend.fromFloat32Shape(&norm_weight, &.{dim}),
+        };
+        defer for (weights) |weight| backend.free(weight);
+        var at: usize = 0;
+        for ([_]usize{ 5, 1, 1, 1 }) |n| {
+            const inputs = [_]CT{
+                try backend.fromFloat32Shape(mixed[at * channels ..][0 .. n * channels], &.{ @intCast(n), channels }),
+                try backend.fromFloat32Shape(z[at * width ..][0 .. n * width], &.{ @intCast(n), width }),
+                try backend.fromFloat32Shape(beta[at * vh ..][0 .. n * vh], &.{ @intCast(n), vh }),
+                try backend.fromFloat32Shape(a[at * vh ..][0 .. n * vh], &.{ @intCast(n), vh }),
+            };
+            defer for (inputs) |input| backend.free(input);
+            const core = (try backend.gatedDeltaStep(&.{
+                .mixed = inputs[0],
+                .z = inputs[1],
+                .beta = inputs[2],
+                .a = inputs[3],
+                .conv_weight = weights[0],
+                .a_log = weights[1],
+                .dt_bias = weights[2],
+                .norm_weight = weights[3],
+                .conv_in = conv_states[parity],
+                .conv_out = conv_states[1 - parity],
+                .recurrent_in = recurrent_states[parity],
+                .recurrent_out = recurrent_states[1 - parity],
+                .rows = n,
+                .key_heads = kh,
+                .value_heads = vh,
+                .key_head_dim = dim,
+                .value_head_dim = dim,
+                .kernel = kernel,
+                .eps = 1e-6,
+                .head_map = head_map,
+                .gate = gate,
+            })) orelse return error.TestUnexpectedResult;
+            defer backend.free(core);
+            const values = try backend.toFloat32(core, allocator);
+            defer allocator.free(values);
+            @memcpy(out[at * width ..][0 .. n * width], values);
+            at += n;
+            parity = 1 - parity;
+        }
+        state_out.* = .{ try backend.toFloat32(conv_states[parity], allocator), try backend.toFloat32(recurrent_states[parity], allocator) };
+    }
+    for (results[0], results[1]) |device, reference| try std.testing.expectApproxEqAbs(reference, device, 2e-4);
+    for (states[0], states[1]) |device_state, reference_state| {
+        for (device_state, reference_state) |device, reference| try std.testing.expectApproxEqAbs(reference, device, 2e-4);
     }
 }

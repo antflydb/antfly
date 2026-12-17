@@ -108,7 +108,6 @@ pub const BackwardBuffers = struct {
     dy_bf16: DeviceBuffer,
     input_f32: DeviceBuffer,
     low_rank_f32: DeviceBuffer,
-    dz_f32: DeviceBuffer,
     workspace: DeviceBuffer,
 };
 
@@ -138,10 +137,8 @@ pub fn backward(
     try require(buffers.dy_scaled_f32, try std.math.mul(usize, output_elements, @sizeOf(f32)));
     try require(buffers.dy_bf16, try std.math.mul(usize, output_elements, @sizeOf(u16)));
     try require(buffers.input_f32, try std.math.mul(usize, input_elements, @sizeOf(f32)));
-    // This arena first holds widened low-rank values and later serves as the
-    // BF16 cast scratch for the full input-gradient branch.
+    // dZ lives until the final adapter product. Its memory then holds widened dX.
     try require(buffers.low_rank_f32, @max(try std.math.mul(usize, low_rank_elements, @sizeOf(f32)), try std.math.mul(usize, input_elements, @sizeOf(f32))));
-    try require(buffers.dz_f32, try std.math.mul(usize, low_rank_elements, @sizeOf(f32)));
     const adapter_elements = @max(try elementCount(output_dim, rank), try elementCount(rank, input_dim));
     const weight_grad_scratch = try weightGradScratch(buffers.workspace, adapter_elements);
     const adapter = try state.adapterSlice(adapter_index);
@@ -164,29 +161,52 @@ pub fn backward(
     // The LoRA branch receives the scaled cotangent through a BF16 linear
     // output, so round again after applying alpha/rank.
     try module.launchF32ToBf16(ctx, buffers.dy_bf16, buffers.dy_scaled_f32, output_count);
-    try module.launchBf16ToF32(ctx, buffers.dy_scaled_f32, buffers.dy_bf16, output_count);
-    const db_elements = try elementCount(output_dim, rank);
-    try lt.matmulEmbeddingGemma2Attention(ctx, weight_grad_scratch.bf16, buffers.dy_bf16, low_rank_bf16, weight_grad_scratch.lt_workspace, output_dim, rank, rows, output_dim, rank, rank, 1, 0, 0, 0, true, false, false, 1.0);
-    try module.launchBf16ToF32(ctx, weight_grad_scratch.f32, weight_grad_scratch.bf16, std.math.cast(u32, db_elements) orelse return error.InvalidEmbeddingGemma2Projection);
-    try module.launchAccumulateF32(ctx, gradients.b, weight_grad_scratch.f32, db_elements);
-    module.noteCublasLtMatmul();
 
-    // Input VJPs consume the BF16 adapter mirrors used by the forward rather
-    // than the F32 masters. Each linear VJP output crosses a BF16 cast node.
-    const dz_bf16 = DeviceBuffer{ .ptr = buffers.low_rank_f32.ptr, .len = low_rank_elements * @sizeOf(u16) };
-    try lt.matmulEmbeddingGemma2Attention(ctx, dz_bf16, buffers.dy_bf16, adapter.b_bf16, buffers.workspace, rows, rank, output_dim, output_dim, rank, rank, 1, 0, 0, 0, false, false, false, 1);
-    try module.launchBf16ToF32(ctx, buffers.dz_f32, dz_bf16, std.math.cast(u32, low_rank_elements) orelse return error.InvalidEmbeddingGemma2Projection);
-
-    const da_elements = try elementCount(rank, input_dim);
-    try lt.matmulEmbeddingGemma2Attention(ctx, weight_grad_scratch.bf16, dz_bf16, input_bf16, weight_grad_scratch.lt_workspace, rank, input_dim, rows, rank, input_dim, input_dim, 1, 0, 0, 0, true, false, false, 1.0);
-    try module.launchBf16ToF32(ctx, weight_grad_scratch.f32, weight_grad_scratch.bf16, std.math.cast(u32, da_elements) orelse return error.InvalidEmbeddingGemma2Projection);
-    try module.launchAccumulateF32(ctx, gradients.a, weight_grad_scratch.f32, da_elements);
-    module.noteCublasLtMatmul();
-
-    const lora_dx_bf16 = DeviceBuffer{ .ptr = buffers.input_f32.ptr, .len = input_elements * @sizeOf(u16) };
-    try lt.matmulEmbeddingGemma2Attention(ctx, lora_dx_bf16, dz_bf16, adapter.a_bf16, buffers.workspace, rows, input_dim, rank, rank, input_dim, input_dim, 1, 0, 0, 0, false, false, false, 1);
-    try module.launchBf16ToF32(ctx, buffers.low_rank_f32, lora_dx_bf16, std.math.cast(u32, input_elements) orelse return error.InvalidEmbeddingGemma2Projection);
+    const shape = graph.LowRank{ .linear = .{ .rows = rows, .inputs = input_dim, .outputs = output_dim }, .rank = rank };
+    try shape.backward(.weight_first, .{
+        .x = input_bf16,
+        .z = low_rank_bf16,
+        .a = adapter.a_bf16,
+        .b = adapter.b_bf16,
+        .dy = buffers.dy_bf16,
+        .dz = try buffers.low_rank_f32.borrowRange(0, low_rank_elements * 2),
+        .weights = @as(?@TypeOf(gradients), gradients),
+        .dx = @as(?DeviceBuffer, base_dx_bf16),
+    }, Bf16Products{ .compute = compute, .scratch = weight_grad_scratch, .workspace = buffers.workspace });
+    try module.launchBf16ToF32(ctx, buffers.low_rank_f32, base_dx_bf16, std.math.cast(u32, input_elements) orelse return error.InvalidEmbeddingGemma2Projection);
     try module.launchAccumulateBf16BoundaryF32(ctx, buffers.dx_f32, buffers.low_rank_f32, input_elements);
+}
+
+const graph = @import("ml").graph.training;
+const Bf16Products = struct {
+    compute: *CudaCompute,
+    scratch: WeightGradScratch,
+    workspace: DeviceBuffer,
+
+    pub fn contract(self: @This(), comptime target: graph.LowRank.Target, p: graph.Linear.Product, dst: DeviceBuffer, lhs: DeviceBuffer, rhs: DeviceBuffer) !void {
+        const ctx = self.compute.embeddingGemma2TrainingContext();
+        const lt = try self.compute.embeddingGemma2TrainingCublasLt();
+        const weight = target == .da or target == .db;
+        const out = if (weight) self.scratch.bf16 else dst;
+        const workspace = if (weight) self.scratch.lt_workspace else self.workspace;
+        try lt.matmulEmbeddingGemma2Attention(ctx, out, lhs, rhs, workspace, p.m, p.n, p.k, if (p.transpose_left) p.m else p.k, p.n, p.n, 1, 0, 0, 0, p.transpose_left, false, false, 1);
+        if (weight) {
+            const module = try self.compute.encoderMultimodalModule();
+            const count = try elementCount(p.m, p.n);
+            try module.launchBf16ToF32(ctx, self.scratch.f32, out, std.math.cast(u32, count) orelse return error.InvalidEmbeddingGemma2Projection);
+            try module.launchAccumulateF32(ctx, dst, self.scratch.f32, count);
+            module.noteCublasLtMatmul();
+        }
+    }
+};
+
+/// Reverse execution only needs Z = X A^T. Replaying the frozen and B
+/// projections or the residual here produces no live graph value.
+pub fn replayRank(compute: *CudaCompute, state: *const session_mod.ResidentAdapterState, index: usize, input: DeviceBuffer, z: DeviceBuffer, workspace: DeviceBuffer, rows: usize, width: usize) !void {
+    const a = (try state.adapterSlice(index)).a_bf16;
+    const lt = try compute.embeddingGemma2TrainingCublasLt();
+    try lt.matmulBf16WeightBf16Out(compute.embeddingGemma2TrainingContext(), z, input, a, workspace, rows, width, state.layout.rank);
+    (try compute.encoderMultimodalModule()).noteCublasLtMatmul();
 }
 
 const WeightGradScratch = struct {
@@ -210,8 +230,7 @@ fn weightGradScratch(workspace: DeviceBuffer, max_elements: usize) !WeightGradSc
 }
 
 fn align256(value: usize) !usize {
-    const rounded = std.math.add(usize, value, 255) catch return error.InvalidEmbeddingGemma2Projection;
-    return rounded & ~@as(usize, 255);
+    return buffer_mod.ByteSpan.alignedEnd(value, 256) catch error.InvalidEmbeddingGemma2Projection;
 }
 
 fn isNormalPowerOfTwo(value: f32) bool {
@@ -219,14 +238,6 @@ fn isNormalPowerOfTwo(value: f32) bool {
     const bits: u32 = @bitCast(value);
     const exponent = (bits >> 23) & 0xff;
     return exponent != 0 and exponent != 0xff and (bits & 0x7fffff) == 0;
-}
-
-fn roundF32(module: anytype, ctx: anytype, values: DeviceBuffer, scratch_bf16: DeviceBuffer, count: usize) !void {
-    try require(values, try std.math.mul(usize, count, @sizeOf(f32)));
-    try require(scratch_bf16, try std.math.mul(usize, count, @sizeOf(u16)));
-    const n = std.math.cast(u32, count) orelse return error.InvalidEmbeddingGemma2Projection;
-    try module.launchF32ToBf16(ctx, scratch_bf16, values, n);
-    try module.launchBf16ToF32(ctx, values, scratch_bf16, n);
 }
 
 fn descriptorFor(state: *const session_mod.ResidentAdapterState, index: usize, input_dim: usize, output_dim: usize, alpha: f32) !@import("embedding_gemma2_adapter_state.zig").AdapterDescriptor {

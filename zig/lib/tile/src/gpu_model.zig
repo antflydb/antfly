@@ -410,20 +410,20 @@ pub fn renderAttention(comptime att: attention.Attention, comptime lang: Lang) [
             \\    float m = {[ninf]s}; float l = 0.0f;
             \\    for ({[u]s} j = 0u; j < limit; ++j) {{
             \\        float part = 0.0f;
-            \\        for ({[u]s} t = 0u; t < {[e]d}u; ++t) part += qv[t] * k[j * p.ld_k + h * {[d]d}u + lane + 32u * t];
+            \\        for ({[u]s} t = 0u; t < {[e]d}u; ++t) part += qv[t] * k[j * p.ld_k + {[kh]s} * {[d]d}u + lane + 32u * t];
             \\        const float s = {[ws]s};
             \\        const float m_new = {[max]s}(m, s);
             \\        const float corr = {[exp]s}(m - m_new);
             \\        const float pr = {[exp]s}(s - m_new);
             \\        l = l * corr + pr;
-            \\        for ({[u]s} t = 0u; t < {[e]d}u; ++t) o[t] = o[t] * corr + pr * v[j * p.ld_v + h * {[d]d}u + lane + 32u * t];
+            \\        for ({[u]s} t = 0u; t < {[e]d}u; ++t) o[t] = o[t] * corr + pr * v[j * p.ld_v + {[kh]s} * {[d]d}u + lane + 32u * t];
             \\        m = m_new;
             \\    }}
             \\    const float inv = l > 0.0f ? 1.0f / l : 0.0f;
             \\    for ({[u]s} t = 0u; t < {[e]d}u; ++t) out[i * p.ld_o + h * {[d]d}u + lane + 32u * t] = o[t] * inv;
             \\}}
             \\
-        , .{ .u = u, .qpb = qpb, .e = per_lane, .d = att.head_dim, .ninf = l.negInf(), .ws = l.warpSum("part"), .max = l.fmax(), .exp = l.exp() });
+        , .{ .u = u, .qpb = qpb, .e = per_lane, .d = att.head_dim, .ninf = l.negInf(), .ws = l.warpSum("part"), .max = l.fmax(), .exp = l.exp(), .kh = if (att.kv_group == 1) "h" else fmt("(h / {d}u)", .{att.kv_group}) });
         return s;
     }
 }

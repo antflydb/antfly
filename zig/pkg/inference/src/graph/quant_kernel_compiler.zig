@@ -12687,9 +12687,9 @@ test "metal runtime source narrowly gates the small-row split GQA route" {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "_Static_assert(sizeof(antfly_metal_decode_gqa_split_params) == 16"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "[encoder setBytes:&launch->params length:sizeof(launch->params) atIndex:7]"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "[encoder setBytes:&launch->params length:sizeof(launch->params) atIndex:3]"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "const bool use_decode_1x = !use_decode_gqa_split"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "const bool decode_1x_shape = !use_decode_gqa_split"));
     // Cached decode also excludes explicit-position requests from the 1x path.
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "const bool use_decode_1x = !has_explicit_positions && !use_decode_gqa_split"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "const bool decode_1x_shape = !has_explicit_positions && !use_decode_gqa_split"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, host_source, "use_decode_gqa_split ? split_launch.scratch_bytes"));
     // Both encoders retain scratch; coalesced attention also bounds and
     // advances its pooled scratch slice.
@@ -12741,7 +12741,7 @@ test "metal runtime source narrowly gates the small-row split GQA route" {
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_DECODE_GQA_SPLIT_E2B_DEFAULT_MIN_KV_TOKENS 192u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_DECODE_GQA_SPLIT_E4B_A4B_DEFAULT_MIN_KV_TOKENS 32u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_DECODE_GQA_SPLIT_MIN_KV"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "antfly_metal_a4b_decode_gqa_split_enabled()"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "antfly_metal_a4b_decode_gqa_split_enabled(runtime)"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "num_kv_heads == 1u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "kv_tokens < min_kv_tokens"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "decode_gqa_split_below_min_kv_calls += 1u"));
