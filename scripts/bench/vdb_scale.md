@@ -648,7 +648,9 @@ receipts for committed bytes and guest device counters for physical I/O.
 For a diagnostic run use the same nine windows, unset
 `ANTFLY_BENCH_SUSTAINED_DRAIN` and set `ANTFLY_BENCH_MATCH_IDLE=1`.
 Both arms wait for two seconds without a worker, run eight queries,
-pause for 500 ms and repeat the same queries at checkpoint launch.
+pause for another two seconds and repeat the same queries at checkpoint
+launch. Earlier runs used a 500 ms second pause. Their reports have
+a null `each_idle_ns` and cannot isolate worker cost from wakeup effects.
 The fixture rejects already-running builds and additional eligibility
 waits before the first turn. It checks ordered IDs in both bursts.
 The extra pause and reference search time appear in `diagnostic_s`
@@ -777,6 +779,75 @@ faulted a page into memory from disk. Thread CPU times were 1.325 and
 nine even the last group averaged 1.131 ms. Both orders passed the
 interleaved live and reopened comparisons. These observations do not
 establish one common cause or justify discarding early samples.
+
+### Counting rerank witnesses during consolidation
+
+Set `ANTFLY_EXPERIMENT_COUNT_RERANK_BOUNDS=1` on the nine-window fixture
+above, with fused scoring and paired windows disabled. The PR control
+continues sorting retained upper bounds. The candidate counts how many
+are strictly below the smallest outstanding lower bound. At least k such
+witnesses prove the same stopping condition. An equal distance remains
+eligible for the ID tie break. Required exact source witnesses still have
+to be present.
+
+The arm64 Linux ReleaseFast binary had SHA-256
+`6412875724614842e730890ca406a7ebb2158b831bf037b05de79ce1a7ca7984`.
+The fixture used 4 CPUs, 8 GiB and 300 read IOPS, with 4,096 base rows
+and nine additions of 2,048 64-dimensional vectors. Both execution orders
+passed under intermittent and continuous load. Every ordered result
+matched, including after reopen. Both arms recovered 549/800 exhaustive
+hits. Across the 36 individual post-drain windows the largest p95
+increase was 3.0%. Each live and reopened comparison also passed the
+strict 5% gate.
+
+| Measure across four runs | PR defaults | Incremental rows with witness counting |
+|---|---:|---:|
+| Final insertion window search p95 | 3.16–3.93 ms | 1.43–1.55 ms |
+| Before final consolidation p95 | 1.53–1.91 ms | 1.18–1.38 ms |
+| Continuous worker overlap p95 | 1.43–1.58 ms | 1.29–1.31 ms |
+| Intermittent worker overlap p95 | 1.45–1.51 ms | 3.23–3.26 ms |
+| After final consolidation p95 | 1.66–2.03 ms | 1.16–1.19 ms |
+| Interleaved p95 after reopen | 1.20–1.30 ms | 1.11–1.21 ms |
+| Maximum fragmented leaves / chunks | 0 / 0 | 228 / 990 |
+| Guest reads / writes | 3,289–3,290 / 108–118 | 269–270 / 115–116 |
+| Guest bytes read | 16,441,344 | 3,325,952 |
+| Guest bytes written | 26,910,720 | 27,090,944 |
+| Device write bytes / WAL byte | 2.666 | 2.300 |
+| Active consolidation work | 3.45–3.70 s | 0.22–0.35 s |
+| Policy waits across nine forced drains | 0 s | 18.02–18.21 s |
+| Apply rows/s | 6,598–6,805 | 29,831–30,685 |
+| Rows/s including active consolidation | 2,856–2,954 | 19,209–22,520 |
+| Rows/s including work and forced waits | 2,856–2,954 | 962–979 |
+| Index reopen time | 1.08–1.37 ms | 1.55–2.14 ms |
+
+The intermittent worker comparison pooled 104–110 overlapping queries
+for rows and 2,845–2,930 for defaults. The different worker lifetimes
+change how heavily the first requests after idle influence p95. The
+candidate still wrote 0.67% more bytes for the same inserts. Keep the
+storage and scoring changes opt-in. These measurements compare the
+combined candidate against PR defaults.
+
+Use `--policy row_bounds` for the snapshot comparison against shipping
+and the immediate parent `row_directory`. Require lower replacement
+and reopened warm p95 than the parent, with identical ordered results.
+Counting changes CPU work, so equal device traffic versus the parent
+is acceptable. The existing shipping comparison still requires savings.
+
+To diagnose slow checkpoint preparation, read `reader_open`,
+`reader_blocks`, `reader_scan` and `reader_debt` in the worker stage
+report. They measure opening staged files, discovering delta scans,
+rebuilding scan admission and reconstructing consolidation debt.
+`reader_pause` overlaps those stages and is included in both
+`readers_stage` and `build_pause`. Missing stage timings are omitted.
+
+In two additional diagnostics using the earlier unequal idle delays,
+the defaults-first run missed window five (+38.1%) and the reversed run
+passed. Neither run is eligible for the full gate. The newer diagnostic
+reports `excess_worker_ms` for equal-delay runs only. For each matched
+window and query it subtracts the defaults' worker-minus-alone latency
+from the candidate's worker-minus-alone latency. Positive values indicate
+greater additional latency for the candidate. Both bursts still run in
+a fixed order, so the second can benefit from the first warming caches.
 
 ### Checkpoint isolation from the search cache
 

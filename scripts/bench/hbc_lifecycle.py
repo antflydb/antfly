@@ -31,6 +31,7 @@ def matched_idle(records, windows):
         return None
     pauses = {"defaults": {}, "rows": {}}
     samples = {arm: {} for arm in pauses}
+    idle_intervals = set()
     owner = None
     for kind, r in records:
         if kind == "window":
@@ -45,6 +46,16 @@ def matched_idle(records, windows):
                     window not in pauses[owner] and int(r["ns"]) >= 2500000000,
                     "invalid quiet interval",
                 )
+                # Legacy logs waited 2 s before the reference and 500 ms
+                # before the worker. Never pool these with equal-delay runs.
+                interval = int(r.get("each_idle_ns", 0))
+                idle_intervals.add(interval)
+                require(len(idle_intervals) == 1, "mixed idle schedules")
+                if "each_idle_ns" in r:
+                    require(
+                        interval > 0 and int(r["ns"]) >= 2 * interval,
+                        "invalid idle pair",
+                    )
                 pauses[owner][window] = int(r["ns"])
                 continue
             pos = int(r["pos"])
@@ -77,7 +88,27 @@ def matched_idle(records, windows):
             "major_faults": counter("major"),
         }
 
-    result = {"matched": len(common), "possible": 8 * windows}
+    result = {
+        "matched": len(common),
+        "possible": 8 * windows,
+        "each_idle_ns": idle_intervals.pop() or None,
+    }
+    # Compare the worker penalty on the same (window, query) pairs.
+    # Differences of marginal p95s do not measure per-request interference.
+    # The legacy delay asymmetry makes that contrast uninterpretable.
+    if result["each_idle_ns"] is not None:
+
+        def penalty(arm, key):
+            r = samples[arm][key]
+            return int(r["worker_ns"]) - int(r["alone_ns"])
+
+        excess = sorted(penalty("rows", k) - penalty("defaults", k) for k in common)
+        n = len(excess)
+        result["excess_worker_ms"] = {
+            "mean": sum(excess) / n / 1e6,
+            "p95": excess[(95 * n - 1) // 100] / 1e6 if n >= 20 else None,
+            "positive_pairs": sum(x > 0 for x in excess),
+        }
     for arm, items in samples.items():
         rows = [items[key] for key in common]
         result[arm] = {

@@ -535,6 +535,7 @@ POLICY_FLAGS["row_pack"] = (*POLICY_FLAGS["row_batch"], "PACK_ROW_WAL")
 POLICY_FLAGS["row_edges"] = (*POLICY_FLAGS["row_pack"], "SCAN_EDGES")
 POLICY_FLAGS["row_cache"] = (*POLICY_FLAGS["row_edges"], "REPACK_CACHE")
 POLICY_FLAGS["row_directory"] = (*POLICY_FLAGS["row_cache"], "DIRECTORY_CACHE")
+POLICY_FLAGS["row_bounds"] = (*POLICY_FLAGS["row_directory"], "COUNT_RERANK_BOUNDS")
 POLICY_FLAGS["row_io"] = (*POLICY_FLAGS["row_edges"], "PATCH_WINDOW")
 
 
