@@ -22,6 +22,42 @@ from vdb_scale import checkpoint_summary, dense_ready, progress_summary, row
 
 
 class ScaleTests(unittest.TestCase):
+    def test_independent_witness_cannot_serialize_or_queue_batches(self):
+        from threading import Event
+
+        from vdb_scale import WitnessLane
+
+        started, release = Event(), Event()
+
+        def slow():
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("writes blocked on diagnostic")
+            return {"probe": {"rank": 1}, "observation_s": {"vector_probe": [2, 8]}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "progress.jsonl"
+            lane = WitnessLane()
+            checkpoints = [{"elapsed": t} for t in (1, 3, 6)]
+            try:
+                lane.offer(checkpoints[0], slow)
+                self.assertTrue(started.wait(2))
+                for rec in checkpoints[1:]:
+                    lane.offer(
+                        rec, self.fail, "busy sample must not enqueue another probe"
+                    )
+                self.assertEqual(lane.busy, 2)
+                path.write_text("".join(json.dumps(rec) + "\n" for rec in checkpoints))
+                self.assertNotIn("probe", checkpoints[0])
+            finally:
+                release.set()
+                lane.finish(path)
+            first, middle, last = map(json.loads, path.read_text().splitlines())
+            self.assertEqual(first["probe"]["rank"], 1)
+            self.assertEqual(first["witness_s"]["vector_probe"], [2, 8])
+            self.assertTrue(middle["witness_busy"] and last["witness_busy"])
+            self.assertNotIn("probe", last)
+
     def test_restored_interference_keeps_control_slots_and_rechecks_order(self):
         from copy import deepcopy
         from unittest.mock import patch

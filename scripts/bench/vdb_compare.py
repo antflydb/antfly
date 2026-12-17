@@ -105,6 +105,31 @@ def scan_costs(rows):
     }
 
 
+def witness_operations(rec):
+    operations = ["vector_probe", "text_probe"]
+    if rec["probe"].get("rank") == 1:
+        operations.append("verify")
+    return operations
+
+
+def witness_end(rec, prior):
+    check(
+        rec.get("witness_scheduled")
+        and "witness_s" in rec
+        and "probe" in rec
+        and not rec.get("witness_busy"),
+        "missing independent witness",
+    )
+    operations = witness_operations(rec)
+    check(set(rec["witness_s"]) == set(operations), "invalid independent witness")
+    prior = max(prior, max(end for _, end in rec["observation_s"].values()))
+    for op in operations:
+        begin, end = rec["witness_s"][op]
+        check(prior <= begin <= end and math.isfinite(end), "overlapping witnesses")
+        prior = end
+    return prior
+
+
 def driver_timing(records, ingestion_s, writes, arrivals=None):
     """Partition elapsed ingestion time without changing the throughput denominator."""
     check(math.isfinite(ingestion_s) and ingestion_s > 0, "invalid ingestion time")
@@ -122,15 +147,24 @@ def driver_timing(records, ingestion_s, writes, arrivals=None):
     if not records or any("observation_s" not in rec for rec in records):
         return result
     probes = []
+    async_totals = {}
+    prior_witness = 0.0
     totals = {}
     prior = 0.0
     for rec in records:
         bounds = rec["observation_s"]
         expected = {"dense", "text", "serving", "system"}
-        if "probe" in rec:
-            expected.update(("vector_probe", "text_probe"))
-            if rec["probe"].get("rank") == 1:
-                expected.add("verify")
+        if "witness_s" in rec or rec.get("witness_scheduled"):
+            prior_witness = witness_end(rec, prior_witness)
+            for op, (begin, end) in rec["witness_s"].items():
+                if begin < ingestion_s:
+                    async_totals[op] = (
+                        async_totals.get(op, 0) + min(end, ingestion_s) - begin
+                    )
+                    if op == "vector_probe":
+                        probes.append((begin, min(end, ingestion_s)))
+        elif "probe" in rec:
+            expected.update(witness_operations(rec))
         check(set(bounds) == expected, "incomplete observations")
         check(prior <= rec["elapsed"], "overlapping samples")
         prior = rec["elapsed"]
@@ -165,7 +199,8 @@ def driver_timing(records, ingestion_s, writes, arrivals=None):
         observed = [
             r["probe"]
             for r in records
-            if "probe" in r and r["observation_s"]["vector_probe"][0] < ingestion_s
+            if "probe" in r
+            and r.get("witness_s", r["observation_s"])["vector_probe"][0] < ingestion_s
         ]
         result["scan_costs"] = {
             "witness": scan_costs(observed),
@@ -182,6 +217,7 @@ def driver_timing(records, ingestion_s, writes, arrivals=None):
     result.update(
         diagnostics_s=diagnostics,
         by_operation_s=totals,
+        independent_operations_s=async_totals,
         other_driver_s=max(0, remaining - diagnostics),
     )
     return result
@@ -324,6 +360,13 @@ def source_progress(
             row = probe.get("row")
             if (
                 not drain
+                and (
+                    "witness_s" not in rec
+                    or (
+                        ingestion_s is not None
+                        and rec["witness_s"]["vector_probe"][1] <= ingestion_s
+                    )
+                )
                 and probe.get("rank") == 1
                 and "vector_error" not in probe
                 and type(row) is int
@@ -1361,6 +1404,26 @@ def _schedule(root, r, *, partial=False):
     check(
         progress_summary(root / "progress.jsonl") == r["progress"], "progress mismatch"
     )
+    if r.get("async_witness"):
+        busy = 0
+        last_end = 0
+        with (root / "progress.jsonl").open() as stream:
+            for rec in map(json.loads, stream):
+                if rec.get("table") != "replacement":
+                    continue
+                busy += int(bool(rec.get("witness_busy")))
+                scheduled = bool(rec.get("witness_scheduled"))
+                check(
+                    scheduled == ("probe" in rec) == ("witness_s" in rec)
+                    and not (scheduled and rec.get("witness_busy")),
+                    "inconsistent witness dispatch",
+                )
+                if scheduled:
+                    last_end = witness_end(rec, last_end)
+        check(
+            r.get("witness_busy_samples") == busy and r.get("witness_join_s", -1) >= 0,
+            "witness accounting mismatch",
+        )
     checkpoints = checkpoint_summary(root / "server.log")
     check(checkpoints == r["checkpoints"], "checkpoint counters mismatch")
     return samples, writes, checkpoints
@@ -2011,6 +2074,10 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
     for receipt, _ in receipts.values():
         check(verified_cap(receipt) == cap, "unmatched read limits")
         check(
+            receipt.get("async_witness", False) == base.get("async_witness", False),
+            "unmatched witness scheduling",
+        )
+        check(
             receipt.get("profile_scans", False) == base.get("profile_scans", False),
             "unmatched scan profiling",
         )
@@ -2623,6 +2690,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
     matched = {k: base[k] for k in MATCH}
     if base.get("profile_scans"):
         matched["diagnostic_scan_profile"] = True
+    matched["async_witness"] = base.get("async_witness", False)
     matched["read_cap"] = cap
     matched["resource_limits_verified"] = (
         cap is not None and MATCHED_LIMITS.keys() <= cap.keys()

@@ -67,6 +67,53 @@ def observe(rec, origin, name, operation, timer=clock):
         rec.setdefault("observation_s", {})[name] = [begin, timer() - origin]
 
 
+class WitnessLane:
+    """One outstanding diagnostic, no queue. Keep the write loop independent."""
+
+    def __init__(self):
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.pending = None
+        self.completed = {}
+        self.busy = 0
+
+    def collect(self):
+        if self.pending is not None:
+            elapsed, result = self.pending
+            self.pending = None
+            self.completed[elapsed] = result.result()
+
+    def offer(self, rec, operation, *args):
+        if self.pending is not None and not self.pending[1].done():
+            self.busy += 1
+            rec["witness_busy"] = True
+            return
+        self.collect()
+        # Never pass the record being written to the worker. Its own clock
+        # may cross multiple progress samples and the last acknowledgement.
+        self.pending = rec["elapsed"], self.pool.submit(operation, *args)
+        rec["witness_scheduled"] = True
+
+    def finish(self, path):
+        self.pool.shutdown(wait=True)
+        self.collect()
+        if not self.completed:
+            return
+        # Preserve live progress on crashes. Join by dispatch sample only
+        # after the measurement, outside the scheduled read and write loops.
+        tmp = path.with_suffix(".joined")
+        with path.open() as src, tmp.open("x") as dst:
+            for line in src:
+                rec = json.loads(line)
+                if rec.get("witness_scheduled"):
+                    result = self.completed.pop(rec["elapsed"])
+                    rec["probe"] = result["probe"]
+                    rec["witness_s"] = result["observation_s"]
+                print(json.dumps(rec), file=dst)
+        if self.completed:
+            raise ValueError("missing witness dispatch sample")
+        tmp.replace(path)
+
+
 def failure_observation(sample, origin, timer=clock):
     # Never query a blocked index or obscure the original transport failure.
     observation = {}
@@ -1227,6 +1274,44 @@ def run(a):
 
     sample_cursor = 0
 
+    witness_lane = None
+
+    def check_witness(origin, n, key, vec, prior):
+        rec = {}
+        probe = {"row": n, "target_before_insert": prior}
+        for kind in ("vector", "text"):
+            try:
+                if kind == "vector":
+                    hits = observe(
+                        rec,
+                        origin,
+                        "vector_probe",
+                        lambda: search("replacement", vec, 10, observation=probe),
+                    )
+                    probe["rank"] = hits.index(key) + 1 if key in hits else None
+                else:
+                    probe["term"] = observe(
+                        rec,
+                        origin,
+                        "text_probe",
+                        lambda: lexical("replacement", key),
+                    )
+            except (ValueError, IndexError, KeyError, httpx.HTTPError) as e:
+                probe[kind + "_error"] = str(e)[:180]
+        if probe.get("rank") == 1:
+            try:
+                post = (
+                    observe(rec, origin, "verify", lambda: status("replacement")).get(
+                        "dense_posting_frontier"
+                    )
+                    or {}
+                )
+                probe["consolidated_after_read"] = post.get("consolidated")
+            except (ValueError, IndexError, KeyError, httpx.HTTPError) as e:
+                probe["vector_error"] = type(e).__name__
+        rec["probe"] = probe
+        return rec
+
     def record(rec, origin):
         nonlocal sample_cursor, target_before_batch
         if rec["table"] == "replacement" and not a.seed_only:
@@ -1250,37 +1335,14 @@ def run(a):
             n = max((n for n in witnesses if n <= upper), default=0)
             if n:
                 key, vec = witnesses[n]
-                probe = {"row": n, "target_before_insert": prior_targets[n]}
-                for kind in ("vector", "text"):
-                    try:
-                        if kind == "vector":
-                            hits = observe(
-                                rec,
-                                origin,
-                                "vector_probe",
-                                lambda: search(
-                                    "replacement", vec, 10, observation=probe
-                                ),
-                            )
-                            probe["rank"] = hits.index(key) + 1 if key in hits else None
-                        else:
-                            probe["term"] = observe(
-                                rec,
-                                origin,
-                                "text_probe",
-                                lambda: lexical("replacement", key),
-                            )
-                    except (ValueError, IndexError, KeyError, httpx.HTTPError) as e:
-                        probe[kind + "_error"] = str(e)[:180]
-                if probe.get("rank") == 1:
-                    post = (
-                        observe(
-                            rec, origin, "verify", lambda: status("replacement")
-                        ).get("dense_posting_frontier")
-                        or {}
+                if witness_lane is None:
+                    result = check_witness(origin, n, key, vec, prior_targets[n])
+                    rec["probe"] = result["probe"]
+                    rec["observation_s"].update(result["observation_s"])
+                else:
+                    witness_lane.offer(
+                        rec, check_witness, origin, n, key, vec, prior_targets[n]
                     )
-                    probe["consolidated_after_read"] = post.get("consolidated")
-                rec["probe"] = probe
         with (root / "progress.jsonl").open("a") as f:
             print(json.dumps(rec), file=f)
 
@@ -1511,6 +1573,9 @@ def run(a):
             return
         target_before_batch = status("replacement").get("dense_replay_target_sequence")
         receipt["baseline"] = sample()
+        if getattr(a, "async_witness", False):
+            witness_lane = WitnessLane()
+            receipt["async_witness"] = True
         scheduler = ThreadPoolExecutor(max_workers=1)
         t = clock()
         worker = scheduler.submit(serve, t)
@@ -1567,13 +1632,19 @@ def run(a):
             if "unconfirmed_batch" in receipt:
                 receipt["failure_observation"] = failure_observation(sample, t)
             scheduler.shutdown(wait=True)
+            measured_end = clock()
             receipt["writes_ms"] = summary(writes)
             receipt["measured_read_rate"] = sum("ms" in s for s in samples) / (
-                clock() - t
+                measured_end - t
             )
             (root / "writes_ms.json").write_text(json.dumps(writes))
             (root / "reads.json").write_text(json.dumps(samples))
             receipt["scheduled_seconds"] = ended - t
+            if witness_lane is not None:
+                joining = clock()
+                witness_lane.finish(root / "progress.jsonl")
+                receipt["witness_join_s"] = clock() - joining
+                receipt["witness_busy_samples"] = witness_lane.busy
             worker.result()
             receipt.update(
                 **serving_counts(samples, ended - t),
@@ -1721,6 +1792,11 @@ def parse_args(argv=None):
     p.add_argument("--prefix-oracle", type=Path)
     p.add_argument("--batch", type=int, default=128)
     p.add_argument("--skip-effort-sweep", action="store_true")
+    p.add_argument(
+        "--async-witness",
+        action="store_true",
+        help="Probe the replacement independently with at most one outstanding witness",
+    )
     p.add_argument(
         "--profile-scans",
         action="store_true",
