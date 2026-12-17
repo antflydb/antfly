@@ -20,6 +20,7 @@ import itertools
 import json
 import math
 import re
+from collections import Counter
 from pathlib import Path
 
 from vdb_scale import (
@@ -752,6 +753,111 @@ def ingestion_windows(path, device, baseline, samples, initial_rows=0):
     return result
 
 
+def worker_windows(root, device, samples):
+    """Attribute only intervals bracketed by two guest monotonic observations."""
+    with (root / "progress.jsonl").open() as stream:
+        records = [r for r in map(json.loads, stream) if r["table"] == "replacement"]
+    if not any("monotonic_ns" in r["system"] for r in records):
+        return None
+    # Queue, admission and worker times share the container's CLOCK_MONOTONIC.
+    # Retain failed builds as real competing work. Never infer an end time
+    # from the eventual publication or a sample of the searchable frontier.
+    intervals = []
+    starts = set()
+    workers = set()
+    with (root / "server.log").open(errors="replace") as stream:
+        for line in stream:
+            start = "dense posting checkpoint build started " in line
+            if not start and "dense checkpoint worker " not in line:
+                continue
+            event = dict(re.findall(r"\b(\w+)=(\w+)", line))
+            key = checkpoint_key(event)
+            if not key or not key[-1]:
+                return {"unavailable": "untimed checkpoint"}
+            if start:
+                starts.add(key)
+                continue
+            if key in workers:
+                return {"unavailable": "ambiguous checkpoint"}
+            workers.add(key)
+            if not all(
+                event.get(field, "").isdigit()
+                for field in ("queue_ns", "admission_ns", "build_wall_ns")
+            ):
+                return {"unavailable": "incomplete worker timing"}
+            queued = int(key[-1].split("_")[0])
+            admitted = queued + int(event["queue_ns"]) + int(event["admission_ns"])
+            intervals.append((admitted, admitted + int(event["build_wall_ns"])))
+    if starts - workers:
+        return {"unavailable": "incomplete checkpoint"}
+    merged = []
+    for start, end in sorted(intervals):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+
+    groups = {}
+    ordered = sorted(samples, key=lambda x: x["i"])
+    pos = worker = 0
+
+    def group(name):
+        return groups.setdefault(
+            name, {"windows": 0, "guest_ns": 0, "samples": [], "io": Counter()}
+        )
+
+    for a, b in itertools.pairwise(records):
+        left, right = (r["system"].get("monotonic_ns") for r in (a, b))
+        check(
+            isinstance(left, int) and isinstance(right, int) and 0 < left < right,
+            "invalid worker clock",
+        )
+        begin = a["observation_s"]["system"][1]
+        finish = b["observation_s"]["system"][0]
+        check(0 <= begin <= finish and math.isfinite(finish), "invalid worker window")
+        while worker < len(merged) and merged[worker][1] <= left:
+            worker += 1
+        state = "outside"
+        if worker < len(merged):
+            start, end = merged[worker]
+            if start <= left and right <= end:
+                state = "building"
+            elif start < right:
+                state = "transition"
+        bucket = group(state)
+        bucket["windows"] += 1
+        bucket["guest_ns"] += right - left
+        delta = device_difference(a["system"], b["system"]).get(device)
+        if delta is None:
+            bucket["missing_io"] = True
+        else:
+            bucket["io"].update(delta)
+        # Requests are grouped by scheduled arrival, including missed slots.
+        # Never assign an arrival during a clock observation to either side.
+        while pos < len(ordered) and ordered[pos]["i"] * 0.5 < finish:
+            item = ordered[pos]
+            group("unbracketed" if item["i"] * 0.5 < begin else state)[
+                "samples"
+            ].append(item)
+            pos += 1
+    group("unbracketed")["samples"].extend(ordered[pos:])
+    for name, bucket in groups.items():
+        items = bucket.pop("samples")
+        if name == "unbracketed" or bucket.pop("missing_io", False):
+            bucket["io"] = None
+        else:
+            bucket["io_per_s"] = {
+                k: n * 1e9 / bucket["guest_ns"] for k, n in bucket["io"].items()
+            }
+        bucket.update(
+            arrivals=len(items),
+            skips=sum("skip" in s for s in items),
+            errors=sum("error" in s for s in items),
+            serving_ms=summary([s["ms"] for s in items if "ms" in s]),
+        )
+    return groups
+
+
 def publication_windows(path, device, samples):
     """Bracket observed frontier movement, without inferring worker runtime."""
     from collections import Counter
@@ -899,6 +1005,7 @@ def diagnose(root, device):
         "last_dense_projection_pending": dense.get("dense_vector_projection_pending"),
         "source_progress": progress,
         "io_through_last_sample": io[device],
+        "worker_windows": worker_windows(root, device, samples),
         "publication_windows": publication_windows(path, device, samples),
         "ingestion_windows": ingestion_windows(
             path, device, r["baseline"], samples, r.get("initial_rows", 0)
@@ -1013,6 +1120,7 @@ def read(root, device):
         "checkpoint_bytes_per_row": checkpoints["written_bytes"] / rows,
         "guest_io": io[device],
         "guest_reads_per_row": io[device]["rios"] / rows,
+        "worker_windows": worker_windows(root, device, samples),
         "publication_windows": publication_windows(
             root / "progress.jsonl", device, samples
         ),

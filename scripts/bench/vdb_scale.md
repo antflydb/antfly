@@ -1963,6 +1963,23 @@ only the number of changed queries. A change across restart within one
 arm is a separate failure. Check the absolute 50 ms warm p95 threshold
 at both one and eight callers alongside the relative regression checks.
 
+### Serving while checkpoints run
+
+`worker_windows` groups scheduled arrivals by the checkpoint worker's
+lifetime in the guest, including pauses and unsuccessful builds. Each
+system observation samples the same monotonic clock as the server.
+Only intervals wholly inside a build or wholly outside all builds count
+toward those groups. Overlapping workers count once. Intervals spanning
+a worker boundary and arrivals without two bracketing observations are
+reported separately. Incomplete worker logs cannot establish idle time.
+
+Compare latency, errors and skipped slots alongside guest interval duration,
+device operations and bytes per second. Device counters cover the entire
+benchmark container. They cannot identify which worker issued an operation.
+This sampled comparison can miss short builds and groups by scheduled
+arrival, even when a request finishes in another phase. The focused Zig
+fixture measures actual search overlap and fragmentation directly.
+
 ### Replacement search after catch-up
 
 `warm_after` queries the unchanged serving table. To measure the replacement
