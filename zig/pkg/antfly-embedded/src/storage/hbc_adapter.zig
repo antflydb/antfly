@@ -41562,6 +41562,10 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             const result = build.result orelse return error.MissingCheckpoint;
             const wal = build.flattened_wal_bytes;
             const readers = build.readers_stage_ns;
+            const reader_open = build.reader_open_ns;
+            const reader_blocks = build.reader_blocks_ns;
+            const reader_scan = build.reader_scan_ns;
+            const reader_debt = build.reader_debt_ns;
             const append = build.delta_append_ns;
             const broad = broadPostingOverlay(build.source_generation);
             if (build.covered_source_sequence != through or wal == 0) return error.WrongCheckpointBoundary;
@@ -41571,6 +41575,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 const last_io = try device_io.Device.sample() orelse return error.MissingBenchmarkDevice;
                 const delta = try last_io.difference(first);
                 if (delta.reads == 0 or delta.bytes == 0) return error.MissingColdBaseReads;
+                std.debug.print("checkpoint_reader through={} open_ns={?} blocks_ns={?} scan_ns={?} debt_ns={?}\n", .{ through, reader_open, reader_blocks, reader_scan, reader_debt });
                 std.debug.print("checkpoint_cold through={} reads={} read_bytes={} writes={} write_bytes={} wall_ns={}\n", .{
                     through, delta.reads, delta.bytes, delta.writes orelse return error.MissingBenchmarkDevice, delta.written orelse return error.MissingBenchmarkDevice, installed - started,
                 });

@@ -903,6 +903,12 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             resources.dense_batch_scalar_metadata = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_BATCH_SCALAR_METADATA");
             resources.dense_stage_hot_rows = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_STAGE_HOT_ROWS");
             resources.dense_delta_metadata_ranges = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES");
+            if (lifecycle and row_arm) {
+                std.debug.print("checkpoint_policy window={} nodes={} edges={} repack_cache={} directory_cache={} batch_repack={} defer_age={} packed_wal={} ingest_repack={}\n", .{
+                    resources.dense_patch_window,                              resources.dense_node_patch_budget,                              resources.dense_scan_edges, resources.dense_repack_cache, resources.dense_directory_cache, resources.dense_batch_row_repack, resources.dense_defer_age_repack,
+                    platform.env.getenvBool("ANTFLY_EXPERIMENT_PACK_ROW_WAL"), platform.env.getenvBool("ANTFLY_EXPERIMENT_INGEST_ROW_REPACK"),
+                });
+            }
             resources.dense_posting_row_deltas = false;
             resources.dense_trim_row_delta = false;
             resources.dense_trim_row_wal = false;
@@ -1113,6 +1119,12 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         }
     }
     if (lifecycle) {
+        // Both layouts already compare every ordered hit against this trace.
+        // Hash only initialized query slots, outside the measured loops, so
+        // independently executed load profiles can also verify their order.
+        var digest = std.crypto.hash.sha2.Sha256.init(.{});
+        for (reference) |*boundary| digest.update(std.mem.sliceAsBytes(boundary[0..count]));
+        std.debug.print("checkpoint_order queries={} boundaries={} sha256={s}\n", .{ count, rounds + 1, std.fmt.bytesToHex(digest.finalResult(), .lower) });
         var search_ok = true;
         for (0..windows) |w| {
             const pass = steadyPass(window_p95[0][w], window_p95[1][w]);
