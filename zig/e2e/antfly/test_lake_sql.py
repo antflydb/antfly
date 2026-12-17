@@ -2207,7 +2207,7 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
             "limit": 20,
         }
 
-        def hybrid(expected):
+        def hybrid_observation(limit, token=None):
             # Score native text and vector lists against one publication.
             # A one-row page still needs both rows in the reduction.
             request = dict(
@@ -2215,17 +2215,29 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
                 full_text_search=text_request["full_text_search"],
                 full_text_index="body_text",
                 fields=["body", "amount"],
-                limit=1,
+                limit=limit,
                 aggregations={"total": {"type": "sum", "field": "amount"}},
             )
+            if token is not None:
+                request["remote_snapshot"] = token
             result = call("POST", "/tables/incremental/query", request)
             assert result["status"] == 200, result
             hits = result["hits"]["hits"]
-            assert len(hits) == 1, result
-            row = hits[0]["_source"]
-            assert row["amount"] in expected, result
-            assert row["body"] == f"needle marker{row['amount']}", result
-            assert result["aggregations"]["total"]["value"] == sum(expected), result
+            amounts = []
+            for hit in hits:
+                row = hit["_source"]
+                assert row["body"] == f"needle marker{row['amount']}", result
+                amounts.append(row["amount"])
+            return (
+                result["remote_snapshot"],
+                sorted(amounts),
+                result["aggregations"]["total"]["value"],
+            )
+
+        def hybrid(expected):
+            snapshot, amounts, total = hybrid_observation(1)
+            assert snapshot and len(amounts) == 1 and amounts[0] in expected
+            assert total == sum(expected)
 
         def verify(expected):
             hybrid(expected)
@@ -2445,8 +2457,37 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
             for file in root_document.get("file_states", []):
                 retained.update(ref["artifact_id"] for ref in file["docs"])
         assert len(retained) >= 2
-        put_file("part2.parquet", 2)
-        rebuild(1)
+        # Keep the old object available as a second file enters the
+        # manifest. Each statement must return one complete generation,
+        # including the matching publication token, rows and sum.
+        from concurrent.futures import ThreadPoolExecutor
+
+        before = hybrid_observation(20)
+        assert before[1:] == ([1], 1)
+        # The new key sorts before the indexed file. A matching count or
+        # position is not evidence that the old object still exists.
+        put_file("a-part2.parquet", 2)
+        # No declaration mutation or retry on query errors. The first
+        # read should wake publication while the previous cut is usable.
+        # Tokens carry independent lease expirations. Prove their meaning
+        # by reopening them, without assuming equal token bytes per cut.
+        observed = []
+        deadline = time.monotonic() + 90
+        while True:
+            page = hybrid_observation(20)
+            assert page[0] and page[1:] in (([1], 1), ([1, 2], 3)), page
+            if len(observed) < 8:
+                observed.append(page)
+            if page[1:] == ([1, 2], 3):
+                after = page
+                break
+            assert time.monotonic() < deadline, server.debug_logs()
+            # Probe admission while publication is changing, then ease off
+            # for slow builds. Query failures are never retried.
+            time.sleep(0.001 if len(observed) < 8 else 0.05)
+        assert before[0] != after[0]
+        for page in [before, *observed, after]:
+            assert hybrid_observation(20, page[0]) == page
         appended = verify([1, 2])
         assert appended[0]["remote_snapshot"] != initial[0]["remote_snapshot"]
         reused = set()
@@ -2471,24 +2512,46 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
         # Replace the immutable index generation while queries are active.
         # Keep input files available here so a stale external object cannot
         # be mistaken for a serving failure. Change the corpus separately.
-        from concurrent.futures import ThreadPoolExecutor
-
         with ThreadPoolExecutor(max_workers=1) as executor:
             replacement = executor.submit(rebuild, 20)
             for _ in range(4):
                 hybrid([1, 2])
             replacement.result(timeout=100)
-        put_file("part2.parquet", 3)
+
+        def assert_unavailable():
+            response = requests.post(
+                server.api_url + "/tables/incremental/query",
+                json=dict(
+                    dense_request,
+                    full_text_search=text_request["full_text_search"],
+                    full_text_index="body_text",
+                ),
+                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                timeout=60,
+            )
+            assert response.status_code == 503, response.text
+            assert "hits" not in response.json()
+
+        # Growth cannot mask a same-size replacement or a missing object.
+        put_file("a-part2.parquet", 3)
+        put_file("extra.parquet", 4)
+        assert_unavailable()
+        (objects / "extra.parquet").unlink()
         rebuild(2)
         verify([1, 3])
         (objects / "part.parquet").unlink()
+        put_file("extra.parquet", 4)
+        put_file("other.parquet", 5)
+        assert_unavailable()
+        (objects / "extra.parquet").unlink()
+        (objects / "other.parquet").unlink()
         rebuild(3)
         verify([3])
         put_file("part.parquet", 1)
         rebuild(4)
         verify([1, 3])
         # A previously cached selected first file becomes the full corpus.
-        (objects / "part2.parquet").unlink()
+        (objects / "a-part2.parquet").unlink()
         rebuild(5)
         before_restart = verify([1])
         server.restart()

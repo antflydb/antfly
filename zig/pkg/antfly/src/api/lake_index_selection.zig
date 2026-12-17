@@ -52,14 +52,14 @@ pub fn selectCachedWithLease(a: A, table: sql.Table, source: *local.serverless_q
 }
 pub fn selectCachedWithLeasePipelined(a: A, table: sql.Table, source: *local.serverless_query_lake_serving.ServingSource, store: *Store, context: Context, policy: Policy, cache: ?*local.serverless_query_lake_serving_cache.Cache, reader: ?*@import("lake_index_reader_lease.zig").Handle, pending: ?*@import("lake_publication_opening.zig").Pending, statement: ?local.common_topology_records.TableRecord) !?Selected {
     try context.ensureActive();
-    return selectVerified(a, table, source, store, context, cache, reader, pending, statement) catch |err| {
+    return selectVerified(a, table, source, store, context, cache, reader, pending, statement, policy == .required) catch |err| {
         try context.ensureActive();
         if (err == error.OutOfMemory) return err;
         if (policy == .required) return err;
         return null;
     };
 }
-fn selectVerified(a: A, table: sql.Table, source: *local.serverless_query_lake_serving.ServingSource, store: *Store, context: Context, cache: ?*local.serverless_query_lake_serving_cache.Cache, reader: ?*@import("lake_index_reader_lease.zig").Handle, pending: ?*@import("lake_publication_opening.zig").Pending, statement: ?local.common_topology_records.TableRecord) !Selected {
+fn selectVerified(a: A, table: sql.Table, source: *local.serverless_query_lake_serving.ServingSource, store: *Store, context: Context, cache: ?*local.serverless_query_lake_serving_cache.Cache, reader: ?*@import("lake_index_reader_lease.zig").Handle, pending: ?*@import("lake_publication_opening.zig").Pending, statement: ?local.common_topology_records.TableRecord, required: bool) !Selected {
     const definitions = table.external_indexes orelse return error.ExternalLakeIndexUnavailable;
     var state = try catalog.parse(a, definitions.catalog_json);
     errdefer state.deinit();
@@ -90,6 +90,11 @@ fn selectVerified(a: A, table: sql.Table, source: *local.serverless_query_lake_s
         owned.inventory.deinit(a);
     };
     var pinned_delete_objects: catalog.Digest = undefined;
+    // Only a required ranked statement can select an older coverage cut.
+    // An opportunistic SQL plan must keep its original scan on fallback.
+    const prefix = required and statement != null and reader != null and binding.format == .parquet and
+        binding.snapshot_mode == .current and binding.write_policy == .read_only and binding.catalog == null and
+        !local.serverless_query_lake_parquet_manifest.isManifest(binding.source_uri);
     if (published.source_navigation != null) {
         // Fresh source discovery remains mandatory. The publication contributes
         // a compact authenticated proof, not another archive-sized inventory.
@@ -104,6 +109,16 @@ fn selectVerified(a: A, table: sql.Table, source: *local.serverless_query_lake_s
             break :loaded root_pin.?.value.*;
         } else try navigation.load(root_arena.allocator(), artifacts, ref, normalized, null);
         const expected_domain = @import("lake_index_publication.zig").uploadDomainWithNamespace(table.id, store.identity, published.namespace);
+        if (prefix and root.count < source.fileCount()) {
+            if (!std.mem.eql(u8, &root.domain, &expected_domain)) return error.InvalidExternalLakeIndexCoverage;
+            try context.ensureActive();
+            var prior = try InventoryMetadata.loadInventory(source.alloc, artifacts, published.inventory, readCancellation(&context), cached);
+            errdefer prior.deinit(source.alloc);
+            try context.ensureActive();
+            try validateNavigationIdentity(root, expected_domain, prior, prior.files.len);
+            try validatePrefixPublication(source, prior, context);
+            try source.takePrefixPublication(prior, context);
+        }
         try validateNavigationIdentity(root, expected_domain, source.inventory, source.fileCount());
         try local.serverless_query_lake_scan_plan.validateBindingInventoryIdentity(binding, source.inventory);
         const immutable_proof = source.immutable_objects and source.plan_identity != null and root.coverage != null and
@@ -122,6 +137,10 @@ fn selectVerified(a: A, table: sql.Table, source: *local.serverless_query_lake_s
         const metadata = if (inventory_lease) |owned| owned.value else &owned_inventory.?;
         const inventory = metadata.inventory;
         try local.serverless_query_lake_scan_plan.validateBindingInventoryIdentity(binding, inventory);
+        if (prefix and inventory.files.len < source.fileCount()) {
+            try validatePrefixPublication(source, inventory, context);
+            try source.bindPrefixPublication(inventory, context);
+        }
         // The plan key is derived from freshly read metadata bytes and credential
         // scope, never a snapshot label or TTL. Mutable sources always revalidate.
         const proof_key = if (source.immutable_objects and source.plan_lease != null and source.plan_identity != null and cache != null) key: {
@@ -205,13 +224,56 @@ fn selectVerified(a: A, table: sql.Table, source: *local.serverless_query_lake_s
     return .{ .state = state, .delete_objects = pinned_delete_objects, .inventory_lease = inventory_lease, .directory_lease = directory_lease };
 }
 
+// The prefix listing provides fresh membership and object evidence. The
+// authenticated inventory supplies the exact indexed snapshot. Never infer
+// ancestry from count alone. pinData and finishReadDigest still qualify the
+// selected objects and check the publication signature before any scoring.
+fn validatePrefixPublication(source: *local.serverless_query_lake_serving.ServingSource, prior: local.serverless_external_source_types.Inventory, context: Context) !void {
+    const current = source.inventory;
+    if (prior.format != .parquet or prior.files.len == 0 or prior.files.len >= current.files.len or
+        prior.row_identity_version != current.row_identity_version or
+        prior.deleted_row_groups.len != 0 or current.deleted_row_groups.len != 0 or
+        !std.mem.eql(u8, prior.source_id, current.source_id) or !std.mem.eql(u8, prior.source_uri, current.source_uri) or
+        !std.mem.eql(u8, prior.schema_fingerprint, current.schema_fingerprint)) return error.ExternalLakeIndexSourceChanged;
+    const by_id = source.fileMap() orelse return error.ExternalLakeIndexSourceChanged;
+    if (by_id.count() != current.files.len) return error.InvalidExternalLakeIndexCoverage;
+    for (prior.files) |file| {
+        try context.ensureActive();
+        const listed = current.files[by_id.get(file.file_id) orelse return error.ExternalLakeIndexSourceChanged];
+        if (!coverage.versionIsStrong(listed.etag, listed.version_id) or
+            !std.mem.eql(u8, listed.object_uri, file.object_uri) or listed.byte_len != file.byte_len or
+            (listed.etag.len != 0 and !std.mem.eql(u8, listed.etag, file.etag)) or
+            (listed.version_id.len != 0 and !std.mem.eql(u8, listed.version_id, file.version_id))) return error.ExternalLakeIndexSourceChanged;
+    }
+    try context.ensureActive();
+}
+
+pub fn readCancellation(context: *const Context) @import("antfly_cancellation").CancellationToken {
+    const Check = struct {
+        fn check(raw: *const anyopaque) !void {
+            const self: *const Context = @ptrCast(@alignCast(raw));
+            try self.ensureActive();
+        }
+        fn canceled(raw: *const anyopaque) bool {
+            const self: *const Context = @ptrCast(@alignCast(raw));
+            return self.isCancelled();
+        }
+    };
+    // Artifact checkpoints preserve the precise deadline error; cloud
+    // transports also need the boolean adapter during an in-flight request.
+    return .{ .ptr = context, .check_fn = Check.check, .is_cancelled_fn = Check.canceled };
+}
+
 const InventoryMetadata = struct {
     inventory: local.serverless_external_source_types.Inventory,
     by_id: std.StringHashMapUnmanaged(*const local.serverless_external_source_types.FileEntry) = .empty,
-    fn load(a: A, store: @import("../serverless/artifacts/store.zig").ArtifactStore, ref: local.serverless_manifest_artifact_ref.ArtifactRef, cancellation: @import("antfly_cancellation").CancellationToken, cached: ?@import("lake_index_aggregate_artifact.zig").CachedRead) !InventoryMetadata {
+    fn loadInventory(a: A, store: @import("../serverless/artifacts/store.zig").ArtifactStore, ref: local.serverless_manifest_artifact_ref.ArtifactRef, cancellation: @import("antfly_cancellation").CancellationToken, cached: ?@import("lake_index_aggregate_artifact.zig").CachedRead) !local.serverless_external_source_types.Inventory {
         const bytes = try @import("lake_index_aggregate_artifact.zig").readArtifact(a, store, .{ .artifact_id = ref.artifact_id, .checksum = ref.checksum, .byte_len = ref.byte_len }, cancellation, cached);
         defer a.free(bytes);
-        var inventory = try @import("lake_source_navigation.zig").decodeInventory(a, store, bytes, cancellation);
+        return @import("lake_source_navigation.zig").decodeInventory(a, store, bytes, cancellation);
+    }
+    fn load(a: A, store: @import("../serverless/artifacts/store.zig").ArtifactStore, ref: local.serverless_manifest_artifact_ref.ArtifactRef, cancellation: @import("antfly_cancellation").CancellationToken, cached: ?@import("lake_index_aggregate_artifact.zig").CachedRead) !InventoryMetadata {
+        var inventory = try loadInventory(a, store, ref, cancellation, cached);
         errdefer inventory.deinit(a);
         var result: InventoryMetadata = .{ .inventory = inventory };
         errdefer result.by_id.deinit(a);
