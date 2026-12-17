@@ -207,3 +207,127 @@ def test_native_retention_lifecycle(tmp_path):
         failed = False
     finally:
         server.stop(test_failed=failed)
+
+
+@pytest.mark.parametrize("num_shards", [1, 2])
+def test_retained_short_sort_page_after_rejected_sort(tmp_path, num_shards):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    config = tmp_path / "retention.json"
+    ttl_ms = 300_000
+    config.write_text(
+        json.dumps(
+            {
+                "lake_indexes": {
+                    "query_cursors": {
+                        "background_warming": False,
+                        "retention_ms": ttl_ms,
+                        "max_durable_native_cuts": num_shards,
+                    }
+                }
+            }
+        )
+    )
+    server = StandaloneAntflyServer(binary, "127.0.0.1", 0, config_path=config)
+    failed = True
+    table = server.api_url + "/tables/retention"
+
+    def write(rows):
+        response = requests.post(
+            table + "/batch",
+            json={"sync_level": "full_index", "inserts": rows},
+            timeout=60,
+        )
+        assert response.ok, response.text
+
+    def ordered(field, **extra):
+        return requests.post(
+            table + "/query",
+            json={
+                "query": {"match_all": {}},
+                "limit": 1,
+                "order_by": [{"field": field}],
+                **extra,
+            },
+            timeout=60,
+        )
+
+    def bindings():
+        return [
+            path
+            for path in server.root.rglob("query-cut.json")
+            if "native-query-links" in path.parts
+        ]
+
+    def reject_sort(**extra):
+        response = ordered("sparse", **extra)
+        assert response.status_code == 422, response.text
+        assert response.json()["error"] == "unsupported_exact_sort", response.text
+        assert "remote_snapshot" not in response.json()
+
+    try:
+        # Both fields are sortable in the schema. Only the physical reader
+        # can tell that one row has no sort value in the second column.
+        properties = {
+            name: {
+                "type": "number",
+                "x-antfly-field": {"type": "number", "sortable": True},
+            }
+            for name in ("rank", "sparse")
+        }
+        response = requests.post(
+            table,
+            json={
+                "num_shards": num_shards,
+                "schema": {
+                    "default_type": "doc",
+                    "document_schemas": {
+                        "doc": {"schema": {"type": "object", "properties": properties}}
+                    },
+                },
+            },
+            timeout=60,
+        )
+        assert response.ok, response.text
+        write({"a": {"rank": 1, "sparse": 0}, "b": {"rank": 2}})
+        assert not bindings()
+        started = time.monotonic()
+        reject_sort()
+        assert not bindings()
+
+        # Advance the primary to prevent reuse of the failed physical cut.
+        # Do not wait for expiry or retry a rejected admission.
+        write({"c": {"rank": 3, "sparse": 1}})
+        response = ordered("rank")
+        assert response.ok, response.text
+        first = response.json()["responses"][0]
+        assert first["hits"]["hits"][0]["_id"] == "a"
+        assert len(bindings()) == num_shards
+        cursor = first["remote_snapshot"]
+        after = first["hits"]["hits"][0]["_sort"]
+
+        # The same failure on an already-delivered token must preserve it.
+        reject_sort(remote_snapshot=cursor)
+        write({"d": {"rank": 0, "sparse": 2}})
+        response = ordered("rank")
+        assert response.status_code == 422, response.text
+        assert response.json()["error"] == "query_candidate_budget_exceeded"
+        server.restart()
+        response = ordered("rank", remote_snapshot=cursor, search_after=after, limit=10)
+        assert response.ok, response.text
+        hits = response.json()["responses"][0]["hits"]["hits"]
+        assert [hit["_id"] for hit in hits] == ["b", "c"]
+        last = hits[-1]["_sort"]
+        for boundary, expected in (
+            ({"search_after": last}, []),
+            ({"search_before": last}, ["a", "b"]),
+            ({"search_before": after}, []),
+        ):
+            page = ordered("rank", remote_snapshot=cursor, limit=10, **boundary)
+            assert page.ok, page.text
+            rows = page.json()["responses"][0]["hits"]["hits"]
+            assert [row["_id"] for row in rows] == expected
+        assert len(bindings()) == num_shards
+        assert (time.monotonic() - started) * 1000 < ttl_ms
+        failed = False
+    finally:
+        server.stop(test_failed=failed)
