@@ -4492,14 +4492,25 @@ public fields stayed readable. Regrant restored access. A matching
 row filter on the input still blocked the generated projections.
 
 Requests for chunks, artifacts or embeddings require access to all
-declared producers. Named fields and member scans also check the
-producer name when its declaration has been removed. A wildcard reads
+declared producers. Named fields, member scans and scoped unit scans
+also check the producer name when its declaration has been removed. A wildcard reads
 the union of recorded source identities across the owner's publication
 history, including retired producers. Shards repeat the check against
 the membership at read time. They scan the membership keys without
 reading individual documents. Upgrade workers first. Older workers reject
 the all-producer operation and named requests retain their wire format.
 A literal hint also pins the requested text index to the query catalog.
+
+An ordered unit scan can select an extraction producer directly or
+through a bound index alias. It checks the selected producer's source
+permissions. A scan without either selector requires all producers.
+The [hierarchy authorization test](e2e/antfly/test_context_sources_auth.py)
+on stripped Debug CLI `0ec0dfc4db` covered ordinary storage and encrypted
+APFS. The fixture combined two PDF pages with a summary derived from a
+separate private table. Granting access to that table
+enabled the broad scan. Revoking it blocked both the broad scan and
+the named private producer immediately and after restart. The two
+public pages stayed readable by name and by alias throughout.
 
 Stripped Debug CLI `89e2df812d54` passed the five-voter QuePaxa
 replacement matrix on encrypted APFS. Live drain and outage each covered

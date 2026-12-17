@@ -249,7 +249,13 @@ class AuthApi:
 
 class StandaloneAuthServer:
     def __init__(
-        self, binary: str, host: str, port: int, *, storage_engine: str | None = None
+        self,
+        binary: str,
+        host: str,
+        port: int,
+        *,
+        storage_engine: str | None = None,
+        root_parent: Path | None = None,
     ):
         with ExitStack() as setup:
             self.port_reservations = LoopbackPortReservations(host)
@@ -257,7 +263,9 @@ class StandaloneAuthServer:
             port = self.port_reservations.reserve_requested(port)
             self.url = f"http://{host}:{port}"
             self.api_url = antfly_public_api_url(self.url)
-            self.tempdir = tempfile.TemporaryDirectory(prefix="antfly-zig-auth-e2e-")
+            self.tempdir = tempfile.TemporaryDirectory(
+                prefix="antfly-zig-auth-e2e-", dir=root_parent
+            )
             setup.callback(self.tempdir.cleanup)
             root = Path(self.tempdir.name)
             self.root = root

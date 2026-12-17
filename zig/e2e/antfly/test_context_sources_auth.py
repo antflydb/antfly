@@ -41,6 +41,7 @@ from test_auth import (  # noqa: F401 - pytest fixtures
     AUTH_BOOTSTRAP_PASSWORD,
     AuthApi,
     SplitAuthServer,
+    StandaloneAuthServer,
     _basic_auth,
     _wait_until,
     auth_api,
@@ -1641,6 +1642,157 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
     assert removed.status_code in (200, 204), removed.text
     _as(api, unfiltered, unfiltered)
     check_unfiltered()
+
+
+@pytest.fixture(params=("directory", "encrypted-volume"))
+def hierarchy_auth_api(request, monkeypatch):
+    if request.param == "directory":
+        yield request.getfixturevalue("auth_api")
+        return
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    with encrypted_image("hierarchy-auth") as volume, monkeypatch.context() as env:
+        env.setenv("TMPDIR", str(volume))
+        server = StandaloneAuthServer(binary, "127.0.0.1", 0, root_parent=volume)
+        try:
+            assert server.root.stat().st_dev == volume.stat().st_dev
+            yield AuthApi(server.api_url, server)
+        finally:
+            server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_hierarchy_unit_scope_preserves_independent_source_grants(
+    hierarchy_auth_api: AuthApi,
+    echo_generator,  # noqa: F811
+):
+    api = hierarchy_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    for table in ("unit_inputs", "unit_outputs"):
+        api.create_table(table, {"num_shards": 1})
+    secret = secrets.token_hex(24)
+    api.batch_write("unit_inputs", {"inserts": {"peer": {"title": secret}}})
+    api.put(
+        "/tables/unit_outputs/artifacts/brief/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "source": {
+                    "document": {"table": "unit_inputs", "key_from": "/source"},
+                    "fields": ["title"],
+                }
+            },
+        ),
+    )
+    api.put(
+        "/tables/unit_outputs/artifacts/pages/enrichment",
+        {
+            "kind": "asset",
+            "field": "url",
+            "content_type": "application/json",
+            "producer": {
+                "type": "document_extraction",
+                "config": {
+                    "source": {
+                        "filename_field": "filename",
+                        "content_type_field": "mime_type",
+                        "version_field": "version",
+                    }
+                },
+            },
+        },
+    )
+    api.put(
+        "/tables/unit_outputs/artifacts/chunks/enrichment",
+        {
+            "kind": "chunk",
+            "field": "text",
+            "source_artifact_name": "pages",
+            "chunk_size": 512,
+            "chunk_overlap": 50,
+        },
+    )
+    api.post(
+        "/tables/unit_outputs/indexes/page_text",
+        {"type": "full_text", "field": "text", "artifact_name": "chunks"},
+    )
+    pdf = (
+        Path(__file__).resolve().parents[2]
+        / "lib/pdf/testdata/two_page_text_fixture.pdf"
+    ).read_bytes()
+    api.batch_write(
+        "unit_outputs",
+        {
+            "inserts": {
+                "doc": {
+                    "source": "peer",
+                    "body": "public owner",
+                    "filename": "pages.pdf",
+                    "mime_type": "application/pdf",
+                    "version": "1",
+                    "url": "data:application/pdf;base64,"
+                    + base64.b64encode(pdf).decode("ascii"),
+                }
+            },
+            "sync_level": "enrichments",
+        },
+    )
+    assert _wait_until(
+        lambda: secret in (_statement(api, "unit_outputs", "doc", "brief") or ""),
+        timeout=30,
+    ), api._server.debug_logs()
+    swap(api.s, api.url, "unit_outputs", "page_text", "unit-scope")
+    _create_user(api, "page_reader", [("unit_outputs", "read")])
+    path = "/tables/unit_outputs/query"
+
+    def browse(**scope):
+        return {
+            "hierarchy": {
+                "children": {
+                    "parent": {"level": "source", "id": "doc"},
+                    "level": "unit",
+                    **scope,
+                }
+            },
+            "fields": ["text"],
+            "order_by": [{"field": "_hierarchy.position"}],
+            "limit": 2,
+        }
+
+    def pages(**scope):
+        result = api.post(path, browse(**scope))["responses"][0]["hits"]["hits"]
+        assert secret not in json.dumps(result)
+        return [(hit["_id"], hit["_source"]["text"]) for hit in result]
+
+    assert _wait_until(lambda: len(pages(artifact="pages")) == 2, timeout=30)
+    expected = pages(artifact="pages")
+
+    def check_scoped():
+        _as(api, "page_reader", "page_reader")
+        for scope in ({}, {"artifact": "brief"}):
+            denied = api.request_raw("POST", path, json=browse(**scope))
+            assert denied.status_code == 403, denied.text
+            assert secret not in denied.text and '"hits"' not in denied.text
+        assert pages(artifact="pages") == expected
+        assert pages(index_alias="live") == expected
+
+    check_scoped()
+    permissions = "/auth/v1/users/page_reader/permissions"
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.post(
+        permissions,
+        {"resource": "unit_inputs", "resource_type": "table", "type": "read"},
+    )
+    _as(api, "page_reader", "page_reader")
+    assert pages() == expected
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    revoked = api.request_raw(
+        "DELETE", permissions + "?resource=unit_inputs&resourceType=table"
+    )
+    assert revoked.status_code == 204, revoked.text
+    check_scoped()
+    api._server.restart()
+    check_scoped()
 
 
 @pytest.mark.e2e_resource("antfly_process")
