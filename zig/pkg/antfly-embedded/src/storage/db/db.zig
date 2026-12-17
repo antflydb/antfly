@@ -166287,3 +166287,141 @@ test "frozen passage RaBitQ rebuild compares scoped top 100" {
         }
     }
 }
+
+test "db query capture per-index distances gate votes and grouped evidence before fusion" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var producer = TestAssetProducer{};
+    // The producer returns "generator:abcdef". Only the first 8-byte
+    // chunk matches, so a bound must also remove the second from evidence.
+    const Fixture = struct {
+        fn embed(_: *anyopaque, a: Allocator, _: []const u8, text: []const u8, _: u32) ![]f32 {
+            return a.dupe(f32, if (std.mem.startsWith(u8, text, "gen")) &.{ 1, 0, 0 } else &.{ 0, 1, 0 });
+        }
+    };
+    var context: u8 = 0;
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = producer.producer(), .dense_embedder = .{ .ptr = &context, .dense_embed_fn = Fixture.embed, .deinit_fn = null } } });
+    defer db.close();
+    try db.addIndex(.{ .name = "body_vectors", .kind = .dense_vector, .config_json =
+        \\{"field":"body_vec","dims":3,"metric":"cosine"}
+    });
+    try db.addIndex(.{ .name = "frame_vectors", .kind = .dense_vector, .config_json =
+        \\{"field":"frame_vec","dims":3,"metric":"cosine"}
+    });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "doc:a", .value =
+        \\{"title":"headshot","frame_vec":[1,0,0],"body_vec":[0.6,0.8,0]}
+        },
+        .{ .key = "doc:b", .value =
+        \\{"title":"headshot","frame_vec":[0.6,0.8,0],"body_vec":[1,0,0]}
+        },
+    }, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const contract = @import("../../api/query_contract.zig");
+
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.runUntilIdle();
+    try db.addEnrichment(.{ .name = "summary_v1", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json =
+        \\{"type":"generator","config":{"provider":"antfly","model":"test-generator"}}
+    });
+    try db.addEnrichment(.{ .name = "summary_chunks", .kind = .chunk, .source_artifact_name = "summary_v1", .field = "text", .chunk_size = 8, .chunk_overlap = 0 });
+    try db.addEnrichment(.{ .name = "summary_dense", .kind = .embedding, .field = "text", .source_artifact_name = "summary_chunks", .expected_dims = 3 });
+    try db.addIndex(.{ .name = "summary_vectors", .kind = .dense_vector, .config_json =
+        \\{"field":"dense","dims":3,"embedding_name":"summary_dense","metric":"cosine"}
+    });
+    const chained =
+        \\{"body":"abcdef","title":"portrait"}
+    ;
+    try db.batch(.{ .writes = &.{ .{ .key = "doc:c", .value = chained }, .{ .key = "doc:d", .value = chained } }, .sync_level = .write });
+    try db.runUntilIdle();
+
+    const grouped =
+        \\{"fields":["title"],"hierarchy":{"group_by":{"level":"source","matches":{"fields":[],"limit":3}}},
+    ;
+    const request =
+        \\"embeddings":{"body_vectors":[1,0,0],"summary_vectors":[1,0,0]},
+        \\"merge_config":{"strategy":"rrf","rank_constant":2,"weights":{"summary_vectors":0.5}},
+        \\"index_distance_bounds":{"summary_vectors":{"max_distance":0.3}}}
+    ;
+    for ([_][]const u8{
+        grouped ++ request,
+    }) |body| {
+        var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs", body);
+        defer parsed.deinit(alloc);
+        var result = try db.search(alloc, parsed.req);
+        defer result.deinit();
+        try std.testing.expectEqual(4, result.hits.len);
+        // The passage at cosine 0.60 remains second in its list. Each asset
+        // has one qualifying child and one orthogonal sibling.
+        try std.testing.expectEqualStrings("doc:a", result.hits[1].id);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.25), result.hits[1].score.?, 0.00001);
+        for (result.hits[2..]) |hit| try std.testing.expectEqual(1, hit.chunk_hits.len);
+    }
+    // Losing the frame vote must preserve a hit's score on its other list.
+    var empty = try contract.parsePublicQueryRequest(alloc, null, "docs",
+        \\{"embeddings":{"body_vectors":[1,0,0],"frame_vectors":[0,0,1]},
+        \\ "merge_config":{"strategy":"rrf","rank_constant":2},
+        \\ "index_distance_bounds":{"frame_vectors":{"max_distance":0.3}}}
+    );
+    defer empty.deinit(alloc);
+    var surviving = try db.search(alloc, empty.req);
+    defer surviving.deinit();
+    try std.testing.expectEqual(2, surviving.hits.len);
+    for (surviving.hits) |hit| {
+        try std.testing.expectEqual(1, hit.index_scores.len);
+        try std.testing.expectEqualStrings("body_vectors", hit.index_scores[0].index_name);
+    }
+
+    // Keep lexical votes intact even when one dense list is empty.
+    {
+        var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs",
+            \\{"full_text_search":{"match":"headshot","field":"title"},
+            \\ "embeddings":{"body_vectors":[1,0,0],"frame_vectors":[0,0,1]},
+            \\ "merge_config":{"strategy":"rsf"},
+            \\ "index_distance_bounds":{"frame_vectors":{"max_distance":0.3}}}
+        );
+        defer parsed.deinit(alloc);
+        var result = try db.search(alloc, parsed.req);
+        defer result.deinit();
+        try std.testing.expectEqual(2, result.hits.len);
+        for (result.hits) |hit| {
+            try std.testing.expectEqual(2, hit.index_scores.len);
+            for (hit.index_scores) |score| try std.testing.expect(!std.mem.eql(u8, "frame_vectors", score.index_name));
+        }
+    }
+
+    // A component can return no hits, including boundary ties.
+    for ([_][]const u8{
+        \\{"embeddings":{"frame_vectors":[1,0,0]},"index_distance_bounds":{"frame_vectors":{"max_distance":0}}}
+        ,
+        \\{"embeddings":{"body_vectors":[0,0,1],"frame_vectors":[0,0,1]},
+        \\ "index_distance_bounds":{"frame_vectors":{"max_distance":1},"body_vectors":{"min_distance":1}}}
+        ,
+    }) |body| {
+        var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs", body);
+        defer parsed.deinit(alloc);
+        var result = try db.search(alloc, parsed.req);
+        defer result.deinit();
+        try std.testing.expectEqual(0, result.hits.len);
+    }
+
+    empty.req.profile = true;
+    var response = try contract.encodeQueryResponses(alloc, "docs", empty.req, .{}, surviving);
+    defer response.deinit(alloc);
+    var json = try std.json.parseFromSlice(std.json.Value, alloc, response.json, .{});
+    defer json.deinit();
+    const profile = json.value.object.get("responses").?.array.items[0].object.get("profile").?.object;
+    const indexes = profile.get("dense_indexes").?.object;
+    try std.testing.expectEqual(2, indexes.get("body_vectors").?.object.get("page_hits").?.integer);
+    const second = indexes.get("body_vectors").?.object.get("contributions").?.array.items[1].object;
+    try std.testing.expectEqual(2, second.get("position").?.integer);
+    try std.testing.expectEqual(2, second.get("rank").?.integer);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.6), second.get("score").?.float, 0.00001);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.25), second.get("contribution").?.float, 0.00001);
+    const frames = indexes.get("frame_vectors").?.object;
+    try std.testing.expectEqual(0, frames.get("page_hits").?.integer);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.3), frames.get("max_distance").?.float, 0.00001);
+}

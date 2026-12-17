@@ -522,3 +522,20 @@ func TestQueryRequestMarshalPreservesDirectGraphMetricQuery(t *testing.T) {
 		t.Fatalf("unexpected graph_metric payload: %#v", metric)
 	}
 }
+
+func TestQueryIndexDistanceBoundsRoundTrip(t *testing.T) {
+	var zero float32
+	q := QueryRequest{Indexes: []string{"frames"}, SemanticSearch: "headshot", IndexDistanceBounds: map[string]IndexDistanceBounds{"frames": {MaxDistance: &zero}}}
+	body, err := json.Marshal(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded QueryRequest
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	bounds := decoded.IndexDistanceBounds["frames"]
+	if bounds.MaxDistance == nil || *bounds.MaxDistance != 0 || bounds.MinDistance != nil {
+		t.Fatalf("lost explicit zero distance bound in %s", body)
+	}
+}

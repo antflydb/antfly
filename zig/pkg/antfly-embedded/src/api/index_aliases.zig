@@ -691,7 +691,7 @@ pub fn bindQuery(a: A, root: V, query: *V) !void {
             name.* = .{ .string = try a.dupe(u8, try bindName(a, root, name.string, &fences)) };
         }
     };
-    for ([_][]const u8{ "embeddings", "sparse_embeddings" }) |field| {
+    for ([_][]const u8{ "embeddings", "sparse_embeddings", "index_distance_bounds" }) |field| {
         if (query.object.getPtr(field)) |values| {
             if (values.* == .null) continue;
             if (values.* != .object) return error.InvalidQueryRequest;
@@ -863,10 +863,11 @@ test "alias cutover binds names to one immutable catalog and fences deletion" {
     const new = try std.json.parseFromSliceLeaky(V, s, second, .{});
     try std.testing.expectEqualStrings("a", try resolve(old, "live"));
     try std.testing.expectEqualStrings("b", try resolve(new, "live"));
-    var query = try std.json.parseFromSliceLeaky(V, s, "{\"indexes\":[\"live\"],\"embeddings\":{\"live\":[1,2]},\"filter_query\":{\"term\":{\"live\":\"live\"}}}", .{});
+    var query = try std.json.parseFromSliceLeaky(V, s, "{\"indexes\":[\"live\"],\"embeddings\":{\"live\":[1,2]},\"index_distance_bounds\":{\"live\":{\"max_distance\":0.3}},\"filter_query\":{\"term\":{\"live\":\"live\"}}}", .{});
     try bindQuery(s, old, &query);
     try std.testing.expectEqualStrings("a", query.object.get("indexes").?.array.items[0].string);
     try std.testing.expect(query.object.get("embeddings").?.object.contains("a"));
+    try std.testing.expect(query.object.get("index_distance_bounds").?.object.contains("a"));
     try std.testing.expect(query.object.get("filter_query").?.object.get("term").?.object.contains("live"));
     const rollback = try put(s, second, "live", .{ .index = "a", .expected_index = "b", .idempotency_key = "3" }, ready, 3);
     const replay_after_rollback = try put(s, rollback, "live", .{ .index = "b", .expected_index = "a", .idempotency_key = "2" }, .null, 4);

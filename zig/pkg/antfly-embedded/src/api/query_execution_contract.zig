@@ -3597,6 +3597,7 @@ pub fn encodeQueryRequestWithGraphWireMode(
     if (dense_queries.len > 0 or sparse_queries.len > 0) {
         try appendEmbeddingsField(alloc, &out, &first, dense_queries, sparse_queries);
         try appendEmbeddingLimits(alloc, &out, &first, dense_queries, sparse_queries, req.limit);
+        try appendIndexDistanceBounds(alloc, &out, &first, dense_queries);
     }
     if (req.hierarchy_children != null) {
         // Child traversal is an ordered hierarchy scan rather than a relevance
@@ -4307,6 +4308,32 @@ pub fn appendPrunerField(
         try appendJsonFieldF64(alloc, out, &pruner_first, "std_dev_threshold", pruner.std_dev_threshold);
     }
     try out.append(alloc, '}');
+}
+
+// The generated request decoder rejects unknown fields on older workers.
+// Emit the extension only when needed so unbounded requests stay compatible.
+fn appendIndexDistanceBounds(
+    alloc: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    first: *bool,
+    queries: []const db_mod.types.NamedDenseQuery,
+) !void {
+    var first_index = true;
+    for (queries) |named| {
+        const q = named.query;
+        if (q.min_distance == null and q.max_distance == null) continue;
+        if (first_index) {
+            try appendJsonFieldName(alloc, out, first, "index_distance_bounds");
+            try out.append(alloc, '{');
+        }
+        try appendJsonFieldName(alloc, out, &first_index, named.index_name);
+        try out.append(alloc, '{');
+        var first_bound = true;
+        if (q.min_distance) |v| try appendJsonFieldF32(alloc, out, &first_bound, "min_distance", v);
+        if (q.max_distance) |v| try appendJsonFieldF32(alloc, out, &first_bound, "max_distance", v);
+        try out.append(alloc, '}');
+    }
+    if (!first_index) try out.append(alloc, '}');
 }
 
 /// Candidate budgets belong to each named vector query, independently of the

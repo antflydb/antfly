@@ -54,6 +54,9 @@ pub const RankedResult = struct {
 pub const IndexScore = struct {
     index_name: []const u8,
     score: f64,
+    // Zero means no local fusion provenance (e.g. a raw shard score).
+    rank: u32 = 0,
+    contribution: f64 = 0,
 };
 
 pub const FusionHit = struct {
@@ -139,6 +142,8 @@ fn rrfFuse(alloc: Allocator, results: []const RankedResult, config: FusionConfig
             try gop.value_ptr.index_scores.append(alloc, .{
                 .index_name = index_name,
                 .score = hit.score,
+                .rank = @intCast(rank + 1),
+                .contribution = rrf_score,
             });
         }
     }
@@ -181,7 +186,7 @@ fn rsfFuse(alloc: Allocator, results: []const RankedResult, config: FusionConfig
 
         const score_range = max_score - min_score;
 
-        for (result.hits) |hit| {
+        for (result.hits, 0..) |hit, rank| {
             const normalized = if (score_range > 0)
                 (hit.score - min_score) / score_range
             else
@@ -209,6 +214,8 @@ fn rsfFuse(alloc: Allocator, results: []const RankedResult, config: FusionConfig
             try gop.value_ptr.index_scores.append(alloc, .{
                 .index_name = index_name,
                 .score = hit.score,
+                .rank = @intCast(rank + 1),
+                .contribution = rsf_score,
             });
         }
     }
@@ -253,10 +260,8 @@ fn buildSortedHits(alloc: Allocator, score_map: *std.StringHashMapUnmanaged(Accu
             alloc.free(copied_index_scores);
         }
         for (entry.value_ptr.index_scores.items, 0..) |is, j| {
-            copied_index_scores[j] = .{
-                .index_name = try alloc.dupe(u8, is.index_name),
-                .score = is.score,
-            };
+            copied_index_scores[j] = is;
+            copied_index_scores[j].index_name = try alloc.dupe(u8, is.index_name);
             scores_initialized += 1;
         }
         hits[i] = .{
