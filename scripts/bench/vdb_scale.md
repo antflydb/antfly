@@ -135,8 +135,11 @@ On Linux, `ANTFLY_EXPERIMENT_SCAN_EDGES=1` excludes pages containing
 the first and last 64 bytes of each streamed quantized directory from
 the writer's clean-page discard. For native row admission it also covers
 up to 4 KiB at either end of nodes, node patches, posting states and row
-manifests. All hints share a 32 MiB limit per native sink. The
-`edge_hint_bytes` counter measures page-aligned advice issued. The kernel
+manifests. Full checkpoints use this same policy for node, state and
+manifest records while streaming scoring chunks normally. All hints
+share a 32 MiB limit per native sink. The delta `edge_hint_bytes`
+counter measures page-aligned advice issued on that path. Inspect the
+`dense_admission` stage and device counters for full checkpoints. The kernel
 may still reclaim those pages.
 All file syncs and validation still run.
 The policy can add discard calls and compete with other working sets.
@@ -400,6 +403,46 @@ waits. Include the base separately when comparing native initialization.
 Every window must pass the steady p95 limit. Ingestion throughput uses the
 entire suffix. The final paired live and reopen checks use all rows.
 
+For a paired Linux run with device counters, run
+`python3 scripts/bench/hbc_lifecycle.py /path/to/fixture.log` from the
+repository root. Capture both output streams from one filtered test.
+The report checks ordered recovery, complete debt removal, per-window
+steady p95, the paired live and reopened measurements, and ingestion
+throughput. It requires 20 samples for each reported p95. A regression
+exits nonzero even when the worker is much faster. Use the per-window
+ingest, published and drained arrays alongside the pooled worker p95.
+The physical counters cover the measured phase intervals and exclude
+base setup, reopen and the shared paired probes. Delayed kernel writeback
+can shift costs across intervals. Compare bytes per inserted row alongside
+the logical ratio to WAL bytes. Apply throughput excludes idle time.
+
+To exercise a full base checkpoint as well as deltas, use the following
+eight-window profile in a clean environment. Set
+`ANTFLY_BENCH_DENSE_IO_DEVICE` to the guest device's major and minor
+numbers as described below. Verify 300 read IOPS on that same device in
+`io.max` before starting the fixture. Run the same binary again with `ANTFLY_BENCH_ROWS_FIRST=1` on a
+fresh volume. Capture each run separately and check both reports.
+
+```sh
+export ANTFLY_BENCH_SEARCH_LIFECYCLE=1 ANTFLY_BENCH_ROW_BASE=1
+export ANTFLY_BENCH_DB_POLICY=1 ANTFLY_BENCH_BATCH_RERANK=1
+export ANTFLY_BENCH_REQUIRE_POOLED_P95=1 ANTFLY_BENCH_WINDOWS=8
+export ANTFLY_BENCH_SYNTHETIC_ROWS=20480 ANTFLY_CHECKPOINT_PREFIX=4096
+export ANTFLY_EXPERIMENT_TRIM_ROW_WAL=1 ANTFLY_EXPERIMENT_PACK_ROW_WAL=1
+export ANTFLY_EXPERIMENT_INGEST_ROW_REPACK=1 ANTFLY_EXPERIMENT_BATCH_ROW_REPACK=1
+export ANTFLY_EXPERIMENT_DEFER_AGE_REPACK=1 ANTFLY_EXPERIMENT_SCAN_EDGES=1
+export ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES=1 ANTFLY_EXPERIMENT_PATCH_WINDOW=0
+export ANTFLY_BENCH_RESTART_PATH=fixture
+```
+
+The first wave after publication can pay for cold scoring blocks even when
+metadata is resident. Inspect `first_wave_max_ms` and `age_wait_max_ms`
+alongside warm p95. Worker means include vector loading within reranking.
+The two arms can have very different worker durations and numbers of
+overlapping queries. Use both the sample count and worker time when
+interpreting the pooled latency. A passing focused gate alone does
+not qualify these flags as defaults.
+
 For the three-window synthetic case above with private packing active,
 check the number of `checkpoint_idle` turns per window. The prior planner
 needed two passes in the second and third windows, including a 30-second
@@ -627,6 +670,10 @@ the same 64 MiB limit, falling back to the 64-entry plan if the workspace
 is unavailable or readers are queued. If the entire young remainder
 fits within 16 leaves, one eighth of due leaves rounded up to a whole
 leaf and one eighth of due bytes rounded down, the idle batch can absorb it under the same aggregate cap.
+With packed WAL capture, the planner can take up to 32 young leaves
+when they fit in one quarter of the due count, one quarter of due bytes,
+one quarter of captured bytes and 256 KiB. This second allowance applies
+only to an entire remainder. Larger remainders retain their normal deadlines.
 Young fragments alone never trigger this optimization. The `planned` count in the idle
 probe is a sample capped at 64 before each request. Compare actual
 publication counts and residual debt to measure progress.

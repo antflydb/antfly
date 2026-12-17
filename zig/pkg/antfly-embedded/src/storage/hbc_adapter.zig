@@ -4297,7 +4297,7 @@ const NativePostingRowDebtPlan = struct {
     // instead of invalidating every cached reader again one age window
     // later. Keep due work first and decline partial tails or extra turns.
     const IdleTail = struct {
-        entries: [16]NativePostingRowDebt = undefined,
+        entries: [32]NativePostingRowDebt = undefined,
         len: usize = 0,
         overflow: bool = false,
 
@@ -4334,7 +4334,13 @@ const NativePostingRowDebtPlan = struct {
             // an idle checkpoint. Bound the exception by the actual sealed
             // WAL prefix, never the size of a concurrently growing tail.
             const tiny = self.len <= 2 and extra <= @min(16 * 1024, captured_bytes / 8);
-            if (!tiny and (self.len > (plan.len + 7) / 8 or extra > due_bytes / 8)) return;
+            const ordinary = self.len <= 16 and self.len <= (plan.len + 7) / 8 and extra <= due_bytes / 8;
+            // A packed idle delta already funds a reader handoff. Absorb a
+            // complete small tail only when both the due work and sealed
+            // WAL dominate the extra bytes. Never add a separate checkpoint.
+            const funded = captured_bytes != 0 and self.len <= plan.len / 4 and
+                extra <= @min(256 * 1024, captured_bytes / 4, due_bytes / 4);
+            if (!tiny and !ordinary and !funded) return;
             if (extra +| due_bytes > posting_rows.Policy.hard_bytes) return;
             for (self.entries[0..self.len]) |item| plan.consider(item, std.math.maxInt(u64));
         }
@@ -4343,7 +4349,7 @@ const NativePostingRowDebtPlan = struct {
     // An idle delta already has to stream every byte of a newly created
     // leaf. Fold it before emission when the entire origin and all chunks
     // belong to this WAL. Never fetch an old chunk to fill the batch.
-    fn foldCaptured(self: *@This(), generation: *ExperimentalPostingReadGeneration, latest: *const ExperimentalPostingLatestValues, refs: *const DeltaRowReferences, at: u64, scan: *PostingCheckpointScan) !void {
+    fn foldCaptured(self: *@This(), generation: *ExperimentalPostingReadGeneration, latest: *const ExperimentalPostingLatestValues, refs: *const DeltaRowReferences, at: u64, scan: *PostingCheckpointScan, captured_bytes: u64) !void {
         const buffer = self.workspace orelse return;
         if (self.ingest or self.len == 0 or self.len == buffer.len) return;
         const before_fold = self.len;
@@ -4371,14 +4377,13 @@ const NativePostingRowDebtPlan = struct {
                 if (self.len > before) remaining -= debt.stats.physical_bytes;
             }
         }
-        if (self.len > before_fold) try self.finishResidual(generation, at, scan);
+        if (self.len > before_fold) try self.finishResidual(generation, at, scan, captured_bytes);
     }
 
     // Before folding, a large batch of WAL-owned rows may have overflowed
-    // IdleTail. Re-evaluate only the remaining debt against the same 1/8
-    // bounds. Never spend the tiny WAL exception twice or add a partial
-    // tail when we cannot enumerate all dependencies within budget.
-    fn finishResidual(self: *@This(), generation: *ExperimentalPostingReadGeneration, at: u64, scan: *PostingCheckpointScan) !void {
+    // IdleTail. Re-evaluate only the remaining debt. A successful first
+    // pass would have admitted the whole tail, leaving nothing to add.
+    fn finishResidual(self: *@This(), generation: *ExperimentalPostingReadGeneration, at: u64, scan: *PostingCheckpointScan, captured_bytes: u64) !void {
         var tail = IdleTail{};
         var cursor: ?*ExperimentalPostingReadGeneration = generation;
         var checked: usize = 0;
@@ -4388,7 +4393,7 @@ const NativePostingRowDebtPlan = struct {
                 if (!try self.collectResidual(generation, at, scan, &tail, &checked, &root.row_debts)) return;
             }
         }
-        tail.finish(self);
+        tail.finishWithWal(self, captured_bytes);
     }
 
     fn collectResidual(self: *@This(), generation: *ExperimentalPostingReadGeneration, at: u64, scan: *PostingCheckpointScan, tail: *IdleTail, checked: *usize, debts: anytype) !bool {
@@ -6118,11 +6123,20 @@ const StagedExperimentalPostingCheckpoint = struct {
     staged: posting_segment_store_mod.StagedCheckpointSegment,
 };
 
-const StreamingPostingDeltaWriter = struct {
+const StreamingPostingWriter = struct {
     retain_edges: bool,
     alloc: Allocator,
     sink: *lsm_backend.storage_io.AtomicWriteSink,
     writer: vectorindex_posting_segment.StreamingWriter,
+
+    fn init(alloc: Allocator, sink: *lsm_backend.storage_io.AtomicWriteSink, manager: ?*resource_manager_mod.ResourceManager) @This() {
+        return .{
+            .retain_edges = builtin.os.tag == .linux and (if (manager) |rm| rm.dense_scan_edges else @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SCAN_EDGES")),
+            .alloc = alloc,
+            .sink = sink,
+            .writer = vectorindex_posting_segment.StreamingWriter.init(alloc),
+        };
+    }
 
     fn appendValueAt(self: *@This(), id: u64, kind: vectorindex_posting_segment.EntryKind, sequence: u64, bytes: []const u8) !void {
         try self.appendValueBorrowedAt(id, kind, sequence, bytes);
@@ -6456,12 +6470,7 @@ const ExperimentalPostingCheckpointBuild = struct {
         var staged_writer = try self.staging_store.beginStagedCheckpointSegment(self.segment_generation);
         self.delta_open_ns = elapsedSince(open_start);
         defer staged_writer.deinit();
-        var writer: StreamingPostingDeltaWriter = .{
-            .retain_edges = builtin.os.tag == .linux and (if (self.resource_manager) |rm| rm.dense_scan_edges else @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SCAN_EDGES")),
-            .alloc = build_alloc,
-            .sink = staged_writer.output(),
-            .writer = vectorindex_posting_segment.StreamingWriter.init(build_alloc),
-        };
+        var writer = StreamingPostingWriter.init(build_alloc, staged_writer.output(), self.resource_manager);
         defer writer.writer.deinit();
         const append_start = nowNs();
         var result = try HBCIndex.appendExperimentalPostingDeltaFromGenerationMode(
@@ -13380,9 +13389,13 @@ pub const HBCIndex = struct {
 
         var staged_writer = try posting_store.beginStagedCheckpointSegment(segment_generation);
         defer staged_writer.deinit();
-        var writer = vectorindex_posting_segment.StreamingWriter.init(alloc);
-        defer writer.deinit();
         const sink = staged_writer.output();
+        // Full consolidation stages a new base without a retained prefix.
+        // Use the same bounded scan metadata hints as delta publication.
+        // Row payloads and nested directories still stream through the sink.
+        var output = StreamingPostingWriter.init(alloc, sink, foreground_manager);
+        const writer = &output.writer;
+        defer writer.deinit();
 
         var row_chunks = std.AutoHashMapUnmanaged(u64, void).empty;
         defer row_chunks.deinit(alloc);
@@ -13421,7 +13434,7 @@ pub const HBCIndex = struct {
             )) orelse continue;
             defer packed_node_value.deinit(alloc);
             const packed_node = packed_node_value.bytes;
-            try writer.appendValueAt(sink, node_id, .base, covered_source_sequence, packed_node);
+            try output.appendValueAt(node_id, .base, covered_source_sequence, packed_node);
             base_reclaimer.observe(packed_node);
             posting_count += 1;
             if (try experimentalPostingStreamingCheckpointValue(
@@ -13449,7 +13462,7 @@ pub const HBCIndex = struct {
                 var posting_state_value = resolved_posting_state;
                 defer posting_state_value.deinit(alloc);
                 const posting_state = posting_state_value.bytes;
-                try writer.appendValueAt(sink, node_id, .posting_state, covered_source_sequence, posting_state);
+                try output.appendValueAt(node_id, .posting_state, covered_source_sequence, posting_state);
                 base_reclaimer.observe(posting_state);
             }
             {
@@ -13467,7 +13480,7 @@ pub const HBCIndex = struct {
                     defer quantized_value.deinit(alloc);
                     const quantized = quantized_value.bytes;
                     if (posting_rows.isManifest(quantized)) {
-                        try appendRowCheckpoint(alloc, &writer, sink, generation, node_id, covered_source_sequence, quantized, &row_chunks, segment_generation, &base_reclaimer);
+                        try appendRowCheckpoint(alloc, &output, null, generation, node_id, covered_source_sequence, quantized, &row_chunks, segment_generation, &base_reclaimer);
                         try row_leaves.put(alloc, node_id, {});
                     } else if (node_id == metadata.root_node) {
                         try writer.appendValueAt(sink, node_id, .quantized_checkpoint, covered_source_sequence, quantized);
@@ -14091,7 +14104,7 @@ pub const HBCIndex = struct {
         defer if (workspace) |buffer| alloc.free(buffer);
         var row_plan = if (row_repack) |policy| generation.planRows(repack_at_ns, policy.ingest, workspace, if (foreground_manager != null and foreground_manager.?.dense_pack_row_wal) policy.wal_bytes else 0) else NativePostingRowDebtPlan{};
         if (workspace != null and foreground_manager.?.dense_pack_row_wal) {
-            if (refs) |*plan| try row_plan.foldCaptured(generation, &latest, plan, repack_at_ns, &scan);
+            if (refs) |*plan| try row_plan.foldCaptured(generation, &latest, plan, repack_at_ns, &scan, row_repack.?.wal_bytes);
         }
         // Bounded, oldest-first per-leaf work; no broad scan of every segment
         // and no global age that makes an unrelated new leaf immediately due.
@@ -35603,10 +35616,44 @@ test "native posting row debt is revision scoped oldest first and bounded" {
     }
     // A young leaf cannot trigger a checkpoint or displace due debt.
     // Multiple overlays may advertise the same resolved leaf.
+    const young = NativePostingRowDebt.observe(stats, null, 100);
+    var packed_storage: [180]NativePostingRowDebt = undefined;
+    var funded = NativePostingRowDebtPlan{ .workspace = &packed_storage };
+    var residual = NativePostingRowDebtPlan.IdleTail{};
+    for (0..164) |i| {
+        var item = if (i < 137) early else young;
+        item.stats.identity.leaf = i + 1;
+        item.stats.physical_bytes = 8192;
+        residual.observe(&funded, item, 101);
+    }
+    try std.testing.expectEqual(27, residual.len);
+    residual.finish(&funded);
+    try std.testing.expectEqual(137, funded.len);
+    residual.finishWithWal(&funded, 27 * 8192 * 4 - 1);
+    try std.testing.expectEqual(137, funded.len);
+    residual.entries[0].stats.physical_bytes += 5 * 8192 + 1;
+    residual.finishWithWal(&funded, 2 * 1024 * 1024);
+    try std.testing.expectEqual(137, funded.len);
+    residual.entries[0].stats.physical_bytes = 8192;
+    var oversized = residual;
+    for (165..171) |id| {
+        var another = young;
+        another.stats.identity.leaf = id;
+        oversized.observe(&funded, another, 101);
+    }
+    try std.testing.expect(oversized.overflow);
+    oversized.finishWithWal(&funded, 2 * 1024 * 1024);
+    try std.testing.expectEqual(137, funded.len);
+    funded.ingest = true;
+    residual.finishWithWal(&funded, 1394406);
+    try std.testing.expectEqual(137, funded.len);
+    funded.ingest = false;
+    residual.finishWithWal(&funded, 1394406);
+    try std.testing.expectEqual(164, funded.len);
+
     var storage: [10]NativePostingRowDebt = undefined;
     var batched = NativePostingRowDebtPlan{ .workspace = &storage };
     var tail = NativePostingRowDebtPlan.IdleTail{};
-    const young = NativePostingRowDebt.observe(stats, null, 100);
     tail.observe(&batched, young, 101);
     tail.observe(&batched, young, 101);
     tail.finish(&batched);
