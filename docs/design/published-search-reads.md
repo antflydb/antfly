@@ -183,7 +183,11 @@ each of the two alternating write sizes on both branches.
   branch afterward. The small 16-shard replay case permits only a typed
   busy or stale scan during writes and requires materialization before
   and after, exact counts and complete proofs on every read.
-  The 120,000-row unbounded control still permits a budget rejection.
+  The unbounded control previously permitted a budget rejection. The
+  additive scan folds one owner at a time even with compound predicates.
+  Count hits separately from histogram mass when no time predicate
+  proves a timestamp exists. An extra document without a timestamp in
+  the empty-range test must add one hit and leave every bin unchanged.
   These durations include setup and teardown and are not benchmarks.
 - [ ] Verify nested statistics, joins, and hosted and provisioned
   fallback paths outside the pinned reduction. Preserve explicit
@@ -253,7 +257,7 @@ each of the two alternating write sizes on both branches.
   qualification open until the failure is explained and addressed.
   Three isolated repeats passed in 146, 145 and 150 seconds with
   `pytest -q e2e/antfly/test_hourly_statement.py -k 'distributed and 120000'`.
-  The fixture now retains a bounded synthetic response for HTTP 5xx.
+  The fixture now retains a bounded synthetic response for HTTP errors.
   Passing repeats do not identify the original error.
 - [ ] Qualify hosted and provisioned parity, hybrid aggregation and
   hierarchy, scoped exclusions, deferred projections and highlighting,
@@ -382,9 +386,32 @@ two at offset one without changing an exact total of 40. For hybrid
 fusion, aggregating just the returned hits would silently omit members
 of the component lists. The concurrent test changes a field omitted
 from projection and compares the epoch in all four buckets to the
-projected body. This path excludes graph expansion, score transforms
-and mixed full-domain and named reductions. Those remain separate
-qualification work. The v0.3.x API has no named relation syntax.
+projected body. A mixed query collects the full filtered domain before
+taking the named prefix. Require an exact filtered total and a three-row
+page on one and three shards. All 15 HTTP cases passed with this check.
+Graph expansion, score transforms and full-domain reduction over several
+text-only lists remain separate qualification work. The v0.3.x API has
+no named relation syntax.
+
+### Compound hourly scans
+
+Both lines reproduced HTTP 422 at 120,000 rows when a positive term
+and an exclusion were added to the time range. The predicate required
+a scan, but the coordinator only used its per-owner fold after a
+materialization declined. Direct primary reductions went through the
+flat row ceiling instead. Select the fold by the output algebra.
+Require flat, unsorted, unclipped date counts with min_doc_count 1.
+Keep owner page limits, duplicate identity rejection, workspace limits
+and explicit request budgets. Timestamp mass is an additional check
+only when the source range proves every row belongs in a bucket.
+
+Run `python -m pytest -q e2e/antfly/test_hourly_statement.py -k
+'distributed or bounded_scan or empty_ranges'` in each Zig tree with
+the local server. The unbounded control must now succeed. All five focused
+cases passed on main in 207.42 s and v0.3.x in 222.23 s. Both stripped
+server builds and both sets of 15 coordinator and contract checks
+passed. Native Sources passed seven checks per branch including restart.
+The main aggregation suite passed 15 cases and v0.3.x passed 10.
 
 ### Fenced primary history
 

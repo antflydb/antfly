@@ -765,6 +765,10 @@ def test_aggregations_read_named_relations(stateful_api, num_shards):
         },
     )["responses"][0]
     assert filtered.get("status", 200) == 200, filtered
+    assert len(filtered.get("shard_reads", [])) == num_shards, filtered
+    expected = sum(i % 2 == 0 for i in _TEXT_IDS)
+    assert filtered["aggregations"]["all"]["buckets"][0]["doc_count"] == expected
+    assert filtered["hits"]["total"] == {"value": expected, "relation": "exact"}
     assert _bucket_keys(filtered, "all") == {"active"}
     page_counts = filtered["aggregations"]["page"]["buckets"]
     assert page_counts == [{"key": "active", "doc_count": 3}], page_counts

@@ -248,7 +248,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             payload["filter_query"] = {"term": {"path": "/other", "value": hours[0]}}
             payload["exclusion_query"] = {"term": {"path": "/other", "value": hours[1]}}
         response = session.post(api.url + table + "/query", json=payload, timeout=180)
-        if response.status_code >= 500:
+        if response.status_code >= 400:
             # Keep the server diagnostic when concurrent reads fail. A
             # count alone loses the distinction between admission, owner
             # and query execution errors. This fixture uses synthetic data.
@@ -326,12 +326,16 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         if mode == "empty_ranges":
             unbounded = read(api.s, restrict=False)
             assert successful(unbounded), unbounded
+            # An unbounded scan can include documents without a timestamp.
+            # Hit totals come from the rows, never from histogram mass.
+            confirm_batch(api, name, {"a_missing": {"other": hours[0]}}, indexed=True)
+            n += 1
+            sparse = read(api.s, restrict=False)
+            assert successful(sparse), sparse
             return
     if mode == "distributed":
         control = read(api.s, restrict=False)
-        assert control in (("http_422",), ("query_422",)) or successful(control), (
-            control
-        )
+        assert successful(control), control
     quiet = read(api.s)
     assert successful(quiet), quiet
     if mode == "bounded_scan" and not rounds:

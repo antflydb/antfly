@@ -10943,7 +10943,8 @@ fn projectRankedPage(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, 
 // Recover list membership before global fusion discards losing rows.
 // Only the final page receives field projection.
 fn statementRelations(req: db_mod.types.SearchRequest) bool {
-    return req.relation_aggregations_json.len != 0 and req.aggregations_json.len == 0 and
+    return req.relation_aggregations_json.len != 0 and
+        (req.aggregations_json.len == 0 or req.full_text_queries.len <= 1 or req.dense_queries.len != 0) and
         (req.full_text_queries.len != 0 or req.full_text != null or req.dense_queries.len != 0) and
         req.sparse_queries.len == 0 and req.sparse == null and req.dense == null and
         req.limit != 0 and !req.count_only and req.graph_retrievers.len == 0 and req.graph_queries.len == 0 and
@@ -11024,7 +11025,7 @@ const StatementRows = struct {
 };
 
 fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
-    if (req.dense_queries.len != 0) return rankedShardRequest(a, req);
+    if (req.dense_queries.len != 0 or req.relation_aggregations_json.len != 0) return rankedShardRequest(a, req);
     if (req.aggregations_json.len == 0 or primaryReduction(req) or try temporalReduction(a, req)) return rankedShardRequest(a, req);
     const requests = try query_api.parseAggregationRequestsJson(a, req.aggregations_json);
     defer query_api.freeAggregationRequests(a, requests);
@@ -11044,7 +11045,17 @@ fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest
 pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
     if (req.relation_aggregations_json.len != 0) {
         if (!statementRelations(req)) return null;
-        return rankedShardRequest(alloc, try statementWindow(req));
+        var window = try statementWindow(req);
+        if (window.aggregations_json.len != 0 and window.dense_queries.len == 0) {
+            // A full-domain reduction needs all matches. Its named page
+            // and list reductions still use the original request window.
+            const shapes = try query_api.parseAggregationRequestsJson(alloc, window.aggregations_json);
+            defer query_api.freeAggregationRequests(alloc, shapes);
+            if (!aggregation_contract.supportsStatementRows(shapes)) return null;
+            window.aggregations_json = "";
+            window.limit = aggregationFullResultBudget();
+        }
+        return rankedShardRequest(alloc, window);
     }
     const temporal = try temporalReduction(alloc, req);
     if ((!queryNeedsDistributedTextStats(req) and !statement_fusion.vectorOnly(req) and !primaryReduction(req) and !temporal) or req.native_query_cut != null or req.minimum_revision != null or
@@ -11273,12 +11284,16 @@ fn reducePinnedTemporal(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
 /// supplies an exact bounded page on its original transaction. Release that
 /// page before reading the next one. The coordinator retains only bin counts
 /// and duplicate-key guards, never a second copy of the whole corpus.
-fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, requested_limit: u32, reason: ?[]const u8, out: *query_api.QueryResponseMeta) !?db_mod.types.SearchResult {
+fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, requested_limit: u32, partitioned: bool, reason: ?[]const u8, out: *query_api.QueryResponseMeta) !?db_mod.types.SearchResult {
     const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
     defer query_api.freeAggregationRequests(alloc, requests);
-    // temporalStatementConstraints has already ruled out nested, clipped
-    // and non-date requests. Gap filling requires the global extent.
-    for (requests) |h| if (h.min_doc_count != 1 or h.sort_order.len != 0) return null;
+    // Additivity depends on output shape, independently of whether the
+    // source predicate is representable by a temporal materialization.
+    // Gap filling, clipping and nested reductions need global state.
+    if (requests.len == 0) return null;
+    for (requests) |h| if (!std.mem.eql(u8, h.type, "date_histogram") or
+        h.min_doc_count != 1 or h.sort_order.len != 0 or h.size != 0 or h.from != 0 or
+        h.algebraic_join != null or h.aggregations.len != 0) return null;
     const Bucket = aggregation_contract.SearchAggregationBucket;
     const Map = std.AutoHashMapUnmanaged(i128, Bucket);
     const maps = try alloc.alloc(Map, requests.len);
@@ -11350,7 +11365,10 @@ fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
                     try map.put(alloc, instant, .{ .key_json = key, .count = bucket.count });
                 }
             }
-            if (mass != rows.hits.len) return error.InvalidRemoteResponse;
+            // Only an exact source time range proves every matching
+            // row contributes a timestamp. A general scan may also
+            // contain rows missing this field. Count hits separately.
+            if (partitioned and mass != rows.hits.len) return error.InvalidRemoteResponse;
         }
         if (i == 0) {
             meta.aggregation_results = partial.aggregation_results;
@@ -11409,9 +11427,11 @@ fn executeRankedStatement(alloc: std.mem.Allocator, group_ids: []const u64, req:
             error.StatementScanRequired => meta.aggregation_execution = "scan_temporal_materialization_declined",
             else => return err,
         }
+    }
+    if (temporal or primaryReduction(req)) {
         // Drop every partial before collecting complete rows from the same
         // readers. Never reopen the shard or mix scan and index domains.
-        if (try scanPinnedHistograms(alloc, req, group_ids, readers, requested_limit, meta.aggregation_execution, out)) |result| return result;
+        if (try scanPinnedHistograms(alloc, req, group_ids, readers, requested_limit, temporal, if (temporal) meta.aggregation_execution else "scan", out)) |result| return result;
     }
     const routed_pins = @TypeOf(readers[0].value) == RoutedRankedPin;
     if (routed_pins and (req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit))
@@ -11496,7 +11516,7 @@ fn executeRankedStatement(alloc: std.mem.Allocator, group_ids: []const u64, req:
     else
         try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, results, if (full_rows) 0 else req.offset, if (full_rows) @intCast(@max(1, total)) else req.limit, null);
     errdefer merged.deinit();
-    if (routed_pins or (aggregate and fuse_lists)) {
+    if (routed_pins or (aggregate and (fuse_lists or relation != null))) {
         if (aggregate) {
             if (!aggregation_contract.supportsStatementRows(requests)) return error.UnsupportedQueryRequest;
             if (!fuse_lists and (merged.total_hits_relation != .exact or merged.hits.len != total or merged.total_hits != total))
@@ -11509,7 +11529,7 @@ fn executeRankedStatement(alloc: std.mem.Allocator, group_ids: []const u64, req:
             if (aggregation_contract.containsDateHistogram(requests) and meta.aggregation_execution == null) meta.aggregation_execution = "scan";
             try applyAggregationResults(alloc, req, domain, .{}, &meta);
             if (!fuse_lists) try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, req.offset, if (req.count_only) 0 else req.limit);
-            try projectRankedPage(alloc, req, &merged);
+            if (relation == null) try projectRankedPage(alloc, req, &merged);
         }
     } else {
         if (numeric) {
