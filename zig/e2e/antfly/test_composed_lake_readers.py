@@ -417,6 +417,7 @@ def test_composed_lake_preparation_reuses_pins_and_keeps_restart_cursors(
                 requirements = query["read_requirements"]
                 assert requirements["visibility"] == "published"
                 assert requirements["after_write"]
+                prior = metrics()
             deadline = time.monotonic() + setup_timeout
             conflicts = 0
             while True:
@@ -440,6 +441,22 @@ def test_composed_lake_preparation_reuses_pins_and_keeps_restart_cursors(
                         }, value
                         conflicts += 1
                     else:
+                        if (
+                            publication_barrier
+                            and value.get("code") != "index_rebuilding"
+                        ):
+                            # Metrics are cached for five seconds. Keep the
+                            # failing response and sample once after expiry.
+                            time.sleep(6)
+                            delta = {
+                                key: count - prior.get(key, 0)
+                                for key, count in metrics().items()
+                                if key.startswith("antfly_lake_query_unavailable_")
+                                and count > prior.get(key, 0)
+                            }
+                            pytest.fail(
+                                f"Published barrier failed {value}, unavailable deltas {delta}"
+                            )
                         assert (
                             value.get("code") == "index_rebuilding"
                             and value.get("retryable") is True
