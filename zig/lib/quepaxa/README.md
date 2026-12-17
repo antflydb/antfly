@@ -634,6 +634,9 @@ the public client loses a committed write's reply.
 The metadata-only fixture compares exact SQL catalog receipts after a
 lost reply, loss of quorum, and two cold majority restarts. It checks
 the physical table IDs and descriptions through both recovered voters.
+It also creates, renames, and drops a query source through the prepared
+catalog path. Both survivors must return the original receipt for each
+operation after the source is gone.
 [Catalog receipt recovery](../../bench/consensus/README.md#metadata-catalog-replies-after-writer-loss)
 
 The shared rolling restart test runs the full metadata and data stack on
@@ -782,6 +785,20 @@ transaction using earlier document versions aborts across both ranges.
 Raft's destination checkpoint activates the split decoder floor before
 publication, while every voter can confirm support.
 [Automatic split recovery test](../../e2e/antfly/test_backup_restore.py)
+
+A published restore retains its bootstrap identity. Split planning checks
+the published owner against the current placement. The first split prepare
+can initialize missing projection bounds from the ordered owner descriptor.
+An explicitly stored range, including a full-keyspace range, takes precedence.
+Overwrite publication retires the replaced table's QuePaxa placements in
+the catalog transaction that removes its ranges. A pending voter replacement
+and an overwrite reservation exclude each other.
+
+The [restore scenarios](../../e2e/antfly/test_backup_restore.py) exercise
+online merge and automatic split on restored three-range tables with both
+engines. The split case reads the restored documents and all 96 later writes
+through every data endpoint. The five-voter QuePaxa overwrite case checks
+that the old physical owner has no remaining placement intents.
 
 The hosted outage-replacement case stops a voter, allows metadata to reserve and
 activate a replacement, and reopens a cold successor quorum. The quorum recovers

@@ -255,13 +255,21 @@ pub fn admittedAssignment(a: std.mem.Allocator, store: anytype, group: u64, shar
     for (intents) |intent| {
         const record = intent.record;
         if (record.group_id != shard or record.metadata_version == 0 or record.bootstrap_mode != .quepaxa_genesis) continue;
-        const raw = try store.quepaxaReplicaAdmissionJson(a, group, .{
+        var request: placement.AdmissionRequest = .{
             .group_id = shard,
             .node_id = record.local_node_id,
             .store_id = intent.store_id,
             .split = reservation,
-        });
+        };
+        var raw = try store.quepaxaReplicaAdmissionJson(a, group, request);
+        // A published restore retains its original bootstrap identity. Only
+        // retry a negative source lookup, never a private split destination.
+        if (reservation == null and std.mem.eql(u8, raw, "null")) {
+            request.restore = true;
+            raw = try store.quepaxaReplicaAdmissionJson(a, group, request);
+        }
         if (try std.json.parseFromSliceLeaky(?placement.Admission, a, raw, .{})) |admission| {
+            if (request.restore and !(admission.restore_owner orelse continue).published) continue;
             if (admission.successor) |successor| {
                 if (reservation != null or !admission.genesis.matchesSuccessorPlacement(intent)) continue;
                 return .{ .genesis = admission.genesis, .source_epoch = successor.ready.predecessor_epoch + 1 };

@@ -1305,6 +1305,7 @@ class ThreeByThreeBackupCluster:
         backend="raft",
         data_backend: str | None = None,
         automatic_split_bytes: int | None = None,
+        shard_limits: tuple[int, int] = (1, 2),
         automatic_merge_age_ms: int | None = None,
         metadata_binary: str | None = None,
         data_binary: str | None = None,
@@ -1342,6 +1343,7 @@ class ThreeByThreeBackupCluster:
             self.process_env["ANTFLY_QUEPAXA_PEER_KEY"] = secrets.token_hex(32)
             self.catalog_incarnation = secrets.token_hex(16)
         self.online_merge_enabled = online_merge_enabled
+        self.shard_limits = shard_limits
         self.automatic_split_bytes = automatic_split_bytes
         self.automatic_merge_age_ms = automatic_merge_age_ms
         self.host = "127.0.0.1"
@@ -1436,7 +1438,8 @@ class ThreeByThreeBackupCluster:
                 "default_shards_per_table": 1,
                 "disable_shard_alloc": False,
                 "max_shard_size_bytes": self.automatic_split_bytes,
-                "max_shards_per_table": 2,
+                "min_shards_per_table": self.shard_limits[0],
+                "max_shards_per_table": self.shard_limits[1],
             }
             if self.automatic_split_bytes is not None
             else {}
@@ -3161,6 +3164,7 @@ def _admit_metadata_transition(
 def _exercise_online_document_merge(
     cluster,
     *,
+    restore_before_merge=False,
     after_accept=None,
     before_merge=None,
     expect_online=True,
@@ -3187,12 +3191,15 @@ def _exercise_online_document_merge(
         table_config["schema"] = schema
     if indexes is not None:
         table_config["indexes"] = indexes
-    _create_full_roster_table(
-        cluster,
-        session,
-        table_name,
-        table_config,
-    )
+    if restore_before_merge:
+        table_name, _ = _three_by_three_cluster_backup_restore(cluster, session=session)
+    else:
+        _create_full_roster_table(
+            cluster,
+            session,
+            table_name,
+            table_config,
+        )
     if timings:
         timings.mark("parent.create")
     assert wait_until(
@@ -3420,6 +3427,8 @@ def _exercise_online_document_merge(
                 for intent in snapshot["placement_intents"]
                 if int(intent["record"]["group_id"]) == group
             } == set(cluster.data_node_ids)
+    if restore_before_merge:
+        documents = {**_backup_source_docs(), **documents}
     for key, expected in documents.items():
         actual = wait_until(
             lambda key=key: _lookup_doc_from_url(
@@ -3660,11 +3669,17 @@ def _create_full_roster_table(
 
 
 def _prepare_oversized_split(
-    cluster: ThreeByThreeBackupCluster, session: requests.Session, table: str
+    cluster: ThreeByThreeBackupCluster,
+    session: requests.Session,
+    table: str,
+    *,
+    restored: bool = False,
 ) -> tuple[tuple[int, set[int]], dict]:
-    _create_full_roster_table(cluster, session, table, {"num_shards": 1})
+    if not restored:
+        _create_full_roster_table(cluster, session, table, {"num_shards": 1})
+    shard_count = 3 if restored else 1
     initial = wait_until(
-        lambda: cluster.fully_replicated_topology(table, shard_count=1),
+        lambda: cluster.fully_replicated_topology(table, shard_count=shard_count),
         timeout_s=90.0,
         interval_s=0.5,
     )
@@ -3679,7 +3694,7 @@ def _prepare_oversized_split(
     }
     _batch_cluster_docs_when_writable(cluster, session, table, inserts=rows)
     split = wait_until(
-        lambda: cluster.fully_replicated_topology(table, shard_count=2),
+        lambda: cluster.fully_replicated_topology(table, shard_count=shard_count + 1),
         timeout_s=180.0,
         interval_s=0.5,
     )
@@ -4012,6 +4027,44 @@ def test_five_voter_cluster_backup_restore_overwrites_public_table(
     )
 
 
+def _backup_source_docs() -> dict:
+    return {
+        "0:backup": {
+            "title": "Three by Three Alpha",
+            "content": "low range backup and restore coverage",
+        },
+        "8:backup": {
+            "title": "Three by Three Middle",
+            "content": "middle range backup and restore coverage",
+        },
+        "z:backup": {
+            "title": "Three by Three Omega",
+            "content": "high range backup and restore coverage",
+        },
+    }
+
+
+@both_replication_backends
+def test_published_restore_merges_online(three_by_three_backup_cluster):
+    _exercise_online_document_merge(
+        three_by_three_backup_cluster, restore_before_merge=True
+    )
+
+
+@_replication_backends(automatic_split_bytes=32 * 1024, shard_limits=(3, 4))
+def test_published_restore_splits_under_write_load(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    with requests.Session() as session:
+        table, table_id = _three_by_three_cluster_backup_restore(
+            cluster, session=session
+        )
+        split, rows = _prepare_oversized_split(cluster, session, table, restored=True)
+        assert split[0] == table_id
+        expected = {**_backup_source_docs(), **rows}
+        for endpoint in cluster.data_api_urls:
+            assert_workload_state(session, endpoint, table, table_id, rows=expected)
+
+
 def _three_by_three_cluster_backup_restore(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
     *,
@@ -4047,20 +4100,7 @@ def _three_by_three_cluster_backup_restore(
     )
     original_table_id, original_group_ids = original_topology
 
-    source_docs = {
-        "0:backup": {
-            "title": "Three by Three Alpha",
-            "content": "low range backup and restore coverage",
-        },
-        "8:backup": {
-            "title": "Three by Three Middle",
-            "content": "middle range backup and restore coverage",
-        },
-        "z:backup": {
-            "title": "Three by Three Omega",
-            "content": "high range backup and restore coverage",
-        },
-    }
+    source_docs = _backup_source_docs()
     batch = _seed_cluster_docs_when_writable(cluster, session, table_name, source_docs)
     if batch is not None:
         assert batch["inserted"] == len(source_docs)
@@ -4472,6 +4512,13 @@ def _three_by_three_cluster_backup_restore(
         "restore reused source shard groups: "
         f"source={original_group_ids}, restored={restored_group_ids}"
     )
+    if overwrite and cluster.backend == "quepaxa":
+        assert wait_until(
+            lambda: cluster.table_absent_on_all_metadata_nodes(
+                table_name, original_table_id, original_group_ids
+            ),
+            timeout_s=30,
+        ), cluster.debug_logs()
 
     for api_url in cluster.data_api_urls:
         assert_workload_state(

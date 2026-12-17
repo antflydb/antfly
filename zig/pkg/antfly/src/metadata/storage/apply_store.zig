@@ -38828,7 +38828,7 @@ pub const ApplyStore = struct {
                 metadataSnapshotProjectionBit(.relation_writer) | metadataSnapshotProjectionBit(.topology_activation) | metadataSnapshotProjectionBit(.metadata_incarnation),
             .apply_restore_staging, .reserve_sql_catalog_restore, .accept_sql_catalog_progress => metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.restore_staging) | metadataSnapshotProjectionBit(.table) |
                 metadataSnapshotProjectionBit(.range) | metadataSnapshotProjectionBit(.table_transition_fence) | metadataSnapshotProjectionBit(.catalog_revision) |
-                (if (tag == .reserve_sql_catalog_restore or tag == .accept_sql_catalog_progress) metadataSnapshotProjectionBit(.topology_activation) else 0),
+                (if (tag == .apply_restore_staging) placement_retirement else metadataSnapshotProjectionBit(.topology_activation)),
             .publish_secret_collection => metadataSnapshotProjectionBit(.secret_collection),
             .apply_store_root_enrollment => metadataSnapshotProjectionBit(.store_root_enrollment),
             .ack_initial_fk_retirement => metadataSnapshotProjectionBit(.fk_initial_replica) | metadataSnapshotProjectionBit(.fk_initial_retire),
@@ -38837,7 +38837,7 @@ pub const ApplyStore = struct {
             .apply_store_report_baseline => metadataSnapshotProjectionBit(.store) | metadataSnapshotProjectionBit(.store_report_cursor) | metadataSnapshotProjectionBit(.store_report_baseline) | metadataSnapshotProjectionBit(.store_report_generation),
             .apply_sql_graph_preparation => metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.metadata_incarnation),
             .apply_sql_lock_scope => metadataSnapshotProjectionBit(.sql_notifications) | metadataSnapshotProjectionBit(.system_catalog) | (metadataSnapshotProjectionBit(.sql_lock_scopes) | metadataSnapshotProjectionBit(.sql_lock_work) | metadataSnapshotProjectionBit(.sql_lock_connections) | metadataSnapshotProjectionBit(.sql_lock_ledger)),
-            .apply_sql_prepared_transaction => metadataSnapshotProjectionBit(.sql_publication_decision_journal) | metadataSnapshotProjectionBit(.sql_notifications) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.sql_prepared_transactions) | (metadataSnapshotProjectionBit(.sql_lock_scopes) | metadataSnapshotProjectionBit(.sql_lock_work) | metadataSnapshotProjectionBit(.sql_lock_connections) | metadataSnapshotProjectionBit(.sql_lock_ledger)) |
+            .apply_sql_prepared_transaction => placement_retirement | metadataSnapshotProjectionBit(.sql_publication_decision_journal) | metadataSnapshotProjectionBit(.sql_notifications) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.sql_prepared_transactions) | (metadataSnapshotProjectionBit(.sql_lock_scopes) | metadataSnapshotProjectionBit(.sql_lock_work) | metadataSnapshotProjectionBit(.sql_lock_connections) | metadataSnapshotProjectionBit(.sql_lock_ledger)) |
                 metadataSnapshotProjectionBit(.restore_staging) | metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.range) |
                 metadataSnapshotProjectionBit(.table_transition_fence) | metadataSnapshotProjectionBit(.catalog_revision) |
                 metadataSnapshotProjectionBit(.relation_source) | metadataSnapshotProjectionBit(.relation_names) |
@@ -44147,6 +44147,7 @@ pub const ApplyStore = struct {
             try @import("../schema_validation/dependencies.zig").isLeased(txn, group_id, old.table.table_id)) return false;
         const fence = try self.loadTableTransitionFenceTxn(txn, group_id, old.table.table_id);
         if (fence.active() or try backupCohortLocksTableTxn(txn, group_id, old.table.table_id) or
+            try self.tableHasPendingQuePaxaSuccessorTxn(txn, group_id, old.table.table_id) or
             try self.extensionOwnsTableTxn(txn, group_id, old.table.name)) return false;
         var membership: topology_protocol.RangeMembershipAccumulator = .{};
         for (old.ranges) |range| {
@@ -46133,6 +46134,7 @@ pub const ApplyStore = struct {
                             for (old.ranges) |range| {
                                 var key_buf: [256]u8 = undefined;
                                 try txn.put(try restore_staging.identityKey(&key_buf, group_id, .group, range.group_id), &command.id);
+                                try self.retireQuePaxaPlacementsTxn(txn, group_id, range.group_id);
                                 try txn.delete(try rangeKeyForGroup(&key_buf, group_id, range.group_id));
                                 try self.deleteTableRangeIndexTxn(txn, group_id, old.table.table_id, range.group_id);
                                 try self.deleteActiveRestoreRangeIndexTxn(txn, group_id, range.group_id);
@@ -46467,10 +46469,7 @@ pub const ApplyStore = struct {
                 for (range_group_ids) |range_group_id| {
                     var range_key_buf: [160]u8 = undefined;
                     const range_key = try rangeKeyForGroup(&range_key_buf, group_id, range_group_id);
-                    var genesis_key_buf: [192]u8 = undefined;
-                    if (try stagingGet(txn, try placementGenesisKeyForGroup(&genesis_key_buf, group_id, range_group_id)) != null) {
-                        try self.retireQuePaxaPlacementsTxn(txn, group_id, range_group_id);
-                    }
+                    try self.retireQuePaxaPlacementsTxn(txn, group_id, range_group_id);
                     try txn.delete(range_key);
                     try self.deleteTableRangeIndexTxn(txn, group_id, drop.table_id, range_group_id);
                     try self.deleteActiveRestoreRangeIndexTxn(txn, group_id, range_group_id);
@@ -54905,6 +54904,7 @@ pub const ApplyStore = struct {
 
     fn retireQuePaxaPlacementsTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, shard: u64) !void {
         var key: [192]u8 = undefined;
+        if (try stagingGet(txn, try placementGenesisKeyForGroup(&key, group, shard)) == null) return;
         const prefix = try std.fmt.bufPrint(&key, "\x00\x00__metadata__:metadata_placement:{d}:{d}:", .{ group, shard });
         var placements: std.ArrayList(struct { node: u64, version: u64 }) = .empty;
         defer placements.deinit(self.alloc);
@@ -56026,10 +56026,13 @@ pub const ApplyStore = struct {
             try stagingGet(txn, try nativeReturnCutoverKey(&key, group, proof.source_group_id)) != null) return null;
         var source_genesis = (try loadQuePaxaPlacementGenesisTxn(a, txn, group, proof.source_group_id)) orelse return null;
         defer source_genesis.deinit();
-        if (source_genesis.value.table_id != table_id or source_genesis.value.restore_reservation != null)
-            return null;
+        if (source_genesis.value.table_id != table_id) return null;
         const source_raw = (try stagingGet(txn, try rangeKeyForGroup(&key, group, proof.source_group_id))) orelse return null;
         const source = try decodeRangeRecord(a, source_raw);
+        if (source_genesis.value.restore_reservation) |restore| {
+            const owner = (try restoreReplicaOwnerTxn(a, txn, group, source_genesis.value, restore, null)) orelse return null;
+            if (!owner.published) return null;
+        }
         if (source_genesis.value.fk_reservation) |fk| {
             // An initially private child retains its genesis after release.
             // The public range and consumed reservation authorize later splits.
@@ -56045,6 +56048,7 @@ pub const ApplyStore = struct {
         const table_raw = (try stagingGet(txn, try tableKeyForGroup(&key, group, table_id))) orelse return null;
         const table = try decodeTableRecord(a, table_raw);
         if (!initial_placement.splitEligible(table, source)) return null;
+        if (source_genesis.value.restore_reservation == null and !initial_placement.eligible(table, source)) return null;
         return .{ .table = table, .range = initial_placement.splitDestination(split) orelse return null };
     }
 
@@ -56331,7 +56335,8 @@ pub const ApplyStore = struct {
         }
 
         if (!initial_placement.supportsHostedVoterCount(table.desired_replica_count) or
-            (try self.loadTableTransitionFenceTxn(txn, metadata_group, table.table_id)).active()) return null;
+            (try self.loadTableTransitionFenceTxn(txn, metadata_group, table.table_id)).active() or
+            try restoreStagingReplacesTableTxn(txn, metadata_group, table.table_id)) return null;
         const raw_incarnation = (try stagingGet(txn, try metadataIncarnationKeyForGroup(&key, metadata_group))) orelse return null;
         const incarnation = (try decodeMetadataIncarnationRecord(raw_incarnation)).incarnation;
         const application = (try successorApplicationTxn(a, txn, metadata_group, incarnation, genesis.value, table, range)) orelse return null;
@@ -56730,6 +56735,7 @@ pub const ApplyStore = struct {
             version.* = intent.record.metadata_version;
         }
         if (phase == .reserve) {
+            if (try restoreStagingReplacesTableTxn(txn, metadata_group, plan.table_id)) return null;
             for (plan.successor) |member| {
                 const node = (try self.loadNodeRecordTxn(txn, metadata_group, member.node_id)) orelse return null;
                 defer metadata_table_manager.freeNode(self.alloc, node);

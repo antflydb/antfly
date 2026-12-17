@@ -298,8 +298,11 @@ pub fn writePlacementJson(value: anytype, writer: anytype, comptime optional: []
 }
 
 pub fn splitEligible(table: manager.TableRecord, source: manager.RangeRecord) bool {
-    return eligible(table, source) and supportsHostedVoterCount(table.desired_replica_count) and
-        table.storage.engine == .local and table.storage_migration == null and table.sql_materialized_view_id == null;
+    // The source is already public; a completed restore remains part of
+    // its identity. Ordered split apply separately verifies that identity.
+    return eligibleRestore(table, .quepaxa) and source.restore_backup_id.len == 0 and
+        source.restore_artifact_backup_id.len == 0 and table.storage.engine == .local and
+        table.storage_migration == null and table.sql_materialized_view_id == null;
 }
 
 pub fn splitDestination(record: transition_state.SplitTransitionRecord) ?manager.RangeRecord {

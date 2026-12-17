@@ -1280,8 +1280,6 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             try context.ensureActive();
             if ((access != .retained_merge and !self.publicServing()) or self.binding.native_first or
                 !std.mem.eql(u8, table_name, self.binding.table)) return error.OnlineSourceScopeChanged;
-            if (access != .rewrite_source and self.binding.restore_binding != null)
-                return error.OnlineSourceScopeChanged;
             var quorum = self.workWait(context.cancellation);
             quorum.clock.deadline_ns = @min(quorum.clock.deadline_ns.?, quorum.clock.deadlineFrom(.{
                 .deadline_ns = context.deadline_ns,
@@ -1308,7 +1306,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     if (!capture.token.equals(current)) return error.ShardWorkChanged;
                     capture.cut = .{
                         .configuration = current.configuration,
-                        .requires_live_route = mount.binding.fk_reservation != null,
+                        .requires_live_route = mount.binding.fk_reservation != null or mount.binding.restore_binding != null,
                     };
                     if (!capture.inspect) return;
                     const projection = mount.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
@@ -1363,8 +1361,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const group = self.peer.log.config.group;
             const state = merge.state;
             const transition = merge.placement.retained_merge orelse return error.OnlineSourceScopeChanged;
-            if (self.binding.native_first or self.binding.restore_binding != null or
-                !std.mem.eql(u8, table_name, self.binding.table) or merge.placement.node != self.peer.log.config.node or
+            if (self.binding.native_first or !std.mem.eql(u8, table_name, self.binding.table) or
+                merge.placement.node != self.peer.log.config.node or
                 group != state.scope.fence.owner_group_id or transition != state.scope.fence.transition_id or
                 state.phase != .release or merge.cancel) return error.OnlineSourceScopeChanged;
             try merge_write.validate(req, state, group);
@@ -2267,8 +2265,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.UnsupportedTableCommand;
                 switch (private.*) {
                     .merge => |merge| {
-                        if (self.split_authority == null or self.binding.restore_binding != null)
-                            return error.UnsupportedTableCommand;
+                        if (self.split_authority == null) return error.UnsupportedTableCommand;
                         try merge_write.validate(req, merge.state, group);
                         if (req.online_source) |command| if (command == .seal_dag_handoff and
                             !std.meta.eql(command.seal_dag_handoff.cuts[0].catalog_incarnation, self.binding.metadata_incarnation))
@@ -2293,13 +2290,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     },
                 }
             } else if (req.split_transition) |command| {
-                if (self.split_authority == null or self.binding.native_first or self.binding.restore_binding != null or
+                if (self.split_authority == null or self.binding.native_first or
                     work_token == null or proposal_receipt != null or identity != null or
                     fence.protocol == metadata.CatalogRouteFence.decision_protocol or
                     !std.meta.eql(req, types.BatchRequest{ .split_transition = command, .sync_level = .write }))
                     return error.UnsupportedTableCommand;
             } else if (req.split_checkpoint) |ack| {
-                if (self.split_authority == null or self.binding.native_first or self.binding.restore_binding != null or
+                if (self.split_authority == null or self.binding.native_first or
                     work_token == null or proposal_receipt != null or identity != null or
                     fence.protocol == metadata.CatalogRouteFence.decision_protocol or ack.kind != .source_ack or
                     ack.source_group_id != group or ack.range_start.len != 0 or ack.range_end.len != 0 or ack.history_policy != null or
@@ -2404,8 +2401,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         return error.UnsupportedTableCommand;
                     try local.storage_db_relational_integrity_topology_contract.validateBackupControlBatch(req);
                 } else if (control.fence.role == .split_source) {
-                    if (work_token == null or identity != null or self.binding.restore_binding != null or
-                        fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.ShardWorkChanged;
+                    if (work_token == null or identity != null or fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.ShardWorkChanged;
                     if (!std.meta.eql(req, types.BatchRequest{ .sync_level = .write, .relational_topology = control }) or
                         !std.meta.eql(control, TopologyCommand{ .action = control.action, .fence = control.fence }))
                         return error.InvalidBatchRequest;
@@ -2525,16 +2521,6 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
                 !std.mem.eql(u8, self.binding.table, table)) return error.TopologyChanged;
-            // The immutable restore binding remains on a public voter after
-            // publication. Bind history controls to that exact namespace.
-            // submitRows also requires the live public route and descriptor.
-            if (self.binding.restore_binding) |binding| {
-                if (!binding.target.eql(.{
-                    .table_id = fence.table_id,
-                    .shard_id = fence.route.identity_namespace.shard_id,
-                    .range_id = fence.route.identity_namespace.range_id,
-                })) return error.IdentityNamespaceMismatch;
-            }
             if (command.requiredProtocol() > decoder_version) return error.ChangefeedCapabilityUnsupported;
             const source = &self.apply.write_source;
             const deadline = source.catalog.routeFenceDeadline(fence) orelse source.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
@@ -2872,10 +2858,16 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                                     return error.SplitSourceProjectionNotReady;
                             }
                             if (plan == .idempotent) return;
-                            const projected = try projection.currentRange(temp, group);
-                            const original_end = if (observation.state) |state| state.original_range_end else projected.end;
-                            if (!std.mem.eql(u8, projected.start, source_range.start_key) or
-                                !std.mem.eql(u8, original_end, source_range.end_key orelse "")) return error.TopologyChanged;
+                            if (command.kind == .prepare and observation.range_missing and observation.state == null and observation.terminal == null) {
+                                const bounds = (owner orelse return error.TopologyChanged).initial_range orelse return error.TopologyChanged;
+                                if (!std.mem.eql(u8, bounds.start, source_range.start_key) or
+                                    !std.mem.eql(u8, bounds.end, source_range.end_key orelse "")) return error.TopologyChanged;
+                            } else {
+                                const projected = try projection.currentRange(temp, group);
+                                const original_end = if (observation.state) |state| state.original_range_end else projected.end;
+                                if (!std.mem.eql(u8, projected.start, source_range.start_key) or
+                                    !std.mem.eql(u8, original_end, source_range.end_key orelse "")) return error.TopologyChanged;
+                            }
                         } else if (req.split_checkpoint) |ack| {
                             var observation = try projection.observeSplitControl(temp, group);
                             defer observation.deinit(temp);
@@ -3082,8 +3074,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const group = self.peer.log.config.group;
             const table = self.binding.table;
-            if (self.binding.native_first or self.binding.restore_binding != null or !self.publicServing())
-                return error.UnsupportedTableCommand;
+            if (self.binding.native_first or !self.publicServing()) return error.UnsupportedTableCommand;
             if (record.source_group_id != group or !std.mem.eql(u8, record.table_contract.table_name, table) or
                 fence.route.group_id != group or fence.route.execution != .replicated or fence.table_id != self.binding.table_id or
                 fence.metadata_group_id != self.binding.metadata_group or
@@ -3211,8 +3202,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const group = self.peer.log.config.group;
             const table = self.binding.table;
-            if (self.binding.native_first or self.binding.restore_binding != null or !self.publicServing())
-                return error.UnsupportedTableCommand;
+            if (self.binding.native_first or !self.publicServing()) return error.UnsupportedTableCommand;
             if (record.source_group_id != group or fence.route.group_id != group or fence.route.execution != .replicated or
                 fence.table_id != self.binding.table_id or fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
@@ -3563,6 +3553,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         }
 
         fn checkRouting(self: *@This(), table: []const u8, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, req: types.BatchRequest, control: ?*const merge_write.OrderedAdmission, has_ordered_control: bool) !*const table_manager.TableRecord {
+            // A published restore keeps its physical namespace through
+            // later routing changes, including splits and merges.
+            if (self.binding.restore_binding) |binding| {
+                if (!binding.target.eql(.{
+                    .table_id = fence.table_id,
+                    .shard_id = fence.route.identity_namespace.shard_id,
+                    .range_id = fence.route.identity_namespace.range_id,
+                })) return error.IdentityNamespaceMismatch;
+            }
             const online_merge = if (control) |private| private.* == .merge else false;
             const materialized_refresh = if (control) |private|
                 private.* == .rewrite and private.rewrite.input.rewrite_donor.?.replacement_fence != null
