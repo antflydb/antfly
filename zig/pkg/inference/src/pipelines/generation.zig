@@ -8011,10 +8011,15 @@ pub const NativeGenerationPipeline = struct {
     fn plannedStepServes(self: *const NativeGenerationPipeline) bool {
         const gemma_requested = self.gpt_config.family != .gemma or
             std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1");
-        // Qwen 3.5's step is opt-in (`ANTFLY_GPT_PLAIN_KV_QWEN35=1`) until it
-        // is measured against the eager decode.
-        if (gpt_arch.qwen35PlainStepServes(&self.gpt_config))
-            return std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV_QWEN35") orelse "", "1");
+        // Qwen 3.5's step (LightOnOCR-3) is the default on Metal, where it
+        // decodes 155 tok/s against the eager decode's 144 with the same
+        // tokens (M4 Max, 0.8B, text and image prompts). Elsewhere it is
+        // opt-in until measured. ANTFLY_GPT_PLAIN_KV_QWEN35=0/1 overrides.
+        if (gpt_arch.qwen35PlainStepServes(&self.gpt_config)) {
+            const choice = platform.env.getenv("ANTFLY_GPT_PLAIN_KV_QWEN35") orelse
+                return self.cb.kind() == .metal;
+            return std.mem.eql(u8, choice, "1");
+        }
         return gpt_arch.plainKvServes(&self.gpt_config) and gemma_requested;
     }
 
