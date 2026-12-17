@@ -984,7 +984,7 @@ test "relational index system online snapshot locator resumes immutable rows and
                 if ((try db.finishOnlineSourceArtifact(descriptor, .none)).complete) break;
             } else return error.TestExpectedSourceImportCompletion;
             try std.testing.expectEqual(descriptor.total_bytes, (try db.describeOnlineSourceArtifact(scope, .none)).total_bytes);
-            for ([_][]const u8{ donor_path, path }) |owner_path| {
+            for ([_][]const u8{ donor_path, path }, 0..) |owner_path, replica| {
                 const root = try @import("source_pin.zig").pathAlloc(alloc, owner_path, scope);
                 defer alloc.free(root);
                 const artifact_path = try std.fmt.allocPrint(alloc, "{s}/source.afb2", .{root});
@@ -993,6 +993,52 @@ test "relational index system online snapshot locator resumes immutable rows and
                 defer alloc.free(stored);
                 try std.testing.expect(stored.len > descriptor.total_bytes);
                 try std.testing.expect(std.mem.indexOf(u8, stored, large[128..192]) == null);
+                const backups = @import("../../common/backup_files.zig");
+                const envelope = try std.fs.path.join(alloc, &.{ owner_path, "directory.key" });
+                defer alloc.free(envelope);
+                var request: backups.DirectorySourceArtifact = .{
+                    .path = artifact_path,
+                    .envelope = envelope,
+                    .owner = if (replica == 0) "source-donor" else "source-replica",
+                    .keyring = ring_path,
+                    .source_pin = scope.pin(),
+                };
+                const limit = stored.len + 4096;
+                const report = try backups.verifyDirectorySourceArtifact(alloc, io, request, limit);
+                defer alloc.free(report);
+                const parsed = try std.json.parseFromSlice(std.json.Value, alloc, report, .{});
+                defer parsed.deinit();
+                const fields = parsed.value.object;
+                var digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(stored, &digest, .{});
+                try std.testing.expectEqualStrings("directory_source_artifact", fields.get("format").?.string);
+                try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), fields.get("sha256").?.string);
+                try std.testing.expectEqualStrings(&std.fmt.bytesToHex(scope.pin(), .lower), fields.get("source_pin").?.string);
+                try std.testing.expectEqualStrings("a", fields.get("key_dependency").?.object.get("key_reference").?.string);
+                try std.testing.expectEqual(@as(i64, @intCast(descriptor.total_bytes)), fields.get("logical_bytes").?.integer);
+                try std.testing.expectEqual(@as(i64, @intCast(stored.len)), fields.get("size_bytes").?.integer);
+                try std.testing.expectEqualStrings(if (replica == 0) "xchacha20-poly1305" else "aes256-gcm", fields.get("source_cipher").?.string);
+                if (replica == 0) continue;
+                try std.testing.expectError(error.BackupInputLimitExceeded, backups.verifyDirectorySourceArtifact(alloc, io, request, stored.len));
+                request.source_pin[0] ^= 1;
+                try std.testing.expectError(error.SourceSnapshotCorrupt, backups.verifyDirectorySourceArtifact(alloc, io, request, limit));
+                request.source_pin = scope.pin();
+                const copy = try std.fmt.allocPrint(alloc, "{s}-damaged", .{path});
+                defer alloc.free(copy);
+                request.path = copy;
+                stored[stored.len / 2] ^= 1;
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = copy, .data = stored });
+                try std.testing.expectError(error.SourceSnapshotCorrupt, backups.verifyDirectorySourceArtifact(alloc, io, request, limit));
+                stored[stored.len / 2] ^= 1;
+                const prefix_size = try @import("source_artifact_file.zig").physicalSize(db.core.primary_store_owner.storageMount(), 64 * 1024);
+                try std.testing.expect(prefix_size < stored.len);
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = copy, .data = stored[0..@intCast(prefix_size)] });
+                try std.testing.expectError(error.SourceSnapshotCorrupt, backups.verifyDirectorySourceArtifact(alloc, io, request, limit));
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = copy, .data = stored });
+                const extra = try std.Io.Dir.cwd().openFile(io, copy, .{ .mode = .read_write });
+                defer extra.close(io);
+                try extra.writePositionalAll(io, "!", stored.len);
+                try std.testing.expectError(error.SourceSnapshotCorrupt, backups.verifyDirectorySourceArtifact(alloc, io, request, limit));
             }
         }
         var receipt: pages.Progress = .{ .version = 2, .transition_id = 77, .donor_group_id = 2, .receiver_group_id = 3, .receiver_namespace = scope.receiver_namespace, .attempt = scope.copy_attempt, .source = .{ .namespace = scope.fence.namespace, .pin_digest = try certificate.digest(), .applied_index = certificate.cut.applied_index, .retention = .{ .epoch = 1, .after_sequence = certificate.cut.retained_start } }, .phase = .rows, .tail_sequence = certificate.cut.retained_start };

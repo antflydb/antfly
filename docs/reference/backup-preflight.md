@@ -813,6 +813,18 @@ different path. Record a `directory_source_control` inventory entry with
 verifier authenticates the entire encrypted control under its original
 name and reports the cipher without returning the payload.
 
+For a complete retained encrypted online source file, run
+`antfly storage verify-directory-source-artifact <file> <directory.key> <owner-id> <keyring> <source-pin>`.
+Use the original source scope's 64-character lowercase hexadecimal pin.
+A receiving replica has its own envelope and ciphertext digest, even
+when the transfer uses the same logical certificate. Inventory each
+copy as `directory_source_artifact` with its `owner`, `envelope`,
+`source_pin`, `sha256` and `envelope_sha256`. The verifier authenticates
+the local file and reports its cipher and logical byte count. Compare
+the physical digest to the trusted inventory. A partial transfer cannot
+clear retirement. Complete the transfer or account for its removal before
+retrying the audit.
+
 For each retained live manifest journal or live manifest checkpoint, run
 `antfly storage verify-directory-manifest <manifest-file> <directory.key> <owner-id> <keyring> <journal|checkpoint> <id> <sequence>`.
 A journal's sequence is the first edit sequence from its retained segment

@@ -785,7 +785,154 @@ class HybridProofPolicy(unittest.TestCase):
                 )
 
 
+def function_flow(source, name):
+    """Read a named Zig function through its closing brace, ignoring comments."""
+    start = source.index(f"fn {name}(")
+    # Limit lexing for the large storage and HTTP modules.
+    indent = source[source.rfind("\n", 0, start) + 1 : start].removesuffix("pub ")
+    end = source.index("\n" + indent + "}", start) + len(indent) + 2
+    return "".join(token.value for token in tokens(source[start:end]))
+
+
 class QueryAuthorizationPolicy(unittest.TestCase):
+    def test_filtered_lookup_capabilities_and_public_entry_points(self):
+        # New adapters that promise owner-side filtering need integration coverage.
+        capability = "supports_credential_filtered_lookup"
+        public = "lookupVisibleDocument"
+        raw = "lookupWithReadinessRetry"
+        methods = {capability, public, raw}
+        seen = Counter()
+        for package in ("antfly", "antfly-embedded"):
+            root = ROOT / package / "src"
+            for path in root.rglob("*.zig"):
+                source = path.read_text()
+                if not any(method in source for method in methods):
+                    continue
+                relative = path.relative_to(ROOT).as_posix()
+                for owner, method in operations(source, methods):
+                    if method in methods:
+                        seen[(relative, owner, method)] += 1
+        boundary_path = "antfly-embedded/src/api/table_read_source.zig"
+        self.assertEqual(
+            seen,
+            Counter(
+                {
+                    ("antfly/src/api/http_server.zig", public, raw): 1,
+                    (
+                        "antfly/src/api/http_server.zig",
+                        "executeMcpGetDocument",
+                        public,
+                    ): 1,
+                    ("antfly/src/api/httpx_handler.zig", "lookupKeyImpl", public): 1,
+                    (
+                        "antfly/src/api/kernel_owner_source.zig",
+                        "readSource",
+                        capability,
+                    ): 1,
+                    ("antfly/src/api/table_reads.zig", "source", capability): 3,
+                    ("antfly/src/api/table_reads.zig", "physicalSource", capability): 2,
+                    (boundary_path, "lookup", capability): 1,
+                    (boundary_path, "lookupGroupLocal", capability): 1,
+                }
+            ),
+        )
+        boundary = (ROOT / boundary_path).read_text()
+        self.assertIn(
+            "supports_credential_filtered_lookup:bool=false,",
+            "".join(t.value for t in tokens(boundary)),
+        )
+        for name in ("lookup", "lookupGroupLocal"):
+            flow = function_flow(boundary, name)
+            self.assertIn(
+                "if(opts.credential_filter_json.len!=0and!self.supports_credential_filtered_lookup)returnerror.UnsupportedCredentialFilter;",
+                flow[: flow.index("BoundaryAbi.call(")],
+            )
+
+    def test_http_and_mcp_recheck_derived_artifacts_before_document_release(self):
+        api = ROOT / "antfly/src/api"
+        flow = function_flow(
+            (api / "http_server.zig").read_text(), "lookupVisibleDocument"
+        )
+        read = flow.index(".lookupWithReadinessRetry(")
+        self.assertIn("request.row_policy_credential=&identity;", flow[:read])
+        self.assertIn(".allows=ProducerRead.allowsRead", flow[:read])
+        release = flow.index(".filterPublicLookupArtifactProjection(", read)
+        response = flow.index("returnresult;", release)
+        self.assertIn("result.json=visible;", flow[release:response])
+        self.assertIn("result.expected_content_digest=null;", flow[release:response])
+
+    def test_filtered_lookup_requires_owner_acknowledgement(self):
+        api = ROOT / "antfly/src/api"
+        public = function_flow(
+            (api / "http_server.zig").read_text(), "lookupVisibleDocument"
+        )
+        self.assertIn(
+            "options.credential_filter_json=filterorelse",
+            public[
+                public.index("resolveEffectiveRowFilterJson(") : public.index(
+                    "lookupWithReadinessRetry("
+                )
+            ],
+        )
+        remote = function_flow(
+            (api / "table_reads.zig").read_text(), "lookupRemoteWithFence"
+        )
+        self.assertIn(".credential_filter_json=opts.credential_filter_json,", remote)
+        client = function_flow(
+            (api / "http_client.zig").read_text(), "fetchGroupLookupWithOptions"
+        )
+        self.assertIn("DocumentReadRequest.encodeWithFilter(", client)
+        self.assertIn(
+            "if(options.credential_filter_json.len!=0and!db_mod.types.supportsCredentialFilter(options))returnerror.InvalidArgument;",
+            client,
+        )
+        self.assertIn(
+            'if(options.credential_filter_json.len!=0and!std.mem.eql(u8,resp.header("X-Antfly-Credential-Filter-Applied")orelse"","1"))returnerror.InvalidResponse;',
+            client[: client.index("constversion=for(resp.headers)")],
+        )
+        owner = function_flow(
+            (api / "httpx_handler.zig").read_text(), "internalGroupLookupKey"
+        )
+        dispatch = owner.index("self.internalGroupOperations().lookup(")
+        self.assertIn(
+            "if(credential_filter.len!=0and(lookup_options.seed_plan_bodyor!db_mod.types.supportsCredentialFilter(lookup_options.opts)))",
+            owner[:dispatch],
+        )
+        self.assertIn(
+            "lookup_options.opts.credential_filter_json=credential_filter;",
+            owner[:dispatch],
+        )
+        self.assertIn(
+            'if(credential_filter.len!=0)tryctx.setHeader("X-Antfly-Credential-Filter-Applied","1");',
+            owner[dispatch:],
+        )
+
+    def test_lookup_checks_logical_row_before_column_and_artifact_projection(self):
+        db = (ROOT / "antfly-embedded/src/storage/db/db.zig").read_text()
+        lookup = function_flow(db[db.index("    pub fn lookup(self: *DB,") :], "lookup")
+        self.assertIn(
+            "if(opts.credential_filter_json.len!=0and!types.supportsCredentialFilter(opts))returnerror.UnsupportedCredentialFilter;",
+            lookup[: lookup.index("opts.relational_topology_json")],
+        )
+        self.assertIn(
+            "if(special.any()oropts.credential_filter_json.len!=0)returnself.lookupVersionedSnapshot(alloc,key,opts,&probe);",
+            lookup,
+        )
+        flow = function_flow(db, "lookupPrimarySnapshotWithPreparedProjection")
+        check = flow.index(
+            "if(!trydb_query_graph.storedDocMatchesPatternFilter(alloc,key,logical_document,opts.credential_filter_json))returnnull;"
+        )
+        self.assertIn("constfiltered=opts.credential_filter_json.len!=0;", flow[:check])
+        self.assertIn(
+            "ordinal_row!=nulland(filteredordirect_fields==null)", flow[:check]
+        )
+        for projection in (
+            "projectWithOutputPolicy(",
+            "projectLookupStoredBytesWithPlanAndOutput(",
+        ):
+            self.assertLess(check, flow.index(projection))
+        self.assertIn(".read_txn=probe", flow[check:])
+
     def test_composed_queries_revalidate_all_workers_and_saved_source(self):
         source = (ROOT / "antfly/src/api/http_server.zig").read_text()
         start = source.index("fn handleAdmittedPublicGlobalMultiQueryWithCancellation(")
@@ -1125,6 +1272,28 @@ class QueryAuthorizationPolicy(unittest.TestCase):
 
 
 class StorageKeyPolicy(unittest.TestCase):
+    def test_online_source_storage_inherits_the_mount(self):
+        db = ROOT / "antfly-embedded/src/storage/db"
+        # Publication, both ends of transfer, and online replay share the
+        # logical byte view. Verification sidecars need the same protection.
+        for file, function, operation in (
+            ("source_pin", "preparePublication", "verifySourceCertificateReader("),
+            ("source_artifact_transfer", "read", ".reader().readAt("),
+            ("source_artifact_transfer", "receive", ".append(chunk.data)"),
+            ("source_artifact_transfer", "finish", "stepReader("),
+            ("online_merge_snapshot", "executeJson", "ObjectReader.openReader("),
+        ):
+            with self.subTest(file=file, function=function):
+                body = function_flow((db / f"{file}.zig").read_text(), function)
+                start = body.index("Artifact.init(")
+                end = body.index(operation, start)
+                self.assertIn(".storageMount()", body[start:end])
+                self.assertIn(".pin()", body[start:end])
+                if "stepReader(" in body:
+                    self.assertIn(".verifierKey()", body[body.index("stepReader(") :])
+                self.assertNotIn("file.writePositionalAll(", body)
+                self.assertNotIn("file.writer(", body)
+
     def test_new_dependency_reports_use_shared_descriptor_writer(self):
         operations = Counter()
         for package in ("antfly", "antfly-embedded"):
@@ -1780,6 +1949,34 @@ class ScratchPolicy(unittest.TestCase):
                 ("mapArtifact", "mmap"),
                 ("mapSnapshot", "copyIndexValueTo"),
             ],
+        )
+
+    def test_lite_staging_rechecks_mount_and_denies_protected_mappings(self):
+        source = (
+            ROOT / "antfly-embedded/src/storage/lite/artifact_staging.zig"
+        ).read_text()
+        self.assertIn(
+            "if(mount.requiresArtifactProtection()).pendingelse.plaintext",
+            function_flow(source, "inherit"),
+        )
+        for name, mount, use in (
+            ("open", "mount", "self.materialized()"),
+            ("prepareImport", "destination", "cached_start=null"),
+        ):
+            flow = function_flow(source, name)
+            self.assertIn(
+                f"if(self.protected()!={mount}.requiresArtifactProtection())returnerror.ArtifactProtectionChanged;",
+                flow[: flow.index(use)],
+            )
+        mapped = function_flow(source, "map")
+        self.assertIn(
+            "if(self.protected())returnerror.MappedArtifactUnsupported;",
+            mapped[: mapped.index("mapArtifact(")],
+        )
+        snapshot = function_flow(source, "mapSnapshot")
+        self.assertIn(
+            "if(docs.file.requiresArtifactProtection()or(trysnapshot.readFile()).requiresArtifactProtection())returnerror.MappedArtifactUnsupported;",
+            snapshot[: snapshot.index("privateArtifactFile(")],
         )
 
     def test_preexisting_files_and_indirect_writes(self):

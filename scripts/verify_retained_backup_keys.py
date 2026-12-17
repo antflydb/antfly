@@ -42,6 +42,8 @@ from recovery.archives import (
 )
 from recovery.evidence import enrollment_envelopes, file_generation, unique_fields
 from recovery.key_dependency import (
+    source_artifact_cipher,
+    valid_source_pin,
     ARCHIVE_CIPHERS,
     RAFT_SNAPSHOT_OWNER,
     RUN_CIPHERS,
@@ -379,6 +381,7 @@ def inventory(raw):
             "directory_index_wal": ("owner", "envelope", "envelope_sha256"),
             "directory_index_control": ("owner", "envelope", "envelope_sha256"),
             "directory_source_control": ("owner", "envelope", "envelope_sha256"),
+            "directory_source_artifact": ("owner", "envelope", "envelope_sha256"),
             "directory_manifest_artifact": ("owner", "envelope", "envelope_sha256"),
             "directory_index_artifact": ("owner", "envelope", "envelope_sha256"),
             "raft_cohort_snapshot": ("owner", "cohort", "scope"),
@@ -484,6 +487,11 @@ def inventory(raw):
                 raise ValueError(
                     f"invalid index WAL identity or envelope digest at index {i}"
                 )
+        if fmt == "directory_source_artifact" and (
+            not valid_source_pin(copy.get("source_pin"))
+            or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
+        ):
+            raise ValueError(f"invalid source pin or envelope digest at index {i}")
         if fmt == "directory_source_control" and (
             copy.get("control_name") not in SOURCE_CONTROL_NAMES
             or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
@@ -1078,6 +1086,8 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             suites = counts("wal_cipher_counts", WAL_CIPHERS)
         elif fmt == "directory_manifest_artifact":
             suites = counts("manifest_cipher_counts", MANIFEST_CIPHERS)
+        elif fmt == "directory_source_artifact":
+            suites = {source_artifact_cipher(copy)}
         elif fmt in ("directory_index_control", "directory_source_control"):
             suites = suite(copy.get("control_cipher"), WAL_CIPHERS.values())
         elif fmt == "directory_index_artifact":
@@ -1106,7 +1116,9 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
         add(
             role,
             copy["wrapping_key_id"],
-            copy.get("index_name"),
+            copy["source_pin"]
+            if fmt == "directory_source_artifact"
+            else copy.get("index_name"),
             suites,
             descriptor=envelope,
         )
@@ -1855,7 +1867,12 @@ def directory_artifact_identity(copy):
     is_source_control = copy["format"] == "directory_source_control"
     is_wal = copy["format"] == "directory_wal_segment" or is_index_wal
     is_index = copy["format"] == "directory_index_artifact"
-    if is_source_control:
+    if copy["format"] == "directory_source_artifact":
+        command_name, position_fields = (
+            "verify-directory-source-artifact",
+            ("source_pin",),
+        )
+    elif is_source_control:
         command_name, position_fields = (
             "verify-directory-source-control",
             ("control_name",),
@@ -1975,7 +1992,15 @@ def verify_directory_artifact(
             )
         ):
             return {"status": "unverified", "reason": "invalid_identity"}
-        if is_index_control or is_source_control:
+        if copy["format"] == "directory_source_artifact":
+            suite = source_artifact_cipher(report)
+            counts = {suite: 1}
+            details = {
+                "source_cipher": suite,
+                "logical_bytes": report["logical_bytes"],
+                "size_bytes": report["size_bytes"],
+            }
+        elif is_index_control or is_source_control:
             suite = report["control_cipher"]
             if suite not in WAL_CIPHERS.values():
                 return {"status": "unverified", "reason": "archive_cipher_unverified"}
@@ -2704,6 +2729,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
             "directory_index_wal": args.directory_keyring,
             "directory_index_control": args.directory_keyring,
             "directory_source_control": args.directory_keyring,
+            "directory_source_artifact": args.directory_keyring,
             "directory_manifest_artifact": args.directory_keyring,
             "directory_index_artifact": args.directory_keyring,
             PHYSICAL_FORMAT: args.directory_keyring,
@@ -2743,6 +2769,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         "directory_index_wal",
         "directory_index_control",
         "directory_source_control",
+        "directory_source_artifact",
         "directory_manifest_artifact",
         "directory_index_artifact",
     ):

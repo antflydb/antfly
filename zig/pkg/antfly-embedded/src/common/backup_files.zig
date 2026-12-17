@@ -410,6 +410,32 @@ pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: Direct
     }, .{ .emit_null_optional_fields = false });
 }
 
+pub const DirectorySourceArtifact = struct {
+    path: []const u8,
+    envelope: []const u8,
+    owner: []const u8,
+    keyring: []const u8,
+    source_pin: [32]u8,
+};
+
+pub fn verifyDirectorySourceArtifact(alloc: Allocator, io: std.Io, request: DirectorySourceArtifact, max_input: u64) ![]u8 {
+    if (std.mem.allEqual(u8, &request.source_pin, 0)) return error.InvalidArguments;
+    var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
+    defer artifact.deinit(alloc, io);
+    const verified = try @import("../storage/db/source_artifact_file.zig").verifyRetained(alloc, io, artifact.file, artifact.file_stat.size, &artifact.protection, request.source_pin);
+    try artifact.recheck(io, request);
+    return artifact.dependency.reportJson(alloc, .directory, .{
+        .format = "directory_source_artifact",
+        .source_pin = std.fmt.bytesToHex(request.source_pin, .lower),
+        .source_cipher = verified.source_cipher,
+        .logical_bytes = verified.logical_bytes,
+        .size_bytes = artifact.file_stat.size,
+        .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
+        .envelope_sha256 = artifact.envelope_sha256,
+        .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
+    }, .{});
+}
+
 pub const DirectorySourceControl = struct {
     pub const Name = @import("../storage/source_vector_control.zig").Name;
     path: []const u8,

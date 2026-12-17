@@ -41,6 +41,7 @@ DIRECTORY_REPORTS = frozenset(
         "directory_index_artifact",
         "directory_index_control",
         "directory_source_control",
+        "directory_source_artifact",
         "directory_index_wal",
         "directory_index_checkpoint",
         "directory_primary_checkpoint",
@@ -75,6 +76,33 @@ PHYSICAL_LOCAL_ROLES = {
     "primary_file": "primary.aflite",
     "primary_field": "primary.aflite",
 }
+
+
+def valid_source_pin(pin):
+    return (
+        isinstance(pin, str)
+        and bool(re.fullmatch("[0-9a-f]{64}", pin))
+        and pin != "0" * 64
+    )
+
+
+def source_artifact_cipher(row):
+    """Validate the complete page-framed file even in key-only fleet audits."""
+    logical, size = row.get("logical_bytes"), row.get("size_bytes")
+    cipher = row.get("source_cipher")
+    if (
+        not valid_source_pin(row.get("source_pin"))
+        or cipher not in ARCHIVE_CIPHERS
+        or row.get("envelope_cipher") not in ARCHIVE_CIPHERS
+        or type(logical) is not int
+        # Even an empty AFB2 needs its header, footer framing and trailer.
+        or not 64 + 10 + 32 <= logical < 2**64
+        or type(size) is not int
+        or size >= 2**64
+        or size != 56 + logical + 40 * ((logical + 65535) // 65536)
+    ):
+        raise ValueError("invalid directory source artifact evidence")
+    return cipher
 
 
 def evidence_rows(rows):
@@ -257,7 +285,9 @@ class EnvelopeDependency:
         transfer=None,
     ):
         if "key_dependency" not in row:
-            if required:
+            # Source files always had owner-bound descriptors. Never downgrade
+            # them to legacy key-ID-only evidence, even in key-only audits.
+            if required or fmt == "directory_source_artifact":
                 raise ValueError("missing required native key dependency")
             return None
         raw = row["key_dependency"]

@@ -1441,6 +1441,18 @@ def test_same_envelope_requires_one_fleet_binding(inventories, tmp_path, changed
             dict(sequence=4),
         ),
         (
+            "directory_source_artifact",
+            dict(source_pin="bc" * 32),
+            dict(source_cipher="aes256-gcm", logical_bytes=4096, size_bytes=4192),
+            dict(source_cipher="xchacha20-poly1305"),
+        ),
+        (
+            "directory_source_artifact",
+            dict(source_pin="bc" * 32),
+            dict(source_cipher="aes256-gcm", logical_bytes=4096, size_bytes=4192),
+            dict(source_pin="de" * 32),
+        ),
+        (
             "directory_source_control",
             dict(control_name="GC_DEADLINE"),
             dict(control_cipher="aes256-gcm"),
@@ -1522,17 +1534,44 @@ def test_identical_directory_artifacts_across_rewraps(
     item, row, pin = add("after", "dc", "new")
     original["envelope_cipher"] = "aes256-gcm"
     row["envelope_cipher"] = "xchacha20-poly1305"
+    if fmt == "directory_source_artifact":
+        for copy in (original, row):
+            copy["key_dependency"] = dict(
+                version=1,
+                scope="antfly/directory-primary-key/v1",
+                role="directory",
+                member="node",
+                revision=1,
+                key_reference=copy["wrapping_key_id"],
+                key_version=None,
+                cipher=copy["envelope_cipher"],
+                recovery="cold_reopen_and_read",
+            )
+        descriptor = row.pop("key_dependency")
+        assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+        row["key_dependency"] = dict(descriptor, member="another-node")
+        assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+        row["key_dependency"] = descriptor
+        legacy = dict(next(s for s in plan["scopes"] if s["id"] == "after"))
+        del legacy["inventory"]
+        start = evidence.timestamp(plan["not_before"])
+        with pytest.raises(ValueError, match="pinned inventory"):
+            evidence.match_report(legacy, reports["after"], start, now, now, None)
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
 
     # Identical envelope bytes cannot report distinct ciphers, even if
     # the reports agree on the owner, wrapping key and store.
     item["envelope_sha256"] = row["envelope_sha256"] = original["envelope_sha256"]
     row["wrapping_key_id"] = original["wrapping_key_id"]
+    if fmt == "directory_source_artifact":
+        row["key_dependency"]["key_reference"] = original["wrapping_key_id"]
     pin()
     result = evidence.reconcile(write(), lambda: now)
     assert result["fleet"]["unverified_scopes"] == ["before", "after"]
     item["envelope_sha256"] = row["envelope_sha256"] = "dc" * 32
     row["wrapping_key_id"] = "new"
+    if fmt == "directory_source_artifact":
+        row["key_dependency"]["key_reference"] = "new"
     row.update(change)
     item.update({k: v for k, v in change.items() if k in identity})
     pin()
@@ -1543,6 +1582,8 @@ def test_identical_directory_artifacts_across_rewraps(
     # A conflicting observation cannot erase a known dependency selected
     # only by the S3 scope.
     original["wrapping_key_id"] = "previous"
+    if fmt == "directory_source_artifact":
+        original["key_dependency"]["key_reference"] = "previous"
     result = evidence.reconcile(write(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
     previous = next(key for key in result["fleet"]["keys"] if key["key"] == "previous")

@@ -209,12 +209,13 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
     const verify_wal = std.mem.eql(u8, kind, "verify-directory-wal-segment");
     const verify_index_wal = std.mem.eql(u8, kind, "verify-directory-index-wal");
     const verify_index_control = std.mem.eql(u8, kind, "verify-directory-index-control");
+    const verify_source_artifact = std.mem.eql(u8, kind, "verify-directory-source-artifact");
     const verify_source_control = std.mem.eql(u8, kind, "verify-directory-source-control");
     const verify_manifest = std.mem.eql(u8, kind, "verify-directory-manifest");
     const verify_index = std.mem.eql(u8, kind, "verify-directory-index-artifact");
-    if (verify_checkpoint or verify_index_checkpoint or verify_wal or verify_index_wal or verify_index_control or verify_source_control or verify_manifest or verify_index or std.mem.eql(u8, kind, "verify-directory-key")) {
+    if (verify_checkpoint or verify_index_checkpoint or verify_wal or verify_index_wal or verify_index_control or verify_source_control or verify_source_artifact or verify_manifest or verify_index or std.mem.eql(u8, kind, "verify-directory-key")) {
         const path = iterator.next() orelse return error.InvalidArguments;
-        const envelope_path = if (verify_index_checkpoint or verify_wal or verify_index_wal or verify_index_control or verify_source_control or verify_manifest or verify_index) iterator.next() orelse return error.InvalidArguments else null;
+        const envelope_path = if (verify_index_checkpoint or verify_wal or verify_index_wal or verify_index_control or verify_source_control or verify_source_artifact or verify_manifest or verify_index) iterator.next() orelse return error.InvalidArguments else null;
         const owner = iterator.next() orelse return error.InvalidArguments;
         const keyring = iterator.next() orelse return error.InvalidArguments;
         if (path.len == 0 or owner.len == 0 or keyring.len == 0) return error.InvalidArguments;
@@ -237,6 +238,19 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
             break :checkpoint try local.storage_db_native_backup.verifyManagedPrimaryCheckpoint(init.gpa, init.io, path, managed, limit);
         } else if (envelope_path) |envelope| artifact: {
             const variant = iterator.next() orelse return error.InvalidArguments;
+            if (verify_source_artifact) {
+                if (envelope.len == 0 or variant.len != 64) return error.InvalidArguments;
+                var pin: [32]u8 = undefined;
+                _ = std.fmt.hexToBytes(&pin, variant) catch return error.InvalidArguments;
+                if (std.mem.allEqual(u8, &pin, 0) or !std.mem.eql(u8, variant, &std.fmt.bytesToHex(pin, .lower))) return error.InvalidArguments;
+                break :artifact try local.common_backup_files.verifyDirectorySourceArtifact(init.gpa, init.io, .{
+                    .path = path,
+                    .envelope = envelope,
+                    .owner = owner,
+                    .keyring = keyring,
+                    .source_pin = pin,
+                }, try parseInputLimit(iterator));
+            }
             if (verify_source_control) {
                 const name = std.meta.stringToEnum(local.common_backup_files.DirectorySourceControl.Name, variant) orelse return error.InvalidArguments;
                 if (envelope.len == 0) return error.InvalidArguments;
@@ -791,6 +805,7 @@ fn printUsage() void {
     std.debug.print("For an inherited change journal use --lsm-scope change_journal and the fixed name change_journal with the primary envelope.\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-index-wal <extent-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|source_vector|hbc_posting> <generation> <committed-bytes> [--index-name N] [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-index-control <control-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|source_vector|hbc_posting> [--index-name N] [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-source-artifact <source.afb2> <parent-directory.key> <owner-id> <keyring> <source-pin-lowercase-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-source-control <control-file> <parent-directory.key> <owner-id> <keyring> <SOURCE_CHECKPOINT|SOURCE_DIRECTORY|GC_DEADLINE> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-wal-segment <segment-file> <directory.key> <owner-id> <keyring> <main|changefeed> <segment> [--lsm-scope S --index-name N] [--max-input-bytes BYTES]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-manifest <manifest-file> <directory.key> <owner-id> <keyring> <journal|checkpoint> <id> <sequence> [--lsm-scope S --index-name N] [--max-input-bytes BYTES]\n", .{});

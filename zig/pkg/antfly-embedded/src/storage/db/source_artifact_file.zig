@@ -17,6 +17,7 @@
 //! receipts refer to logical bytes. Each replica seals its own local copy.
 //! A WAL-only mount does not enroll durable artifacts.
 const std = @import("std");
+const Sha256 = std.crypto.hash.sha2.Sha256;
 const codec = @import("../backup_codec.zig");
 const Mount = @import("protection.zig").Mount;
 const Cipher = @import("../lite/file_cipher.zig").FileCipher;
@@ -77,6 +78,10 @@ pub const Artifact = struct {
     }
 
     fn initScoped(alloc: std.mem.Allocator, io: std.Io, file: std.Io.File, owner: ?*const Protection, pin: [32]u8, mode: Mode) !Artifact {
+        return initInternal(alloc, io, file, owner, pin, mode, null);
+    }
+
+    fn initInternal(alloc: std.mem.Allocator, io: std.Io, file: std.Io.File, owner: ?*const Protection, pin: [32]u8, mode: Mode, digest: ?*Sha256) !Artifact {
         var result: Artifact = .{ .alloc = alloc, .io = io, .file = file };
         const stat = try file.stat(io);
         if (stat.kind != .file) return error.SourceSnapshotCorrupt;
@@ -99,6 +104,7 @@ pub const Artifact = struct {
                 header[24..].* = tag;
                 try file.writePositionalAll(io, &header, 0);
             } else if (!std.crypto.timing_safe.eql([32]u8, tag, header[24..].*)) return error.SourceSnapshotCorrupt;
+            if (digest) |hash| hash.update(&header);
             result.cipher = .{
                 .suite = switch (header[7]) {
                     1 => .xchacha20_poly1305,
@@ -191,6 +197,13 @@ pub const Artifact = struct {
         return raw;
     }
 
+    fn readFrame(self: *Artifact, start: u64, plain: []u8, digest: ?*Sha256) !void {
+        const frame = (try self.scratch())[0 .. plain.len + Cipher.overhead];
+        if (try self.file.readPositionalAll(self.io, frame, try sealedSize(start)) != frame.len) return error.SourceSnapshotCorrupt;
+        self.cipher.?.openAt(body_domain, start, &[0]u8{}, frame, plain) catch return error.SourceSnapshotCorrupt;
+        if (digest) |hash| hash.update(frame);
+    }
+
     fn load(self: *Artifact, start: u64, n: usize) !*Page {
         for (self.pages) |entry| {
             if (entry) |page| {
@@ -202,9 +215,7 @@ pub const Artifact = struct {
         if (slot.* == null) slot.* = try self.alloc.create(Page);
         const page = slot.*.?;
         page.start = null;
-        const frame = (try self.scratch())[0 .. n + Cipher.overhead];
-        if (try self.file.readPositionalAll(self.io, frame, try sealedSize(start)) != frame.len) return error.SourceSnapshotCorrupt;
-        self.cipher.?.openAt(body_domain, start, &[0]u8{}, frame, page.bytes[0..n]) catch return error.SourceSnapshotCorrupt;
+        try self.readFrame(start, page.bytes[0..n], null);
         page.start = start;
         return page;
     }
@@ -227,6 +238,49 @@ pub const Artifact = struct {
         return done;
     }
 };
+
+pub const Evidence = struct {
+    sha256: [32]u8,
+    logical_bytes: u64,
+    source_cipher: []const u8,
+};
+
+/// Verify the physical inventory in one pass, hashing the exact header and
+/// frames authenticated under the mounted owner. Requiring the AFB trailer at
+/// logical EOF also rejects truncation at an otherwise valid frame boundary.
+/// Publication and replay separately verify the replicated cut certificate.
+pub fn verifyRetained(alloc: std.mem.Allocator, io: std.Io, file: std.Io.File, physical_size: u64, owner: *const Protection, pin: [32]u8) !Evidence {
+    const bundle = @import("../backup_bundle.zig");
+    var hash = Sha256.init(.{});
+    var archive = try Artifact.initInternal(alloc, io, file, owner, pin, .read, &hash);
+    defer archive.deinit();
+    if (try sealedSize(archive.size) != physical_size) return error.SourceFileChanged;
+    if (archive.size < codec.header_size + bundle.trailer_size) return error.SourceSnapshotCorrupt;
+    const plain = try alloc.alloc(u8, block);
+    defer alloc.free(plain);
+    defer std.crypto.secureZero(u8, plain);
+    var trailer: [bundle.trailer_size]u8 = undefined;
+    const trailer_start = archive.size - trailer.len;
+    var offset: u64 = 0;
+    while (offset < archive.size) {
+        const n: usize = @intCast(@min(block, archive.size - offset));
+        try archive.readFrame(offset, plain[0..n], &hash);
+        if (offset == 0) {
+            var raw = codec.SliceReader.init(plain[0..n]);
+            const header = raw.readHeader() catch return error.SourceSnapshotCorrupt;
+            if (header.format_version != codec.format_version or header.table_count != 1 or header.shard_count != 1) return error.SourceSnapshotCorrupt;
+        }
+        if (offset + n > trailer_start) {
+            const src: usize = @intCast(trailer_start -| offset);
+            const dst: usize = @intCast(offset -| trailer_start);
+            @memcpy(trailer[dst..][0 .. n - src], plain[src..n]);
+        }
+        offset += n;
+    }
+    const footer = bundle.decodeTrailer(&trailer, archive.size) catch return error.SourceSnapshotCorrupt;
+    if (footer.footer_offset < codec.header_size or trailer_start - footer.footer_offset - footer.footer_payload_size != codec.block_envelope_overhead) return error.SourceSnapshotCorrupt;
+    return .{ .sha256 = hash.finalResult(), .logical_bytes = archive.size, .source_cipher = archive.cipher.?.suite.name() };
+}
 
 pub const Writer = struct {
     artifact: *Artifact,

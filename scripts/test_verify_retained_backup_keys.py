@@ -5112,3 +5112,140 @@ def test_stage_native_set_publishes_only_complete_selection(
         assert (
             dest / "attestations/v1" / str(generation) / item["sha256"]
         ).read_bytes() == b"signed"
+
+
+@pytest.mark.parametrize("pin", [None, "", "ab" * 31, "AB" * 32, "0" * 64, 42])
+def test_directory_source_artifact_requires_valid_pin(pin):
+    item = dict(
+        format="directory_source_artifact",
+        ref="source",
+        path="retained",
+        owner="primary",
+        envelope="directory.key",
+        sha256="aa" * 32,
+        envelope_sha256="bb" * 32,
+        source_pin=pin,
+    )
+    with pytest.raises(ValueError, match="source pin"):
+        retention.inventory(json.dumps(dict(version=1, copies=[item])))
+
+
+@pytest.mark.parametrize(
+    "logical,change",
+    [
+        (4096, {}),
+        (65536, {}),
+        (65537, {}),
+        (4096, {"source_pin": "ab" * 32}),
+        (4096, {"source_cipher": "other"}),
+        (4096, {"envelope_cipher": "other"}),
+        (4096, {"sha256": "ab" * 32}),
+        (4096, {"envelope_sha256": "ab" * 32}),
+        (4096, {"logical_bytes": True}),
+        (4096, {"logical_bytes": 0}),
+        (4096, {"logical_bytes": 105, "size_bytes": 201}),
+        (65537, {"logical_bytes": 65536}),
+        (4096, {"key_dependency": None}),
+        (4096, {"key_dependency": {"member": "other"}}),
+        (4096, {"key_dependency": {"key_reference": "other"}}),
+        (4096, {"key_dependency": {"cipher": "aes256-gcm"}}),
+        (4096, {"key_dependency": {"recovery": "disposable"}}),
+        (4096, {"wrapping_key_id": "other"}),
+        (4096, {"envelope_cipher": "aes256-gcm"}),
+        (4096, {"size_bytes": 4193, "logical_bytes": 4097}),
+        (65537, {"size_bytes": 65672}),
+    ],
+)
+def test_directory_source_artifact_binds_pages_and_envelope(
+    tmp_path, monkeypatch, capsys, logical, change
+):
+    source, envelope, keyring = (
+        tmp_path / name for name in ("retained", "directory.key", "keys")
+    )
+    envelope.write_bytes(b"envelope")
+    keyring.write_bytes(b"keys")
+    size = logical + (96 if logical <= 65536 else 136)
+    source.write_bytes(b"x" * size)
+    item = dict(
+        ref="source",
+        path=source.name,
+        format="directory_source_artifact",
+        owner="primary",
+        envelope=envelope.name,
+        sha256="aa" * 32,
+        envelope_sha256="bb" * 32,
+        source_pin="dc" * 32,
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps(dict(version=1, copies=[item])))
+
+    def scan(command, **kwargs):
+        assert command[1:] == [
+            "storage",
+            "verify-directory-source-artifact",
+            source,
+            envelope,
+            "primary",
+            str(keyring),
+            item["source_pin"],
+            "--max-input-bytes",
+            "70000",
+        ]
+        report = dict(
+            format=item["format"],
+            source_pin=item["source_pin"],
+            size_bytes=size,
+            logical_bytes=logical,
+            store_id="cc" * 16,
+            wrapping_key_id="wrapping",
+            sha256=item["sha256"],
+            envelope_sha256=item["envelope_sha256"],
+            source_cipher="aes256-gcm",
+            envelope_cipher="xchacha20-poly1305",
+            key_dependency=dict(
+                version=1,
+                scope="antfly/directory-primary-key/v1",
+                role="directory",
+                member="primary",
+                revision=1,
+                key_reference="wrapping",
+                key_version=None,
+                cipher="xchacha20-poly1305",
+                recovery="cold_reopen_and_read",
+            ),
+        )
+        if "key_dependency" in change:
+            if change["key_dependency"] is None:
+                del report["key_dependency"]
+            else:
+                report["key_dependency"].update(change["key_dependency"])
+        else:
+            report.update(change)
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    args = [
+        str(inventory),
+        "--directory-keyring",
+        str(keyring),
+        "--max-input-bytes",
+        "70000",
+    ]
+    # Key-only audits must also verify the page framing and owner binding.
+    assert retention.main([*args, "--retiring-key", "wrapping"]) == (2 if change else 1)
+    key_row = json.loads(capsys.readouterr().out)["copies"][0]
+    assert key_row["status"] == ("unverified" if change else "requires_key")
+    assert retention.main([*args, "--retiring-archive-cipher", "aes256-gcm"]) == (
+        2 if change else 1
+    )
+    row = json.loads(capsys.readouterr().out)["copies"][0]
+    if change:
+        assert row["status"] == "unverified"
+    else:
+        assert row["status"] == "uses_retiring_archive_cipher"
+        (component,) = retention.local_components(row, True).components
+        assert component.member == item["source_pin"]
+        assert component.envelope.member == "primary"
+        assert component.key_reference == "wrapping"
+        assert component.ciphers == {"aes256-gcm", "xchacha20-poly1305"}
+        assert row["logical_bytes"] == logical and row["size_bytes"] == size

@@ -776,6 +776,7 @@ def retained_bindings(entry, report, scan):
                 "manifest_cipher_counts",
                 "index_cipher",
                 "control_cipher",
+                "source_cipher",
                 "admission_checksum",
                 "segment_checksum",
                 "logical_bytes",
@@ -1169,9 +1170,10 @@ def match_report(entry, report, start, end, now, fleet):
     if mode == LOCAL:
         status = local_status(report, scope, keys, ciphers, fleet)
         if "inventory" not in entry and any(
-            copy.get("format") == LAKE_CACHE_FORMAT for copy in report["copies"]
+            copy.get("format") in (LAKE_CACHE_FORMAT, "directory_source_artifact")
+            for copy in report["copies"]
         ):
-            raise ValueError("lake cache owner requires a pinned inventory")
+            raise ValueError("artifact owner requires a pinned inventory")
     else:
         if any(report.get(field) != value for field, value in scope.items()):
             raise ValueError("cloud scope or audit identity differs from plan")
