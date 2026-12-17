@@ -282,6 +282,13 @@ pub fn run() !void {
     for ([_]Mode{ .incremental, .replay, .bulk, .segmented }) |mode| try measure(alloc, data, mode);
 }
 
+pub const CheckpointCost = struct {
+    wal: u64 = 0,
+    segment: u64 = 0,
+    build_ns: u64 = 0,
+    publish_ns: u64 = 0,
+};
+
 // Compare layouts at identical boundaries. The database normally decides
 // when to checkpoint. This experiment forces the same prefix in each arm.
 pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
@@ -305,7 +312,10 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const config: hbc.HBCConfig = .{ .dims = @intCast(data.dims), .metric = .cosine, .leaf_size = 128, .branching_factor = 128, .quantization_bits = 4, .use_random_ortho_trans = true, .storage_backend = .lsm };
     var runtime = std.Io.Threaded.init(alloc, .{});
     defer runtime.deinit();
-    const count = @min(8, data.truth.len);
+    const count: usize = @min(8, data.truth.len);
+    // Separate migrating an established tree from maintaining one that
+    // has used native blocks since the first capture.
+    const native_base = platform.env.getenvBool("ANTFLY_BENCH_ROW_BASE");
     var reference: [5][8]Top = undefined;
     for ([_]Layout{ .full, .delta, .rows }, 0..) |layout, arm| {
         var resources = @import("resource_manager.zig").ResourceManager.init(.{});
@@ -316,6 +326,10 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         var dir = try Directory.init("checkpoint-layout");
         defer dir.cleanup();
         var source = Source{ .items = items[0..0], .first_id = 1 };
+        var suffix: CheckpointCost = .{};
+        var apply_ns: u64 = 0;
+        var probe_ns: [4 * 8]u64 = undefined;
+        var close_start: u64 = undefined;
         {
             var idx = try hbc.HBCIndex.open(alloc, dir.path().ptr, config);
             defer idx.close();
@@ -328,7 +342,10 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
             var offset: usize = 0;
             for (0..5) |round| {
-                if (round == 1 and layout == .rows) {
+                if (layout == .rows and round == @as(usize, if (native_base) 0 else 1)) {
+                    if (platform.env.getenv("ANTFLY_BENCH_ROW_PROMOTIONS")) |value|
+                        idx.test_row_promotion_limit = try std.fmt.parseInt(usize, value, 10);
+                    std.debug.print("checkpoint_rows native_base={} promotion_limit={?}\n", .{ native_base, idx.test_row_promotion_limit });
                     resources.dense_posting_row_deltas = true;
                     resources.dense_trim_row_delta = true;
                     resources.dense_trim_row_wal = platform.env.getenvBool("ANTFLY_EXPERIMENT_TRIM_ROW_WAL");
@@ -350,19 +367,30 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                 const frontier = idx.postingFrontier() orelse return error.NoFrontier;
                 if (frontier.durable < through or frontier.applied != through or frontier.searchable != through) return error.UnsearchableSuffix;
                 if (round > 0 and frontier.consolidated != prior) return error.UnexpectedConsolidation;
-                std.debug.print("checkpoint_apply arm={s} through={} ns={} inserted={} external_fetches={} searchable={?} consolidated={?}\n", .{ @tagName(layout), through, elapsed, through - prior, lookups, frontier.searchable, frontier.consolidated });
+                std.debug.print("checkpoint_apply arm={s} through={} ns={} inserted={} external_fetches={} searchable={?} consolidated={?} promotions={}\n", .{ @tagName(layout), through, elapsed, through - prior, lookups, frontier.searchable, frontier.consolidated, idx.test_row_promotions });
                 if (idx.stats().active_count != through) return error.IncompleteSegment;
                 for (0..count) |q| {
+                    const probe_start = now();
                     const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(&idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5, k);
+                    if (round > 0) probe_ns[(round - 1) * count + q] = now() - probe_start;
                     if (arm == 0) reference[round][q] = hits else try std.testing.expectEqualSlices(u64, &reference[round][q], &hits);
                 }
-                try Driver.publish(&idx, if (round == 0) .full else layout, through);
+                const cost = try Driver.publish(&idx, if (round == 0) .full else layout, through);
+                if (round > 0) {
+                    apply_ns += elapsed;
+                    suffix.wal += cost.wal;
+                    suffix.segment += cost.segment;
+                    suffix.build_ns += cost.build_ns;
+                    suffix.publish_ns += cost.publish_ns;
+                }
                 for (0..count) |q| {
                     const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(&idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5, k);
                     try std.testing.expectEqualSlices(u64, &reference[round][q], &hits);
                 }
             }
+            close_start = now();
         }
+        const open_start = now();
         var reopened = try hbc.HBCIndex.open(alloc, dir.path().ptr, config);
         defer reopened.close();
         reopened.setIo(runtime.io());
@@ -370,10 +398,18 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         reopened.setExternalVectorLoader(&source, Source.load);
         reopened.setBypassExternalVectorCache(true);
         try reopened.activateExperimentalPostingReads(rows);
+        const opened = now();
         if (reopened.stats().active_count != rows) return error.IncompleteReopen;
+        var correct: usize = 0;
         for (0..count) |q| {
             const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(&reopened)), data.queries[q * data.dims ..][0..data.dims], rows, 0.5, k);
             try std.testing.expectEqualSlices(u64, &reference[4][q], &hits);
+            for (hits) |id| correct += @intFromBool(std.mem.indexOfScalar(u64, &data.truth[q], id) != null);
         }
+        const probes = probe_ns[0 .. count * 4];
+        std.mem.sort(u64, probes, {}, std.sort.asc(u64));
+        std.debug.print("checkpoint_suffix arm={s} inserted={} apply_ns={} build_ns={} publish_ns={} wal={} written={} bytes_per_row={} probes={} probe_p95_ns={} close_ns={} reopen_ns={} recall_hits={} recall_total={}\n", .{
+            @tagName(layout), rows - base, apply_ns, suffix.build_ns, suffix.publish_ns, suffix.wal, suffix.segment, (suffix.wal + suffix.segment) / (rows - base), probes.len, probes[(probes.len * 95 - 1) / 100], open_start - close_start, opened - open_start, correct, count * k,
+        });
     }
 }
