@@ -996,6 +996,8 @@ def summarize(log, *, payload_only=False):
             }
 
         result[arm] = {
+            "apply_ns": apply_ns,
+            "apply_and_drain_ns": apply_ns + work_ns + wait_ns,
             "apply_and_work_rows_s": inserted * 1e9 / (apply_ns + work_ns),
             "apply_and_drain_rows_s": inserted * 1e9 / (apply_ns + work_ns + wait_ns),
             "first_wave_max_ms": {
@@ -1355,13 +1357,9 @@ def summarize(log, *, payload_only=False):
 
     # A fast apply path can conceal slower progress if clients drain at
     # every boundary. Keep this separate from the ordinary search gate.
-    def charged_ns(arm):
-        return int(get("cumulative", arm, count=n)[-1]["apply_ns"]) + sum(
-            int(r["work_ns"]) + int(r["wait_ns"]) for r in get("idle", arm, count=n)
-        )
-
-    result["drain_throughput_ok"] = 95 * charged_ns("rows") < 100 * charged_ns(
-        "defaults"
+    result["drain_throughput_ok"] = (
+        95 * result["rows"]["apply_and_drain_ns"]
+        < 100 * result["defaults"]["apply_and_drain_ns"]
     )
     result["full_coverage"] = all(
         result[arm]["full_windows"] for arm in ("defaults", "rows")
@@ -1507,6 +1505,71 @@ def lifecycle_costs(run):
     }
 
 
+def compare_revision(before, after, arm):
+    """Compare one unchanged layout across binaries, keeping every window."""
+    for key in (
+        "first_arm",
+        "sustained_drain",
+        "configuration",
+        "fixture",
+        "ranking_trace",
+        "loader",
+    ):
+        require(before[key] == after[key], "different revision " + key)
+    old, new = before[arm], after[arm]
+    for key in (
+        "window_boundaries",
+        "inserts",
+        "recall_hits",
+        "recall_total",
+        "chunks",
+        "debt_leaves",
+        "full_windows",
+    ):
+        require(old[key] == new[key], "different revision " + key)
+    changes = {}
+    passed = True
+    for phase in (
+        "ingest",
+        "published_warm",
+        "building_all",
+        "drained_warm",
+        "live_pair",
+        "interleaved",
+    ):
+        a, b = (layout["search_p95_ms"][phase] for layout in (old, new))
+        if not isinstance(a, list):
+            a, b = [a], [b]
+        require(len(a) == len(b) and len(a) > 0, "different revision sample counts")
+        pairs = list(zip(a, b))
+        changes[phase] = [100 * (y / x - 1) for x, y in pairs]
+        if phase in ("drained_warm", "live_pair", "interleaved"):
+            passed &= all(round(y * 1e6) * 100 < round(x * 1e6) * 105 for x, y in pairs)
+    return {
+        "p95_change_pct": changes,
+        "score_change_pct": {
+            phase: [
+                100 * (y["score"] / x["score"] - 1) if x["score"] else None
+                for x, y in zip(
+                    old["window_mean_ms"][phase], new["window_mean_ms"][phase]
+                )
+            ]
+            for phase in ("ingest", "published_warm", "drained_warm")
+        },
+        "steady_ok": passed,
+        "throughput_ok": 95 * new["apply_ns"] < 100 * old["apply_ns"],
+        "drain_throughput_ok": 95 * new["apply_and_drain_ns"]
+        < 100 * old["apply_and_drain_ns"],
+        "apply_rows_s_change_pct": 100
+        * (new["apply_rows_s"] / old["apply_rows_s"] - 1),
+        "throughput_change_pct": 100
+        * (new["apply_and_drain_rows_s"] / old["apply_and_drain_rows_s"] - 1),
+        "read_change": new["reads"] - old["reads"],
+        "write_bytes_per_insert_change": new["physical_bytes_per_insert"]
+        - old["physical_bytes_per_insert"],
+    }
+
+
 def check_lifecycle(a, b, c, d):
     """Require opposite orders under both loads, including full compaction."""
     require(
@@ -1533,6 +1596,12 @@ def check_lifecycle(a, b, c, d):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
+    parser.add_argument(
+        "--baseline-dir",
+        type=Path,
+        help="Also compare both layouts against a previous lifecycle directory",
+    )
+
     parser.add_argument(
         "--opposite-order", type=Path, help="Gate both trial orders independently"
     )
@@ -1576,6 +1645,8 @@ if __name__ == "__main__":
         help="Compare the first native delta and subsequent reopen with a forced classic rescan",
     )
     args = parser.parse_args()
+    if args.baseline_dir and not (args.other_load and args.require_foreground):
+        parser.error("revision comparison requires both loads and foreground probes")
     if args.row_transition:
         if (
             args.opposite_order
@@ -1651,9 +1722,43 @@ if __name__ == "__main__":
             if args.require_foreground:
                 for run in runs:
                     check_foreground(run)
+            revision = {}
+            if args.baseline_dir:
+                baseline = [
+                    summarize((args.baseline_dir / (name + ".log")).read_text())
+                    for name in ("10", "11", "00", "01")
+                ]
+                baseline_ok = check_lifecycle(*baseline)
+                for previous in baseline:
+                    check_foreground(previous)
+                    require(previous["full_coverage"], "missing baseline full rewrite")
+                by_profile = {
+                    (r["sustained_drain"], r["first_arm"]): r for r in baseline
+                }
+                comparisons = [
+                    {
+                        arm: compare_revision(
+                            by_profile[r["sustained_drain"], r["first_arm"]], r, arm
+                        )
+                        for arm in ("defaults", "rows")
+                    }
+                    for r in runs
+                ]
+                revision = {
+                    "baseline_lifecycle_ok": baseline_ok,
+                    "revision_comparisons": comparisons,
+                }
+                passed &= all(
+                    arm["steady_ok"]
+                    and arm["throughput_ok"]
+                    and arm["drain_throughput_ok"]
+                    for pair in comparisons
+                    for arm in pair.values()
+                )
             print(
                 json.dumps(
                     {
+                        **revision,
                         "lifecycle_ok": passed,
                         "costs": [lifecycle_costs(run) for run in runs],
                         "drain_throughput_ok": all(

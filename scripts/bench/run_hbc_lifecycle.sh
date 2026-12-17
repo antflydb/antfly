@@ -24,6 +24,15 @@ fixture=$1
 device=$2
 number=$3
 out=$4
+# A remote daemon may have no access to the host filesystem. In that
+# case stream the executable before entering the measured fixture.
+input=(-v "$fixture:/fixture:ro")
+source_file=/dev/null
+case "${ANTFLY_BENCH_STREAM_BINARY:-0}" in
+    0) ;;
+    1) input=(-i -e STREAM_FIXTURE=1); source_file=$fixture ;;
+    *) echo "ANTFLY_BENCH_STREAM_BINARY must be 0 or 1" >&2; exit 2 ;;
+esac
 fine=${ANTFLY_BENCH_FINE_IDLE_POLL:-0}
 case "$fine" in
     0|1) ;;
@@ -31,6 +40,7 @@ case "$fine" in
 esac
 mkdir -- "$out"
 shasum -a 256 "$fixture" >"$out/sha256"
+digest=$(cut -d ' ' -f 1 "$out/sha256")
 cat >"$out/profile.env" <<'EOF'
 ANTFLY_BENCH_FOREGROUND_QUERY=1
 ANTFLY_BENCH_SEARCH_LIFECYCLE=1
@@ -72,13 +82,18 @@ for arm in 10 11 00 01; do
     # The container expands its own device variable.
     # shellcheck disable=SC2016
     docker run --rm --network=none --cpus=4 --memory=8g --memory-swap=8g \
-        --device-read-iops "$device:300" -v /work -w /work -v "$fixture:/fixture:ro" \
-        --env-file "$out/profile.env" -e "ANTFLY_BENCH_DENSE_IO_DEVICE=$number" \
+        --device-read-iops "$device:300" -v /work -w /work "${input[@]}" \
+        -e "FIXTURE_SHA256=$digest" --env-file "$out/profile.env" -e "ANTFLY_BENCH_DENSE_IO_DEVICE=$number" \
         -e "ANTFLY_BENCH_ROWS_FIRST=${arm:1:1}" -e "ANTFLY_BENCH_SUSTAINED_DRAIN=${arm:0:1}" \
-        alpine:3.22 sh -ec '
+        "${ANTFLY_BENCH_ALPINE_IMAGE:-alpine:3.22}" sh -ec '
+            if [ "${STREAM_FIXTURE:-0}" = 1 ]; then
+                cat >/fixture
+                chmod 500 /fixture
+            fi
+            echo "$FIXTURE_SHA256  /fixture" | sha256sum -c - >/dev/null
             grep -Eq "^${ANTFLY_BENCH_DENSE_IO_DEVICE} .*riops=300( |$)" /sys/fs/cgroup/io.max
             exec /fixture --suite-filter "segmented HBC compares checkpoint layouts"
-        ' >"$log" 2>&1 || {
+        ' <"$source_file" >"$log" 2>&1 || {
             grep -q '^checkpoint_gate .*ordered=true' "$log" || { tail -10 "$log" >&2; exit 1; }
             failed=1
         }
