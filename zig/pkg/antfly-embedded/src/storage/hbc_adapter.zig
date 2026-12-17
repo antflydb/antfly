@@ -12089,9 +12089,9 @@ pub const HBCIndex = struct {
 
     /// Called with index apply admission before a new replay window owns
     /// any mutations. Never wait here or gate the primary durability path.
-    pub fn postingReplayAdmission(self: *HBCIndex) enum { capture, retry, publish } {
+    pub fn postingReplayAdmission(self: *HBCIndex) enum { capture, retry, publish, publish_if_ready } {
         const manager = self.resource_manager orelse return .capture;
-        if (!manager.dense_replay_headroom or self.experimental_posting_capture_enabled or
+        if ((!manager.dense_replay_headroom and !manager.dense_checkpoint_yield) or self.experimental_posting_capture_enabled or
             !self.experimental_posting_wal_authoritative.load(.acquire)) return .capture;
         const store = if (self.experimental_posting_write_store) |*value| value else return .capture;
         if (store.poisoned or self.write_session_depth != 0 or self.experimental_posting_maintenance_capture_active) return .capture;
@@ -12101,10 +12101,30 @@ pub const HBCIndex = struct {
         // A completed build still owns its WAL prefix until CURRENT changes.
         // Keep a deferral attached to this builder across coverage-only
         // commits. A scan-only or obsolete build cannot free this WAL.
-        if (build.wal_generation != store.wal_generation or build.flattened_wal_bytes == 0 or
-            (!build.replay_deferred and !build.wal_rejected and !store.replayNeedsHeadroom())) return .capture;
+        if (build.wal_generation != store.wal_generation or build.flattened_wal_bytes == 0) return .capture;
         const completed = build.completed.load(.acquire);
         if (completed and (build.build_error != null or build.staged == null)) return .capture;
+        if (!manager.dense_replay_headroom or
+            (!build.replay_deferred and !build.wal_rejected and !store.replayNeedsHeadroom()))
+        {
+            // A completion before replay sampled its epoch will never look
+            // like a change. Offer the already prepared tip at this boundary,
+            // but leave reader construction and WAL suffix rebase off replay.
+            if (manager.dense_checkpoint_yield and completed and build.staged_readers != null and
+                build.flattened_wal_bytes == store.wal_committed_bytes and
+                build.covered_source_sequence == store.covered_source_sequence and
+                !self.generationRepairPending() and self.experimental_posting_read_generation_mu.tryLock())
+            {
+                defer self.experimental_posting_read_generation_mu.unlock();
+                // Overlay collapse can preserve the durable boundary while
+                // replacing the generation. Only identical ownership gives
+                // rebaseOnto its constant-time path.
+                if (self.experimental_posting_reads_enabled.load(.acquire) and
+                    self.experimental_posting_read_generation == build.source_generation and
+                    build.rebase_source == null) return .publish_if_ready;
+            }
+            return .capture;
+        }
         if (!build.replay_deferred) {
             build.replay_deferred = true;
             std.log.info("dense checkpoint replay headroom sequence={} wal_bytes={} last_batch_bytes={} rejected={} completed={}", .{

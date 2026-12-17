@@ -170,6 +170,33 @@ class CompareTests(unittest.TestCase):
                 },
             )
 
+    def test_layout_normalization_excludes_ambiguous_or_unpublished_workers(self):
+        def attempt(seq, size, kind="delta", success="true", extra=False):
+            fields = f"generation=3 sequence={seq} kind={kind}"
+            worker = f"dense checkpoint worker {fields} success={success} build_wall_ns=1000000000\n"
+            return (
+                f"dense posting checkpoint build started {fields} wal_prefix_bytes={size}\n"
+                + worker * (2 if extra else 1)
+                + f"dense checkpoint handoff {fields} completed_wait_ns=7 written_bytes=800\n"
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            log.write_text(
+                attempt(1, 100)
+                + attempt(2, 300)
+                + attempt(3, 0)
+                + attempt(4, 100, success="false")
+                + attempt(5, 2, extra=True)
+                + attempt(1, 2**30, kind="full")
+                + "dense checkpoint worker generation=3 sequence=7 kind=full success=true build_wall_ns=99\n"
+            )
+            result = checkpoint_work(log)["matched_layouts"]
+        self.assertEqual(result["delta"]["count"], 2)
+        self.assertEqual(result["delta"]["wait_ns"], 14)
+        self.assertEqual(result["delta"]["written_per_prefix_byte"], 4)
+        self.assertEqual(result["full"]["build_s_per_prefix_gib"], 1)
+
     def test_handoff_by_layout_does_not_join_other_indexes(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "server.log"
