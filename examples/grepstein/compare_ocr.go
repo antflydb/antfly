@@ -39,6 +39,7 @@ type ocrInventory struct {
 	Generation  uint64 `json:"generation"`
 	Fingerprint string `json:"source_fingerprint"`
 	Count       int    `json:"unit_count"`
+	PDFDigest   string `json:"pdf_sha256"`
 	Route       string `json:"route_type"`
 	Failed      *int   `json:"ocr_failed_count"`
 	Attempted   *int   `json:"ocr_attempted_count"`
@@ -95,6 +96,9 @@ func compareOCR(before, after ocrSnapshot) (ocrComparison, error) {
 	}
 	if before.ID != after.ID || before.URL != after.URL || before.Count != after.Count {
 		return result, fmt.Errorf("document, source URL or page count changed")
+	}
+	if old.PDFDigest != "" && old.PDFDigest != next.PDFDigest {
+		return result, fmt.Errorf("PDF content changed or digest missing after retry")
 	}
 	if after.Refresh == nil || after.Refresh.Requested <= before.Generation {
 		return result, fmt.Errorf("no new published retry after generation %d", before.Generation)

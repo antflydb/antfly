@@ -241,7 +241,10 @@ Start with one known incomplete document. For a bounded reprocess job, set
 scanned per shard per pass. A successful job means the work was accepted.
 The selection applies to documents. For a partial PDF with successful OCR,
 an incomplete-only retry now requires a matching source and extraction recipe
-and verified saved pages. If that evidence is missing, inspect
+and verified saved pages. New PDF manifests bind retries to a SHA-256
+digest of the downloaded bytes. Older manifests may rely on declared
+source versions, so verify those versions are immutable. If the required
+evidence is missing, inspect
 `OcrResumeRequiresFullReprocess` before explicitly requesting a full rerun.
 This protects earlier text even if a new classifier would skip OCR. A full
 rerun can replace every page. Older deployments can also rerun successful

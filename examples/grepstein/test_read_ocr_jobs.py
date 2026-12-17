@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright 2026 Antfly, Inc.
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -17,6 +16,7 @@
 import threading
 import unittest
 from unittest.mock import Mock
+
 from read_ocr_jobs import read_job, run_window, transport
 
 
@@ -105,8 +105,9 @@ class JobTests(unittest.TestCase):
         self.assertEqual(call.call_count, 1)
 
     def test_region_plan(self):
-        import io
         import hashlib
+        import io
+
         from read_ocr_jobs import regions
 
         try:
@@ -137,7 +138,25 @@ class JobTests(unittest.TestCase):
 
         model = "org/reader@" + "a" * 40
         job = {"id": "abc", "operation": "read", "state": "succeeded"}
-        response = {"model": model, "data": [{"status": "complete", "text": "Hello"}]}
+        import hashlib
+
+        source = {
+            "id": "image-0",
+            "page_count": 1,
+            "sha256": hashlib.sha256(b"page").hexdigest(),
+        }
+        response = {
+            "model": model,
+            "document": {"status": "complete", "sources": [source]},
+            "data": [
+                {
+                    "status": "complete",
+                    "text": "Hello",
+                    "source_id": "image-0",
+                    "number": 1,
+                }
+            ],
+        }
         call = Mock(
             side_effect=[job, response, job, dict(response, model=model[:-1] + "b")]
         )
@@ -149,6 +168,14 @@ class JobTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             read_page(call, "local/" + model, 8192, b"page", 60, threading.Event())
+
+        call = Mock(side_effect=[job, response])
+        with self.assertRaisesRegex(ValueError, "submitted page"):
+            read_page(call, model, 8192, b"other", 60, threading.Event())
+        response["document"]["status"] = "unresolved"
+        call = Mock(side_effect=[job, response])
+        result = read_page(call, model, 8192, b"page", 60, threading.Event())
+        self.assertTrue(result["findings"])
 
     def test_unconfirmed_sibling_cancel_is_visible(self):
         from read_ocr_jobs import CancellationUnconfirmed
