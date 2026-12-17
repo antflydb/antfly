@@ -680,7 +680,7 @@ pub fn fuseNamedSets(
             };
         }
         ranked_results[i] = .{
-            .index_name = fusionWeightName(set.name),
+            .index_name = fusion_mod.weightName(set.name),
             .hits = ranked_hits,
         };
         ranked_initialized += 1;
@@ -2392,13 +2392,6 @@ test "graph path predicate filtering batches unique keys once" {
     try std.testing.expectEqual(@as(usize, 4), harness.keys);
     try std.testing.expectEqual(@as(usize, 1), paths.len);
     try std.testing.expectEqualStrings("visible", paths[0].nodes[1]);
-}
-
-fn fusionWeightName(name: []const u8) []const u8 {
-    if (std.mem.eql(u8, name, "$full_text_results")) return "full_text";
-    if (std.mem.startsWith(u8, name, "$full_text_results.")) return name["$full_text_results.".len..];
-    if (std.mem.startsWith(u8, name, "$aknn_results.")) return name["$aknn_results.".len..];
-    return name;
 }
 
 fn validateFusionWeights(weights: []const fusion_mod.NamedWeight, results: []const fusion_mod.RankedResult) !void {

@@ -1839,6 +1839,7 @@ const ListFilterSet = struct {
     resolved: std.ArrayListUnmanaged(struct { list: []const u8, filter: *doc_set.ResolvedDocFilter }) = .empty,
     /// Composed parsed filters, alive as long as the filters resolved from them.
     composed: std.ArrayListUnmanaged(*const filter_predicate.Parsed) = .empty,
+    combined_json: std.ArrayListUnmanaged([]const u8) = .empty,
 
     fn deinit(self: *ListFilterSet) void {
         for (self.resolved.items) |entry| {
@@ -1848,6 +1849,8 @@ const ListFilterSet = struct {
         self.resolved.deinit(self.alloc);
         for (self.composed.items) |parsed| filter_predicate.destroyOwned(self.alloc, parsed);
         self.composed.deinit(self.alloc);
+        for (self.combined_json.items) |json| self.alloc.free(json);
+        self.combined_json.deinit(self.alloc);
     }
 
     fn request(self: *ListFilterSet, executor: anytype, base: types.SearchRequest, list: []const u8) !types.SearchRequest {
@@ -1861,7 +1864,11 @@ const ListFilterSet = struct {
             own
         else
             try std.fmt.allocPrint(self.alloc, "{{\"bool\":{{\"filter\":[{s},{s}]}}}}", .{ self.original.filter_query_json, own });
-        defer if (self.original.filter_query_json.len != 0) self.alloc.free(combined.filter_query_json);
+        if (self.original.filter_query_json.len != 0) {
+            errdefer self.alloc.free(combined.filter_query_json);
+            try self.combined_json.append(self.alloc, combined.filter_query_json);
+        }
+        combined.parsed_filter = null;
         // The combined filter's parsed form, built from the parsed parts.
         const own_parsed = filter_predicate.lookup(self.original.parsed_filters, own);
         const request_parsed = filter_predicate.cachedFor(self.original.parsed_filter, null, self.original.filter_query_json);
@@ -1877,10 +1884,20 @@ const ListFilterSet = struct {
                 combined.parsed_filter = composed;
             }
         }
+        // A chunk-backed member (including grouped match expansion) has
+        // no shared parent document-number space. Keep the predicate on
+        // this component for its parent-aware residual matcher. Start with
+        // base to retain the expansion's source IDs and visibility filters.
+        var resolved_filter = (try resolve(executor.ctx, self.alloc, combined)) orelse {
+            var component = base;
+            component.filter_query_json = combined.filter_query_json;
+            component.parsed_filter = combined.parsed_filter;
+            return component;
+        };
+        errdefer resolved_filter.deinit(self.alloc);
         const filter = try self.alloc.create(doc_set.ResolvedDocFilter);
         errdefer self.alloc.destroy(filter);
-        filter.* = (try resolve(executor.ctx, self.alloc, combined)) orelse return error.UnsupportedQueryRequest;
-        errdefer filter.deinit(self.alloc);
+        filter.* = resolved_filter;
         try self.resolved.append(self.alloc, .{ .list = list, .filter = filter });
         return withFilter(base, filter);
     }
@@ -4022,7 +4039,10 @@ fn groupedCandidateBudgetFromRaw(raw: ?[]const u8) u32 {
     return if (parsed == 0) std.math.maxInt(u32) else parsed;
 }
 
+pub threadlocal var test_grouped_candidate_budget: ?u32 = null;
+
 fn groupedCandidateBudget() u32 {
+    if (builtin.is_test) if (test_grouped_candidate_budget) |budget| return budget;
     return groupedCandidateBudgetFromRaw(getenv("ANTFLY_GROUPED_QUERY_CANDIDATE_BUDGET"));
 }
 
@@ -19643,8 +19663,8 @@ fn searchDenseInternal(
             .rerank_factor = resolveRerankFactor(effort),
             .filter_prefix = req.filter_prefix,
             .key_predicate = if (dense_residual) if (req.native_key_predicate) |predicate| .{ .ptr = predicate.ptr, .allows = predicate.allows, .allows_many = predicate.allows_many } else null else null,
-            .distance_over = req.distance_over,
-            .distance_under = req.distance_under,
+            .distance_over = dense.min_distance orelse req.distance_over,
+            .distance_under = dense.max_distance orelse req.distance_under,
             .filter_ids = effective_filter_ids,
             .exclude_ids = effective_exclude_ids,
             .deadline_ns = req.execution_deadline_ns,
