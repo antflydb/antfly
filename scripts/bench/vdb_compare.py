@@ -981,6 +981,7 @@ def read(root, device):
         },
     }
     metrics.update(validation_metrics(r, device, rows))
+    metrics["replacement_warm"] = r.get("replacement_warm")
     if "query_ms" in r:
         metrics["query_ms"] = r["query_ms"]
     if "effort_sweep" in r:
@@ -1052,6 +1053,10 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
         check(
             ("validation_io" in m) == ("validation_io" in control),
             "unmatched validation interval",
+        )
+        check(
+            bool(m.get("replacement_warm")) == bool(control.get("replacement_warm")),
+            "unmatched replacement warm interval",
         )
         report = review(r, m, control)
         # A combined improvement over shipping can conceal a regression
@@ -1227,6 +1232,29 @@ def review(r, m, control):
         ref = control["warm_after"][width]
         track("warm_qps_" + width, warm["qps"], ref["qps"], True)
         track("warm_p95_" + width, warm["ms"]["p95"], ref["ms"]["p95"])
+    if "replacement_warm" in m or "replacement_warm" in control:
+        observed = m.get("replacement_warm")
+        baseline = control.get("replacement_warm")
+        if not observed or not baseline:
+            flags.append("missing_replacement_warm")
+        else:
+            for wave in (observed, baseline):
+                check(wave["n"] == 128, "incomplete replacement warm wave")
+                target = wave["start"]["target"]
+                if not target or any(
+                    cut["target"] != target
+                    or cut["searchable"] != target
+                    or cut["consolidated"] != target
+                    for cut in (wave["start"], wave["end"])
+                ):
+                    flags.append("replacement_warm_unconsolidated")
+                    break
+            else:
+                track(
+                    "replacement_warm_p95", observed["ms"]["p95"], baseline["ms"]["p95"]
+                )
+                if observed["ms"]["p95"] >= 50:
+                    flags.append("replacement_warm_latency")
     for issue, failed in {
         "serving": not r["complete"] or m["errors"] or m["skips"],
         "ranking_changed": m["ordered_sha256"] != control["ordered_sha256"],

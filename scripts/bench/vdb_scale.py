@@ -512,6 +512,42 @@ def available_loopback_port():
 EFFORTS = (0.50, 0.55, 0.60)
 
 
+def replacement_warm(questions, expected, search, status, rows, timer=clock):
+    """Repeat a fixed workload after the sweep, bracketing its WAL coverage."""
+    if len(questions) < 32 or len(expected) != len(questions):
+        raise ValueError("incomplete replacement oracle")
+
+    def boundary():
+        s = status("replacement")
+        if not dense_ready(s, rows):
+            raise ValueError("replacement became unavailable")
+        frontier = s.get("dense_posting_frontier") or {}
+        return {
+            "target": s["dense_replay_target_sequence"],
+            "searchable": frontier.get("searchable"),
+            "consolidated": frontier.get("consolidated"),
+        }
+
+    samples = []
+    for turn in range(5):
+        if turn == 1:
+            start = boundary()
+        for i, (vec, _) in enumerate(questions[:32]):
+            began = timer()
+            ids = search("replacement", vec)
+            elapsed = (timer() - began) * 1000
+            if ranking_digest(ids) != expected[i]:
+                raise ValueError("replacement warm ranking changed")
+            if turn:
+                samples.append(elapsed)
+    return {
+        "start": start,
+        "end": boundary(),
+        "n": len(samples),
+        "ms": summary(samples),
+    }
+
+
 def ranking_digest(ids):
     return hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
 
@@ -1173,6 +1209,9 @@ def run(a):
                 recall_at_100=total / (len(q) * 100),
                 query_ms=summary(lat),
                 query_per_s=len(q) * 1000 / sum(lat),
+            )
+            receipt["replacement_warm"] = replacement_warm(
+                q, before, search, status, a.rows
             )
         receipt["after_validation"] = sample()
         receipt["validation_s"] = clock() - validation_start
