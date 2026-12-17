@@ -3172,7 +3172,7 @@ fn readStatementFrontier(comptime Service: type) type {
             try svc.ensureLinearizableReadWithContext(.{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = budget.cancellation });
             try budget.checkpoint();
             const store = svc.projectedStore() orelse return null;
-            return store.getStatementFrontier(alloc, group, table);
+            return store.getStatementFrontierWithBudget(alloc, group, table, budget);
         }
     };
 }
