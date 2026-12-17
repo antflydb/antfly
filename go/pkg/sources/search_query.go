@@ -298,6 +298,9 @@ func searchIndexedOnce(ctx context.Context, p IndexedSearchClient, binding Bindi
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	after := before
 	if !published {
 		after, err = observe()
@@ -355,7 +358,23 @@ func searchIndexedOnce(ctx context.Context, p IndexedSearchClient, binding Bindi
 		return nil, err
 	}
 	envelope["source_search"] = metadata
-	return json.Marshal(envelope)
+	encoded, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, err
+	}
+	return deliverSearchResponse(ctx, binding, encoded)
+}
+
+// Large hits can take significant time to encode after the last I/O.
+// A valid native read does not extend the caller's access or deadline.
+func deliverSearchResponse(ctx context.Context, binding Binding, encoded []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if binding.ValidUntil == nil || time.Now().Unix() >= *binding.ValidUntil {
+		return nil, fmt.Errorf("source access expired during retrieval")
+	}
+	return encoded, nil
 }
 
 type publishedObservation struct {
