@@ -573,6 +573,7 @@ def checkpoint_work(path):
             "scan_edge_bytes",
             "delta_prime_calls",
             "delta_prime_bytes",
+            "delta_group_calls",
             "compact_hint_bytes",
             "directory_hint_bytes",
             "direct_node_bytes",
@@ -684,13 +685,18 @@ def checkpoint_work(path):
             if name == "start":
                 continue
             if name == "published" and (
-                "delta_prime_calls" in fields or "delta_prime_bytes" in fields
+                "delta_prime_calls" in fields
+                or "delta_prime_bytes" in fields
+                or "delta_group_calls" in fields
             ):
                 calls = fields.get("delta_prime_calls", "")
                 size = fields.get("delta_prime_bytes", "")
+                grouped = fields.get("delta_group_calls", "0")
                 if not (
                     calls.isdecimal()
                     and size.isdecimal()
+                    and grouped.isdecimal()
+                    and int(grouped) <= int(calls)
                     and (
                         int(calls) == int(size) == 0
                         or fields.get("kind") == "delta"
@@ -1936,6 +1942,7 @@ def grouped_reads(work):
 POLICY_PARENT = {
     "reserve_scan_edges": "scan_edges",
     "delta_patch_reads": "patch_window",
+    "group_delta_reads": "delta_patch_reads",
     "replay_handoff": "capture",
     "row_wal": "rows",
     "row_repack": "row_wal",
@@ -1986,6 +1993,8 @@ def comparison_arms(checkpoint_policies, policy):
             not checkpoint_policies and (policy in POLICY_FLAGS or policy == "layouts"),
             "invalid policy selection",
         )
+        if policy == "group_delta_reads":
+            return ("shipping", "patch_window", "delta_patch_reads", policy)
         if policy in POLICY_PARENT:
             return ("shipping", POLICY_PARENT[policy], policy)
         if policy == "layouts":
@@ -2321,7 +2330,12 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     "events", {}
                 ).get("omitted_row_payload_bytes"):
                     report["review"].append("no_wal_rows_pruned")
-            elif arm in ("patch_window", "node_budget", "delta_patch_reads"):
+            elif arm in (
+                "patch_window",
+                "node_budget",
+                "delta_patch_reads",
+                "group_delta_reads",
+            ):
                 work = counters.get("work", {})
                 if arm == "node_budget":
                     triggered = work.get("published.delta.direct_node_bytes", {}).get(
@@ -2351,7 +2365,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         or candidate_ms >= control_ms
                     ):
                         report["review"].append("no_node_lookup_saving")
-                elif arm == "delta_patch_reads":
+                elif arm in ("delta_patch_reads", "group_delta_reads"):
                     calls = work.get("published.delta.delta_prime_calls", {})
                     size = work.get("published.delta.delta_prime_bytes", {})
                     published = counters.get("events", {}).get("published.delta", 0)
@@ -2363,10 +2377,23 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         or not 0 < size.get("total", 0) <= triggered * 256 * 1024
                     ):
                         report["review"].append("invalid_delta_prime_counters")
-                    previous = receipts["patch_window"]
-                    if not grouped_reads(
-                        previous[1].get("checkpoint_work", {}).get("work", {})
-                    ):
+                    previous = receipts[POLICY_PARENT[arm]]
+                    prior_work = previous[1].get("checkpoint_work", {}).get("work", {})
+                    if arm == "group_delta_reads":
+                        groups = work.get("published.delta.delta_group_calls", {})
+                        if (
+                            groups.get("samples") != published
+                            or groups.get("total", 0) > triggered
+                        ):
+                            report["review"].append("invalid_grouped_delta_counters")
+                        triggered = groups.get("total", 0)
+                        if not prior_work.get(
+                            "published.delta.delta_prime_calls", {}
+                        ).get("total") or prior_work.get(
+                            "published.delta.delta_group_calls", {}
+                        ).get("total"):
+                            report["review"].append("missing_individual_delta_control")
+                    elif not grouped_reads(prior_work):
                         report["review"].append("missing_patch_window_control")
                     if previous[0].get("_ranking_proof") != r.get("_ranking_proof"):
                         report["review"].append("missing_or_different_parent_order")
@@ -2376,15 +2403,14 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     ):
                         if not 0 < m.get(field, 0) < previous[1].get(field, 0):
                             report["review"].append(
-                                "no_saving_" + field + "_vs_patch_window"
+                                "no_saving_" + field + "_vs_" + POLICY_PARENT[arm]
                             )
                     for baseline in (control, previous[1]):
                         if (
-                            baseline.get("checkpoint_work", {})
-                            .get("work", {})
-                            .get("published.delta.delta_prime_calls", {})
-                            .get("total")
-                        ):
+                            arm == "delta_patch_reads" or baseline is control
+                        ) and baseline.get("checkpoint_work", {}).get("work", {}).get(
+                            "published.delta.delta_prime_calls", {}
+                        ).get("total"):
                             report["review"].append("primed_delta_control")
                         if (
                             any(

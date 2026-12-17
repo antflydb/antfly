@@ -98,6 +98,10 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(cold_chain(log)["phases"]["patch"]["read_bytes"], 16384)
         hints = "checkpoint_apply arm=delta through=8\ncheckpoint_prime through=8 calls=1 bytes=4100\ncheckpoint_apply arm=rows through=8\ncheckpoint_prime through=8 calls=8 bytes=65536\n"
         self.assertEqual(cold_chain(hints + log)["hint_calls"], 1)
+        grouped = hints.replace("bytes=4100", "bytes=4100 grouped=3")
+        self.assertEqual(cold_chain(grouped + log)["planned_neighbors"], 3)
+        with self.assertRaisesRegex(ValueError, "negative grouped"):
+            cold_chain(grouped.replace("grouped=3", "grouped=-1") + log)
         with self.assertRaisesRegex(ValueError, "invalid delta hints"):
             cold_chain(hints.replace("bytes=4100", "bytes=262145") + log)
         for old, new, reason in (

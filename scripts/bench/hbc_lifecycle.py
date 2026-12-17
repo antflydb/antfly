@@ -383,7 +383,9 @@ def cold_chain(log):
                 count == size == 0 or 0 < count <= size <= count * 256 * 1024,
                 "invalid delta hints",
             )
-            hints[active] = (count, size)
+            planned = int(r.get("grouped", 0))
+            require(planned >= 0, "negative grouped entry count")
+            hints[active] = (count, size, planned)
     layouts = select("layout", layout="delta")
     require(
         len(layouts) == len(select("cold")) == 4
@@ -435,6 +437,7 @@ def cold_chain(log):
         "phases": totals,
         "hint_calls": sum(pair[0] for pair in hints.values()),
         "hint_bytes": sum(pair[1] for pair in hints.values()),
+        "planned_neighbors": sum(pair[2] for pair in hints.values()),
         "wall_ns": wall,
         "segment_bytes": sum(int(row["written"]) for row in layouts),
     }
@@ -1395,10 +1398,19 @@ if __name__ == "__main__":
         for key in ("fixture", "boundaries", "order"):
             require(a[key] == b[key], "unmatched cold chain " + key)
         require(a["segment_bytes"] == b["segment_bytes"], "unmatched segment bytes")
-        require(
-            not a["hint_calls"] and b["hint_calls"] > 0,
-            "missing unprimed and primed controls",
-        )
+        if b["planned_neighbors"]:
+            require(
+                not a["planned_neighbors"]
+                and min(a["hint_calls"], b["hint_calls"]) > 0,
+                "missing individual and grouped controls",
+            )
+        else:
+            require(
+                not a["planned_neighbors"]
+                and not a["hint_calls"]
+                and b["hint_calls"] > 0,
+                "missing unprimed and primed controls",
+            )
         print(json.dumps({"control": a, "candidate": b}, indent=2))
         raise SystemExit(0)
     if args.require_foreground and not args.other_load:
