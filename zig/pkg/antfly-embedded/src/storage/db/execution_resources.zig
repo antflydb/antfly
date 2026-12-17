@@ -1143,6 +1143,7 @@ pub const BatchExecutionOptions = struct {
     online_source_applied_index: ?u64 = null,
     ordered_apply_receipt: ?OrderedApplyReceipt = null,
     // Internal ordered row commands only. Never inferred from physical time.
+    timeline_clock: ?@import("../statement_range.zig").RowClock = null,
     timeline_assignment: ?@import("../statement_range.zig").AssignmentAt = null,
     /// Metadata-authorized native hidden-child receipt identity. Never
     /// writes the data-Raft watermark into a native source-authority root.

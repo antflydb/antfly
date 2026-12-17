@@ -1868,3 +1868,7 @@ test "retained read client search cohort selects complete logical history withou
     sources[0].lineage = @splat(2);
     try std.testing.expectError(error.IncompatibleTimeline, timeline.select(&sources, zero, &scratch));
 }
+
+test "retained read client search cohort checks idle close leadership and active ownership" {
+    try @import("../data/statement_close.zig").checkAdmission();
+}

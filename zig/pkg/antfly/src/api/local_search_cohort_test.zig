@@ -98,7 +98,7 @@ test "retained read client search cohort intersects native primary pins after co
     var l = Group{ .db = &left, .request = &shard, .group_id = 21, .table_id = 7, .topology_epoch = 5 };
     var r = Group{ .db = &right, .request = &shard, .group_id = 34, .table_id = 7, .topology_epoch = 5 };
     const parts = [_]sc.Participant(db_mod.DB.RankedStatement){ l.participant(), r.participant() };
-    const opts = sc.Options{ .table_id = 7, .topology_epoch = 5 };
+    var opts = sc.Options{ .table_id = 7, .topology_epoch = 5 };
     const ids = [_]u64{ 21, 34 };
     var domains: [2][16]u8 = undefined;
     {
@@ -107,6 +107,8 @@ test "retained read client search cohort intersects native primary pins after co
         try std.testing.expect(legacy.read_time == null);
         for (legacy.readers, 0..) |reader, i| domains[i] = reader.proof.sequence_domain orelse return error.MissingDomain;
     }
+    opts.required_lineage = @as([16]u8, @splat(11));
+    try std.testing.expectError(error.CatalogGenerationChanged, sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts));
     // Offline migration of two drained databases. The only common time is
     // tick 7. The independent receipt positions deliberately differ.
     for ([_]*db_mod.DB{ &left, &right }, 0..) |database, i| {
@@ -118,6 +120,9 @@ test "retained read client search cohort intersects native primary pins after co
         _ = try receipts.stageVisibility(&txn, .{ .owner = owner, .term = 1, .index = index + 1, .predecessor = index }, .{ .close = T.tick(if (i == 0) 7 else 9) });
         try txn.commit();
     }
+    opts.required_lineage = @as([16]u8, @splat(12));
+    try std.testing.expectError(error.CatalogGenerationChanged, sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts));
+    opts.required_lineage = @as([16]u8, @splat(11));
     for (0..2) |_| {
         var current = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts);
         defer current.deinit();
@@ -128,19 +133,21 @@ test "retained read client search cohort intersects native primary pins after co
     // The previous cut cannot certify these unseen combinations. The idle
     // owner advances by close alone while the other replaces a document.
     const idle = receipts.visibility.Owner{ .lineage = @splat(11), .incarnation = domains[1] };
-    try left.applyOrderedCommittedMutation(.{ .timestamp_ns = 12, .writes = &.{.{ .key = "a", .value = "{\"n\":17}" }} }, .{ .term = 2, .index = 8 }, false);
+    try left.applyOrderedTimelineMutation(.{ .timestamp_ns = 12, .writes = &.{.{ .key = "a", .value = "{\"n\":17}" }} }, .{ .term = 2, .index = 8 }, .{ .lineage = idle.lineage, .physical = 12 }, false);
     // A newer left row and the unadvanced idle owner have no common
     // instant, although both are at their respective primary targets.
     try std.testing.expectError(error.IndexRebuilding, sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts));
     try std.testing.expect(l.held == null and r.held == null);
-    try right.applyOrderedTimelineClose(.{ .term = 3, .index = 95 }, idle, T.tick(15));
+    const probe = try right.probeTimeline(idle.lineage) orelse return error.ExpectedIdleProbe;
+    try std.testing.expectEqualDeep(idle, probe.progress.owner);
+    try right.applyOrderedTimelineClose(.{ .term = 3, .index = 95 }, probe.progress.owner, probe.progress.idleClose(15) orelse return error.ExpectedIdleClose);
     for (0..2) |round| {
         var current = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts);
         defer current.deinit();
         try std.testing.expectEqual(T.tick(if (round == 0) 12 else 21), current.read_time orelse return error.MissingVisibility);
         try std.testing.expect(l.held == null and r.held == null);
         if (round == 0) {
-            try left.applyOrderedCommittedMutation(.{ .timestamp_ns = 21, .writes = &.{.{ .key = "a", .value = "{\"n\":38}" }} }, .{ .term = 2, .index = 10 }, false);
+            try left.applyOrderedTimelineMutation(.{ .timestamp_ns = 21, .writes = &.{.{ .key = "a", .value = "{\"n\":38}" }} }, .{ .term = 2, .index = 10 }, .{ .lineage = idle.lineage, .physical = 21 }, false);
             try right.applyOrderedTimelineClose(.{ .term = 4, .index = 109 }, idle, T.tick(23));
         }
         var totals = query_api.QueryResponseMeta{};

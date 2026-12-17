@@ -8705,6 +8705,29 @@ pub const DB = struct {
         });
     }
 
+    /// Internal ordered row command. The caller must validate the route,
+    /// writer protocol and dependency lineage before appending this entry.
+    pub fn applyOrderedTimelineMutation(self: *DB, request: types.BatchRequest, identity: OrderedApplyReceipt, clock: apply_receipts.visibility.RowClock, bypass_write_gate: bool) anyerror!void {
+        if (request.transaction != null) return error.InvalidBatchRequest;
+        if (request.graph_endpoint_cleanup and !request.graph_endpoint_cleanup_planned) return error.InvalidBatchRequest;
+        var opts: BatchExecutionOptions = .{
+            .validate_range_ownership = false,
+            .wait_for_sync_level = false,
+            .bypass_replication_write_gate = bypass_write_gate,
+            .ordered_apply_receipt = identity,
+            .timeline_clock = clock,
+        };
+        if (comptime @hasField(types.BatchRequest, "source_producer")) {
+            if (request.source_producer == .scoped_source) return error.InvalidSourceAdmission;
+            opts.source_producer = .ordinary;
+            if (clock.history_commit_ns) |stamp| {
+                if (stamp <= 0 or request.source_producer != .ordinary) return error.InvalidBatchRequest;
+                opts.ordered_history_commit_time_ns = stamp;
+            }
+        } else if (clock.history_commit_ns != null) return error.UnsupportedTimelineEffect;
+        try self.batchInternal(request, null, opts);
+    }
+
     /// Apply a committed Raft entry and its receipt in one primary batch.
     /// Crash replay skips transforms and derived work.
     pub fn applyOrderedCommittedMutation(self: *DB, request: types.BatchRequest, identity: OrderedApplyReceipt, bypass_write_gate: bool) anyerror!void {
@@ -9014,6 +9037,28 @@ pub const DB = struct {
         if (!self.core.tryLockApplyExclusive()) return error.WriterLocked;
         defer self.core.unlockApply();
         return apply_receipts.visibility.alreadyApplied(self.core.store, self.statementBinding(), identity);
+    }
+
+    pub const TimelineProbe = struct {
+        binding: apply_receipts.visibility.Binding,
+        progress: apply_receipts.visibility.Progress,
+    };
+
+    /// Sample one consistent applied prefix without waiting behind a writer.
+    /// The proposer must still revalidate leadership and the route after this call.
+    pub fn probeTimeline(self: *DB, lineage: [16]u8) !?TimelineProbe {
+        if (!self.core.tryLockApplyShared()) return null;
+        defer self.core.unlockApplyShared();
+        const binding = self.statementBinding();
+        var txn = try self.core.store.beginProbeTxn();
+        defer txn.abort();
+        return .{
+            .binding = binding,
+            .progress = try apply_receipts.visibility.Progress.load(&txn, .{
+                .lineage = lineage,
+                .incarnation = binding.domain() orelse return error.InvalidTimelineOwner,
+            }),
+        };
     }
 
     /// Only the ordered apply owner may supply an idle close. No read or
@@ -167896,8 +167941,12 @@ test "storage.db snapshot admission orders row changes with closes without movin
 
         // Ordinary Raft dispatch has no pre-assigned logical time. Derive it
         // at apply from replicated inputs. A duplicate cannot move the floor.
-        const insert = types.BatchRequest{ .timestamp_ns = 1, .writes = &rows };
-        for (0..2) |_| try db.applyOrderedCommittedMutation(insert, .{ .term = 4, .index = 11 }, false);
+        const insert = types.BatchRequest{ .timestamp_ns = 90001, .writes = &rows };
+        const entry11 = types.OrderedApplyReceipt{ .term = 4, .index = 11 };
+        try std.testing.expectError(error.MissingTimelineClock, db.applyOrderedCommittedMutation(insert, entry11, false));
+        try std.testing.expectError(error.IncompatibleTimeline, db.applyOrderedTimelineMutation(insert, entry11, .{ .lineage = @splat(9), .physical = 2 }, false));
+        try std.testing.expect(!try db.orderedMutationAlreadyApplied(entry11));
+        for (0..2) |_| try db.applyOrderedTimelineMutation(insert, .{ .term = 4, .index = 11 }, .{ .lineage = owner.lineage, .physical = 1 }, false);
         var after = try db.core.store.beginReadTxn();
         defer after.abort();
         const first = try tl.Time.tick(9).next();
@@ -167907,20 +167956,20 @@ test "storage.db snapshot admission orders row changes with closes without movin
         try std.testing.expectEqualStrings("1", try after.get(k));
         try db.requireDirectInstant(&after);
         try std.testing.expectError(error.NotFound, current.get(k));
-        try db.applyOrderedCommittedMutation(.{ .timestamp_ns = 18, .deletes = &.{"visible"} }, .{ .term = 4, .index = 12 }, false);
+        try db.applyOrderedTimelineMutation(.{ .timestamp_ns = 2, .deletes = &.{"visible"} }, .{ .term = 4, .index = 12 }, .{ .lineage = owner.lineage, .physical = 3, .dependency = tl.Time.tick(17) }, false);
         var deleted = try db.core.store.beginReadTxn();
         defer deleted.abort();
         const final = try vis.Progress.load(&deleted, owner);
-        try std.testing.expectEqual(tl.Time.tick(18), final.closed);
+        try std.testing.expectEqual(try tl.Time.tick(17).next(), final.closed);
         try std.testing.expectEqual(@as(u64, 12), final.position.index);
         try std.testing.expectError(error.NotFound, deleted.get(k));
         try std.testing.expectEqualStrings("1", try after.get(k));
 
         // Transform expansion must preserve the replicated clock exactly.
         const large = (1 << 53) + 123;
-        try db.applyOrderedCommittedMutation(.{ .timestamp_ns = large, .writes = &.{.{ .key = "counter", .value = "{\"count\":1}" }} }, .{ .term = 4, .index = 13 }, false);
+        try db.applyOrderedTimelineMutation(.{ .timestamp_ns = large, .writes = &.{.{ .key = "counter", .value = "{\"count\":1}" }} }, .{ .term = 4, .index = 13 }, .{ .lineage = owner.lineage, .physical = large }, false);
         const inc = types.BatchRequest{ .timestamp_ns = large, .transforms = &.{.{ .key = "counter", .operations = &.{.{ .op = .inc, .path = "count", .value_json = "1" }} }} };
-        for (0..2) |_| try db.applyOrderedCommittedMutation(inc, .{ .term = 4, .index = 14 }, false);
+        for (0..2) |_| try db.applyOrderedTimelineMutation(inc, .{ .term = 4, .index = 14 }, .{ .lineage = owner.lineage, .physical = large }, false);
         {
             var read = try db.core.store.beginReadTxn();
             defer read.abort();

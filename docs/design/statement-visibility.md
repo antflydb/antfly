@@ -236,14 +236,13 @@ native readers through execution.
 
 Use the durable head at the previous **applied primary receipt**. Raft
 can skip positions that have no primary effect. A voter derives a row
-instant from the replicated physical sample, prior assignment and closed
-floor. The ordinary row path currently has no imported dependency. Before
-activation the command must also carry any caller dependency and the
-authenticated range identity. In particular, `materializeRaftBatchTimestamp`
-preserves nonzero document timestamps and old protocols can omit the
-field entirely. The storage test uses the replicated sample on a drained
-root. A production proposer must bind the clock sample independently
-of client-supplied document times and preserve the original TTL inputs.
+instant from a separate ordered row clock carrying the lineage, physical
+sample and imported dependency. Storage checks the lineage and advances
+past the dependency, prior assignment and closed floor. A migrated owner
+rejects a legacy row command, even one with a nonzero document timestamp.
+Keep document times for TTL and versioning. The Raft sender must validate
+the dependency and route before proposing the clock. Live activation stays
+disabled until every writer and recovery path can carry this evidence.
 A prepared transaction instead takes its
 instant from the shared decision. Never substitute the local clock at
 replay, or use a document version as a transaction timestamp.
@@ -263,6 +262,15 @@ the floor. A close after pinning cannot widen a reader's proof. The
 storage apply operation alone does not schedule a proposal. Leader
 scheduling, capability negotiation and fencing during topology changes
 remain activation prerequisites.
+
+The recovery scan classifies each record against the ordered head in
+its own native read. A pending vote cannot authorize an abort. A terminal
+coordinator decision binds its transaction, version, logical time, owner
+and a digest of the original ordered participant list. Recheck those
+bindings on a fresh read before delivery. The replicated recovery adapter
+must authenticate the active coordinator and send the original decision
+to each participant. Without this adapter, keep the debt outstanding.
+The version-only resolver cannot represent this decision.
 
 For readers already bound to the exact primary revision by native
 statement admission, carry the owner's closed suffix in the internal

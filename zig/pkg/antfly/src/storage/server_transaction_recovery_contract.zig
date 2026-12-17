@@ -36,6 +36,14 @@ pub const Config = struct {
     clock: platform_clock.Clock = platform_clock.Clock.real(),
     resolver_ctx: ?*anyopaque = null,
     resolve_participant_fn: ?ResolveParticipantFn = null,
+    /// Borrowed for this call only. Revalidate the active route, lineage,
+    /// physical owner and transaction before ordered delivery, ACK and GC.
+    /// Return true only after all work has finished durably.
+    recover_timeline_fn: ?*const fn (
+        *anyopaque,
+        transactions_mod.RecoveryOwner,
+        transactions_mod.CoordinatorDecision,
+    ) anyerror!bool = null,
     /// Replicated DBs route all transaction metadata changes through their
     /// coordinator Raft group. Standalone stores keep the direct local path.
     replicated_metadata: bool = false,
