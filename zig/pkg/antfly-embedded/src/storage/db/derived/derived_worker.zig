@@ -150,6 +150,9 @@ pub const CatchUpOptions = struct {
     /// A completion is a scheduling hint only. Yield the whole source
     /// transaction at a record boundary and let the owner publish normally.
     dense_checkpoint_epoch: ?u64 = null,
+    /// Soft cumulative apply limit for a sliced dense source transaction.
+    /// Never split a journal record or abandon an already collected slice.
+    dense_apply_ns: ?u64 = null,
     /// Cooperative publication quantum; expires only between complete chunks.
     max_call_ns: u64 = 0,
     max_call_bytes: u64 = 0,
@@ -514,6 +517,9 @@ pub fn catchUpIndexFromMatchingCursor(
                 stats.checkpoint_yield = true;
                 break;
             }
+        }
+        if (options.dense_apply_ns) |limit| if (stats.apply_ns >= limit) break;
+        if (options.dense_checkpoint_epoch != null or options.dense_apply_ns != null) {
             // One oversized record must make progress, but do not multiply
             // that exception by the number of slices sharing this capture.
             if (builder.item_count > builder.max_items or collected_bytes > builder.max_chunk_bytes) break;

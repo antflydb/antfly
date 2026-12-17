@@ -262,6 +262,15 @@ wait, preparation, installation, and retained and written bytes separately.
 These break down the same publications counted in the aggregate metrics.
 Do not add them to those totals or interpret retained bytes as new writes.
 
+To test elapsed apply time independently, run `--arm apply` and compare
+with `python vdb_compare.py --policy apply --device "$DEVICE" "$OUT/shipping" "$OUT/apply"`.
+This sets only `ANTFLY_EXPERIMENT_DENSE_APPLY_BUDGET`. Check
+`checkpoint_work.events.apply_yields` for calls ending with journal work
+outstanding after crossing the time budget. This counts decisions before
+publication, not durable commits. Check elapsed time through catch-up,
+checkpoint bytes per row, scheduled reads, and ranking changes. Smaller
+apply groups can change batching and the resulting ANN tree.
+
 To isolate publication during a source mutation capture, run the same
 driver with `--arm capture` and compare with a matched shipping run using
 `python vdb_compare.py --policy capture --device "$DEVICE" "$OUT/shipping" "$OUT/capture"`.
