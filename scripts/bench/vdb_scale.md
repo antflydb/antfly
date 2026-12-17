@@ -3313,3 +3313,34 @@ throughput and device counters.
 Throughput including waits improved 13.8–19.6% despite a longer total
 drain interval. The local fixture uses in-memory exact vectors. These
 figures do not establish sustained server performance at one million rows.
+
+### Lifecycle comparison on main at `f44f7a843d`
+
+The Linux ReleaseFast fixture SHA-256 was
+`e4ef476ecbbeaf7966d745c67e652739157b6f2b19514215a53bed26205afe3b`.
+Run `scripts/bench/run_hbc_lifecycle.sh` with that fixture, the guest block
+device, its major:minor pair and a new output directory. Refill and hot
+copies stayed off. The four runs crossed both arm orders with both load
+modes at four CPUs, 8 GiB, no swap and 300 read IOPS. The 64-dimensional
+synthetic fixture appended nine batches of 2,048 to a 4,096-vector base.
+
+| Search p95 in ms | PR defaults | Incremental rows |
+|---|---:|---:|
+| Ingestion | 3.16–4.75 | 1.37–1.41 |
+| Published before consolidation | 1.69–1.73 | 1.11–1.22 |
+| Overlapping background work | 1.54–1.70 | 1.03–1.05 |
+| After consolidation | 1.29–1.39 | 0.93–1.00 |
+
+Worker overlap pools all nine windows per run. The other rows use
+window nine. Every ordered comparison matched. Both arms recovered
+549/800 exhaustive neighbors. The smallest steady p95 improvement
+across the window, live-pair and interleaved checks was 22.1%.
+Peak fragmentation was 228 leaves and 990 chunks. All drains cleared
+the debt. Guest reads fell from 3,289–3,290 to 270. Device write bytes
+per WAL byte fell from 2.666 to 2.300 while device write bytes per
+insert rose 0.67%. Active consolidation fell from 5.50–5.53 s to
+1.84–1.89 s, but eligibility waits raised total drain time to 6.34–6.44 s.
+Including waits, indexing throughput rose from 2,204–2,236 to
+2,587–2,637 rows/s. Reopen took 1.51–1.65 ms versus 1.16–1.42 ms.
+The next gate uses the 1M snapshot and 250K inserts with disk-backed
+exact vectors. These synthetic results alone do not qualify defaults.
