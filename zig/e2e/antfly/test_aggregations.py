@@ -677,11 +677,12 @@ def test_highlighted_and_text_filtered_fusion_matches_one_shard(stateful_api):
 
 
 @pytest.mark.e2e_resource("antfly_process")
-def test_distributed_minimum_revisions(stateful_api):
+@pytest.mark.parametrize("shards", [1, 3])
+def test_distributed_minimum_revisions(stateful_api, shards):
     """Reuse one opaque bound across ranking, hybrid and aggregate requests."""
     api = stateful_api
     name = f"minimum_{time.time_ns()}"
-    _create_domain_table(api, name, 3, _spread_key)
+    _create_domain_table(api, name, shards, _spread_key)
     search = {
         "full_text_search": {"match": "needle", "field": "body"},
         "fields": ["key"],
@@ -704,7 +705,10 @@ def test_distributed_minimum_revisions(stateful_api):
 
     def revisions(result, mode):
         proofs = result.get("shard_reads", [])
-        assert len(proofs) == 3, result
+        if shards == 1:
+            assert not proofs and result["consistency"]["mode"] == mode, result
+            return {0: result["consistency"]["read_revision"]}
+        assert len(proofs) == shards, result
         assert all(p["consistency"]["mode"] == mode for p in proofs), result
         return {p["group_id"]: p["consistency"]["read_revision"] for p in proofs}
 
@@ -737,7 +741,7 @@ def test_distributed_minimum_revisions(stateful_api):
     observed = revisions(resumed, "at_least")
     # The routing split can leave a group empty. Require progress on
     # every populated range and a valid proof for the untouched one.
-    assert sum(rev > 0 for rev in current.values()) >= 2
+    assert sum(rev > 0 for rev in current.values()) >= min(2, shards)
     assert all(observed[group] >= rev + int(rev > 0) for group, rev in current.items())
     assert resumed["hits"]["total"]["value"] == len(_TEXT_IDS) + 3
     hybrid = dict(
@@ -762,8 +766,12 @@ def test_distributed_minimum_revisions(stateful_api):
     # floor usable after a new physical incarnation replaces the table.
     if api.supports_restart:
         assert floors.startswith("rev2_")
+        if shards == 1:
+            api.restart_server()
+            status, reopened = read(search, future)
+            assert status == 200 and reopened["revision_token"] == future, reopened
         api.delete_table(name)
-        _create_domain_table(api, name, 3, _spread_key)
+        _create_domain_table(api, name, shards, _spread_key)
         status, replacement = read(search)
         assert status == 200, replacement
         assert replacement["revision_token"] != floors

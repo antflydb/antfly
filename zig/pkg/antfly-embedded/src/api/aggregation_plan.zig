@@ -424,7 +424,7 @@ fn validateComponentFrontiers(alloc: std.mem.Allocator, parts: []const types.Sea
     var target: ?u64 = null;
     var all_targets = true;
     for (parts, 0..) |*part, i| {
-        if (part.read_revision != first.read_revision or part.shard_identity_read_generations.len != groups.count()) return error.IndexRebuilding;
+        if (part.read_revision != first.read_revision or !std.meta.eql(part.read_domain, first.read_domain) or part.shard_identity_read_generations.len != groups.count()) return error.IndexRebuilding;
         if (groups.count() == 0 and part.identity_read_generation != first.identity_read_generation) return error.IndexRebuilding;
         if (part.target_revision) |value| {
             if (part.read_revision) |revision| if (value < revision) return error.IndexRebuilding;
@@ -517,6 +517,7 @@ fn mergeControlled(
         .identity_read_generation = if (shard_generations.len == 0 and first != null) first.?.identity_read_generation else null,
         .shard_identity_read_generations = shard_generations,
         .read_revision = if (parts.len == 0) null else parts[0].read_revision,
+        .read_domain = if (parts.len == 0) null else parts[0].read_domain,
         .target_revision = target,
     };
 }
