@@ -152,6 +152,20 @@ ANTFLY_EXPERIMENT_INGEST_ROW_REPACK=1 \
 zig build antfly-checkpoint-layout-test -Doptimize=ReleaseFast
 ```
 
+For the batched consolidation comparison, run these exports in a fresh
+shell before the command above.
+
+```sh
+export ANTFLY_BENCH_BATCH_RERANK=1
+export ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES=1
+export ANTFLY_EXPERIMENT_BATCH_ROW_REPACK=1
+export ANTFLY_EXPERIMENT_DEFER_AGE_REPACK=1
+```
+
+Run the branches serially with no competing builds. Retain every pair,
+including failures. Compare each candidate with its own control. A fast
+reopen does not excuse a regression immediately after consolidation.
+
 The control uses the current PR's default posting representation and
 scheduler. The candidate enables native rows and trimmed row deltas.
 Repeat with ingestion repacking off to isolate that policy. Omit
@@ -177,9 +191,18 @@ It excludes HTTP, text indexing, tenant policy and production disk limits.
   needed for a matched final sequence. Separate worker duration, handoff,
   publication and deliberate quiet or age waits. A worker may have started
   before drain, so these times need not sum to drain wall time.
+* **Age wait** keeps checking the published generation twice per second
+  while young fragments wait for the idle policy. Report these searches
+  separately from actual worker overlap and break out each worker turn.
 * **Drained** requires consolidation through the final sequence. Compare
   first-wave latency and 64 warm searches separately. Reopen and compare
   every ordered ID again, then report recall against exhaustive truth.
+* **Interleaved** keeps the two completed databases on disk. After reopen,
+  warm each with two waves, then alternate which arm runs each query first
+  over 32 waves. With eight questions this yields 256 requests per arm.
+  The same loader, revision boundary and ordered-result checks apply.
+  The paired p95 must independently meet the 5% limit. The original
+  post-drain gate still applies, even when the paired comparison passes.
 
 Reject missing ingestion or build overlap, changed rankings, unfinished
 debt, a steady warm p95 increase of 5% or more, or an indexing throughput
@@ -200,7 +223,10 @@ Test idle batching with `ANTFLY_EXPERIMENT_BATCH_ROW_REPACK=1` and
 `ANTFLY_EXPERIMENT_DEFER_AGE_REPACK=1`. Batching delays optional work
 during ingestion. An idle delta can consider up to 256 due leaves under
 the same 64 MiB limit, falling back to the 64-entry plan if the workspace
-is unavailable or readers are queued. The `planned` count in the idle
+is unavailable or readers are queued. If the entire young remainder
+fits within 16 leaves, one eighth of due leaves and one eighth of due
+bytes, the idle batch can absorb it under the same aggregate cap.
+Young fragments alone never trigger this optimization. The `planned` count in the idle
 probe is a sample capped at 64 before each request. Compare actual
 publication counts and residual debt to measure progress.
 
