@@ -62,6 +62,17 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
 
 ### December 17, owner execution and recovery
 
+- [x] Both branches passed 24 cases in `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1`.
+  A route owner can request a candidate from all original pins after
+  fence release. The candidate uses primary identity and revision even
+  when returning an older publication or aligning with a newer target.
+  A mismatched range discards the candidate.
+- [ ] Connect the trusted metadata owner to issuance after a linearizable
+  route stamp. Revalidate membership and decoder support before CAS.
+  Require current-term committed ancestry for election handoff and
+  demonstrate cold recovery through a real proposal. A captured candidate
+  alone grants no read authority.
+
 - [x] Both branches passed the pinned checkpoint assertions in
   `antfly-api-native-query-repository-test` (94 main, 90 release)
   and both `antfly-statement-frontier-test` cases with
@@ -93,7 +104,28 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
   multi-list fusion, four Iceberg cases and all 26 selected HTTP cases,
   including the hourly offset check. A prior main binary failed during
   standalone table creation. Rebuilding restored service. Root cause
-  remains unconfirmed. Repeat after the final owner changes.
+  remains unconfirmed. The final owner builds at `ca3c4451a4` and
+  `353d823556` passed multi-list fusion, four Iceberg cases, 26 and
+  25 HTTP checks respectively, and 51 storage text cases each.
+- [x] On those builds, rerun `test_hourly_statement.py -k distributed-120000`
+  with four readers, 16 shards and 20 batches. Main returned 13 reads
+  (1.48/s, read p99 8754 ms, batch p99 196 ms). Release returned 17
+  (1.72/s, 6741 ms, 321 ms). Both passed the hourly and batch oracle.
+  This small sample includes tail reads after writes. It does not close
+  the latency or sustained-load gate.
+- [x] Calendar renewal previously accepted canceled events and lost
+  the provider cooldown when the caller deadline preceded Retry-After.
+  Both failures reproduced on both branches. The short Sources suites
+  passed 539 and 334 cases after `4c91186843` and `fdd8fd4d39`.
+  Colony `81ffe50ee` passed PostgreSQL failure injection for reading,
+  mapping, internal flush and final flush. Historical Gmail labels
+  cannot distinguish those causes. Nectar `e1628f6` passed three Slack
+  consent tests and type checking. Live delegated consent remains open.
+- [ ] Admission audit found nested significant terms and algebraic joins
+  can leave the routed cohort before reduction. Require all background
+  statistics, analyzer choices and join operands to use the original
+  readers on hosted and provisioned routes, including cancellation.
+  Temporal acceleration fallback already scans the retained readers.
 - [x] Seven native Sources cases passed per server, covering prefix
   resolution, migration, streaming, PDF admission, transcript evidence,
   search and restart. Main passed three rounds of five federation, grepaf,
