@@ -15488,6 +15488,13 @@ test "deadline-fenced cluster cleanup retires table writer tombstones" {
         @as(usize, 1),
         try reclaimStaleClusterBackupAttempts(alloc, io, &location, now_unix_ns),
     );
+    // Model a rollback interrupted between marker removal and cohort
+    // reconciliation. The same backup ID can already have another writer.
+    const next = "attempt-retry";
+    try reserveClusterBackupAttemptLeaseAtLocation(alloc, io, &location, marker.cluster_backup_id, next, now_unix_ns + std.time.ns_per_s);
+    try std.testing.expectError(error.FileNotFound, cleanupClusterBackupAttemptByIdAtLocation(alloc, io, &location, marker.attempt_id));
+    try std.testing.expect(try fenceUnpublishedCohortAttempt(alloc, io, &location, marker.cluster_backup_id, marker.attempt_id, now_unix_ns));
+    try std.testing.expect(try renewClusterBackupAttemptLeaseAtLocation(alloc, io, &location, marker.cluster_backup_id, next, now_unix_ns + 2 * std.time.ns_per_s));
     const lease_suffix = try tableBackupWriterLeasePath(alloc, "", tables[0].artifact_backup_id);
     defer alloc.free(lease_suffix);
     try std.testing.expectError(
