@@ -6680,6 +6680,16 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     index_manager_vopr_step.dependOn(&run_index_manager_vopr_tests.step);
 
     const db_test_mod = makeLmdbModule(b, "pkg/antfly/src/db_test_root.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
+    const statement_admission_tests = b.addTest(.{
+        .root_module = db_test_mod,
+        .filters = &.{"storage.db snapshot admission"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const statement_admission_run = addFilteredTestRunArtifact(b, statement_admission_tests);
+    statement_admission_run.addArg("--require-no-skips");
+    b.step("statement-admission-test", "Verify logical and physical snapshot exclusion")
+        .dependOn(&statement_admission_run.step);
+
     const document_quality_tests = b.addTest(.{
         .root_module = db_test_mod,
         .filters = &.{ "db minimum chunk content", "db document quality policy", "enrichment chunker omits short text" },

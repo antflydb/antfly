@@ -5799,6 +5799,7 @@ pub const DataServer = struct {
     /// An ordinary borrower must leave other users of the shared context running.
     stops_borrowed_context_on_shutdown: bool = false,
     read_source: antfly.public_api.ProvisionedTableReadSource,
+    statement_captures: antfly.public_api.ProvisionedTableReadSource.CaptureQueue = .{},
     write_source: antfly.public_api.ProvisionedTableWriteSource,
     replica_catalog_path: ?[]const u8 = null,
     /// Long-lived backing for the cross-shard entity-resolution candidate
@@ -7039,6 +7040,10 @@ pub const DataServer = struct {
             _ = self.read_source.withIo(&self.query_io_impl.?);
         }
         _ = self.read_source.withSecretStore(api_server_cfg.secret_store);
+        if (self.data_raft == null and api_server_cfg.deployment_mode == .standalone) {
+            self.read_source.capture_queue = &self.statement_captures;
+            self.write_source.capture_queue = &self.statement_captures;
+        }
         _ = self.write_source.withSecretStore(api_server_cfg.secret_store);
         _ = self.write_source.withDestinationAuthorization(.{
             .manager = api_server_cfg.user_manager,

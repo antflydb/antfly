@@ -3292,6 +3292,8 @@ fn certifyDelayedOwnerCut(owner_count: usize) !void {
 }
 
 pub const ProvisionedTableReadSource = struct {
+    pub const CaptureQueue = @import("search_cohort.zig").CaptureQueue;
+    capture_queue: ?*CaptureQueue = null,
     replica_root_dir: []const u8,
     catalog: table_catalog.CatalogSource,
     read_safety_barrier: raft_mod.ReadSafetyBarrier,
@@ -3549,12 +3551,38 @@ pub const ProvisionedTableReadSource = struct {
         const prefer_until = start +| (deadline -| start) / 2;
         var projection_retries: u8 = 0;
         var busy_captures: usize = 0;
+        var turn = CaptureQueue.Turn{ .table = table };
+        if (self.distributed_router == null and prepared.group_ids.len > 1) turn.queue = self.capture_queue;
+        prepared.capture_turn = &turn;
+        defer prepared.capture_turn = null;
+        var queued_polls: usize = 0;
+        var attempts: usize = 0;
+        var last_retry: ?anyerror = null;
+        errdefer {
+            if (platform_time.monotonicNs() >= deadline)
+                std.log.warn("statement admission expired err={s} local={} shards={d} attempts={d} busy_captures={d} projection_retries={d} elapsed_ms={d} queued_polls={d} shared={} offers={d}", .{ @errorName(last_retry orelse error.Timeout), local, prepared.group_ids.len, attempts, busy_captures, projection_retries, (platform_time.monotonicNs() -| start) / std.time.ns_per_ms, queued_polls, turn.queue != null, turn.offers });
+        }
+        defer turn.leave();
         var jitter = std.Random.DefaultPrng.init(start ^ @intFromPtr(prepared));
         var delay: u64 = std.time.ns_per_ms;
         var admission_error: anyerror = error.Timeout;
         while (true) {
             try checkQueryDeadline(req);
             if (platform_time.monotonicNs() >= deadline) return admission_error;
+            if (!turn.ready(false)) {
+                queued_polls += 1;
+                prepared.releaseActivity();
+                try checkQueryDeadline(req);
+                const remaining = deadline -| platform_time.monotonicNs();
+                if (remaining == 0) return error.Timeout;
+                budget.sleepNs(@min(remaining, std.time.ns_per_ms)) catch |err| {
+                    try checkQueryDeadline(req);
+                    return if (err == error.CatalogRoutingSnapshotTimeout) error.Timeout else err;
+                };
+                continue;
+            }
+            const attempt_start = platform_time.monotonicNs();
+            attempts += 1;
             var candidate = (if (local) self.acquireLocalRankedCohort(a, table, prepared, req) else self.acquireOwnerRankedCohort(a, table, prepared, req, consistency)) catch |err| {
                 if (err == error.CatalogRoutingSnapshotTimeout) return error.Timeout;
                 if (err != error.Backpressured and err != error.IndexRebuilding and err != error.StatementFloorPending) return err;
@@ -3568,16 +3596,26 @@ pub const ProvisionedTableReadSource = struct {
                 // the elapsed admission timeout is a terminal result.
                 const exhausted = if (err == error.IndexRebuilding) err else error.Timeout;
                 admission_error = exhausted;
-                if (remaining == 0) {
-                    std.log.warn("statement admission expired err={s} busy_captures={d} projection_retries={d}", .{ @errorName(err), busy_captures, projection_retries });
-                    return exhausted;
-                }
+                if (err == error.Backpressured) {
+                    _ = turn.ready(true);
+                } else turn.leave();
+                last_retry = err;
+                if (remaining == 0) return exhausted;
                 // A failed nonblocking fence and a pending index have
                 // different wakeup conditions. Do not phase-lock concurrent
                 // captures to the replay polling interval. There may be
                 // only a short quiescent gap between committed batches.
                 const wait = if (err == error.Backpressured) blk: {
                     busy_captures += 1;
+                    // With one local contender, budget the attempt itself
+                    // against the retry interval. Unconditional sleeps can
+                    // miss every gap between successive commit decisions.
+                    if (turn.queue != null) {
+                        const interval = std.time.ns_per_ms + jitter.random().uintLessThan(u64, std.time.ns_per_ms);
+                        const elapsed = platform_time.monotonicNs() -| attempt_start;
+                        if (elapsed >= interval) continue;
+                        break :blk interval - elapsed;
+                    }
                     break :blk std.time.ns_per_ms + jitter.random().uintLessThan(u64, 3 * std.time.ns_per_ms);
                 } else delay;
                 budget.sleepNs(@min(wait, remaining)) catch |wait_err| {
@@ -3598,6 +3636,7 @@ pub const ProvisionedTableReadSource = struct {
             // Once capture has contended, keep the admitted exact cut.
             // Giving it up to prefer a projection can starve a valid scan.
             if (busy_captures != 0 or now >= prefer_until or projection_retries >= 8 or !cohort.projectionPending()) return candidate;
+            last_retry = null;
             projection_retries += 1;
             // No projection has executed yet. Drop all readers and owners
             // before waiting. A final admission may still use its own exact
@@ -3651,7 +3690,7 @@ pub const ProvisionedTableReadSource = struct {
             }
             participant.* = state.participant();
         }
-        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .minimums = prepared.statement_minimums, .floor_domain = prepared.statement_floor_domain, .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .recovery = if (prepared.allow_recovery) self.catalog.statementRecovery() else null, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation });
+        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .capture_turn = prepared.capture_turn, .minimums = prepared.statement_minimums, .floor_domain = prepared.statement_floor_domain, .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .recovery = if (prepared.allow_recovery) self.catalog.statementRecovery() else null, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation });
     }
 
     fn acquireLocalRankedCohort(
@@ -3714,6 +3753,7 @@ pub const ProvisionedTableReadSource = struct {
             .replay_budget = if (prepared.activity == null) prepared.replay_budget else null,
             .minimums = prepared.statement_minimums,
             .floor_domain = prepared.statement_floor_domain,
+            .capture_turn = prepared.capture_turn,
             .frontier = prepared.ranked_frontier,
             .metadata_group_id = prepared.metadata_group_id,
             .metadata_incarnation = prepared.metadata_incarnation,
@@ -3745,6 +3785,7 @@ pub const ProvisionedTableReadSource = struct {
         statement_floor_domain: ?[16]u8 = null,
         replay_budget: ?table_catalog.RoutingBudget = null,
         full_ranked_span: bool = false,
+        capture_turn: ?*@import("search_cohort.zig").CaptureQueue.Turn = null,
         ranked_frontier: ?*@import("search_cohort.zig").Frontier = null,
         allow_recovery: bool = false,
         alloc: std.mem.Allocator,
@@ -10575,7 +10616,7 @@ fn checkPinnedTemporalPayload(a: std.mem.Allocator, data: []const u8) !void {
 
 /// Both passes borrow the same cohort. Never re-open an owner to fold
 /// partials against a possibly different catalog or policy generation.
-fn reducePinnedTemporal(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, out: *query_api.QueryResponseMeta) !db_mod.types.SearchResult {
+fn reducePinnedTemporal(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, out: *query_api.QueryResponseMeta) !db_mod.types.SearchResult {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
@@ -10583,14 +10624,15 @@ fn reducePinnedTemporal(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
     const identities = try a.alloc(?u64, ids.len);
     const observations = try alloc.alloc(query_api.QueryResponseMeta.ShardRead, ids.len);
     errdefer alloc.free(observations);
-    var transfer = local_query_contract.TemporalTransferBudget{};
     for (readers, ids, 0..) |*entry, id, i| {
         try checkQueryDeadline(req);
         const pin = &entry.value;
         const data = try pin.temporalReduce(a, null);
+        try checkQueryDeadline(req);
         if (!transfer.acceptBytes(data.len)) return error.StatementTransferLimit;
         try checkPinnedTemporalPayload(a, data);
         shards[i] = try std.json.parseFromSliceLeaky(local_query_contract.TemporalShard, a, data, .{});
+        try checkQueryDeadline(req);
         // Signatures cover the accelerator name and config only.
         // Schema, range and permission failures still propagate.
         if (!std.mem.eql(u8, shards[0].signature, shards[i].signature)) return error.StatementProjectionMismatch;
@@ -10600,18 +10642,24 @@ fn reducePinnedTemporal(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
     }
     try checkQueryDeadline(req);
     const shard_payload = try std.json.Stringify.valueAlloc(a, shards, .{});
+    try checkQueryDeadline(req);
     if (shard_payload.len > local_query_contract.temporal_max_bytes) return error.StatementTransferLimit;
     const folded = try readers[0].value.temporalReduce(a, shard_payload);
+    try checkQueryDeadline(req);
+    if (!transfer.acceptBytes(folded.len)) return error.StatementTransferLimit;
     try checkPinnedTemporalPayload(a, folded);
     var meta = query_api.QueryResponseMeta{};
     errdefer meta.deinit(alloc);
-    meta.aggregation_results = try parseAggregationResultsFromKernel(alloc, folded);
+    meta.aggregation_results = try parseFoldedForStatement(alloc, folded, &req);
     if (meta.aggregation_results.len == 0 or meta.aggregation_results.len != shards[0].partials.len) return error.InvalidRemoteResponse;
     var result = db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
     errdefer result.deinit();
     for (meta.aggregation_results, 0..) |histogram, i| {
         var count: u64 = 0;
-        for (histogram.buckets) |bucket| count = try std.math.add(u64, count, std.math.cast(u64, bucket.count) orelse return error.InvalidRemoteResponse);
+        for (histogram.buckets, 0..) |bucket, index| {
+            if (index % 64 == 0) try checkQueryDeadline(req);
+            count = try std.math.add(u64, count, std.math.cast(u64, bucket.count) orelse return error.InvalidRemoteResponse);
+        }
         if (i != 0 and result.total_hits != count) return error.InvalidRemoteResponse;
         result.total_hits = std.math.cast(@TypeOf(result.total_hits), count) orelse return error.QueryCandidateBudgetExceeded;
     }
@@ -10629,7 +10677,7 @@ fn reducePinnedTemporal(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
 /// supplies an exact bounded page on its original transaction. Release that
 /// page before reading the next one. The coordinator retains only bin counts
 /// and duplicate-key guards, never a second copy of the whole corpus.
-fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, requested_limit: u32, partitioned: bool, reason: ?[]const u8, out: *query_api.QueryResponseMeta) !?db_mod.types.SearchResult {
+fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, requested_limit: u32, partitioned: bool, transfer: *local_query_contract.TemporalTransferBudget, reason: ?[]const u8, out: *query_api.QueryResponseMeta) !?db_mod.types.SearchResult {
     const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
     defer query_api.freeAggregationRequests(alloc, requests);
     // Additivity depends on output shape, independently of whether the
@@ -10662,35 +10710,58 @@ fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
     var result = db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
     errdefer result.deinit();
     var cells = aggregation_contract.HistogramOutputBudget{};
+    var have_scan = false;
+    var allow_covered = partitioned and (std.mem.eql(u8, reason orelse "", "scan_stale_temporal_index") or
+        std.mem.eql(u8, reason orelse "", "scan_temporal_index_not_ready"));
     for (readers, ids, 0..) |*entry, id, i| {
         try checkQueryDeadline(req);
         const pin = &entry.value;
-        var page = try pin.searchShard(alloc, &.{});
-        defer page.result.deinit();
-        const rows = page.result;
-        if (rows.read_revision != pin.revision() or rows.target_revision != entry.proof.target_revision)
-            return error.CatalogGenerationChanged;
-        try aggregation_plan.requireCompleteAggregationFullResult(page.request, rows, "pinned histogram shard");
-        if (rows.hits.len > page.request.limit or rows.hits.len != rows.total_hits or rows.total_hits_relation != .exact)
-            return error.InvalidRemoteResponse;
-        if (rows.hits.len > requested_limit - result.total_hits) return error.QueryCandidateBudgetExceeded;
-        result.total_hits += @intCast(rows.hits.len);
-        if (i == 0) {
-            if (rows.read_projection) |projection| result.read_projection = try alloc.dupe(u8, projection);
-        } else if (!std.mem.eql(u8, rows.read_projection orelse "", result.read_projection orelse "")) return error.CatalogGenerationChanged;
-        for (rows.hits) |hit| {
-            try checkQueryDeadline(req);
-            if (hit.stored_data == null) return error.InvalidRemoteResponse;
-            // A collision rejects the statement, never coalesces two keys.
-            var digest: [16]u8 = undefined;
-            std.crypto.hash.Blake3.hash(hit.id, &digest, .{});
-            if ((try owners.getOrPut(alloc, digest)).found_existing) return error.CatalogGenerationChanged;
-        }
-        identities[i] = pin.identity();
-        observations[i] = .{ .group_id = id, .read_revision = pin.revision(), .target_revision = entry.proof.target_revision };
         var partial = query_api.QueryResponseMeta{};
         defer partial.deinit(alloc);
-        try applyAggregationResults(alloc, req, rows, .{}, &partial);
+        // A clipped or nested histogram never reaches this loop. For an
+        // exact time partition, each disjoint owner can supply its own
+        // complete bins. Fold opaque accelerator state only on that owner.
+        // If it declines, read its original rows and keep the same cut.
+        const count: usize = scan: {
+            if (allow_covered and entry.proof.projection_ready == true and entry.proof.range_digest != null) {
+                if (reducePinnedTemporal(alloc, req, ids[i .. i + 1], readers[i .. i + 1], transfer, &partial)) |accelerated| {
+                    var reduced = accelerated;
+                    defer reduced.deinit();
+                    break :scan reduced.total_hits;
+                } else |err| switch (err) {
+                    error.StatementIndexMissing, error.StatementProjectionBusy, error.StatementProjectionBehind, error.StatementProjectionMismatch, error.StatementScanRequired => {},
+                    error.StatementTransferLimit => allow_covered = false,
+                    else => return err,
+                }
+            }
+            var page = try pin.searchShard(alloc, &.{});
+            defer page.result.deinit();
+            const rows = page.result;
+            if (rows.read_revision != pin.revision() or rows.target_revision != entry.proof.target_revision)
+                return error.CatalogGenerationChanged;
+            try aggregation_plan.requireCompleteAggregationFullResult(page.request, rows, "pinned histogram shard");
+            if (rows.hits.len > page.request.limit or rows.hits.len != rows.total_hits or rows.total_hits_relation != .exact)
+                return error.InvalidRemoteResponse;
+            if (rows.hits.len > requested_limit - result.total_hits) return error.QueryCandidateBudgetExceeded;
+            if (!have_scan) {
+                have_scan = true;
+                if (rows.read_projection) |projection| result.read_projection = try alloc.dupe(u8, projection);
+            } else if (!std.mem.eql(u8, rows.read_projection orelse "", result.read_projection orelse "")) return error.CatalogGenerationChanged;
+            for (rows.hits) |hit| {
+                try checkQueryDeadline(req);
+                if (hit.stored_data == null) return error.InvalidRemoteResponse;
+                // A collision rejects the statement, never coalesces two keys.
+                var digest: [16]u8 = undefined;
+                std.crypto.hash.Blake3.hash(hit.id, &digest, .{});
+                if ((try owners.getOrPut(alloc, digest)).found_existing) return error.CatalogGenerationChanged;
+            }
+            try applyAggregationResults(alloc, req, rows, .{}, &partial);
+            break :scan rows.hits.len;
+        };
+        if (count > requested_limit - result.total_hits) return error.QueryCandidateBudgetExceeded;
+        result.total_hits += @intCast(count);
+        identities[i] = pin.identity();
+        observations[i] = .{ .group_id = id, .read_revision = pin.revision(), .target_revision = entry.proof.target_revision };
         if (partial.aggregation_results.len != maps.len) return error.InvalidRemoteResponse;
         for (partial.aggregation_results, requests, maps) |*hist, requested, *map| {
             if (!std.mem.eql(u8, hist.name, requested.name) or !std.mem.eql(u8, hist.type, requested.type) or
@@ -10713,7 +10784,7 @@ fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
             // Only an exact source time range proves every matching
             // row contributes a timestamp. A general scan may also
             // contain rows missing this field. Count hits separately.
-            if (partitioned and mass != rows.hits.len) return error.InvalidRemoteResponse;
+            if (partitioned and mass != count) return error.InvalidRemoteResponse;
         }
         if (i == 0) {
             meta.aggregation_results = partial.aggregation_results;
@@ -10756,8 +10827,9 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     try checkQueryDeadline(req);
     const readers = try ranked.orderedReaders(group_ids);
     const temporal = try temporalReduction(alloc, req);
+    var transfer = local_query_contract.TemporalTransferBudget{};
     if (temporal) {
-        if (reducePinnedTemporal(alloc, req, group_ids, readers, out)) |result| {
+        if (reducePinnedTemporal(alloc, req, group_ids, readers, &transfer, out)) |result| {
             return result;
         } else |err| switch (err) {
             error.StatementIndexMissing => meta.aggregation_execution = "scan_missing_temporal_index",
@@ -10770,9 +10842,9 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
         }
     }
     if (temporal or primaryReduction(req)) {
-        // Drop every partial before collecting complete rows from the same
-        // readers. Never reopen the shard or mix scan and index domains.
-        if (try scanPinnedHistograms(alloc, req, group_ids, readers, requested_limit, temporal, if (temporal) meta.aggregation_execution else "scan", out)) |result| return result;
+        // Discard the failed global fold. Recompute complete histograms
+        // on the same readers and combine only finalized, additive bins.
+        if (try scanPinnedHistograms(alloc, req, group_ids, readers, requested_limit, temporal, &transfer, if (temporal) meta.aggregation_execution else "scan", out)) |result| return result;
     }
     const routed_pins = @TypeOf(readers[0].value) == RoutedRankedPin;
     if (routed_pins and (req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit))
@@ -15117,6 +15189,17 @@ fn checkFoldOwnership() !void {
         }
     };
     try std.testing.checkAllAllocationFailures(alloc, Checks.decode, .{response_json});
+    const Stop = struct {
+        polls: usize = 0,
+        fn check(ptr: *const anyopaque) bool {
+            const stop: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            stop.polls += 1;
+            return stop.polls >= 3;
+        }
+    };
+    var stop = Stop{};
+    const req = db_mod.types.SearchRequest{ .cancellation = .{ .ptr = &stop, .is_cancelled_fn = Stop.check } };
+    try std.testing.expectError(error.Cancelled, parseFoldedForStatement(alloc, response_json, &req));
     const results = try parseAggregationResultsFromKernel(alloc, response_json);
     response_alloc.free(response_json);
     defer db_mod.aggregations.deinitResults(alloc, results);
@@ -15133,6 +15216,11 @@ fn parseAggregationResultsFromKernel(
     alloc: std.mem.Allocator,
     response_json: []const u8,
 ) ![]db_mod.aggregations.SearchAggregationResult {
+    return parseFoldedForStatement(alloc, response_json, null);
+}
+
+fn parseFoldedForStatement(alloc: std.mem.Allocator, response_json: []const u8, request: ?*const db_mod.types.SearchRequest) ![]db_mod.aggregations.SearchAggregationResult {
+    if (request) |req| try checkQueryDeadline(req.*);
     // A truncated remote fold can fail after allocating nested buckets.
     // Keep parser scratch separate from caller-owned response allocations.
     var parsed = std.json.parseFromSlice([]db_mod.aggregations.SearchAggregationResult, alloc, response_json, .{}) catch |err| switch (err) {
@@ -15140,10 +15228,11 @@ fn parseAggregationResultsFromKernel(
         else => return error.StorageKernelFailure,
     };
     defer parsed.deinit();
-    return copyFoldedResults(alloc, parsed.value);
+    if (request) |req| try checkQueryDeadline(req.*);
+    return copyFoldedResults(alloc, parsed.value, request);
 }
 
-fn copyFoldedResults(a: std.mem.Allocator, source: []const db_mod.aggregations.SearchAggregationResult) std.mem.Allocator.Error![]db_mod.aggregations.SearchAggregationResult {
+fn copyFoldedResults(a: std.mem.Allocator, source: []const db_mod.aggregations.SearchAggregationResult, request: ?*const db_mod.types.SearchRequest) error{ OutOfMemory, Cancelled, Timeout }![]db_mod.aggregations.SearchAggregationResult {
     const results = try a.alloc(db_mod.aggregations.SearchAggregationResult, source.len);
     var filled: usize = 0;
     errdefer {
@@ -15160,12 +15249,15 @@ fn copyFoldedResults(a: std.mem.Allocator, source: []const db_mod.aggregations.S
         if (input.metadata_json) |value| result.metadata_json = try a.dupe(u8, value);
         result.buckets = try a.alloc(db_mod.aggregations.SearchAggregationBucket, input.buckets.len);
         for (result.buckets) |*bucket| bucket.* = .{ .key_json = "", .count = 0 };
-        for (result.buckets, input.buckets) |*bucket, original| {
+        for (result.buckets, input.buckets, 0..) |*bucket, original, index| {
+            if (index % 64 == 0) {
+                if (request) |req| try checkQueryDeadline(req.*);
+            }
             bucket.key_json = try a.dupe(u8, original.key_json);
             bucket.count = original.count;
             bucket.score = original.score;
             bucket.bg_count = original.bg_count;
-            bucket.aggregations = try copyFoldedResults(a, original.aggregations);
+            bucket.aggregations = try copyFoldedResults(a, original.aggregations, request);
         }
     }
     return results;

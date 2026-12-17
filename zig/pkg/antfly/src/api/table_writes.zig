@@ -6976,6 +6976,7 @@ pub const ProvisionedTableWriteSource = struct {
         };
     }
 
+    capture_queue: ?*@import("search_cohort.zig").CaptureQueue = null,
     replica_root_dir: []const u8,
     catalog: table_catalog.CatalogSource,
     local_db_mutex: SourceStateMutex = .{},
@@ -22622,6 +22623,15 @@ pub const ProvisionedTableWriteSource = struct {
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
         if (try self.commitSingleGroupBatch(alloc, tables, sync_level, cancellation)) |outcome| return outcome;
+        // A cache refresh can split readers and writers across different
+        // projections. Share only the local scheduler, never routing proof.
+        if (self.capture_queue) |queue| {
+            var budget = self.catalog.budget(null);
+            budget.cancellation = cancellation;
+            for (tables) |table| {
+                if (try queue.yieldToHead(table.table_name, budget)) break;
+            }
+        }
         const txn_io: ?Io = if (self.backend_runtime) |runtime| runtime.io() else null;
         const txn_id = nextTxnId(txn_io);
         return commitProvisionedTransaction(self, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, false, cancellation) catch |err| {

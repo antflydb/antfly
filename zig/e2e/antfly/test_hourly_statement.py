@@ -15,6 +15,7 @@
 
 """Regress #2164 with per-prefix distributions that change every batch."""
 
+import os
 import re
 import time
 from collections import Counter
@@ -166,6 +167,12 @@ def test_torn_rotation_preserves_mass_but_changes_hours():
 )
 def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
     api = stateful_api
+    if mode == "distributed":
+        # Keep the default CI control and let a quiet host run a longer
+        # sample without weakening or changing any correctness assertion.
+        rounds = int(os.environ.get("ANTFLY_HOURLY_BATCHES", rounds))
+        if not 20 <= rounds <= 2000:
+            pytest.fail("ANTFLY_HOURLY_BATCHES must be between 20 and 2000")
     tagged = mode == "tagged"
     # Track only extrema per tag, independent of reader throughput.
     tagged_versions = {}
@@ -303,6 +310,13 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             # and query execution errors. This fixture uses synthetic data.
             # The server logs a physical table ID. Keep only error names
             # from the local fixture, never query payloads or storage keys.
+            admission = re.findall(
+                r"statement admission expired err=\w+ local=\w+ shards=\d+ "
+                r"attempts=\d+ busy_captures=\d+ projection_retries=\d+ elapsed_ms=\d+ queued_polls=\d+ shared=\w+ offers=\d+",
+                api.debug_logs(),
+            )
+            if admission:
+                print(admission[-1])
             diagnostics = re.findall(
                 r"\berr=(?:error\.)?([A-Za-z][A-Za-z0-9_]*)", api.debug_logs()
             )
@@ -540,13 +554,21 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             ready.wait()
             while True:
                 started = time.monotonic_ns()
-                counts[
-                    read(session, writing=True, compound=tagged and index % 2 == 1)
-                ] += 1
-                latency[(time.monotonic_ns() - started + 999_999) // 1_000_000] += 1
+                outcome = read(
+                    session, writing=True, compound=tagged and index % 2 == 1
+                )
+                counts[outcome] += 1
+                elapsed_ms = (time.monotonic_ns() - started + 999_999) // 1_000_000
+                latency[elapsed_ms] += 1
+                if elapsed_ms >= 1000:
+                    print(
+                        f"slow reader={index} start_ms={(started - epoch) // 1_000_000} "
+                        f"elapsed_ms={elapsed_ms} route={outcome[0]} batch={committed}"
+                    )
                 if stop.is_set():
                     return counts, latency
 
+    epoch = time.monotonic_ns()
     with ThreadPoolExecutor(4) as pool:
         jobs = [pool.submit(reader, index) for index in range(4)]
         try:
@@ -558,15 +580,25 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                 # the whole table in one atomic batch.
                 started = time.monotonic_ns()
                 write(range(n if tagged else (24 if i % 2 == 0 else 120)), i + 1)
-                write_latency[
-                    (time.monotonic_ns() - started + 999_999) // 1_000_000
-                ] += 1
+                elapsed_ms = (time.monotonic_ns() - started + 999_999) // 1_000_000
+                write_latency[elapsed_ms] += 1
+                if elapsed_ms >= 500:
+                    print(
+                        f"slow batch={i + 1} start_ms={(started - epoch) // 1_000_000} "
+                        f"elapsed_ms={elapsed_ms}"
+                    )
         finally:
             stop.set()
     elapsed = time.monotonic() - start
     results, latency = Counter(), Counter()
     for job in jobs:
         counts, times = job.result()
+        failures = sum(c for k, c in counts.items() if not successful(k))
+        print(
+            f"hourly reader reads={sum(counts.values())} failures={failures} "
+            f"max_ms={max(times)}"
+        )
+        assert sum(counts.values()) > 0
         results.update(counts)
         latency.update(times)
     # End-to-end latency includes JSON validation and pending commit checks.

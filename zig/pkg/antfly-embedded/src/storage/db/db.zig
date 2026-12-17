@@ -4304,7 +4304,9 @@ pub const DB = struct {
             db.core.apply_mutex.io = db.backend_runtime.io();
             if (types.write_stall_trace.enabled()) db.core.apply_mutex.trace_id = types.write_stall_trace.nextId();
             db.core.snapshot_admission.lock.io = db.backend_runtime.io();
+            db.core.snapshot_admission.physical_lock.io = db.backend_runtime.io();
             db.core.snapshot_replay_admission.lock.io = db.backend_runtime.io();
+            db.core.snapshot_replay_admission.physical_lock.io = db.backend_runtime.io();
             db.core.index_manager.setPrimaryLsmBackend(db.core.primary_store_owner.lsmBackend());
             db.core.setIndexOpenParallelism(opts.index_open_parallelism);
             const init_async_started_ns = monotonicTimeNs();
@@ -23259,6 +23261,11 @@ pub const DB = struct {
                 fence.primary.admission != self.core.snapshot_admission or fence.replay.admission != self.core.snapshot_replay_admission)
                 return error.InvalidArgument;
         }
+        // File images need stronger exclusion than native statement readers.
+        // Never block acquiring physical after logical with a cohort held.
+        const upgrade = if (statement_fence) |fence| !fence.replay.physical else false;
+        if (upgrade and !self.core.snapshot_replay_admission.physical_lock.tryLockExclusive()) return error.Backpressured;
+        defer if (upgrade) self.core.snapshot_replay_admission.physical_lock.unlockExclusive();
         const selected_indexes = if (query_cut) |request| request.indexes else null;
         const seal_only = backup_seal_only or query_cut != null;
         // Out-of-line payloads require their immutable physical authority even
@@ -44562,7 +44569,8 @@ pub const DB = struct {
     fn tryPrimaryReadFence(self: *DB, allow_unresolved: bool) !?StatementReadFence {
         var primary = self.core.snapshot_admission.tryAcquireCapture() orelse return null;
         errdefer primary.release();
-        var replay = self.core.snapshot_replay_admission.tryAcquireCapture() orelse {
+        const gate = self.core.snapshot_replay_admission;
+        var replay = (if (allow_unresolved) gate.tryAcquireCapture() else gate.tryAcquireLogicalCapture()) orelse {
             primary.release();
             return null;
         };
@@ -52372,7 +52380,9 @@ pub const DB = struct {
         if (fence != null) {
             // Never park behind an apply owner while holding other shards.
             try self.enforcePortableRuntimeGate();
-            if (!self.core.apply_mutex.tryLockShared()) return error.IndexRebuilding;
+            // Contention says nothing about index coverage. Let the
+            // coordinator unwind the entire cut and keep its queue turn.
+            if (!self.core.apply_mutex.tryLockShared()) return error.Backpressured;
             errdefer self.core.unlockApplyShared();
             try self.validateApplyShared();
         } else try self.lockApplySharedControlled(req.cancellation, req.execution_deadline_ns);

@@ -60,6 +60,73 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
 
 ## Verification ledger for #2172
 
+### December 17, native admission and recovery
+
+- [x] Separate logical mutation exclusion from physical compaction.
+  Storage pins native rows and index versions under short logical fences.
+  File images exclude both kinds of work. Acquire physical before logical
+  when blocking. A statement borrowed for an image may only try the
+  reverse acquisition. A cleanup worker must obtain mutation admission
+  before changing records, otherwise its ledger entry remains pending.
+- [x] One 400-batch run per branch on 120,000 rows, 16 shards and
+  four readers passed with the original five-second admission bound.
+  Main completed 378 reads in 50.580 s (read/batch p99 1011/182 ms).
+  Release completed 438 in 47.852 s (2221/197 ms). Neither observed
+  a wrong histogram, 503 or 504. A stale-index scan took 5993 ms
+  on release. Admission and total query latency are separate budgets.
+- [x] Four-shard tagged batch and restart-indexed HTTP tests passed on
+  both branches. The focused ranked cohort and statement admission
+  targets passed 41 tests on main and 40 on release, with no skips or
+  leaks. This includes local-first pin disposal, cancelled nested fold
+  copying, physical maintenance overlap and cleanup promotion.
+- [ ] Repeat during live owner replacement. The standalone
+  table queue offers one waiting reader a bounded opportunity before
+  prepare. It supplies no proof of visibility. A prior run with this
+  queue alone timed out after 35 offers. Sampled contention included
+  replay mutations, physical work and unresolved decisions. Keep checks for
+  replay mutations and unresolved decisions mandatory even if affinity or scheduling changes.
+- [x] Colony final-audit retries passed isolated PostgreSQL recovery
+  and revocation checks. Nectar kept reconnect controls after catalog
+  failure and passed 48 hosted tests and type checking. These local
+  checks leave production consent and two-employee verification open.
+
+### December 17, split coverage and contention
+
+- [x] A donor kept a physical row at 02:00 after its lower bound moved
+  to x. The owner-pair regression on main returned three rows instead
+  of two. The scan now uses the original bounded transaction if either
+  exterior identity interval contains a mapping. Only 01:00 and 03:00
+  remain. The range changes in `2374f80f0c` / `59e02abd17` passed
+  `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1` in the
+  working trees with the pending scheduling and histogram changes
+  (32 tests each, no skips or leaks). This proves the narrowed-owner
+  fixture. Simultaneous transfer and compaction still need coverage.
+- [ ] Qualify scheduling independently. Instrumented main exhausted
+  admission with 939–1,025 attempts and no projection retries in each
+  of eight timeouts. Scheduling readers in order alone still produced
+  three 504s at 400 batches. A bounded pre-prepare handoff produced
+  359 correct reads at 600 batches, but five whole-table scans took
+  8–12 seconds. A later 400-batch run with per-owner reduction failed
+  with two 503s and two 504s. These later runs overlapped unrelated
+  compiler activity. They establish failures, not a latency baseline.
+
+### December 17, sustained #2164 admission
+
+- [ ] From `zig/`, point `ANTFLY_BIN` at the freshly built server and run
+  `ANTFLY_HOURLY_BATCHES=400 python -m pytest -s e2e/antfly/test_hourly_statement.py -k distributed-120000`
+  with no compiler running. Require all four readers to make progress,
+  zero 503s or 504s, exact counts and hourly buckets, and identical
+  post-write cuts for accelerated and forced exact execution. Keep the
+  original five-second admission budget. Repeat the tagged distribution
+  case separately to detect mixed versions hidden by balanced rotations.
+- Baseline on `dfaf843bac` / `7b6f4e9e73`, 16 groups and 120,000 rows.
+  Main completed 227 materialized reads with five 504s in 49.293 s
+  (4.71 attempts/s, read p99 5005 ms, batch p99 172 ms). Release
+  completed 306 materialized and three exact reads with three 504s
+  in 49.921 s (6.25 attempts/s, read p99 5016 ms, batch p99 205 ms).
+  No wrong histograms or 503s were observed. The 20-batch control
+  passing on both branches did not qualify sustained admission.
+
 ### December 17, owner execution and recovery
 
 - [x] `4b9611fca9` / `4458070d49` passed four frontier, 30 ranked
