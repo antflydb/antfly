@@ -3830,3 +3830,65 @@ and 900 candidates. The four quarters of that
 wave took 26.6–31.5 ms, versus 14.1–15.5 ms with the order reversed.
 In the reverse run, ingestion p95 in window eight rose from 4.07 to
 6.61 ms. Neither observation establishes the cause of the slowdown.
+
+### Checking changes shared by both HBC layouts
+
+Changes to common scoring code can move both arms together. Run
+`run_hbc_lifecycle.sh` once for each binary on the same idle guest,
+using separate output directories. Preserve the binary digests and
+use the same device, image, resource limits and loader. For a guest
+without a shared host filesystem set `ANTFLY_BENCH_STREAM_BINARY=1`.
+The runner copies the executable over stdin before measurement and
+verifies its digest. `ANTFLY_BENCH_ALPINE_IMAGE` selects the container
+image, which must provide the Alpine shell and checksum utilities.
+
+```sh
+python3 scripts/bench/hbc_lifecycle.py --baseline-dir previous \
+  --require-foreground current/10.log --opposite-order current/11.log \
+  --other-load current/00.log current/01.log > comparison.json
+```
+
+The comparator matches traffic and arm order. It requires the same
+ordered result digest, recall, insertion boundaries, fragmented leaf
+and chunk counts, and full rewrite windows. It compares the same
+layout across binaries for each phase. A steady p95 increase of 5%
+or more fails the gate, as does losing 5% of apply throughput or
+throughput including drain time. The candidate must also pass the
+ordinary within-binary checks. The earlier binary's verdict remains
+visible even when the new binary fixes an earlier failure.
+
+#### Matched VM lifecycle on the current PR binary
+
+The synthetic 22,528-vector fixture (64 dimensions, 4,096 initial
+vectors, nine windows of 2,048 inserts) ran in fresh guest volumes
+with four CPUs, 8 GiB and a verified 300 read IOPS cap on the data
+disk. It used the same binary as the preceding isolated local run
+(`d1083e117b9d`). Both orders passed under both traffic patterns.
+The slowest relative steady comparison was 25.7% faster. All ordered
+digests matched across eight queries and 37 boundaries, including
+the checks against the reference layout. Reopen preserved ranking
+and both arms scored 549/800 against exhaustive search.
+
+| Metric | PR defaults | Incremental candidate |
+|---|---:|---:|
+| Last ingestion window search p95 ms | 3.98–4.49 | 0.81–0.97 |
+| Last pre-consolidation warm p95 ms | 1.23–1.29 | 0.76–0.78 |
+| Matched consolidation worker p95 ms | 1.20–1.23 | 0.75–0.82 |
+| Last consolidated warm p95 ms | 2.44–2.68 | 0.66–0.73 |
+| Interleaved reopened p95 ms | 0.93–1.07 | 0.68–0.78 |
+| Peak leaves in debt / chunks | 0 / 0 | 228 / 990 |
+| Active consolidation seconds | 6.42–7.24 | 2.83–3.36 |
+| Drain seconds with eligibility waits | 6.42–7.24 | 7.84–8.66 |
+| Apply rows/s | 4,825–5,444 | 11,127–18,548 |
+| Apply and drain rows/s | 1,724–1,831 | 1,892–2,070 |
+| Guest reads / writes | 3,289–3,290 / 119–123 | 269–270 / 117–118 |
+| Guest bytes read | 16,441,344 | 3,325,952 |
+| Guest write bytes per insert | 1,460 | 1,470 |
+| Guest write bytes per WAL byte | 2.666 | 2.300 |
+| HBC reopen ms | 0.79–0.91 | 2.11–2.37 |
+
+The candidate spent longer waiting to become eligible for consolidation,
+wrote slightly more bytes per insert and took longer to reopen. The
+larger WAL denominator accounts for the lower write-to-WAL ratio.
+The exact loader uses memory. This comparison cannot establish the
+cost of disk-backed reranking, full database restart or API availability.

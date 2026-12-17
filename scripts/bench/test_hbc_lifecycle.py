@@ -358,6 +358,45 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid checkpoint lookup"):
             summarize(header + log.replace("hits=15", "hits=-1"))
 
+    def test_revision_checks_original_steady_windows_and_ranking(self):
+        from copy import deepcopy
+
+        from hbc_lifecycle import compare_revision
+
+        a = summarize(receipt())
+        a.update(
+            first_arm="defaults",
+            configuration={},
+            fixture={"dims": 64},
+            ranking_trace={"sha256": "a" * 64},
+        )
+        b = deepcopy(a)
+        for arm in ("defaults", "rows"):
+            self.assertTrue(compare_revision(a, b, arm)["steady_ok"])
+        a["defaults"]["window_mean_ms"]["drained_warm"][0]["score"] = 0.25
+        b["defaults"]["window_mean_ms"]["drained_warm"][0]["score"] = 0.50
+        self.assertEqual(
+            compare_revision(a, b, "defaults")["score_change_pct"]["drained_warm"],
+            [100],
+        )
+        b["defaults"]["search_p95_ms"]["drained_warm"][0] = 105 / 1e6
+        self.assertFalse(compare_revision(a, b, "defaults")["steady_ok"])
+        self.assertTrue(compare_revision(a, b, "rows")["steady_ok"])
+        for duration, gate in (
+            ("apply_ns", "throughput_ok"),
+            ("apply_and_drain_ns", "drain_throughput_ok"),
+        ):
+            a["rows"][duration], b["rows"][duration] = 95, 100
+            self.assertFalse(compare_revision(a, b, "rows")[gate])
+            b["rows"][duration] = 99
+            self.assertTrue(compare_revision(a, b, "rows")[gate])
+        b["rows"]["chunks"][0] += 1
+        with self.assertRaisesRegex(ValueError, "different revision chunks"):
+            compare_revision(a, b, "rows")
+        b["ranking_trace"]["sha256"] = "b" * 64
+        with self.assertRaisesRegex(ValueError, "different revision ranking_trace"):
+            compare_revision(a, b, "defaults")
+
     def test_opposite_orders(self):
         headers = "1/1 test...checkpoint_fixture dims=64\ncheckpoint_loader mode=distance\ncheckpoint_lifecycle rows_first=false calibration=false\n"
 
