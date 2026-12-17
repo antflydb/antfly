@@ -2589,6 +2589,16 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
     }
     audioProfileMark(.features);
 
+    // Its projections take the MPP tensor-op tiles, as the vision tower's do
+    // (ANTFLY_METAL_GEMMA4_AUDIO_MPP=0 keeps the SIMD-group BF16 kernels).
+    const audio_mpp = if (comptime @import("build_options").enable_metal)
+        audio_row_norm and !std.mem.eql(u8, platform.env.getenv("ANTFLY_METAL_GEMMA4_AUDIO_MPP") orelse "", "0") and Metal.setVisionMppProjections(cb, true)
+    else
+        false;
+    defer if (comptime @import("build_options").enable_metal) if (audio_mpp) {
+        _ = Metal.setVisionMppProjections(cb, false);
+    };
+
     // From the conv stack to the output projection every op runs on device
     // over device-resident inputs: keep them in one Metal frame so the
     // runtime submits once instead of committing and waiting after every
@@ -2701,6 +2711,9 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
         cb.free(hidden);
         hidden = next;
         layer = end;
+        // One frame holds the whole encoder: stream each layer so the device
+        // starts while the host encodes the next.
+        if (!cohort and frame.owns) cb.decoderRuntimeStreamFrame();
         if (cohort and frame.owns and (layer % frame_plan.layers == 0 or layer == cfg.block_count)) {
             if (pipelined) {
                 try frame.submitWithActivationViews(&pending);
@@ -8160,7 +8173,9 @@ fn encoderBlockBatch(
 
     // One owned command frame per vision layer amortizes dispatch/wait costs.
     // Existing active-frame owners retain their boundary. Runtime frame leases
-    // keep freed producer buffers alive until completion or cancellation.
+    // keep freed producer buffers alive until completion or cancellation. The
+    // frame streams at each phase, so the device starts on the layer while
+    // the host encodes the rest of it.
     var frame = try Submission.beginIfNeeded(cb, cb.kind() == .metal and !store.metalDiffusionSource() and
         !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_VISION_FRAMES"));
     defer frame.deinit();
@@ -8171,6 +8186,7 @@ fn encoderBlockBatch(
     try diffusionVisionLayerStage(cb, allocator, store, layer, "attn_norm", normed1);
 
     try profile.phase(cb, "attention_pre_norm");
+    if (frame.owns) cb.decoderRuntimeStreamFrame();
     const attn = try selfAttentionBatch(cb, allocator, store, cfg, normed1, geometry, layer, &buf, batch, &profile, rotary);
     defer cb.free(attn);
     try diffusionVisionLayerStage(cb, allocator, store, layer, "attn_out", attn);
@@ -8183,10 +8199,12 @@ fn encoderBlockBatch(
     try diffusionVisionLayerStage(cb, allocator, store, layer, "ffn_norm", normed2);
 
     try profile.phase(cb, "attention_post_norm_residual");
+    if (frame.owns) cb.decoderRuntimeStreamFrame();
     const ffn = try feedForward(cb, allocator, store, cfg, normed2, total, layer, &buf);
     defer cb.free(ffn);
     try diffusionVisionLayerStage(cb, allocator, store, layer, "ffn_out", ffn);
     try profile.phase(cb, "ffn");
+    if (frame.owns) cb.decoderRuntimeStreamFrame();
     const res2 = try visionNorm(cb, cfg, store, ffn, res1, layer * 4 + 3);
     errdefer cb.free(res2);
     try profile.phase(cb, "ffn_post_norm_residual");
