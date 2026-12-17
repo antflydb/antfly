@@ -331,5 +331,7 @@ pub const CatalogProjectionRequest = union(enum) {
     store_root_control: @import("../fk_initial_retirement_wire.zig").Control,
     fk_initial_parent_decision: @import("../fk_generation_publication.zig").DecisionRequest,
     has_index_alias_lifecycle_state: void,
+    statement_base: struct { incarnation: [32]u8, table: u64, ids: []const u64 },
+    statement_frontier: u64,
     policy_create_has_capacity: void,
 };
