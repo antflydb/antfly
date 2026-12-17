@@ -20,6 +20,7 @@ from hbc_lifecycle import (
     check_lifecycle,
     check_orders,
     cold_chain,
+    compare_node_budget,
     lifecycle_costs,
     lifecycle_failures,
     summarize,
@@ -100,6 +101,26 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(cold_chain(hints + log)["hint_calls"], 1)
         grouped = hints.replace("bytes=4100", "bytes=4100 grouped=3")
         self.assertEqual(cold_chain(grouped + log)["planned_neighbors"], 3)
+        tagged = (
+            grouped
+            + "checkpoint_suffix arm=delta recall_hits=10 recall_total=20\n"
+            + log
+        )
+        a = cold_chain(
+            tagged.replace("written=64", "wal=1600 written=64 direct_node_bytes=0")
+        )
+        b = cold_chain(
+            tagged.replace("written=64", "wal=1600 written=65 direct_node_bytes=100")
+        )
+        checks = compare_node_budget(a, b)
+        self.assertFalse(checks["lower_physical_reads"])
+        self.assertTrue(checks["segment_growth_below_5pct"])
+        b["direct_by_cut"][0] += 1
+        with self.assertRaisesRegex(ValueError, "invalid node charge"):
+            compare_node_budget(a, b)
+        b["recall"] = [(9, 20)]
+        with self.assertRaisesRegex(ValueError, "unmatched node trial recall"):
+            compare_node_budget(a, b)
         with self.assertRaisesRegex(ValueError, "negative grouped"):
             cold_chain(grouped.replace("grouped=3", "grouped=-1") + log)
         with self.assertRaisesRegex(ValueError, "invalid delta hints"):

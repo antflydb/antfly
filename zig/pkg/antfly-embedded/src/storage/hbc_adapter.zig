@@ -6291,6 +6291,7 @@ const PatchReadWindow = struct {
 
     prime_deltas: bool = false,
     group_deltas: bool = false,
+    direct_nodes: ?*const NodePatchBudget = null,
     grouped_entries: usize = 0,
     grouped_calls: usize = 0,
     delta_calls: usize = 0,
@@ -6320,6 +6321,10 @@ const PatchReadWindow = struct {
                 const id = experimentalPostingValueKeyId(key);
                 const latest = w.latest.get(key) orelse break;
                 const bytes = latest orelse break;
+                // The budget can only decrease before the next key. Skip
+                // possible direct writes in the plan. The physical gap
+                // check below still rejects any unneeded full page.
+                if (w.direct_nodes) |budget| if (budget.allows(kind, bytes.len)) continue;
                 if (posting_rows.isManifest(bytes) or (kind == .quantized_checkpoint and w.repacked.contains(id))) break;
                 const limit_index = root.leafSegmentLimit(id, kind);
                 if (self.index >= limit_index) break;
@@ -15187,8 +15192,10 @@ pub const HBCIndex = struct {
         }
         if (window) |*w| w.prime_deltas = builtin.os.tag == .linux and root.segments.len > 1 and
             @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DELTA_PATCH_READS");
-        if (window) |*w| w.group_deltas = w.prime_deltas and !direct_nodes and
-            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_GROUP_DELTA_READS");
+        if (window) |*w| {
+            w.group_deltas = w.prime_deltas and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_GROUP_DELTA_READS");
+            if (direct_nodes) w.direct_nodes = &node_budget;
+        }
         defer if (window) |*w| w.deinit();
         for (keys, 1..) |key, visited| {
             const id = experimentalPostingValueKeyId(key);
@@ -30661,6 +30668,12 @@ test "checkpoint patch window groups adjacent selected rows and stops at newer o
         };
         const hint = PatchReadWindow.DeltaHint{ .root = root, .window = &window, .index = 1, .segment = &root.retained_segments[1] };
         try std.testing.expectEqual(data.len, try hint.plannedEnd(data.len, 2 * data.len - 1));
+        try std.testing.expectEqual(if (newer == .base_patch) @as(usize, 3 * data.len) else data.len, try hint.plannedEnd(data.len, 3 * data.len));
+        var budget = NodePatchBudget.init(16 * data.len, false);
+        window.direct_nodes = &budget;
+        try std.testing.expectEqual(data.len, try hint.plannedEnd(data.len, 3 * data.len));
+        try std.testing.expectEqual(data.len, budget.remaining);
+        budget.charge(data.len);
         try std.testing.expectEqual(if (newer == .base_patch) @as(usize, 3 * data.len) else data.len, try hint.plannedEnd(data.len, 3 * data.len));
         latest.getPtr(key).?.* = null;
         try std.testing.expectEqual(data.len, try hint.plannedEnd(data.len, 3 * data.len));
