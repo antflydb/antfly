@@ -7292,6 +7292,38 @@ test "table topology create rejects ranges orphaned by an interrupted legacy dro
     try std.testing.expect(metadata_table_manager.rangeRecordsEqual(retained, range));
 }
 
+test "metadata.table storage extension preserves statement timeline atomicity on create" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/timeline-create", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try RaftApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    const group = group_ids.main_metadata_group_id;
+    const cluster: [32]u8 = @splat('a');
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = cluster });
+    var table = metadata.TableRecord{ .table_id = 7, .name = "docs" };
+    const ranges = [_]metadata.RangeRecord{.{ .table_id = 7, .group_id = 301, .range_id = 301, .start_key = "" }};
+    const before = try store.getTableTransitionFence(group, 7);
+    for ([_]bool{ true, false }) |tagged| {
+        table.statement_timeline = if (tagged) try metadata.TableRecord.StatementTimeline.derive(cluster, 7, 1) else null;
+        try store.applyStandaloneCommand(group, .{ .apply_table_topology = .{ .create = .{
+            .expected_transition_generation = 0,
+            .table = table,
+            .ranges = &ranges,
+        } } });
+        const tables = try store.listTables(a, group);
+        defer store.freeTables(a, tables);
+        const visible = try store.listRanges(a, group);
+        defer store.freeRanges(a, visible);
+        const count: usize = @intFromBool(!tagged);
+        try std.testing.expectEqual(count, tables.len);
+        try std.testing.expectEqual(count, visible.len);
+        if (tagged) try std.testing.expectEqualDeep(before, try store.getTableTransitionFence(group, 7));
+    }
+}
+
 test "table topology mutation atomically creates and drops catalog ranges" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8898,6 +8930,15 @@ test "relational integrity restore staging publishes all targets only after exac
     var txn = try store.store.beginWriteTxn();
     var txn_open = true;
     defer if (txn_open) txn.abort();
+    // Reject the entire roster before the first name is reserved, even
+    // when only its last table carries a timeline from another history.
+    targets[1].table.statement_timeline = .{ .activation_epoch = 7, .lineage = @splat(3) };
+    try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .reserve, .plan = plan });
+    for (targets) |target| {
+        var buf: [catalog_name_key_buffer_bytes]u8 = undefined;
+        try std.testing.expectError(error.NotFound, txn.get(try restore_staging.nameKey(&buf, group_id, target.table.name)));
+    }
+    targets[1].table.statement_timeline = null;
     try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .reserve, .plan = plan });
     try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .reserve, .plan = plan });
     var key_buf: [catalog_name_key_buffer_bytes]u8 = undefined;
@@ -12872,6 +12913,7 @@ pub const RaftApplyStore = struct {
             error.NotFound => return error.InvalidDerivedCatalogIndex,
             else => return err,
         };
+        if (Result == RoutingIdentity) return try routingIdentity(bytes, id, name);
         const table: Result = if (Result == metadata.TableRecord) try decodeTableRecord(alloc, bytes) else try decodeTableIdentity(alloc, bytes);
         errdefer if (Result == metadata.TableRecord) metadata_table_manager.freeTable(alloc, table) else table.deinit(alloc);
         if (table.table_id != id or !std.mem.eql(u8, table.name, name)) return error.InvalidDerivedCatalogIndex;
@@ -15834,11 +15876,11 @@ pub const RaftApplyStore = struct {
             .tables = &.{},
             .ranges = &.{},
         };
-        const identity = (try self.getTableByNameResultTxn(system_catalog.ResolvedTable, alloc, &txn, group_id, name)) orelse {
+        const identity = (try self.getTableByNameResultTxn(RoutingIdentity, alloc, &txn, group_id, name)) orelse {
             try catalogProjectionDeadline(deadline_ns, null);
             return result;
         };
-        defer identity.deinit(alloc);
+
         const ids = try self.indexedTableRangeIdsTxnUntil(alloc, &txn, group_id, identity.table_id, deadline_ns);
         defer alloc.free(ids);
         const ranges = try alloc.alloc(metadata.RangeRecord, ids.len);
@@ -15866,7 +15908,7 @@ pub const RaftApplyStore = struct {
         try catalogProjectionDeadline(deadline_ns, null);
         const tables = try alloc.alloc(metadata.TableRecord, 1);
         errdefer alloc.free(tables);
-        tables[0] = try metadata_table_manager.cloneRoutingTable(alloc, .{ .table_id = identity.table_id, .name = identity.name });
+        tables[0] = try identity.clone(alloc, name);
         result.tables = tables;
         result.ranges = ranges;
         return result;
@@ -23649,6 +23691,9 @@ pub const RaftApplyStore = struct {
             // Check every collision before writing anything. All names and
             // fresh IDs are reserved together, including interdependent FKs.
             for (plan.targets) |target| {
+                // Restoring a fork requires a new, fenced baseline. Reject
+                // inherited activations before reserving any identities.
+                if (target.table.statement_timeline != null) return;
                 if (!try self.policyTopologyMutationAllowedTxn(txn, group_id, target.table.table_id)) return;
                 if (target.replace) |old| if (!try self.policyTopologyMutationAllowedTxn(txn, group_id, old.table.table_id)) return;
                 var key_buf: [catalog_name_key_buffer_bytes]u8 = undefined;
@@ -23953,6 +23998,11 @@ pub const RaftApplyStore = struct {
                     if (next.completed_owners != required or
                         (command.action == .publish and next.state != (if (parent_total + admission_total != 0) restore_staging.State.activating else if (old_total != 0) restore_staging.State.cutover else .validating)) or
                         (command.action == .finish_cancel and next.state != .canceling)) return;
+                    // Also guard jobs staged by an earlier binary, before
+                    // deleting a replacement or publishing any part of the set.
+                    if (command.action == .publish) for (job.value.plan.targets) |target| {
+                        if (target.table.statement_timeline != null) return;
+                    };
                     if (command.action == .publish) for (job.value.plan.targets) |target| if (target.replace) |old| {
                         for (old.ranges) |range| {
                             const graph_scope = restore_staging.graphSealScopeForOldRange(self.alloc, job.value.plan, job.value.plan_digest, target, range) catch |err| switch (err) {
@@ -24106,6 +24156,9 @@ pub const RaftApplyStore = struct {
     ) !void {
         switch (mutation) {
             .create => |create| {
+                // A create cannot act as a migration or append ranges
+                // after the table write declined the supplied timeline.
+                if (create.table.statement_timeline != null) return;
                 var arena = std.heap.ArenaAllocator.init(self.alloc);
                 defer arena.deinit();
                 const admitted = (try self.admittedResolverProjectionTxn(arena.allocator(), txn, group_id, create.table)) orelse return;
@@ -24618,7 +24671,10 @@ pub const RaftApplyStore = struct {
         };
         const current = try decodeTableRecord(self.alloc, encoded);
         defer metadata_table_manager.freeTable(self.alloc, current);
-        if (!metadata_table_manager.tableDefinitionsEqual(current, expected)) {
+        if (!unchangedStatementTimeline(current.statement_timeline, expected.statement_timeline) or
+            !unchangedStatementTimeline(current.statement_timeline, replacement.statement_timeline) or
+            !metadata_table_manager.tableDefinitionsEqual(current, expected))
+        {
             // A point-read preflight can race progress before this command
             // applies. Persist the exact rejection in this transaction so the
             // receipt reader may retry rather than report an ambiguous outcome.
@@ -27098,11 +27154,13 @@ pub const RaftApplyStore = struct {
             error.NotFound => null,
             else => return err,
         };
+        if (encoded_existing == null and record.statement_timeline != null) return;
         const source_tracked = try relation_reconciliation.readSourceRevision(txn, group_id) != 0;
         var previous_digest: ?[32]u8 = null;
         if (encoded_existing) |encoded| {
             const existing = try decodeTableRecord(self.alloc, encoded);
             defer metadata_table_manager.freeTable(self.alloc, existing);
+            if (!unchangedStatementTimeline(existing.statement_timeline, record.statement_timeline)) return;
             if (!try self.admitTableIndexMutationTxn(txn, group_id, existing, record)) return;
             if (source_tracked) previous_digest = relationTableSourceDigest(existing.table_id, existing.name, existing.schema_json);
             const lock_kind = if (!published_fk_generation and !metadata_table_manager.tableDefinitionsEqual(existing, record))
@@ -30996,8 +31054,31 @@ fn decodeTableQueryProjection(alloc: std.mem.Allocator, encoded: []const u8, inc
     return decodeTableProjection(alloc, encoded, if (include_definition) .query else .identity);
 }
 
+// A compact routing read needs the table's activation decision, which
+// the SQL name resolver deliberately omits. Keep only value fields so
+// advancing the catalog cursor cannot invalidate this result.
+const RoutingIdentity = struct {
+    table_id: u64,
+    statement_timeline: ?metadata.TableRecord.StatementTimeline,
+
+    fn clone(self: @This(), alloc: std.mem.Allocator, name: []const u8) !metadata.TableRecord {
+        return metadata_table_manager.cloneRoutingTable(alloc, .{
+            .table_id = self.table_id,
+            .name = name,
+            .statement_timeline = self.statement_timeline,
+        });
+    }
+};
+
+fn routingIdentity(bytes: []const u8, id: u64, name: []const u8) !RoutingIdentity {
+    const view = try borrowTableProjection(bytes, .identity);
+    if (view.table_id != id or !std.mem.eql(u8, view.name, name)) return error.InvalidDerivedCatalogIndex;
+    return .{ .table_id = id, .statement_timeline = view.statement_timeline };
+}
+
 const TableProjectionMode = enum { identity, schema, query, admission };
 const BorrowedTableProjection = struct {
+    statement_timeline: ?metadata.TableRecord.StatementTimeline = null,
     table_id: u64,
     name: []const u8,
     query_definition: ?system_catalog.QueryDefinition,
@@ -31023,6 +31104,7 @@ fn borrowTableProjection(encoded: []const u8, mode: TableProjectionMode) !Borrow
     var fields: [8][]const u8 = undefined;
     var count: usize = 0;
     var storage: @import("antfly_local_sources").common_table_storage.Settings = .{};
+    var statement_timeline: ?metadata.TableRecord.StatementTimeline = null;
     var object_storage_generation: u64 = 0;
     var lake_index_catalog_json: []const u8 = "";
     while (pos < encoded.len and count < fields.len) : (count += 1) {
@@ -31040,6 +31122,7 @@ fn borrowTableProjection(encoded: []const u8, mode: TableProjectionMode) !Borrow
         }
         lake_index_catalog_json = try readLakeIndexCatalogExtension(encoded, &pos);
         const extension = try readTableStorageExtension(encoded, &pos);
+        statement_timeline = extension.statement_timeline;
         storage = extension.storage;
         object_storage_generation = extension.object_storage_generation;
     }
@@ -31047,7 +31130,7 @@ fn borrowTableProjection(encoded: []const u8, mode: TableProjectionMode) !Borrow
     // Legacy, read-schema, and restore-intent records respectively. Borrow all
     // framed fields to validate the encoding, but copy only query-owned data.
     if (count != 5 and count != 6 and count != 8) return error.InvalidMetadataTransitionEncoding;
-    return .{ .table_id = table_id, .name = name, .query_definition = if (mode != .identity) system_catalog.QueryDefinition{
+    return .{ .statement_timeline = statement_timeline, .table_id = table_id, .name = name, .query_definition = if (mode != .identity) system_catalog.QueryDefinition{
         .table_id = table_id,
         .storage_engine = storage.engine,
         .object_storage_generation = object_storage_generation,
@@ -32613,6 +32696,14 @@ fn appendPlacementIntent(
     }
 }
 
+// ATL1 is independent of the branch-specific ATS1 versions. The marker
+// occurs exactly once before optional storage and query projection data.
+const statement_timeline_magic: u32 = 0x314c5441;
+
+fn unchangedStatementTimeline(before: ?metadata.TableRecord.StatementTimeline, after: ?metadata.TableRecord.StatementTimeline) bool {
+    return std.meta.eql(before, after);
+}
+
 const table_storage_metadata_magic: u32 = 0x31535441; // ATS1
 const table_storage_metadata_version: u16 = 1;
 const lake_index_catalog_magic: u32 = 0x31434c41; // ALC1
@@ -32655,6 +32746,12 @@ fn appendTableRecord(
         defer validated.deinit();
         try appendInt(alloc, out, u32, lake_index_catalog_magic);
         try appendRequiredString(alloc, out, record.lake_index_catalog_json);
+    }
+    if (record.statement_timeline) |timeline| {
+        try timeline.validate();
+        try appendInt(alloc, out, u32, statement_timeline_magic);
+        try out.appendSlice(alloc, &timeline.lineage);
+        try appendInt(alloc, out, u64, timeline.activation_epoch);
     }
     if (record.requiresStorageMetadataExtension()) {
         try appendInt(alloc, out, u32, table_storage_metadata_magic);
@@ -33099,6 +33196,7 @@ fn readTableRecordWithReadSchema(
 }
 
 const BorrowedTableStorage = struct {
+    statement_timeline: ?metadata.TableRecord.StatementTimeline = null,
     object_storage_generation: u64 = 0,
     object_storage_identity: [32]u8 = @splat(0),
     storage: @import("antfly_local_sources").common_table_storage.Settings = .{},
@@ -33130,6 +33228,14 @@ fn readQueryIndexesExtension(encoded: []const u8, pos: *usize) ![]const u8 {
 
 fn readTableStorageExtension(encoded: []const u8, pos: *usize) !BorrowedTableStorage {
     var result: BorrowedTableStorage = .{};
+    if (encoded.len - pos.* >= 4 and std.mem.readInt(u32, encoded[pos.*..][0..4], .little) == statement_timeline_magic) {
+        pos.* += 4;
+        var lineage: [16]u8 = undefined;
+        for (&lineage) |*byte| byte.* = try readInt(encoded, pos, u8);
+        const timeline = metadata.TableRecord.StatementTimeline{ .lineage = lineage, .activation_epoch = try readInt(encoded, pos, u64) };
+        timeline.validate() catch return error.InvalidMetadataTransitionEncoding;
+        result.statement_timeline = timeline;
+    }
     if (pos.* == encoded.len) return result;
     if (encoded.len - pos.* >= 4 and std.mem.readInt(u32, encoded[pos.*..][0..4], .little) == 0x31514149) return result;
     if (try readInt(encoded, pos, u32) != table_storage_metadata_magic) return error.InvalidMetadataTransitionEncoding;
@@ -33214,6 +33320,7 @@ fn readTableRecordWithRestoreIntent(
         .storage = extension.storage,
         .object_storage_generation = extension.object_storage_generation,
         .object_storage_identity = extension.object_storage_identity,
+        .statement_timeline = extension.statement_timeline,
         .storage_migration = extension.migration,
         .relational_retirement_json = relational_retirement_json,
         .lake_index_catalog_json = lake_index_catalog_json,
@@ -38098,6 +38205,79 @@ test "metadata raft apply store notifies committed key listeners for matched met
     try std.testing.expectEqual(@as(usize, 2), capture.matched);
     try std.testing.expect(capture.saw_table);
     try std.testing.expect(capture.saw_range);
+}
+
+test "metadata.table storage extension preserves statement timeline and rejects malformed activations" {
+    const a = std.testing.allocator;
+    const timeline = metadata.TableRecord.StatementTimeline{ .lineage = @splat(7), .activation_epoch = (1 << 53) + 123 };
+    const legacy = metadata.TableRecord{ .table_id = 7, .name = "rows" };
+    const plain = try encodeTableRecord(a, legacy);
+    defer a.free(plain);
+    try std.testing.expect(!unchangedStatementTimeline(null, timeline));
+    try std.testing.expect(!unchangedStatementTimeline(timeline, null));
+    try std.testing.expect(unchangedStatementTimeline(timeline, timeline));
+    var changed = timeline;
+    changed.activation_epoch += 1;
+    try std.testing.expect(!unchangedStatementTimeline(timeline, changed));
+    changed = timeline;
+    changed.lineage[0] ^= 1;
+    try std.testing.expect(!unchangedStatementTimeline(timeline, changed));
+
+    var table = legacy;
+    table.statement_timeline = timeline;
+    const bytes = try encodeTableRecord(a, table);
+    defer a.free(bytes);
+    try std.testing.expectEqualSlices(u8, plain, bytes[0..plain.len]);
+    const suffix = bytes[plain.len..];
+    try std.testing.expectEqual(28, suffix.len);
+    try std.testing.expectEqualStrings("ATL1", suffix[0..4]);
+    try std.testing.expectEqualSlices(u8, &timeline.lineage, suffix[4..20]);
+    try std.testing.expectEqual(timeline.activation_epoch, std.mem.readInt(u64, suffix[20..28], .little));
+    for (1..suffix.len) |n| {
+        const truncated = bytes[0 .. plain.len + n];
+        try std.testing.expectError(error.InvalidMetadataTransitionEncoding, decodeTableRecord(a, truncated));
+        try std.testing.expectError(error.InvalidMetadataTransitionEncoding, borrowTableProjection(truncated, .identity));
+    }
+    const duplicate = try std.mem.concat(a, u8, &.{ bytes, suffix });
+    defer a.free(duplicate);
+    try std.testing.expectError(error.InvalidMetadataTransitionEncoding, decodeTableRecord(a, duplicate));
+    try std.testing.expectError(error.InvalidMetadataTransitionEncoding, borrowTableProjection(duplicate, .query));
+    for (0..3) |fault| {
+        const bad = try a.dupe(u8, bytes);
+        defer a.free(bad);
+        const tail = bad[plain.len..];
+        switch (fault) {
+            0 => tail[3] = '2',
+            1 => @memset(tail[4..20], 0),
+            else => @memset(tail[20..], 0),
+        }
+        try std.testing.expectError(error.InvalidMetadataTransitionEncoding, decodeTableRecord(a, bad));
+        try std.testing.expectError(error.InvalidMetadataTransitionEncoding, borrowTableProjection(bad, .admission));
+    }
+    for (0..2) |i| {
+        if (i == 1) table.storage.dense_embeddings = .vector_store;
+        const encoded = try encodeTableRecord(a, table);
+        defer a.free(encoded);
+        const decoded = try decodeTableRecord(a, encoded);
+        defer metadata_table_manager.freeTable(a, decoded);
+        const identity = try routingIdentity(encoded, table.table_id, table.name);
+        const compact = try identity.clone(a, table.name);
+        defer metadata_table_manager.freeTable(a, compact);
+        try std.testing.expectEqualDeep(decoded.statement_timeline, compact.statement_timeline);
+        try std.testing.expectError(error.InvalidDerivedCatalogIndex, routingIdentity(encoded, table.table_id + 1, table.name));
+        try std.testing.expectError(error.InvalidDerivedCatalogIndex, routingIdentity(encoded, table.table_id, "other"));
+        try std.testing.expectEqualDeep(timeline, decoded.statement_timeline.?);
+        try std.testing.expectEqual(table.storage.dense_embeddings, decoded.storage.dense_embeddings);
+        inline for (.{ TableProjectionMode.identity, TableProjectionMode.schema, TableProjectionMode.query, TableProjectionMode.admission }) |mode| {
+            const borrowed = try borrowTableProjection(encoded, mode);
+            try std.testing.expectEqualDeep(timeline, borrowed.statement_timeline.?);
+        }
+    }
+    table.statement_timeline.?.activation_epoch = 0;
+    try std.testing.expectError(error.InvalidStatementTimeline, encodeTableRecord(a, table));
+    table.statement_timeline = timeline;
+    table.statement_timeline.?.lineage = @splat(0);
+    try std.testing.expectError(error.InvalidStatementTimeline, encodeTableRecord(a, table));
 }
 
 test "metadata.table storage extension preserves ownership migration and legacy bytes" {

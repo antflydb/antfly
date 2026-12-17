@@ -118,6 +118,7 @@ fn catalogRouteFenceForGroup(
     const route = snapshot.route orelse return error.CatalogRouteFenceRequired;
     return .{
         .metadata_group_id = snapshot.metadata_group_id,
+        .statement_timeline = snapshot.statement_timeline,
         .metadata_incarnation = snapshot.metadata_incarnation,
         .catalog_revision = snapshot.catalog_revision,
         .table_id = route.identity_namespace.table_id,
@@ -1627,6 +1628,7 @@ const RoutePinnedCatalog = struct {
     routes: []const table_catalog.CatalogGroupRoute,
     metadata_group_id: u64,
     metadata_incarnation: ?metadata_api.MetadataClusterIncarnation,
+    statement_timeline: @FieldType(metadata_api.CatalogRouteFence, "statement_timeline") = null,
     catalog_revision: u64,
     table_id: u64,
     topology_epoch: u64,
@@ -1710,6 +1712,7 @@ const RoutePinnedCatalog = struct {
             if (route.group_id != group_id) continue;
             return .{
                 .metadata_group_id = self.metadata_group_id,
+                .statement_timeline = self.statement_timeline,
                 .metadata_incarnation = self.metadata_incarnation,
                 .catalog_revision = self.catalog_revision,
                 .table_id = self.table_id,
@@ -1768,6 +1771,7 @@ fn routePinnedCatalogForFence(
         .table_name = table_name,
         .routes = route_storage,
         .metadata_group_id = fence.metadata_group_id,
+        .statement_timeline = fence.statement_timeline,
         .metadata_incarnation = fence.metadata_incarnation,
         .catalog_revision = fence.catalog_revision,
         .table_id = fence.table_id,
@@ -3342,6 +3346,7 @@ pub const ProvisionedTableReadSource = struct {
         route: ?table_catalog.CatalogGroupRoute,
         metadata_group_id: u64,
         metadata_incarnation: ?metadata_api.MetadataClusterIncarnation,
+        statement_timeline: @FieldType(metadata_api.CatalogRouteFence, "statement_timeline") = null,
         table_id: u64,
         catalog_revision: u64,
         topology_epoch: u64,
@@ -3364,6 +3369,7 @@ pub const ProvisionedTableReadSource = struct {
             const route = self.route orelse return null;
             return .{
                 .metadata_group_id = self.metadata_group_id,
+                .statement_timeline = self.statement_timeline,
                 .metadata_incarnation = self.metadata_incarnation,
                 .catalog_revision = self.catalog_revision,
                 .table_id = self.table_id,
@@ -3699,7 +3705,7 @@ pub const ProvisionedTableReadSource = struct {
             }
             participant.* = state.participant();
         }
-        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .capture_turn = prepared.capture_turn, .minimums = prepared.statement_minimums, .floor_domain = prepared.statement_floor_domain, .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .recovery = if (prepared.allow_recovery) self.catalog.statementRecovery() else null, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation });
+        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .capture_turn = prepared.capture_turn, .minimums = prepared.statement_minimums, .floor_domain = prepared.statement_floor_domain, .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .recovery = if (prepared.allow_recovery) self.catalog.statementRecovery() else null, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .required_lineage = try prepared.requiredLineage(), .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation });
     }
 
     fn acquireLocalRankedCohort(
@@ -3766,6 +3772,7 @@ pub const ProvisionedTableReadSource = struct {
             .frontier = prepared.ranked_frontier,
             .metadata_group_id = prepared.metadata_group_id,
             .metadata_incarnation = prepared.metadata_incarnation,
+            .required_lineage = try prepared.requiredLineage(),
             .table_id = prepared.table_id,
             .topology_epoch = prepared.topology_epoch,
             .deadline_ns = admission.execution_deadline_ns,
@@ -3802,11 +3809,18 @@ pub const ProvisionedTableReadSource = struct {
         group_ids: []u64,
         metadata_group_id: u64,
         metadata_incarnation: ?metadata_api.MetadataClusterIncarnation,
+        statement_timeline: @FieldType(metadata_api.CatalogRouteFence, "statement_timeline") = null,
         table_id: u64,
         catalog_revision: u64,
         topology_epoch: u64,
         routing_deadline_ns: ?u64 = null,
         activity: ?ReadPreparation.Activity,
+
+        fn requiredLineage(self: *const PreparedSpanRead) !?[16]u8 {
+            const timeline = self.statement_timeline orelse return null;
+            timeline.requireAuthority(self.metadata_incarnation, self.table_id) catch return error.CatalogGenerationChanged;
+            return timeline.lineage;
+        }
 
         fn releaseActivity(self: *PreparedSpanRead) void {
             if (self.activity) |*activity| activity.deinit();
@@ -3829,6 +3843,7 @@ pub const ProvisionedTableReadSource = struct {
         ) metadata_api.CatalogRouteFence {
             return .{
                 .metadata_group_id = self.metadata_group_id,
+                .statement_timeline = self.statement_timeline,
                 .metadata_incarnation = self.metadata_incarnation,
                 .catalog_revision = self.catalog_revision,
                 .table_id = self.table_id,
@@ -4927,7 +4942,7 @@ pub const ProvisionedTableReadSource = struct {
                     },
                     else => return err,
                 };
-                return .{ .route = route.route, .metadata_group_id = route.metadata_group_id, .metadata_incarnation = route.metadata_incarnation, .table_id = if (route.route) |value| value.identity_namespace.table_id else 0, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .activity = activity };
+                return .{ .route = route.route, .metadata_group_id = route.metadata_group_id, .statement_timeline = route.statement_timeline, .metadata_incarnation = route.metadata_incarnation, .table_id = if (route.route) |value| value.identity_namespace.table_id else 0, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .activity = activity };
             }
 
             const route = try table_catalog.routedGroupSnapshotUntil(alloc, self.catalog, table_name, key, deadline_ns);
@@ -4943,7 +4958,7 @@ pub const ProvisionedTableReadSource = struct {
                 },
                 else => return err,
             };
-            return .{ .route = route.route, .metadata_group_id = route.metadata_group_id, .metadata_incarnation = route.metadata_incarnation, .table_id = if (route.route) |value| value.identity_namespace.table_id else 0, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .activity = activity };
+            return .{ .route = route.route, .metadata_group_id = route.metadata_group_id, .statement_timeline = route.statement_timeline, .metadata_incarnation = route.metadata_incarnation, .table_id = if (route.route) |value| value.identity_namespace.table_id else 0, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .activity = activity };
         }
         unreachable;
     }
@@ -5066,7 +5081,7 @@ pub const ProvisionedTableReadSource = struct {
                     else => return err,
                 };
                 route_owned = false;
-                return .{ .alloc = alloc, .routes = routes, .group_ids = group_ids, .metadata_group_id = route.metadata_group_id, .metadata_incarnation = route.metadata_incarnation, .table_id = route.table_id, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .routing_deadline_ns = deadline_ns, .activity = activity, .full_ranked_span = request == .search and keys == null and from_key.len == 0 and to_key.len == 0 };
+                return .{ .alloc = alloc, .routes = routes, .group_ids = group_ids, .metadata_group_id = route.metadata_group_id, .statement_timeline = route.statement_timeline, .metadata_incarnation = route.metadata_incarnation, .table_id = route.table_id, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .routing_deadline_ns = deadline_ns, .activity = activity, .full_ranked_span = request == .search and keys == null and from_key.len == 0 and to_key.len == 0 };
             }
 
             const route = try requestRoutedDomainSnapshot(alloc, routing_catalog, table_name, from_key, to_key, request, deadline_ns, keys);
@@ -5091,7 +5106,7 @@ pub const ProvisionedTableReadSource = struct {
                 else => return err,
             };
             route_owned = false;
-            return .{ .alloc = alloc, .routes = routes, .group_ids = group_ids, .metadata_group_id = route.metadata_group_id, .metadata_incarnation = route.metadata_incarnation, .table_id = route.table_id, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .routing_deadline_ns = deadline_ns, .activity = activity, .full_ranked_span = request == .search and keys == null and from_key.len == 0 and to_key.len == 0 };
+            return .{ .alloc = alloc, .routes = routes, .group_ids = group_ids, .metadata_group_id = route.metadata_group_id, .statement_timeline = route.statement_timeline, .metadata_incarnation = route.metadata_incarnation, .table_id = route.table_id, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .routing_deadline_ns = deadline_ns, .activity = activity, .full_ranked_span = request == .search and keys == null and from_key.len == 0 and to_key.len == 0 };
         }
         unreachable;
     }
@@ -5556,6 +5571,7 @@ pub const ProvisionedTableReadSource = struct {
                 .routes = span.routes,
                 .group_ids = span.group_ids,
                 .metadata_group_id = span.metadata_group_id,
+                .statement_timeline = span.statement_timeline,
                 .metadata_incarnation = span.metadata_incarnation,
                 .table_id = span.table_id,
                 .catalog_revision = span.catalog_revision,
@@ -12985,6 +13001,7 @@ fn queryHostedAcrossGroupsAtGenerations(
         .table_name = table_name,
         .routes = route_snapshot.routes,
         .metadata_group_id = route_snapshot.metadata_group_id,
+        .statement_timeline = route_snapshot.statement_timeline,
         .metadata_incarnation = route_snapshot.metadata_incarnation,
         .catalog_revision = route_snapshot.catalog_revision,
         .table_id = route_snapshot.table_id,

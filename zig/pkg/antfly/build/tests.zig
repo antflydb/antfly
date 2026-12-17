@@ -383,6 +383,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         test_imports.configure(b, test_mod.*, true, true);
         test_mod.*.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     }
+    const statement_metadata = b.addTest(.{
+        .name = "statement-metadata",
+        .root_module = metadata_unit_baseline_mods[8],
+        .filters = &.{ "relational integrity restore staging publishes all targets only", "metadata.table storage extension preserves statement timeline", "table manager preserves the statement timeline", "catalog route fence preserves legacy bytes" },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("statement-metadata-test", "Verify timeline persistence, immutability and route encoding")
+        .dependOn(&b.addRunArtifact(statement_metadata).step);
     const media_status_step = b.step("antfly-media-status-test", "Verify output counters and rolling runtime status profiles");
     const cypher_owner_readiness = b.addTest(.{ .root_module = metadata_unit_baseline_mods[8], .filters = &.{ "selected owner readiness", "system catalog baseline resumes after snapshot and activates atomically before sparse updates" } });
     const cypher_owner_readiness_step = b.step("cypher-owner-readiness-test", "Verify compact selected-owner report and namespace readiness");
@@ -6710,6 +6718,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = db_test_mod,
         .filters = &.{
             "storage.db snapshot admission",
+            "published text query pins multiple vector lists",
+            "published text query pins standalone multiple vector lists",
+            "db query capture per-index distances gate votes and grouped evidence before fusion",
             "db lookup includes filtered relational fields from the logical row",
             "db lookup includes primary and derived fields from one pinned revision",
             "db lookup includes filtered virtual PDF page fields without a physical primary",

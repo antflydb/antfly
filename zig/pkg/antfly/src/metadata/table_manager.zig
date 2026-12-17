@@ -69,7 +69,8 @@ pub fn privacyPolicyInstallationMatches(a: std.mem.Allocator, before: TableRecor
 }
 
 pub fn tableDefinitionsEqual(lhs: TableDefinition, rhs: TableDefinition) bool {
-    return @import("antfly_local_sources").common_vector_migration.admissionsEqual(lhs.storage_migration, rhs.storage_migration) and
+    return std.meta.eql(lhs.statement_timeline, rhs.statement_timeline) and
+        @import("antfly_local_sources").common_vector_migration.admissionsEqual(lhs.storage_migration, rhs.storage_migration) and
         lhs.storage.engine == rhs.storage.engine and
         lhs.object_storage_generation == rhs.object_storage_generation and
         std.mem.eql(u8, &lhs.object_storage_identity, &rhs.object_storage_identity) and
@@ -127,7 +128,14 @@ fn hashTableDefinitionPart(hasher: *std.crypto.hash.sha2.Sha256, value: []const 
 
 pub fn tableDefinitionFingerprint(table: TableDefinition) TableDefinitionFingerprint {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update("antfly-table-definition-v1");
+    // Keep the original digest for every table without an activated timeline.
+    if (table.statement_timeline) |timeline| {
+        hasher.update("antfly-table-definition-statement-v1");
+        hasher.update(&timeline.lineage);
+        var epoch: [8]u8 = undefined;
+        std.mem.writeInt(u64, &epoch, timeline.activation_epoch, .little);
+        hasher.update(&epoch);
+    } else hasher.update("antfly-table-definition-v1");
     if (table.storage_migration) |migration| {
         hashTableDefinitionPart(&hasher, "vector-migration-v1");
         hashTableDefinitionPart(&hasher, migration.request.job_id);
@@ -1482,6 +1490,9 @@ pub const TableManager = struct {
     }
 
     pub fn upsertTable(self: *TableManager, record: TableRecord) !void {
+        // A fresh manager can hydrate an activated record. Changing the
+        // timeline of a live table requires the fenced migration protocol.
+        if (record.statement_timeline) |timeline| try timeline.validate();
         if (try @import("antfly_local_sources").api_index_metadata.aliases.uses(self.alloc, record.indexes_json)) {
             var parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, record.indexes_json, .{});
             defer parsed.deinit();
@@ -1495,6 +1506,8 @@ pub const TableManager = struct {
             }
         }
         if (self.tables.get(record.table_id)) |existing| {
+            if (!std.meta.eql(existing.statement_timeline, record.statement_timeline))
+                return error.StatementTimelineChanged;
             try validateObjectTableMutation(self.alloc, existing, record);
             try @import("antfly_local_sources").api_index_metadata.aliases.validateDependencyMutation(self.alloc, existing.indexes_json, record.indexes_json);
             if (existing.storage_migration != null and !tableDefinitionsEqual(existing, record))
@@ -2307,6 +2320,7 @@ pub fn cloneRoutingTable(alloc: std.mem.Allocator, record: TableRecord) !TableRe
     const restore_location = try alloc.dupe(u8, "");
     errdefer alloc.free(restore_location);
     return .{
+        .statement_timeline = record.statement_timeline,
         .table_id = record.table_id,
         .name = name,
         .description = description,
@@ -2422,6 +2436,43 @@ fn rangeMatchesTransitionIdentity(
 
 pub fn freeRange(alloc: std.mem.Allocator, record: RangeRecord) void {
     @import("restore_provisioning_contract.zig").freeRange(alloc, record);
+}
+
+test "table manager preserves the statement timeline through projection and schema edits" {
+    const a = std.testing.allocator;
+    const legacy = TableRecord{ .table_id = 7, .name = "docs" };
+    const original = TableDefinitionFingerprint{ 0x91, 0x28, 0x37, 0xff, 0x84, 0x83, 0x2b, 0x0c, 0xe6, 0x0f, 0x9a, 0x26, 0x49, 0x91, 0xcd, 0xd9, 0xc3, 0xa0, 0x31, 0xb6, 0x1e, 0x31, 0x3d, 0x9e, 0x1c, 0x45, 0xc4, 0xee, 0xd0, 0x4a, 0x61, 0x37 };
+    try std.testing.expectEqual(original, tableDefinitionFingerprint(legacy));
+    var active = legacy;
+    active.statement_timeline = .{ .lineage = @splat(0x17), .activation_epoch = 5 };
+    var manager = TableManager.init(a);
+    defer manager.deinit();
+    try manager.upsertTable(active);
+    var edit = (manager.findTableByName("docs") orelse return error.UnknownTable).*;
+    try std.testing.expectEqual(active.statement_timeline, edit.statement_timeline);
+    edit.schema_json = "{}";
+    try manager.upsertTable(edit);
+    const stored = manager.findTableByName("docs") orelse return error.UnknownTable;
+    const copy = try cloneTable(a, stored.*);
+    defer freeTable(a, copy);
+    const route = try cloneRoutingTable(a, copy);
+    defer freeTable(a, route);
+    try std.testing.expectEqual(active.statement_timeline, route.statement_timeline);
+
+    var next = active;
+    next.statement_timeline.?.activation_epoch += 1;
+    var wrong = active;
+    wrong.statement_timeline.?.lineage[0] ^= 1;
+    for ([_]TableRecord{ legacy, next, wrong }) |changed| {
+        try std.testing.expect(!tableDefinitionsEqual(active, changed));
+        try std.testing.expect(!std.meta.eql(tableDefinitionFingerprint(active), tableDefinitionFingerprint(changed)));
+        try std.testing.expectError(error.StatementTimelineChanged, manager.upsertTable(changed));
+    }
+    try std.testing.expectEqual(active.statement_timeline, manager.findTableByName("docs").?.statement_timeline);
+    var old = TableManager.init(a);
+    defer old.deinit();
+    try old.upsertTable(legacy);
+    try std.testing.expectError(error.StatementTimelineChanged, old.upsertTable(active));
 }
 
 test "routing clones exclude operational and schema payloads" {

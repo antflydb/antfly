@@ -45639,6 +45639,25 @@ pub const DB = struct {
         return page;
     }
 
+    // A native snapshot may contain durable rows whose logical commit
+    // is still open. Check the actual pinned primary before execution,
+    // inside admission so at_least can release it before waiting.
+    fn requireDirectInstant(self: *DB, txn: *docstore_mod.DocStore.Txn) !void {
+        const domain = self.statementBinding().domain();
+        const window = try apply_receipts.visibility.pinnedWindow(txn, domain) orelse return;
+        if (try window.interval(domain.?) == null) return error.IndexRebuilding;
+    }
+
+    // Executors without a primary pin cannot prove which logical rows
+    // their indexes cover. Under admission ownership, bar these paths
+    // once a timeline baseline exists. Never use this probe for ranking.
+    fn requireLegacyExecutor(self: *DB) !void {
+        var txn = try self.core.store.beginReadTxn();
+        defer txn.abort();
+        if (try apply_receipts.visibility.pinnedWindow(&txn, self.statementBinding().domain()) != null)
+            return error.UnsupportedQueryRequest;
+    }
+
     fn executeAdmittedSearch(
         self: *DB,
         alloc: Allocator,
@@ -45660,6 +45679,7 @@ pub const DB = struct {
             if (statement_only) return error.StatementNotApplicable;
             try self.lockApplySharedForPortableRuntime();
             defer self.core.unlockApplyShared();
+            try self.requireLegacyExecutor();
             _ = try @import("privacy_read.zig").requirePublished(self, alloc, req);
             var external_work = DenseExternalWork.init(self, .apply_shared, accounting);
             external_work.activate();
@@ -45730,6 +45750,7 @@ pub const DB = struct {
         // drained by portable activation. Validate only after that ownership is
         // established so publication cannot slip between the check and use.
         try self.enforcePortableRuntimeGate();
+        try self.requireLegacyExecutor();
         const generation_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
         const snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
         if (bench_profile) generation_ns = platform_time.monotonicNs() - generation_start_ns;
@@ -52484,7 +52505,10 @@ pub const DB = struct {
         const reserved_vectors: []VectorPin = if (fence != null) try self.reserveStatementVectors(arena.allocator(), &reader, vectors) else &.{};
         self.core.unlockApplyShared();
         held = false;
-        if (fence == null) reader.discardReservations();
+        if (fence == null) {
+            reader.discardReservations();
+            try self.requireDirectInstant(&reader.txn);
+        }
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.captured = platform_time.monotonicNs();
         };
@@ -53109,6 +53133,7 @@ pub const DB = struct {
         defer for (capture.pins) |*pin| pin.deinit();
         self.core.unlockApplyShared();
         apply_held.* = false;
+        try self.requireDirectInstant(&capture.reader.txn);
         executing.* = true;
         return try self.executeVectorLists(a, arena.allocator(), &capture.reader, capture.pins, capture.owner_range, false);
     }
@@ -53316,6 +53341,7 @@ pub const DB = struct {
         if (reducing and !standalone) return declineDenseSnapshot("aggregation_primary");
         if (standalone) try self.failIfIndexQuarantined(entry.config.name);
         const pin_primary = standalone or req.include_stored or structured_scope or document_scope or req.document_authority_mode != .none;
+        if (!pin_primary) try self.requireLegacyExecutor();
         var predicate_reader: ?TextStatement = null;
         defer if (predicate_reader) |*reader| reader.release();
         const text_partner = if (standalone and structured_scope and req.doc_filter_bindings.len == 0 and !req.require_algebraic_filter_resolution and catalog.algebraicIndex(null) == null)
@@ -53401,6 +53427,7 @@ pub const DB = struct {
         // by the catalog lease until result metadata is fully materialized.
         self.core.unlockApplyShared();
         apply_held = false;
+        if (pin_primary) try self.requireDirectInstant(try captured.documentReadTxn());
         const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(privacy_arena.allocator(), req.aggregations_json);
         if (reducing and (aggregates.len == 0 or !aggregations_mod.supportsStatementRows(aggregates))) return declineDenseSnapshot("aggregation_kind");
         scope.req.aggregations_json = "";
@@ -126872,6 +126899,21 @@ fn checkMultipleVectorLists(comptime lite: bool, comptime with_text: bool) !void
         try db.batch(.{ .writes = &.{.{ .key = "c", .value = "{\"body\":\"other\",\"n\":17,\"_embeddings\":{\"left\":[1,0.5],\"right\":[0,1],\"north\":[1,0.5],\"south\":[0,1]}}" }}, .sync_level = .write });
         try db.executor.waitForIndexes(2, if (with_text) &.{"text"} else &.{"left"});
         try fixture.run(&db, 1, 2, 12);
+        // The right list's nearest neighbor is c. An exclusive upper
+        // bound of zero removes even that exact match before fusion.
+        // The other two lists share one index and still contribute a,b.
+        // Neither revision of c should enter the pinned reduction.
+        var bounded = fixture.request();
+        var lists = bounded.dense_queries[0..3].*;
+        lists[1].query.max_distance = 0;
+        bounded.dense_queries = &lists;
+        var gated = try db.search(a, bounded);
+        defer gated.deinit();
+        try std.testing.expectEqual(@as(?u64, 1), gated.read_revision);
+        try std.testing.expectEqual(@as(?u64, 2), gated.target_revision);
+        try std.testing.expectEqual(@as(usize, 1), gated.statement_aggregations.len);
+        try std.testing.expectEqual(@as(f64, 5), try std.fmt.parseFloat(f64, gated.statement_aggregations[0].value_json.?));
+
         try db.executor.waitForIndexes(2, &.{ "north", "south" });
         var independent = try db.search(a, separate);
         defer independent.deinit();
@@ -167797,7 +167839,9 @@ test "storage.db snapshot admission orders row changes with closes without movin
             }
         };
         const rows = [_]types.BatchWrite{.{ .key = "visible", .value = "1" }};
+        try db.requireLegacyExecutor();
         try Harness.advance(&db, owner, 1, .{ .baseline = tl.Time.tick(1) });
+        try std.testing.expectError(error.UnsupportedQueryRequest, db.requireLegacyExecutor());
         try db.applyTimelineRows(&rows, &.{}, Harness.assignment(owner, 2, 2), false);
         {
             var root = try db.core.store.beginReadTxn();
@@ -167833,6 +167877,8 @@ test "storage.db snapshot admission orders row changes with closes without movin
             try std.testing.expectEqual(0, (try vis.primary(&pending, owner, &span)).history.len);
             const unclosed = (try vis.pinnedWindow(&pending, owner.incarnation)).?;
             try std.testing.expect(try unclosed.interval(owner.incarnation) == null);
+            try std.testing.expectError(error.IndexRebuilding, db.requireDirectInstant(&pending));
+            try db.requireDirectInstant(&old);
             try std.testing.expectEqualStrings("2", try pending.get(k));
         }
         try db.applyTimelineRows(&.{}, &.{"visible"}, Harness.assignment(owner, 5, 5), false);
@@ -167859,6 +167905,7 @@ test "storage.db snapshot admission orders row changes with closes without movin
         try std.testing.expectEqual(first, progress_after.last);
         try std.testing.expectEqual(first, progress_after.closed);
         try std.testing.expectEqualStrings("1", try after.get(k));
+        try db.requireDirectInstant(&after);
         try std.testing.expectError(error.NotFound, current.get(k));
         try db.applyOrderedCommittedMutation(.{ .timestamp_ns = 18, .deletes = &.{"visible"} }, .{ .term = 4, .index = 12 }, false);
         var deleted = try db.core.store.beginReadTxn();
