@@ -446,6 +446,11 @@ class Lifecycle(unittest.TestCase):
         log = receipt()
         for arm, ns in (("defaults", 100), ("rows", 104)):
             log += f"\ncheckpoint_steady_tail arm={arm} window=1 ns={ns} pos=12 ties=2 probes=20 q0_ns=350 q1_ns=340 q2_ns=390 q3_ns=350"
+        published = log.replace("checkpoint_steady_tail", "checkpoint_published_tail")
+        with self.assertRaisesRegex(ValueError, "mismatched published percentile"):
+            summarize(published)
+        published = published.replace("ns=104 pos=12", "ns=100 pos=12")
+        self.assertEqual(summarize(published)["rows"]["published_tail"][0]["ns"], 100)
         tail = summarize(log)["rows"]["steady_tail"][0]
         self.assertEqual(tail["quarter_mean_ms"][2], 78 / 1e6)
         with self.assertRaisesRegex(ValueError, "wrong percentile quarter"):

@@ -810,10 +810,15 @@ def summarize(log, *, payload_only=False):
             )
             result[arm]["close_ms"] = int(recovery["close_ns"]) / 1e6
             result[arm]["reopen_ms"] = int(recovery["reopen_ns"]) / 1e6
-        if any(k == "steady_tail" for k, _ in records):
-            traces = get("steady_tail", arm, count=n)
-            warm = get("search", arm, "drained_warm", n)
-            result[arm]["steady_tail"] = []
+        for phase, trace in (
+            ("published_warm", "published_tail"),
+            ("drained_warm", "steady_tail"),
+        ):
+            if not any(k == trace for k, _ in records):
+                continue
+            traces = get(trace, arm, count=n)
+            warm = get("search", arm, phase, n)
+            result[arm][trace] = []
             for i, t in enumerate(traces):
                 sample = {
                     k: None if v == "null" else int(v)
@@ -828,7 +833,7 @@ def summarize(log, *, payload_only=False):
                     and sample["ns"] == int(warm[i]["p95_ns"])
                     and 0 <= sample["pos"] < size
                     and 0 < sample["ties"] <= size - sample["pos"],
-                    "mismatched steady percentile",
+                    f"mismatched {trace.removesuffix('_tail')} percentile",
                 )
                 totals = [sample.pop(f"q{j}_ns") for j in range(4)]
                 require(
@@ -837,7 +842,7 @@ def summarize(log, *, payload_only=False):
                     "wrong percentile quarter",
                 )
                 sample["quarter_mean_ms"] = [x * 4 / size / 1e6 for x in totals]
-                result[arm]["steady_tail"].append(sample)
+                result[arm][trace].append(sample)
         hints = [
             r
             for k, r in records
