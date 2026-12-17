@@ -5683,9 +5683,7 @@ const ExperimentalPostingCheckpointBuild = struct {
     // Only applies to unpublished background work. Synchronous rebases
     // during a durable handoff have no worker and must finish normally.
     fn stopping(self: *const ExperimentalPostingCheckpointBuild) bool {
-        if (self.pacing.stop.load(.acquire)) return true;
-        const manager = self.resource_manager orelse return false;
-        return manager.physical_maintenance_stopping.load(.acquire);
+        return self.pacing.stopping(self.resource_manager);
     }
 
     fn run(self: *ExperimentalPostingCheckpointBuild) void {
@@ -5973,6 +5971,12 @@ const PostingCheckpointPacing = struct {
     // budget, then allow one work slice even under continuous traffic.
     const optional_pause_ns = 50 * std.time.ns_per_ms;
     const work_slice_ns = 4 * std.time.ns_per_ms;
+
+    fn stopping(self: *const PostingCheckpointPacing, manager: ?*resource_manager_mod.ResourceManager) bool {
+        if (self.stop.load(.acquire)) return true;
+        const resources = manager orelse return false;
+        return resources.physical_maintenance_stopping.load(.acquire);
+    }
 };
 
 // Map scans can span the entire retained WAL and delta chain before writing
@@ -5983,7 +5987,10 @@ const PostingCheckpointScan = struct {
     visited: u8 = 0,
 
     fn visit(self: *PostingCheckpointScan) !void {
-        if (self.pacing == null) return;
+        const worker = self.pacing orelse return;
+        // One visit may fault an entire mapped value. Amortize clocks and
+        // traffic accounting, but never defer a stop for 256 cold reads.
+        if (worker.stopping(self.manager)) return error.Canceled;
         self.visited +%= 1;
         if (self.visited == 1) try yieldExperimentalCheckpointForForeground(self.manager, self.pacing);
     }
@@ -5993,7 +6000,7 @@ fn yieldExperimentalCheckpointForForeground(
     resource_manager: ?*resource_manager_mod.ResourceManager,
     pacing: ?*PostingCheckpointPacing,
 ) !void {
-    if (pacing) |worker| if (worker.stop.load(.acquire)) return error.Canceled;
+    if (pacing) |worker| if (worker.stopping(resource_manager)) return error.Canceled;
     const manager = resource_manager orelse return;
     const worker = pacing orelse {
         // A required synchronous publication may itself be holding up
@@ -6001,8 +6008,7 @@ fn yieldExperimentalCheckpointForForeground(
         manager.yieldOptionalMaintenanceForForegroundQuery();
         return;
     };
-    if (manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
-    if (!manager.shouldDeferOptionalMaintenanceForForegroundTraffic() or worker.forced.load(.acquire)) return;
+    if (worker.forced.load(.acquire) or !manager.shouldDeferOptionalMaintenanceForForegroundTraffic()) return;
     const start = nowNs();
     if (start < worker.yield_after_ns) return;
     defer worker.waited_ns +|= elapsedSince(start);
@@ -6013,7 +6019,7 @@ fn yieldExperimentalCheckpointForForeground(
         const elapsed = elapsedSince(start);
         if (elapsed >= budget) break;
         platform.time.sleepNs(@min(std.time.ns_per_ms, budget - elapsed));
-        if (worker.stop.load(.acquire) or manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
+        if (worker.stopping(manager)) return error.Canceled;
         if (worker.forced.load(.acquire) or !manager.shouldDeferOptionalMaintenanceForForegroundTraffic()) return;
     }
     worker.yield_after_ns = nowNs() +| PostingCheckpointPacing.work_slice_ns;
@@ -12908,8 +12914,8 @@ pub const HBCIndex = struct {
                 if (node_id % 256 == 0) {
                     base_reclaimer.reclaimObserved();
                     if (check) |active| try active(context.?);
-                    try yieldExperimentalCheckpointForForeground(foreground_manager, pacing);
                 }
+                if (pacing != null or node_id % 256 == 0) try yieldExperimentalCheckpointForForeground(foreground_manager, pacing);
                 var resolved = (try experimentalPostingStreamingCheckpointValue(alloc, &latest, &deferred_patches, root, node_id, .base)) orelse continue;
                 defer resolved.deinit(alloc);
                 const node = try vectorindex_hbc.decodePackedNodeValue(resolved.bytes);
@@ -13487,6 +13493,7 @@ pub const HBCIndex = struct {
         // Bounded, oldest-first per-leaf work; no broad scan of every segment
         // and no global age that makes an unrelated new leaf immediately due.
         for (row_plan.entries[0..row_plan.len]) |debt| {
+            try scan.visit();
             const id = debt.stats.identity.leaf;
             const value_key = experimentalPostingValueKey(id, .quantized_checkpoint);
             if (latest.contains(value_key)) continue;
@@ -13558,14 +13565,17 @@ pub const HBCIndex = struct {
         } else null;
         const keys = try orderedPostingKeys(u128, alloc, &latest, &scan);
         defer alloc.free(keys);
-        var visited: usize = 0;
-        for (keys) |key| {
-            visited += 1;
-            if (visited % 256 == 0) {
-                try yieldExperimentalCheckpointForForeground(foreground_manager, pacing);
-            }
+        for (keys, 1..) |key, visited| {
             const id = experimentalPostingValueKeyId(key);
             const record_kind = try experimentalPostingValueKeyKind(key);
+            // Resolving an immutable patch base can walk the whole segment
+            // chain. Give queries a turn between these reads. Keep synchronous
+            // handoffs and cheap metadata on the original pacing interval.
+            if (visited % 256 == 0 or (pacing != null and experimentalPostingSegmentPatchKind(record_kind) != null)) {
+                try yieldExperimentalCheckpointForForeground(foreground_manager, pacing);
+            } else if (pacing) |worker| {
+                if (worker.stopping(foreground_manager)) return error.Canceled;
+            }
             if ((record_kind == .row_chunk and redirected_chunks.contains(id)) or
                 (record_kind == .quantized_checkpoint and repacked.contains(id))) continue;
             if (record_kind == .row_chunk) if (refs) |*plan| {
@@ -30501,6 +30511,31 @@ fn testPostingRebaseOwnership(alloc: Allocator) !void {
 test "posting reader rebase retains blobs tombstones and coverage without replay" {
     try testPostingRebaseOwnership(std.testing.allocator);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, testPostingRebaseOwnership, .{});
+}
+
+test "independent maintenance stops before another cold compaction value between pacing checks" {
+    const alloc = std.testing.allocator;
+    const bytes = try buildTestExperimentalPostingSegment(alloc, 41, .base, 1, "base");
+    defer alloc.free(bytes);
+    var reader = try vectorindex_posting_segment.VerifiedReader.init(alloc, bytes);
+    defer reader.deinit();
+    const key = experimentalPostingValueKey(41, .base);
+    var latest: ExperimentalPostingLatestValues = .empty;
+    defer latest.deinit(alloc);
+    try latest.put(alloc, key, null);
+    var batch = [_]PendingPostingRead{.{ .key = key, .index = 0, .offset = 0 }};
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(alloc);
+    var worker: PostingCheckpointPacing = .{ .forced = .init(true) };
+    var scan: PostingCheckpointScan = .{ .manager = &manager, .pacing = &worker, .visited = 1 };
+    for ([_]*std.atomic.Value(bool){ &worker.stop, &manager.physical_maintenance_stopping }) |flag| {
+        flag.store(true, .release);
+        defer flag.store(false, .release);
+        try std.testing.expectError(error.Canceled, PendingPostingRead.resolve(&batch, &reader, &latest, &scan));
+        try std.testing.expect(latest.get(key).? == null);
+    }
+    try PendingPostingRead.resolve(&batch, &reader, &latest, &scan);
+    try std.testing.expectEqualStrings("base", latest.get(key).?.?);
 }
 
 test "shutdown cancels an optional posting checkpoint even when WAL pressure forced progress" {
