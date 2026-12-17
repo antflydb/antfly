@@ -160,6 +160,25 @@ row_repack. Require a published delta with more than 64 repacked leaves
 and ordered rankings before and after restart. This measures the combined
 policy. Individual switch effects require separate controls.
 
+### Measure private append packing
+
+For a separate comparison add `ANTFLY_EXPERIMENT_PACK_ROW_WAL=1` to
+the batched lifecycle command below. This requires trimmed row WAL.
+The writer combines complete unpublished runs from one capture without
+requantizing. It considers up to 1 MiB per leaf and 8 MiB of source frames
+per capture. Shared origins, published prefixes, partial runs and mixed
+refinement widths retain their existing representation. Idle work with an
+already funded checkpoint may include up to two additional young fragments
+within 16 KiB and one eighth of the captured WAL, subject to the same
+aggregate cap. This never initiates a checkpoint.
+
+At server scale compare `--policy row_pack` with shipping, row_batch and
+row_pack receipts. Require folded runs in a durable commit, matching
+ordered results and fewer guest device write bytes per inserted row
+against both controls through catch-up and through validation. Report
+the WAL and installed segment sizes separately. A larger WAL can make
+the logical amplification ratio fall even when more bytes reach disk.
+
 ### Gate search through consolidation
 
 From `zig/`, run the paired ReleaseFast test on the 16,384-row public

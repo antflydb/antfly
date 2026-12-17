@@ -471,6 +471,7 @@ POLICY_FLAGS = {
         "DELTA_METADATA_RANGES",
     ),
 }
+POLICY_FLAGS["row_pack"] = (*POLICY_FLAGS["row_batch"], "PACK_ROW_WAL")
 
 
 def arm_args(arm):

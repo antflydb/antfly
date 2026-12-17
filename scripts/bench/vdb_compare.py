@@ -451,6 +451,11 @@ def checkpoint_work(path):
                     counts["omitted_row_payload_bytes"] = counts.get(
                         "omitted_row_payload_bytes", 0
                     ) + int(match[1])
+                folded = re.search(r"\bfolded_runs=([1-9]\d*)(?=\s|$)", line)
+                if match and folded:
+                    counts["wal_folded_runs"] = counts.get("wal_folded_runs", 0) + int(
+                        folded[1]
+                    )
             if "dense replay sliced apply " in line:
                 fields = dict(re.findall(r"(\w+)=(\d+)(?=\s|$)", line))
                 if (
@@ -937,6 +942,8 @@ def comparison_arms(checkpoint_policies, policy):
             not checkpoint_policies and (policy in POLICY_FLAGS or policy == "layouts"),
             "invalid policy selection",
         )
+        if policy == "row_pack":
+            return ("shipping", "row_batch", "row_pack")
         if policy == "row_batch":
             return ("shipping", "row_repack", "row_batch")
         if policy == "row_repack":
@@ -988,6 +995,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             "row_wal": "rows",
             "row_repack": "row_wal",
             "row_batch": "row_repack",
+            "row_pack": "row_batch",
         }.get(arm)
         if parent in receipts:
             ref = receipts[parent][1]
@@ -1031,6 +1039,28 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("count")
                 ):
                     report["review"].append("missing_broad_delta_control")
+            elif arm == "row_pack":
+                # Packing may remove the need for a wide idle repack.
+                # Require evidence of committed folds and matching orders.
+                triggered = counters.get("events", {}).get("wal_folded_runs", 0)
+                if not all("_ranking_proof" in receipts[k][0] for k in arms):
+                    report["review"].append("missing_ordered_comparison")
+                for k in ("shipping", "row_batch"):
+                    if any(
+                        not 0 < m.get(field, 0) < receipts[k][1].get(field, 0)
+                        for field in (
+                            "guest_write_bytes_per_row",
+                            "write_bytes_per_row_through_validation",
+                        )
+                    ):
+                        report["review"].append(f"no_write_saving_vs_{k}")
+                if (
+                    "_ranking_proof" in receipts["row_batch"][0]
+                    and "_ranking_proof" in r
+                    and r["_ranking_proof"]
+                    != receipts["row_batch"][0]["_ranking_proof"]
+                ):
+                    report["review"].append("replacement_order_vs_row_batch")
             elif arm in ("rows", "row_wal", "row_repack", "row_batch"):
                 # Clean appends can retain manifests with no discarded data.
                 # Require evidence in the installed prefix, not a build attempt.
@@ -1193,7 +1223,7 @@ if __name__ == "__main__":
     mode.add_argument(
         "--policy",
         choices=sorted([*POLICY_FLAGS, "layouts"]),
-        help="Compare shipping and one policy. layouts adds broad and rows. row_wal adds rows and row_wal. row_repack adds row_wal and row_repack. row_batch adds row_repack and row_batch.",
+        help="Compare shipping and one policy. layouts adds broad and rows. row_wal adds rows and row_wal. row_repack adds row_wal and row_repack. row_batch adds row_repack and row_batch. row_pack adds row_batch and row_pack.",
     )
     mode.add_argument(
         "--checkpoint-policies",

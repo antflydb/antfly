@@ -872,6 +872,45 @@ pub const Snapshot = struct {
         return result;
     }
 
+    /// Coalesce only complete, consecutive append runs allocated by this
+    /// uncommitted capture. The last private serial names the combined frame.
+    /// The caller must verify ownership before replacing its staged bytes.
+    /// Published chunks, checkpoint serials and sliced runs stay untouched.
+    pub fn packPrivateTail(self: *const Snapshot, first: Allocation, budget: *usize) !?Snapshot {
+        if (first.incarnation != self.identity.incarnation or first.serial == 0 or self.runs.len < 2) return null;
+        const last = self.runs[self.runs.len - 1].chunk;
+        if (last.serial != self.revision or last.serial > std.math.maxInt(u63)) return null;
+        var start = self.runs.len;
+        var rows: usize = 0;
+        var bytes: usize = 0;
+        var previous: u64 = std.math.maxInt(u64);
+        while (start > 0) {
+            const run = self.runs[start - 1];
+            const chunk = run.chunk;
+            if (chunk.serial < first.serial or chunk.serial >= previous or chunk.revision != chunk.serial or
+                run.start != 0 or run.len != chunk.view.count or chunk.view.ex_bits != last.view.ex_bits or
+                chunk.view.omitted_l2_centroid_dots != last.view.omitted_l2_centroid_dots) break;
+            bytes += chunk.bytes.len;
+            if (bytes > @min(budget.*, 1024 * 1024)) return null;
+            previous = chunk.serial;
+            rows += run.len;
+            start -= 1;
+        }
+        if (self.runs.len - start < 2) return null;
+        // Bound extra work even if a merge attempt fails under pressure.
+        budget.* -= bytes;
+        const compact = try Repack.packRuns(self.alloc, self.runs[start..], rows, last.serial, self.revision);
+        defer compact.release();
+        if (compact.bytes.len >= bytes) return null;
+        const runs = try self.alloc.alloc(Run, start + 1);
+        defer self.alloc.free(runs);
+        @memcpy(runs[0..start], self.runs[0..start]);
+        runs[start] = .{ .chunk = compact, .start = 0, .len = @intCast(rows) };
+        var next = try initValidated(self.alloc, self.identity, self.revision, self.coverage, runs, false, false);
+        if (next.first_debt_revision != 0) next.first_debt_revision = self.first_debt_revision;
+        return next;
+    }
+
     /// Self-framed, checksummed manifest suitable for a committed posting-WAL
     /// value. No chunk payload is embedded or copied here, including at restart.
     pub fn encode(self: *const Snapshot) ![]u8 {
@@ -1040,20 +1079,23 @@ pub const Repack = struct {
         errdefer pinned.deinit();
         for (base.runs) |run| if (run.chunk.serial == serial) return error.PostingChunkIdentityConflict;
         if (base.row_count == 0) return .{ .base = pinned, .compact = null };
-        const a = base.alloc;
-        const origin = base.runs[0].chunk.view;
+        return .{ .base = pinned, .compact = try packRuns(base.alloc, base.runs, base.row_count, serial, base.revision) };
+    }
+
+    fn packRuns(a: Allocator, runs: []const Run, count: usize, serial: u64, revision: u64) !*Chunk {
+        const origin = runs[0].chunk.view;
         var set: proto.RaBitQuantizedVectorSet = .{ .metric = @fromBackingInt(origin.metric), .centroid_norm = origin.centroid_norm };
         defer set.deinit(a);
         set.centroid = try a.dupe(f32, origin.centroid);
-        set.codes = .{ .count = @intCast(base.row_count), .width = @intCast(origin.width), .data = try a.alloc(u64, base.row_count * origin.width) };
-        set.code_counts = try a.alloc(u32, base.row_count);
-        set.centroid_distances = try a.alloc(f32, base.row_count);
-        set.quantized_dot_products = try a.alloc(f32, base.row_count);
-        if (!origin.omitted_l2_centroid_dots) set.centroid_dot_products = try a.alloc(f32, base.row_count);
-        const ids = try a.alloc(u64, base.row_count);
+        set.codes = .{ .count = @intCast(count), .width = @intCast(origin.width), .data = try a.alloc(u64, count * origin.width) };
+        set.code_counts = try a.alloc(u32, count);
+        set.centroid_distances = try a.alloc(f32, count);
+        set.quantized_dot_products = try a.alloc(f32, count);
+        if (!origin.omitted_l2_centroid_dots) set.centroid_dot_products = try a.alloc(f32, count);
+        const ids = try a.alloc(u64, count);
         defer a.free(ids);
         var offset: usize = 0;
-        for (base.runs) |run| {
+        for (runs) |run| {
             if (!sameOrigin(origin, run.chunk.view) or origin.omitted_l2_centroid_dots != run.chunk.view.omitted_l2_centroid_dots)
                 return error.PostingScoringOriginMismatch;
             const scan = run.scan();
@@ -1067,8 +1109,8 @@ pub const Repack = struct {
             if (set.centroid_dot_products.len != 0) @memcpy(set.centroid_dot_products[offset..end], source.centroid_dot_products);
             offset = end;
         }
-        try copyExRows(a, &set, base.runs, base.row_count, origin.centroid.len);
-        return .{ .base = pinned, .compact = try Chunk.buildWithOrigin(a, base.runs[0].chunk.origin, serial, base.revision, ids, &set) };
+        try copyExRows(a, &set, runs, count, origin.centroid.len);
+        return Chunk.buildWithOrigin(a, runs[0].chunk.origin, serial, revision, ids, &set);
     }
 
     pub fn deinit(self: *Repack) void {
@@ -1961,6 +2003,53 @@ fn testExChunk(alloc: Allocator, serial: u64, revision: u64, ids: []const u64, b
     var set = try quantizer.quantize(&@as([dims]f32, @splat(0.05)), vectors, ids.len);
     defer set.deinit(alloc);
     return Chunk.build(alloc, test_identity, serial, revision, ids, &set);
+}
+
+test "capture coalescing retains private scoring rows and old leases" {
+    const Case = struct {
+        fn run(a: Allocator) !void {
+            const old = try testExChunk(a, 10, 10, &.{ 1, 2, 3 }, 4);
+            defer old.release();
+            const one = try testExChunk(a, 11, 11, &.{4}, 4);
+            defer one.release();
+            const two = try testExChunk(a, 13, 13, &.{ 5, 6 }, 4);
+            defer two.release();
+            var source = try Snapshot.init(a, test_identity, 13, 42, &.{
+                .{ .chunk = old, .start = 1, .len = 2 },
+                .{ .chunk = one, .start = 0, .len = 1 },
+                .{ .chunk = two, .start = 0, .len = 2 },
+            });
+            defer source.deinit();
+            source.first_debt_revision = 10;
+            var first = Allocation{ .incarnation = test_identity.incarnation, .serial = 12 };
+            var budget: usize = 4096;
+            try std.testing.expect(try source.packPrivateTail(first, &budget) == null);
+            first.serial = 11;
+            var small: usize = 1;
+            try std.testing.expect(try source.packPrivateTail(first, &small) == null);
+            var result = (try source.packPrivateTail(first, &budget)).?;
+            defer result.deinit();
+            try std.testing.expectEqual(2, result.runs.len);
+            try std.testing.expect(result.runs[0].chunk == old);
+            try std.testing.expectEqual(1, result.runs[0].start);
+            try std.testing.expectEqual(10, result.first_debt_revision);
+            try std.testing.expectEqual(42, result.coverage);
+            try std.testing.expectEqual(13, result.revision);
+            try std.testing.expectEqual(13, result.runs[1].chunk.serial);
+            try std.testing.expect(result.physical_bytes < source.physical_bytes);
+            try std.testing.expectEqualSlices(u64, &.{ 4, 5, 6 }, result.runs[1].scan().member_ids);
+            try std.testing.expectEqualSlices(u64, &.{ 5, 6 }, source.runs[2].scan().member_ids);
+            var before = try source.materialize(a);
+            defer before.deinit(a);
+            var after = try result.materialize(a);
+            defer after.deinit(a);
+            try std.testing.expectEqualSlices(u64, before.codes.data, after.codes.data);
+            try std.testing.expectEqualSlices(u64, before.ex_codes, after.ex_codes);
+            try std.testing.expectEqualSlices(f32, before.ex_factors, after.ex_factors);
+            try std.testing.expectEqualSlices(f32, before.quantized_dot_products, after.quantized_dot_products);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "posting row chunks carry extended codes through scans, repacks and scoring" {
