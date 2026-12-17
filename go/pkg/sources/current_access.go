@@ -142,6 +142,33 @@ func (c *CollaborationConnector) authorizeInventoryOnce(ctx context.Context, r R
 		}
 		return nil
 	}
+	if c.ProviderName == ProviderGoogleWorkspace && config.Resource == "gmail" && len(inventory.Objects) != 0 {
+		// A mailbox grant alone cannot renew deleted or de-selected mail.
+		// Check parent IDs (also for attachments) against a live listing
+		// with exactly the ingestion label filters. New mail is harmless.
+		if err := c.checkGmailContentAccess(ctx); err != nil {
+			return err
+		}
+		live := *c
+		live.Cache = nil
+		config.preview = false
+		refs, err := live.workspaceRefs(ctx, config)
+		if err != nil {
+			return err
+		}
+		selected := make(map[string]string, len(refs))
+		for _, ref := range refs {
+			selected[ref.ID] = ref.Container
+		}
+		for _, item := range inventory.Objects {
+			var ref collaborationRef
+			if json.Unmarshal([]byte(configString(item.Metadata, "acquisition")), &ref) != nil ||
+				ref.Resource != "gmail" || ref.Container == "" || selected[ref.ID] != ref.Container {
+				return fmt.Errorf("%w: retained Gmail message outside current selection", ErrInvalidInput)
+			}
+		}
+		return nil
+	}
 	for _, item := range inventory.Objects {
 		var ref collaborationRef
 		if json.Unmarshal([]byte(configString(item.Metadata, "acquisition")), &ref) != nil {
