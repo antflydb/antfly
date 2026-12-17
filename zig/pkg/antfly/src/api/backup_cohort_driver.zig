@@ -55,6 +55,21 @@ pub fn Session(comptime Source: type) type {
             self.parsed.deinit();
         }
 
+        fn writeCheckpoint(source: Source, alloc: std.mem.Allocator, write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite, request: operation.RequestContext) !void {
+            // The same job and expected revision can advance at most once.
+            // Retrying this CAS leaves owner effects and seal capture alone.
+            const attempts = 3;
+            for (0..attempts) |attempt| {
+                try request.ensureActive();
+                source.compareAndSetBackupCohort(alloc, write, request) catch |err| {
+                    if (err == error.MetadataMutationOutcomeUnknown and attempt + 1 < attempts) continue;
+                    return err;
+                };
+                return;
+            }
+            unreachable;
+        }
+
         pub fn admit(alloc: std.mem.Allocator, source: Source, read: reads.TableReadSource, write: writes.TableWriteSource, request: operation.RequestContext, router: router_api.HostedGroupRouter, catalog: catalog_api.CatalogSource, snapshot: *const metadata_api.AdminSnapshot, marker: anytype, location: []const u8, connection: []const u8) !Self {
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
@@ -105,8 +120,17 @@ pub fn Session(comptime Source: type) type {
             }, .location = location, .connection = connection, .tables = proofs.items, .state = .{ .phase = if (owners.items.len == 0) .exporting else .freezing, .metadata_digest = digest, .owners = owners.items } };
             try job.validate();
             const encoded = try std.json.Stringify.valueAlloc(a, job, .{});
-            try source.compareAndSetBackupCohort(alloc, .{ .job_id = id, .expected_revision = 0, .value = encoded }, request);
-            return (try load(alloc, source, read, write, request, id)) orelse return error.BackupCohortChanged;
+            const admission = writeCheckpoint(source, alloc, .{ .job_id = id, .expected_revision = 0, .value = encoded }, request);
+            admission catch |err| {
+                if (err != error.MetadataMutationOutcomeUnknown and err != error.BackupCohortChanged) return err;
+            };
+            var current = (try load(alloc, source, read, write, request, id)) orelse {
+                try admission;
+                return error.BackupCohortChanged;
+            };
+            errdefer current.deinit();
+            if (!std.mem.eql(u8, &current.plan_digest, &try job.planDigest(a))) return error.BackupCohortChanged;
+            return current;
         }
 
         pub fn load(alloc: std.mem.Allocator, source: Source, read: reads.TableReadSource, write: writes.TableWriteSource, request: operation.RequestContext, id: u64) !?Self {
@@ -136,9 +160,16 @@ pub fn Session(comptime Source: type) type {
                 return zig017_err;
             });
             defer self.alloc.free(json);
-            (self.source.compareAndSetBackupCohort(self.alloc, .{ .job_id = self.parsed.value.id, .expected_revision = self.parsed.value.revision, .value = json, .seal = receipt }, self.request) catch |zig017_err| {
+            (writeCheckpoint(self.source, self.alloc, .{ .job_id = self.parsed.value.id, .expected_revision = self.parsed.value.revision, .value = json, .seal = receipt }, self.request) catch |zig017_err| {
                 zig017_return_error = zig017_err;
-                if (zig017_err == error.BackupCohortChanged and try self.adoptCancellationProgress(replacement)) return;
+                switch (zig017_err) {
+                    error.BackupCohortChanged => {
+                        if (try self.adoptCancellationProgress(replacement)) return;
+                        if (try self.adoptExactCheckpoint(replacement, receipt)) return;
+                    },
+                    error.MetadataMutationOutcomeUnknown => if (try self.adoptExactCheckpoint(replacement, receipt)) return,
+                    else => {},
+                }
                 return zig017_err;
             });
             (replacement.applyTo(&self.parsed.value) catch |zig017_err| {
@@ -160,6 +191,23 @@ pub fn Session(comptime Source: type) type {
                 .cancelling, .cancel_reclaiming, .cancelled => true,
                 else => false,
             };
+        }
+
+        fn adoptExactCheckpoint(self: *Self, expected: cohort.Progress, receipt: ?cohort.SealReceipt) !bool {
+            var current = (try load(self.alloc, self.source, self.read, self.write, self.request, self.parsed.value.id)) orelse return false;
+            var adopted = false;
+            defer if (!adopted) current.deinit();
+            const job = current.parsed.value;
+            if (!std.mem.eql(u8, &current.plan_digest, &expected.plan_digest) or
+                job.revision != expected.revision or job.state.phase != expected.phase or
+                job.state.cursor != expected.cursor or !std.meta.eql(job.manifest_sha256, expected.manifest_sha256)) return false;
+            const previous = self.parsed.value.seals.len;
+            if (job.seals.len != previous + @intFromBool(receipt != null)) return false;
+            if (receipt) |sealed| if (!std.meta.eql(job.seals[previous], sealed)) return false;
+            self.deinit();
+            self.* = current;
+            adopted = true;
+            return true;
         }
 
         fn adoptCancellationProgress(self: *Self, expected: cohort.Progress) !bool {
@@ -344,6 +392,8 @@ test "backup cohort admission waits for producer drain without advancing or repl
         actions: usize = 0,
         checkpoints: usize = 0,
         recovered: ?cohort.Job = null,
+        checkpoint_failure: ?anyerror = null,
+        expected_revision: u64 = 1,
         fn batch(ptr: *anyopaque, _: A, _: []const u8, req: @import("antfly_local_sources").storage_db_types.BatchRequest) !?void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.actions += 1;
@@ -354,11 +404,8 @@ test "backup cohort admission waits for producer drain without advancing or repl
         }
         fn compareAndSetBackupCohort(self: *@This(), _: A, req: anytype, _: operation.RequestContext) !void {
             self.checkpoints += 1;
-            if (self.recovered != null) {
-                try std.testing.expectEqual(@as(u64, 6), req.expected_revision);
-                return error.BackupCohortChanged;
-            }
-            try std.testing.expectEqual(@as(u64, 1), req.expected_revision);
+            try std.testing.expectEqual(self.expected_revision, req.expected_revision);
+            if (self.checkpoint_failure) |err| return err;
         }
         fn getBackupCohort(self: *@This(), alloc: A, id: u64, _: operation.RequestContext) !?[]u8 {
             const current = self.recovered orelse return null;
@@ -394,11 +441,26 @@ test "backup cohort admission waits for producer drain without advancing or repl
     try std.testing.expectEqual(@as(usize, 3), fake.actions);
 
     session.request = .{};
+    var mismatched = job;
+    mismatched.revision = 3;
+    mismatched.state.phase = .capturing;
+    fake.expected_revision = 2;
+    fake.checkpoint_failure = error.MetadataMutationOutcomeUnknown;
+    fake.recovered = mismatched;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, session.checkpoint(.freezing, 0, null, null));
+    try std.testing.expectEqual(@as(u64, 2), session.parsed.value.revision);
+    try session.checkpoint(.capturing, 0, null, null);
+    try std.testing.expectEqual(@as(u64, 3), session.parsed.value.revision);
+    try std.testing.expectEqual(.capturing, session.parsed.value.state.phase);
+    try std.testing.expectEqual(@as(usize, 3), fake.actions);
+
     session.parsed.value.revision = 6;
     session.parsed.value.state.phase = .cancelling;
     var completed = job;
     completed.revision = 8;
     completed.state.phase = .cancelled;
+    fake.expected_revision = 6;
+    fake.checkpoint_failure = error.BackupCohortChanged;
     fake.recovered = completed;
     try session.checkpoint(.cancel_reclaiming, 0, null, null);
     try std.testing.expectEqual(@as(u64, 8), session.parsed.value.revision);
