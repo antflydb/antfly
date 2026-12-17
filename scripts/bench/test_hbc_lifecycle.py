@@ -15,7 +15,7 @@
 
 import unittest
 
-from hbc_lifecycle import check_orders, summarize
+from hbc_lifecycle import check_lifecycle, check_orders, summarize
 
 
 def receipt(arms=("defaults", "rows")):
@@ -87,6 +87,20 @@ class Lifecycle(unittest.TestCase):
         self.assertTrue(check_orders(a, b))
         self.assertFalse(check_orders(a, dict(b, steady_ok=False)))
         self.assertFalse(check_orders(a, dict(b, throughput_ok=False)))
+        with self.assertRaisesRegex(ValueError, "missing load profile"):
+            check_lifecycle(a, b, a, b)
+        c, d = (dict(x, sustained_drain=True) for x in (a, b))
+        self.assertFalse(check_lifecycle(a, b, c, d))
+        for r in (a, b):
+            for name in ("defaults", "rows"):
+                r[name]["full_windows"] = [1]
+        self.assertTrue(check_lifecycle(a, b, c, d))
+        self.assertFalse(check_lifecycle(a, b, c, dict(d, steady_ok=False)))
+        with self.assertRaisesRegex(ValueError, "different lifecycle configuration"):
+            other = dict(a["configuration"], count_bounds="true")
+            check_lifecycle(
+                a, b, dict(c, configuration=other), dict(d, configuration=other)
+            )
         for bad in (
             a,
             dict(b, configuration={"calibration": "true"}),
@@ -284,6 +298,11 @@ class Lifecycle(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 summarize(log.replace(old, new, 1))
+
+    def test_invalid_device_counts_fail_closed(self):
+        for value in ("-1", "null"):
+            with self.assertRaisesRegex(ValueError, "invalid device counters"):
+                summarize(receipt().replace("reads=2", "reads=" + value, 1))
 
     def test_boundary(self):
         failed = (
