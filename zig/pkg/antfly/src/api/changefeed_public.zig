@@ -992,6 +992,10 @@ fn RootPolicy(comptime Access: type) type {
             try self.source.validate(self.allocator, state, namespace, fence, table, request);
         }
 
+        pub fn resolveRootFence(self: *@This(), state: control.State, namespace: control.Namespace, frozen: metadata_api.CatalogRouteFence, table: []const u8, request: Context) !metadata_api.CatalogRouteFence {
+            return self.source.resolveRootFence(self.allocator, state, namespace, frozen, table, request);
+        }
+
         pub fn newAttempt(self: *@This(), _: control.State, _: control.Namespace, _: Context) !control.Id {
             var id: control.Id = undefined;
             self.io.random(&id);
@@ -2007,8 +2011,8 @@ pub fn retireOne(client: *config.Client, policy: anytype, a: A, state: control.S
             const grant = try observation.request(a, state, item.namespace);
             const frozen = try std.json.parseFromSlice(metadata_api.CatalogRouteFence, a, pending.payload.fence, .{});
             defer frozen.deinit();
-            try policy.validateRoot(state, item.namespace, frozen.value, pending.payload.table, request);
-            if (try source.grants.read(a, frozen.value, pending.payload.table, grant, request) == .retired) {
+            const route = try policy.resolveRootFence(state, item.namespace, frozen.value, pending.payload.table, request);
+            if (try source.grants.read(a, route, pending.payload.table, grant, request) == .retired) {
                 // Retaining the pending intent makes a lost collection reply
                 // or process exit discoverable. Collection itself is safe to
                 // repeat and stops at the minimum ACK of the remaining grants.
@@ -2018,7 +2022,7 @@ pub fn retireOne(client: *config.Client, policy: anytype, a: A, state: control.S
                     .operation = .submit,
                     .command = .{ .collect = .{ .namespace = item.storageNamespace(), .authority = state.authority, .max_frames = max_frames } },
                 };
-                const result = try source.controls.execute(a, frozen.value, pending.payload.table, command, request);
+                const result = try source.controls.execute(a, route, pending.payload.table, command, request);
                 try result.validate(command);
                 if (!result.confirmed()) return error.MetadataMutationOutcomeUnknown;
                 if (result.outcome.? == .rejected) return result.outcome.?.rejected.asError();

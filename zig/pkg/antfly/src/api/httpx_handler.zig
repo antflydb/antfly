@@ -6368,7 +6368,7 @@ pub const AntflyApiHandler = struct {
             error.ChangefeedBootstrapTooLarge => return jsonErrorResponse(ctx, 409, "changefeed_bootstrap_too_large"),
             error.ChangefeedBackpressure, error.HistoryTooLarge, error.WalRetentionQuota => return jsonErrorResponse(ctx, 429, "changefeed_backpressure"),
             error.ChangefeedCapabilityUnsupported => return jsonErrorResponse(ctx, 501, "changefeed_capability_unsupported"),
-            error.ReadUnavailable, error.ReadIndexTimeout, error.StorageReadTemporarilyUnavailable, error.GroupLeaderUnavailable, error.LeaderUnavailable, error.DeadlineExceeded, error.LakeSnapshotReadLeaseExpired, error.WalCommitContended, error.WalVisibilityUnavailable => return jsonErrorResponse(ctx, 503, "changefeed_unavailable"),
+            error.ReadUnavailable, error.ReadIndexTimeout, error.StorageReadTemporarilyUnavailable, error.GroupLeaderUnavailable, error.LeaderUnavailable, error.DeadlineExceeded, error.CatalogRoutingUnavailable, error.CatalogRoutingSnapshotTimeout, error.CatalogProjectionRefreshRequired, error.LakeSnapshotReadLeaseExpired, error.WalCommitContended, error.WalVisibilityUnavailable => return jsonErrorResponse(ctx, 503, "changefeed_unavailable"),
             else => return err,
         }
     }

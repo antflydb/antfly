@@ -801,6 +801,10 @@ pub const CatalogRetainedStream = struct {
                 try self.source.validate(allocator, state, namespace, fence, table, context_value);
             }
 
+            pub fn resolveRootFence(self: *HistoryPolicy, state: control.State, namespace: control.Namespace, frozen: @import("../../../metadata/api.zig").CatalogRouteFence, table: []const u8, context_value: operation.RequestContext) !@import("../../../metadata/api.zig").CatalogRouteFence {
+                return self.source.resolveRootFence(allocator, state, namespace, frozen, table, context_value);
+            }
+
             pub fn newAttempt(self: *HistoryPolicy, _: control.State, _: control.Namespace, context_value: operation.RequestContext) !control.Id {
                 var id: control.Id = undefined;
                 while (true) {
@@ -1273,6 +1277,10 @@ pub const CatalogSlotEnrollment = struct {
 
         pub fn validateRoot(self: *Policy, state: control.State, namespace: control.Namespace, fence: @import("../../../metadata/api.zig").CatalogRouteFence, table: []const u8, context_value: operation.RequestContext) !void {
             try self.source.validate(self.allocator, state, namespace, fence, table, context_value);
+        }
+
+        pub fn resolveRootFence(self: *Policy, state: control.State, namespace: control.Namespace, frozen: @import("../../../metadata/api.zig").CatalogRouteFence, table: []const u8, context_value: operation.RequestContext) !@import("../../../metadata/api.zig").CatalogRouteFence {
+            return self.source.resolveRootFence(self.allocator, state, namespace, frozen, table, context_value);
         }
 
         pub fn newAttempt(self: *Policy, _: control.State, _: control.Namespace, context_value: operation.RequestContext) !control.Id {

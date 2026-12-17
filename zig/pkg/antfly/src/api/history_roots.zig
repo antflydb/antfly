@@ -669,6 +669,14 @@ pub const Source = struct {
     /// Validate an existing intent against the current base incarnation/root.
     /// A changed leader is transport discovery; a changed namespace is resync.
     pub fn validate(self: Source, a: A, state: control.State, namespace: control.Namespace, frozen: metadata.CatalogRouteFence, table_name: []const u8, context: Context) !void {
+        const current = try self.resolveRootFence(a, state, namespace, frozen, table_name, context);
+        // A read must discard a proof that straddles a topology change.
+        if (current.topology_epoch != frozen.topology_epoch) return error.TopologyChanged;
+    }
+
+    /// A durable root control retains its original command and receipt. It
+    /// can renew the transport fence only for that same installed root.
+    pub fn resolveRootFence(self: Source, a: A, state: control.State, namespace: control.Namespace, frozen: metadata.CatalogRouteFence, table_name: []const u8, context: Context) !metadata.CatalogRouteFence {
         try state.validate();
         const item = state.roots[try state.rootIndex(namespace)];
         var current = if (state.phase == .closing or state.phase == .reset_required)
@@ -679,10 +687,9 @@ pub const Source = struct {
         const root = try current.findInstalled(item);
         if (!std.mem.eql(u8, root.table_name, table_name) or !std.meta.eql(root.fence.route, frozen.route) or
             root.fence.table_id != frozen.table_id or root.fence.metadata_group_id != frozen.metadata_group_id or
-            !std.meta.eql(root.fence.metadata_incarnation, frozen.metadata_incarnation)) return error.ChangefeedResynchronizationRequired;
-        // Another range can finish a split or merge while this root is being
-        // read. Discard the old route proof and retry from the same cursor.
-        if (root.fence.topology_epoch != frozen.topology_epoch) return error.TopologyChanged;
+            !std.meta.eql(root.fence.metadata_incarnation, frozen.metadata_incarnation) or
+            !std.meta.eql(root.fence.native_participant, frozen.native_participant)) return error.ChangefeedResynchronizationRequired;
+        return root.fence;
     }
 };
 
@@ -1129,9 +1136,12 @@ pub const test_support = if (@import("builtin").is_test) struct {
         var stale_fence = root.fence;
         stale_fence.topology_epoch += 1;
         try std.testing.expectError(error.TopologyChanged, allocation_fixture.source().validate(a, state, root.namespace, stale_fence, root.table_name, .{}));
+        const renewed = try allocation_fixture.source().resolveRootFence(a, state, root.namespace, stale_fence, root.table_name, .{});
+        try std.testing.expectEqualDeep(root.fence, renewed);
         var wrong_fence = root.fence;
         wrong_fence.metadata_incarnation = @splat(9);
         try std.testing.expectError(error.ChangefeedResynchronizationRequired, allocation_fixture.source().validate(a, state, root.namespace, wrong_fence, root.table_name, .{}));
+        try std.testing.expectError(error.ChangefeedResynchronizationRequired, allocation_fixture.source().resolveRootFence(a, state, root.namespace, wrong_fence, root.table_name, .{}));
         try enrollmentCut(a, arena.allocator(), state, &captured, allocation_fixture.source());
         try std.testing.checkAllAllocationFailures(a, captureAllocations, .{ &allocation_fixture, definition });
     }
