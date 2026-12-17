@@ -19,8 +19,8 @@ class QueryRequestRetrievers:
     `fusion` combines them. When retrievers are present, `query` decides
     membership only and never scores. Replaces `full_text_search`,
     `full_text_index`, `semantic_search`, `embeddings`, `indexes`,
-    `embedding_template`, `search_effort`, `distance_under`, `distance_over`
-    and `graph_metric`, which remain accepted as aliases through v0.4 but may
+    `embedding_template`, `search_effort`, `distance_under`, `distance_over`,
+    `index_distance_bounds` and `graph_metric`, which remain accepted as aliases through v0.4 but may
     not be combined with `retrievers`. Graph operations reference a
     retriever's list as `$retrievers.<name>`.
 

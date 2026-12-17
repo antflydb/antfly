@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from ..models.graph_metric_profile import GraphMetricProfile
     from ..models.join_profile import JoinProfile
     from ..models.merge_profile import MergeProfile
+    from ..models.query_profile_dense_indexes import QueryProfileDenseIndexes
     from ..models.query_profile_value_verification import QueryProfileValueVerification
     from ..models.reranker_profile import RerankerProfile
     from ..models.shards_profile import ShardsProfile
@@ -27,6 +28,8 @@ class QueryProfile:
     when the request sets `profile: true`.
 
         Attributes:
+            dense_indexes (QueryProfileDenseIndexes | Unset): Per-index dense search settings and contributions to the
+                returned page. A zero count can also result from fusion or paging.
             aggregation_execution (str | Unset): Aggregation execution path, such as materialized_temporal or scan. Present
                 when the executor reports it.
             value_verification (QueryProfileValueVerification | Unset): Actual logical value verification work, summed
@@ -46,6 +49,7 @@ class QueryProfile:
                 internal debug logs or explicit debug surfaces.
     """
 
+    dense_indexes: QueryProfileDenseIndexes | Unset = UNSET
     aggregation_execution: str | Unset = UNSET
     value_verification: QueryProfileValueVerification | Unset = UNSET
     shards: ShardsProfile | Unset = UNSET
@@ -57,6 +61,10 @@ class QueryProfile:
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        dense_indexes: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.dense_indexes, Unset):
+            dense_indexes = self.dense_indexes.to_dict()
+
         aggregation_execution = self.aggregation_execution
 
         value_verification: dict[str, Any] | Unset = UNSET
@@ -93,6 +101,8 @@ class QueryProfile:
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update({})
+        if dense_indexes is not UNSET:
+            field_dict["dense_indexes"] = dense_indexes
         if aggregation_execution is not UNSET:
             field_dict["aggregation_execution"] = aggregation_execution
         if value_verification is not UNSET:
@@ -117,12 +127,20 @@ class QueryProfile:
         from ..models.graph_metric_profile import GraphMetricProfile
         from ..models.join_profile import JoinProfile
         from ..models.merge_profile import MergeProfile
+        from ..models.query_profile_dense_indexes import QueryProfileDenseIndexes
         from ..models.query_profile_value_verification import QueryProfileValueVerification
         from ..models.reranker_profile import RerankerProfile
         from ..models.shards_profile import ShardsProfile
         from ..models.sort_profile import SortProfile
 
         d = dict(src_dict)
+        _dense_indexes = d.pop("dense_indexes", UNSET)
+        dense_indexes: QueryProfileDenseIndexes | Unset
+        if isinstance(_dense_indexes, Unset):
+            dense_indexes = UNSET
+        else:
+            dense_indexes = QueryProfileDenseIndexes.from_dict(_dense_indexes)
+
         aggregation_execution = d.pop("aggregation_execution", UNSET)
 
         _value_verification = d.pop("value_verification", UNSET)
@@ -177,6 +195,7 @@ class QueryProfile:
             sort = SortProfile.from_dict(_sort)
 
         query_profile = cls(
+            dense_indexes=dense_indexes,
             aggregation_execution=aggregation_execution,
             value_verification=value_verification,
             shards=shards,

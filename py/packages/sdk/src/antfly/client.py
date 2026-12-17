@@ -1791,6 +1791,7 @@ class AntflyClient:
         remote_snapshot: str | None = None,
         distance_under: float | None = None,
         distance_over: float | None = None,
+        index_distance_bounds: dict[str, dict[str, float]] | None = None,
         merge_config: dict[str, Any] | None = None,
         count: bool | None = None,
         profile: bool | None = None,
@@ -1848,6 +1849,8 @@ class AntflyClient:
             remote_snapshot: Replay the ordered response snapshot with its cursor.
             distance_under: Deprecated v0.4 alias; use a semantic retriever's ``max_distance``.
             distance_over: Deprecated v0.4 alias; use a semantic retriever's ``min_distance``.
+            index_distance_bounds: Exclusive min_distance and/or max_distance by dense index.
+                Omit global distance bounds when using this option.
             merge_config: Deprecated v0.4 alias; use ``fusion``.
             count: Return only total count when true
             profile: Deprecated v0.4 alias; use ``execution`` (``profile``).
@@ -1904,6 +1907,7 @@ class AntflyClient:
             "remote_snapshot": remote_snapshot,
             "distance_under": distance_under,
             "distance_over": distance_over,
+            "index_distance_bounds": index_distance_bounds,
             "merge_config": merge_config,
             "count": count,
             "profile": profile,
