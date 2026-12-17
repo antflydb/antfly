@@ -152,6 +152,7 @@ def test_torn_rotation_preserves_mass_but_changes_hours():
         ("restart_indexed", 960, 4, 8),
         ("tagged", 960, 4, 10),
         ("backfill", 8192, 1, 0),
+        ("backfill", 8192, 4, 0),
         ("plain", 8192, 4, 40),
         ("bounded_scan", 8192, 4, 40),
         ("indexed", 8192, 4, 40),
@@ -455,6 +456,42 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
     assert successful(quiet), quiet
     if mode == "bounded_scan" and not rounds:
         assert quiet == ("scan_missing_temporal_index",), quiet
+        return
+    if mode == "backfill" and shards > 1:
+        # Index DDL can change the revision domain. Compare both paths
+        # inside each stable domain, never recycle a floor across DDL.
+        for cycle in range(2):
+            if cycle:
+                api.delete_index(name, "counts")
+            absent = read(api.s, restrict=True)
+            assert absent == ("scan_missing_temporal_index",), absent
+            api._request("POST", table + "/indexes/counts", recipe).raise_for_status()
+            routes = Counter()
+            for _ in range(180):
+                sample = read(api.s, restrict=True)
+                assert successful(sample), sample
+                routes.update(sample)
+                if sample == ("materialized_temporal",):
+                    break
+                time.sleep(0.25)
+            else:
+                pytest.fail(f"distributed backfill did not converge ({routes})")
+            materialized = {}
+            assert read(api.s, restrict=True, proof=materialized) == (
+                "materialized_temporal",
+            )
+            for keys in ("hx", "xh"):
+                exact = {}
+                sample = read(
+                    api.s,
+                    keys,
+                    restrict=True,
+                    compound=True,
+                    minimum=materialized,
+                    proof=exact,
+                )
+                assert successful(sample), sample
+                assert exact == materialized, (exact, materialized)
         return
     if mode == "backfill":
         api._request("POST", table + "/indexes/counts", recipe).raise_for_status()
