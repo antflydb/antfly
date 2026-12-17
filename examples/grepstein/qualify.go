@@ -137,7 +137,7 @@ func qualifyCmd(args []string) error {
 		return err
 	}
 	defer unlock()
-	pipeline, err := pipelineForTable(*endpoint, table, *suffix)
+	pipeline, err := publicationPipeline(*endpoint, table, *suffix, *state)
 	if err != nil {
 		return err
 	}

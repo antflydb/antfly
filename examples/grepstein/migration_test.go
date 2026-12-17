@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -140,6 +141,9 @@ func TestMigrationCutover(t *testing.T) {
 					}
 					fmt.Fprintf(w, `{"artifacts":[{"name":"document_units_v2","kind":"asset"},{"name":"document_chunks_v2","kind":"chunk","source_artifact_name":"%s"}]}`, source)
 				case path == "/documents/doc":
+					if problem == "wrong" || problem == "pending" {
+						t.Error("scanned before checking candidate indexes")
+					}
 					json.NewEncoder(w).Encode(doc)
 				case path == "/documents/doc/artifacts/document_units_v2":
 					if r.URL.Query().Get("detail") != "raw" {
@@ -292,5 +296,30 @@ func TestMigrationTextField(t *testing.T) {
 		if !pipelineTextIndex([]byte(`{"config":`+config+"}"), "units") || pipelineTextIndex([]byte(`{"config":`+strings.Replace(config, `"text"`, `"title"`, 1)+"}"), "units") {
 			t.Fatal(config)
 		}
+	}
+}
+
+func TestVersionedCommandsRequirePDFPublication(t *testing.T) {
+	t.Setenv("GREPSTEIN_COLLECTIONS", testExplorerCollections)
+	state := t.TempDir()
+	writeAppendState(t, state, []corpusRecord{{ID: "audio", Document: map[string]any{}}}, corpusConfig{Profile: "transcription"})
+	for _, suffix := range []string{"v1", "v2"} {
+		for _, cmd := range []func([]string) error{grepCmd, qualifyCmd, corpusGraphCmd} {
+			if err := cmd([]string{"--state", state, "--pipeline", suffix, "--table", "pdf_table"}); err == nil || !strings.Contains(err.Error(), "PDF publication") {
+				t.Fatal(suffix, err)
+			}
+		}
+	}
+	for _, name := range []string{"grep.json", "grep-v2.json"} {
+		if _, err := os.Stat(filepath.Join(state, name)); !os.IsNotExist(err) {
+			t.Fatal("unexpected binding", name, err)
+		}
+	}
+	if err := grepCmd([]string{"--state", state, "--table", "audio_table"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(state, "grep.json"))
+	if err != nil || !strings.Contains(string(data), "transcript") {
+		t.Fatal("missing legacy audio binding", err)
 	}
 }

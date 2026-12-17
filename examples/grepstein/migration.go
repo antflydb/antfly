@@ -262,7 +262,9 @@ func runMigration(args []string, output io.Writer) error {
 				return fmt.Errorf("expected a complete source index with %d records, observed %d (ready=%t). Use a sealed source-only table for migration", receipt.Records, inventory.Status.Count, ready)
 			}
 
-			q, e = qualifyPipeline(ctx, client, base, *state, 4, p, false)
+			// Reject a pending or misbound target before scanning every source.
+			// Recheck after the scan in case publication changed during qualification.
+			q, e = qualifyPipeline(ctx, client, base, *state, 4, p, *action == "promote")
 			if e != nil {
 				return e
 			}
@@ -375,6 +377,26 @@ func pipelineForTable(endpoint string, table *string, suffix string) (corpusPipe
 		}
 	}
 	return selectPipeline(suffix)
+}
+
+// A supplied suffix selects a PDF collection, including an explicit v1.
+func publicationPipeline(endpoint string, table *string, suffix, state string) (corpusPipeline, error) {
+	pipeline, err := pipelineForTable(endpoint, table, suffix)
+	if err != nil || suffix == "" {
+		return pipeline, err
+	}
+	var cfg corpusConfig
+	if err := readCorpusJSON(filepath.Join(state, "sources.json"), &cfg); err != nil {
+		return corpusPipeline{}, err
+	}
+	profile, err := processingProfile(cfg.Profile)
+	if err != nil {
+		return corpusPipeline{}, err
+	}
+	if profile.Evidence != pdfPageEvidence {
+		return corpusPipeline{}, fmt.Errorf("--pipeline requires a PDF publication")
+	}
+	return pipeline, nil
 }
 
 // Existing tables may have a different generation of the built-in document
