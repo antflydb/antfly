@@ -107,6 +107,60 @@ uses the same queries against the final fixture oracle after clean reopen.
 Use these as fast diagnostics. The sustained driver measures concurrent
 latency, process restart, device traffic and the complete query set.
 
+### Isolate cold exact-vector I/O across consolidation
+
+Use the Linux checkpoint lifecycle command with the distance and batch
+loaders. Set `ANTFLY_BENCH_COLD_PAYLOAD=1` and a cgroup device. For a
+short reproduction use one window, 6,144 synthetic rows, a 4,096-row
+prefix, and `ANTFLY_BENCH_SYNTHETIC_DIMS=768`. Keep the two window
+pairing and calibration modes off. A worker can finish in fewer than 20
+requests here, so unset `ANTFLY_BENCH_REQUIRE_POOLED_P95` for diagnostics.
+Run this first with `ANTFLY_BENCH_PAYLOAD_ADVICE=0`, then with it set
+to `1`. Use the same binary and separate fresh volumes. To inspect either
+receipt run `python3 scripts/bench/hbc_lifecycle.py --payload-only run.log`.
+
+This mode keeps insertion input in memory. Each arm has its own synced
+read-only mapping of the exact float32 matrix in input order. ID,
+metadata and visible-prefix checks precede access. The mapped file uses
+random-access advice. The opt-in diagnostic reuses the native payload
+window and adjacent-range planner. Native storage already enables these
+hints. The comparison measures their effect on a packed synthetic file,
+not a new default. The native database also has physical reference
+resolution, checksums, WAL entries and possible shard boundaries.
+
+The fixture evicts only the synthetic payload at the start of each
+ingestion window and verifies nonresidency with mincore. After publication
+and again after the drain, it evicts that file and repeats eight serial
+searches cold and warm. Each search checks all ordered IDs against the
+prefix oracle. Each cold wave must observe major faults and device reads.
+The counters include concurrent device work. Report warm reads too.
+Keep these extra probes separate from ordinary phase totals. They alter
+how long a worker has to make progress and can change the idle schedule.
+A payload diagnostic cannot qualify a lifecycle configuration.
+
+One Linux ARM64 ReleaseFast run per setting at 300 read IOPS gave
+the following ranges across both layouts before and after consolidation.
+The 1,536-dimensional run used 3,072 rows with a 2,048-row prefix.
+It reversed arm order between settings. Both dimensions used 18 MiB
+of vector storage. All immediate warm repeats had zero device reads.
+
+| Dimensions | Planner | Guest reads | Guest bytes | Eight serial queries, s |
+|---|---|---:|---:|---:|
+| 768 | Off | 4,257 | 17,436,672 | 14.04–14.13 |
+| 768 | On | 2,783–2,786 | 17,436,672 | 9.15–9.23 |
+| 1,536 | Off | 4,073 | 16,683,008 | 13.45–13.54 |
+| 1,536 | On | 2,322–2,323 | 16,683,008 | 7.62–7.76 |
+
+The 1,536-dimensional comparison used the same executable, SHA-256
+`2cb1a92230e1f36c6d0b2a36a9b8834b6503cae178fc7e7b6d7b2e5c91a42b6d`.
+The 768-dimensional comparison used that executable for advice and
+the preceding fixture without the planner for the control. Ordered IDs
+matched within each run, including recovery. Both settings recovered
+472/800 exhaustive neighbors at 768 dimensions and 449/800 at 1,536.
+These profiles intentionally replay a newly evicted matrix. They do
+not measure the scheduled OfficeQA wave or establish that a particular
+operation evicted live data.
+
 ### Isolate cold checkpoint reads
 
 Build just the checkpoint test with `zig build install-checkpoint-layout-bench`
@@ -2232,6 +2286,15 @@ bound the time when consolidation was observed. Passing after restart
 cannot erase missing coverage or a regression before restart.
 
 ### Restart observations
+
+The driver sets `ANTFLY_DB_OPEN_PROFILE=1` identically in each container.
+After the measured shutdown, `restart_observations.database_opens`
+retains numeric stage timings from the last invocation. `logged_s` uses
+Docker timestamps relative to that invocation's start. It records when
+the DB-open message was logged. It cannot establish when a document was
+readable. Independent opens can overlap. An empty list means no complete
+profile was observed. The driver checksum changes with this instrumentation.
+
 
 `document_s` still starts before container startup. The separate
 `restart_observations.client_ready_s` includes container launch, port

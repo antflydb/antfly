@@ -64,6 +64,41 @@ def receipt(arms=("defaults", "rows")):
 
 
 class Lifecycle(unittest.TestCase):
+    def test_cold_payload_diagnostics(self):
+        log = (
+            "checkpoint_lifecycle rows_first=false calibration=false disk_payload=true\n"
+            + receipt()
+        )
+        for arm in ("defaults", "rows"):
+            for phase in ("published", "drained"):
+                for cold in ("true", "false"):
+                    log += f"\ncheckpoint_payload arm={arm} phase={phase} window=1 cold={cold} pages=1024 probes=8 ns=120 max_ns=40 load_ns=50 reads=12 bytes=65536 major=8"
+        self.assertEqual(len(summarize(log)["payload"]["rows"]), 4)
+        short = (
+            "checkpoint_fixture dims=64\ncheckpoint_loader mode=distance\n"
+            + log.replace("phase=building_all probes=20", "phase=building_all probes=7")
+        )
+        with self.assertRaisesRegex(ValueError, "insufficient worker overlap"):
+            summarize(short)
+        diagnostic = summarize(short, payload_only=True)
+        self.assertTrue(diagnostic["ordered"] and diagnostic["diagnostic_only"])
+        self.assertNotIn("steady_ok", diagnostic)
+        with self.assertRaisesRegex(ValueError, "payload recovery mismatch"):
+            summarize(
+                short.replace("ordered=true inserted=", "ordered=false inserted=", 1),
+                payload_only=True,
+            )
+        for before, after, msg in (
+            ("disk_payload=true", "disk_payload=false", "undeclared"),
+            ("major=8", "major=0", "verified cold"),
+            ("reads=12", "reads=0", "verified cold"),
+            ("pages=1024", "pages=1023", "unmatched payload"),
+            ("cold=true", "cold=false", "wrong payload"),
+            ("checkpoint_payload arm=", "removed arm=", "incomplete payload"),
+        ):
+            with self.assertRaisesRegex(ValueError, msg):
+                summarize(log.replace(before, after, 1))
+
     def test_worker_cycle_intersection(self):
         log = receipt()
         self.assertIsNone(summarize(log)["worker_cycle"])

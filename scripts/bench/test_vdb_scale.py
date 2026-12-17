@@ -22,6 +22,31 @@ from vdb_scale import checkpoint_summary, dense_ready, progress_summary, row
 
 
 class ScaleTests(unittest.TestCase):
+    def test_restart_open_profiles_keep_only_current_stage_times(self):
+        from vdb_scale import restart_profiles
+
+        lines = [
+            "2026-12-01T01:59:59.000000001Z db_open_profile total_ns=1",
+            "2026-12-01T02:00:00.200000000Z something else total_ns=8",
+            "2026-12-01T02:00:00.210000000Z db_open_profile path=/example primary_store_ns=9",
+            "2026-12-01T02:00:01.500000000Z db_open_profile path=/example primary_store_ns=10 internal=42 total_ns=120",
+            "2026-12-01T02:00:02.500000000Z db_open_profile load_indexes_ns=11 total_ns=140",
+        ]
+        self.assertEqual(
+            restart_profiles(lines, "2026-12-01T02:00:00Z"),
+            [
+                {
+                    "logged_s": 1.5,
+                    "stages_ns": {"primary_store_ns": 10, "total_ns": 120},
+                },
+                {
+                    "logged_s": 2.5,
+                    "stages_ns": {"load_indexes_ns": 11, "total_ns": 140},
+                },
+            ],
+        )
+        self.assertEqual(restart_profiles([], "2026-12-01T02:00:00Z"), [])
+
     def test_limit_requires_kernel_confirmation_on_backing_disk(self):
         from unittest.mock import patch
 

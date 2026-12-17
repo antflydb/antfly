@@ -24,11 +24,71 @@ const k = 100;
 const Top = [k]u64;
 const Mode = enum { incremental, replay, bulk, segmented };
 
-// Model the external payload boundary without a second database or filesystem
-// cache. Each segment may resolve only the prefix supplied to it so far.
+/// Inject external payload faults independently of posting and metadata
+/// residency. The insertion input remains in memory. Only source lookups
+/// after the usual ID, metadata and visibility checks use this private file.
+const PayloadFile = struct {
+    file: std.Io.File,
+    mapping: []align(std.heap.page_size_min) u8,
+
+    fn init(directory: std.Io.Dir, train: []const f32) !PayloadFile {
+        if (comptime @import("builtin").os.tag != .linux) return error.RequiresLinux;
+        const file = try directory.createFile(io, "exact-payloads", .{ .read = true, .exclusive = true });
+        errdefer file.close(io);
+        const bytes = std.mem.sliceAsBytes(train);
+        try file.writeStreamingAll(io, bytes);
+        try file.sync(io);
+        const mapping = try std.posix.mmap(null, bytes.len, .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
+        errdefer std.posix.munmap(mapping);
+        try std.posix.madvise(mapping.ptr, mapping.len, std.posix.MADV.RANDOM);
+        return .{ .file = file, .mapping = mapping };
+    }
+
+    fn deinit(self: *@This()) void {
+        if (comptime @import("builtin").os.tag != .linux) unreachable;
+        std.posix.munmap(self.mapping);
+        self.file.close(io);
+    }
+
+    fn evict(self: *@This(), alloc: std.mem.Allocator) !usize {
+        return @import("benchmark_device_io.zig").evictMappedFile(alloc, self.file, self.mapping);
+    }
+
+    fn measure(self: *@This(), alloc: std.mem.Allocator, probe: *ServingProbe, idx: *hbc.HBCIndex, arm: []const u8, window: usize, phase: []const u8) !void {
+        const pages = try self.evict(alloc);
+        const saved = probe.cursor;
+        defer probe.cursor = saved;
+        for ([_]bool{ true, false }) |cold| {
+            probe.cursor = 0;
+            const initial = (try IoStart.Device.sample()) orelse return error.MissingBenchmarkDevice;
+            const start = now();
+            var faults: u64 = 0;
+            var load_ns: u64 = 0;
+            var worst: u64 = 0;
+            for (0..probe.expected.len) |_| {
+                const sample = try probe.run(idx);
+                const work = sample.work orelse return error.NoThreadCounters;
+                faults += work.major;
+                load_ns += sample.vector_load;
+                worst = @max(worst, sample.end - sample.start);
+            }
+            const duration = now() - start;
+            const last = (try IoStart.Device.sample()) orelse return error.MissingBenchmarkDevice;
+            const device = try last.difference(initial);
+            std.debug.print("checkpoint_payload arm={s} window={} phase={s} cold={} pages={} probes={} ns={} max_ns={} load_ns={} major={} reads={} bytes={}\n", .{
+                arm, window, phase, cold, pages, probe.expected.len, duration, worst, load_ns, faults, device.reads, device.bytes,
+            });
+            if (cold and (device.reads == 0 or device.bytes == 0 or faults == 0)) return error.NoColdPayloadReads;
+        }
+    }
+};
+
+// Each segment may resolve only the prefix supplied to it so far.
 const Source = struct {
     items: []const hbc.BatchInsertItem,
     first_id: u64,
+    mapped: ?[]const f32 = null,
+    payload_advice: bool = false,
     visible: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
     lookups: std.atomic.Value(u64) = .init(0),
 
@@ -42,6 +102,34 @@ const Source = struct {
     fn batch(ctx: *anyopaque, ids: []const u64, metadata: []const ?[]const u8, views: [][]const f32, scratch: []f32, dims: usize) !void {
         const self: *Source = @ptrCast(@alignCast(ctx));
         if (dims == 0 or ids.len > scratch.len / dims or views.len != ids.len or metadata.len != ids.len) return error.InvalidBatch;
+        if (self.payload_advice) {
+            const store = @import("vector_block_store.zig");
+            const mapped = self.mapped orelse return error.MissingPayload;
+            for (ids, metadata, views) |id, bytes, *view| {
+                view.* = try self.resolve(id, bytes orelse return error.MissingVectorReference);
+                if (view.len != dims) return error.InvalidVectorDimensions;
+            }
+            var window: store.MappedPayloadWindow = .{};
+            var start: usize = 0;
+            while (start < ids.len) {
+                const plan = window.plan(ids.len - start, now());
+                const end = start + plan.count;
+                if (plan.advise) {
+                    var advice: store.ExactPayloadAdvice = .init();
+                    for (views[start..end]) |v| {
+                        advice.add(std.mem.sliceAsBytes(mapped), @intFromPtr(v.ptr) - @intFromPtr(mapped.ptr), dims * @sizeOf(f32));
+                    }
+                    advice.flush();
+                }
+                for (views[start..end], start..) |*v, i| {
+                    const target = scratch[i * dims ..][0..dims];
+                    @memcpy(target, v.*);
+                    v.* = target;
+                }
+                start = end;
+            }
+            return;
+        }
         for (ids, metadata, views, 0..) |id, bytes, *view, i| {
             const vector = try self.resolve(id, bytes orelse return error.MissingVectorReference);
             if (vector.len != dims) return error.InvalidVectorDimensions;
@@ -65,7 +153,10 @@ const Source = struct {
         if (id < self.first_id or id - self.first_id >= @min(self.items.len, self.visible.load(.acquire))) return error.OutOfSegmentReference;
         if (!std.mem.eql(u8, metadata, std.mem.asBytes(&id))) return error.MismatchedVectorReference;
         _ = self.lookups.fetchAdd(1, .monotonic);
-        return self.items[@intCast(id - self.first_id)].vector;
+        const offset: usize = @intCast(id - self.first_id);
+        const input = self.items[offset].vector;
+        if (self.mapped) |values| return values[offset * input.len ..][0..input.len];
+        return input;
     }
 };
 
@@ -102,7 +193,8 @@ const Data = struct {
         const rows = if (platform.env.getenv("ANTFLY_BENCH_SYNTHETIC_ROWS")) |value| try std.fmt.parseInt(usize, value, 10) else 1024;
         const offset = if (platform.env.getenv("ANTFLY_BENCH_SYNTHETIC_QUERY_OFFSET")) |value| try std.fmt.parseInt(usize, value, 10) else rows;
         if (offset < rows or offset > 5_000_000) return error.BadShape;
-        var data = try init(alloc, rows, 64, 16);
+        const dims = if (platform.env.getenv("ANTFLY_BENCH_SYNTHETIC_DIMS")) |value| try std.fmt.parseInt(usize, value, 10) else 64;
+        var data = try init(alloc, rows, dims, 16);
         errdefer data.deinit(alloc);
         data.synthetic_query_offset = offset;
         // A short reproducer must use the same queries as the longer run.
@@ -643,6 +735,7 @@ pub fn checkLifecycleGate() !void {
 const CheckpointArm = struct {
     dir: ?Directory = null,
     source: Source = undefined,
+    payload: ?PayloadFile = null,
     resources: @import("resource_manager.zig").ResourceManager = undefined,
     index: hbc.HBCIndex = undefined,
     opened: bool = false,
@@ -667,6 +760,7 @@ const CheckpointArm = struct {
             if (self.opened) self.index.close();
             self.opened = false;
             self.resources.deinit(alloc);
+            if (self.payload) |*payload| payload.deinit();
             dir.cleanup();
             self.dir = null;
         }
@@ -745,8 +839,12 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const distance = platform.env.getenvBool("ANTFLY_BENCH_DISTANCE_RERANK");
     const batch = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_BATCH_RERANK");
     if (distance and !batch) return error.DistanceRequiresLifecycleBatch;
+    const disk_payload = platform.env.getenvBool("ANTFLY_BENCH_COLD_PAYLOAD");
+    const payload_advice = platform.env.getenvBool("ANTFLY_BENCH_PAYLOAD_ADVICE");
+    if (payload_advice and !disk_payload) return error.MissingPayload;
+    if (disk_payload and (!distance or paired_windows or calibration)) return error.ColdPayloadRequiresDistanceLifecycle;
     if (lifecycle) std.debug.print("checkpoint_loader mode={s}\n", .{if (distance) "distance" else if (batch) "batch" else "scalar"});
-    if (lifecycle) std.debug.print("checkpoint_lifecycle batch_rerank={} native_base={} calibration={} rows_first={} paired_windows={} fused={} count_bounds={} skip_overflow={} compact_sort={}\n", .{ batch, native_base, calibration, reverse, paired_windows, fused, count_bounds, skip_overflow, compact_sort });
+    if (lifecycle) std.debug.print("checkpoint_lifecycle batch_rerank={} native_base={} calibration={} rows_first={} paired_windows={} fused={} count_bounds={} skip_overflow={} compact_sort={} disk_payload={} payload_advice={}\n", .{ batch, native_base, calibration, reverse, paired_windows, fused, count_bounds, skip_overflow, compact_sort, disk_payload, payload_advice });
     const measure_idle = lifecycle or platform.env.getenvBool("ANTFLY_BENCH_DRAIN_ROWS");
     const samples = try alloc.alloc(ServingProbe.Sample, if (lifecycle) ServingProbe.limit else 0);
     defer alloc.free(samples);
@@ -811,6 +909,11 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             resources.dense_pack_row_wal = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_PACK_ROW_WAL");
             resources.dense_ingest_row_repack = row_arm and platform.env.getenvBool("ANTFLY_EXPERIMENT_INGEST_ROW_REPACK");
             slot.source = .{ .items = items, .first_id = 1, .visible = .init(0) };
+            if (disk_payload) {
+                source.payload_advice = payload_advice;
+                slot.payload = try PayloadFile.init(slot.dir.?.tmp.dir, data.train);
+                source.mapped = std.mem.bytesAsSlice(f32, slot.payload.?.mapping);
+            }
             const begin = if (paired_windows) arm * samples.len else 0;
             counters.pooled = .{ .extended = worker_times[begin..][0..samples.len] };
         }
@@ -851,6 +954,9 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                     }
                     const concurrent = lifecycle and round > 0;
                     if (concurrent) {
+                        if (round == window * 4 + 1) {
+                            if (slot.payload) |*payload| _ = try payload.evict(alloc);
+                        }
                         idx.manual_checkpoint_test = false;
                         idx.lifecycle_test.periods = &periods;
                     }
@@ -930,6 +1036,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                         try probe.wave(idx, label, "published_warm", 4, if (lifecycle) samples else null);
                         if (lifecycle) try Driver.collect(idx, samples[0 .. count * 4], pooled);
                         try reportIo(label, "published", before_probes);
+                        if (slot.payload) |*payload| try payload.measure(alloc, &probe, idx, label, window + 1, "published");
                         continue;
                     }
                     for (0..count) |q| {
@@ -946,6 +1053,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                     try probe.wave(idx, label, "drained_first", 1, null);
                     try probe.wave(idx, label, "drained_warm", 8, if (lifecycle) samples else null);
                     try reportIo(label, "steady", before_search);
+                    if (slot.payload) |*payload| try payload.measure(alloc, &probe, idx, label, window + 1, "drained");
                     if (lifecycle) {
                         steady[arm] = probe.last_p95_ns orelse return error.InsufficientSteadySamples;
                         window_p95[arm][window] = steady[arm];
