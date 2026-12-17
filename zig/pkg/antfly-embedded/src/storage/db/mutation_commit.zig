@@ -1078,6 +1078,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 )) {
                     .apply => {},
                     .already_applied => {
+                        if (opts.timeline_assignment) |at| {
+                            var applied_root = try S.ownerField(self, "core").*.store.beginProbeTxn();
+                            defer applied_root.abort();
+                            _ = try @import("../statement_range.zig").Progress.load(&applied_root, at.entry.owner);
+                        }
                         unlockProfiledApply(self, profile, &apply_mutex_held, apply_lock_acquired_ns);
                         return;
                     },

@@ -116,6 +116,20 @@ pub const Owner = struct {
         range_digest: [32]u8,
         publication: ?[16]u8 = null,
         sequence_domain: ?[16]u8 = null,
+        visibility_window: ?@import("antfly_local_sources").storage_statement_read_fence.timeline.Window = null,
+
+        // Old coordinators use strict JSON decoding. Even a null field
+        // would invalidate an otherwise usable legacy reader.
+        pub fn jsonStringify(self: @This(), writer: anytype) !void {
+            try writer.beginObject();
+            inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+                if (!std.mem.eql(u8, field, "visibility_window") or self.visibility_window != null) {
+                    try writer.objectField(field);
+                    try writer.write(@field(self, field));
+                }
+            }
+            try writer.endObject();
+        }
     };
 
     /// Parse before freezing any owner. Neither the HTTP body nor the
@@ -159,7 +173,7 @@ pub const Owner = struct {
         try short.validate(time.monotonicNs());
         try lease.validate(time.monotonicNs());
         value.read = read;
-        return .{ .reserved = read.reserved, .schema_version = read.schema_version, .read_revision = read.read_revision, .target_revision = read.target_revision, .identity_generation = read.identity_generation, .target_identity_generation = read.target_identity_generation, .projection_ready = read.projection_ready, .publication = read.publication, .sequence_domain = read.sequence_domain, .range_digest = read.range_digest };
+        return .{ .reserved = read.reserved, .schema_version = read.schema_version, .read_revision = read.read_revision, .target_revision = read.target_revision, .identity_generation = read.identity_generation, .target_identity_generation = read.target_identity_generation, .projection_ready = read.projection_ready, .publication = read.publication, .sequence_domain = read.sequence_domain, .visibility_window = read.visibility_window, .range_digest = read.range_digest };
     }
 
     pub fn alignRanked(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token) !?RankedRevision {
@@ -173,7 +187,7 @@ pub const Owner = struct {
         try read.validate();
         try lease.validate(time.monotonicNs());
         if (!aligned) return null;
-        return .{ .schema_version = read.schema_version, .read_revision = read.read_revision, .target_revision = read.target_revision, .identity_generation = read.identity_generation, .target_identity_generation = read.target_identity_generation, .projection_ready = read.projection_ready, .publication = read.publication, .sequence_domain = read.sequence_domain, .range_digest = read.range_digest };
+        return .{ .schema_version = read.schema_version, .read_revision = read.read_revision, .target_revision = read.target_revision, .identity_generation = read.identity_generation, .target_identity_generation = read.target_identity_generation, .projection_ready = read.projection_ready, .publication = read.publication, .sequence_domain = read.sequence_domain, .visibility_window = read.visibility_window, .range_digest = read.range_digest };
     }
 
     pub const Placement = @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.Placement;

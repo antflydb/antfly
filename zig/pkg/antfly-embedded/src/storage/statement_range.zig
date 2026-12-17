@@ -231,6 +231,39 @@ pub const MetadataReceipt = struct {
     }
 };
 
+/// Recover proposal bounds from the same applied root as its receipt.
+/// No coordinator state is needed, even after an election. This is a
+/// proposal only. Apply revalidates the predecessor and assignment.
+pub const Progress = struct {
+    owner: Owner,
+    position: @import("db/types.zig").OrderedApplyReceipt,
+    last: Time,
+    closed: Time,
+
+    pub fn load(txn: anytype, owner: Owner) !Progress {
+        try owner.validate();
+        const s = try State.decode((try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline, owner);
+        const receipt = (try @import("db/apply_receipts.zig").readOrderedApplyReceiptTxn(txn)) orelse return error.InvalidTimelinePosition;
+        if (receipt.index != s.entry.index or receipt.term != s.entry.term) return error.InvalidTimelinePosition;
+        return .{ .owner = owner, .position = receipt, .last = s.last, .closed = s.closed };
+    }
+
+    pub fn propose(self: Progress, physical: u64, dependency: Time) !Assignment {
+        const instant = try timeline.earliest(physical, dependency, self.last, self.closed);
+        if (!valid(instant)) return error.ClockExhausted;
+        return .{ .physical = physical, .dependency = dependency, .proposed = instant };
+    }
+
+    /// Heartbeats can close through outstanding reservations. Readers
+    /// remain capped by their unresolved votes until resolution. Repeated
+    /// or backward clock samples require no new log entry.
+    pub fn idleClose(self: Progress, physical: u64) ?Time {
+        const tick = Time.tick(physical);
+        const through = if (@backingInt(self.last) > @backingInt(tick)) self.last else tick;
+        return if (@backingInt(through) > @backingInt(self.closed)) through else null;
+    }
+};
+
 pub fn verifyHead(txn: anytype, owner: Owner, marker: @import("db/types.zig").OrderedApplyReceipt) !void {
     try owner.validate();
     const state = try State.decode((try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline, owner);
@@ -356,6 +389,17 @@ pub fn component(txn: anytype, owner: Owner, applied: @import("db/types.zig").Or
 // That exact root is valid from the assignment through the durable close.
 // This conservative suffix can be empty while votes remain outstanding.
 // Storage with historical versions may supply additional proven spans.
+pub fn pinnedWindow(txn: anytype, incarnation: Id) !?timeline.Window {
+    const bytes = (try raw(txn, &state_key)) orelse return null;
+    if (bytes.len != State.size) return error.InvalidTimelineRecord;
+    const owner = Owner{ .lineage = bytes[4..20].*, .incarnation = incarnation };
+    var spans: [1]timeline.Interval = undefined;
+    const evidence = try primary(txn, owner, &spans);
+    // Distinguish a migrated owner with no closed suffix from a legacy owner.
+    if (evidence.history.len == 0) spans[0] = .{ .since = timeline.Time.tick(0), .upper = timeline.Time.tick(0) };
+    return timeline.Window.init(owner.lineage, owner.incarnation, spans[0], evidence.close_position, evidence.applied_position);
+}
+
 pub fn primary(txn: anytype, owner: Owner, span: *[1]timeline.Interval) !timeline.Component {
     const applied = (try @import("db/apply_receipts.zig").readOrderedApplyReceiptTxn(txn)) orelse return error.CloseNotApplied;
     return inspect(txn, owner, applied, &.{}, span);

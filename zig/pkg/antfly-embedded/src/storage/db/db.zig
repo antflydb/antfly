@@ -8692,13 +8692,8 @@ pub const DB = struct {
         try self.batchReplicatedApplyWithMarker(req, null);
     }
 
-    /// Applies one exact data-Raft log entry and persists its identity in the
-    /// same primary-store batch. Replaying the entry after a crash becomes an
-    /// allocation-light no-op before transforms or derived work execute.
-    /// Execute a committed ordered mutation. The receipt and primary effects
-    /// share a store transaction; server replay policy is supplied by the caller.
-    // The internal owner passes only row mutations. Separate controls,
-    // transaction decisions and topology commands have their own admission.
+    /// Apply a row-only log entry on a migrated range. Resolve transaction
+    /// decisions and topology changes through their dedicated commands.
     pub fn applyTimelineRows(self: *DB, writes: []const types.BatchWrite, deletes: []const []const u8, at: apply_receipts.visibility.AssignmentAt, bypass_write_gate: bool) anyerror!void {
         if (writes.len == 0 and deletes.len == 0) return error.InvalidBatchRequest;
         try self.batchInternal(.{ .writes = writes, .deletes = deletes }, null, .{
@@ -8710,6 +8705,8 @@ pub const DB = struct {
         });
     }
 
+    /// Apply a committed Raft entry and its receipt in one primary batch.
+    /// Crash replay skips transforms and derived work.
     pub fn applyOrderedCommittedMutation(self: *DB, request: types.BatchRequest, identity: OrderedApplyReceipt, bypass_write_gate: bool) anyerror!void {
         if (comptime storage_engine.enabled) return storage_engine.call("applyOrderedCommittedMutation", .{ self, request, identity, bypass_write_gate });
         if (request.graph_endpoint_cleanup and !request.graph_endpoint_cleanup_planned) return error.InvalidBatchRequest;
@@ -51509,6 +51506,11 @@ pub const DB = struct {
             var digest: [32]u8 = undefined;
             hash.final(&digest);
             return digest[0..16].*;
+        }
+
+        pub fn visibilityWindow(statement: *@This()) !?@import("../statement_timeline.zig").Window {
+            const domain = statement.sequenceDomain() orelse return null;
+            return apply_receipts.visibility.pinnedWindow(&statement.reader.txn, domain);
         }
 
         pub fn publicationId(statement: *const @This()) ?[16]u8 {
@@ -167678,27 +167680,46 @@ test "storage.db snapshot admission orders row changes with closes without movin
     const rows = [_]types.BatchWrite{.{ .key = "visible", .value = "1" }};
     try Harness.advance(&db, 1, .{ .baseline = tl.Time.tick(1) });
     try db.applyTimelineRows(&rows, &.{}, Harness.assignment(2, 2), false);
-    try Harness.advance(&db, 3, .{ .close = tl.Time.tick(3) });
+    {
+        var root = try db.core.store.beginReadTxn();
+        defer root.abort();
+        const progress = try vis.Progress.load(&root, owner);
+        try std.testing.expectEqual(tl.Time.tick(2), progress.idleClose(0).?);
+        try Harness.advance(&db, 3, .{ .close = progress.idleClose(3).? });
+    }
     const k = try internal_keys.documentKeyAlloc(a, "visible");
     defer a.free(k);
     var old = try db.core.store.beginReadTxn();
     defer old.abort();
     var old_span: [1]tl.Interval = undefined;
     const view = try vis.primary(&old, owner, &old_span);
+    const fresh = try vis.Progress.load(&old, owner);
+    try std.testing.expect(fresh.idleClose(3) == null);
+    try std.testing.expectEqual(try tl.Time.tick(3).next(), (try fresh.propose(0, tl.Time.tick(0))).proposed);
+    try std.testing.expectEqual(try tl.Time.tick(7).next(), (try fresh.propose(1, tl.Time.tick(7))).proposed);
+    const window = (try vis.pinnedWindow(&old, owner.incarnation)).?;
+    try std.testing.expectEqual(view.history[0], (try window.interval(owner.incarnation)).?);
     try std.testing.expectEqual(tl.Time.tick(2), view.history[0].since);
     try std.testing.expectEqualStrings("1", try old.get(k));
     try std.testing.expectError(error.StaleTimelineAssignment, db.applyTimelineRows(&.{}, &.{"visible"}, Harness.assignment(4, 3), false));
     try std.testing.expect(!try db.orderedMutationAlreadyApplied(.{ .term = 3, .index = 4 }));
-    try db.applyTimelineRows(&.{.{ .key = "visible", .value = "2" }}, &.{}, Harness.assignment(4, 4), false);
+    var update = Harness.assignment(4, 4);
+    update.assignment = try fresh.propose(4, tl.Time.tick(1));
+    try db.applyTimelineRows(&.{.{ .key = "visible", .value = "2" }}, &.{}, update, false);
     {
         var pending = try db.core.store.beginReadTxn();
         defer pending.abort();
         var span: [1]tl.Interval = undefined;
         try std.testing.expectEqual(0, (try vis.primary(&pending, owner, &span)).history.len);
+        const unclosed = (try vis.pinnedWindow(&pending, owner.incarnation)).?;
+        try std.testing.expect(try unclosed.interval(owner.incarnation) == null);
         try std.testing.expectEqualStrings("2", try pending.get(k));
     }
     try db.applyTimelineRows(&.{}, &.{"visible"}, Harness.assignment(5, 5), false);
     try db.recordOrderedApplyReceipt(.{ .term = 3, .index = 6 });
+    try db.applyTimelineRows(&rows, &.{}, update, false);
+    update.entry.owner.incarnation = @splat(7);
+    try std.testing.expectError(error.IncompatibleTimeline, db.applyTimelineRows(&rows, &.{}, update, false));
     try Harness.advance(&db, 7, .{ .close = tl.Time.tick(9) });
     try std.testing.expectEqualStrings("1", try old.get(k));
     var current = try db.core.store.beginReadTxn();

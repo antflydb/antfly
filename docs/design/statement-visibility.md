@@ -174,6 +174,40 @@ or disjoint intervals. Never use this primary estimate as evidence of
 index coverage. A successful selection requires holding all corresponding
 native readers through execution.
 
+### Admission from a pinned range
+
+A single-range ordered row batch carries the same assignment bounds as a
+prepare. The owner writes the head and ordered receipt in the row batch.
+A replacement proposer reads the assignment and closed-through floor
+from one primary root and verifies its term and index against the local
+receipt. Derive the next assignment from that state, the caller's causal
+dependency and the physical sample. A repeated idle heartbeat needs no
+log entry when neither the last assignment nor the clock exceeds the
+closed-through floor. Only applying a replicated close advances the
+floor. An idle close can advance visibility without moving an existing reader.
+A close after pinning cannot widen that reader's proof retrospectively.
+
+For readers already bound to the exact primary revision by native
+statement admission, carry the owner's closed suffix in the internal
+ranked-read reply. The prepare response advertises support and the pin
+request echoes the capability. Otherwise omit the field entirely for
+strict legacy decoders. Encode endpoints as fixed-width, big-endian logical
+instants. Bind the reply to the range incarnation, routing and table
+lineage. An absent field denotes legacy capability. An empty suffix
+denotes a migrated owner without admissible history. Neither permits
+interpolating history across a gap. A future reader that does its own
+delta evaluation must first prove complete coverage at that revision.
+
+After releasing acquisition fences, intersect the pinned intervals.
+A nonempty intersection supplies the latest common instant. Preserve
+each owner's independent revision and target for freshness. When a
+requested minimum excludes a reader, or the intersection is empty,
+the cohort must align to the original fenced targets within budget or
+release all pins. Never certify a versioned cohort from a previous
+observation. Legacy fenced acquisition remains necessary during the
+transition. The logical instant stays internal until the write protocol
+and every participating operator negotiate the same timeline.
+
 ## Migration and failure tests
 
 Version the Raft command, durable decision, replay record and storage

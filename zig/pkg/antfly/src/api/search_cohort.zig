@@ -452,6 +452,8 @@ pub const Options = struct {
     }
 };
 
+const visibility_clock = @import("antfly_local_sources").storage_statement_read_fence.timeline;
+
 pub const Proof = struct {
     table_id: u64,
     group_id: u64,
@@ -467,6 +469,7 @@ pub const Proof = struct {
     range_digest: ?[32]u8 = null,
     publication: ?[16]u8 = null,
     sequence_domain: ?[16]u8 = null,
+    visibility_window: ?visibility_clock.Window = null,
 
     // Only a reader at the primary cut can attest to its ordinal domain
     // without a separate observation. Replay can cross an identity reset.
@@ -487,7 +490,7 @@ pub const Proof = struct {
         // A lagging reader is safe on one shard, but individual older cuts
         // need a shared transaction frontier before they can be combined.
         _ = try self.fencedIdentity();
-        if (self.read_revision < self.target_revision and opts.frontier == null and opts.replay_budget == null) return error.IndexRebuilding;
+        if (self.read_revision < self.target_revision and self.visibility_window == null and opts.frontier == null and opts.replay_budget == null) return error.IndexRebuilding;
     }
 };
 
@@ -530,6 +533,7 @@ pub fn Cohort(comptime Pin: type) type {
         alloc: std.mem.Allocator,
         readers: []Reader(Pin),
         revision_domain: ?[16]u8 = null,
+        read_time: ?visibility_clock.Time = null,
         /// A partial accelerator cannot answer the statement. Wait only
         /// when every range has a candidate and some are still replaying.
         pub fn projectionPending(self: *const @This()) bool {
@@ -745,6 +749,36 @@ fn sequenceDomain(opts: Options, readers: anytype) ?[16]u8 {
     return result;
 }
 
+// The windows belong to readers that have already been pinned and
+// validated. Intersect their coverage after releasing every fence. A gap
+// requires a different set of pins. Never splice a subset into this cut.
+fn commonInstant(alloc: std.mem.Allocator, readers: anytype, opts: Options) !?visibility_clock.Time {
+    if (readers.len == 0 or readers[0].proof.visibility_window == null) return null;
+    const components = try alloc.alloc(visibility_clock.Component, readers.len);
+    defer alloc.free(components);
+    const spans = try alloc.alloc(visibility_clock.Interval, readers.len);
+    defer alloc.free(spans);
+    const cursors = try alloc.alloc(usize, readers.len);
+    defer alloc.free(cursors);
+    for (readers, 0..) |entry, i| {
+        try opts.check();
+        const proof = entry.proof;
+        const window = proof.visibility_window orelse return null;
+        const domain = proof.sequence_domain orelse return error.CatalogGenerationChanged;
+        if (proof.publication == null or proof.range_digest == null or proof.target_revision - proof.read_revision > Frontier.max_lag) return null;
+        spans[i] = (window.interval(domain) catch return error.CatalogGenerationChanged) orelse return null;
+        components[i] = .{
+            .lineage = window.lineage,
+            .closed = @fromBackingInt(@backingInt(spans[i].upper) - 1),
+            .close_position = window.close_position,
+            .applied_position = window.applied_position,
+            .unresolved_min = null,
+            .history = spans[i..][0..1],
+        };
+    }
+    return visibility_clock.select(components, visibility_clock.Time.tick(0), cursors) catch return error.CatalogGenerationChanged;
+}
+
 fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), opts: Options) !Cohort(Pin) {
     if (opts.minimums.len != 0 and opts.minimums.len != participants.len) return error.InvalidQueryRequest;
     const readers = try alloc.alloc(Reader(Pin), participants.len);
@@ -799,6 +833,21 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
         if (proof.read_revision < floor) needs_target = true;
     }
     const below_floor = needs_target;
+    for (readers) |entry| {
+        if (entry.proof.visibility_window == null) continue;
+        // A versioned cut never falls through to remembered observations.
+        // A missing common instant can only use the exact fenced targets.
+        const selected = if (below_floor) null else try commonInstant(alloc, readers, opts);
+        if (selected == null) {
+            for (readers) |other| {
+                if (other.proof.read_revision == other.proof.target_revision) continue;
+                try alignAtFence(Pin, alloc, participants, readers, opts);
+                break;
+            }
+        }
+        try opts.check();
+        return .{ .alloc = alloc, .readers = readers, .revision_domain = domain, .read_time = selected };
+    }
     if (opts.frontier) |frontier| {
         // A complete one-owner partition has no cross-group decision
         // to prove. Its native published reader already binds all rows
@@ -898,6 +947,7 @@ fn consumeReservation(comptime Pin: type, entry: *Reader(Pin), target: u64) !boo
     const identity = entry.value.identity();
     if (entry.value.revision() != target or identity !=
         (try entry.proof.fencedIdentity())) return error.CatalogGenerationChanged;
+    entry.proof.visibility_window = null;
     entry.proof.read_revision = target;
     entry.proof.identity_generation = identity;
     return true;
@@ -927,6 +977,7 @@ const Fixture = struct {
     held: usize = 0,
     pinned: usize = 0,
     validated: usize = 0,
+    windows: ?[2]visibility_clock.Window = null,
     signal: std.atomic.Value(bool) = .init(false),
     alignment: enum { none, recover, overtake, replace, cancel, lost } = .none,
     fault: enum { none, busy, stale, split, lost, cancel, ahead, fail_pin } = .none,
@@ -1001,6 +1052,7 @@ const Fixture = struct {
             var proof: Proof = .{ .table_id = 7, .group_id = owner.id, .topology_epoch = 8, .schema_version = 9, .read_revision = revision, .target_revision = revision, .identity_generation = owner.id };
             proof.publication = @splat(@intCast(owner.id));
             proof.sequence_domain = @splat(@intCast(owner.id));
+            if (state.windows) |pair| proof.visibility_window = pair[state.pinned];
             proof.range_digest = @splat(@intCast(owner.id));
             if (state.pinned == 0) switch (state.changed) {
                 .none => {},
@@ -1064,11 +1116,49 @@ const Fixture = struct {
         defer cohort.deinit();
         try std.testing.expectEqual(0, state.held);
         try std.testing.expectEqual(2, state.validated);
+        if (state.windows != null) try std.testing.expectEqual(@backingInt(visibility_clock.Time.tick(8)) - 1, @backingInt(cohort.read_time.?));
         try std.testing.expectEqual(1230, (try cohort.reader(10)).revision);
         try std.testing.expectEqual(492, (try cohort.reader(4)).revision);
         try std.testing.expectError(error.CatalogGenerationChanged, cohort.reader(999));
     }
 };
+
+test "retained read client search cohort selects a cold logical cut across unrelated owner revisions" {
+    const a = std.testing.allocator;
+    const T = visibility_clock.Time;
+    var frontier = Frontier.init(a);
+    defer frontier.deinit();
+    var state = Fixture{ .fault = .stale, .frontier = &frontier, .windows = .{
+        visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(2), .upper = T.tick(8) }, 5, 6),
+        visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(5), .upper = T.tick(10) }, 40, 41),
+    } };
+    try state.run(a);
+    try std.testing.expectEqual(0, frontier.observations.count());
+    // A replacement coordinator has neither a ring nor a replay budget.
+    state = .{ .fault = .stale, .windows = state.windows };
+    try state.run(a);
+    const original = state.windows;
+    state = .{ .fault = .stale, .windows = original };
+    state.windows.?[0].applied_position = 4;
+    try std.testing.expectError(error.CatalogGenerationChanged, state.run(a));
+    state = .{ .fault = .stale, .windows = original };
+    state.windows.?[0].since = @splat(0);
+    state.windows.?[0].upper = @splat(0);
+    try std.testing.expectError(error.IndexRebuilding, state.run(a));
+    state = .{ .fault = .stale, .frontier = &frontier, .windows = original };
+    state.windows.?[1].incarnation = @splat(3);
+    try std.testing.expectError(error.CatalogGenerationChanged, state.run(a));
+    state = .{ .fault = .stale, .frontier = &frontier, .windows = state.windows };
+    state.windows.?[1].incarnation = @splat(4);
+    state.windows.?[1].lineage = @splat(9);
+    try std.testing.expectError(error.CatalogGenerationChanged, state.run(a));
+    state = .{ .fault = .stale, .frontier = &frontier, .windows = state.windows };
+    state.windows.?[1].lineage = @splat(1);
+    state.windows.?[1].since = state.windows.?[0].upper;
+    try std.testing.expectError(error.IndexRebuilding, state.run(a));
+    try std.testing.expectEqual(0, state.pinned);
+    try std.testing.expectEqual(0, state.held);
+}
 
 test "retained read client search cohort releases every fence before executing on distinct owner sequences" {
     const Case = struct { fault: @FieldType(Fixture, "fault"), expected: ?anyerror };
