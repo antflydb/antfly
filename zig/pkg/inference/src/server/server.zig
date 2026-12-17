@@ -10547,6 +10547,8 @@ pub const Node = struct {
         if (scope.failure) |err| return err;
         var result = scope.result.?;
         errdefer result.deinit(std.heap.smp_allocator);
+        if (result.truncated and readers_api.repetitiveTail(result.text))
+            std.log.warn("OCR truncated with repeating suffix completion_tokens={d}", .{result.completion_tokens});
         if (result.truncated and !allow_incomplete) return readTruncation(result.completion_tokens);
         return result;
     }
@@ -10955,6 +10957,36 @@ pub const Node = struct {
         }
     };
 
+    // The request owns the checkpoint until every worker has unregistered
+    // its page and joined. A failed batch must not cancel other requests
+    // sharing the same decoder epoch.
+    const ReaderBatchControl = struct {
+        owner: InferenceExecutionControl,
+        stopped: std.atomic.Value(bool) = .init(false),
+
+        fn checkpoint(raw: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.stopped.load(.acquire)) return error.Cancelled;
+            if (self.owner.check_fn != null) try self.owner.check();
+        }
+
+        fn pageControl(self: *@This()) InferenceExecutionControl {
+            return self.owner.withCheckpoint(self, checkpoint);
+        }
+    };
+
+    test "LightOnOCR3 active windows stop only siblings of a failed batch" {
+        const owner = InferenceExecutionControl{};
+        var first = ReaderBatchControl{ .owner = owner };
+        var other = ReaderBatchControl{ .owner = owner };
+        const active = first.pageControl();
+        try active.check();
+        first.stopped.store(true, .release);
+        try std.testing.expectError(error.Cancelled, active.check());
+        try other.pageControl().check();
+        try owner.check();
+    }
+
     fn readLightOnContinuousImages(self: *Node, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, model_path: []const u8, images: []const []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, allow_incomplete: bool) ![]GenerativeImageReadResult {
         const a = std.heap.smp_allocator;
         const values = try a.alloc(?GenerativeImageReadResult, images.len);
@@ -10976,39 +11008,42 @@ pub const Node = struct {
             offset: usize,
             stride: usize,
             next_image: *std.atomic.Value(usize),
-            capacity_refused: *std.atomic.Value(bool),
+            batch: *ReaderBatchControl,
             static_assignment: bool,
             fn run(task: *@This()) void {
                 // Short pages immediately claim the next pending page. Results
                 // retain their original indices regardless of completion order.
                 var i = if (task.static_assignment) task.offset else task.next_image.fetchAdd(1, .monotonic);
                 while (i < task.images.len) : (i = if (task.static_assignment) i + task.stride else task.next_image.fetchAdd(1, .monotonic)) {
-                    if (task.capacity_refused.load(.acquire)) return;
+                    if (task.batch.stopped.load(.acquire)) return;
                     var failure = runtime.tier.memory.AdmissionFailure.Capture.init(task.control.admission_failure);
                     var page_control = task.control;
                     page_control.admission_failure = failure.sink();
                     task.values[i] = task.node.readLightOnContinuousPage(task.model, task.model_path, task.images[i], task.prompt, task.max_tokens, page_control, task.allow_incomplete) catch |err| {
+                        if (err == error.Cancelled and task.batch.stopped.load(.acquire)) return;
                         task.failures.report(i, err, &failure);
-                        // This request cannot publish a partial response.
-                        // Let active pages retire and leave the rest unplanned.
-                        if (err == error.ResourceTemporarilyUnavailable or err == error.ResourceLimitExceeded) {
-                            task.capacity_refused.store(true, .release);
-                            return;
-                        }
-                        continue;
+                        // Only a returned page value can carry an item-level
+                        // failure. An error makes this request unpublishable.
+                        task.batch.stopped.store(true, .release);
+                        return;
                     };
                 }
             }
         };
         var next_image = std.atomic.Value(usize).init(0);
-        var capacity_refused = std.atomic.Value(bool).init(false);
+        var batch = ReaderBatchControl{ .owner = control };
         var tasks: [reader_execution_pool.Pool.max_capacity]Task = undefined;
         var threads: [reader_execution_pool.Pool.max_capacity]std.Thread = undefined;
         var spawned: usize = 0;
         const count = lightOnContinuousWorkerCount(images.len, self.lightOnReaderWindow());
-        defer for (threads[0..spawned]) |thread| thread.join();
+        defer {
+            batch.stopped.store(true, .release);
+            for (threads[0..spawned]) |thread| thread.join();
+        }
         for (0..count) |i| {
-            tasks[i] = .{ .node = self, .model = model, .model_path = model_path, .images = images, .prompt = prompt, .max_tokens = max_tokens, .control = control, .allow_incomplete = allow_incomplete, .values = values, .failures = &failures, .offset = i, .stride = count, .next_image = &next_image, .capacity_refused = &capacity_refused, .static_assignment = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT") };
+            try control.check();
+            if (batch.stopped.load(.acquire)) break;
+            tasks[i] = .{ .node = self, .model = model, .model_path = model_path, .images = images, .prompt = prompt, .max_tokens = max_tokens, .control = if (count > 1) batch.pageControl() else control, .allow_incomplete = allow_incomplete, .values = values, .failures = &failures, .offset = i, .stride = count, .next_image = &next_image, .batch = &batch, .static_assignment = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT") };
             // The request thread owns one worker, including the singleton case.
             if (i + 1 == count) {
                 tasks[i].run();
@@ -11019,6 +11054,7 @@ pub const Node = struct {
         }
         for (threads[0..spawned]) |thread| thread.join();
         spawned = 0;
+        try control.check();
         try failures.finish();
         const output = try allocator.alloc(GenerativeImageReadResult, images.len);
         var copied: usize = 0;
@@ -26218,7 +26254,7 @@ pub const Node = struct {
                 max_tokens,
                 &reserved_units,
                 execution_control,
-                false,
+                readers_api.itemCompletionRequested(attachment_envelope != null, ctx.header(readers_api.completion_header)),
             ) catch |err| switch (err) {
                 error.ReadOutputTruncated => return ctx.status(400).json(.{
                     .@"error" = "OUTPUT_TRUNCATED",
