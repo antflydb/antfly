@@ -995,6 +995,79 @@ class CompareTests(unittest.TestCase):
         self.assertIn("write_amplification_guest_write_bytes_per_row", flags)
         self.assertIn("no_saving_guest_reads_per_row_vs_shipping", flags)
 
+    def test_row_reservation_needs_both_lifecycle_and_directory_evidence(self):
+        self.assertEqual(
+            arm_args("row_reserved"),
+            arm_args("row_lifecycle")
+            + ["-e", "ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES=1"],
+        )
+        trials = {
+            arm: fixture(arm) for arm in ("shipping", "row_lifecycle", "row_reserved")
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            for i, (_, stats) in enumerate(trials.values()):
+                path.write_text(
+                    "dense checkpoint worker kind=delta success=true reader_latest_rows=10 reader_prior_rows=0 "
+                    f"reader_blocks_ns={200 - i * 10} reader_latest_ns={100 - i * 10} reader_hint_bytes=0\n"
+                    f"dense posting checkpoint published kind=delta edge_hint_bytes=8192 scan_edge_bytes={2048 * i}\n"
+                )
+                stats.update(
+                    checkpoint_work=checkpoint_work(path),
+                    guest_reads_per_row=4 - i,
+                    reads_per_row_through_validation=4 - i,
+                )
+            report = compare(trials, policy="row_reserved")["arms"]["row_reserved"]
+            self.assertEqual(report["scan_edge_share"], [0.25, 0.5])
+            self.assertIn("checkpoint_policy_not_exercised", report["review"])
+            self.assertIn("missing_pre_repack_search", report["review"])
+            self.assertNotIn("no_scan_edge_priority_gain", report["review"])
+            trials["row_reserved"][1]["checkpoint_work"] = trials["row_lifecycle"][1][
+                "checkpoint_work"
+            ]
+            self.assertIn(
+                "no_scan_edge_priority_gain",
+                compare(trials, policy="row_reserved")["arms"]["row_reserved"][
+                    "review"
+                ],
+            )
+
+    def test_directory_pairing_requires_measured_padding(self):
+        self.assertEqual(
+            arm_args("row_paired"),
+            arm_args("row_reserved") + ["-e", "ANTFLY_EXPERIMENT_PAIR_SCAN_EDGES=1"],
+        )
+        trials = {
+            arm: fixture(arm) for arm in ("shipping", "row_reserved", "row_paired")
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            for padding in (0, 128):
+                for i, (_, stats) in enumerate(trials.values()):
+                    path.write_text(
+                        "dense checkpoint worker kind=delta success=true reader_latest_rows=10 reader_prior_rows=0 "
+                        f"reader_blocks_ns={200 - i * 10} reader_latest_ns={100 - i * 10} reader_hint_bytes=0\n"
+                        f"dense posting checkpoint published kind=delta edge_hint_bytes=8192 scan_edge_bytes=8192 scan_padding_bytes={padding if i == 2 else 0}\n"
+                    )
+                    stats.update(
+                        checkpoint_work=checkpoint_work(path),
+                        guest_reads_per_row=4 - i,
+                        reads_per_row_through_validation=4 - i,
+                    )
+                flags = compare(trials, policy="row_paired")["arms"]["row_paired"][
+                    "review"
+                ]
+                self.assertEqual(
+                    "missing_or_unmatched_directory_padding" in flags, padding == 0
+                )
+                self.assertNotIn("no_scan_edge_priority_gain", flags)
+            trials["row_reserved"][1]["guest_write_bytes_per_row"] = 100
+            trials["row_paired"][1]["guest_write_bytes_per_row"] = 105
+            self.assertIn(
+                "write_amplification_guest_write_bytes_per_row_vs_row_reserved",
+                compare(trials, policy="row_paired")["arms"]["row_paired"]["review"],
+            )
+
     def test_checkpoint_policy_isolation(self):
         from vdb_scale import parse_args
 
@@ -2050,6 +2123,24 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(result["building"]["skips"], 1)
             self.assertEqual(result["building"]["io"]["rios"], 2)
             self.assertEqual(result["building"]["guest_ns"], 20)
+            self.assertNotIn("reader_blocks", result["building"])
+            original = log.read_text()
+            log.write_text(
+                original.replace(
+                    "build_wall_ns=16",
+                    "build_wall_ns=16 reader_blocks_start_ns=110 reader_blocks_ns=10",
+                )
+            )
+            blocks = worker_windows(root, "x", samples)["building"]["reader_blocks"]
+            self.assertEqual(blocks["io"]["rios"], 1)
+            self.assertEqual(blocks["guest_ns"], 10)
+            self.assertEqual(blocks["skips"], 1)
+            self.assertEqual(blocks["errors"], 0)
+            log.write_text(
+                log.read_text().replace("reader_blocks_ns=10", "reader_blocks_ns=12")
+            )
+            self.assertIn("unavailable", worker_windows(root, "x", samples))
+            log.write_text(original)
             self.assertNotIn("pressure", result["building"])
             for i, rec in enumerate(records):
                 rec["system"]["io_pressure_us"] = {"full": 3 * i}

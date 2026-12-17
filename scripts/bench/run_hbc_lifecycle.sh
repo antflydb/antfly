@@ -41,6 +41,38 @@ esac
 mkdir -- "$out"
 shasum -a 256 "$fixture" >"$out/sha256"
 digest=$(cut -d ' ' -f 1 "$out/sha256")
+# Separate device diagnostic. Exclude these synthetic staging measurements
+# from the four search gates and never mix them into lifecycle reports.
+if [[ ${ANTFLY_BENCH_DIRECTORY_STREAM:-0} == 1 ]]; then
+    for mixed in 0 1; do
+        for turn in 0 1 2 3; do
+            pair=0
+            if [[ $turn == 1 || $turn == 2 ]]; then pair=1; fi
+            log="$out/stream-$mixed-$turn.log"
+            # shellcheck disable=SC2016
+            docker run --rm --network=none --cpus=4 --memory=8g --memory-swap=8g \
+                --device-read-iops "$device:300" -v /work -w /work "${input[@]}" \
+                -e "FIXTURE_SHA256=$digest" -e "ANTFLY_BENCH_DENSE_IO_DEVICE=$number" \
+                -e ANTFLY_BENCH_DIRECTORY_STREAM=1 -e "ANTFLY_BENCH_MIXED_STREAM=$mixed" \
+                -e ANTFLY_EXPERIMENT_SCAN_EDGES=1 -e ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES=1 \
+                -e "ANTFLY_EXPERIMENT_PAIR_SCAN_EDGES=$pair" \
+                "${ANTFLY_BENCH_ALPINE_IMAGE:-alpine:3.22}" sh -ec '
+                    if [ "${STREAM_FIXTURE:-0}" = 1 ]; then
+                        cat >/fixture
+                        chmod 500 /fixture
+                    fi
+                    echo "$FIXTURE_SHA256  /fixture" | sha256sum -c - >/dev/null
+                    grep -Eq "^${ANTFLY_BENCH_DENSE_IO_DEVICE} .*riops=300( |$)" /sys/fs/cgroup/io.max
+                    dd if=/dev/zero of=init bs=4096 count=1 conv=fsync
+                    exec /fixture --suite-filter "checkpoint patch window stages a mapped singleton stream"
+                ' <"$source_file" >"$log" 2>&1 || { tail -10 "$log" >&2; exit 1; }
+            grep -q '^1 passed;' "$log"
+            grep '^checkpoint_device .*phase=stage ' "$log"
+            grep '^checkpoint_stream ' "$log"
+        done
+    done
+    exit 0
+fi
 cat >"$out/profile.env" <<'EOF'
 ANTFLY_BENCH_FOREGROUND_QUERY=1
 ANTFLY_BENCH_SEARCH_LIFECYCLE=1
