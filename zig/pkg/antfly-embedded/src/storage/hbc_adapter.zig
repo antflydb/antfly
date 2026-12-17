@@ -2671,6 +2671,7 @@ const ExperimentalPostingReadState = struct {
     alloc: Allocator,
     // Borrowed only while opening an unpublished reader on its builder.
     staging_build: ?*ExperimentalPostingCheckpointBuild = null,
+    inherited_scans: usize = 0,
     stage_visits: u6 = 0,
     consolidated_source_sequence: ?u64 = null,
     covered_source_sequence: u64,
@@ -3105,6 +3106,41 @@ const ExperimentalPostingReadState = struct {
         }
     }
 
+    // The suffix has already been resolved newest-first. Even a newer
+    // mutation without a directory shadows the old acceleration record.
+    // Merge the prefix mutation map last so it cannot shadow its own rows.
+    fn inheritDeltaScans(self: *@This(), previous: *const ExperimentalPostingReadState, dims: usize, metric: u8) !void {
+        self.obsolete_delta_scan_bytes +|= previous.obsolete_delta_scan_bytes;
+        const limit = hotPostingLimit();
+        var blocks = previous.delta_scan_blocks.iterator();
+        while (blocks.next()) |entry| {
+            try self.checkStage();
+            const id = entry.key_ptr.*;
+            const old = entry.value_ptr;
+            if (self.latest_leaf_delta.contains(id) or self.delta_scan_blocks.contains(id)) {
+                self.obsolete_delta_scan_bytes +|= old.directory.encodedBytes().len;
+                continue;
+            }
+            if (old.directory.reader.dims != dims or old.directory.reader.metric != metric)
+                return error.InvalidQuantizedDirectory;
+            var directory = try old.directory.reopenPinned(self.alloc);
+            errdefer directory.deinit();
+            directory.mapped_checksum_reads = self.retained_segments[old.segment_index].isMapped();
+            if (directory.mapped_checksum_reads) {
+                directory.enableHotLeaves(limit);
+                _ = directory.inheritHotLeaves(&old.directory);
+            }
+            try self.delta_scan_blocks.putNoClobber(self.alloc, id, .{ .segment_index = old.segment_index, .directory = directory });
+            self.inherited_scans += 1;
+        }
+        var mutations = previous.latest_leaf_delta.iterator();
+        while (mutations.next()) |entry| {
+            try self.checkStage();
+            const slot = try self.latest_leaf_delta.getOrPut(self.alloc, entry.key_ptr.*);
+            if (!slot.found_existing) slot.value_ptr.* = entry.value_ptr.*;
+        }
+    }
+
     fn loadDeltaScanBlocks(self: *ExperimentalPostingReadState, dims: usize, metric: u8) !void {
         if (self.delta_metadata_membership) |*m| m.deinit(self.alloc);
         self.delta_metadata_membership = null;
@@ -3124,6 +3160,7 @@ const ExperimentalPostingReadState = struct {
         while (old_blocks.next()) |block| block.directory.deinit();
         self.delta_scan_blocks.clearRetainingCapacity();
         self.obsolete_delta_scan_bytes = 0;
+        self.inherited_scans = 0;
         // Only the newest row that survives immutable and WAL mutations can
         // serve reads. Account for superseded bytes from the authenticated
         // outer index without faulting their payloads or allocating readers.
@@ -3131,8 +3168,11 @@ const ExperimentalPostingReadState = struct {
         // in the segment throughout selection and admission.
         var pending: std.ArrayListUnmanaged(PendingDeltaScan) = .empty;
         defer pending.deinit(self.alloc);
+        const inherit = filters == null and self.patch_cache_manager != null and self.patch_cache_manager.?.dense_inherit_delta_scans;
+        const prefix = if (inherit) self.retainedPrefix() else null;
+        const lower = if (prefix) |previous| previous.segments.len else 1;
         var index = self.segments.len;
-        while (index > 1) {
+        while (index > lower) {
             index -= 1;
             const segment = &self.segments[index];
             var keys = segment.reverseKeys();
@@ -3189,6 +3229,7 @@ const ExperimentalPostingReadState = struct {
             try self.admitDeltaScans(pending.items, index, dims, metric);
             pending.clearRetainingCapacity();
         }
+        if (prefix) |previous| try self.inheritDeltaScans(previous, dims, metric);
         var segment_bytes: u64 = 0;
         for (self.retained_segments) |segment| segment_bytes +|= segment.bytes().len;
         self.compact_obsolete_scans = shouldCompactObsoletePostingScans(segment_bytes, self.obsolete_delta_scan_bytes);
@@ -3394,6 +3435,19 @@ const ExperimentalPostingReadState = struct {
         while (ids.next()) |posting_id| {
             try self.checkStage();
             if (try self.deltaScanBlockIfCurrent(posting_id.*)) |directory| {
+                if (if (self.inherited_scans != 0) prefix else null) |previous| {
+                    if (previous.delta_scan_blocks.getPtr(posting_id.*)) |old| {
+                        const bytes = directory.encodedBytes();
+                        const prior = old.directory.encodedBytes();
+                        if (bytes.ptr == prior.ptr and bytes.len == prior.len) {
+                            if (previous.leaf_scan_bytes.get(posting_id.*)) |cached| {
+                                try self.leaf_scan_bytes.put(self.alloc, posting_id.*, cached);
+                                admission.observeLeaf(cached.vector_count, cached.bytes);
+                                continue;
+                            }
+                        }
+                    }
+                }
                 const bytes: vectorindex_quantized_directory.ScanBytes = .{
                     .unfiltered = directory.scanBytes(posting_id.*, false).?,
                     .filtered = directory.scanBytes(posting_id.*, true).?,
@@ -14262,8 +14316,8 @@ pub const HBCIndex = struct {
                 });
             }
         }
-        if (profile_open) std.log.info("dense_posting_activation_profile segments={} immutable_changed={} wal_ns={} scan_blocks_ns={} admission_ns={} row_debt_ns={} delta_scans={}", .{
-            segments.len, state.latest_leaf_delta.count(), wal_end -| activate_start, blocks_end -| wal_end, admission_end -| blocks_end, elapsedSince(admission_end), state.delta_scan_blocks.count(),
+        if (profile_open) std.log.info("dense_posting_activation_profile segments={} immutable_changed={} wal_ns={} scan_blocks_ns={} admission_ns={} row_debt_ns={} delta_scans={} inherited_scans={}", .{
+            segments.len, state.latest_leaf_delta.count(), wal_end -| activate_start, blocks_end -| wal_end, admission_end -| blocks_end, elapsedSince(admission_end), state.delta_scan_blocks.count(), state.inherited_scans,
         });
         // Materialized full values borrow from the recovered byte buffer; the
         // replay frame index itself is no longer needed after activation.
@@ -30887,6 +30941,44 @@ test "posting WAL capacity recovery checkpoints only committed mutation metadata
     }
 }
 
+// The normal open path has no staged prefix. Compare every shadow and
+// winning source, including same-ID replacements whose counts are equal.
+fn expectSameDeltaScansAsReopen(staged: *ExperimentalPostingReadState, metadata: IndexMetadata) !void {
+    try std.testing.expect(staged.staging_build == null);
+    const obsolete = staged.obsolete_delta_scan_bytes;
+    const inherited = staged.inherited_scans;
+    var blocks = staged.delta_scan_blocks;
+    var mutations = staged.latest_leaf_delta;
+    staged.delta_scan_blocks = .empty;
+    staged.latest_leaf_delta = .empty;
+    defer {
+        var readers = staged.delta_scan_blocks.valueIterator();
+        while (readers.next()) |block| block.directory.deinit();
+        staged.delta_scan_blocks.deinit(staged.alloc);
+        staged.latest_leaf_delta.deinit(staged.alloc);
+        staged.delta_scan_blocks = blocks;
+        staged.latest_leaf_delta = mutations;
+        staged.obsolete_delta_scan_bytes = obsolete;
+        staged.inherited_scans = inherited;
+    }
+    try staged.loadDeltaScanBlocks(metadata.dims, metadata.metric);
+    try std.testing.expectEqual(0, staged.inherited_scans);
+    try std.testing.expectEqual(obsolete, staged.obsolete_delta_scan_bytes);
+    try std.testing.expectEqual(blocks.count(), staged.delta_scan_blocks.count());
+    try std.testing.expectEqual(mutations.count(), staged.latest_leaf_delta.count());
+    var keys = mutations.iterator();
+    while (keys.next()) |item| {
+        try std.testing.expectEqual(@as(?usize, item.value_ptr.*), staged.latest_leaf_delta.get(item.key_ptr.*));
+    }
+    var rows = blocks.iterator();
+    while (rows.next()) |item| {
+        const control = staged.delta_scan_blocks.getPtr(item.key_ptr.*) orelse return error.MissingDeltaScan;
+        try std.testing.expectEqual(item.value_ptr.segment_index, control.segment_index);
+        try std.testing.expectEqual(item.value_ptr.directory.encodedBytes().ptr, control.directory.encodedBytes().ptr);
+        try std.testing.expectEqualSlices(usize, item.value_ptr.directory.projection_offsets, control.directory.projection_offsets);
+    }
+}
+
 test "native posting initial acceleration is distinct from later consolidation" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
@@ -30926,6 +31018,9 @@ test "native posting initial acceleration is distinct from later consolidation" 
         }
     };
     var loader_context: u8 = 0;
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(alloc);
+    manager.dense_inherit_delta_scans = true;
     var idx = try HBCIndex.open(alloc, path, .{
         .dims = 2,
         .leaf_size = 1,
@@ -30935,6 +31030,7 @@ test "native posting initial acceleration is distinct from later consolidation" 
         .storage_backend = .lsm,
     });
     defer idx.close();
+    idx.attachResourceManager(&manager);
     idx.setExternalVectorLoader(&loader_context, Loader.load);
     // A float32 source installs the same loader hooks but cannot begin a
     // float16 session. Initial/full checkpoints must still publish and search.
@@ -31158,6 +31254,31 @@ test "native posting initial acceleration is distinct from later consolidation" 
     try std.testing.expect(directory.needsVerificationAt(0));
     try std.testing.expect((try pinned.leafScanViewIfUnmodified(leaf_id)).?.projections != null);
     try std.testing.expect(!directory.needsVerificationAt(0));
+
+    // A metadata-only checkpoint must retain the projected row without
+    // carrying over the pinned reader's successful verification.
+    try idx.beginExperimentalPostingMutationCapture();
+    var txn = try idx.beginWriteTxn();
+    defer txn.abort();
+    try idx.putMetadata(&txn, 1, "updated");
+    try idx.finishWriteTxn(&txn);
+    try idx.persistExperimentalPostingSidecarAtAppliedSequence(3, .{});
+    try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, .delta));
+    const next = idx.experimental_posting_checkpoint_build.?;
+    next.awaitCompletion();
+    try next.stageReaders(idx.alloc);
+    const staged = next.staged_readers.?.root.?;
+    try std.testing.expect(staged.inherited_scans > 0);
+    try expectSameDeltaScansAsReopen(staged, idx.metadata);
+    const inherited = &staged.delta_scan_blocks.getPtr(leaf_id).?.directory;
+    try std.testing.expectEqual(directory.encodedBytes().ptr, inherited.encodedBytes().ptr);
+    try std.testing.expect(directory.projection_offsets.ptr != inherited.projection_offsets.ptr);
+    try std.testing.expect(inherited.needsVerificationAt(0));
+    try std.testing.expect((try inherited.get(leaf_id)).?.projections != null);
+    try std.testing.expectEqual(root.obsolete_delta_scan_bytes, staged.obsolete_delta_scan_bytes);
+    try std.testing.expectEqualDeep(root.scan_admission, staged.scan_admission);
+    try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
+    try std.testing.expect((try pinned.leafScanViewIfUnmodified(leaf_id)).?.projections != null);
 }
 
 test "posting WAL mutations provide read your writes without derived LSM persistence" {
@@ -34913,6 +35034,7 @@ test "native posting row integration survives mutation checkpoint and reopen" {
     defer runtime.deinit();
     var manager = resource_manager_mod.ResourceManager.init(.{});
     defer manager.deinit(alloc);
+    manager.dense_inherit_delta_scans = true;
     manager.dense_trim_row_delta = true;
     manager.dense_idle_row_gc = true;
     manager.dense_posting_row_deltas = true;
@@ -34935,6 +35057,7 @@ test "native posting row integration survives mutation checkpoint and reopen" {
             if (kind == .delta) {
                 const build = idx.experimental_posting_checkpoint_build.?;
                 const staged = build.staged_readers.?.root.?;
+                try expectSameDeltaScansAsReopen(staged, idx.metadata);
                 const incremental = staged.scan_admission;
                 var costs = staged.leaf_scan_bytes;
                 defer costs.deinit(staged.alloc);
