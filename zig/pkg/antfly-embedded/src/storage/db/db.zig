@@ -40623,6 +40623,13 @@ pub const DB = struct {
             .applied = frontier.applied,
             .searchable = if (can_serve) frontier.searchable else null,
             .consolidated = frontier.consolidated,
+            .layout = .{
+                .segments = frontier.segments,
+                .overlay_depth = frontier.overlay_depth,
+                .debt_leaves = frontier.debt.leaves,
+                .debt_chunks = frontier.debt.chunks,
+                .debt_runs = frontier.debt.runs,
+            },
         };
     }
 

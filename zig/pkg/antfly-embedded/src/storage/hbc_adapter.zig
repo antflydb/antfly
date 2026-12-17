@@ -2707,6 +2707,7 @@ const ExperimentalPostingReadState = struct {
     obsolete_delta_scan_bytes: u64 = 0,
     compact_obsolete_scans: bool = false,
     row_debts: std.AutoHashMapUnmanaged(u64, NativePostingRowDebt) = .empty,
+    row_debt_totals: RowDebtTotals = .{},
     // Only a completed catalog can rule out the row format. Membership
     // never proves query visibility, chunk integrity, or readiness.
     row_manifests: std.AutoHashMapUnmanaged(u64, u32) = .empty,
@@ -3456,6 +3457,7 @@ const ExperimentalPostingReadState = struct {
 
     fn rebuildRowDebt(self: *ExperimentalPostingReadState, summary: ?*const RowKeySummary) !void {
         self.row_manifests_ready = false;
+        self.row_debt_totals = .{};
         self.row_space = .{};
         self.row_observed_ns = nowNs();
         if (!try self.hasValue(0, .row_chunk)) return;
@@ -3467,6 +3469,7 @@ const ExperimentalPostingReadState = struct {
                 skip = previous.segments.len;
                 self.row_layouts = try previous.row_layouts.clone(self.alloc);
                 self.row_debts = try previous.row_debts.clone(self.alloc);
+                self.row_debt_totals = previous.row_debt_totals;
                 self.row_manifests = try previous.row_manifests.clone(self.alloc);
                 self.row_space = previous.row_space;
             }
@@ -3501,7 +3504,7 @@ const ExperimentalPostingReadState = struct {
         var iter = ids.keyIterator();
         while (iter.next()) |id| {
             try self.checkStage();
-            _ = self.row_debts.remove(id.*);
+            if (self.row_debts.fetchRemove(id.*)) |prior_debt| self.row_debt_totals.replace(prior_debt.value, null);
             const prior = self.row_manifests.fetchRemove(id.*);
             if (prior) |old| self.row_space.live -|= old.value;
             // A native manifest replaces the old packed leaf. Only a
@@ -3530,6 +3533,7 @@ const ExperimentalPostingReadState = struct {
                 if (stats.first_debt_revision == 0) continue;
                 const debt = NativePostingRowDebt.observe(stats, null, nowNs());
                 try self.row_debts.put(self.alloc, id.*, debt);
+                self.row_debt_totals.replace(null, debt);
                 self.row_debt_deadline_ns = @min(self.row_debt_deadline_ns, debt.deadline());
                 self.row_ingest_deadline_ns = @min(self.row_ingest_deadline_ns, debt.ingestDeadline());
                 self.row_urgent = self.row_urgent or debt.urgent();
@@ -4238,6 +4242,27 @@ const ExperimentalPostingGenerationValues = std.AutoHashMapUnmanaged(u128, ?*Exp
 /// revision. New mutations preserve its age; repacking/recentering starts a
 /// different debt identity. Immutable generations own all observations, so an
 /// aborted source capture cannot mutate scheduling state.
+// Maintained with the immutable debt map. Sampling status must never walk
+// postings, load a manifest or allocate a set of shadowed overlay keys.
+const RowDebtTotals = struct {
+    leaves: u64 = 0,
+    chunks: u64 = 0,
+    runs: u64 = 0,
+
+    fn replace(self: *@This(), old: ?NativePostingRowDebt, new: ?NativePostingRowDebt) void {
+        if (old) |item| {
+            self.leaves -= 1;
+            self.chunks -= item.stats.chunks;
+            self.runs -= item.stats.runs;
+        }
+        if (new) |item| {
+            self.leaves += 1;
+            self.chunks += item.stats.chunks;
+            self.runs += item.stats.runs;
+        }
+    }
+};
+
 const NativePostingRowDebt = struct {
     stats: posting_rows.ManifestStats,
     observed_ns: u64,
@@ -4907,6 +4932,7 @@ const ExperimentalPostingReadGeneration = struct {
     /// posting values themselves.
     leaf_scan_bytes: std.AutoHashMapUnmanaged(u64, ExperimentalPostingLeafScan) = .empty,
     row_debts: NativePostingRowDebts = .empty,
+    row_debt_totals: RowDebtTotals = .{},
     /// Conservative minimum: deleting the earliest debt can cause one extra
     /// preparation, never postpone another leaf. A checkpoint rebuilds it.
     row_debt_deadline_ns: u64 = std.math.maxInt(u64),
@@ -4932,6 +4958,7 @@ const ExperimentalPostingReadGeneration = struct {
             .wal_committed_bytes = .init(state.wal_committed_bytes),
             .scan_admission = state.scan_admission,
             .row_debt_deadline_ns = state.row_debt_deadline_ns,
+            .row_debt_totals = state.row_debt_totals,
             .row_ingest_deadline_ns = state.row_ingest_deadline_ns,
             .row_urgent = state.row_urgent,
             .root = state,
@@ -4957,6 +4984,7 @@ const ExperimentalPostingReadGeneration = struct {
             .wal_committed_bytes = .init(wal_committed_bytes),
             .scan_admission = parent.scan_admission,
             .row_debt_deadline_ns = parent.row_debt_deadline_ns,
+            .row_debt_totals = parent.row_debt_totals,
             .row_ingest_deadline_ns = parent.row_ingest_deadline_ns,
             .row_urgent = parent.row_urgent,
             .overlay_depth = parent.overlay_depth +| 1,
@@ -5292,7 +5320,10 @@ const ExperimentalPostingReadGeneration = struct {
                 NativePostingRowDebt.observe(summary, previous, nowNs())
             else
                 null else null;
-            try self.row_debts.put(self.alloc, posting_id, debt);
+            // Admission can observe the same leaf more than once. Charge
+            // only its latest visible value, including an explicit removal.
+            const replaced = try self.row_debts.fetchPut(self.alloc, posting_id, debt);
+            self.row_debt_totals.replace(if (replaced) |prior| prior.value else previous, debt);
             if (debt) |pending| self.row_debt_deadline_ns = @min(self.row_debt_deadline_ns, pending.deadline());
             if (debt) |pending| {
                 self.row_ingest_deadline_ns = @min(self.row_ingest_deadline_ns, pending.ingestDeadline());
@@ -11095,6 +11126,9 @@ pub const HBCIndex = struct {
         applied: u64,
         searchable: ?u64,
         consolidated: ?u64,
+        segments: u64,
+        overlay_depth: u64,
+        debt: RowDebtTotals,
     };
 
     /// Conservative source-sequence proofs from one committed generation.
@@ -11114,6 +11148,9 @@ pub const HBCIndex = struct {
             .applied = sequence,
             .searchable = if (self.experimentalPostingReadsEnabled() and !self.generationRepairPending()) sequence else null,
             .consolidated = checkpoint,
+            .segments = root.segments.len,
+            .overlay_depth = generation.overlay_depth,
+            .debt = generation.row_debt_totals,
         };
     }
 
@@ -11215,6 +11252,7 @@ pub const HBCIndex = struct {
         merged_leaf_scan_bytes_owned = false;
         replacement.scan_admission = newest.scan_admission;
         replacement.row_debts = merged_row_debts;
+        replacement.row_debt_totals = newest.row_debt_totals;
         merged_row_debts_owned = false;
         replacement.row_debt_deadline_ns = newest.row_debt_deadline_ns;
         replacement.row_ingest_deadline_ns = newest.row_ingest_deadline_ns;
@@ -37174,6 +37212,9 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
             {
                 const current = idx.retainCurrentExperimentalPostingReadGeneration().?;
                 defer current.release();
+                const frontier = idx.postingFrontier().?;
+                try std.testing.expect(frontier.debt.leaves > 0 and frontier.debt.chunks > 0);
+                try std.testing.expectEqualDeep(current.row_debt_totals, frontier.debt);
                 const debt = current.row_debts.getPtr(leaf).?;
                 debt.*.?.observed_ns = 0;
                 current.row_debt_deadline_ns = 0;
@@ -41868,6 +41909,8 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 runs += debt.stats.runs;
                 max_chunks = @max(max_chunks, debt.stats.chunks);
             };
+            // Independently recompute the status counters at both boundaries.
+            try std.testing.expectEqualDeep(RowDebtTotals{ .leaves = fragmented, .chunks = chunks, .runs = runs }, gen.row_debt_totals);
             const wal = idx.experimental_posting_write_store.?.wal_committed_bytes;
             std.debug.print("checkpoint_hints arm={s} phase={s} window_entries={} edge_hint_bytes={} compact_hint_bytes={} directory_hint_bytes={} direct_node_bytes={}\n", .{ arm, phase, idx.lifecycle_test.window_entries, idx.lifecycle_test.edge_hint_bytes, idx.lifecycle_test.compact_hint_bytes, idx.lifecycle_test.directory_hint_bytes, idx.lifecycle_test.direct_node_bytes });
             const input = idx.lifecycle_test.wal + wal;

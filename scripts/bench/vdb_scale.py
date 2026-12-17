@@ -299,6 +299,26 @@ def backlog(rec):
     }
 
 
+def posting_layout(frontier):
+    layout = frontier.get("layout")
+    if layout is None:
+        return None
+    keys = ("segments", "overlay_depth", "debt_leaves", "debt_chunks", "debt_runs")
+    if not isinstance(layout, dict) or not all(
+        type(layout.get(k)) is int and layout[k] >= 0 for k in keys
+    ):
+        raise ValueError("invalid posting layout")
+    leaves = layout["debt_leaves"]
+    # An all-deleted manifest can retain debt without a live run.
+    if (
+        not layout["segments"]
+        or layout["debt_chunks"] > layout["debt_runs"]
+        or (not leaves and layout["debt_runs"])
+    ):
+        raise ValueError("inconsistent posting layout")
+    return {k: layout[k] for k in keys}
+
+
 def progress_summary(path):
     count = 0
     probes = 0
@@ -310,6 +330,8 @@ def progress_summary(path):
     last = None
     steps = 0
     advanced_under_debt = 0
+    layout_samples = 0
+    peak_layout = {}
     for line in path.read_text().splitlines():
         rec = json.loads(line)
         if rec["table"] != "replacement":
@@ -332,6 +354,11 @@ def progress_summary(path):
         if not frontier:
             unknown += 1
             continue
+        layout = posting_layout(frontier)
+        if layout is not None:
+            layout_samples += 1
+            for field, value in layout.items():
+                peak_layout[field] = max(peak_layout.get(field, 0), value)
         d, a, q, c = (
             frontier[k] for k in ("durable", "applied", "searchable", "consolidated")
         )
@@ -356,6 +383,12 @@ def progress_summary(path):
         "searchable_advances": steps,
         "advances_ahead_of_consolidation": advanced_under_debt,
         "max_durable_searchable_gap": serving_lag,
+        # Keep historical receipt digests stable when the server has no layout.
+        **(
+            {"layout_samples": layout_samples, "peak_layout": peak_layout}
+            if layout_samples
+            else {}
+        ),
     }
 
 
@@ -647,6 +680,7 @@ def replacement_boundary(s, rows):
     frontier = s.get("dense_posting_frontier") or {}
     return {
         "target": s["dense_replay_target_sequence"],
+        "layout": posting_layout(frontier),
         "searchable": frontier.get("searchable"),
         "consolidated": frontier.get("consolidated"),
     }

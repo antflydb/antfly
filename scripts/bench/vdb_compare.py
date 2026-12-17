@@ -36,6 +36,7 @@ from vdb_scale import (
     dense_ready,
     device_difference,
     effort_summary,
+    posting_layout,
     progress_summary,
     restart_rankings,
     serving_counts,
@@ -365,10 +366,12 @@ def source_progress(
     return out
 
 
-def checkpoint_layouts(attempts, *, broad_only=False, by_trigger=False):
+def checkpoint_layouts(
+    attempts, *, broad_only=False, by_trigger=False, rows_only=False
+):
     """Account only for unambiguous, successful positive-prefix publications."""
     totals = {}
-    for (_, _, kind, _), events in attempts.items():
+    for (_, _, kind, attempt), events in attempts.items():
         if any(
             len(events.get(name, ())) != 1 for name in ("start", "worker", "handoff")
         ):
@@ -395,6 +398,21 @@ def checkpoint_layouts(attempts, *, broad_only=False, by_trigger=False):
         prefix, build, wait, written = map(int, values)
         if not prefix:
             continue
+        if rows_only:
+            # Join the staged prefix to its actual handoff. Do not credit
+            # a failed build, an unrelated retry, or an unverified append.
+            publications = events.get("published", ())
+            if not attempt or len(publications) != 1 or not written:
+                continue
+            installed = publications[0]
+            manifests = installed.get("row_manifests", "")
+            if (
+                not manifests.isdecimal()
+                or not int(manifests)
+                or installed.get("bytes") != str(written)
+                or installed.get("wal_prefix_bytes") != str(prefix)
+            ):
+                continue
         if broad_only:
             # Independently check the threshold used for this comparison.
             # IDs can be retired within the prefix, so the ratio may exceed 1.
@@ -635,7 +653,14 @@ def checkpoint_work(path):
             if not name:
                 continue
             fields = dict(re.findall(r"\b(\w+)=(\w+)", body))
-            if name in ("start", "worker", "handoff", "delta scan", "patch costs"):
+            if name in (
+                "start",
+                "worker",
+                "handoff",
+                "published",
+                "delta scan",
+                "patch costs",
+            ):
                 key = checkpoint_key(fields)
                 if key is not None:
                     attempts.setdefault(key, {}).setdefault(name, []).append(fields)
@@ -707,6 +732,9 @@ def checkpoint_work(path):
         ),
         "longest_builds_ns": longest_builds(attempts, events),
         "matched_layouts": checkpoint_layouts(attempts),
+        "matched_row_layouts": checkpoint_layouts(
+            attempts, by_trigger=True, rows_only=True
+        ),
         "layouts_by_trigger_depth": checkpoint_layouts(attempts, by_trigger=True),
         "broad_eligible_layouts": checkpoint_layouts(attempts, broad_only=True),
         "work": {
@@ -1665,10 +1693,11 @@ def lifecycle_publications(counters):
             for kind in ("full", "compact_deltas", "delta")
         )
 
-    groups = counters.get("layouts_by_trigger_depth", {})
+    groups = counters.get("matched_row_layouts", {})
     return {
         "folded_runs": counters.get("events", {}).get("wal_folded_runs", 0),
         "peak_row_manifests": peak("row_manifests"),
+        "matched_publications": sum(v["count"] for v in groups.values()),
         "peak_row_debts": peak("row_debts"),
         "adaptive_publications": sum(
             v["count"] for k, v in groups.items() if k.split(".")[1:2] == ["row_burst"]
@@ -1788,10 +1817,29 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             elif arm == "row_lifecycle":
                 evidence = lifecycle_publications(counters)
                 report["lifecycle_publications"] = evidence
+                if not m["progress"].get("peak_layout", {}).get("debt_leaves"):
+                    report["review"].append("no_fragmented_generation_sample")
+                # Check both sides. A checkpoint can cover the target while
+                # fragmented native rows still need physical consolidation.
+                for name in arms:
+                    stats = receipts[name][1]
+                    for phase in ("replacement_warm", "reopened_warm"):
+                        wave = stats.get(phase)
+                        if not wave:
+                            continue  # review already rejects absent waves
+                        start, end = (posting_layout(wave[k]) for k in ("start", "end"))
+                        if start is None or end is None:
+                            report["review"].append(f"missing_layout_{name}_{phase}")
+                        elif start != end:
+                            report["review"].append(f"layout_transition_{name}_{phase}")
+                        elif start["debt_leaves"]:
+                            report["review"].append(f"residual_debt_{name}_{phase}")
                 # Test the bundle, without claiming that each constituent
                 # contributed on a large base. A native row publication and
                 # actual WAL folding are mandatory.
-                triggered = min(evidence["folded_runs"], evidence["peak_row_manifests"])
+                triggered = min(
+                    evidence["folded_runs"], evidence["matched_publications"]
+                )
                 if not all("_ranking_proof" in receipts[k][0] for k in arms):
                     report["review"].append("missing_ordered_comparison")
                 for field in (

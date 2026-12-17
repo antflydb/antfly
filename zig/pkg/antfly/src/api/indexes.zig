@@ -4344,6 +4344,10 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
             if (frontier.searchable) |seq| try appendIntValue(alloc, out, seq) else try out.appendSlice(alloc, "null");
             try out.appendSlice(alloc, ",\"consolidated\":");
             if (frontier.consolidated) |seq| try appendIntValue(alloc, out, seq) else try out.appendSlice(alloc, "null");
+            if (frontier.layout) |layout| {
+                try out.appendSlice(alloc, ",\"layout\":");
+                try out.print(alloc, "{{\"segments\":{},\"overlay_depth\":{},\"debt_leaves\":{},\"debt_chunks\":{},\"debt_runs\":{}}}", .{ layout.segments, layout.overlay_depth, layout.debt_leaves, layout.debt_chunks, layout.debt_runs });
+            }
             try out.appendSlice(alloc, "}");
         }
         try out.appendSlice(alloc, ",\"dense_publish_pending\":");
@@ -5816,7 +5820,7 @@ fn consumerTests() type {
                 .name = "visual",
                 .kind = .dense_vector,
                 .dense_native_storage_phase = .native_authoritative,
-                .dense_posting_frontier = .{ .durable = 8, .applied = 8, .searchable = 8, .consolidated = 5 },
+                .dense_posting_frontier = .{ .durable = 8, .applied = 8, .searchable = 8, .consolidated = 5, .layout = .{ .segments = 3, .overlay_depth = 1, .debt_leaves = 7, .debt_chunks = 23, .debt_runs = 25 } },
             }};
             var indexes_b = [_]db_mod.types.DBIndexStats{.{
                 .name = "visual",
@@ -5850,6 +5854,26 @@ fn consumerTests() type {
                 std.testing.allocator,
                 &encoded,
                 .embeddings,
+                single,
+                0,
+                .external,
+                false,
+                0,
+                0,
+                .{},
+                null,
+                null,
+                null,
+                .{},
+                null,
+                true,
+            );
+            try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"debt_chunks\":23") != null);
+            encoded.clearRetainingCapacity();
+            try appendSingleIndexRuntimeStatus(
+                std.testing.allocator,
+                &encoded,
+                .embeddings,
                 aggregate,
                 0,
                 .external,
@@ -5864,6 +5888,7 @@ fn consumerTests() type {
                 null,
                 true,
             );
+            try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"dense_posting_frontier\"") == null);
             try std.testing.expect(std.mem.indexOf(
                 u8,
                 encoded.items,

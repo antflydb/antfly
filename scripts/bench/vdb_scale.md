@@ -2089,11 +2089,32 @@ the measured benefit. Both throughput and steady search retain their
 independent limits.
 
 Inspect `lifecycle_publications` for peak staged manifest and debt counts.
-The adaptive count includes only positive WAL prefixes with a unique
-start, successful worker and handoff for `row_burst`. Ordinary row debt
+A matched publication requires a positive WAL prefix and one start,
+successful worker, handoff and publication for the same tagged attempt.
+The published prefix and output size must match the start and handoff,
+and the staged root must contain native row manifests. The adaptive
+count includes only matched publications with `row_burst`. Ordinary row debt
 has priority in attribution. The 64 MiB retained-chain budget can rule
 out early idle scheduling on large indexes. A zero count means the run
 cannot support a performance claim about that individual switch.
+
+For single-shard indexes, `dense_posting_frontier.layout` records the
+immutable segment count, overlay depth, and the leaves, chunks and runs
+with outstanding native row debt in the applied generation. A run is a
+contiguous range of rows in a chunk. Multiple runs may refer to one
+chunk after deletions. The gauges reflect the current reader, including
+updates above the checkpoint. The `consolidated` watermark tracks the
+source sequence covered by the checkpoint. It can reach the target
+while that checkpoint still contains fragmented leaves.
+
+The sampled maxima in `progress.peak_layout` are independent lower bounds
+on the peaks. The candidate must exhibit row debt during the run.
+Both warm waves on both arms require matching layout observations with
+zero row debt at their boundaries. Multiple immutable segments are
+allowed. Identical observations do not exclude intervening publication.
+Receipts without layout telemetry remain diagnostic only. The focused
+Zig fixture independently checks the gauges against a traversal of
+live leaf manifests before and after each consolidation.
 
 Each trial mounts the seed read-only in a helper, copies it into a new
 volume and verifies its contents before starting the server. Allow room
