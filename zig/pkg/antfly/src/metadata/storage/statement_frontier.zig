@@ -39,7 +39,9 @@ pub const Participant = struct {
     }
 };
 
-/// Captured before data fences, from one linearizable metadata view.
+/// Captured before data fences, from one metadata transaction. A sampled
+/// projection is provisional until replicated apply validates it. Only
+/// the recovery path may consume a linearizably confirmed head.
 /// The caller owns the range slice. An absent predecessor requires a
 /// second route check under the apply transaction before replacing a head.
 pub const Base = struct {
@@ -148,4 +150,89 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Head) {
     errdefer parsed.deinit();
     try parsed.value.validate(a);
     return parsed;
+}
+
+/// Lossy scheduling only. The CAS in metadata apply remains the authority.
+/// No reader, credential, or request arena survives the call to offer().
+pub const Pending = struct {
+    const Sample = struct { table: u64 = 0, until: u64 = 0 };
+    const Entry = struct { table: u64, bytes: []u8 };
+    mutex: std.atomic.Mutex = .unlocked,
+    items: [16]Entry = undefined,
+    count: usize = 0,
+    bytes: usize = 0,
+    // Bound both memory and admission rate across routing generations.
+    // Track the full table ID so a hot table cannot suppress a peer that
+    // happens to have the same low bits.
+    samples: [64]Sample = @splat(.{}),
+    const max_bytes = 4 * 1024 * 1024;
+
+    pub fn sample(self: *@This(), table: u64, now: u64) bool {
+        if (!self.mutex.tryLock()) return false;
+        defer self.mutex.unlock();
+        if (self.count == self.items.len) return false;
+        for (self.items[0..self.count]) |item| if (item.table == table) return false;
+        var expired: ?*Sample = null;
+        for (&self.samples) |*entry| {
+            if (entry.until <= now) {
+                if (expired == null) expired = entry;
+            } else if (entry.table == table) return false;
+        }
+        const slot = expired orelse return false;
+        slot.* = .{ .table = table, .until = now +| std.time.ns_per_s };
+        return true;
+    }
+
+    pub fn offer(self: *@This(), a: std.mem.Allocator, table: u64, bytes: []const u8) void {
+        if (bytes.len == 0 or bytes.len > 2 * 1024 * 1024 or !self.mutex.tryLock()) return;
+        defer self.mutex.unlock();
+        if (self.count == self.items.len or self.bytes + bytes.len > max_bytes) return;
+        // Keep the first proven cut. A delayed producer cannot replace a
+        // newer proposal. Apply will discard a lost predecessor race.
+        for (self.items[0..self.count]) |item| if (item.table == table) return;
+        const owned = a.dupe(u8, bytes) catch return;
+        self.items[self.count] = .{ .table = table, .bytes = owned };
+        self.count += 1;
+        self.bytes += owned.len;
+    }
+
+    pub fn take(self: *@This()) ?[]u8 {
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        if (self.count == 0) return null;
+        const item = self.items[0];
+        self.count -= 1;
+        self.bytes -= item.bytes.len;
+        std.mem.copyForwards(Entry, self.items[0..self.count], self.items[1 .. self.count + 1]);
+        return item.bytes;
+    }
+
+    pub fn deinit(self: *@This(), a: std.mem.Allocator) void {
+        for (self.items[0..self.count]) |item| a.free(item.bytes);
+        self.* = .{};
+    }
+};
+
+test "retained read client search cohort publication owns bounded bytes without retaining pins" {
+    const a = std.testing.allocator;
+    var queue: Pending = .{};
+    defer queue.deinit(a);
+    try std.testing.expect(queue.sample(1, 0));
+    try std.testing.expect(!queue.sample(1, 0));
+    try std.testing.expect(queue.sample(65, 0));
+    try std.testing.expect(!queue.sample(65, 1));
+    for (2..64) |id| try std.testing.expect(queue.sample(id, 0));
+    try std.testing.expect(!queue.sample(64, 0));
+    try std.testing.expect(queue.sample(1, std.time.ns_per_s));
+    try std.testing.expect(queue.sample(65, std.time.ns_per_s));
+    var input = [_]u8{ 1, 2, 3 };
+    queue.offer(a, 1, &input);
+    input[0] = 9;
+    queue.offer(a, 1, &input);
+    for (2..24) |i| queue.offer(a, i, &input);
+    try std.testing.expectEqual(16, queue.count);
+    const first = queue.take().?;
+    defer a.free(first);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, first);
+    try std.testing.expectEqual(45, queue.bytes);
 }

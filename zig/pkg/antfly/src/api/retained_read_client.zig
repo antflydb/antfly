@@ -174,10 +174,25 @@ pub const Client = struct {
         }
 
         pub fn retainedPlacement(self: *@This()) !?sc.Placement {
+            return self.placementUntil(self.client.ranked_admission_deadline_ns orelse self.client.deadline_ns);
+        }
+
+        pub fn placementUntil(self: *@This(), until: u64) !?sc.Placement {
             if (!self.pinned) return error.RetainedReadSequenceMismatch;
             if (!self.placement_supported) return null;
             const c = self.client;
-            var response = try self.invoke(c.alloc, .{ .operation = .ranked_placement, .schema_version = c.schema_version, .token = c.token });
+            // A placement lookup only borrows the pin. It cannot move a
+            // cursor or change the retained resource. Keep a failed probe
+            // local to this one RPC. Execution still validates the original
+            // owner and current authorization independently.
+            var probe = c.*;
+            // Recovery uses the admission deadline. Terminal sampling
+            // instead gets a short share of the remaining execution budget.
+            probe.ranked_admission_deadline_ns = until;
+            probe.deadline_ns = @min(probe.deadline_ns, until);
+            var reader = self.*;
+            reader.client = &probe;
+            var response = try reader.invoke(c.alloc, .{ .operation = .ranked_placement, .schema_version = c.schema_version, .token = c.token });
             defer response.deinit(c.alloc);
             var parsed = try std.json.parseFromSlice(?sc.Placement, c.alloc, response.body, .{});
             defer parsed.deinit();
@@ -609,6 +624,13 @@ fn consumerTests() type {
             defer client.destroy();
             client.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
             try std.testing.expect(std.mem.endsWith(u8, client.uri, "/tables/a%2Fb/retained-read"));
+            var ranked = Client.Ranked{ .client = client, .proof = undefined, .pinned = true, .placement_supported = true };
+            try std.testing.expectError(error.DeadlineExceeded, ranked.placementUntil(0));
+            try std.testing.expectEqual(0, fixture.calls);
+            try std.testing.expectError(error.ConnectionResetByPeer, ranked.retainedPlacement());
+            try std.testing.expect(!client.poisoned);
+            try std.testing.expectEqual(1, fixture.calls);
+            fixture.calls = 0;
             try std.testing.expectError(error.ConnectionResetByPeer, Client.next(client, alloc, 1));
             try std.testing.expectError(error.RetainedReadRestartRequired, Client.next(client, alloc, 1));
             try std.testing.expectEqual(@as(usize, 1), fixture.calls);

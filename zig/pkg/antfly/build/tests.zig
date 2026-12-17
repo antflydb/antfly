@@ -2411,6 +2411,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-resolver-adjudication-api-test", "Validate resolver adjudication admission and distributed candidate adapters")
         .dependOn(&addFilteredTestRunArtifact(b, resolver_adjudication_api_tests).step);
 
+    const statement_worker_tests = b.addTest(.{
+        .root_module = metadata_unit_baseline_mods[1],
+        .filters = &.{"statement frontier worker"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-statement-frontier-worker-test", "Verify background publication against a live metadata voter")
+        .dependOn(&addFilteredTestRunArtifact(b, statement_worker_tests).step);
     const statement_frontier_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[8],
         .filters = &.{ "snapshot key registry covers every durable projection class", "metadata raft apply store statement frontier" },

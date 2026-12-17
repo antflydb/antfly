@@ -4034,6 +4034,7 @@ fn ensureRelationMutationActivation(service: anytype, context: api_operation.Req
 }
 
 const CoordinatedDecoderAdmission = struct {
+    published_incarnation: ?[32]u8 = null,
     readiness: ?TableTopologyProtocolReadiness = null,
     source_mutation: bool,
 };
@@ -4109,6 +4110,12 @@ fn validateCoordinatedDecoderAdmissionLocked(service: anytype, expected: Coordin
     // Tracking may have been adopted after off-lock admission. Recheck the
     // monotonic floor under the same runtime lock as membership and append.
     try validateRelationSourceDecoderFloor(service, expected);
+    if (expected.published_incarnation) |incarnation| {
+        const store = service.projectedStore() orelse return error.MissingMetadataStore;
+        const current = try store.statementProtocol(service.metadata_group_id, .{});
+        if (!current.activated or !std.meta.eql(current.incarnation, @as(?[32]u8, incarnation)) or expected.readiness == null)
+            return error.TableTopologyProtocolUpgradeRequired;
+    }
     const proof = expected.readiness orelse return;
     const is_http = @TypeOf(service.*) == MetadataHttpService;
     const host = if (is_http) service.raft.host.http_host.host else service.raft.host.host;
@@ -9052,6 +9059,7 @@ pub const MetadataHttpService = struct {
     // Feature probes always require fresh responses. They may neither
     // invalidate a cached numeric admission nor block its fast path.
     statement_frontier_probe: TableTopologyProtocolProbeCoordinator = .{},
+    statement_pending: @import("storage/statement_frontier.zig").Pending = .{},
     lifecycle_signal: LifecycleSignal,
     lifecycle_reconcile_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     lifecycle_reconcile_hook: ?LifecycleReconcileHook = null,
@@ -9218,6 +9226,7 @@ pub const MetadataHttpService = struct {
         if (self.owned_backend_runtime) |*runtime| runtime.deinit();
         self.owned_backend_runtime = null;
         self.backend_runtime = null;
+        self.statement_pending.deinit(self.alloc);
         self.* = undefined;
     }
 
@@ -9647,7 +9656,7 @@ pub const MetadataHttpService = struct {
             return error.MetadataTopologyCommandTooLarge;
         // Reserve proof storage before Raft accepts the entry. This keeps the
         // accepted-but-untrackable state impossible under allocator pressure.
-        try self.raft.host.http_host.host.prepareProposalReceiptTracking(self.metadata_group_id);
+        if (decoder.published_incarnation == null) try self.raft.host.http_host.host.prepareProposalReceiptTracking(self.metadata_group_id);
         var accepted_index: ?u64 = null;
         var dispatch_error: ?anyerror = null;
         self.raft.host.http_host.proposeWithReceipt(self.metadata_group_id, encoded, &accepted_index) catch |err| {
@@ -9657,7 +9666,7 @@ pub const MetadataHttpService = struct {
             observed.* = true;
         };
         const index = try acceptedMetadataProposalIndex(accepted_index, dispatch_error);
-        try self.raft.host.http_host.host.trackProposalReceipt(
+        if (decoder.published_incarnation == null) try self.raft.host.http_host.host.trackProposalReceipt(
             self.metadata_group_id,
             raft_status.hard.current_term,
             index,
@@ -11509,6 +11518,7 @@ pub const MetadataHttpService = struct {
             return;
         }
         self.refreshProbeReady();
+        _ = self.publishPendingStatement() catch false;
         if (raft_diagnostics_snapshot.last_runtime_round) |round| logMetadataRaftRoundDiagnostics(round);
         try runRelationReconciliationRound(self);
         try runResolverNamespaceRound(self);
@@ -11615,6 +11625,7 @@ pub const MetadataHttpService = struct {
             return;
         }
         self.refreshProbeReady();
+        _ = self.publishPendingStatement() catch false;
         try runRelationReconciliationRound(self);
         try runResolverNamespaceRound(self);
         if (!self.observe_local_replica_root) return;
@@ -13804,6 +13815,25 @@ pub const MetadataHttpService = struct {
 
     pub fn statusProjectedReconcileLease(self: *MetadataHttpService, now_ms: u64) !?metadata_reconcile_lease.ReconcileLeaseRecord {
         return try self.getCachedProjectedReconcileLease(now_ms, self.raft.host.http_host.host.isLocalLeader(self.metadata_group_id));
+    }
+
+    // At most one optional proposal per background turn. Never wait for
+    // apply, hold query pins, or activate a protocol from a read request.
+    fn publishPendingStatement(self: *MetadataHttpService) !bool {
+        const bytes = self.statement_pending.take() orelse return false;
+        defer self.alloc.free(bytes);
+        const store = self.projectedStore() orelse return false;
+        const protocol = try store.statementProtocol(self.metadata_group_id, .{});
+        if (!protocol.activated) return false;
+        var parsed = try @import("storage/statement_frontier.zig").decode(self.alloc, bytes);
+        defer parsed.deinit();
+        if (parsed.value.metadata_group != self.metadata_group_id or
+            !std.meta.eql(protocol.incarnation, @as(?[32]u8, parsed.value.incarnation))) return false;
+        const cmd = metadata_storage.TransitionCommand{ .publish_statement_frontier = bytes };
+        var admission = try prepareCoordinatedDecoderAdmission(self, &.{cmd});
+        admission.published_incarnation = parsed.value.incarnation;
+        _ = try self.proposeTransitionCommandWithReceiptInExpectedTerm(cmd, null, admission, null);
+        return true;
     }
 
     fn runLifecycleReconcileHookIfRequested(self: *MetadataHttpService) !void {
@@ -19654,6 +19684,14 @@ test "metadata control loop preserves prepared state while renewing its lease" {
 }
 
 test "relation reconciliation worker HTTP capability observation does not append wait or publish ready cache" {
+    try checkMetadataPublication(false);
+}
+
+test "statement frontier worker never activates a group and rechecks pending incarnation" {
+    try checkMetadataPublication(true);
+}
+
+fn checkMetadataPublication(comptime check_frontier: bool) !void {
     const a = std.testing.allocator;
     const group: u64 = 1932;
     const Factory = struct {
@@ -19696,6 +19734,84 @@ test "relation reconciliation worker HTTP capability observation does not append
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     try std.testing.expect(try store.topologyActivation(group) == null);
     const before = svc.raft.host.http_host.host.raftStatus(group).?.applied_index;
+    if (check_frontier) {
+        const durable = @import("storage/statement_frontier.zig");
+        const incarnation = (try store.statementProtocol(group, .{})).incarnation orelse return error.MissingMetadataIncarnation;
+        const head = durable.Head{
+            .incarnation = incarnation,
+            .metadata_group = group,
+            .table = 99,
+            .generation = 1,
+            .definition = @splat(2),
+            .schema_version = 1,
+            .participants = &.{.{ .group = 100, .range = 1, .shard = 1, .bounds = @splat(1), .domain = @splat(1), .revision = 10, .identity = 10, .placement = .{ .node = 1, .store = 1, .root = 1, .replica = 1, .version = 1 } }},
+        };
+        const bytes = try std.json.Stringify.valueAlloc(a, head, .{});
+        defer a.free(bytes);
+        svc.statement_pending.offer(a, head.table, bytes);
+        try std.testing.expect(!try svc.publishPendingStatement());
+        try std.testing.expectEqual(before, svc.raft.host.http_host.host.raftStatus(group).?.applied_index);
+        try std.testing.expect(!(try store.statementProtocol(group, .{})).activated);
+        // Simulate an explicit operator activation on this isolated voter.
+        // No table 99 exists, so even the well-formed vector must lose CAS.
+        _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .publish_statement_frontier = bytes });
+        const active = try store.statementProtocol(group, .{});
+        try std.testing.expect(active.activated);
+        var stale = head;
+        stale.incarnation[0] = if (incarnation[0] == 'a') 'b' else 'a';
+        const wrong = try std.json.Stringify.valueAlloc(a, stale, .{});
+        defer a.free(wrong);
+        svc.statement_pending.offer(a, head.table, wrong);
+        try std.testing.expect(!try svc.publishPendingStatement());
+        try std.testing.expectEqual(active.checkpoint, (try store.statementProtocol(group, .{})).checkpoint);
+        svc.statement_pending.offer(a, head.table, bytes);
+        try std.testing.expect(try svc.publishPendingStatement());
+        for (0..8) |_| try svc.runRound();
+        try std.testing.expect((try store.statementProtocol(group, .{})).checkpoint.? > active.checkpoint.?);
+        try std.testing.expect(!try store.hasStatementFrontier(group, head.table));
+        // Publish a complete enrolled route via the actual lifecycle drain.
+        _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .apply_table_topology = .{ .create = .{
+            .expected_transition_generation = 0,
+            .table = .{ .table_id = head.table, .name = "docs", .min_ranges = 1 },
+            .ranges = &.{.{ .group_id = 100, .range_id = 100, .table_id = head.table, .start_key = "" }},
+        } } });
+        const seed: [32]u8 = @splat(5);
+        const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+        const key = pair.public_key.toBytes();
+        _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .register_node = .{ .node_id = 1, .role = "data", .lifecycle = metadata_table_manager.node_lifecycle_active } });
+        _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .register_store = .{ .store_id = 1, .node_id = 1, .reporter_incarnation = 1, .replica_root_incarnation = 1, .replica_root_public_key = key, .role = "data", .live = true } });
+        const enrollment = try @import("store_root_enrollment.zig").Request.sign(.{ .metadata_incarnation = incarnation, .node_id = 1, .store_id = 1, .root_incarnation = 1, .public_key = key }, seed);
+        const encoded = try std.json.Stringify.valueAlloc(a, enrollment, .{});
+        defer a.free(encoded);
+        _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .apply_store_root_enrollment = encoded });
+        _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .upsert_replica_intent = .{
+            .expected_metadata_version = null,
+            .expected_version_fence = 0,
+            .expected_target_drain_requested = false,
+            .replacement = .{ .record = .{ .group_id = 100, .replica_id = 1, .local_node_id = 1 }, .store_id = 1, .peer_node_ids = &.{1}, .serving_state = .serving },
+        } });
+        var route: [1]durable.Base.Range = undefined;
+        const base = (try store.statementBase(group, incarnation, head.table, &.{100}, &route, .{})) orelse return error.MissingStatementRoute;
+        var current = head;
+        current.generation = base.generation;
+        current.definition = base.definition;
+        var participant = head.participants[0];
+        participant.range = route[0].range;
+        participant.shard = route[0].shard;
+        participant.bounds = route[0].bounds;
+        current.participants = &.{participant};
+        const candidate = try std.json.Stringify.valueAlloc(a, current, .{});
+        defer a.free(candidate);
+        svc.statement_pending.offer(a, head.table, candidate);
+        for (0..8) |_| try svc.runRound();
+        try std.testing.expectEqual(0, svc.statement_pending.count);
+        const published = (try store.statementBase(group, incarnation, head.table, &.{100}, &route, .{})) orelse return error.MissingStatementRoute;
+        try std.testing.expectEqual(durable.digest(candidate), published.predecessor orelse return error.MissingStatementHead);
+        // Teardown must dispose an unprocessed publication.
+        svc.statement_pending.offer(a, head.table, bytes);
+        try std.testing.expectEqual(1, svc.statement_pending.count);
+        return;
+    }
     const observed = try svc.observeTableTopologyProtocolReadyWithContext(.{}, metadata_topology_protocol.relation_publication_version);
     try std.testing.expectEqual(metadata_topology_protocol.relation_publication_version, observed.required_version);
     try std.testing.expectEqual(before, svc.raft.host.http_host.host.raftStatus(group).?.applied_index);
