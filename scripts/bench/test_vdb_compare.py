@@ -75,6 +75,12 @@ class CompareTests(unittest.TestCase):
         same = result["0.55_minus_0.50"]
         self.assertEqual(same["recall_at_10"]["ci95_pp"], [10, 10])
         self.assertEqual(same["recall_at_100"]["ci95_pp"], [2, 2])
+        self.assertAlmostEqual(same["p95_ms"]["change_pct"], 100 / 9)
+        self.assertAlmostEqual(same["p95_ms"]["ci95_pct"][1], 40)
+        speed = same["serial_query_per_s"]
+        self.assertAlmostEqual(speed["change_pct"], -300 / 17)
+        self.assertAlmostEqual(speed["ci95_pct"][0], -200 / 7)
+        self.assertAlmostEqual(speed["ci95_pct"][1], -10)
         mixed = result["0.60_minus_0.55"]["recall_at_100"]
         self.assertEqual(mixed["delta_pp"], 0)
         self.assertEqual(mixed["improved"], 1)
