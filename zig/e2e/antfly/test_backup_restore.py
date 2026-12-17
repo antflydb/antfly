@@ -1894,12 +1894,15 @@ class ThreeByThreeBackupCluster:
                 return False
         return True
 
-    def refresh_table_identity(self, table_name: str) -> bool:
+    def refresh_table_identity(
+        self, table_name: str, session: requests.Session | None = None
+    ) -> bool:
         # Restore publishes a fresh physical owner behind the logical name.
         # Capture its authoritative public binding before topology convergence.
         for base in self.data_api_urls:
             try:
-                response = requests.get(f"{base}/tables/{table_name}", timeout=1.0)
+                get = requests.get if session is None else session.get
+                response = get(f"{base}/tables/{table_name}", timeout=1.0)
             except requests.RequestException:
                 continue
             if response.status_code in (404, 503):
@@ -2005,6 +2008,7 @@ class ThreeByThreeBackupCluster:
         snapshots = self.metadata_snapshots()
         if any(snapshot is None for snapshot in snapshots):
             return False
+        expected_table_id = self.table_ids.get(table_name)
         for snapshot in snapshots:
             assert snapshot is not None
             table_id = next(
@@ -2012,7 +2016,11 @@ class ThreeByThreeBackupCluster:
                     int(table.get("table_id", 0))
                     for table in snapshot.get("tables", [])
                     if isinstance(table, dict)
-                    and table.get("logical_name", table.get("name")) == table_name
+                    and (
+                        int(table.get("table_id", 0)) == expected_table_id
+                        if expected_table_id is not None
+                        else table.get("logical_name", table.get("name")) == table_name
+                    )
                 ),
                 None,
             )
@@ -3866,11 +3874,13 @@ def _three_by_three_cluster_backup_restore(
     crash_coordinator: bool = False,
     overwrite: bool = False,
     cold_restart_after_backup: bool = False,
-) -> None:
+    session: requests.Session | None = None,
+) -> tuple[str, int]:
     cluster = three_by_three_backup_cluster
     table_name = f"metadata_leader_backup_{time.time_ns()}"
     backup_id = f"metadata-leader-backup-{time.time_ns()}"
-    session = requests.Session()
+    if session is None:
+        session = requests.Session()
     session.headers["Content-Type"] = "application/json"
     session.headers["Connection"] = "close"
 
@@ -4205,7 +4215,7 @@ def _three_by_three_cluster_backup_restore(
             assert restore_response.status_code == 202, restore_response.text
             owner_index = cluster.metadata_public_urls.index(restore_coordinator_url)
             if cluster.backend == "quepaxa":
-                anonymous = session.get(
+                anonymous = requests.get(
                     f"{cluster.metadata_admin_urls[owner_index]}/db/v1/restore/jobs",
                     timeout=5,
                 )
@@ -4297,7 +4307,9 @@ def _three_by_three_cluster_backup_restore(
     assert restore["committed_table_count"] == 1
     assert restore["failed_table_count"] == 0
 
-    assert wait_until(lambda: cluster.refresh_table_identity(table_name), timeout_s=30)
+    assert wait_until(
+        lambda: cluster.refresh_table_identity(table_name, session), timeout_s=30
+    )
     restored_topology = wait_until(
         lambda: cluster.fully_replicated_topology(table_name),
         timeout_s=90.0,
@@ -4336,6 +4348,7 @@ def _three_by_three_cluster_backup_restore(
         timeout_s=30.0,
         interval_s=0.25,
     ), f"completed restore progress was not retired\n{cluster.debug_logs()}"
+    return table_name, restored_table_id
 
 
 @both_replication_backends

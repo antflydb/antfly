@@ -2513,7 +2513,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         fn submitOrderedControl(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: OrderedControl, receipt: *?types.OrderedApplyReceipt) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (comptime !linked_storage) return error.ChangefeedCapabilityUnsupported;
-            if (!self.publicServing() or self.binding.native_first or self.binding.restore_binding != null)
+            if (!self.publicServing() or self.binding.native_first)
                 return error.ChangefeedCapabilityUnsupported;
             try fence.validate();
             if (fence.route.execution != .replicated or fence.protocol == metadata.CatalogRouteFence.decision_protocol or
@@ -2521,6 +2521,16 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
                 !std.mem.eql(u8, self.binding.table, table)) return error.TopologyChanged;
+            // The immutable restore binding remains on a public voter after
+            // publication. Bind history controls to that exact namespace.
+            // submitRows also requires the live public route and descriptor.
+            if (self.binding.restore_binding) |binding| {
+                if (!binding.target.eql(.{
+                    .table_id = fence.table_id,
+                    .shard_id = fence.route.identity_namespace.shard_id,
+                    .range_id = fence.route.identity_namespace.range_id,
+                })) return error.IdentityNamespaceMismatch;
+            }
             if (command.requiredProtocol() > decoder_version) return error.ChangefeedCapabilityUnsupported;
             const source = &self.apply.write_source;
             const deadline = source.catalog.routeFenceDeadline(fence) orelse source.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;

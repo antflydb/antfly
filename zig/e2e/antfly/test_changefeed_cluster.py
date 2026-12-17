@@ -60,6 +60,46 @@ def _restart_data_voters(cluster):
 
 
 @backups.both_replication_backends
+def test_changefeed_starts_on_published_restore(
+    distributed_feed_principal, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    base = cluster.data_api_urls[0]
+    with requests.Session() as client:
+        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        table, table_id = backups._three_by_three_cluster_backup_restore(
+            cluster, session=client
+        )
+        admitted = _changefeed_call(
+            client,
+            "POST",
+            f"{base}/changefeeds",
+            headers={"Idempotency-Key": "post-restore-changefeed"},
+            json={"tables": [table], "include": "rows"},
+        ).json()
+        feed = f"{base}/changefeeds/{admitted['id']}"
+        row = {"value": 947}
+        _changefeed_call(
+            client,
+            "POST",
+            f"{base}/tables/{table}/batch",
+            json={"inserts": {"after-restore": row}, "sync_level": "write"},
+        )
+        page = _next_feed_page(cluster, client, feed, admitted["cursor"])
+        (event,) = page.json()["events"]
+        assert event["key"]["value"] == "after-restore"
+        assert event["after"] == row
+        assert int(event["table_id"]) == table_id
+        _changefeed_call(
+            client,
+            "POST",
+            f"{feed}/ack",
+            json={"cursor": page.headers["Antfly-Changefeed-Cursor"]},
+        )
+        _changefeed_call(client, "DELETE", feed)
+
+
+@backups.both_replication_backends
 def test_distributed_changefeed_replays_snapshot_after_cold_voters(
     distributed_feed_principal, three_by_three_backup_cluster
 ):
