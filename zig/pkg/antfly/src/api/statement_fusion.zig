@@ -27,12 +27,15 @@ const check = local.api_local_query_contract.checkQueryDeadline;
 const Allocator = std.mem.Allocator;
 
 pub fn enabled(req: types.SearchRequest) bool {
-    return req.aggregations_json.len == 0 and !req.count_only and req.limit != 0 and
+    return (if (req.aggregations_json.len != 0) req.dense_queries.len != 0 else !req.count_only and req.limit != 0) and
         !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and
         (req.dense_queries.len > 0 or req.full_text_queries.len > 1);
 }
 
+pub const vectorWindow = control.composedVectorComponentWindow;
+
 pub fn maximumRows(req: types.SearchRequest) usize {
+    if (req.aggregations_json.len != 0) return local.api_aggregation_plan.aggregationFullResultBudget();
     const paging = control.componentPaging(req);
     var total = @as(usize, control.pagingCandidateWindow(paging)) *| @max(req.full_text_queries.len, 1);
     for (req.dense_queries) |list| total +|= control.scoreOrderCandidateWindowK(list.query.k, paging);
@@ -54,7 +57,7 @@ const List = struct {
     }
 };
 
-pub fn merge(a: Allocator, req: types.SearchRequest, parts: []const types.SearchResult) !types.SearchResult {
+pub fn merge(a: Allocator, req: types.SearchRequest, parts: []const types.SearchResult, domain: ?*std.ArrayListUnmanaged(types.SearchHit)) !types.SearchResult {
     try check(req);
     const paging = control.componentPaging(req);
     const texts = @max(1, req.full_text_queries.len);
@@ -100,14 +103,35 @@ pub fn merge(a: Allocator, req: types.SearchRequest, parts: []const types.Search
     }
     const sets = try a.alloc(graph.NamedResultSet, lists.len);
     defer a.free(sets);
-    for (lists, sets) |list, *set| {
+    // Borrow full owner rows until reduction finishes. Membership is
+    // the union of all text matches and each global vector prefix.
+    var selected: std.AutoHashMapUnmanaged(*const types.SearchHit, void) = .empty;
+    defer selected.deinit(a);
+    for (lists, sets, 0..) |list, *set, i| {
         try check(req);
         std.mem.sort(types.SearchHit, list.rows.items, {}, List.less);
+        if (domain) |rows| {
+            const count = if (i < texts) list.rows.items.len else @min(list.rows.items.len, control.composedVectorComponentWindow(req));
+            for (list.rows.items[0..count]) |item| {
+                try check(req);
+                const hit = members.get(identity.Identity.fromHit(item)) orelse return error.InvalidRemoteResponse;
+                if (hit.stored_data == null) return error.InvalidRemoteResponse;
+                if (!(try selected.getOrPut(a, hit)).found_existing) try rows.append(a, hit.*);
+            }
+        }
         set.* = .{
             .name = list.name,
             .hits = list.rows.items[0..@min(list.rows.items.len, list.limit)],
             .total_hits = std.math.cast(u32, list.rows.items.len) orelse return error.QueryCandidateBudgetExceeded,
             .total_hits_relation = .gte,
+        };
+    }
+    if (domain) |rows| {
+        if (req.count_only or req.limit == 0) return .{
+            .alloc = a,
+            .hits = &.{},
+            .total_hits = @intCast(rows.items.len),
+            .total_hits_relation = .exact,
         };
     }
     var ranking = req;
@@ -151,12 +175,12 @@ test "retained read client search cohort merges global component ranks before pa
     };
     var right = [_]types.SearchHit{.{ .id = @constCast("z"), .index_scores = &best, .doc_ordinal = 2 }};
     const parts = [_]types.SearchResult{ .{ .alloc = a, .hits = &left, .total_hits = 2 }, .{ .alloc = a, .hits = &right, .total_hits = 1 } };
-    var page = try merge(a, req, &parts);
+    var page = try merge(a, req, &parts, null);
     defer page.deinit();
     try std.testing.expectEqual(1, page.hits.len);
     try std.testing.expectEqualStrings("b", page.hits[0].id);
     try std.testing.expectEqualStrings("{\"n\":2}", page.hits[0].stored_data.?);
     try std.testing.expect(page.hits[0].doc_ordinal == null);
     best[0].index_name = "unknown";
-    try std.testing.expectError(error.InvalidRemoteResponse, merge(a, req, &parts));
+    try std.testing.expectError(error.InvalidRemoteResponse, merge(a, req, &parts, null));
 }

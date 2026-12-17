@@ -10920,7 +10920,7 @@ fn temporalReduction(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !boo
 const statement_fusion = @import("statement_fusion.zig");
 
 fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
-    if (req.dense_queries.len != 0 and req.aggregations_json.len != 0) return null;
+    if (req.dense_queries.len != 0) return rankedShardRequest(a, req);
     if (req.aggregations_json.len == 0 or primaryReduction(req) or try temporalReduction(a, req)) return rankedShardRequest(a, req);
     const requests = try query_api.parseAggregationRequestsJson(a, req.aggregations_json);
     defer query_api.freeAggregationRequests(a, requests);
@@ -10965,6 +10965,18 @@ pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequ
     if (!db_mod.types.canonicalHierarchyExecutionWithinBudget(shard)) return null;
     shard.defer_stored_projection = false;
     if (req.aggregations_json.len != 0) {
+        if (req.dense_queries.len != 0) {
+            const shapes = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
+            defer query_api.freeAggregationRequests(alloc, shapes);
+            if (!aggregation_contract.supportsStatementRows(shapes) or req.field_projection_json.len != 0 or
+                (req.fields.len != 0 and !db_mod.document_query.spanProjectionSupported(req.fields))) return null;
+            if (statement_fusion.vectorWindow(req) > aggregationFullResultBudget()) return error.QueryCandidateBudgetExceeded;
+            shard.count_only = false;
+            shard.include_stored = true;
+            shard.include_all_fields = true;
+            shard.fields = &.{};
+            return shard;
+        }
         if (primaryReduction(req)) {
             const shapes = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
             defer query_api.freeAggregationRequests(alloc, shapes);
@@ -11350,7 +11362,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
         if (results[i].read_revision != pin.revision() or results[i].target_revision != entry.proof.target_revision) return error.CatalogGenerationChanged;
         if (!std.mem.eql(u8, results[0].read_projection orelse "", results[i].read_projection orelse ""))
             return error.CatalogGenerationChanged;
-        if (aggregate) try aggregation_plan.requireCompleteAggregationFullResult(page.request, results[i], "ranked shard");
+        if (aggregate and !fuse_lists) try aggregation_plan.requireCompleteAggregationFullResult(page.request, results[i], "ranked shard");
         if (routed_pins and !fuse_lists and results[i].hits.len > page.request.limit) return error.InvalidRemoteResponse;
         if (results[i].hits.len > candidate_limit - total) return error.QueryCandidateBudgetExceeded;
         if (routed_pins) for (results[i].hits) |hit| {
@@ -11363,22 +11375,28 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     const full_rows = aggregate and !numeric;
     // Generic merge treats a zero limit as unbounded. Metrics-only
     // requests have already proved the exact domain on every owner.
+    var domain_rows: std.ArrayListUnmanaged(db_mod.types.SearchHit) = .empty;
+    defer domain_rows.deinit(alloc);
     var merged = if (fuse_lists)
-        try statement_fusion.merge(alloc, req, results)
+        try statement_fusion.merge(alloc, req, results, if (aggregate) &domain_rows else null)
     else if (numeric and (req.count_only or req.limit == 0))
         db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = @intCast(total) }
     else
         try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, results, if (full_rows) 0 else req.offset, if (full_rows) @intCast(@max(1, total)) else req.limit, null);
     errdefer merged.deinit();
-    if (comptime routed_pins) {
+    if (routed_pins or (aggregate and fuse_lists)) {
         if (aggregate) {
             if (!aggregation_contract.supportsStatementRows(requests)) return error.UnsupportedQueryRequest;
-            if (merged.total_hits_relation != .exact or merged.hits.len != total or merged.total_hits != total)
+            if (!fuse_lists and (merged.total_hits_relation != .exact or merged.hits.len != total or merged.total_hits != total))
                 return error.QueryCandidateBudgetExceeded;
-            for (merged.hits) |hit| if (hit.stored_data == null) return error.InvalidRemoteResponse;
+            const domain = if (fuse_lists)
+                db_mod.types.SearchResult{ .alloc = alloc, .hits = domain_rows.items, .total_hits = @intCast(domain_rows.items.len), .total_hits_relation = .exact }
+            else
+                merged;
+            for (domain.hits) |hit| if (hit.stored_data == null) return error.InvalidRemoteResponse;
             if (aggregation_contract.containsDateHistogram(requests) and meta.aggregation_execution == null) meta.aggregation_execution = "scan";
-            try applyAggregationResults(alloc, req, merged, .{}, &meta);
-            try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, req.offset, if (req.count_only) 0 else req.limit);
+            try applyAggregationResults(alloc, req, domain, .{}, &meta);
+            if (!fuse_lists) try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, req.offset, if (req.count_only) 0 else req.limit);
             var projection: ?db_mod.document_query.SpanProjectionPlan = if (req.include_stored and !req.include_all_fields)
                 (try db_mod.document_query.SpanProjectionPlan.init(alloc, .{ .fields = req.fields, .include_all_fields = false })) orelse return error.UnsupportedQueryRequest
             else

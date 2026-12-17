@@ -1272,7 +1272,13 @@ fn hybridOwners(comptime Owner: type) !void {
         try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
         try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
     }
-    try left.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"archive\",\"n\":1,\"_embeddings\":{\"vec\":[1,0]}}" }}, .sync_level = .full_index });
+    // b can win a local vector slot but loses both global slots.
+    // c is outside the text prefix and still contributes to the sum.
+    try left.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"body\":\"archive\",\"n\":1,\"_embeddings\":{\"vec\":[1,0]}}" },
+        .{ .key = "b", .value = "{\"body\":\"other\",\"n\":100,\"_embeddings\":{\"vec\":[1,0.25]}}" },
+        .{ .key = "c", .value = "{\"body\":\"archive in the long tail\",\"n\":4,\"_embeddings\":{\"vec\":[1,0]}}" },
+    }, .sync_level = .full_index });
     try right.batch(.{ .writes = &.{
         .{ .key = "x", .value = "{\"body\":\"archive archive\",\"n\":2,\"_embeddings\":{\"vec\":[0,1]}}" },
         .{ .key = "y", .value = "{\"body\":\"other\",\"n\":3,\"_embeddings\":{\"vec\":[0.5,1]}}" },
@@ -1302,6 +1308,25 @@ fn hybridOwners(comptime Owner: type) !void {
     const shard = try routes.rankedShardRequest(a, req) orelse return error.ExpectedHybrid;
     var pins = try Owner.acquire(&coordinator, a, shard, false);
     defer pins.deinit();
+    var reduce = req;
+    reduce.offset = 1;
+    reduce.limit = 1;
+    reduce.fields = &.{"body"};
+    reduce.aggregations_json =
+        \\{"total":{"type":"sum","field":"n"}}
+    ;
+    const collection = try routes.rankedShardRequest(a, reduce) orelse return error.ExpectedHybridReduction;
+    var domain = try Owner.acquire(&coordinator, a, collection, false);
+    defer domain.deinit();
+    var metrics = reduce;
+    metrics.offset = 0;
+    metrics.limit = 0;
+    metrics.count_only = true;
+    metrics.fields = &.{};
+    metrics.include_stored = false;
+    const metric_shard = try routes.rankedShardRequest(a, metrics) orelse return error.ExpectedMetricReduction;
+    var metric_pins = try Owner.acquire(&coordinator, a, metric_shard, true);
+    defer metric_pins.deinit();
     try right.batch(.{ .deletes = &.{"x"}, .sync_level = .full_index });
     try left.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"replacement\",\"n\":9,\"_embeddings\":{\"vec\":[0,1]}}" }}, .sync_level = .full_index });
     for (0..2) |_| {
@@ -1314,5 +1339,27 @@ fn hybridOwners(comptime Owner: type) !void {
         try std.testing.expectEqualStrings("x", page.hits[0].id);
         try std.testing.expectEqualStrings("{\"n\":2}", page.hits[0].stored_data.?);
         try std.testing.expectEqual(2, page.hits[0].index_scores.len);
+
+        var reduced = query_api.QueryResponseMeta{};
+        defer reduced.deinit(a);
+        var next = try routes.executeRankedCohort(a, &.{ 21, 34 }, reduce, &domain, &reduced);
+        defer next.deinit();
+        try std.testing.expectEqual(1, next.hits.len);
+        try std.testing.expectEqualStrings(page.hits[1].id, next.hits[0].id);
+        try std.testing.expect(std.mem.indexOf(u8, next.hits[0].stored_data.?, "\"n\"") == null);
+        try std.testing.expectEqualStrings("10", reduced.aggregation_results[0].value_json.?);
+        try std.testing.expectEqual(2, reduced.shard_reads.len);
+        var limited = query_api.QueryResponseMeta{};
+        defer limited.deinit(a);
+        try std.testing.expectError(error.QueryCandidateBudgetExceeded, routes.executeRankedCohortBounded(a, &.{ 21, 34 }, reduce, &domain, &limited, 2));
+        try std.testing.expectEqual(0, limited.aggregation_results.len);
+
+        var counts = query_api.QueryResponseMeta{};
+        defer counts.deinit(a);
+        var empty = try routes.executeRankedCohort(a, &.{ 34, 21 }, metrics, &metric_pins, &counts);
+        defer empty.deinit();
+        try std.testing.expectEqual(0, empty.hits.len);
+        try std.testing.expectEqual(3, empty.total_hits);
+        try std.testing.expectEqualStrings("7", counts.aggregation_results[0].value_json.?);
     }
 }
