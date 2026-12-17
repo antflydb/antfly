@@ -1168,13 +1168,6 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
         &.{ 1, @intCast(request.hidden_size) },
         rooflineF32Bytes(request.hidden_size, 7),
     );
-    // Without PLE the layer output scale is the last op of the layer, so the
-    // post-residual kernel applies it (same product, one dispatch and barrier
-    // fewer). `ANTFLY_METAL_A4B_SEPARATE_OUTPUT_SCALE=1` keeps it separate.
-    const fuse_output_scale = ple == null and output_scale_value != null and
-        !getenvBool("ANTFLY_METAL_A4B_SEPARATE_OUTPUT_SCALE");
-    // The separate op skips scales within 1e-6 of one; so does the fused one.
-    const fused_output_scale: f32 = if (fuse_output_scale and @abs(output_scale_value.? - 1.0) > 0.000001) output_scale_value.? else 1.0;
     var current = (try metal_runtime.decoderRuntimeApplyParallelFfnPostResidualWeightDevice(
         self.provider_impl,
         shared,
@@ -1185,7 +1178,6 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
         attn_residual,
         request.hidden_size,
         request.norm_eps,
-        fused_output_scale,
     )) orelse return null;
     errdefer self.retireTemporaryWorkspaceValue(&current);
     try self.maybeDumpDecodeStageTensor("a4b-ffn-result", layer_index, current, request.hidden_size);
@@ -1216,7 +1208,7 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
         current = ple_result;
     }
     if (output_scale_value) |scale| {
-        if (!fuse_output_scale and @abs(scale - 1.0) > 0.000001) {
+        if (@abs(scale - 1.0) > 0.000001) {
             self.beginA4bRooflineOp(
                 request,
                 .layer_output_scale,

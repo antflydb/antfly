@@ -5532,8 +5532,6 @@ pub fn decoderRuntimeApplyParallelFfnPostResidualWeightDevice(
     residual: MetalTensor,
     hidden_size: usize,
     eps: f32,
-    /// Multiplies the result, as a separate layer-output scale would (1 for none).
-    output_scale: f32,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
@@ -5576,7 +5574,6 @@ pub fn decoderRuntimeApplyParallelFfnPostResidualWeightDevice(
         rows,
         hidden_size,
         eps,
-        output_scale,
         output.deviceHandle(),
         output.deviceByteOffset(),
     );
@@ -22107,7 +22104,6 @@ pub extern fn antfly_metal_decode_runtime_apply_parallel_ffn_post_residual_weigh
     rows: usize,
     hidden_size: usize,
     eps: f32,
-    output_scale: f32,
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;

@@ -13252,7 +13252,7 @@ static NSString *antfly_metal_shader_source(void) {
            "}\n"
            // tile-codegen:end rms_norm.3 family
            // tile-codegen:begin elementwise.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           "kernel void antfly_apply_parallel_ffn_post_residual_simd4(device const float *shared [[buffer(0)]], device const float *shared_weight [[buffer(1)]], device const float *routed [[buffer(2)]], device const float *routed_weight [[buffer(3)]], device const float *combined_weight [[buffer(4)]], device const float *residual [[buffer(5)]], device float *output [[buffer(6)]], constant antfly_metal_apply_row_norm_params &p [[buffer(7)]], constant float &output_scale [[buffer(8)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint simd_group [[simdgroup_index_in_threadgroup]], uint simd_lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {\n"
+           "kernel void antfly_apply_parallel_ffn_post_residual_simd4(device const float *shared [[buffer(0)]], device const float *shared_weight [[buffer(1)]], device const float *routed [[buffer(2)]], device const float *routed_weight [[buffer(3)]], device const float *combined_weight [[buffer(4)]], device const float *residual [[buffer(5)]], device float *output [[buffer(6)]], constant antfly_metal_apply_row_norm_params &p [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint simd_group [[simdgroup_index_in_threadgroup]], uint simd_lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {\n"
            "    if (row >= p.rows || p.hidden_size == 0u || (p.hidden_size & 3u) != 0u) return;\n"
            "    if (simd_group == 0u) { shmem[simd_lane] = 0.0f; shmem[32u + simd_lane] = 0.0f; }\n"
            "    uint base = row * p.hidden_size; uint vectors = p.hidden_size >> 2u;\n"
@@ -13307,9 +13307,7 @@ static NSString *antfly_metal_shader_source(void) {
            "        uint i = base + (v << 2u);\n"
            "        float4 normalized = float4(rounded[i], rounded[i + 1u], rounded[i + 2u], rounded[i + 3u]);\n"
            "        float4 res = float4(residual[i], residual[i + 1u], residual[i + 2u], residual[i + 3u]);\n"
-           "        float4 sum = normalized + res;\n"
-           "        // The layer output scale, as antfly_apply_scale_1x applies it: y * 1.0f is exact.\n"
-           "        float4 y = sum * output_scale;\n"
+           "        float4 y = normalized + res;\n"
            "        output[i] = y.x; output[i + 1u] = y.y; output[i + 2u] = y.z; output[i + 3u] = y.w;\n"
            "    }\n"
            "}\n"
@@ -48703,7 +48701,6 @@ int antfly_metal_decode_runtime_apply_parallel_ffn_post_residual_weight_device(
     size_t rows,
     size_t hidden_size,
     float eps,
-    float output_scale,
     void *output_handle,
     size_t output_offset
 ) {
@@ -48760,7 +48757,6 @@ int antfly_metal_decode_runtime_apply_parallel_ffn_post_residual_weight_device(
         antfly_metal_set_compute_pipeline(encoder, (runtime->parallel_ffn_post_residual_simd4_pipeline));
         antfly_metal_bind_seven_buffers_only(encoder, shared_buffer, shared_offset, shared_weight_buffer, shared_weight_offset, routed_buffer, routed_offset, routed_weight_buffer, routed_weight_offset, combined_weight_buffer, combined_weight_offset, residual_buffer, residual_offset, output_buffer, output_offset);
         [encoder setBytes:&params length:sizeof(params) atIndex:7];
-        [encoder setBytes:&output_scale length:sizeof(output_scale) atIndex:8];
         [encoder setThreadgroupMemoryLength:64u * sizeof(float) atIndex:0];
         const NSUInteger threads = hidden_size <= 512u ? 128u : 256u;
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(threads, 1, 1));

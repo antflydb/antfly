@@ -21927,7 +21927,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             residual,
             request.dim,
             request.eps,
-            1.0,
         )) orelse return null;
         return self.takeTensor(result);
     }
