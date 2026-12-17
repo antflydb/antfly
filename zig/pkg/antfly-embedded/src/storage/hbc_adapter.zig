@@ -6440,9 +6440,7 @@ pub const PostingWalAppendStats = struct {
     wal_committed_bytes: u64,
 };
 
-pub const ExperimentalPostingWalAppendOptions = struct {
-    sync: bool = true,
-};
+pub const ExperimentalPostingWalAppendOptions = posting_segment_store_mod.AppendOptions;
 
 /// Cheap in-memory overlay collapse controls resident version debt separately
 /// from durable full-segment compaction. A larger durable tail substantially
@@ -12048,7 +12046,7 @@ pub const HBCIndex = struct {
             batch_id,
             records,
             covered_source_sequence,
-            .{ .sync = options.sync },
+            options,
         ) catch |first_err| {
             // Capacity rejection happens before append I/O and therefore is
             // never an ambiguous commit. Reopening would reread a WAL that can
@@ -12102,6 +12100,8 @@ pub const HBCIndex = struct {
                 return;
             }
             if (try recovered.nextBatchId() != batch_id) return error.PostingWalConcurrentWriter;
+            // A poisoned append was already admitted. Its dependency ran
+            // once before the first I/O, even when no commit survived.
             recovered.appendBatchWithOptions(
                 batch_id,
                 records,
@@ -12167,6 +12167,8 @@ pub const HBCIndex = struct {
         }
         var posting_store = &self.experimental_posting_write_store.?;
         if (posting_store.checkpoint == null) {
+            // Initial publication has no posting WAL capacity gate.
+            if (options.on_admitted) |action| action.run(action.ctx);
             defer self.experimental_posting_cache_capture_active.store(false, .release);
             self.experimental_posting_capture_enabled = false;
             self.experimental_posting_capture_owner = .none;
@@ -30982,7 +30984,26 @@ test "posting WAL pre-write descriptor pressure retains the HBC writer" {
     } else return error.TestUnexpectedResult;
     try std.testing.expectError(error.ProcessFdQuotaExceeded, result);
     try std.testing.expect(retain_writer);
-    try idx.appendExperimentalPostingBatchDurably(batch_id, records, 2, .{}, null);
+
+    // If the device cannot say whether an append reached disk, reopen and
+    // retry the posting write. The admitted dependency must execute once.
+    const Uncertain = struct {
+        fn reject(_: *anyopaque, _: []const u8, _: []const u8, _: bool, may_have_appended: *bool) !void {
+            may_have_appended.* = true;
+            return error.InputOutput;
+        }
+        fn count(ctx: *anyopaque) void {
+            const n: *usize = @ptrCast(@alignCast(ctx));
+            n.* += 1;
+        }
+    };
+    var calls: usize = 0;
+    fault_vtable.append_file_absolute_checked = Uncertain.reject;
+    idx.experimental_posting_write_store.?.storage.vtable = &fault_vtable;
+    try idx.appendExperimentalPostingBatchDurably(batch_id, records, 2, .{
+        .on_admitted = .{ .ctx = &calls, .run = Uncertain.count },
+    }, null);
+    try std.testing.expectEqual(@as(usize, 1), calls);
     try std.testing.expectEqual(@as(u64, 2), idx.experimental_posting_write_store.?.covered_source_sequence);
 }
 

@@ -19572,6 +19572,37 @@ pub const IndexManager = struct {
         });
     }
 
+    const ExactVectorCommit = struct {
+        manager: *IndexManager,
+        entry: *DenseIndex,
+        mutations: []const hbc_mod.ExperimentalExactVectorMutation,
+        sequence: u64,
+        published: bool = false,
+
+        fn publish(ctx: *anyopaque) void {
+            const commit: *@This() = @ptrCast(@alignCast(ctx));
+            const manager = commit.manager;
+            manager.lockAtomicWithBackoff(&manager.vector_block_build_mu);
+            defer manager.vector_block_build_mu.unlock();
+            commit.published = manager.publishVectorBlockMutationWal(
+                commit.entry,
+                commit.mutations,
+                commit.sequence,
+            ) catch |err| blk: {
+                std.log.warn("shared vector-block mutation WAL deferred index={s} sequence={} mutations={} err={s}", .{
+                    commit.entry.config.name, commit.sequence, commit.mutations.len, @errorName(err),
+                });
+                break :blk false;
+            };
+            // Primary artifacts remain authoritative. Fence under the
+            // publication mutex even if the subsequent posting append fails.
+            if (!commit.published) {
+                manager.vector_block_projection_dirty.store(true, .release);
+                manager.clearVectorBlockGeneration();
+            }
+        }
+    };
+
     const DensePostingPersistOptions = struct {
         consume_owned_source_capture: bool = false,
         capture_lease: ?hbc_mod.ExperimentalPostingCaptureLease = null,
@@ -19644,40 +19675,29 @@ pub const IndexManager = struct {
             for (exact_vector_mutations) |*mutation| mutation.deinit(self.alloc);
             self.alloc.free(exact_vector_mutations);
         }
-        var vector_mutations_published = false;
+        // Publishing the vector WAL before posting admission lets a
+        // capacity rejection roll back only the postings. On retry the two
+        // source cuts then differ, disabling exact capture until a rebuild.
+        // Keep vector-before-posting durability order, but only after the
+        // encoded posting transaction fits. No vector mutex is held during
+        // posting patch construction or checkpoint capacity recovery.
+        var exact = ExactVectorCommit{
+            .manager = self,
+            .entry = entry,
+            .mutations = exact_vector_mutations,
+            .sequence = applied_sequence,
+        };
+        var append: hbc_mod.ExperimentalPostingWalAppendOptions = .{};
         if (self.vector_block_storage != null and exact_vector_mutations.len != 0) {
-            self.lockAtomicWithBackoff(&self.vector_block_build_mu);
-            vector_mutations_published = self.publishVectorBlockMutationWal(
-                entry,
-                exact_vector_mutations,
-                applied_sequence,
-            ) catch |err| blk: {
-                // The primary artifact transaction has already committed and
-                // remains exact. Fence the stale projection below and let
-                // quiescent maintenance rebuild it; an optional acceleration
-                // failure must not reject or expose a partial source write.
-                std.log.warn("shared vector-block mutation WAL deferred index={s} sequence={} mutations={} err={s}", .{
-                    name,
-                    applied_sequence,
-                    exact_vector_mutations.len,
-                    @errorName(err),
-                });
-                break :blk false;
-            };
-            if (!vector_mutations_published) {
-                // Fence immediately, while still holding the publication
-                // mutex. Authoritative posting publication can also fail and
-                // return below; deferring this fence until after that call
-                // would leave stale exact vectors available on the double-
-                // failure path.
-                self.vector_block_projection_dirty.store(true, .release);
-                self.clearVectorBlockGeneration();
+            if (capture_active and entry.index.experimentalPostingWalAuthoritative()) {
+                append.on_admitted = .{ .ctx = &exact, .run = ExactVectorCommit.publish };
+            } else {
+                ExactVectorCommit.publish(&exact);
             }
-            self.vector_block_build_mu.unlock();
         }
         entry.index.persistExperimentalPostingSidecarAtAppliedSequenceWithLease(
             applied_sequence,
-            .{},
+            append,
             options.capture_lease,
         ) catch |err| {
             if (entry.index.experimentalPostingWalAuthoritative()) {
@@ -19705,14 +19725,14 @@ pub const IndexManager = struct {
             {
                 self.lockAtomicWithBackoff(&self.vector_block_build_mu);
                 defer self.vector_block_build_mu.unlock();
-                if (posting_capture_has_mutations and !vector_mutations_published) {
+                if (posting_capture_has_mutations and !exact.published) {
                     // Never let an older exact-vector generation answer across a
                     // source transaction that changed HBC state. Primary
                     // artifacts remain the safe authority until quiescent
                     // maintenance publishes the replacement snapshot.
                     self.vector_block_projection_dirty.store(true, .release);
                     self.clearVectorBlockGeneration();
-                } else if (!vector_mutations_published) {
+                } else if (!exact.published) {
                     _ = self.advanceVectorBlockCoverage(applied_sequence) catch |err| blk: {
                         // The posting transaction is already durable. Coverage
                         // acceleration is optional because primary artifacts are
@@ -53159,6 +53179,105 @@ test "authoritative posting capture starts inside an existing replay session" {
         error.PostingWalCaptureSuperseded,
         manager.finishDensePostingSidecarCaptureLeaseByName("dv_v1", second_lease, 0),
     );
+}
+
+test "posting capacity rejection preserves exact vector capture through retry and reopen" {
+    const alloc = std.testing.allocator;
+    var runtime = std.Io.Threaded.init(alloc, .{});
+    defer runtime.deinit();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(alloc);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+    var memory = lsm_backend_mod.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    var manager = try IndexManager.initWithOptions(alloc, path, .{ .resource_manager = &resources });
+    defer manager.deinit();
+    manager.setIo(runtime.io());
+    manager.updateRange(.{ .start = "", .end = "" });
+    try manager.addAllNoBackfill(&store, &.{.{
+        .name = "completion",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true}",
+    }});
+    const entry = manager.denseIndex("completion").?;
+    try std.testing.expect(entry.index.resource_manager == &resources);
+    const Loader = struct {
+        fn load(_: *anyopaque, a: Allocator, _: u64, _: []const u8) ![]f32 {
+            return a.dupe(f32, &.{ 1, 0 });
+        }
+    };
+    var context: u8 = 0;
+    entry.index.setExternalVectorLoader(&context, Loader.load);
+    entry.index.setExperimentalPostingAuthorityTransitionPermitted(true);
+    try entry.index.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
+    try entry.index.beginExperimentalPostingMutationCapture();
+    try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 1, .vector = &.{ 1, 0 }, .metadata = "doc:1" }}, .{ .skip_vector_store = true });
+    try entry.index.persistExperimentalPostingSidecarAtAppliedSequence(1, .{});
+
+    manager.primary_store = &store;
+    manager.setVectorBlockStorage(memory.storage());
+    const root = try manager.vectorBlockRootAlloc();
+    defer alloc.free(root);
+    const old = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc:1", "completion");
+    defer alloc.free(old);
+    const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc:2", "completion");
+    defer alloc.free(key);
+    const artifact = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, null, &.{ 0, 1 });
+    defer alloc.free(artifact);
+    try store.put(key, artifact);
+    {
+        var writer = try vector_block_store_mod.Store.open(alloc, memory.storage(), root);
+        defer writer.deinit();
+        try writer.publishEmptyBase(1, 0, .{ .encoding = IndexManager.denseVectorBlockPreferredEncoding() });
+        try writer.appendBatch(1, &.{.{ .kind = .upsert, .key = old, .source_sequence = 1, .revision = 1, .vector = &.{ 1, 0 } }}, 1, .{});
+    }
+    const opened = try vector_block_store_mod.Store.openWithBlocks(alloc, memory.storage(), root);
+    manager.installVectorBlockGeneration(try manager.createVectorBlockGeneration(opened));
+    const pinned = manager.acquireVectorBlockGeneration().?;
+    defer pinned.release();
+    const name = entry.config.name;
+    const write = [_]hbc_mod.BatchInsertItem{.{ .vector_id = 2, .vector = &.{ 0, 1 }, .metadata = "doc:2" }};
+    const first = (try manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions(name, .{})).?;
+    try entry.index.batchInsertWithMetadataOptions(&write, .{ .skip_vector_store = true });
+    try std.testing.expect(entry.index.exactVectorReplayMutation(2) != null);
+    const saved = entry.index.experimental_posting_write_store.?.wal_committed_bytes;
+    entry.index.experimental_posting_write_store.?.wal_committed_bytes = std.math.maxInt(u64);
+    @import("antfly_test_error_logs").expectErrorLogs(1);
+    try std.testing.expectError(error.PostingWalTooLarge, manager.finishDensePostingSidecarCaptureLeaseByName(name, first, 2));
+    entry.index.experimental_posting_write_store.?.wal_committed_bytes = saved;
+    try std.testing.expectEqual(@as(?u64, 1), entry.index.experimentalPostingDurableAppliedSequence());
+    {
+        const live = manager.acquireVectorBlockGeneration() orelse return error.MissingVectorGeneration;
+        defer live.release();
+        try std.testing.expectEqual(@as(u64, 1), live.opened.store.covered_source_sequence);
+        try std.testing.expect(live == pinned);
+    }
+    const deadline = platform_time.monotonicNs() +| 10 * std.time.ns_per_s;
+    while (!entry.index.experimentalPostingCheckpointBuildCompleted()) {
+        if (platform_time.monotonicNs() >= deadline) return error.TestUnexpectedResult;
+        try runtime.io().sleep(.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(try entry.index.publishReadyExperimentalPostingCheckpointForRecovery());
+    const retry = (try manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions(name, .{})).?;
+    try entry.index.batchInsertWithMetadataOptions(&write, .{ .skip_vector_store = true });
+    try std.testing.expect(entry.index.exactVectorReplayMutation(2) != null);
+    try manager.finishDensePostingSidecarCaptureLeaseByName(name, retry, 2);
+    try std.testing.expectEqual(@as(?u64, 2), entry.index.experimentalPostingDurableAppliedSequence());
+    try std.testing.expectEqual(@as(u64, 1), pinned.opened.store.covered_source_sequence);
+    var reopened = try vector_block_store_mod.Store.openWithBlocks(alloc, memory.storage(), root);
+    defer reopened.deinit();
+    try std.testing.expectEqual(@as(u64, 2), reopened.store.covered_source_sequence);
+    try std.testing.expectEqual(@as(?u64, 2), reopened.store.last_committed_batch);
+    try std.testing.expect((try pinned.opened.get(key, 1, null)) == .missing);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 0 }, (try reopened.get(old, 2, null)).vector.vectorView().?);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 1 }, (try reopened.get(key, 2, null)).vector.vectorView().?);
 }
 
 test "completed native publication defers to capture ownership without starting maintenance" {

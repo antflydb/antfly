@@ -268,6 +268,13 @@ test "storage.posting retired segment owns deletion storage past provider shutdo
 
 pub const AppendOptions = struct {
     sync: bool = true,
+    // Synchronous, non-reentrant dependency of this append. The writer
+    // exclusively owns the WAL from admission through commit. No other
+    // append can consume the capacity just checked.
+    on_admitted: ?struct {
+        ctx: *anyopaque,
+        run: *const fn (*anyopaque) void,
+    } = null,
 };
 
 pub const ReclaimStats = struct {
@@ -664,6 +671,8 @@ pub const Store = struct {
         const wal_path = try self.walPathAlloc(self.wal_generation);
         defer self.alloc.free(wal_path);
         const encoded_at = if (trace) @import("antfly_platform").time.monotonicNs() else 0;
+        if (options.on_admitted) |action| action.run(action.ctx);
+        const admitted_at = if (trace and options.on_admitted != null) @import("antfly_platform").time.monotonicNs() else encoded_at;
         var may_have_appended: bool = undefined;
         self.storage.appendFileAbsoluteChecked(self.alloc, wal_path, writer.bytes(), options.sync, &may_have_appended) catch |err| {
             // An uncertain append must be reconciled against the durable WAL.
@@ -681,8 +690,8 @@ pub const Store = struct {
         self.last_committed_batch = batch_id;
         self.covered_source_sequence = covered_source_sequence;
         if (trace) std.log.info("dense WAL stages batch={} sequence={} records={} bytes={} encode_ns={} append_sync_ns={} sync={}", .{
-            batch_id,              covered_source_sequence,                                     records.len,  writer.bytes().len,
-            encoded_at -| started, @import("antfly_platform").time.monotonicNs() -| encoded_at, options.sync,
+            batch_id,              covered_source_sequence,                                      records.len,  writer.bytes().len,
+            encoded_at -| started, @import("antfly_platform").time.monotonicNs() -| admitted_at, options.sync,
         });
     }
 

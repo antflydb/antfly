@@ -1087,6 +1087,14 @@ where a replacement probe returned a newer acknowledged row at rank one.
 a searchable sequence. Neither certifies all mutations through that row.
 `uncertified_projection_pending` counts samples across both phases with
 a missing searchable sequence and an outstanding vector projection.
+If this persists after applied reaches target, check the first posting WAL
+capacity rejection. A rejected batch must leave both posting and exact
+vector coverage unchanged. Compare their last committed sequences before
+the rejection, after retry and on reopen. A later projection rebuild can
+mask earlier divergence. The focused `antfly-checkpoint-layout-test` gate
+injects this rejection and an ambiguous posting append. Record projection
+rebuild time separately from consolidation when interpreting drain latency.
+
 The indexing summary splits sampled dense and text rates, backlog and
 flat periods across ingestion, the portion sampled within the last 250,000
 rows and drain. Drain starts at the final ingestion sample. Missing counters
