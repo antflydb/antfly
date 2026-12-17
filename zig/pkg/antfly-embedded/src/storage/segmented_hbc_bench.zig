@@ -22,7 +22,23 @@ const now = platform.time.monotonicNs;
 const io = std.testing.io;
 const k = 100;
 const Top = [k]u64;
-const Mode = enum { incremental, bulk, segmented };
+const Mode = enum { incremental, replay, bulk, segmented };
+
+// Model the external payload boundary without a second database or filesystem
+// cache. Each segment may resolve only the prefix supplied to it so far.
+const Source = struct {
+    items: []const hbc.BatchInsertItem,
+    first_id: u64,
+    lookups: std.atomic.Value(u64) = .init(0),
+
+    fn load(ctx: *anyopaque, alloc: std.mem.Allocator, id: u64, metadata: []const u8) ![]f32 {
+        const self: *Source = @ptrCast(@alignCast(ctx));
+        if (id < self.first_id or id - self.first_id >= self.items.len) return error.OutOfSegmentReference;
+        if (!std.mem.eql(u8, metadata, std.mem.asBytes(&id))) return error.MismatchedVectorReference;
+        _ = self.lookups.fetchAdd(1, .monotonic);
+        return alloc.dupe(f32, self.items[@intCast(id - self.first_id)].vector);
+    }
+};
 
 const Hit = struct {
     id: u64,
@@ -101,12 +117,15 @@ const Data = struct {
     }
 };
 
-fn rank(indexes: []hbc.HBCIndex, query: []const f32, rows: usize) !Top {
+fn rank(indexes: []hbc.HBCIndex, query: []const f32, rows: usize, effort: f32) !Top {
     var candidates: [4 * k]Hit = undefined;
     for (indexes, 0..) |*idx, i| {
-        var result = try idx.searchWithRequest(.{ .query = query, .k = k, .search_effort = 0.5 });
+        var result = try idx.searchWithRequest(.{ .query = query, .k = k, .search_effort = effort });
         defer result.deinit();
-        if (result.getHits().len != k) return error.ShortRanking;
+        if (result.getHits().len != k) {
+            std.debug.print("segment short ranking tree={} count={} required={}\n", .{ i, result.getHits().len, k });
+            return error.ShortRanking;
+        }
         for (result.getHits(), 0..) |hit, j| {
             const id = hit.vector_id;
             if (id <= i * rows / indexes.len or id > (i + 1) * rows / indexes.len or !std.math.isFinite(hit.distance)) return error.InvalidSegmentHit;
@@ -126,13 +145,32 @@ fn measure(alloc: std.mem.Allocator, data: Data, mode: Mode) !void {
     defer alloc.free(dirs);
     var created: usize = 0;
     defer for (dirs[0..created]) |*dir| dir.cleanup();
+    const external = platform.env.getenvBool("ANTFLY_SEGMENT_EXTERNAL");
+    const bypass = external and !platform.env.getenvBool("ANTFLY_SEGMENT_CACHE");
+    const effort = if (platform.env.getenv("ANTFLY_SEGMENT_EFFORT")) |arg| try std.fmt.parseFloat(f32, arg) else 0.5;
+    if (!std.math.isFinite(effort) or effort < 0 or effort > 1) return error.InvalidEffort;
+    const batch_size = if (platform.env.getenv("ANTFLY_SEGMENT_BATCH")) |arg| try std.fmt.parseInt(usize, arg, 10) else 128;
+    if (batch_size == 0 or batch_size > data.rows) return error.BadBatchSize;
+    const bootstrap = if (mode == .replay) blk: {
+        const arg = platform.env.getenv("ANTFLY_SEGMENT_BOOTSTRAP") orelse break :blk batch_size;
+        const size = try std.fmt.parseInt(usize, arg, 10);
+        if (size == 0 or size > data.rows) return error.BadBootstrapSize;
+        break :blk size;
+    } else 0;
+    const sources = try alloc.alloc(Source, count);
+    defer alloc.free(sources);
+    const items = try alloc.alloc(hbc.BatchInsertItem, data.rows);
+    defer alloc.free(items);
     const indexes = try alloc.alloc(hbc.HBCIndex, count);
     defer alloc.free(indexes);
     var opened: usize = 0;
     defer for (indexes[0..opened]) |*idx| idx.close();
-    const items = try alloc.alloc(hbc.BatchInsertItem, data.rows);
-    defer alloc.free(items);
     for (items, 0..) |*item, i| item.* = .{ .vector_id = i + 1, .vector = data.train[i * data.dims ..][0..data.dims] };
+    // Empty metadata means no external reference. Each immutable item's ID
+    // is stable for the lifetime of the index, including the reopen probe.
+    if (external) for (items) |*item| {
+        item.metadata = std.mem.asBytes(&item.vector_id);
+    };
     const config: hbc.HBCConfig = .{ .dims = @intCast(data.dims), .metric = .cosine, .leaf_size = 128, .branching_factor = 128, .quantization_bits = 4, .use_random_ortho_trans = true, .storage_backend = .lsm };
     const expected = try alloc.alloc(Top, data.truth.len);
     defer alloc.free(expected);
@@ -146,41 +184,69 @@ fn measure(alloc: std.mem.Allocator, data: Data, mode: Mode) !void {
         idx.* = try hbc.HBCIndex.open(alloc, dir.path().ptr, config);
         opened += 1;
         const part = items[i * items.len / count .. (i + 1) * items.len / count];
-        if (mode == .incremental) {
-            var offset: usize = 0;
-            while (offset < part.len) : (offset += 128) {
-                try idx.batchInsertWithMetadata(part[offset..@min(offset + 128, part.len)]);
-                if (offset == 0) first = now() - start;
-            }
-        } else {
-            try idx.bulkBuildWithMetadata(part);
-            if (i == 0) first = now() - start;
+        const source = &sources[i];
+        source.* = .{ .items = part, .first_id = part[0].vector_id };
+        if (external) {
+            idx.setExternalVectorLoader(source, Source.load);
+            idx.setBypassExternalVectorCache(bypass);
         }
+        const step = if (mode == .incremental or mode == .replay) batch_size else part.len;
+        var offset: usize = 0;
+        while (offset < part.len) {
+            const window = if (mode == .replay and offset == 0) bootstrap else step;
+            const end = @min(offset + window, part.len);
+            source.items = part[0..end];
+            const batch = part[offset..end];
+            if (mode == .incremental) {
+                try idx.batchInsertWithMetadataOptions(batch, .{ .skip_vector_store = external });
+            } else if (offset == 0) {
+                try idx.bulkBuildWithMetadataOptions(batch, .{ .skip_vector_store = external });
+            } else {
+                // Match the empty-index bootstrap and subsequent known-new
+                // ID path in IndexManager for ordinary append-only batches.
+                try idx.batchApplyOptions(batch, &.{}, .{ .skip_vector_store = external, .assume_absent_ids = true });
+            }
+            if (i == 0 and offset == 0) first = now() - start;
+            offset = end;
+        }
+        if (idx.stats().active_count != part.len) return error.IncompleteSegment;
     }
     const built = now() - start;
+    var build_lookups: u64 = 0;
+    for (sources) |*source| build_lookups += source.lookups.swap(0, .monotonic);
     var correct: usize = 0;
     for (data.truth, 0..) |truth, q| {
         const begin = now();
-        expected[q] = try rank(indexes, data.queries[q * data.dims ..][0..data.dims], data.rows);
+        expected[q] = try rank(indexes, data.queries[q * data.dims ..][0..data.dims], data.rows, effort);
         times[q] = now() - begin;
         for (expected[q]) |id| correct += @intFromBool(std.mem.indexOfScalar(u64, &truth, id) != null);
     }
     std.mem.sort(u64, times, {}, std.sort.asc(u64));
+    var query_lookups: u64 = 0;
+    for (sources) |*source| query_lookups += source.lookups.swap(0, .monotonic);
     const closing = now();
     for (indexes) |*idx| idx.close();
     opened = 0;
     const opening = now();
-    for (indexes, dirs) |*idx, *dir| {
+    for (indexes, dirs, sources) |*idx, *dir, *source| {
         idx.* = try hbc.HBCIndex.open(alloc, dir.path().ptr, config);
         opened += 1;
+        if (external) {
+            idx.setExternalVectorLoader(source, Source.load);
+            idx.setBypassExternalVectorCache(bypass);
+        }
+        if (idx.stats().active_count != source.items.len) return error.IncompleteReopen;
     }
     const reopened = now();
     for (expected, 0..) |ids, q| {
-        const actual = try rank(indexes, data.queries[q * data.dims ..][0..data.dims], data.rows);
+        const actual = try rank(indexes, data.queries[q * data.dims ..][0..data.dims], data.rows, effort);
         try std.testing.expectEqualSlices(u64, &ids, &actual);
     }
+    var after_reopen_lookups: u64 = 0;
+    for (sources) |*source| after_reopen_lookups += source.lookups.load(.monotonic);
     if (correct == 0) return error.NoOracleMatches;
-    std.debug.print("segment_trial mode={s} rows={} dims={} queries={} segments={} first_batch_ns={} build_ns={} p50_ns={} p95_ns={} close_ns={} reopen_ns={} recall_hits={} recall_total={} restart_changes=0\n", .{ @tagName(mode), data.rows, data.dims, data.truth.len, count, first, built, times[(times.len - 1) / 2], times[(times.len * 95 - 1) / 100], opening - closing, reopened - opening, correct, data.truth.len * k });
+    if (bypass and (query_lookups == 0 or after_reopen_lookups == 0)) return error.ExternalLoaderNotExercised;
+    std.debug.print("segment_trial mode={s} rows={} dims={} queries={} segments={} first_batch_ns={} build_ns={} p50_ns={} p95_ns={} close_ns={} reopen_ns={} recall_hits={} recall_total={} restart_changes=0 external={} batch={} bootstrap={} build_lookups={} query_lookups={} reopen_lookups={} bypass={} effort={d}\n", .{ @tagName(mode), data.rows, data.dims, data.truth.len, count, first, built, times[(times.len - 1) / 2], times[(times.len * 95 - 1) / 100], opening - closing, reopened - opening, correct, data.truth.len * k, external, batch_size, bootstrap, build_lookups, query_lookups, after_reopen_lookups, bypass, effort });
 }
 
 pub fn run() !void {
@@ -191,5 +257,5 @@ pub fn run() !void {
     defer data.deinit(alloc);
     const only = platform.env.getenv("ANTFLY_SEGMENT_MODE");
     if (only) |value| return measure(alloc, data, std.meta.stringToEnum(Mode, value) orelse return error.InvalidMode);
-    for ([_]Mode{ .incremental, .bulk, .segmented }) |mode| try measure(alloc, data, mode);
+    for ([_]Mode{ .incremental, .replay, .bulk, .segmented }) |mode| try measure(alloc, data, mode);
 }
