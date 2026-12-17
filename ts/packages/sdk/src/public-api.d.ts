@@ -13858,6 +13858,19 @@ export interface components {
         QueryExecution: {
             value_verification?: components["schemas"]["ValueVerification"];
         };
+        /** @description Exclusive distance bounds in the dense index's native metric. Supply at least one. When both are set, min_distance must be smaller than max_distance. */
+        IndexDistanceBounds: {
+            /**
+             * Format: float
+             * @description Keep only distances strictly below this value. For cosine, 0.30 keeps similarity above 0.70.
+             */
+            max_distance?: number;
+            /**
+             * Format: float
+             * @description Keep only distances strictly above this value.
+             */
+            min_distance?: number;
+        };
         QueryRequest: {
             execution?: components["schemas"]["QueryExecution"];
             read_requirements?: components["schemas"]["ReadRequirements"];
@@ -14216,9 +14229,22 @@ export interface components {
              */
             search_before?: unknown[];
             /**
+             * @description Bounds keyed by selected dense index name for semantic_search or embeddings.
+             *     Apply before grouping, ranking and fusion. Unlisted indexes remain unbounded.
+             *     Cannot be combined with distance_under or distance_over.
+             * @example {
+             *       "video_visual_vectors_v2": {
+             *         "max_distance": 0.3
+             *       }
+             *     }
+             */
+            index_distance_bounds?: {
+                [key: string]: components["schemas"]["IndexDistanceBounds"];
+            };
+            /**
              * Format: float
              * @description Maximum distance threshold for semantic similarity search. Results with distance
-             *     greater than this value are excluded. Lower distances indicate higher similarity.
+             *     greater than or equal to this value are excluded. Lower distances indicate higher similarity.
              *
              *     Useful for filtering out low-confidence matches.
              * @example 0.5
@@ -14227,7 +14253,7 @@ export interface components {
             /**
              * Format: float
              * @description Minimum distance threshold for semantic similarity search. Results with distance
-             *     less than this value are excluded.
+             *     less than or equal to this value are excluded.
              *
              *     Useful for excluding near-exact duplicates or finding dissimilar documents.
              * @example 0.1
@@ -14695,6 +14721,42 @@ export interface components {
          *     when the request sets `profile: true`.
          */
         QueryProfile: {
+            /** @description Per-index dense search settings and contributions to the returned page. A zero count can also result from fusion or paging. */
+            dense_indexes?: {
+                [key: string]: {
+                    /** Format: int64 */
+                    k?: number;
+                    /** Format: float */
+                    max_distance?: number;
+                    /** Format: float */
+                    min_distance?: number;
+                    /** Format: int64 */
+                    page_hits?: number;
+                    /** @description Dense list contributions recorded at fusion for hits on this page. Omitted when fusion details are unavailable. */
+                    contributions?: {
+                        /**
+                         * Format: int64
+                         * @description One-based position on the returned page.
+                         */
+                        position: number;
+                        /**
+                         * Format: int64
+                         * @description One-based rank within this list before fusion.
+                         */
+                        rank: number;
+                        /**
+                         * Format: double
+                         * @description Raw score in the list.
+                         */
+                        score: number;
+                        /**
+                         * Format: double
+                         * @description Weighted score added by this list before reranking.
+                         */
+                        contribution: number;
+                    }[];
+                };
+            };
             /** @description Aggregation execution path, such as materialized_temporal or scan. Present when the executor reports it. */
             aggregation_execution?: string;
             /** @description Actual logical value verification work, summed across participating shards; plans describe selected physical fields and scan fallback reasons. Budgets remain per shard. */

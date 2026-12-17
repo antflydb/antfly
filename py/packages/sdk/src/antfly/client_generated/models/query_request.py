@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from ..models.query_request_aggregations import QueryRequestAggregations
     from ..models.query_request_embeddings import QueryRequestEmbeddings
     from ..models.query_request_foreign_sources import QueryRequestForeignSources
+    from ..models.query_request_index_distance_bounds import QueryRequestIndexDistanceBounds
     from ..models.query_request_params import QueryRequestParams
     from ..models.query_request_query import QueryRequestQuery
     from ..models.query_request_select import QueryRequestSelect
@@ -329,13 +330,18 @@ class QueryRequest:
             order and the cursor tuple must contain exactly one `_id` string.
             Supported for exact text-backed, match_all, and filter-only requests;
             not supported for semantic_search or count-only requests.
+        index_distance_bounds (QueryRequestIndexDistanceBounds | Unset): Bounds keyed by selected dense index name for
+            semantic_search or embeddings.
+            Apply before grouping, ranking and fusion. Unlisted indexes remain unbounded.
+            Cannot be combined with distance_under or distance_over.
+             Example: {'video_visual_vectors_v2': {'max_distance': 0.3}}.
         distance_under (float | Unset): Maximum distance threshold for semantic similarity search. Results with distance
-            greater than this value are excluded. Lower distances indicate higher similarity.
+            greater than or equal to this value are excluded. Lower distances indicate higher similarity.
 
             Useful for filtering out low-confidence matches.
              Example: 0.5.
         distance_over (float | Unset): Minimum distance threshold for semantic similarity search. Results with distance
-            less than this value are excluded.
+            less than or equal to this value are excluded.
 
             Useful for excluding near-exact duplicates or finding dissimilar documents.
              Example: 0.1.
@@ -534,6 +540,7 @@ class QueryRequest:
     order_by: list[SortField] | Unset = UNSET
     search_after: list[Any] | Unset = UNSET
     search_before: list[Any] | Unset = UNSET
+    index_distance_bounds: QueryRequestIndexDistanceBounds | Unset = UNSET
     distance_under: float | Unset = UNSET
     distance_over: float | Unset = UNSET
     merge_config: MergeConfig | Unset = UNSET
@@ -867,6 +874,10 @@ class QueryRequest:
         if not isinstance(self.search_before, Unset):
             search_before = self.search_before
 
+        index_distance_bounds: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.index_distance_bounds, Unset):
+            index_distance_bounds = self.index_distance_bounds.to_dict()
+
         distance_under = self.distance_under
 
         distance_over = self.distance_over
@@ -974,6 +985,8 @@ class QueryRequest:
             field_dict["search_after"] = search_after
         if search_before is not UNSET:
             field_dict["search_before"] = search_before
+        if index_distance_bounds is not UNSET:
+            field_dict["index_distance_bounds"] = index_distance_bounds
         if distance_under is not UNSET:
             field_dict["distance_under"] = distance_under
         if distance_over is not UNSET:
@@ -1048,6 +1061,7 @@ class QueryRequest:
         from ..models.query_request_aggregations import QueryRequestAggregations
         from ..models.query_request_embeddings import QueryRequestEmbeddings
         from ..models.query_request_foreign_sources import QueryRequestForeignSources
+        from ..models.query_request_index_distance_bounds import QueryRequestIndexDistanceBounds
         from ..models.query_request_params import QueryRequestParams
         from ..models.query_request_query import QueryRequestQuery
         from ..models.query_request_select import QueryRequestSelect
@@ -2033,6 +2047,13 @@ class QueryRequest:
 
         search_before = cast(list[Any], d.pop("search_before", UNSET))
 
+        _index_distance_bounds = d.pop("index_distance_bounds", UNSET)
+        index_distance_bounds: QueryRequestIndexDistanceBounds | Unset
+        if isinstance(_index_distance_bounds, Unset):
+            index_distance_bounds = UNSET
+        else:
+            index_distance_bounds = QueryRequestIndexDistanceBounds.from_dict(_index_distance_bounds)
+
         distance_under = d.pop("distance_under", UNSET)
 
         distance_over = d.pop("distance_over", UNSET)
@@ -2136,6 +2157,7 @@ class QueryRequest:
             order_by=order_by,
             search_after=search_after,
             search_before=search_before,
+            index_distance_bounds=index_distance_bounds,
             distance_under=distance_under,
             distance_over=distance_over,
             merge_config=merge_config,

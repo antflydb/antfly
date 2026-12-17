@@ -152,6 +152,7 @@ pub const HierarchyProjection = types.HierarchyProjection;
 pub const HighlightFragment = types.HighlightFragment;
 pub const HighlightSpan = types.HighlightSpan;
 pub const IncompleteDetails = types.IncompleteDetails;
+pub const IndexDistanceBounds = types.IndexDistanceBounds;
 pub const IndexEmbedderConfig = types.IndexEmbedderConfig;
 pub const IndexMutationServiceUnavailableError = types.IndexMutationServiceUnavailableError;
 pub const IndexRuntimeCapabilities = types.IndexRuntimeCapabilities;

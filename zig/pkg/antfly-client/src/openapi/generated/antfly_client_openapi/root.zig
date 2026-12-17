@@ -588,6 +588,7 @@ pub const IncompleteDetails = types.IncompleteDetails;
 pub const IndexAlias = types.IndexAlias;
 pub const IndexAliasRequest = types.IndexAliasRequest;
 pub const IndexConfig = types.IndexConfig;
+pub const IndexDistanceBounds = types.IndexDistanceBounds;
 pub const IndexEmbedderConfig = types.IndexEmbedderConfig;
 pub const IndexExecutionConfig = types.IndexExecutionConfig;
 pub const IndexMaintenanceOwnerProof = types.IndexMaintenanceOwnerProof;
