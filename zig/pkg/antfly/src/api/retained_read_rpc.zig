@@ -222,6 +222,35 @@ const native_page = @import("retained_read_page.zig");
 // on a retained token, since a protocol error invalidates that pin.
 pub const ranked_placement_capability: u64 = 1;
 pub const ranked_background_capability: u64 = 2;
+pub const ranked_window_capability: u64 = 4;
+
+fn rankedReply(alloc: std.mem.Allocator, revision: owner_mod.Owner.RankedRevision, capabilities: u64) ![]u8 {
+    var reply = revision;
+    if (capabilities & ranked_window_capability == 0) reply.visibility_window = null;
+    return encode(alloc, .{ .ranked_revision = reply });
+}
+
+test "retained read client search cohort negotiates logical intervals with strict legacy peers" {
+    const a = std.testing.allocator;
+    const clock = @import("antfly_local_sources").storage_statement_read_fence.timeline;
+    const rev = owner_mod.Owner.RankedRevision{
+        .schema_version = 3,
+        .read_revision = 17,
+        .target_revision = 19,
+        .identity_generation = 12,
+        .range_digest = @splat(1),
+        .sequence_domain = @splat(2),
+        .visibility_window = clock.Window.init(@splat(1), @splat(2), try clock.Interval.point(try clock.Time.tick(100).next()), 2, 3),
+    };
+    const legacy = try rankedReply(a, rev, 0);
+    defer a.free(legacy);
+    try std.testing.expect(std.mem.indexOf(u8, legacy, "visibility_window") == null);
+    const modern = try rankedReply(a, rev, ranked_window_capability);
+    defer a.free(modern);
+    var parsed = try std.json.parseFromSlice(Response, a, modern, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(rev, parsed.value.ranked_revision.?);
+}
 
 pub const Response = struct {
     ranked_revision: ?owner_mod.Owner.RankedRevision = null,
@@ -345,11 +374,11 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
         .ranked_prepare => {
             const token = try owner.prepareRanked(scope, input.connection, table, input.ranked_body.?, deadline);
             errdefer owner.registry.close(token, scope) catch {};
-            return encode(alloc, .{ .token = token, .sequence = ranked_placement_capability | ranked_background_capability });
+            return encode(alloc, .{ .token = token, .sequence = ranked_placement_capability | ranked_background_capability | ranked_window_capability });
         },
         .ranked_pin => {
             const revision = try owner.pinRanked(scope, input.token orelse return error.InvalidRetainedReadToken, input.ranked_capture.?);
-            return encode(alloc, .{ .ranked_revision = revision });
+            return rankedReply(alloc, revision, input.sequence);
         },
         .ranked_stats, .ranked_search, .ranked_temporal, .ranked_background => {
             const token = input.token orelse return error.InvalidRetainedReadToken;

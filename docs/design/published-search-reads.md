@@ -68,6 +68,36 @@ suite, competing transaction recovery, and browser checks for two
 employees. Repeat the v0.3.x Cypher catalog retirement case under load
 and investigate any recurrence of `RaftApplyWriterUnavailable`.
 
+## Commit-time visibility checkpoint
+
+- [x] Ordered single-range row changes and deletes persist their logical
+  assignment with the receipt. A write below a close leaves both unchanged.
+  An older read retains its row after update and delete. Verified with
+  `zig build statement-admission-test -Dstrip=true -j1` on main
+  `edd1fa52ff` (10 passed) and v0.3.x `ed2935be4b` (9 passed).
+- [x] Cold selection from two supplied owner windows succeeds without
+  a history cache or replay budget. Reject owner replacement, mismatched
+  lineage, unapplied closes and disjoint intervals. Negotiate the RPC
+  field and omit it for legacy peers. `zig build antfly-api-ranked-cohort-test
+  statement-admission-test -Dstrip=true -j1` passed 47 tests on main and
+  46 on v0.3.x, zero skips or leaks. Includes native assignment recovery,
+  idempotent replay, cross-incarnation rejection and a pending close.
+- [ ] Repeat the 60-batch distributed run without build contention.
+  On v0.3.x `18bfe75df9` the 120,000-row, 16-shard case completed all
+  writes. One reader took 125.943 s and another exceeded 180 s. The
+  suite passed 17 of 18. Swap activity was high after the run. Causation
+  is unproven. Keep the timeout and mixed-bin oracle unchanged.
+  Reproduce from `zig/` with `ANTFLY_HOURLY_BATCHES=60 python -m pytest -s
+  'e2e/antfly/test_hourly_statement.py::test_hourly_statement_versions[distributed-120000-16-20]'`.
+- [ ] Enable only after every Raft writer, including topology and recovery,
+  negotiates the new lineage. Prove idle closes advance with no queries,
+  then restart owners mid-decision and repeat the hourly workload.
+  Legacy workload results cannot qualify the new protocol.
+- [ ] Release an unsuccessful first page before a different revision
+  needs the same retained slot. On both branches a forced reranker 500
+  produced a 503 and left one binding. With capacity one the next query
+  returned 422. Verify cleanup preserves delivered and borrowed cursors.
+
 ## Sorted cursor windows
 
 A shard can return fewer hits than its corpus total on the final cursor

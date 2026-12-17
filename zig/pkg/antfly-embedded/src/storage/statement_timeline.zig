@@ -64,6 +64,36 @@ pub const Interval = struct {
     }
 };
 
+/// A contiguous interval for the exact retained primary and all operators
+/// pinned to it. Encode logical instants as fixed-width big-endian bytes so
+/// the internal RPC never round-trips a 128-bit value through JSON numbers.
+pub const Window = struct {
+    lineage: [16]u8,
+    incarnation: [16]u8,
+    close_position: u64,
+    applied_position: u64,
+    since: [16]u8,
+    upper: [16]u8,
+
+    pub fn init(lineage: [16]u8, incarnation: [16]u8, span: Interval, closed_at: u64, applied_at: u64) Window {
+        var value = Window{ .close_position = closed_at, .applied_position = applied_at, .lineage = lineage, .incarnation = incarnation, .since = undefined, .upper = undefined };
+        std.mem.writeInt(u128, &value.since, @backingInt(span.since), .big);
+        std.mem.writeInt(u128, &value.upper, @backingInt(span.upper), .big);
+        return value;
+    }
+
+    pub fn interval(self: Window, expected: [16]u8) !?Interval {
+        const zero: [16]u8 = @splat(0);
+        if (std.meta.eql(zero, self.lineage) or std.meta.eql(zero, expected) or !std.meta.eql(expected, self.incarnation))
+            return error.IncompatibleTimeline;
+        const lower = std.mem.readInt(u128, &self.since, .big);
+        const upper = std.mem.readInt(u128, &self.upper, .big);
+        if (lower == 0 and upper == 0) return null;
+        if (lower >= upper) return error.InvalidHistory;
+        return .{ .since = @fromBackingInt(lower), .upper = @fromBackingInt(upper) };
+    }
+};
+
 pub const Component = struct {
     lineage: [16]u8,
     closed: Time,

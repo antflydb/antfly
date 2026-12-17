@@ -37,6 +37,7 @@ pub const Read = struct {
     /// revision, schema, identity and range identifies a published view.
     publication: ?[16]u8 = null,
     sequence_domain: ?[16]u8 = null,
+    visibility_window: ?@import("statement_timeline.zig").Window = null,
 
     /// Wrap a native reader in a local owner. Preserve the complete
     /// statement evidence across the ABI, including future proof fields.
@@ -88,6 +89,7 @@ pub const Read = struct {
         const align_fn = self.vtable.align_reserved orelse return false;
         const identity = (try Abi.call("align_reserved", self.boundary_dispatch, align_fn, .{self.ptr})) orelse return false;
         if (identity != expected) return error.CatalogGenerationChanged;
+        self.visibility_window = null;
         self.read_revision = self.target_revision;
         self.identity_generation = identity;
         self.reserved = false;
@@ -183,6 +185,7 @@ pub const Read = struct {
             .target_identity_generation = try db.currentIdentityReadGenerationForRequest(null),
             .projection_ready = owner.pin.projectionReady(),
             .publication = owner.pin.publicationId(),
+            .visibility_window = if (@hasDecl(DB.RankedStatement, "visibilityWindow")) try owner.pin.visibilityWindow() else null,
             .sequence_domain = if (@hasDecl(DB.RankedStatement, "sequenceDomain")) owner.pin.sequenceDomain() else null,
             .range_digest = rangeDigest(owner.pin.owner_range.start, owner.pin.owner_range.end),
         };

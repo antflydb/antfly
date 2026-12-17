@@ -3696,6 +3696,7 @@ pub const ProvisionedTableReadSource = struct {
                 .projection_ready = native.projection_ready,
                 .publication = native.publication,
                 .sequence_domain = native.sequence_domain,
+                .visibility_window = native.visibility_window,
                 .range_digest = native.range_digest,
             } };
         }

@@ -140,6 +140,7 @@ pub const Client = struct {
         pinned: bool = false,
         placement_supported: bool = false,
         background_supported: bool = false,
+        window_capability: u64 = 0,
         reserved: bool = false,
         cancelled: ?@import("antfly_cancellation").CancellationToken = null,
 
@@ -170,6 +171,7 @@ pub const Client = struct {
             defer parsed.deinit();
             client.token = parsed.value.token orelse return error.InvalidRetainedReadResponse;
             value.placement_supported = (parsed.value.sequence & rpc.ranked_placement_capability) != 0;
+            value.window_capability = parsed.value.sequence & rpc.ranked_window_capability;
             value.background_supported = (parsed.value.sequence & rpc.ranked_background_capability) != 0;
             return value;
         }
@@ -180,7 +182,7 @@ pub const Client = struct {
             const c = self.client;
             if (!std.mem.eql(u8, c.uri, short.uri) or !std.mem.eql(u8, c.route, short.route) or c.schema_version != short.schema_version) return error.RetainedReadScopeChanged;
             errdefer c.poisoned = true;
-            var response = try self.invoke(c.alloc, .{ .operation = .ranked_pin, .schema_version = c.schema_version, .token = c.token, .ranked_capture = short.token });
+            var response = try self.invoke(c.alloc, .{ .operation = .ranked_pin, .sequence = self.window_capability, .schema_version = c.schema_version, .token = c.token, .ranked_capture = short.token });
             defer response.deinit(c.alloc);
             var parsed = try std.json.parseFromSlice(rpc.Response, c.alloc, response.body, .{});
             defer parsed.deinit();
@@ -197,6 +199,7 @@ pub const Client = struct {
             self.proof.range_digest = revision.range_digest;
             self.proof.publication = revision.publication;
             self.proof.sequence_domain = revision.sequence_domain;
+            self.proof.visibility_window = revision.visibility_window;
             self.pinned = true;
         }
 
@@ -214,6 +217,7 @@ pub const Client = struct {
                 !std.meta.eql(aligned.sequence_domain, self.proof.sequence_domain) or
                 aligned.schema_version != self.proof.schema_version or !std.meta.eql(aligned.publication, self.proof.publication) or
                 !std.meta.eql(aligned.range_digest, self.proof.range_digest orelse return error.CatalogGenerationChanged)) return error.CatalogGenerationChanged;
+            self.proof.visibility_window = null;
             self.proof.read_revision = aligned.read_revision;
             self.proof.identity_generation = aligned.identity_generation;
             self.reserved = false;
