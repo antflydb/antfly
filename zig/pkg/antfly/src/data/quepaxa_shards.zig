@@ -742,12 +742,12 @@ pub const Host = struct {
         const mount = self.groups.get(group) orelse return error.GenerationAdmissionPending;
         if (mount.generation != generation) return error.GenerationAdmissionPending;
         const replica_mount = mount.replica orelse return error.GenerationAdmissionPending;
-        const opened = switch (replica_mount) {
-            .three => |opened| opened,
-            .five => return error.InitialChildPublicationChanged,
-        };
-        if (opened.mount.binding.fk_reservation == null) return error.InitialChildPublicationChanged;
-        return @as(u64, @intCast(opened.log.local)) + 1;
+        switch (replica_mount) {
+            inline else => |opened| {
+                if (opened.mount.binding.fk_reservation == null) return error.InitialChildPublicationChanged;
+                return @as(u64, @intCast(opened.log.local)) + 1;
+            },
+        }
     }
 
     pub fn remember(self: *Host, group: u64) !void {

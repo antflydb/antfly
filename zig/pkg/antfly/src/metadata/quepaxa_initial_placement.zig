@@ -106,7 +106,11 @@ fn CaptureFor(comptime Store: type) type {
                     if (range.group_id == owner.child_group_id and range.table_id == owner.child_table_id and range.range_id == proof.range_id)
                         break range;
                 } else return error.InvalidGenerationPublication;
-                if (!initial.eligible(table, range) or table.desired_replica_count != 3) continue;
+                if (!initial.eligible(table, range)) continue;
+                const count = table.desired_replica_count;
+                if (self.backend == .quepaxa) {
+                    if (!initial.supportsHostedVoterCount(count)) continue;
+                } else if (count != 3) continue;
                 const decision = self.store.fkInitialChildDecisionJson(self.a, self.group, .{
                     .plan_id = proof.plan_id,
                     .child_table_id = proof.child_table_id,
@@ -255,8 +259,8 @@ pub fn run(group: anytype, previous: ?u64, backend: initial.Backend, comptime pu
         } else owned;
         if (selected.len != table.desired_replica_count) continue;
         if (backend == .quepaxa) {
-            if (selected.len != 3 and
-                (selected.len != 5 or proof != null or !group.allow_five_voter_shards)) continue;
+            if (!initial.supportsHostedVoterCount(selected.len) or
+                (selected.len == initial.max_hosted_voters and !group.allow_five_voter_shards)) continue;
             for (selected) |*intent| intent.record.bootstrap_mode = .quepaxa_genesis;
         }
         const command: initial.Command = .{

@@ -3429,9 +3429,13 @@ def _create_full_roster_table(
     session: requests.Session,
     table: str,
     definition: dict,
+    *,
+    timeout_s: float = 30.0,
 ) -> None:
     if len(cluster.data_node_ids) == 3:
-        _create_cluster_table_when_admitted(cluster, session, table, definition)
+        _create_cluster_table_when_admitted(
+            cluster, session, table, definition, timeout_s=timeout_s
+        )
         return
     tablespace = f"five_{time.time_ns()}"
     api_url = cluster.data_api_urls[0]
@@ -3446,7 +3450,11 @@ def _create_full_roster_table(
     )
     assert space.status_code == 201, (space.status_code, space.text)
     _create_cluster_table_when_admitted(
-        cluster, session, table, {**definition, "tablespace_name": tablespace}
+        cluster,
+        session,
+        table,
+        {**definition, "tablespace_name": tablespace},
+        timeout_s=timeout_s,
     )
 
 

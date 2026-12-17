@@ -905,7 +905,17 @@ def test_coordinated_ttl_cascades_after_cold_quorum(three_by_three_backup_cluste
         ), cluster.debug_logs()
 
 
-@backups._replication_backends(auth_enabled=True)
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        pytest.param({"backend": "raft", "auth_enabled": True}, id="raft"),
+        backups._quepaxa_backend(auth_enabled=True),
+        backups._quepaxa_backend(
+            test_id="quepaxa-five", auth_enabled=True, data_voters=5
+        ),
+    ],
+    indirect=True,
+)
 def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
     three_by_three_backup_cluster,
 ):
@@ -918,8 +928,12 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
     with requests.Session() as session:
         session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
         for name, schema in ((parent, _schema()), (child, child_schema)):
-            backups._create_cluster_table_when_admitted(
-                cluster, session, name, {"num_shards": 3, "schema": schema}
+            backups._create_full_roster_table(
+                cluster,
+                session,
+                name,
+                {"num_shards": 3, "schema": schema},
+                timeout_s=90,
             )
             assert wait_until(
                 lambda: cluster.fully_replicated_topology(name), timeout_s=90
@@ -932,12 +946,12 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
             cluster, session, child, {"z:child": {"id": 17}}
         )
 
-        for process in cluster.data_procs:
-            process.kill()
-        for process in cluster.data_procs:
-            process.wait(timeout=10)
-        for index in range(len(cluster.data_procs)):
-            cluster.restart_crashed_node(metadata=False, index=index)
+        voter_count = len(cluster.data_node_ids)
+        restart_count = voter_count if voter_count == 3 else voter_count // 2 + 1
+        offline_data = tuple(range(restart_count, voter_count))
+        cluster.restart_cold_majority(
+            metadata=False, voters=tuple(range(restart_count))
+        )
 
         def child_schema_visible():
             response = session.get(
@@ -950,18 +964,40 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
             return True
 
         assert wait_until(child_schema_visible, timeout_s=60), cluster.debug_logs()
+
+        def original_rows_recovered():
+            for table, key in ((parent, "0:parent"), (child, "z:child")):
+                try:
+                    observed = session.get(
+                        f"{cluster.data_api_urls[0]}/tables/{table}/documents/{key}",
+                        params={"consistency": "read_index"},
+                        timeout=5,
+                    )
+                except requests.Timeout:
+                    return False
+                if observed.status_code in (404, 503, 504):
+                    return False
+                assert backups._check_response(observed) == {"id": 17}
+            return True
+
+        assert wait_until(original_rows_recovered, timeout_s=60), cluster.debug_logs()
         backups._assert_constraint_rejected(
             cluster,
             session,
             child,
             {"8:orphan": {"id": 999}},
             "ForeignKeyParentMissing",
-        )
-        backups._seed_cluster_docs_when_writable(
-            cluster, session, child, {"8:new-child": {"id": 17}}
+            offline_data=offline_data,
         )
         backups._batch_cluster_docs_when_writable(
-            cluster, session, parent, deletes=("0:parent",)
+            cluster,
+            session,
+            child,
+            inserts={"8:new-child": {"id": 17}},
+            offline_data=offline_data,
+        )
+        backups._batch_cluster_docs_when_writable(
+            cluster, session, parent, deletes=("0:parent",), offline_data=offline_data
         )
 
         def children_absent():
