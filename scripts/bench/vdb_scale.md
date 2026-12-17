@@ -204,6 +204,43 @@ even if all slots are occupied. An on-time tick with eight outstanding
 requests counts as a client-limit skip. Arrival latency includes dispatch
 delay. Request time starts in the worker and includes client processing.
 
+### Isolate replay capacity and checkpoint layout
+
+Run this separate comparison with the same binary, guest disk and prefix
+oracle for all three arms. Reuse a shipping receipt only if the binary,
+driver, inputs and workload match. Set DEVICE to the guest data disk's
+major and minor numbers, for example `253:16`.
+
+```sh
+for arm in shipping headroom broad; do
+  python vdb_scale.py --dataset "$DATA" --binary "$BIN" --rows 2000000 \
+    --prefix-oracle "$OUT/top-2m.json" --output "$OUT/$arm" --arm "$arm"
+done
+python vdb_compare.py --checkpoint-policies --device "$DEVICE" \
+  "$OUT/shipping" "$OUT/headroom" "$OUT/broad"
+```
+
+Each experimental arm changes one setting from shipping.
+
+* **headroom** enables `ANTFLY_EXPERIMENT_REPLAY_HEADROOM`. Before a fresh
+  replay window, defer to an in-flight checkpoint of the same WAL when
+  less than twice the last committed state batch remains free. The reserve
+  is capped at 64 MiB. The estimate resets on open. A completed worker
+  must allow replay to proceed so publication can make progress. The
+  512 MiB append limit remains authoritative.
+* **broad** enables `ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE`. Compare a
+  full native rewrite with patch reconstruction when one overlay touches
+  at least three quarters of the published node count. Only WAL-triggered
+  builds with at least 128 MiB of committed WAL and a native vector
+  directory qualify. Incremental row mode retains its existing policy.
+
+Inspect `checkpoint_work.events` for `headroom_blocked_builds` (once per
+deferred builder), `broad_rewrite_started` and `wal_capacity_rejection`
+(publication failures only). A trial without its intended trigger is
+inconclusive. Compare committed bytes per row, worker time, scheduled
+reads, write p95, catch-up, restart, and ranking against shipping. A
+larger full checkpoint may save random reads at the cost of more writes.
+
 ### Compare search effort on the recovered index
 
 When a prefix oracle or full ground truth is available, the driver runs

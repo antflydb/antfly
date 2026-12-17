@@ -74537,7 +74537,7 @@ fn beginDerivedCatchUpWindow(ctx_ptr: *anyopaque, index_ref: index_manager_mod.M
     defer index_apply_guard.unlock();
     const capture = try resources.index_manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions(
         index_ref.name,
-        .{ .borrow_active_source = true },
+        .{ .borrow_active_source = true, .replay_window = true },
     );
     replay_ctx.dense_capture_lease = capture;
     errdefer if (capture) |lease| if (lease.ownsLifecycle()) {
@@ -74613,7 +74613,7 @@ fn beginDerivedCatchUpWindowContext(ctx_ptr: *anyopaque, index_ref: index_manage
     defer index_apply_guard.unlock();
     const capture = try replay_ctx.batch.index_manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions(
         index_ref.name,
-        .{ .borrow_active_source = true },
+        .{ .borrow_active_source = true, .replay_window = true },
     );
     replay_ctx.dense_capture_lease = capture;
     errdefer if (capture) |lease| if (lease.ownsLifecycle()) {
@@ -77131,7 +77131,7 @@ fn beginDensePostingCaptureAndStreamingReplaySessionForAsyncCatchUp(
     var index_apply_guard = try ctx.index_manager.lockManagedIndexApply(index_ref);
     defer index_apply_guard.unlock();
     if (session_started != null) apply_ready = monotonicTimeNs();
-    const capture = try ctx.index_manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions(index_ref.name, .{});
+    const capture = try ctx.index_manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions(index_ref.name, .{ .replay_window = true });
     const index_incarnation = if (capture) |lease|
         lease.index_incarnation
     else

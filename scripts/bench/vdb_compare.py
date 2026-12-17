@@ -23,6 +23,7 @@ from pathlib import Path
 
 from vdb_scale import (
     N,
+    POLICY_FLAGS,
     arm_args,
     checkpoint_summary,
     dense_ready,
@@ -36,6 +37,7 @@ from vdb_scale import (
 )
 
 ARMS = ("shipping", "candidate", "incremental")
+CHECKPOINT_ARMS = ("shipping", *POLICY_FLAGS)
 MATCH = (
     "rows",
     "preload",
@@ -163,6 +165,24 @@ def checkpoint_work(path):
     }
     with path.open(errors="replace") as lines:
         for line in lines:
+            if (
+                "dense posting WAL publication failed before applied watermark" in line
+                and "err=PostingWalTooLarge" in line
+            ):
+                counts["wal_capacity_rejection"] = (
+                    counts.get("wal_capacity_rejection", 0) + 1
+                )
+            if (
+                "dense posting checkpoint build started " in line
+                and "broad_rewrite=true" in line
+            ):
+                counts["broad_rewrite_started"] = (
+                    counts.get("broad_rewrite_started", 0) + 1
+                )
+            if "dense checkpoint replay headroom " in line:
+                counts["headroom_blocked_builds"] = (
+                    counts.get("headroom_blocked_builds", 0) + 1
+                )
             _, marker, body = line.partition("dense checkpoint ")
             if not marker:
                 _, marker, body = line.partition("dense posting checkpoint ")
@@ -453,7 +473,9 @@ def read(root, device):
     return r, metrics
 
 
-def compare(receipts):
+def compare(receipts, *, checkpoint_policies=False):
+    arms = CHECKPOINT_ARMS if checkpoint_policies else ARMS
+    check(set(receipts) == set(arms), "unmatched comparison arms")
     base = receipts["shipping"][0]
     for field in MATCH:
         value = base[field]
@@ -466,7 +488,7 @@ def compare(receipts):
         )
     control = receipts["shipping"][1]
     result = {}
-    for arm in ARMS:
+    for arm in arms:
         r, m = receipts[arm]
         check(r["arm"] == arm, "wrong comparison arm")
         check(
@@ -474,6 +496,13 @@ def compare(receipts):
             "unmatched effort sweep",
         )
         report = review(r, m, control)
+        if checkpoint_policies and arm != "shipping":
+            effect = {
+                "headroom": "headroom_blocked_builds",
+                "broad": "broad_rewrite_started",
+            }[arm]
+            if not m.get("checkpoint_work", {}).get("events", {}).get(effect):
+                report["review"].append("checkpoint_policy_not_exercised")
         if "_ranking_proof" in base and "_ranking_proof" in r:
             report["replacement_changes_vs_shipping"] = {
                 phase: sum(
@@ -580,12 +609,25 @@ def review(r, m, control):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", required=True, help="Guest data disk major:minor")
-    for name in ARMS:
-        parser.add_argument(name, type=Path)
+    parser.add_argument(
+        "--checkpoint-policies",
+        action="store_true",
+        help="Compare shipping, headroom and broad, in that order",
+    )
+    parser.add_argument("trials", type=Path, nargs=3)
     args = parser.parse_args()
     print(
         json.dumps(
-            compare({a: read(getattr(args, a), args.device) for a in ARMS}),
+            compare(
+                dict(
+                    zip(
+                        CHECKPOINT_ARMS if args.checkpoint_policies else ARMS,
+                        [read(path, args.device) for path in args.trials],
+                        strict=True,
+                    )
+                ),
+                checkpoint_policies=args.checkpoint_policies,
+            ),
             indent=2,
             allow_nan=False,
         )

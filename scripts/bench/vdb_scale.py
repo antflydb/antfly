@@ -395,9 +395,17 @@ def serving_phases(samples, ingestion_s):
     return phases
 
 
+POLICY_FLAGS = {
+    "headroom": "REPLAY_HEADROOM",
+    "broad": "BROAD_POSTING_REWRITE",
+}
+
+
 def arm_args(arm):
     if arm == "shipping":
         return []
+    if arm in POLICY_FLAGS:
+        return ["-e", f"ANTFLY_EXPERIMENT_{POLICY_FLAGS[arm]}=1"]
     if arm not in ("candidate", "incremental"):
         raise ValueError("unknown benchmark arm")
     flags = FLAGS + (INCREMENTAL if arm == "incremental" else ())
@@ -1065,19 +1073,25 @@ def run(a):
         save()
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     for arg in ("dataset", "binary", "output"):
         p.add_argument("--" + arg, type=Path, required=True)
     p.add_argument(
-        "--arm", choices=["shipping", "candidate", "incremental"], required=True
+        "--arm",
+        choices=["shipping", "candidate", "incremental", *POLICY_FLAGS],
+        required=True,
     )
     p.add_argument("--rows", type=int, default=N)
     p.add_argument("--preload", type=int, default=65536)
     p.add_argument("--prefix-oracle", type=Path)
     p.add_argument("--batch", type=int, default=128)
     p.add_argument("--skip-effort-sweep", action="store_true")
-    a = p.parse_args()
+    a = p.parse_args(argv)
     if not (100 <= a.rows <= N and 100 <= a.preload <= N and a.batch > 0):
         p.error("invalid size")
-    run(a)
+    return a
+
+
+if __name__ == "__main__":
+    run(parse_args())
