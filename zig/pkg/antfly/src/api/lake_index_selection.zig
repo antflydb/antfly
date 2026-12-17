@@ -48,24 +48,25 @@ pub fn selectCached(a: A, table: sql.Table, source: *local.serverless_query_lake
     return selectCachedWithLease(a, table, source, store, context, policy, cache, null);
 }
 pub fn selectCachedWithLease(a: A, table: sql.Table, source: *local.serverless_query_lake_serving.ServingSource, store: *Store, context: Context, policy: Policy, cache: ?*local.serverless_query_lake_serving_cache.Cache, reader: ?*@import("lake_index_reader_lease.zig").Handle) !?Selected {
-    return selectCachedWithLeasePipelined(a, table, source, store, context, policy, cache, reader, null);
+    return selectCachedWithLeasePipelined(a, table, source, store, context, policy, cache, reader, null, null);
 }
-pub fn selectCachedWithLeasePipelined(a: A, table: sql.Table, source: *local.serverless_query_lake_serving.ServingSource, store: *Store, context: Context, policy: Policy, cache: ?*local.serverless_query_lake_serving_cache.Cache, reader: ?*@import("lake_index_reader_lease.zig").Handle, pending: ?*@import("lake_publication_opening.zig").Pending) !?Selected {
+pub fn selectCachedWithLeasePipelined(a: A, table: sql.Table, source: *local.serverless_query_lake_serving.ServingSource, store: *Store, context: Context, policy: Policy, cache: ?*local.serverless_query_lake_serving_cache.Cache, reader: ?*@import("lake_index_reader_lease.zig").Handle, pending: ?*@import("lake_publication_opening.zig").Pending, statement: ?local.common_topology_records.TableRecord) !?Selected {
     try context.ensureActive();
-    return selectVerified(a, table, source, store, context, cache, reader, pending) catch |err| {
+    return selectVerified(a, table, source, store, context, cache, reader, pending, statement) catch |err| {
         try context.ensureActive();
         if (err == error.OutOfMemory) return err;
         if (policy == .required) return err;
         return null;
     };
 }
-fn selectVerified(a: A, table: sql.Table, source: *local.serverless_query_lake_serving.ServingSource, store: *Store, context: Context, cache: ?*local.serverless_query_lake_serving_cache.Cache, reader: ?*@import("lake_index_reader_lease.zig").Handle, pending: ?*@import("lake_publication_opening.zig").Pending) !Selected {
+fn selectVerified(a: A, table: sql.Table, source: *local.serverless_query_lake_serving.ServingSource, store: *Store, context: Context, cache: ?*local.serverless_query_lake_serving_cache.Cache, reader: ?*@import("lake_index_reader_lease.zig").Handle, pending: ?*@import("lake_publication_opening.zig").Pending, statement: ?local.common_topology_records.TableRecord) !Selected {
     const definitions = table.external_indexes orelse return error.ExternalLakeIndexUnavailable;
     var state = try catalog.parse(a, definitions.catalog_json);
     errdefer state.deinit();
     const published = state.value.published orelse return error.ExternalLakeIndexUnavailable;
     if (published.inventory.byte_len > (local.serverless_external_source_mod.codec.DecodeLimits{}).max_artifact_bytes) return error.ExternalSourceInventoryTooLarge;
-    if (!std.mem.eql(u8, &published.signature.desired, &definitions.desired)) return error.ExternalLakeIndexDefinitionChanged;
+    const changed = !std.mem.eql(u8, &published.signature.desired, &definitions.desired);
+    if (changed and statement == null) return error.ExternalLakeIndexDefinitionChanged;
     if (!std.mem.eql(u8, &published.signature.store, &store.identity)) return error.ExternalLakeIndexStoreChanged;
     const binding = (table.external_base_source orelse return error.InvalidExternalTableBinding).binding;
     if (!std.mem.eql(u8, &published.signature.credentials, &try source.credentialIdentity(binding))) return error.ExternalLakeIndexCredentialsChanged;
@@ -186,6 +187,8 @@ fn selectVerified(a: A, table: sql.Table, source: *local.serverless_query_lake_s
             try state.value.published.?.validate();
         }
     } else try @import("lake_index_directory.zig").hydrateLazy(state.arena.allocator(), artifacts, &state.value.published.?, normalized, cached);
+    if (changed and !try coversPublishedDefinition(a, statement.?, state.value.published.?.declarations, published.signature.desired))
+        return error.ExternalLakeIndexDefinitionChanged;
     if (published.row_identity) |ref| {
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
@@ -398,4 +401,67 @@ test "external lake opening inventory coverage proofs bind immutable plans publi
         }
         try std.testing.expectError(error.DeadlineExceeded, selectCached(a, sql_table, &current, &store, .{ .deadline_ns = 1 }, .required, &cache));
     }
+}
+
+// A newly declared index changes the desired fingerprint of the entire
+// table. Reconstruct the previously published subset from authenticated
+// artifact names. Names only select candidates. The original fingerprint
+// must still match the whole schema, table identity and every old recipe.
+// Never use this to certify the readiness of newly requested indexes.
+fn coversPublishedDefinition(backing: A, table: local.common_topology_records.TableRecord, declarations: anytype, desired: catalog.Digest) !bool {
+    var arena = std.heap.ArenaAllocator.init(backing);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const definitions = try std.json.parseFromSliceLeaky(std.json.Value, a, table.indexes_json, .{});
+    if (definitions != .object) return false;
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    for (declarations) |entry| try names.put(a, entry.name, {});
+    var previous: std.json.Value = .{ .object = .empty };
+    var iterator = definitions.object.iterator();
+    while (iterator.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const config = entry.value_ptr.*;
+        if (config != .object) return false;
+        var present = names.contains(key);
+        if (!present) if (config.object.get("materializations")) |items| {
+            if (items != .array) return false;
+            for (items.array.items) |item| {
+                if (item != .object) return false;
+                const name = item.object.get("name") orelse return false;
+                if (name != .string) return false;
+                if (names.contains(try @import("lake_index_names.zig").materialization(a, key, name.string))) {
+                    present = true;
+                    break;
+                }
+            }
+        };
+        if (present) try previous.object.put(a, key, config);
+    }
+    if (previous.object.count() == 0 or previous.object.count() >= definitions.object.count()) return false;
+    var candidate = table;
+    candidate.indexes_json = try std.json.Stringify.valueAlloc(a, previous, .{});
+    return std.mem.eql(u8, &desired, &(try catalog.desiredFingerprint(a, candidate)));
+}
+
+test "external lake execution additive declarations preserve only unchanged physical definitions" {
+    const a = std.testing.allocator;
+    var table: local.common_topology_records.TableRecord = .{ .name = "docs", .table_id = 9, .schema_json = "{}", .indexes_json =
+        \\{"body":{"type":"full_text"},"hours":{"type":"algebraic","materializations":[{"name":"n"}]}}
+    };
+    const desired = try catalog.desiredFingerprint(a, table);
+    const aggregate = try @import("lake_index_names.zig").materialization(a, "hours", "n");
+    defer a.free(aggregate);
+    const names = [_]struct { name: []const u8 }{ .{ .name = "body" }, .{ .name = aggregate } };
+    table.indexes_json =
+        \\{"body":{"type":"full_text"},"next":{"type":"full_text"},"hours":{"type":"algebraic","materializations":[{"name":"n"}]}}
+    ;
+    try std.testing.expect(try coversPublishedDefinition(a, table, &names, desired));
+    try std.testing.expect(!try coversPublishedDefinition(a, table, names[0..1], desired));
+    table.schema_json = "{\"version\":2}";
+    try std.testing.expect(!try coversPublishedDefinition(a, table, &names, desired));
+    table.schema_json = "{}";
+    table.indexes_json =
+        \\{"body":{"type":"full_text","field":"private"},"next":{"type":"full_text"},"hours":{"type":"algebraic","materializations":[{"name":"n"}]}}
+    ;
+    try std.testing.expect(!try coversPublishedDefinition(a, table, &names, desired));
 }

@@ -170,14 +170,26 @@ in `zig/`. The following passed on both branches with no skips or leaks.
   maximum RSS ranged from 113,623,040 to 119,767,040 bytes on main and
   116,064,256 to 118,472,704 on v0.3.x. Independent test processes do
   not establish a bound on long-running compaction or disk retention.
-- [x] `lake-native-source-test` (14). Reopen a sparse checkpoint in a
+- [x] `lake-native-source-test` (15). Reopen a sparse checkpoint in a
   new scratch directory and publish a second checkpoint. Before the fix
   the LSM parent sync reached above the overlay on main and failed with
   `InvalidNativeLakeFileRoot`. Ignore only scratch ancestor syncs. Reject
   sibling syncs and ordinary file reads above the root.
-- [ ] Prove public hybrid retrieval, projection and an aggregate over the
-  entire candidate set across a real Lake generation replacement. Run
-  `test_lake_sql.py -k native_remote_incremental_generations`.
+- [x] Verify a compatible Lake publication during an additive index
+  rebuild. A new declaration changed the desired fingerprint and the
+  public hybrid request returned 503 on main. Only statement selection
+  may reconstruct the old subset from authenticated artifact names.
+  Recompute the original digest over the entire previous definition,
+  including schema, table and recipes. Store, source, credential and
+  lease checks remain mandatory. A new index still needs its own artifact.
+  On v0.3.x the immutable file reader also needed the main durability
+  callback. It validates the file against the published directory and
+  leaves writable overlay sync on native storage.
+  `test_lake_sql.py -k native_remote_incremental_generations` passed
+  four times per branch. This covers a one-hit text and vector page,
+  projected fields, the sum over all candidates, concurrent declaration,
+  file updates, deletion and restart. Incompatible recipe replacement
+  and prolonged retention pressure remain separate gates.
 - [ ] Qualify the complete HTTP binary. The v0.3.x storage client was
   missing the policy lease operation used by temporal reads. Match the
   versioned main contract and validate policy after releasing admission.
