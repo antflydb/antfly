@@ -410,6 +410,32 @@ class ScaleTests(unittest.TestCase):
         )
         return path
 
+    def test_layout_distinguishes_checkpointed_rows_from_zero_debt(self):
+        path = self.records((7, 7, 7, 7), (8, 8, 8, 8))
+        self.assertNotIn("peak_layout", progress_summary(path))
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        layout = {
+            "segments": 3,
+            "overlay_depth": 1,
+            "debt_leaves": 1,
+            "debt_chunks": 2,
+            "debt_runs": 3,
+        }
+        records[0]["dense"]["dense_posting_frontier"]["layout"] = layout
+
+        def read():
+            path.write_text("".join(json.dumps(row) + "\n" for row in records))
+            return progress_summary(path)
+
+        self.assertEqual(read()["peak_layout"], layout)
+        self.assertEqual(read()["layout_samples"], 1)
+        layout["debt_leaves"] = 0
+        with self.assertRaisesRegex(ValueError, "inconsistent posting layout"):
+            read()
+        layout["debt_chunks"] = False
+        with self.assertRaisesRegex(ValueError, "invalid posting layout"):
+            read()
+
     def test_unknown_publication_is_not_zero(self):
         rec = progress_summary(self.records((45, 45, None, 0), (64, 64, 64, 64)))
         self.assertEqual(rec["searchable_advances"], 0)

@@ -5760,6 +5760,15 @@ pub const DBIndexStats = struct {
         applied: u64,
         searchable: ?u64 = null,
         consolidated: ?u64 = null,
+        // Checkpoint coverage alone does not establish physical compaction.
+        // These gauges belong to the same pinned generation as applied.
+        layout: ?struct {
+            segments: u64,
+            overlay_depth: u64,
+            debt_leaves: u64,
+            debt_chunks: u64,
+            debt_runs: u64,
+        } = null,
     } = null,
     /// Durable native-storage rollout state. Authority is published only after
     /// both the HBC generation and its shared exact-vector projection validate

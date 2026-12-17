@@ -716,6 +716,17 @@ class CompareTests(unittest.TestCase):
             arm_args("row_inherit") + ["-e", "ANTFLY_EXPERIMENT_ADAPTIVE_ROW_IDLE=1"],
         )
         trials = {a: fixture(a) for a in ("shipping", "row_lifecycle")}
+        clean = {
+            "segments": 2,
+            "overlay_depth": 0,
+            "debt_leaves": 0,
+            "debt_chunks": 0,
+            "debt_runs": 0,
+        }
+        for _, stats in trials.values():
+            for phase in ("replacement_warm", "reopened_warm"):
+                for key in ("start", "end"):
+                    stats[phase][key]["layout"] = clean.copy()
         for i, (_, m) in enumerate(trials.values()):
             m.update(
                 guest_reads_per_row=3 - i,
@@ -728,12 +739,31 @@ class CompareTests(unittest.TestCase):
             return compare(trials, policy="row_lifecycle")["arms"]["row_lifecycle"]
 
         r, m = trials["row_lifecycle"]
+        self.assertIn("no_fragmented_generation_sample", result()["review"])
+        m["progress"]["peak_layout"] = dict(
+            clean, debt_leaves=5, debt_chunks=13, debt_runs=18
+        )
+        wave = m["replacement_warm"]
+        dirty = dict(clean, debt_leaves=5, debt_chunks=13, debt_runs=18)
+        wave["start"]["layout"] = dirty
+        self.assertIn(
+            "layout_transition_row_lifecycle_replacement_warm", result()["review"]
+        )
+        wave["end"]["layout"] = dirty
+        self.assertIn(
+            "residual_debt_row_lifecycle_replacement_warm", result()["review"]
+        )
+        wave["start"]["layout"] = wave["end"]["layout"] = clean
+        control = trials["shipping"][1]["reopened_warm"]["end"]
+        del control["layout"]
+        self.assertIn("missing_layout_shipping_reopened_warm", result()["review"])
+        control["layout"] = clean
         self.assertIn("checkpoint_policy_not_exercised", result()["review"])
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "server.log"
             key = "generation=12 sequence=40 kind=delta attempt=1_2"
             start = f"dense posting checkpoint build started {key} wal_prefix_bytes=100 trigger=row_burst chain_deltas=3\n"
-            written = f"dense posting checkpoint published {key} row_manifests=19 row_debts=3\n"
+            written = f"dense posting checkpoint published {key} bytes=100 wal_prefix_bytes=100 row_manifests=19 row_debts=3\n"
             folded = "dense posting WAL omitted superseded rows sequence=12 payload_bytes=3456 folded_runs=2\n"
             worker = f"dense checkpoint worker {key} build_wall_ns=100 success=true\n"
             handoff = f"dense checkpoint handoff {key} written_bytes=100 completed_wait_ns=10\n"
@@ -741,10 +771,16 @@ class CompareTests(unittest.TestCase):
                 (worker, 0),
                 (worker + handoff, 1),
                 (worker + handoff + handoff, 0),
+                (worker + handoff + written, 0),
+                (worker + handoff.replace("1_2", "1_3"), 0),
+                (worker + handoff.replace("written_bytes=100", "written_bytes=99"), 0),
             ):
                 path.write_text(start + written + folded + suffix)
                 m["checkpoint_work"] = checkpoint_work(path)
-                self.assertEqual(result()["review"], [])
+                self.assertEqual(
+                    result()["review"],
+                    [] if expected else ["checkpoint_policy_not_exercised"],
+                )
                 self.assertEqual(
                     result()["lifecycle_publications"],
                     {
@@ -752,6 +788,7 @@ class CompareTests(unittest.TestCase):
                         "peak_row_debts": 3,
                         "folded_runs": 2,
                         "adaptive_publications": expected,
+                        "matched_publications": expected,
                     },
                 )
             path.write_text(start + folded + worker)
