@@ -21826,6 +21826,16 @@ pub const IndexManager = struct {
     /// Candidate authority requires the committed primary snapshot as part of
     /// the generation bundle even when native vector reads need no primary IO.
     pub fn captureDenseReadSnapshotWithPrimary(self: *IndexManager, entry: *DenseIndex, sequence: u64, require_primary: bool) !?DenseReadSnapshot {
+        return self.captureDenseSnapshot(entry, sequence, require_primary, .replace);
+    }
+
+    /// A speculative cohort may never align. Leave its serving pair intact
+    /// even when the new generation would fit after retiring the old one.
+    pub fn reserveDenseSnapshot(self: *IndexManager, entry: *DenseIndex, sequence: u64) !?DenseReadSnapshot {
+        return self.captureDenseSnapshot(entry, sequence, true, .reserve);
+    }
+
+    fn captureDenseSnapshot(self: *IndexManager, entry: *DenseIndex, sequence: u64, require_primary: bool, policy: enum { replace, reserve }) !?DenseReadSnapshot {
         if (active_dense_vector_load_session != null) return declineSnapshotCapture("nested_session", sequence);
         const store = self.primary_store orelse return declineSnapshotCapture("no_primary", sequence);
         const context = entry.vector_loader_context orelse return declineSnapshotCapture("no_loader", sequence);
@@ -21860,6 +21870,7 @@ pub const IndexManager = struct {
             return null;
         }
         const pin_slot = entry.snapshot_pins.acquire(generation, ann, self.denseFileBudget()) orelse blk: {
+            if (policy == .reserve) return declineSnapshotCapture("pin_budget", sequence);
             // Drop an idle owner reference before retrying admission.
             // References held by active statements remain valid.
             entry.retireHybrid(sequence, null);

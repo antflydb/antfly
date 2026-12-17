@@ -931,6 +931,13 @@ def test_distributed_minimum_revisions(stateful_api, shards):
         fields=[],
         aggregations={"states": {"type": "terms", "field": "status"}},
     )
+    # Implicit and explicit reads cross the same local storage ABI as
+    # normal search. A legacy reduction can return correct counts while
+    # silently discarding the revision that established their visibility.
+    for options in ({}, {"consistency": {"mode": "published"}}):
+        status, page = read(dict(aggregate, **options))
+        assert status == 200 and revisions(page, "published") == observed, page
+        assert page["revision_token"] == future
     status, reduced = read(aggregate, future)
     assert status == 200 and revisions(reduced, "at_least") == observed, reduced
     assert (

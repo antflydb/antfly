@@ -49,7 +49,18 @@ pub const ReadSafetyBarrier = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
+    // Obtained on demand, only after all mutation fences are released.
+    // A registered root without a mounted replica is insufficient.
+    pub const Placement = struct {
+        node: u64,
+        store: u64,
+        replica: u64,
+        version: u64,
+        root: u128,
+    };
+
     pub const VTable = struct {
+        retained_placement: ?*const fn (*anyopaque, u64, FrozenProof) anyerror!?Placement = null,
         wait_read_safe: *const fn (ptr: *anyopaque, group_id: u64, request_ctx: []const u8) anyerror!void,
         wait_read_safe_controlled: ?*const fn (*anyopaque, u64, []const u8, Controls) anyerror!void = null,
         capture_frozen: ?*const fn (*anyopaque, u64) anyerror!FrozenProof = null,
@@ -85,7 +96,7 @@ pub const ReadSafetyBarrier = struct {
             if (!is_leader or incarnation != self.incarnation or replica_epoch != self.replica_epoch or term != self.term) return error.NotLeader;
             const quorum = quorum_index orelse return null;
             if (completed_index < @max(self.minimum_index, quorum)) return null;
-            return .{ .incarnation = incarnation, .term = term, .applied_index = completed_index };
+            return .{ .incarnation = incarnation, .term = term, .applied_index = completed_index, .local_mount = self.replica_epoch };
         }
     };
 
@@ -106,6 +117,11 @@ pub const ReadSafetyBarrier = struct {
         incarnation: u128 = 0,
         term: u64 = 0,
         applied_index: u64 = 0,
+        // Process-local owner continuity. Never persist this value in a
+        // frontier or compare it across hosts.
+        local_mount: ?u64 = null,
+        // Process-local admission evidence only. Never compare across owners.
+        local_catalog: ?u64 = null,
         native: ?NativeCut = null,
         quepaxa: ?QuePaxaCut = null,
 
@@ -122,7 +138,7 @@ pub const ReadSafetyBarrier = struct {
             primary_sequence: u64,
         };
         pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-            return ((comptime std.mem.eql(u8, field, "native")) and self.native == null) or
+            return (comptime std.mem.eql(u8, field, "local_catalog")) or (comptime std.mem.eql(u8, field, "local_mount")) or ((comptime std.mem.eql(u8, field, "native")) and self.native == null) or
                 ((comptime std.mem.eql(u8, field, "quepaxa")) and self.quepaxa == null);
         }
         pub fn jsonStringify(self: @This(), stream: anytype) @TypeOf(stream.*).Error!void {
@@ -145,6 +161,12 @@ pub const ReadSafetyBarrier = struct {
         /// Later opens require a newly quorum-completed prefix on the same
         /// owner/term, which may include subsequent writes. Never use this to
         /// validate a live capture fence or fabricate completion from Raft tips.
+        pub fn requireMount(self: @This(), current: ?u64) !void {
+            if (self.local_mount) |original| {
+                if (original == 0 or current != original) return error.NotLeader;
+            }
+        }
+
         pub fn validateRetained(self: @This(), completed: FrozenProof) !void {
             if (self.quepaxa != null or completed.quepaxa != null) return error.InvalidControlReceiptPosition;
             if (self.native) |captured| {
@@ -159,6 +181,7 @@ pub const ReadSafetyBarrier = struct {
             if (completed.native != null) return error.SqlRelationOwnerChanged;
             if (self.incarnation == 0 or self.term == 0 or self.applied_index == 0) return error.InvalidControlReceiptPosition;
             if (completed.incarnation != self.incarnation or completed.term != self.term) return error.NotLeader;
+            try self.requireMount(completed.local_mount);
             if (completed.applied_index < self.applied_index) return error.ReadUnavailable;
         }
 

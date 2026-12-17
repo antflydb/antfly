@@ -28,7 +28,7 @@ fn unpublishedAdmissionBusy(operation: @FieldType(rpc.Request, "operation"), sta
         .admit, .admit_graph, .capture, .validate, .snapshot, .open => true,
         // These operations can run after query evaluation/row delivery. A
         // negative reply never authorizes replay of an advanced cursor.
-        .open_snapshot, .open_frozen, .next, .normalize, .range_proofs, .close, .cancel, .renew_snapshot, .graph_page, .graph_snapshot, .graph_invoke, .graph_open, .ranked_prepare, .ranked_pin, .ranked_stats, .ranked_search, .ranked_temporal, .ranked_validate, .ranked_align => false,
+        .open_snapshot, .open_frozen, .next, .normalize, .range_proofs, .close, .cancel, .renew_snapshot, .graph_page, .graph_snapshot, .graph_invoke, .graph_open, .ranked_prepare, .ranked_pin, .ranked_stats, .ranked_search, .ranked_temporal, .ranked_validate, .ranked_align, .ranked_placement => false,
     };
 }
 
@@ -137,6 +137,7 @@ pub const Client = struct {
         client: *Client,
         proof: sc.Proof,
         pinned: bool = false,
+        placement_supported: bool = false,
         reserved: bool = false,
         cancelled: ?@import("antfly_cancellation").CancellationToken = null,
 
@@ -166,6 +167,7 @@ pub const Client = struct {
             var parsed = try std.json.parseFromSlice(rpc.Response, a, response.body, .{});
             defer parsed.deinit();
             client.token = parsed.value.token orelse return error.InvalidRetainedReadResponse;
+            value.placement_supported = (parsed.value.sequence & rpc.ranked_placement_capability) != 0;
             return value;
         }
 
@@ -191,6 +193,7 @@ pub const Client = struct {
             self.proof.projection_ready = revision.projection_ready;
             self.proof.range_digest = revision.range_digest;
             self.proof.publication = revision.publication;
+            self.proof.sequence_domain = revision.sequence_domain;
             self.pinned = true;
         }
 
@@ -205,12 +208,24 @@ pub const Client = struct {
             if (aligned.read_revision != self.proof.target_revision or aligned.target_revision != self.proof.target_revision or
                 aligned.identity_generation != (try self.proof.fencedIdentity()) or
                 (aligned.target_identity_generation orelse aligned.identity_generation) != aligned.identity_generation or
+                !std.meta.eql(aligned.sequence_domain, self.proof.sequence_domain) or
                 aligned.schema_version != self.proof.schema_version or !std.meta.eql(aligned.publication, self.proof.publication) or
                 !std.meta.eql(aligned.range_digest, self.proof.range_digest orelse return error.CatalogGenerationChanged)) return error.CatalogGenerationChanged;
             self.proof.read_revision = aligned.read_revision;
             self.proof.identity_generation = aligned.identity_generation;
             self.reserved = false;
             return true;
+        }
+
+        pub fn retainedPlacement(self: *@This()) !?sc.Placement {
+            if (!self.pinned) return error.RetainedReadSequenceMismatch;
+            if (!self.placement_supported) return null;
+            const c = self.client;
+            var response = try self.invoke(c.alloc, .{ .operation = .ranked_placement, .schema_version = c.schema_version, .token = c.token });
+            defer response.deinit(c.alloc);
+            var parsed = try std.json.parseFromSlice(?sc.Placement, c.alloc, response.body, .{});
+            defer parsed.deinit();
+            return parsed.value;
         }
 
         pub fn validateCurrent(self: *@This()) !void {
@@ -265,7 +280,7 @@ pub const Client = struct {
                 fence.* = undefined;
             }
         };
-        return .{ .ptr = storage, .validate_fn = Adapter.check, .release_fn = Adapter.release };
+        return .{ .ptr = storage, .remote = true, .validate_fn = Adapter.check, .release_fn = Adapter.release };
     }
 
     pub fn capture(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !?reads.StatementReadFence {
@@ -273,7 +288,12 @@ pub const Client = struct {
         errdefer self.destroy();
         errdefer self.cancelUnknown();
         self.fence_cancellation = route.admission_cancellation;
-        var response = try self.callAllocWithCancellation(self.alloc, .{ .operation = .capture, .schema_version = schema_version, .lease_ms = 5000, .connection = self.connection }, self.fence_cancellation);
+        // A lost reply can also lose cancellation. Limit the owner's
+        // orphaned apply fence to the remaining admission budget.
+        const remaining = self.deadline_ns -| time.monotonicNs();
+        if (remaining == 0) return error.DeadlineExceeded;
+        const lease_ms = @min(5000, @max(1, remaining / std.time.ns_per_ms));
+        var response = try self.callAllocWithCancellation(self.alloc, .{ .operation = .capture, .schema_version = schema_version, .lease_ms = @intCast(lease_ms), .connection = self.connection }, self.fence_cancellation);
         defer response.deinit(alloc);
         var parsed = try std.json.parseFromSlice(rpc.Response, alloc, response.body, .{});
         defer parsed.deinit();
@@ -297,7 +317,7 @@ pub const Client = struct {
     // the owner's retained lease still have the caller's execution deadline.
     fn rpcDeadline(self: *const Client, request: rpc.Request) u64 {
         return switch (request.operation) {
-            .ranked_prepare, .ranked_pin, .ranked_align => @min(self.deadline_ns, self.ranked_admission_deadline_ns orelse self.deadline_ns),
+            .ranked_prepare, .ranked_pin, .ranked_align, .ranked_placement => @min(self.deadline_ns, self.ranked_admission_deadline_ns orelse self.deadline_ns),
             else => self.deadline_ns,
         };
     }
@@ -771,6 +791,8 @@ fn consumerTests() type {
                         probe.cleanups += 1;
                         return error.ConnectionResetByPeer;
                     }
+                    if (parsed.value.operation == .capture)
+                        try std.testing.expect(parsed.value.lease_ms > 0 and parsed.value.lease_ms <= 500);
                     const signal = request.cancellation orelse return error.MissingCancellation;
                     try std.testing.expect(!signal.isCancelled());
                     probe.signal.store(true, .release);
@@ -785,7 +807,7 @@ fn consumerTests() type {
             const route = metadata.CatalogRouteFence{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 2, .topology_epoch = 4, .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } }, .admission_cancellation = .fromAtomic(&probe.signal) };
             try std.testing.expectError(error.Cancelled, Client.admit(a, executor, "http://peer", "docs", route, 5, null));
             probe.signal.store(false, .release);
-            try std.testing.expectError(error.Cancelled, Client.capture(a, executor, "http://peer", "docs", route, 5, null));
+            try std.testing.expectError(error.Cancelled, Client.capture(a, executor, "http://peer", "docs", route, 5, time.monotonicNs() +| 500 * std.time.ns_per_ms));
             probe.signal.store(false, .release);
             const client = try Client.create(a, executor, "http://peer", "docs", route, 5, null);
             defer client.destroy();
@@ -800,7 +822,12 @@ fn consumerTests() type {
             defer fresh.destroy();
             const execution = fresh.deadline_ns;
             fresh.ranked_admission_deadline_ns = 0;
-            var ranked = Client.Ranked{ .client = fresh, .proof = undefined };
+            var ranked = Client.Ranked{ .client = fresh, .proof = undefined, .pinned = true };
+            // An old owner never advertises placement. Even with a spent
+            // admission deadline an unsupported probe makes no RPC.
+            try std.testing.expect(try ranked.retainedPlacement() == null);
+            ranked.placement_supported = true;
+            try std.testing.expectError(error.DeadlineExceeded, ranked.retainedPlacement());
             for ([_]@FieldType(rpc.Request, "operation"){ .ranked_prepare, .ranked_pin, .ranked_align }) |operation| {
                 try std.testing.expectError(error.DeadlineExceeded, ranked.invoke(a, .{ .operation = operation, .schema_version = 5 }));
                 try std.testing.expectEqual(execution, fresh.rpcDeadline(.{ .operation = .ranked_search, .schema_version = 5 }));

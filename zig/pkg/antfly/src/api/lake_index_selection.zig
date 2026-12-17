@@ -465,6 +465,45 @@ test "external lake opening inventory coverage proofs bind immutable plans publi
     }
 }
 
+/// Admission only. A new catalog may append independent physical indexes
+/// without changing any previously selectable recipe. Never reinterpret an
+/// alias or change an existing field, materialization or index definition.
+pub fn preservesDefinitions(backing: A, before: []const u8, after: []const u8) !bool {
+    if (std.mem.eql(u8, before, after)) return true;
+    var arena = std.heap.ArenaAllocator.init(backing);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old = try std.json.parseFromSliceLeaky(std.json.Value, a, before, .{});
+    const next = try std.json.parseFromSliceLeaky(std.json.Value, a, after, .{});
+    if (old != .object or next != .object or old.object.count() >= next.object.count()) return false;
+    var it = next.object.iterator();
+    while (it.next()) |entry| {
+        const recipe = entry.value_ptr.*;
+        if (recipe != .object) return false;
+        if (old.object.get(entry.key_ptr.*)) |previous| {
+            const lhs = try std.json.Stringify.valueAlloc(a, previous, .{});
+            const rhs = try std.json.Stringify.valueAlloc(a, recipe, .{});
+            if (!std.mem.eql(u8, lhs, rhs)) return false;
+        } else {
+            // Only auxiliary materializations cannot affect implicit
+            // selection of a ranked text or vector index.
+            const kind = recipe.object.get("type") orelse return false;
+            if (kind != .string or !std.mem.eql(u8, kind.string, "algebraic")) return false;
+        }
+    }
+    for (old.object.keys()) |key| if (!next.object.contains(key)) return false;
+    return true;
+}
+
+test "external lake admission preserves existing ranked recipes during materialization replacement" {
+    const a = std.testing.allocator;
+    const base = "{\"text\":{\"type\":\"full_text\"}}";
+    try std.testing.expect(try preservesDefinitions(a, base, "{\"text\":{\"type\":\"full_text\"},\"count\":{\"type\":\"algebraic\"}}"));
+    try std.testing.expect(!try preservesDefinitions(a, base, "{\"text\":{\"type\":\"dense\"},\"count\":{\"type\":\"algebraic\"}}"));
+    try std.testing.expect(!try preservesDefinitions(a, base, "{\"text\":{\"type\":\"full_text\"},\"other\":{\"type\":\"full_text\"}}"));
+    try std.testing.expect(!try preservesDefinitions(a, base, "{\"a\":{\"type\":\"algebraic\"},\"b\":{\"type\":\"algebraic\"}}"));
+}
+
 // A newly declared index changes the desired fingerprint of the entire
 // table. Reconstruct the previously published subset from authenticated
 // artifact names. Names only select candidates. The original fingerprint

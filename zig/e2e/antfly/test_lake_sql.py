@@ -2090,7 +2090,7 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
         staged.replace(objects / name)
 
     put_file("part.parquet", 1)
-    server = StandaloneAntflyServer(binary, "127.0.0.1", 0)
+    server = StandaloneAntflyServer(binary, "127.0.0.1", 0, metrics=True)
     failed = True
     try:
 
@@ -2102,6 +2102,20 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
                 auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
                 timeout=60,
             )
+            if response.status_code == 503 and server.health_url:
+                # Preserve the failing response. Report the storage reason
+                # before shutdown discards the process-local counters.
+                try:
+                    import time
+
+                    # The health server refreshes its cache every five seconds.
+                    time.sleep(5.1)
+                    metrics = requests.get(server.health_url + "/metrics", timeout=3)
+                    for line in metrics.text.splitlines():
+                        if line.startswith("antfly_lake_query_unavailable_"):
+                            print(line)
+                except requests.RequestException:
+                    pass
             assert response.ok, response.text + "\n" + server.debug_logs()
             value = response.json() if response.content else None
             return (

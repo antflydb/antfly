@@ -83,6 +83,7 @@ pub fn Group(comptime DB: type, comptime Request: type) type {
                 .target_identity_generation = target_identity,
                 .projection_ready = statement.projectionReady(),
                 .publication = statement.publicationId(),
+                .sequence_domain = if (@hasDecl(@TypeOf(statement), "sequenceDomain")) statement.sequenceDomain() else null,
                 .range_digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest(statement.owner_range.start, statement.owner_range.end),
             } };
         }

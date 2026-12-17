@@ -13732,6 +13732,8 @@ pub fn onlineMergeAdmissionDigest(alloc: std.mem.Allocator, record: metadata.Mer
 pub const ObjectDescriptionCommand = apply_contract.ObjectDescriptionCommand;
 pub const ColumnDescriptionCommand = apply_contract.ColumnDescriptionCommand;
 
+const statement_frontier = @import("statement_frontier.zig");
+
 pub const TransitionCommand = union(enum) {
     comment_object: ObjectDescriptionCommand,
     comment_column: ColumnDescriptionCommand,
@@ -13908,6 +13910,7 @@ pub const TransitionCommand = union(enum) {
     upsert_restore_job: RestoreJobWrite,
     create_restore_job: RestoreJobWrite,
     create_restore_job_with_staging: RestoreJobWithStaging,
+    publish_statement_frontier: []const u8,
     compare_and_set_backup_cohort: BackupCohortWrite,
     remove_restore_job_if_matches: struct { key: []const u8, value_hash: []const u8 },
     remove_restore_job: struct {
@@ -14075,6 +14078,7 @@ pub const TransitionCommand = union(enum) {
                 alloc.free(record.value);
                 alloc.free(record.plan_json);
             },
+            .publish_statement_frontier => |bytes| alloc.free(bytes),
             .compare_and_set_backup_cohort => |record| alloc.free(record.value),
             .remove_restore_job => |record| alloc.free(record.key),
             .remove_restore_job_if_matches => |record| {
@@ -14369,6 +14373,7 @@ pub fn validateTransitionCommandDataGroupIds(command: TransitionCommand) !void {
             try validateRestoreJobLogicalKey(record.key);
             if (record.value.len == 0 or record.value.len > max_restore_job_value_bytes or record.plan_json.len == 0 or record.plan_json.len > restore_staging.max_encoded_bytes) return error.InvalidRestoreJobRecord;
         },
+        .publish_statement_frontier => |bytes| if (bytes.len == 0 or bytes.len > 2 * 1024 * 1024) return error.InvalidTableTransitionFence,
         .compare_and_set_backup_cohort => |record| {
             if (record.job_id == 0 or record.value.len == 0 or record.value.len > @import("antfly_local_sources").metadata_backup_cohort.Job.max_encoded_bytes)
                 return error.InvalidBackupCohort;
@@ -15539,6 +15544,150 @@ test "table topology mutation atomically creates and drops catalog ranges" {
     try std.testing.expectEqual(@as(usize, 0), ranges_after_delayed_upsert.len);
 }
 
+test "metadata raft apply store statement frontier rejects stale proposals and survives cold open" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/frontier", .{tmp.sub_path});
+    defer a.free(root);
+    const group = group_ids.main_metadata_group_id;
+    const incarnation = "0123456789abcdef0123456789abcdef".*;
+    const placement: statement_frontier.Placement = .{ .node = 2, .store = 3, .replica = 5, .version = 1, .root = 7 };
+    var rows = [_]statement_frontier.Participant{
+        .{ .placement = placement, .group = 301, .shard = 12, .range = 21, .bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest("", "m"), .domain = @splat(3), .revision = 105, .identity = 8 },
+        .{ .placement = placement, .group = 302, .shard = 302, .range = 302, .bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest("m", ""), .domain = @splat(4), .revision = 207, .identity = 9 },
+    };
+    const table: metadata.TableRecord = .{ .table_id = 9, .name = "rows", .schema_json = "{}" };
+    var head = statement_frontier.Head{ .table = 9, .definition = metadata_table_manager.tableDefinitionFingerprint(table), .incarnation = incarnation, .metadata_group = group, .generation = 5, .schema_version = null, .participants = &rows };
+    const first = try std.json.Stringify.valueAlloc(a, head, .{});
+    defer a.free(first);
+    {
+        var changed = head;
+        changed.generation += 1;
+        var switched = [_]statement_frontier.Participant{ rows[1], rows[0] };
+        changed.participants = &switched;
+        switched[1].domain = @splat(6);
+        switched[1].revision = 1;
+        try std.testing.expect(try changed.preservesHistories(a, head));
+        switched[0].revision -= 1;
+        try std.testing.expect(!try changed.preservesHistories(a, head));
+        switched[0].revision += 1;
+        switched[0].identity += 1;
+        try std.testing.expect(!try changed.preservesHistories(a, head));
+    }
+    const wire = try encodeTransitionCommand(a, .{ .publish_statement_frontier = first });
+    defer a.free(wire);
+    var proposal = (try decodeTransitionCommand(a, wire)).?;
+    defer proposal.deinit(a);
+    {
+        var store = try RaftApplyStore.init(a, .{ .root_dir = root });
+        defer store.deinit();
+        var txn = try store.store.beginWriteTxn();
+        var open = true;
+        defer if (open) txn.abort();
+        try writeMetadataIncarnationRecordTxn(&txn, group, .{ .incarnation = incarnation });
+        const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(9));
+        const identity = store_root_enrollment.Identity{ .metadata_incarnation = incarnation, .node_id = 2, .store_id = 3, .root_incarnation = 7, .public_key = pair.public_key.toBytes() };
+        const enrollment = try std.json.Stringify.valueAlloc(a, identity, .{});
+        defer a.free(enrollment);
+        var key_buf: [256]u8 = undefined;
+        try txn.put(try store_root_enrollment.key(&key_buf, group, 3, 7), enrollment);
+        _ = try store.writeStoreComponentsTxn(&txn, group, 3, .{ .node_id = 2, .store_id = 3, .reporter_incarnation = 4, .replica_root_incarnation = 7, .replica_root_public_key = identity.public_key, .live = true, .role = "data" }, false, null, null);
+        for (rows) |row| {
+            const intent = try encodePlacementIntent(a, .{ .record = .{ .group_id = row.group, .local_node_id = 2, .replica_id = 5, .metadata_version = 1 }, .store_id = 3, .peer_node_ids = &.{2} });
+            defer a.free(intent);
+            try txn.put(try placementKeyForGroup(&key_buf, group, row.group, 2), intent);
+            try store.writePlacementVersionFenceTxn(&txn, group, row.group, 2, 1);
+        }
+        var fence: TableTransitionFence = .{ .generation = 5 };
+        var buf: [192]u8 = undefined;
+        const definition = try encodeTableRecord(a, table);
+        defer a.free(definition);
+        try txn.put(try tableKeyForGroup(&buf, group, 9), definition);
+        for ([_]metadata.RangeRecord{
+            .{ .table_id = 9, .group_id = 301, .start_key = "", .end_key = "m", .doc_identity_shard_id = 12, .doc_identity_range_id = 21 },
+            .{ .table_id = 9, .group_id = 302, .start_key = "m" },
+        }) |range| {
+            const bytes = try encodeRangeRecord(a, range);
+            defer a.free(bytes);
+            try txn.put(try rangeKeyForGroup(&buf, group, range.group_id), bytes);
+            try fence.range_membership.add(range.group_id);
+        }
+        var encoded: [table_transition_fence_encoded_len]u8 = undefined;
+        encodeTableTransitionFence(&encoded, fence);
+        try txn.put(try tableTransitionFenceKeyForGroup(&buf, group, 9), &encoded);
+        try store.publishStatementFrontierTxn(&txn, group, proposal.publish_statement_frontier);
+        try txn.commit();
+        open = false;
+    }
+    var reopened = try RaftApplyStore.init(a, .{ .root_dir = root });
+    defer reopened.deinit();
+    const recovered = (try reopened.getStatementFrontier(a, group, 9)) orelse return error.MissingStatementFrontier;
+    defer a.free(recovered);
+    try std.testing.expectEqualSlices(u8, first, recovered);
+    head.predecessor = statement_frontier.digest(first);
+    rows[0].revision += 1;
+    for (0..7) |fault| {
+        var candidate = head;
+        var vector = rows;
+        candidate.participants = &vector;
+        switch (fault) {
+            0 => candidate.predecessor = null,
+            1 => vector[1].revision -= 1,
+            2 => vector[0].shard += 1,
+            3 => vector[0].domain = @splat(5),
+            4 => candidate.generation += 1,
+            5 => candidate.incarnation = @splat('a'),
+            6 => candidate.definition = @splat(1),
+            else => unreachable,
+        }
+        const stale = try std.json.Stringify.valueAlloc(a, candidate, .{});
+        defer a.free(stale);
+        try reopened.applyStandaloneCommand(group, .{ .publish_statement_frontier = stale });
+        const current = (try reopened.getStatementFrontier(a, group, 9)).?;
+        defer a.free(current);
+        try std.testing.expectEqualSlices(u8, first, current);
+    }
+    const next = try std.json.Stringify.valueAlloc(a, head, .{});
+    defer a.free(next);
+    try reopened.applyStandaloneCommand(group, .{ .publish_statement_frontier = next });
+    const current = (try reopened.getStatementFrontier(a, group, 9)).?;
+    defer a.free(current);
+    try std.testing.expectEqualSlices(u8, next, current);
+
+    // Replacement installs must also remove keys absent from a newer cut.
+    const other = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/replacement", .{tmp.sub_path});
+    defer a.free(other);
+    var replica = try RaftApplyStore.init(a, .{ .root_dir = other });
+    defer replica.deinit();
+    const snapshot = try reopened.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(snapshot);
+    try std.testing.expect(try replica.snapshotBuilder().installSnapshot(a, group, 1, snapshot));
+    const installed = (try replica.getStatementFrontier(a, group, 9)) orelse return error.MissingStatementFrontier;
+    defer a.free(installed);
+    try std.testing.expectEqualSlices(u8, next, installed);
+    // The same range and even the same replica IDs cannot resurrect an
+    // older capture after a placement has been removed and reinstalled.
+    {
+        var txn = try replica.store.beginWriteTxn();
+        errdefer txn.abort();
+        try replica.writePlacementVersionFenceTxn(&txn, group, 301, 2, 2);
+        try txn.commit();
+    }
+    try std.testing.expect(try replica.getStatementFrontier(a, group, 9) == null);
+    try replica.applyStandaloneCommand(group, .{ .publish_statement_frontier = first });
+    try std.testing.expect(try replica.getStatementFrontier(a, group, 9) == null);
+    {
+        var txn = try reopened.store.beginWriteTxn();
+        errdefer txn.abort();
+        try RaftApplyStore.retireStatementFrontierTxn(&txn, group, 9);
+        try txn.commit();
+    }
+    const replacement = try reopened.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(replacement);
+    try std.testing.expect(try replica.snapshotBuilder().installSnapshot(a, group, 2, replacement));
+    try std.testing.expect(try replica.getStatementFrontier(a, group, 9) == null);
+}
 test "metadata backup cohort atomically admits immutable plans and releases exact table locks" {
     const alloc = std.testing.allocator;
     const cohort = @import("antfly_local_sources").metadata_backup_cohort;
@@ -34273,6 +34422,132 @@ pub const RaftApplyStore = struct {
         return try decodeRangeRecord(alloc, encoded);
     }
 
+    // A stale proposal is a deterministic no-op. Recheck the exact range
+    // cover on recovery too, since a transition can retire an earlier head.
+    fn retireStatementFrontierTxn(txn: *docstore.DocStore.Txn, group: u64, table: u64) !void {
+        var buf: [192]u8 = undefined;
+        const key = try statementFrontierKey(&buf, group, table);
+        if (try stagingGet(txn, key) != null) try txn.delete(key);
+    }
+
+    fn statementPlacementMatches(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, head: statement_frontier.Head, item: statement_frontier.Participant) !bool {
+        const group = head.metadata_group;
+        const expected = item.placement;
+        var buf: [192]u8 = undefined;
+        const key = try placementKeyForGroup(&buf, group, item.group, expected.node);
+        const placement = (try self.loadPlacementIntentTxn(txn, key)) orelse return false;
+        defer raft_reconciler.freeIntentOwned(self.alloc, placement);
+        if (placement.serving_state != .serving or placement.record.group_id != item.group or
+            placement.record.local_node_id != expected.node or placement.store_id != expected.store or
+            placement.record.replica_id != expected.replica or placement.record.metadata_version != expected.version or
+            std.mem.indexOfScalar(u64, placement.peer_node_ids, expected.node) == null or
+            std.mem.indexOfScalar(u64, placement.learner_node_ids, expected.node) != null) return false;
+        if (try self.loadPlacementVersionFenceTxn(txn, group, item.group, expected.node) != expected.version) return false;
+        const current = (try self.loadStoreHeaderTxn(txn, group, expected.store)) orelse return false;
+        defer metadata_table_manager.freeStore(self.alloc, current);
+        if (current.node_id != expected.node or current.store_id != expected.store or current.replica_root_incarnation != expected.root) return false;
+        return self.storeRootEnrollmentPresentTxn(txn, group, .{
+            .metadata_incarnation = head.incarnation,
+            .node_id = expected.node,
+            .store_id = expected.store,
+            .root_incarnation = expected.root,
+            .public_key = current.replica_root_public_key,
+        }) catch |err| switch (err) {
+            error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged => false,
+            else => return err,
+        };
+    }
+
+    fn statementRouteMatches(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, head: statement_frontier.Head) !bool {
+        if (head.metadata_group != group or !try metadataIncarnationMatchesTxn(txn, group, head.incarnation)) return false;
+        const fence = try self.loadTableTransitionFenceTxn(txn, group, head.table);
+        if (fence.active() or fence.generation != head.generation) return false;
+        var membership: topology_protocol.RangeMembershipAccumulator = .{};
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        var table_buf: [192]u8 = undefined;
+        const raw_table = txn.get(try tableKeyForGroup(&table_buf, group, head.table)) catch |err| switch (err) {
+            error.NotFound => return false,
+            else => return err,
+        };
+        const table = try decodeTableRecord(arena.allocator(), raw_table);
+        if (table.table_id != head.table or !std.mem.eql(u8, &head.definition, &metadata_table_manager.tableDefinitionFingerprint(table))) return false;
+        var lower: ?[]const u8 = "";
+        for (head.participants) |item| {
+            if (!try self.statementPlacementMatches(txn, head, item)) return false;
+            var buf: [192]u8 = undefined;
+            const encoded = txn.get(try rangeKeyForGroup(&buf, group, item.group)) catch |err| switch (err) {
+                error.NotFound => return false,
+                else => return err,
+            };
+            const range = try decodeRangeRecord(arena.allocator(), encoded);
+            if (range.table_id != head.table or range.group_id != item.group or
+                metadata_table_manager.rangeDocIdentityShardId(range) != item.shard or
+                metadata_table_manager.rangeDocIdentityRangeId(range) != item.range or
+                !std.mem.eql(u8, lower orelse return false, range.start_key)) return false;
+            if (range.end_key) |end| if (std.mem.order(u8, range.start_key, end) != .lt) return false;
+            const digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest(range.start_key, range.end_key orelse "");
+            if (!std.mem.eql(u8, &digest, &item.bounds)) return false;
+            try membership.add(item.group);
+            lower = range.end_key;
+        }
+        return lower == null and membership.finish(head.table).eql(fence.membership(head.table));
+    }
+
+    fn publishStatementFrontierTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8) !void {
+        var decoded = statement_frontier.decode(self.alloc, bytes) catch |err| switch (err) {
+            error.InvalidTableTransitionFence => return,
+            else => return err,
+        };
+        defer decoded.deinit();
+        const head = decoded.value;
+        var buf: [192]u8 = undefined;
+        const key = try statementFrontierKey(&buf, group, head.table);
+        const current = txn.get(key) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+        if (current) |old| {
+            var before = try statement_frontier.decode(self.alloc, old);
+            defer before.deinit();
+            if (head.predecessor) |expected| {
+                if (!std.mem.eql(u8, &statement_frontier.digest(old), &expected) or !head.advances(before.value)) return;
+            } else if (try self.statementRouteMatches(txn, group, before.value)) return;
+            // Even a route reset must not rewind surviving groups. The
+            // previous route check can reuse the borrowed txn.get buffer,
+            // so check the decoded numeric and fixed-size fields only.
+            if (!try head.preservesHistories(self.alloc, before.value)) return;
+        } else if (head.predecessor != null) return;
+        if (!try self.statementRouteMatches(txn, group, head)) return;
+        try txn.put(key, bytes);
+    }
+
+    pub fn hasStatementFrontier(self: *RaftApplyStore, group: u64, table: u64) !bool {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var buf: [192]u8 = undefined;
+        return try stagingGet(&txn, try statementFrontierKey(&buf, group, table)) != null;
+    }
+
+    pub fn getStatementFrontier(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, table: u64) !?[]u8 {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var buf: [192]u8 = undefined;
+        const bytes = txn.get(try statementFrontierKey(&buf, group, table)) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
+        // Route validation performs more reads and can reuse txn.get storage.
+        const owned = try a.dupe(u8, bytes);
+        errdefer a.free(owned);
+        var decoded = try statement_frontier.decode(self.alloc, owned);
+        defer decoded.deinit();
+        if (decoded.value.table != table or !try self.statementRouteMatches(&txn, group, decoded.value)) {
+            a.free(owned);
+            return null;
+        }
+        return owned;
+    }
     pub fn getTableTransitionFence(
         self: *RaftApplyStore,
         group_id: u64,
@@ -37938,6 +38213,7 @@ pub const RaftApplyStore = struct {
         job_state,
         job_owner,
         job_schedule,
+        statement_frontier_head,
         backup_cohort,
         backup_cohort_progress,
         backup_cohort_lock,
@@ -38070,6 +38346,7 @@ pub const RaftApplyStore = struct {
         .{ .projection = .extension_dependency, .key = .{ .prefix = extensionDependencyPrefixForGroup } },
         .{ .projection = .shuffle_join_lease, .key = .{ .prefix = shuffleJoinLeasePrefixForGroup } },
         .{ .projection = .restore_job, .key = .{ .prefix = restoreJobPrefixForGroup } },
+        .{ .projection = .statement_frontier_head, .key = .{ .prefix = statementFrontierPrefix } },
         .{ .projection = .backup_cohort, .key = .{ .prefix = backupCohortPrefixForGroup } },
         .{ .projection = .backup_cohort_progress, .key = .{ .prefix = backupCohortProgressPrefixForGroup } },
         .{ .projection = .backup_cohort_lock, .key = .{ .prefix = backupCohortLockPrefixForGroup } },
@@ -38239,6 +38516,7 @@ pub const RaftApplyStore = struct {
             .upsert_restore_job, .create_restore_job, .remove_restore_job, .remove_restore_jobs, .remove_restore_job_if_matches => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.sql_completion_reference),
             .create_restore_job_with_staging => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.restore_staging),
             .compare_and_set_job_state, .remove_job_state_if_matches => metadataSnapshotProjectionBit(.job_state) | metadataSnapshotProjectionBit(.job_owner) | metadataSnapshotProjectionBit(.job_schedule),
+            .publish_statement_frontier => metadataSnapshotProjectionBit(.statement_frontier_head),
             .compare_and_set_backup_cohort => metadataSnapshotProjectionBit(.backup_cohort) | metadataSnapshotProjectionBit(.backup_cohort_progress) | metadataSnapshotProjectionBit(.backup_cohort_lock),
             .upsert_reallocation_request, .remove_reallocation_request => metadataSnapshotProjectionBit(.reallocation_request) |
                 metadataSnapshotProjectionBit(.reallocation_request_pending),
@@ -38257,7 +38535,7 @@ pub const RaftApplyStore = struct {
         };
         // Table publication and DROP update lifecycle roots in the same cut.
         const expanded = if ((mask & metadataSnapshotProjectionBit(.table)) != 0)
-            mask | metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.resolver_namespaces) | metadataSnapshotProjectionBit(.sql_column_identities) | metadataSnapshotProjectionBit(.sql_object_identities) | metadataSnapshotProjectionBit(.sql_object_annotations) | metadataSnapshotProjectionBit(.sql_sequence_counters) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.index_delivery_source) | metadataSnapshotProjectionBit(.index_delivery_target) |
+            mask | metadataSnapshotProjectionBit(.statement_frontier_head) | metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.resolver_namespaces) | metadataSnapshotProjectionBit(.sql_column_identities) | metadataSnapshotProjectionBit(.sql_object_identities) | metadataSnapshotProjectionBit(.sql_object_annotations) | metadataSnapshotProjectionBit(.sql_sequence_counters) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.index_delivery_source) | metadataSnapshotProjectionBit(.index_delivery_target) |
                 metadataSnapshotProjectionBit(.index_publication_proof) | metadataSnapshotProjectionBit(.index_publication_inputs) | metadataSnapshotProjectionBit(.index_publication_dispatch) | metadataSnapshotProjectionBit(.index_publication_owner_group) | metadataSnapshotProjectionBit(.index_publication_plan) | metadataSnapshotProjectionBit(.index_publication_head) | metadataSnapshotProjectionBit(.index_publication_active) | metadataSnapshotProjectionBit(.index_publication_owner) | metadataSnapshotProjectionBit(.lake_index_lifecycle) | metadataSnapshotProjectionBit(.relation_writer) | metadataSnapshotProjectionBit(.relation_names) |
                 metadataSnapshotProjectionBit(.relation_reconciliation) | metadataSnapshotProjectionBit(.relation_candidates) |
                 metadataSnapshotProjectionBit(.relation_retirements) | metadataSnapshotProjectionBit(.relation_root) | metadataSnapshotProjectionBit(.relation_live) | metadataSnapshotProjectionBit(.relation_source)
@@ -42110,6 +42388,7 @@ pub const RaftApplyStore = struct {
                     .metadata_group_id = group_id,
                 });
             },
+            .publish_statement_frontier => |bytes| try self.publishStatementFrontierTxn(txn, group_id, bytes),
             .compare_and_set_backup_cohort => |record| {
                 try self.applyBackupCohortTxn(txn, group_id, record);
             },
@@ -42776,6 +43055,7 @@ pub const RaftApplyStore = struct {
             if (try stagingGet(txn, cohort_key) != null) try txn.delete(cohort_key);
         }
         if (existing_table_name) |name| try self.deleteTableNameIndexTxn(txn, group_id, name);
+        try retireStatementFrontierTxn(txn, group_id, table_id);
         self.notifyCommittedKeyListeners(.{ .metadata_group_id = group_id, .key = key });
         self.notifyProjectionListeners(.{ .kind = .table, .metadata_group_id = group_id, .table_name = existing_table_name, .table_id = table_id });
     }
@@ -45378,6 +45658,7 @@ pub const RaftApplyStore = struct {
                             try txn.delete(old_key);
                             try self.deleteColumnIdentitiesTxn(txn, group_id, old.table.table_id);
                             try self.deleteTableNameIndexTxn(txn, group_id, old.table.name);
+                            try retireStatementFrontierTxn(txn, group_id, old.table.table_id);
                             try self.advanceTableTransitionGenerationWithRangeChangesTxn(txn, group_id, old.table.table_id, &.{}, removed.items);
                             self.notifyCommittedKeyListeners(.{ .metadata_group_id = group_id, .key = old_key });
                             self.notifyProjectionListeners(.{ .kind = .table, .metadata_group_id = group_id, .table_name = old.table.name, .table_id = old.table.table_id });
@@ -45706,6 +45987,7 @@ pub const RaftApplyStore = struct {
                 try self.retireTableRuntimeBindingsTxn(txn, group_id, existing);
                 if (binding_owner == .topology) try self.removeSystemCatalogTableTxn(txn, group_id, drop.table_id);
                 try txn.delete(table_key);
+                try retireStatementFrontierTxn(txn, group_id, drop.table_id);
                 try self.deleteColumnIdentitiesTxn(txn, group_id, drop.table_id);
                 try synchronizeIndexAliasTableTxn(txn, group_id, drop.table_id, false);
                 try synchronizeIndexAliasLifecycleTableTxn(txn, group_id, drop.table_id, false);
@@ -57725,6 +58007,7 @@ const TransitionTag = enum(u8) {
     apply_extension_lifecycle_v2 = 51,
     create_restore_job = 52,
     remove_restore_job_if_matches = 53,
+    publish_statement_frontier = 116,
     compare_and_set_backup_cohort = 61,
     compare_and_set_online_merge = 62,
     admit_online_merge = 63,
@@ -58351,6 +58634,11 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
         .apply_extension_lifecycle_v2 => |delta| {
             try out.append(alloc, @backingInt(TransitionTag.apply_extension_lifecycle_v2));
             try appendJsonRecord(alloc, &out, delta);
+        },
+        .publish_statement_frontier => |bytes| {
+            try validateTransitionCommandDataGroupIds(command);
+            try out.append(alloc, @backingInt(TransitionTag.publish_statement_frontier));
+            try appendRequiredString(alloc, &out, bytes);
         },
         .compare_and_set_backup_cohort => |record| {
             try out.append(alloc, @backingInt(TransitionTag.compare_and_set_backup_cohort));
@@ -59104,6 +59392,13 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
         },
         .apply_extension_lifecycle_v2 => .{
             .apply_extension_lifecycle_v2 = try readJsonRecord(ExtensionLifecycleDelta, alloc, encoded, &pos),
+        },
+        .publish_statement_frontier => blk: {
+            const value = try readRequiredString(alloc, encoded, &pos);
+            errdefer alloc.free(value);
+            const command: TransitionCommand = .{ .publish_statement_frontier = value };
+            try validateTransitionCommandDataGroupIds(command);
+            break :blk command;
         },
         .compare_and_set_backup_cohort => blk: {
             const job_id = try readInt(encoded, &pos, u64);
@@ -66308,6 +66603,16 @@ fn ownerMergePrefix(buf: []u8, group_id: u64, owner: u64) ![]const u8 {
 
 pub fn mergeTransitionPrefixForGroup(buf: []u8, group_id: u64) ![]const u8 {
     return try std.fmt.bufPrint(buf, "\x00\x00__metadata__:metadata_transition:merge:{d}:", .{group_id});
+}
+
+fn statementFrontierPrefix(buf: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:statement_frontier:{d}:", .{group});
+}
+
+fn statementFrontierKey(buf: []u8, group: u64, table: u64) ![]const u8 {
+    const base = try statementFrontierPrefix(buf, group);
+    const suffix = try std.fmt.bufPrint(buf[base.len..], "{d}", .{table});
+    return buf[0 .. base.len + suffix.len];
 }
 
 pub fn tableTransitionFencePrefixForGroup(buf: []u8, group_id: u64) ![]const u8 {

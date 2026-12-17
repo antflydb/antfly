@@ -11789,19 +11789,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             route.admission_deadline_io = null;
             const retained = try alloc.create(RoutedRankedRead);
             retained.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = route, .group = self.group, .table = name, .cancellation = input.request.cancellation, .deadline_ns = input.request.execution_deadline_ns, .authority = authority };
-            return .{
-                .ptr = retained,
-                .vtable = &.{ .align_reserved = RoutedRankedRead.advance, .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .temporal = RoutedRankedRead.temporal, .release = RoutedRankedRead.close },
-                .read_revision = native.read_revision,
-                .target_revision = native.target_revision,
-                .identity_generation = native.identity_generation,
-                .target_identity_generation = native.target_identity_generation,
-                .projection_ready = native.projection_ready,
-                .reserved = native.reserved,
-                .publication = native.publication,
-                .range_digest = native.range_digest,
-                .schema_version = native.schema_version,
-            };
+            return native.wrapLocal(retained, &.{ .retained_placement = RoutedRankedRead.retainedPlacement, .align_reserved = RoutedRankedRead.advance, .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .temporal = RoutedRankedRead.temporal, .release = RoutedRankedRead.close });
         }
 
         fn snapshotAuthority(self: *@This()) !RoutedStatementSnapshot.Authority {
@@ -11936,6 +11924,19 @@ pub const ProvisionedKernelOwnerSource = struct {
 
         fn check(self: *@This()) !void {
             try RoutedStatementSnapshot.checkAuthority(self, .{ .execution_deadline_ns = self.deadline_ns, .cancellation = self.cancellation });
+        }
+        fn retainedPlacement(raw: *anyopaque) !?Read.Placement {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const proof = switch (self.authority) {
+                .standalone => return null,
+                .certified => |value| value,
+            };
+            const barrier = self.source.read_safety_barrier;
+            const attest = barrier.vtable.retained_placement orelse return null;
+            try self.check();
+            const result = try attest(barrier.ptr, self.group, proof);
+            try self.check();
+            return result;
         }
         // Keep the native pin inside its own dispatch boundary. Only
         // expose a completed handoff after revalidating route and policy.

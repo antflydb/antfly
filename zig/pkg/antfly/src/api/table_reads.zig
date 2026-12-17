@@ -2048,21 +2048,8 @@ const LocalQueryExecution = struct {
 // Ask the storage owner for a complete statement before taking the
 // legacy cross-request lease. Only unsupported implicit shapes may fall back.
 fn tryStatementAggregations(db: *db_mod.DB, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !?LocalQueryExecution {
-    if (req.aggregations_json.len == 0 or req.profile) return null;
-    const text = db_query_search.hasStatementText(req);
-    const dense = req.dense != null or req.query == .dense_knn;
-    if ((!text and req.dense_queries.len == 0 and !dense) or
-        (dense and (text or req.dense_queries.len != 0)) or
-        (req.limit == 0 and (req.dense_queries.len != 0 or dense))) return null;
-    if (req.read_mode != null and req.read_mode != .published and req.read_mode != .at_least) return null;
-    var captured = (try db.tryStatementAggregation(alloc, req)) orelse {
-        if (req.read_mode != null) return error.UnsupportedQueryRequest;
-        return null;
-    };
-    if (captured.result.statement_aggregations.len == 0) {
-        captured.result.deinit();
-        return error.UnsupportedQueryRequest;
-    }
+    if (req.aggregations_json.len == 0) return null;
+    const captured = (try db.tryStatementAggregation(alloc, req)) orelse return null;
     return .{ .request = captured.request, .result = captured.result };
 }
 
@@ -3059,7 +3046,7 @@ pub const BoundTableReadSource = struct {
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
         try checkQueryDeadline(req);
 
-        const collection_req = aggregationOnlyCollectionRequest(req);
+        const collection_req = localAggregationCollection(req);
         const search_req = decisionCollectionRequest(collection_req orelse req);
         const start_ns = platform_time.monotonicNs();
         const phase_profile = benchQueryApiPhaseProfileEnabled();
@@ -3672,7 +3659,7 @@ pub const ProvisionedTableReadSource = struct {
                 .local => self.source.groupLocalSourceWithFence(self.catalog_fence).tryStatementReadFenceGroupLocal(a, self.catalog_fence.route.group_id, self.table, opts, if (self.catalog_fence.route.execution == .native_local) .read_index else .stale),
                 .remote => |remote| Client.capture(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns),
             }) orelse return null;
-            return .{ .ptr = raw, .validate_fn = validate, .release_fn = release };
+            return .{ .ptr = raw, .remote = self.route == .remote, .validate_fn = validate, .release_fn = release };
         }
         fn release(raw: *anyopaque) void {
             const self = get(raw);
@@ -3706,6 +3693,7 @@ pub const ProvisionedTableReadSource = struct {
                 .target_identity_generation = native.target_identity_generation,
                 .projection_ready = native.projection_ready,
                 .publication = native.publication,
+                .sequence_domain = native.sequence_domain,
                 .range_digest = native.range_digest,
             } };
         }
@@ -3724,9 +3712,12 @@ pub const ProvisionedTableReadSource = struct {
         var floors: []u64 = &.{};
         defer a.free(floors);
         defer prepared.statement_minimums = &.{};
+        defer prepared.statement_floor_domain = null;
         if (minimum.len != 0) {
             if (minimum.len != prepared.group_ids.len or minimum[0].table_id != prepared.table_id) return error.InvalidQueryRequest;
-            const domain = @import("search_cohort.zig").revisionDomain(prepared.metadata_group_id, prepared.metadata_incarnation, prepared.table_id, prepared.topology_epoch);
+            const domain = minimum[0].revision_domain;
+            if (domain == null) return error.InvalidQueryRequest;
+            prepared.statement_floor_domain = domain;
             for (minimum) |floor| {
                 if (!std.meta.eql(floor.revision_domain, domain) or floor.table_id != prepared.table_id) return error.InvalidQueryRequest;
             }
@@ -3851,7 +3842,7 @@ pub const ProvisionedTableReadSource = struct {
             }
             participant.* = state.participant();
         }
-        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .minimums = prepared.statement_minimums, .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation });
+        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .minimums = prepared.statement_minimums, .floor_domain = prepared.statement_floor_domain, .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .recovery = if (prepared.allow_recovery) self.catalog.statementRecovery() else null, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation });
     }
 
     fn acquireLocalRankedCohort(
@@ -3913,6 +3904,7 @@ pub const ProvisionedTableReadSource = struct {
         var pins = try sc.acquireRouted(db_mod.DB.RankedStatement, alloc, participants, prepared.group_ids, .{
             .replay_budget = if (prepared.activity == null) prepared.replay_budget else null,
             .minimums = prepared.statement_minimums,
+            .floor_domain = prepared.statement_floor_domain,
             .frontier = prepared.ranked_frontier,
             .metadata_group_id = prepared.metadata_group_id,
             .metadata_incarnation = prepared.metadata_incarnation,
@@ -3941,9 +3933,11 @@ pub const ProvisionedTableReadSource = struct {
     const PreparedSpanRead = struct {
         statement_admission_ns: ?u64 = null,
         statement_minimums: []const u64 = &.{},
+        statement_floor_domain: ?[16]u8 = null,
         replay_budget: ?table_catalog.RoutingBudget = null,
         full_ranked_span: bool = false,
         ranked_frontier: ?*@import("search_cohort.zig").Frontier = null,
+        allow_recovery: bool = false,
         relation_owner_minter: ?@import("antfly_local_sources").common_relation_owner_authority.Minter = null,
         alloc: std.mem.Allocator,
         routes: []table_catalog.CatalogGroupRoute,
@@ -5949,7 +5943,7 @@ pub const ProvisionedTableReadSource = struct {
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !?query_api.QueryResponse {
         const local = origin.local_read_source orelse return null;
-        if ((!local.remote_statement_fences_safe and !local.standalone_statement_owner) or (span.group_ids.len < 2 and req.minimum_shard_revisions.len == 0 and !statementRelations(req)) or
+        if ((!local.remote_statement_fences_safe and !local.standalone_statement_owner) or (span.group_ids.len < 2 and !local.remote_statement_fences_safe and req.minimum_shard_revisions.len == 0 and !statementRelations(req)) or
             req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or
             (req.relation_aggregations_json.len != 0 and !statementRelations(req)) or req.field_projection_json.len != 0 or
             req.include_stored != (req.include_all_fields or req.fields.len != 0)) return null;
@@ -5975,6 +5969,7 @@ pub const ProvisionedTableReadSource = struct {
                 .activity = null,
                 .full_ranked_span = true,
                 .ranked_frontier = frontier,
+                .allow_recovery = permitsPublishedCut(req, consistency),
             };
         }
         const coordinator = if (comptime hosted) &adapter else origin;
@@ -6120,7 +6115,11 @@ pub const ProvisionedTableReadSource = struct {
         try rejectPreRerankHitGraph(req);
         if (prepared.full_ranked_span and req.native_query_cut == null and (queryNeedsDistributedTextStats(req) or statement_fusion.vectorOnly(req) or primaryReduction(req) or try temporalReduction(alloc, req)))
             try routing_session.requireFullRoute(table_name, &prepared, routed.catalog.budget(queryRoutingDeadline(routed.catalog, req)));
-        if ((group_ids.len > 1 or req.minimum_shard_revisions.len != 0 or statementRelations(req)) and prepared.full_ranked_span) {
+        // A single routed owner still crosses the storage boundary. Use
+        // the same proof and delivery validation as a multi-group read.
+        const routed_statement = if (routed.local_read_source) |local_owner| local_owner.remote_statement_fences_safe else false;
+        if ((routed_statement or group_ids.len > 1 or req.minimum_shard_revisions.len != 0 or statementRelations(req)) and prepared.full_ranked_span) {
+            prepared.allow_recovery = permitsPublishedCut(req, consistency);
             prepared.ranked_frontier = publishedRankedFrontier(&routing_session, prepared.table_id, req, consistency);
             if (try executeOwnerRankedQuery(routed, alloc, table_name, &prepared, routing_session.tableRanges(prepared.table_id), prepared.ranked_frontier, req, consistency, start_ns, delivery)) |page| return page;
             if (comptime !control_only_storage_sources) {
@@ -6157,7 +6156,7 @@ pub const ProvisionedTableReadSource = struct {
                 // Coordinator-owned aggregation/reranking consumes raw shard
                 // results below through the same routed physical provider.
             } else {
-                const local_collection_req = aggregationOnlyCollectionRequest(req);
+                const local_collection_req = localAggregationCollection(req);
                 const local_search_req = graphScopedSearchRequest(decisionCollectionRequest(deferGraphMetricForFusedRelation(local_collection_req orelse req)), group_ids.len, table_name, routed.io_impl);
                 var execution = queryHostedLocalDetailed(routed.resident_db, routed.cache, routed.replica_root_dir, routed.catalog, routed.read_safety_barrier, alloc, group_ids[0], routed.visibleRootGeneration(group_ids[0]), routed.managedReadRuntimeConfig(), table_name, local_search_req, .stale, prepared.activity != null) catch |err| switch (err) {
                     error.ResidentDbRetryRequired => {
@@ -11005,11 +11004,16 @@ fn validateRequiredIdentityGenerations(
 /// An explicit published query can use a proven earlier set. An implicit
 /// linearizable request, scalar minimum or retained cut keeps its barrier.
 /// A vector floor is checked against every acquired reader before use.
-pub fn publishedRankedFrontier(session: *const table_catalog.RoutingSession, table_id: u64, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) ?*@import("search_cohort.zig").Frontier {
-    if (req.minimum_revision != null or req.native_query_cut != null or req.remote_snapshot != null) return null;
+fn permitsPublishedCut(req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) bool {
+    if (req.minimum_revision != null or req.native_query_cut != null or req.remote_snapshot != null) return false;
     if (req.read_mode) |mode| {
-        if (mode != .published and !(mode == .at_least and req.minimum_shard_revisions.len != 0)) return null;
-    } else if (consistency != .stale) return null;
+        if (mode != .published and !(mode == .at_least and req.minimum_shard_revisions.len != 0)) return false;
+    } else if (consistency != .stale) return false;
+    return true;
+}
+
+pub fn publishedRankedFrontier(session: *const table_catalog.RoutingSession, table_id: u64, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) ?*@import("search_cohort.zig").Frontier {
+    if (!permitsPublishedCut(req, consistency)) return null;
     return session.rankedFrontier(table_id);
 }
 
@@ -11257,6 +11261,13 @@ const RoutedRankedPin = struct {
             .remote => |*read| read.deinit(),
         }
         self.* = undefined;
+    }
+
+    pub fn retainedPlacement(self: *@This()) !?Native.Placement {
+        return switch (self.owner) {
+            .local => |read| read.retainedPlacement(),
+            .remote => |*read| read.retainedPlacement(),
+        };
     }
 
     fn validateCurrent(self: *@This()) !void {
@@ -16271,6 +16282,16 @@ const BarrieredDbAggregationSearcher = struct {
 /// generation A followed by a scan that can only start while A is still live.
 /// Collect once under each shard's search lease and reduce the owned rows.
 /// Keep native algebraic and multi-stage retrieval plans on their own path.
+// Native text reductions own the complete match domain. Widening a
+// zero-hit page up front changes its projection and can make a supported
+// statement fail admission. Leave legacy collection to the leased path.
+fn localAggregationCollection(req: db_mod.types.SearchRequest) ?db_mod.types.SearchRequest {
+    if (!req.profile and req.limit == 0 and req.aggregations_json.len != 0 and
+        db_query_search.hasStatementText(req) and (req.full_text == null or req.full_text.? != .match_all))
+        return null;
+    return aggregationOnlyCollectionRequest(req);
+}
+
 fn aggregationOnlyCollectionRequest(req: db_mod.types.SearchRequest) ?db_mod.types.SearchRequest {
     if (req.aggregations_json.len == 0 or req.limit != 0 or
         req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0 or
@@ -34516,6 +34537,44 @@ fn implementationTests() type {
 
         test "aggregation completeness preserves global ranked scores and metrics after writes to two fenced owners" {
             const Owner = struct {
+                pub fn verifySingle(source: *ProvisionedTableReadSource, a: std.mem.Allocator, request: db_mod.types.SearchRequest) !void {
+                    var hosted = HostedProvisionedTableReadSource.init("", source.catalog, source.read_safety_barrier, source.distributed_router.?, source.distributed_executor.?);
+                    hosted.local_read_source = source.local_read_source;
+                    for ([_]u64{ 21, 34 }) |id| {
+                        var ids = [_]u64{id};
+                        var routes = [_]table_catalog.CatalogGroupRoute{.{ .group_id = id, .range_id = id, .identity_namespace = .{ .table_id = 7, .shard_id = id, .range_id = id } }};
+                        const range = metadata_table_manager.RangeRecord{ .table_id = 7, .group_id = id, .start_key = "" };
+                        var snapshot = table_catalog.RoutedSpanSnapshot{ .group_ids = &ids, .routes = &routes, .metadata_group_id = 1, .metadata_incarnation = null, .table_id = 7, .catalog_revision = 1, .topology_epoch = 5 };
+                        var span = ProvisionedTableReadSource.PreparedSpanRead{ .alloc = a, .group_ids = &ids, .routes = &routes, .metadata_group_id = 1, .metadata_incarnation = null, .table_id = 7, .catalog_revision = 1, .topology_epoch = 5, .activity = null, .full_ranked_span = true };
+                        inline for (.{ true, false }) |via_host| {
+                            const reader = if (via_host) &hosted else source;
+                            var req = request;
+                            req.include_all_fields = false;
+                            req.include_stored = false;
+                            for ([_]bool{ false, true }) |aggregate| {
+                                if (aggregate) {
+                                    req.limit = 0;
+                                    req.aggregations_json = "{\"total\":{\"type\":\"sum\",\"field\":\"n\"}}";
+                                }
+                                var response = (try ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, &.{&range}, null, req, .stale, reader.monotonicNs(), null)) orelse return error.MissingRankedPage;
+                                defer response.deinit(a);
+                                var body = try std.json.parseFromSlice(std.json.Value, a, response.json, .{});
+                                defer body.deinit();
+                                const entry = body.value.object.get("responses").?.array.items[0].object;
+                                const proofs = entry.get("shard_reads").?.array.items;
+                                try std.testing.expectEqual(1, proofs.len);
+                                try std.testing.expectEqual(@as(i64, @intCast(id)), proofs[0].object.get("group_id").?.integer);
+                                try std.testing.expect(entry.contains("revision_token"));
+                                try std.testing.expectEqual(@as(usize, if (aggregate) 0 else 1), entry.get("hits").?.object.get("hits").?.array.items.len);
+                                if (aggregate) {
+                                    const sum = entry.get("aggregations").?.object.get("total").?.object.get("value").?;
+                                    try std.testing.expectEqual(@as(f64, if (id == 21) 2 else 3), if (sum == .integer) @as(f64, @floatFromInt(sum.integer)) else sum.float);
+                                }
+                            }
+                        }
+                    }
+                }
+
                 pub fn verifyDelivery(revoke: *bool, source: *ProvisionedTableReadSource, a: std.mem.Allocator, request: db_mod.types.SearchRequest) !void {
                     var hosted = HostedProvisionedTableReadSource.init("", source.catalog, source.read_safety_barrier, source.distributed_router.?, source.distributed_executor.?);
                     hosted.local_read_source = source.local_read_source;
@@ -34737,6 +34796,8 @@ fn implementationTests() type {
                 req.offset = case.offset;
                 if (case.count_only) {
                     req.count_only = true;
+                    req.include_stored = false;
+                    req.include_all_fields = false;
                     req.limit = 0;
                 }
                 if (!case.text) {

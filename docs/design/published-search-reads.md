@@ -60,6 +60,175 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
 
 ## Verification ledger for #2172
 
+### December 17, owner execution and recovery
+
+- [x] Both branches passed the pinned checkpoint assertions in
+  `antfly-api-native-query-repository-test` (94 main, 90 release)
+  and both `antfly-statement-frontier-test` cases with
+  `-Dstrip=true -j1`. The latter exercise the unchanged domain through
+  a route reset, including regression and mismatched identity rejection.
+- [x] A canceled request or expired binding discards encoded hits before
+  delivery. From `go/pkg/sources`, `GOWORK=off GOMAXPROCS=2 go test -p 1
+  -count=1 -short -v .` passed 538 top-level tests on main and 333 on
+  release. This local deadline check complements the provider's current
+  authorization at delivery.
+
+- [x] The v0.3.x retained reader failed all ten isolated attempts at
+  `external lake native reuse avoids capture`. Primary lookup succeeded
+  at sequence 1 but the reader reported text applied through 0.
+  Switching checkpoint functions alone still failed. Binding the immutable
+  repository as generation storage at open restored the captured checkpoint.
+  The same test then passed ten times and the release repository suite
+  passed 90 cases. This is a local reproduction, independent of any
+  attribution of production 503s.
+- [x] `zig build antfly-raft-restore-test -Dstrip=true -j1` passed 48
+  main and 36 release checks, including nonblocking catalog observation.
+  The separate catalog token is local evidence of an unchanged mount.
+  A busy catalog declines the optimization.
+- [x] Local PostgreSQL verification on Colony `58e47bf52` passed 194
+  selected tests after the SDK update. The live consent attempt timed
+  out. The existing installation remains active without a delegated user.
+
+- [x] Stripped local server builds succeeded on both branches. Main passed
+  multi-list fusion, four Iceberg cases and all 26 selected HTTP cases,
+  including the hourly offset check. A prior main binary failed during
+  standalone table creation. Rebuilding restored service. Root cause
+  remains unconfirmed. Repeat after the final owner changes.
+- [x] Seven native Sources cases passed per server, covering prefix
+  resolution, migration, streaming, PDF admission, transcript evidence,
+  search and restart. Main passed three rounds of five federation, grepaf,
+  inference and revocation tests. These results cover local deployments.
+- [x] Nectar `5cbcd08` passed 38 hosted tests and type checking. Cloud
+  SDK `0772493` passed focused decoding tests and returned typed status
+  without reading file diagnostics into the client model.
+- [ ] Production acceptance requires retained Engineering hits, private
+  search for each personal source, denial after revocation and delegated
+  Slack discovery and search. Engineering returned one unretained hit.
+  Gmail loaded 900 of 6302 items and Drive 296 of 325 without available
+  publications. Calendar reported an expired permission lease. The active
+  Slack installation did not appear as a delegated live source.
+- [x] Both ranked suites passed 24 tests, including cacheless admission,
+  strict reads, mixed-version remote owners and same-term remount checks.
+  Tests use a supplied head. They do not qualify production issuance.
+  Release also passed 60 consecutive Parquet replacement checks on the
+  earlier stripped binary. This did not reproduce the previous 503.
+- [ ] Verify live cold admission with no routing cache, including rejection
+  under strict consistency, unavailable placement on older peers and
+  catalog contention. Require original mounted replica evidence through
+  delivery. A changed placement must never certify a historical cut.
+- [ ] Prove Lake cursor expiry and cancellation after upload and reuse
+  of the selected lease only. Check that the floor deadline expires
+  independently of execution across all copies of the reader.
+
+- [x] Before adding offset coverage, both branches passed all 15 cases
+  in `zig/e2e/antfly/test_hourly_statement.py` with stripped local servers
+  (382.40s main, 493.30s release). At 120k rows, 16 shards, four readers
+  and 20 batches, main completed 18 reads with 2715ms read p99 and
+  231ms batch p99. Release completed 11 with 3339ms and 234ms. These
+  small samples qualify correctness only.
+- [x] Both binaries previously returned 422 with a valid floor and
+  offset one. All 15 hourly tests subsequently passed per branch (main
+  379.05s, release 521.61s), including matching proofs and buckets with
+  empty pages on accelerated and exact paths. At 120k rows, 16 shards
+  and 20 writes each branch sampled 11 reads. Main read and write p99
+  were 10889ms and 231ms, release 3471ms and 230ms. Repeat without
+  concurrent builds before drawing any performance conclusions.
+- [x] Both branches passed 51 storage cases with
+  `zig build antfly-storage-db-text-query-test -Dstrip=true -j1`.
+  Exhausting the LSM file budget during speculative hybrid admission
+  declined the optional reservation. A second reader acquired the
+  previous text/vector pair while replay was paused.
+- [x] Both metadata suites passed portable installation, retired-head
+  replacement and stale placement checks. Repeat with
+  `zig build antfly-statement-frontier-test -Dstrip=true -j1`.
+  The ranked cohort suite also passed cold lookup after fence release,
+  exact domain and identity matching, floor admission, strict reads and
+  metadata outage fallback. These tests supply the head.
+- [ ] Require a running storage owner to issue a head safely. Verify
+  placement from the original owner, transaction completion and metadata
+  decoder support before CAS. Prove recovery on a different coordinator
+  without injecting a head. Keep exact alignment when evidence is absent.
+- [x] Reject a same-term remount during or after capture. Accept a newer
+  quorum on the same mount after capture only through completed apply.
+- [ ] Exercise cold and warm Lake replacement with reason counters. A
+  cursor issued near reader expiry must reopen across process restart
+  through its full lifetime without reviving an expired generation.
+- [x] Colony `89514980f` passed 194 selected import tests, including
+  a page of 100 failed reconciliations and manager reconnect guidance.
+  Nectar `0f7c468` passed 36 hosted tests and type checking. Changing a
+  Slack account resets its requested services. Missing selections block
+  submission. Live consent and production search remain unverified.
+- [x] Colony `8eea6600c` passed 188 top-level import tests with temporary
+  PostgreSQL and 46 dashboard tests. A read-only personal source owner
+  can request a fresh sync after reconnect. The old publication stays
+  unavailable and excluded from renewal. Production attribution is open.
+
+- [x] On both stripped servers, the filtered HTTP suite passed
+  (26 main, 25 v0.3.x). This includes all six previously missing tokens,
+  one and three owners, and the indexed 8192-row hourly cases. The kernel
+  adapter now forwards the full native reader including revision evidence.
+- [x] Both stripped servers returned the accepted WAL revision for
+  managed queues without optional serving cuts. All four cases of
+  `test_native_iceberg_accepted_text_windows_and_retained_cut_restart`
+  passed, including hybrid and restart. Local Sources tests also passed.
+- [ ] The separate Parquet incremental replacement case returned a
+  storage 503 on v0.3.x during hybrid reads. Require a cause-specific
+  reproduction and zero failures with concurrent index replacement.
+  Do not treat a passing Iceberg test as proof of this gate.
+- [x] Colony `6ddbeed04` with migrated PostgreSQL rejected absent and
+  zero-byte Slack credentials and recovered the original authorization
+  ID through same-account OAuth. Nectar `e1a80df` allows explicit
+  selection of a Slack connection. All 34 hosted tests and tsc passed.
+- [ ] Live read-only CLI verification still showed Engineering with
+  unretained consistency, partial private Drive and Gmail imports, failed
+  Calendar and no personal Slack target. Recheck after deployment and
+  consent, including denied access for a second principal.
+- [x] Caller-only Slack recovery at Colony `4c031370b` passed migrated
+  OAuth, callback and SSO tests. Nectar `674ad6c` passed all 34 hosted
+  tests and TypeScript checking. Verify legacy disclosure, management
+  isolation and suppression after consent again with live accounts.
+
+- [x] Both branches passed 22 ranked cohort cases and 182 Lake cases
+  with `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1` and
+  `zig build lake-text-frontier-test -Dstrip=true -j1`. These cover
+  single routed owners, lost alignment replies, and managed WAL floors
+  across archive replacement. HTTP qualification remains separate.
+- [x] Colony `288ea64dd` passed 73 import cases. The personal rename
+  regression then reproduced loss of the retrieval binding. At
+  `e9c5c058b`, 187 top-level tests passed on temporary PostgreSQL
+  including two consecutive renames and a changed acquisition.
+  At `ea6863610`, a migrated database passed Slack callback, discovery
+  and organization SSO checks. A missing team ID previously caused a
+  NULL scan error and hid a valid grant. Malformed grants remain
+  manageable and undiscoverable. Live Slack was skipped. These local
+  failures do not establish the production cause.
+- [ ] Qualify portable floors only after proving ordered coverage.
+  Ordered resolution persists the receipt with the mutation, but local
+  recovery can change visibility without advancing it. A later receipt
+  cannot certify that gap. Require an uninterrupted replicated history
+  and the receipt from the selected primary transaction. Until then,
+  bind replay floors to the physical owners and reject lineage changes.
+
+- [x] At Colony `ad35aa3e3`, all 72 selected import tests passed on
+  temporary PostgreSQL, including loss of employee membership during
+  a successful or failed provider request and before projection. At
+  Nectar `481cc33`, 32 hosted tests and the type check passed. The
+  assistant command requires an eligible organization. Individual live
+  consent remains separate.
+- [x] Both branches reproduced a single-owner HTTP 422 on terms after
+  successful ranked and hybrid token reuse. The previous storage ABI
+  always took the legacy aggregation lease. Its implicit response omitted
+  revision evidence, and encoding an explicit response failed. The
+  storage and ranked suites alone passed 51 and 20 tests respectively.
+- [ ] Require the same revision and buckets with implicit, published
+  and minimum reads through the storage ABI. Retest cold restart and
+  table recreation, a changed physical owner, and dropped capture replies.
+- [ ] Production remains unqualified. The read-only check returned one
+  Engineering hit with unretained consistency. Gmail and Drive reported
+  partial runs, Calendar failed, and personal Slack was absent. Establish
+  the cause from delivery evidence before attributing any failure to a
+  permission change. Recheck after deployment with two consenting users.
+
 ### December 17, admission and delivery
 
 - [x] Both lines passed all 50 storage cases with zero reported leaks.
@@ -628,6 +797,12 @@ each of the two alternating write sizes on both branches.
   local native Sources tests including restart with
   `python3 scripts/ci/check_source_native.py --no-build`. These synthetic
   fixtures do not establish live provider access.
+- [x] Recheck v0.3.x after namespace reader changes. All 10 public
+  aggregation tests passed. Five further runs each of the hybrid epoch
+  test and indexed and unindexed hourly replacement controls passed with
+  independent writer sessions and measured request overlap. The Lake
+  generation/restart case and all 12 hourly statement cases passed,
+  including 120,000 rows on 16 shards (515.35 seconds for the suite).
 - [x] Preserve named aggregation membership across offset and projection.
   Require one proof per owner, the unchanged exact total of 40, and
   matching page, retriever and fused buckets in `test_aggregations.py`.
@@ -819,7 +994,18 @@ each pin still names the corresponding owner, range, schema and document
 identity. Replay can skip a target. A permanently lagging owner may
 never supply it.
 
-To prove an older vector independently, each owner needs a complete
+A durable head records a previously fenced cut. The metadata state
+machine checks incarnation, definition, transition generation, full
+range coverage, placement, replica root and predecessor. A route reset
+must preserve surviving sequence domains. On a cold miss the coordinator
+reads through a metadata barrier after releasing storage fences. It
+checks native domain, identity, revision and placement against retained
+pins. Treat an unsupported owner or unavailable evidence as a miss.
+Never infer consent, retention or index coverage from the head.
+The writer path still needs decoder negotiation and independently
+verified owner evidence before enabling live publication.
+
+To prove an older vector without a certified cut, each owner needs a complete
 mapping from the selected native cut through the fenced target to
 committed effects, including empty resolutions. Match each atomic
 decision across all participating ranges. Reject gaps, retired history,
@@ -836,16 +1022,18 @@ Pass the previous result's opaque `revision_token` back in
 The token retains no readers. It names a lower bound, never an exact
 snapshot, authorization or proof of atomic visibility.
 
-When the metadata authority supplies an incarnation, distributed tokens
-use the rev2 domain derived from that incarnation, metadata group, table
-ID and topology epoch. Admission and response encoding check all shard
-floors. Reject a missing domain on a bound route, malformed incarnation,
-or changed route. A checksum detects corruption. It conveys no privilege.
+A distributed rev2 token binds the ordered group and range cover, table,
+topology epoch and each physical sequence domain. Include the metadata
+group and incarnation when available. Validate the selected owners after
+releasing the fences and before waiting on local floors. If a leader
+change selects a different physical root, reject the old local position.
+Portable floors require evidence that the new reader covers the original
+replicated mutations. A local replay counter cannot supply that evidence.
+A checksum detects corruption. It conveys no privilege.
 Local scalar rev2 tokens include a domain digest of the durable owner
 root. Unidentified roots cannot issue them. A legacy scalar token has
 no lineage and fails admission. Preserve explicit numeric floors for
-callers using local sequences. Legacy rev1 vectors apply only to unbound
-routes. A full rollback that copies the root identity, replica continuity,
+callers using local sequences. Unbound rev1 vectors cannot resume local replay positions. A full rollback that copies the root identity, replica continuity,
 and write receipt issuance still need independent evidence.
 The coordinator validates the exact group set and checks each pinned
 reader independently. Workers never wait for an individual floor under
@@ -929,7 +1117,7 @@ zig build runtime-unit-distributed -Dstrip=true -j1 --summary all
 - [x] Exercise acquisition from a prepared full span with local and remote group leader resolution. Both branches passed with the production encoder and router, a fixture leader map and an in-process transport.
 - [x] Reject overlapping owner candidates before merging ranked results. Two owners returning different values for the same key fail without shard metadata on both branches.
 - [x] Verify that dispatch rejects process-local filters and tie ordering before capturing any owner. Each branch passed five ranked cases and the Apache source boundary check.
-- [x] Compile descriptor 89 with the storage adapter, API kernel and distributed unit. This checks the production archives at main `afd12be7b3` and v0.3.x `28b12c5956`. Linked execution and changes after those commits require separate verification.
+- [x] Compile descriptor 89 on main and 47 on v0.3.x with the storage adapter, API kernel and distributed unit. This checks the production archives at main `afd12be7b3` and v0.3.x `28b12c5956`. Linked execution and changes after those commits require separate verification.
 - [x] Verify hosted and provisioned wire output on a shared route. The loopback owner changes its scope revision at final validation. Both paths reject the page before the delivery sink starts. Fresh requests return one observation per group and only the requested fields. This verifies scope enforcement with the fixture identity. Real provider authorization remains separate.
 - [x] Charge the remote reader and request allocations to one stable 16 MiB budget. The retained-owner fixture limits remaining capacity to zero, expects an admission error and successfully pins after restoring capacity without reacquiring the capture fence. Shared page retention requires separate storage accounting.
 - [x] Run all three stripped targets in sequence. Main passed 5 ranked, 11 retained and 47 storage cases. The release branch passed 5 ranked, 14 retained and 47 storage cases. No failures, skips or leaks were reported.

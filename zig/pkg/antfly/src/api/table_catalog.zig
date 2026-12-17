@@ -61,6 +61,10 @@ fn cloneGroupIdsUntil(
 }
 
 pub const CatalogSource = struct {
+    pub fn statementRecovery(self: CatalogSource) ?@import("search_cohort.zig").Recovery {
+        return .{ .ptr = self.ptr, .lookup = self.vtable.statement_frontier orelse return null };
+    }
+
     ptr: *anyopaque,
     vtable: *const VTable,
     /// Authority for process-local routing deadlines, propagated through
@@ -124,6 +128,7 @@ pub const CatalogSource = struct {
         linearizable_routing_snapshot: ?*const fn (ptr: *anyopaque, deadline_ns: ?u64) anyerror!metadata_api.CatalogRoutingSnapshot = null,
         linearizable_table_routing_snapshot: ?*const fn (ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) anyerror!metadata_api.CatalogRoutingSnapshot = null,
         /// Fresh metadata barrier with a fixed-size result, independent of jobs.
+        statement_frontier: ?*const fn (*anyopaque, std.mem.Allocator, u64, u64, RoutingBudget) anyerror!?[]u8 = null,
         owner_readiness: ?*const fn (*anyopaque, metadata_api.OwnerReadinessRequest, RoutingBudget) anyerror!metadata_api.OwnerReadiness = null,
         decision_admission: ?*const fn (*anyopaque, metadata_api.DecisionAdmissionRequest, RoutingBudget) anyerror!metadata_api.DecisionAdmission = null,
         privacy_policy_binding: ?*const fn (*anyopaque, []const u8, ?u64) anyerror!metadata_api.PrivacyPolicyBinding = null,
@@ -345,6 +350,7 @@ pub const CatalogSource = struct {
                 .linearizable_routing_snapshot = metadataServiceLinearizableRoutingSnapshot,
                 .linearizable_table_routing_snapshot = metadataServiceLinearizableTableRoutingSnapshot,
                 .owner_readiness = metadataServiceOwnerReadiness,
+                .statement_frontier = readStatementFrontier(metadata_service.MetadataService).lookup,
                 .decision_admission = metadataServiceDecisionAdmission,
                 .privacy_policy_binding = metadataServicePrivacyPolicyBinding,
                 .free_routing_snapshot = metadataServiceFreeRoutingSnapshot,
@@ -375,6 +381,7 @@ pub const CatalogSource = struct {
                 .linearizable_routing_snapshot = metadataHttpServiceLinearizableRoutingSnapshot,
                 .linearizable_table_routing_snapshot = metadataHttpServiceLinearizableTableRoutingSnapshot,
                 .owner_readiness = metadataHttpServiceOwnerReadiness,
+                .statement_frontier = readStatementFrontier(metadata_service.MetadataHttpService).lookup,
                 .decision_admission = metadataHttpServiceDecisionAdmission,
                 .privacy_policy_binding = metadataHttpServicePrivacyPolicyBinding,
                 .free_routing_snapshot = metadataHttpServiceFreeRoutingSnapshot,
@@ -3476,6 +3483,23 @@ fn metadataServiceLinearizableTableRoutingSnapshot(ptr: *anyopaque, table_name: 
         else => return err,
     };
     return try svc.catalogTableRoutingSnapshot(table_name, deadline_ns);
+}
+
+fn readStatementFrontier(comptime Service: type) type {
+    return struct {
+        fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: u64, budget: RoutingBudget) !?[]u8 {
+            const svc: *Service = @ptrCast(@alignCast(ptr));
+            if (svc.metadata_group_id != group) return error.CatalogGenerationChanged;
+            try budget.checkpoint();
+            // Only lagging cohorts without a usable cut arrive here. A cold
+            // projection can miss a committed head, so establish the barrier
+            // before consulting it, including on a negative lookup.
+            try svc.ensureLinearizableReadWithContext(.{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = budget.cancellation });
+            try budget.checkpoint();
+            const store = svc.projectedStore() orelse return null;
+            return store.getStatementFrontier(alloc, group, table);
+        }
+    };
 }
 
 fn metadataServiceOwnerReadiness(ptr: *anyopaque, request: metadata_api.OwnerReadinessRequest, budget: RoutingBudget) !metadata_api.OwnerReadiness {

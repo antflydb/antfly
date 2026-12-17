@@ -2688,6 +2688,9 @@ fn applyCommonSearchRequestOptions(
     if (request.profile) |profile| req.profile = profile;
     if (request.aggregations) |aggregations| {
         req.aggregations_json = try jsonStringifyAlloc(alloc, aggregations);
+        // Offset paginates hits only. Canonicalize before choosing the
+        // statement cohort so both temporal and exact reductions keep it.
+        if ((req.count_only or req.limit == 0) and !has_result_page_options and !has_result_page_transforms) req.offset = 0;
     }
     if (comptime @hasField(@TypeOf(request), "highlight")) {
         if (request.highlight) |highlight| req.highlight = try parseHighlightRequest(alloc, highlight);
@@ -5288,9 +5291,10 @@ pub fn encodeValidatedQueryResponses(
             .table = req.response_table_name orelse table_name,
             .remote_snapshot = meta.remote_snapshot orelse if (req.native_query_cut != null) req.remote_snapshot else null,
             .live_read = if (req.response_live_read) true else null,
-            .revision_token = if (meta.shard_reads.len != 0)
-                try Revision.encode(arena, table_name, meta.revision_table_id, meta.revision_domain, null, meta.shard_reads)
-            else if (result.read_domain) |domain|
+            .revision_token = if (meta.shard_reads.len != 0) vector_token: {
+                const domain = meta.revision_domain orelse break :vector_token null;
+                break :vector_token try Revision.encode(arena, table_name, meta.revision_table_id, domain, null, meta.shard_reads);
+            } else if (result.read_domain) |domain|
                 try Revision.encode(arena, table_name, 0, domain, result.read_revision, &.{})
             else
                 null,

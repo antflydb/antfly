@@ -36,6 +36,18 @@ pub const Read = struct {
     /// Physical primary lineage. Only the complete tuple with read
     /// revision, schema, identity and range identifies a published view.
     publication: ?[16]u8 = null,
+    sequence_domain: ?[16]u8 = null,
+
+    /// Wrap a native reader in a local owner. Preserve the complete
+    /// statement evidence across the ABI, including future proof fields.
+    /// The inner reader keeps its own dispatch for calls back into storage.
+    pub fn wrapLocal(self: Read, ptr: *anyopaque, vtable: *const VTable) Read {
+        var wrapped = self;
+        wrapped.ptr = ptr;
+        wrapped.vtable = vtable;
+        wrapped.boundary_dispatch = Abi.local_dispatch;
+        return wrapped;
+    }
 
     /// Bind both byte strings without exporting document keys in the RPC.
     pub fn rangeDigest(start: []const u8, end: []const u8) [32]u8 {
@@ -51,7 +63,14 @@ pub const Read = struct {
     }
 
     pub const Stats = @FieldType(types.SearchRequest, "distributed_text_stats");
+    pub const Placement = @import("read_consistency.zig").ReadSafetyBarrier.Placement;
+    pub fn retainedPlacement(self: Read) !?Placement {
+        const lookup = self.vtable.retained_placement orelse return null;
+        return Abi.call("retained_placement", self.boundary_dispatch, lookup, .{self.ptr});
+    }
+
     pub const VTable = struct {
+        retained_placement: ?*const fn (*anyopaque) anyerror!?Placement = null,
         align_reserved: ?*const fn (*anyopaque) anyerror!?u64 = null,
         validate: *const fn (*anyopaque) anyerror!void,
         field: *const fn (*anyopaque, usize) anyerror!?[]const u8,
@@ -156,6 +175,7 @@ pub const Read = struct {
             .target_identity_generation = try db.currentIdentityReadGenerationForRequest(null),
             .projection_ready = owner.pin.projectionReady(),
             .publication = owner.pin.publicationId(),
+            .sequence_domain = if (@hasDecl(DB.RankedStatement, "sequenceDomain")) owner.pin.sequenceDomain() else null,
             .range_digest = rangeDigest(owner.pin.owner_range.start, owner.pin.owner_range.end),
         };
     }

@@ -10167,8 +10167,7 @@ pub const DB = struct {
         if (!stored_namespace.eql(self.core.identity_namespace)) return error.InvalidSnapshot;
         if (origin) |source_origin| try source_origin.requireImage(&read, stored_namespace);
         const marker = try @import("apply_receipts.zig").readOrderedApplyReceiptTxn(&read);
-        if ((if (marker) |value| value.index else 0) != (if (receipt) |value| value.index else 0) or
-            (if (marker) |value| value.term else 0) != (if (receipt) |value| value.term else 0)) return error.InvalidSnapshot;
+        if (!std.meta.eql(marker, receipt)) return error.InvalidSnapshot;
         try @import("../source_pin_state.zig").requireNoPrepared(&read, namespace);
         try @import("online_source.zig").requireTransferableSnapshots(&read, namespace);
         _ = try @import("relational/schema_change/schema_apply_outcome.zig").validateSnapshot(&read, stored_namespace, types.CancellationToken.none);
@@ -26856,9 +26855,7 @@ pub const DB = struct {
     }
 
     fn validateStatementDomain(self: *const DB, req: types.SearchRequest) !void {
-        if (req.minimum_revision_token == null or req.minimum_revision == null) return;
-        if (req.minimum_revision_domain == null or !std.meta.eql(req.minimum_revision_domain, self.statementDomain()))
-            return error.InvalidQueryRequest;
+        if (req.minimum_revision_token != null) try req.validateScalarDomain(self.statementDomain());
     }
 
     fn stampStatementDomain(self: *const DB, result: *types.SearchResult) void {
@@ -28299,6 +28296,10 @@ pub const DB = struct {
                     .query_indexes = request.indexes,
                     .physical_root_mode = .external_backend,
                     .storage = lease.view,
+                    // The immutable repository owns generation manifests
+                    // and checkpoint sidecars as well as LSM extents.
+                    .index_backends = .{ .generation_storage = lease.view },
+                    .index_repair_checkpoint_storage = lease.view,
                     .backend_runtime = self.backend_runtime,
                     .identity_namespace = origin,
                 });
@@ -55141,7 +55142,7 @@ pub const DB = struct {
         defer if (self.async_context.resource_manager) |manager| manager.finishForegroundQuery();
         const snapshot_input = directSingleVectorRequest(req) orelse req;
         const dense = snapshot_input.dense orelse if (snapshot_input.query == .dense_knn) snapshot_input.query.dense_knn else null;
-        if (dense) |query| if (try self.trySnapshotDenseSearch(alloc, snapshot_input, query, true)) |captured| {
+        if (dense) |query| if (try self.admitDenseStatement(alloc, snapshot_input, query, true)) |captured| {
             var result = captured;
             result.request = req;
             result.request.identity_read_generation = captured.request.identity_read_generation;
@@ -55347,14 +55348,30 @@ pub const DB = struct {
     /// declines admission. Never interpret an execution error as a decline.
     pub fn tryStatementAggregation(self: *DB, alloc: Allocator, req: types.SearchRequest) !?SearchWithCapturedRequestResult {
         if (comptime storage_engine.enabled) return storage_engine.call("tryStatementAggregation", .{ self, alloc, req });
-        if (req.aggregations_json.len == 0) return null;
+        // All local adapters, including the storage ABI, ask the owner
+        // exactly once before falling back to legacy collection.
+        if (req.aggregations_json.len == 0 or req.profile) return null;
+        const text = db_query_search.hasStatementText(req);
+        const dense = req.dense != null or req.query == .dense_knn;
+        if ((!text and req.dense_queries.len == 0 and !dense) or
+            (dense and (text or req.dense_queries.len != 0)) or
+            (req.limit == 0 and (req.dense_queries.len != 0 or dense))) return null;
+        if (req.read_mode != null and req.read_mode != .published and req.read_mode != .at_least) return null;
         try db_query_search.checkSearchRequestDeadline(req);
         var accounting = QueryRecoveryAccounting{};
         defer accounting.elapsed.deinit(self.alloc);
-        return self.searchWithCapturedRequestAndExecutionContextAttempt(alloc, req, .{}, &accounting, true) catch |err| switch (err) {
-            error.StatementNotApplicable => return null,
+        var captured = self.searchWithCapturedRequestAndExecutionContextAttempt(alloc, req, .{}, &accounting, true) catch |err| switch (err) {
+            error.StatementNotApplicable => {
+                if (req.read_mode != null) return error.UnsupportedQueryRequest;
+                return null;
+            },
             else => return err,
         };
+        if (captured.result.statement_aggregations.len == 0) {
+            captured.result.deinit();
+            return error.UnsupportedQueryRequest;
+        }
+        return captured;
     }
 
     fn searchWithCapturedRequestAndExecutionContextAttempt(
@@ -55457,7 +55474,7 @@ pub const DB = struct {
             }
             const snapshot_input = directSingleVectorRequest(req) orelse req;
             const dense = snapshot_input.dense orelse if (snapshot_input.query == .dense_knn) snapshot_input.query.dense_knn else if (!text_read and req.dense_queries.len > 1) req.dense_queries[0].query else null;
-            if (dense) |query| if (try self.trySnapshotDenseSearch(alloc, snapshot_input, query, false)) |captured| {
+            if (dense) |query| if (try self.admitDenseStatement(alloc, snapshot_input, query, false)) |captured| {
                 var response_req = req;
                 response_req.identity_read_generation = captured.request.identity_read_generation;
                 return .{ .request = response_req, .result = captured.result };
@@ -60037,7 +60054,7 @@ pub const DB = struct {
         try self.enforcePortableRuntimeGate();
         if (self.async_context.resource_manager) |manager| manager.beginForegroundQuery();
         defer if (self.async_context.resource_manager) |manager| manager.finishForegroundQuery();
-        if (try self.trySnapshotDenseSearch(alloc, req, dense, true)) |captured| return .{
+        if (try self.admitDenseStatement(alloc, req, dense, true)) |captured| return .{
             .request = captured.request,
             .profiled = .{ .result = captured.result, .profile = captured.dense_profile.? },
         };
@@ -61610,6 +61627,7 @@ pub const DB = struct {
         reader: TextStatement,
         arena: std.heap.ArenaAllocator,
         vectors: []index_manager_mod.IndexManager.DenseReadSnapshot,
+        reserved_vectors: []VectorPin = &.{},
         term: types.TextQuery,
         direct: bool,
         project: bool,
@@ -61622,7 +61640,7 @@ pub const DB = struct {
         scope: ?doc_set.ResolvedDocFilter = null,
 
         pub fn temporalReduce(statement: *@This(), a: Allocator, shards: ?[]const u8) ![]u8 {
-            statement.reader.discardReservations();
+            statement.discardReservations();
             try statement.validateCurrent();
             const projection = statement.temporal orelse {
                 if (statement.constraints.len == 0 or shards != null) return error.UnsupportedQueryRequest;
@@ -61637,7 +61655,14 @@ pub const DB = struct {
             return result;
         }
 
+        fn discardReservations(statement: *@This()) void {
+            statement.reader.discardReservations();
+            for (statement.reserved_vectors) |*pin| pin.deinit();
+            statement.reserved_vectors = &.{};
+        }
+
         fn releaseVector(statement: *@This()) void {
+            statement.discardReservations();
             if (statement.vectors.len == 0) return;
             for (statement.vectors) |*pin| pin.deinit();
             statement.vectors = &.{};
@@ -61676,7 +61701,7 @@ pub const DB = struct {
         pub fn canAlign(statement: *const @This()) bool {
             const reader = &statement.reader;
             if (reader.publication == null or reader.reservation == null or reader.asset != null or
-                reader.parent_source != null or statement.vectors.len != 0 or statement.scope != null) return false;
+                reader.parent_source != null or statement.vectors.len != statement.reserved_vectors.len or statement.scope != null) return false;
             for (reader.peers) |peer| if (peer.reservation == null or peer.target != reader.target) return false;
             return true;
         }
@@ -61724,6 +61749,11 @@ pub const DB = struct {
                 pin.release();
             }
             staged = 0;
+            // No fallible steps between exchanging text and dense readers.
+            // Both sets remain covered by this statement's catalog lease.
+            for (statement.vectors) |*pin| pin.deinit();
+            statement.vectors = statement.reserved_vectors;
+            statement.reserved_vectors = &.{};
             try statement.validateCurrent();
             return true;
         }
@@ -61736,6 +61766,22 @@ pub const DB = struct {
                 .scan_stale_temporal_index, .scan_temporal_index_not_ready => false,
                 else => null,
             };
+        }
+
+        /// Scope local replay positions to their physical owner. This is
+        /// stable on reopen, unlike the live publication lease.
+        pub fn sequenceDomain(statement: *const @This()) ?[16]u8 {
+            const db = statement.reader.db;
+            const root = db.statementDomain() orelse return null;
+            var namespace: [24]u8 = undefined;
+            doc_identity.encodeNamespace(&namespace, db.core.identity_namespace);
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update("antfly.statement.owner.v1");
+            hash.update(&root);
+            hash.update(&namespace);
+            var digest: [32]u8 = undefined;
+            hash.final(&digest);
+            return digest[0..16].*;
         }
 
         pub fn publicationId(statement: *const @This()) ?[16]u8 {
@@ -62061,7 +62107,7 @@ pub const DB = struct {
         }
 
         pub fn componentStats(statement: *@This(), a: Allocator, i: usize) !@FieldType(types.SearchRequest, "distributed_text_stats") {
-            statement.reader.discardReservations();
+            statement.discardReservations();
             try statement.validateCurrent();
             const reader = try statement.componentReader(i);
             var req = try statement.scopedRequest(false);
@@ -62076,7 +62122,7 @@ pub const DB = struct {
         }
 
         pub fn search(statement: *@This(), a: Allocator, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats")) !SearchWithCapturedRequestResult {
-            statement.reader.discardReservations();
+            statement.discardReservations();
             try db_query_search.checkSearchRequestDeadline(statement.reader.request);
             const db = statement.reader.db;
             try db.enforcePortableRuntimeGate();
@@ -62089,7 +62135,7 @@ pub const DB = struct {
         /// retains these pins through the merge and returns each winner to
         /// the reader that selected its ordinal.
         pub fn searchShard(statement: *@This(), a: Allocator, per_list: ListStats) !SearchWithCapturedRequestResult {
-            statement.reader.discardReservations();
+            statement.discardReservations();
             const reader = &statement.reader;
             if (statement.vector_only) {
                 if (per_list.len != 0) return error.InvalidQueryRequest;
@@ -62207,7 +62253,7 @@ pub const DB = struct {
         }
 
         pub fn searchComponents(statement: *@This(), a: Allocator, per_list: ListStats) !SearchWithCapturedRequestResult {
-            statement.reader.discardReservations();
+            statement.discardReservations();
             if (per_list.len != statement.reader.peers.len + 1) return error.CatalogGenerationChanged;
             if (per_list.len == 1) return statement.search(a, per_list[0]);
             try db_query_search.checkSearchRequestDeadline(statement.reader.request);
@@ -62248,6 +62294,33 @@ pub const DB = struct {
 
     const VectorPin = index_manager_mod.IndexManager.DenseReadSnapshot;
     const VectorEntry = index_manager_mod.IndexManager.DenseIndex;
+
+    // The dense worker may already be at the fence while text replay
+    // is paused. Pin that exact generation now, before a newer publication
+    // can overtake the reservation. Never replace only a subset of lists.
+    fn reserveStatementVectors(self: *DB, a: Allocator, reader: *TextStatement, vectors: []VectorPin) ![]VectorPin {
+        if (vectors.len == 0 or reader.reservation == null or reader.parent_source != null or reader.asset != null) return &.{};
+        for (reader.peers) |peer| if (peer.reservation == null) return &.{};
+        const manager = self.core.index_manager;
+        if (manager.textCutPressure()) return &.{};
+        const reserved = try a.alloc(VectorPin, vectors.len);
+        var opened: usize = 0;
+        defer if (opened != vectors.len) {
+            for (reserved[0..opened]) |*pin| pin.deinit();
+            a.free(reserved);
+        };
+        for (vectors) |*current| {
+            try db_query_search.checkSearchRequestDeadline(reader.request);
+            const entry = current.entry;
+            const candidate = if (entry.index.supportsNamespaceRead())
+                try manager.captureNamespaceDense(entry, reader.target)
+            else
+                try manager.reserveDenseSnapshot(entry, reader.target);
+            reserved[opened] = candidate orelse return &.{};
+            opened += 1;
+        }
+        return reserved;
+    }
 
     const VectorFrontier = struct {
         reader: ?*TextStatement = null,
@@ -62682,13 +62755,14 @@ pub const DB = struct {
         errdefer for (vectors) |*pin| pin.deinit();
         const owner_range = try self.captureOwnerRange(arena.allocator());
         if (fence) |held_fence| try self.bindStatementFence(&reader, held_fence);
+        const reserved_vectors: []VectorPin = if (fence != null) try self.reserveStatementVectors(arena.allocator(), &reader, vectors) else &.{};
         self.core.unlockApplyShared();
         held = false;
         if (fence == null) reader.discardReservations();
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.captured = platform_time.monotonicNs();
         };
-        return .{ .temporal = projection, .temporal_decline = decline, .constraints = constraints orelse &.{}, .owner_range = owner_range, .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
+        return .{ .reserved_vectors = reserved_vectors, .temporal = projection, .temporal_decline = decline, .constraints = constraints orelse &.{}, .owner_range = owner_range, .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
     }
 
     fn executeRankedStatement(self: *DB, a: Allocator, statement: *RankedStatement, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats"), list_stats: ListStats, defer_matches: bool) !SearchWithCapturedRequestResult {
@@ -63066,8 +63140,8 @@ pub const DB = struct {
             entry.publishCut(self.core.index_manager.alloc, &txn, source.snapshot, seq, resolved.identity_read_generation.?, binding);
         const reservation: ?TextStatement.Reservation = reserve: {
             if (previous == null or previous.?.revision >= seq or req.identity_read_generation != null or
-                req.dense_queries.len != 0 or source.ownership != .snapshot or pressured or backfilling or
-                (frontier != .primary and !(frontier == .hybrid and req.full_text_queries.len > 1))) break :reserve null;
+                source.ownership != .snapshot or pressured or backfilling or
+                (frontier != .primary and frontier != .hybrid)) break :reserve null;
             if (entry.reservePending(seq, binding)) |pending| break :reserve .{ .pending = pending };
             // A faster peer may have published the target while this
             // request was selecting an older compatible list cohort.
@@ -63273,6 +63347,13 @@ pub const DB = struct {
 
     pub fn trySnapshotDenseSearch(self: *DB, alloc: Allocator, req: types.SearchRequest, dense: types.DenseKnnQuery, include_profile: bool) !?SearchWithDenseProfileResult {
         if (comptime storage_engine.enabled) return storage_engine.call("trySnapshotDenseSearch", .{ self, alloc, req, dense, include_profile });
+        try self.validateStatementDomain(req);
+        var page = (try self.admitDenseStatement(alloc, req, dense, include_profile)) orelse return null;
+        self.stampStatementDomain(&page.result);
+        return page;
+    }
+
+    fn admitDenseStatement(self: *DB, alloc: Allocator, req: types.SearchRequest, dense: types.DenseKnnQuery, include_profile: bool) !?SearchWithDenseProfileResult {
         // Only a missing frontier is waitable. A late rebuild error belongs
         // to this statement, even when the minimum revision is satisfied.
         var admitted = false;
@@ -139661,6 +139742,33 @@ test "published text query pins one document generation under continuous replay"
     }
 }
 
+test "published text query pins transfer evidence to one primary read" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("statement-transfer-identity");
+    defer tmp.cleanup();
+    var owner = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer owner.close();
+    var namespace: [24]u8 = undefined;
+    doc_identity.encodeNamespace(&namespace, owner.core.identity_namespace);
+    // Plain standalone opens may leave the implicit namespace in memory.
+    // A transferable owner persists its directory and namespace together.
+    try doc_identity.writeNamespaceToStore(owner.core.store, owner.core.identity_namespace);
+    try owner.verifyTransferablePrimarySnapshot(namespace, null);
+    // An absent marker cannot certify even a zero-valued claimed receipt.
+    try std.testing.expectError(error.InvalidSnapshot, owner.verifyTransferablePrimarySnapshot(namespace, .{ .index = 0, .term = 0 }));
+    const first: types.OrderedApplyReceipt = .{ .term = 1, .index = 1 };
+    const next: types.OrderedApplyReceipt = .{ .term = 2, .index = 2 };
+    try owner.recordOrderedApplyReceipt(first);
+    var old = try owner.core.store.beginReadTxn();
+    defer old.abort();
+    try owner.recordOrderedApplyReceipt(next);
+    try std.testing.expectEqual(first, (try @import("apply_receipts.zig").readOrderedApplyReceiptTxn(&old)).?);
+    try std.testing.expectError(error.InvalidSnapshot, owner.verifyTransferablePrimarySnapshot(namespace, first));
+    try owner.verifyTransferablePrimarySnapshot(namespace, next);
+    namespace[0] ^= 1;
+    try std.testing.expectError(error.InvalidSnapshot, owner.verifyTransferablePrimarySnapshot(namespace, next));
+}
+
 test "published text query pins bind scalar minimums to a durable root across reopen" {
     const a = std.testing.allocator;
     var first = try TestDirectory.init("statement-origin");
@@ -139685,6 +139793,7 @@ test "published text query pins bind scalar minimums to a durable root across re
             try owner.batch(.{ .writes = &.{.{ .key = "b", .value = "{}" }}, .sync_level = .full_index });
             try std.testing.expect(owner.core.nextDerivedSequence() > req.minimum_revision.?);
             try std.testing.expectError(error.InvalidQueryRequest, owner.search(a, req));
+            try std.testing.expectError(error.InvalidQueryRequest, owner.trySnapshotDenseSearch(a, req, .{ .vector = &.{ 1, 0 }, .k = 1 }, false));
             req.minimum_revision_domain = null;
             try std.testing.expectError(error.InvalidQueryRequest, owner.search(a, req));
             continue;
@@ -140210,6 +140319,8 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
     };
     var held = try db.captureRankedStatement(a, req, null);
     defer held.deinit();
+    var aligning: ?DB.RankedStatement = null;
+    defer if (aligning) |*reserved| reserved.deinit();
     {
         try std.testing.expect(try db.executor.pauseWorker("right"));
         defer db.executor.resumeWorker("right");
@@ -140221,11 +140332,31 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
         var old = try db.search(a, page);
         defer old.deinit();
         try check.run(old, 1, 2, if (vector) 23 else 12);
-        if (!vector) {
+        {
             var local = try db.captureRankedStatement(a, req, null);
             defer local.deinit();
             try std.testing.expect(local.reader.reservation == null);
             for (local.reader.peers) |peer| try std.testing.expect(peer.reservation == null);
+            if (vector and !lite) {
+                const manager = db.core.index_manager;
+                const budget = if (manager.resource_manager) |rm| &rm.dense_retained_files else &manager.fallback_dense_files;
+                const before = budget.stats();
+                const spare = before.max_bytes - before.used_bytes;
+                try std.testing.expect(budget.tryReserve(spare));
+                defer budget.release(spare);
+                var pressured = blk: {
+                    var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+                    defer fence.release();
+                    break :blk try db.captureRankedStatementAtFence(a, req, &fence);
+                };
+                defer pressured.deinit();
+                try std.testing.expect(budget.stats().rejected_reservations > before.rejected_reservations);
+                try std.testing.expect(!pressured.canAlign());
+                try std.testing.expectEqual(0, pressured.reserved_vectors.len);
+                var fallback = try db.captureRankedStatement(a, req, null);
+                defer fallback.deinit();
+                try std.testing.expectEqual(@as(u64, 1), fallback.revision());
+            }
             var selected = blk: {
                 var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
                 defer fence.release();
@@ -140233,7 +140364,15 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
             };
             defer selected.deinit();
             try std.testing.expect(selected.canAlign());
+            try std.testing.expectEqual(selected.vectors.len, selected.reserved_vectors.len);
+            {
+                var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+                defer fence.release();
+                aligning = try db.captureRankedStatementAtFence(a, req, &fence);
+            }
+            try std.testing.expect(!try aligning.?.alignReserved());
             const stats = try selected.componentStats(a, 0);
+            try std.testing.expectEqual(0, selected.reserved_vectors.len);
             defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
             try std.testing.expect(selected.reader.reservation == null);
             for (selected.reader.peers) |peer| try std.testing.expect(peer.reservation == null);
@@ -140304,6 +140443,11 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
             sleepNs(std.time.ns_per_ms);
         }
     }
+    try std.testing.expect(try aligning.?.alignReserved());
+    try std.testing.expectEqual(0, aligning.?.reserved_vectors.len);
+    var advanced = try aligning.?.search(a, &.{});
+    defer advanced.result.deinit();
+    try check.run(advanced.result, 2, 2, if (vector) 26 else 15);
     var next = try db.search(a, req);
     defer next.deinit();
     try check.run(next, 2, 2, if (vector) 26 else 15);

@@ -3334,6 +3334,15 @@ pub fn metadataApplyStoreProjection(
             out_json.* = .{ .ptr = value.ptr, .len = @intCast(value.len) };
             break :blk .ok;
         },
+        .has_statement_frontier => blk: {
+            const value = handle.store.hasStatementFrontier(request.group_id, request.arg0) catch |err| break :blk storageOwnerStatusFromError(err);
+            break :blk metadataProjectionJson(alloc, out_json, value);
+        },
+        .statement_frontier => blk: {
+            const value = handle.store.getStatementFrontier(alloc, request.group_id, request.arg0) catch |err| break :blk storageOwnerStatusFromError(err);
+            out_json.* = if (value) |bytes| .{ .ptr = bytes.ptr, .len = @intCast(bytes.len) } else .{};
+            break :blk .ok;
+        },
         .resolver_projection_valid => blk: {
             var parsed = std.json.parseFromSlice(metadata_table_manager.TableRecord, alloc, request.key.slice(), .{}) catch |err| break :blk storageOwnerStatusFromError(err);
             defer parsed.deinit();
