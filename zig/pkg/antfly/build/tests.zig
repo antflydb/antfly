@@ -7495,6 +7495,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .optimize = optimize,
     });
     test_imports.configure(b, server_db_test_mod, true);
+    const statement_recovery_tests = b.addTest(.{
+        .root_module = server_db_test_mod,
+        .filters = &.{"transaction recovery never sends a timeline abort"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("statement-recovery-test", "Verify that timeline decisions require ordered recovery").dependOn(&addFilteredTestRunArtifact(b, statement_recovery_tests).step);
     const local_recovery_tests = b.addTest(.{
         .root_module = server_db_test_mod,
         .filters = &.{"local transaction recovery"},

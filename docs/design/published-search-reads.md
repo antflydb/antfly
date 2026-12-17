@@ -18,6 +18,14 @@ suites, with zero skips or reported leaks. This covers catalog admission,
 restore rejection and pre-vote aborts. Live timeline activation and
 sustained qualification remain open.
 
+**Recovery checkpoint.** Run
+`zig build antfly-statement-apply-test statement-recovery-test antfly-api-ranked-cohort-test statement-admission-test -Dstrip=true -j1`.
+Main passed 64 executions and v0.3.x passed 63, with zero skips or
+reported leaks. The tests cover independent document and logical clocks, stale or absent
+lineage, idle leader admission, mismatched recovery evidence and refusal
+of version-only resolution. The Raft sender, elected recovery adapter and
+background close scheduler still gate activation.
+
 - [ ] **Commit ordering.** Fast writes and distributed decisions share
   a visibility timeline. Prove delayed resolution, clock rollback,
   stale proposals, restore and splits cannot reopen a closed instant.

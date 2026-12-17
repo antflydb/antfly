@@ -78,6 +78,15 @@ pub const Entry = struct {
     predecessor: u64,
 };
 
+/// Input supplied by the ordered owner. The document timestamp retains
+/// its TTL/version semantics. It cannot advance the statement timeline.
+pub const RowClock = struct {
+    lineage: Id,
+    physical: u64,
+    dependency: Time = Time.tick(0),
+    history_commit_ns: ?i64 = null,
+};
+
 pub const Assignment = struct {
     physical: u64,
     dependency: Time,
@@ -236,6 +245,21 @@ fn appliedHead(txn: anytype, prior: ?ReceiptPosition, binding: ?Binding) !?State
     return head;
 }
 
+/// Called once per recovery page before opening the record cursor. An
+/// incomplete restore must never be mistaken for a legacy store.
+pub fn recoveryOwner(txn: anytype) !?Owner {
+    if (try raw(txn, &state_key) == null) {
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        if (try cursor.seekAtOrAfter(&prefix)) |row| {
+            if (std.mem.startsWith(u8, row.key, &prefix)) return error.MissingTimelineBaseline;
+        }
+        return null;
+    }
+    const marker = try @import("db/apply_receipts.zig").readOrderedApplyReceiptTxn(txn);
+    return (try appliedHead(txn, marker, null) orelse return error.MissingTimelineBaseline).entry.owner;
+}
+
 pub fn alreadyApplied(store: *@import("docstore.zig").DocStore, binding: Binding, incoming: ReceiptPosition) !bool {
     const receipts = @import("db/apply_receipts.zig");
     var read = try store.beginProbeTxn();
@@ -293,7 +317,7 @@ pub const MetadataReceipt = struct {
         metadata,
         explicit: AssignmentAt,
         // Physical input carried by an already-ordered Raft command.
-        rows: *const @import("db/types.zig").BatchRequest,
+        rows: struct { batch: *const @import("db/types.zig").BatchRequest, clock: ?RowClock },
         close: struct { owner: Owner, through: Time },
         // Legacy resolutions cannot infer the timestamp of a 2PC decision.
         legacy_resolution,
@@ -306,6 +330,13 @@ pub const MetadataReceipt = struct {
         const prior = try receipts.readOrderedApplyReceiptTxn(&read);
         const disposition = try receipts.orderedApplyDisposition(prior, incoming);
         const current = try appliedHead(&read, prior, binding);
+        if (effect == .rows) {
+            if (effect.rows.clock) |clock| {
+                const migrated = current orelse return error.MissingTimelineBaseline;
+                if (!std.meta.eql(migrated.entry.owner.lineage, clock.lineage)) return error.IncompatibleTimeline;
+                if (clock.physical == 0) return error.MissingTimelineClock;
+            } else if (current != null) return error.MissingTimelineClock;
+        }
         if (effect == .explicit) {
             const migrated = current orelse return error.MissingTimelineBaseline;
             if (!std.meta.eql(migrated.entry.owner, effect.explicit.entry.owner)) return error.IncompatibleTimeline;
@@ -335,13 +366,10 @@ pub const MetadataReceipt = struct {
                     head.close_position = incoming.index;
                 }
             },
-            .rows => |batch| {
-                try requireRowEffect(batch);
-                const physical = batch.timestamp_ns;
-                // Apply is serialized. Every replica derives exactly the same
-                // instant, even for a regressing proposal clock. Never
-                // use a local clock, a document version or the Raft index.
-                const assigned = try timeline.earliest(physical, Time.tick(0), head.last, head.closed);
+            .rows => |rows| {
+                try requireRowEffect(rows.batch);
+                const clock = rows.clock orelse return error.MissingTimelineClock;
+                const assigned = try timeline.earliest(clock.physical, clock.dependency, head.last, head.closed);
                 if (!valid(assigned)) return error.ClockExhausted;
                 head.last = assigned;
                 // Future assignments must exceed last. Existing prepares

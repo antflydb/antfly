@@ -568,7 +568,41 @@ pub const RecoveryOptions = struct {
     retained_cutoff_timestamp: ?u64 = null,
 };
 
+pub const RecoveryOwner = range_visibility.Owner;
+
+/// Fixed-size scan evidence. A null logical timestamp inside a decision
+/// means a terminal abort. Only the legacy tag permits version-only RPCs.
+pub const TimelineRecovery = union(enum) {
+    legacy,
+    pending,
+    participant,
+    invalid,
+    decision: struct {
+        owner: RecoveryOwner,
+        logical: ?VisibilityTime,
+        roster: [32]u8,
+    },
+
+    fn rosterHash(txn: anytype, id: TxnId) ![32]u8 {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(try txn.get(&makeSidecarKey(participants_prefix, id)), &digest, .{});
+        return digest;
+    }
+
+    fn capture(txn: anytype, owner: RecoveryOwner, id: TxnId, record: TxnRecord) !TimelineRecovery {
+        const outcome = try range_visibility.outcome(txn, id);
+        if (record.status == .pending) return if (outcome == null) .pending else .invalid;
+        const evidence = outcome orelse return .invalid;
+        if ((record.status == .committed) != (evidence.commit != null) or !record.coordinator_known or
+            !record.intents_resolved_known or !record.intents_resolved) return .invalid;
+        if (!record.coordinator) return .participant;
+        if (record.external_decision_owner != null or record.dag_source_required or record.source_purpose != null) return .invalid;
+        return .{ .decision = .{ .owner = owner, .logical = evidence.commit, .roster = try rosterHash(txn, id) } };
+    }
+};
+
 pub const TxnSummary = struct {
+    timeline_recovery: TimelineRecovery = .legacy,
     ordinary_producer: bool = false,
     legacy_producer: bool = false,
     source_scope: ?source_scope.Reference = null,
@@ -3849,6 +3883,26 @@ pub const TxnManager = struct {
         return statementReadHasDebt(&read);
     }
 
+    /// Rehydrate the roster one coordinator at a time. All authority must
+    /// still match the page before handing out the owned decision.
+    pub fn readRecoveryDecision(self: *TxnManager, alloc: Allocator, item: TxnSummary) !CoordinatorDecision {
+        const expected = switch (item.timeline_recovery) {
+            .decision => |proof| proof,
+            else => return error.InvalidTimelineDecision,
+        };
+        var read = try self.store.beginRead();
+        defer read.abort();
+        const owner = try range_visibility.recoveryOwner(&read) orelse return error.MissingTimelineBaseline;
+        if (!std.meta.eql(owner, expected.owner) or
+            !std.meta.eql(try TimelineRecovery.rosterHash(&read, item.txn_id), expected.roster))
+            return error.InvalidTimelineDecision;
+        const decision = try CoordinatorDecision.read(alloc, &read, item.txn_id);
+        errdefer decision.deinit(alloc);
+        if (decision.status != item.status or decision.version != item.commit_version or
+            decision.logical != expected.logical or decision.participants[0].len == 0) return error.InvalidTimelineDecision;
+        return decision;
+    }
+
     pub fn listTransactionsPage(
         self: *TxnManager,
         alloc: Allocator,
@@ -3860,6 +3914,7 @@ pub const TxnManager = struct {
         errdefer items.deinit(alloc);
         var read = try self.store.beginRead();
         defer read.abort();
+        const owner = try range_visibility.recoveryOwner(&read);
         var cursor = try read.openCursor();
         defer cursor.close();
         var entry = if (after) |txn_id| blk: {
@@ -3876,7 +3931,16 @@ pub const TxnManager = struct {
             }
             const record = try decodeRecord(record_entry.value);
             const txn_id = record_entry.key[records_prefix.len..][0..16].*;
+            // Copy cursor data before any point lookup on the same read.
+            const recovery: TimelineRecovery = if (owner) |bound|
+                TimelineRecovery.capture(&read, bound, txn_id, record) catch |err| switch (err) {
+                    error.InvalidTimelineRecord, error.NotFound => .invalid,
+                    else => return err,
+                }
+            else
+                .legacy;
             try items.append(alloc, .{
+                .timeline_recovery = recovery,
                 .ordinary_producer = record.ordinary_producer,
                 .legacy_producer = record.legacy_producer,
                 .source_purpose = record.source_purpose,
@@ -4205,6 +4269,10 @@ pub const TxnManager = struct {
         for (summaries) |summary| {
             const txn_id = summary.txn_id;
             stats.scanned_records += 1;
+            if (summary.timeline_recovery != .legacy) {
+                stats.deferred_unresolved += 1;
+                continue;
+            }
 
             if (summary.status == .pending) {
                 if (summary.external_decision_owner) |owner| {
@@ -9336,11 +9404,22 @@ test "docstore statement timeline cold coordinator rejects a partial batch and r
     }));
     try std.testing.expect(try metadata.prepare(&first, .{ .term = 7, .index = 5 }) == null);
     try std.testing.expectError(error.InvalidTimelinePosition, metadata.prepare(&first, .{ .term = 6, .index = 6 }));
-    const recovered = blk: {
-        var read = try first.beginReadTxn();
-        defer read.abort();
-        break :blk try CoordinatorDecision.read(a, &read, id);
-    };
+    const page = try coordinator.listTransactionsPage(a, null, 64);
+    defer a.free(page.items);
+    try std.testing.expectEqual(1, page.items.len);
+    const summary = page.items[0];
+    try std.testing.expect(summary.timeline_recovery == .decision);
+    try std.testing.expectEqualDeep(Harness.owner(0), summary.timeline_recovery.decision.owner);
+    var changed = summary;
+    changed.timeline_recovery.decision.owner.lineage[0] ^= 1;
+    try std.testing.expectError(error.InvalidTimelineDecision, coordinator.readRecoveryDecision(a, changed));
+    changed = summary;
+    changed.timeline_recovery.decision.roster[0] ^= 1;
+    try std.testing.expectError(error.InvalidTimelineDecision, coordinator.readRecoveryDecision(a, changed));
+    changed = summary;
+    changed.timeline_recovery.decision.logical = tl.Time.tick(9);
+    try std.testing.expectError(error.InvalidTimelineDecision, coordinator.readRecoveryDecision(a, changed));
+    const recovered = try coordinator.readRecoveryDecision(a, summary);
     defer recovered.deinit(a);
     try std.testing.expectEqual(tl.Time.tick(6), recovered.logical.?);
     try std.testing.expectEqual(2, recovered.participants.len);
@@ -9413,6 +9492,13 @@ test "docstore statement timeline abort recovers before prepare without consumin
         .timeline_decision = .{ .entry = entry(4), .commit = null },
     });
     try std.testing.expect(!retry.applied);
+    const page = try mgr.listTransactionsPage(a, null, 64);
+    defer a.free(page.items);
+    try std.testing.expectEqual(2, page.items.len);
+    try std.testing.expect(page.items[0].timeline_recovery == .decision);
+    try std.testing.expect(page.items[0].timeline_recovery.decision.logical == null);
+    try std.testing.expect(page.items[1].timeline_recovery == .pending);
+    try std.testing.expectError(error.InvalidTimelineDecision, mgr.readRecoveryDecision(a, page.items[1]));
     var read = try store.beginReadTxn();
     defer read.abort();
     const outcome = try CoordinatorDecision.read(a, &read, id);

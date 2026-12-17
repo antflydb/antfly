@@ -58,7 +58,9 @@ fn runRecoveryPageWithConfig(
 
     var admitted: usize = 0;
     for (page.items) |txn| {
-        if (txn.status == .pending) {
+        // Only the replicated owner may resolve timeline debt. The common
+        // recovery scan below counts this item as deferred.
+        if (txn.timeline_recovery != .legacy or txn.status == .pending) {
             page.items[admitted] = txn;
             admitted += 1;
             continue;

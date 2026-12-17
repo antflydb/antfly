@@ -1374,6 +1374,7 @@ pub const BatchExecutionOptions = struct {
     online_source_applied_index: ?u64 = null,
     ordered_apply_receipt: ?OrderedApplyReceipt = null,
     // Internal ordered row commands only. Never inferred from physical time.
+    timeline_clock: ?@import("../statement_range.zig").RowClock = null,
     timeline_assignment: ?@import("../statement_range.zig").AssignmentAt = null,
     ordered_history_commit_time_ns: i64 = 0,
     /// Trusted native ingress classification; missing old transport stays unlabelled.

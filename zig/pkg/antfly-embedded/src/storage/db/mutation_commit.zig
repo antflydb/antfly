@@ -1288,6 +1288,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const Receipt = @import("../statement_range.zig").MetadataReceipt;
             var timeline_receipt: Receipt = .{};
             var ordered_writes: []const docstore_mod.KVPair = &.{};
+            if (opts.timeline_clock != null and (opts.timeline_assignment != null or opts.ordered_apply_receipt == null or opts.transaction_resolution != null))
+                return error.InvalidTimelinePosition;
             if (opts.timeline_assignment != null and (opts.ordered_apply_receipt == null or opts.transaction_resolution != null)) return error.InvalidTimelinePosition;
             if (opts.ordered_apply_receipt) |identity| {
                 // Use the original replicated input, never preparation_timestamp_ns
@@ -1297,7 +1299,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 else if (opts.transaction_resolution != null)
                     .legacy_resolution
                 else
-                    .{ .rows = &incoming_req };
+                    .{ .rows = .{ .batch = &incoming_req, .clock = opts.timeline_clock } };
                 ordered_writes = (try timeline_receipt.prepareAt(S.ownerField(self, "core").*.store, identity, effect, .{
                     .root = S.ownerField(self, "root_incarnation").*,
                     .namespace = S.ownerField(self, "core").*.identity_namespace,
