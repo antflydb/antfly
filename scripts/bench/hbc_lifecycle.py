@@ -113,6 +113,10 @@ def summarize(log):
     )
     records = []
     for line in log.splitlines():
+        # The Zig runner may prepend its test name to the first record.
+        if "...checkpoint_fixture " in line:
+            line = line.split("...checkpoint_fixture ", 1)[1]
+            line = "checkpoint_fixture " + line
         if line.startswith("checkpoint_"):
             kind, *items = line.split()
             records.append(
@@ -182,6 +186,16 @@ def summarize(log):
         "unknown loader",
     )
     result = {"loader": modes[0] if modes else "unreported"}
+    if any(k == "lifecycle" for k, _ in records):
+        config = get("lifecycle")[0].copy()
+        order = config.pop("rows_first")
+        require(order in ("true", "false"), "unknown arm order")
+        first = next(r["arm"] for k, r in records if k == "window")
+        require(first == ("rows" if order == "true" else "defaults"), "wrong arm order")
+        result["first_arm"] = first
+        result["configuration"] = config
+        if any(k == "fixture" for k, _ in records):
+            result["fixture"] = get("fixture")[0]
     sustained = [
         r["arm"] for k, r in records if k == "wait_load" and r.get("sustained") == "1"
     ]
@@ -303,6 +317,10 @@ def summarize(log):
             ),
             "reopened_mean_ms": mean_ms(get("search", arm, "interleaved")[0]),
             "worker_mean_ms": mean_ms(worker),
+            "window_mean_ms": {
+                phase: [mean_ms(sample) for sample in get("search", arm, phase, n)]
+                for phase in ("ingest", "published_warm", "drained_warm")
+            },
             "worker_max_ms": int(worker["max_ns"]) / 1e6,
             "publish_s": total(idle, "publish_ns") / 1e9,
             "handoff_wait_s": total(idle, "handoff_wait_ns") / 1e9,
@@ -317,6 +335,10 @@ def summarize(log):
             "apply_rows_s": inserted * 1e9 / int(cumulative[-1]["apply_ns"]),
             "logical_bytes_per_insert": logical / inserted,
             "logical_bytes_per_wal_byte": logical / wal,
+            "device_write_bytes_per_wal_byte": sum(
+                total(rows, "write_bytes") for rows in devices.values()
+            )
+            / wal,
             "physical_bytes_per_insert": sum(
                 total(rows, "write_bytes") for rows in devices.values()
             )
@@ -386,6 +408,7 @@ def summarize(log):
         if samples:
             require(len(samples) == len(timings), "partial slow-query counters")
             tails = {}
+            per_window = {phase: [] for phase in result[arm]["window_mean_ms"]}
             for i, sample in enumerate(samples):
                 phase = timings[i]
                 name = sample["phase"]
@@ -396,9 +419,12 @@ def summarize(log):
                 tail = {
                     k: int(v) for k, v in sample.items() if k not in ("arm", "phase")
                 }
+                if name in per_window:
+                    per_window[name].append(tail)
                 if name not in tails or tail["ns"] > tails[name]["ns"]:
                     tails[name] = tail
             result[arm]["slowest_by_phase"] = tails
+            result[arm]["window_max_counters"] = per_window
     require(
         result["rows"]["inserts"] == result["defaults"]["inserts"]
         and result["rows"]["window_boundaries"]
@@ -462,9 +488,46 @@ def summarize(log):
     return result
 
 
+def check_orders(a, b):
+    """Both orders are independent gates. Never average away a slow window."""
+    require(
+        {a.get("first_arm"), b.get("first_arm")} == {"defaults", "rows"},
+        "need opposite arm orders",
+    )
+    require(
+        a["configuration"] == b["configuration"]
+        and a["configuration"].get("calibration") == "false",
+        "unmatched or calibration arms",
+    )
+    require(
+        a["loader"] == b["loader"] == "distance"
+        and a["sustained_drain"] == b["sustained_drain"],
+        "unmatched load",
+    )
+    require(all(r["matched_idle"] is None for r in (a, b)), "diagnostic burst")
+    require(a.get("fixture") and a["fixture"] == b.get("fixture"), "unmatched fixtures")
+    for run in (a, b):
+        require(
+            all(n > 0 for n in run["rows"]["debt_leaves"])
+            and all(n > 0 for n in run["rows"]["chunks"]),
+            "no fragmented candidate",
+        )
+        require(
+            not any(run["defaults"]["debt_leaves"])
+            and not any(run["defaults"]["chunks"]),
+            "fragmented control",
+        )
+    for field in ("inserts", "window_boundaries", "recall"):
+        require(a["defaults"][field] == b["defaults"][field], "unmatched workload")
+    return all(r["steady_ok"] and r["throughput_ok"] for r in (a, b))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
+    parser.add_argument(
+        "--opposite-order", type=Path, help="Gate both trial orders independently"
+    )
     parser.add_argument(
         "--require-full",
         action="store_true",
@@ -475,6 +538,22 @@ if __name__ == "__main__":
     report["full_coverage"] = all(
         report[arm]["full_windows"] for arm in ("defaults", "rows")
     )
+    if args.opposite_order:
+        other = summarize(args.opposite_order.read_text())
+        passed = check_orders(report, other)
+        if args.require_full:
+            passed = (
+                passed
+                and report["full_coverage"]
+                and all(other[arm]["full_windows"] for arm in ("defaults", "rows"))
+            )
+        print(json.dumps({"both_orders_ok": passed, "runs": [report, other]}, indent=2))
+        raise SystemExit(0 if passed else 1)
+    if (
+        args.require_full
+        and report.get("configuration", {}).get("calibration") != "false"
+    ):
+        parser.error("full qualification requires non-calibration arms")
     print(json.dumps(report, indent=2))
     raise SystemExit(
         0

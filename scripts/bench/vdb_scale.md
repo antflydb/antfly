@@ -550,8 +550,7 @@ export ANTFLY_BENCH_WINDOWS=9 ANTFLY_BENCH_SYNTHETIC_ROWS=22528
 export ANTFLY_BENCH_SUSTAINED_DRAIN=1 ANTFLY_BENCH_DISTANCE_RERANK=1
 export ANTFLY_EXPERIMENT_REPACK_CACHE=1 ANTFLY_EXPERIMENT_DIRECTORY_CACHE=1
 # Run the fixture with the other settings above, saving each log.
-python3 scripts/bench/hbc_lifecycle.py --require-full forward.log
-python3 scripts/bench/hbc_lifecycle.py --require-full reverse.log
+python3 scripts/bench/hbc_lifecycle.py --require-full forward.log --opposite-order reverse.log
 ```
 
 Check `turn_kinds` for a second delta immediately after a full rewrite.
@@ -683,6 +682,66 @@ longer control checkpoints contributed far more late probes. At matching
 positions the candidate showed no p95 penalty in either order. Keep the
 original intermittent gate failure on record. The extra pauses make these
 diagnostics unsuitable as replacements for acceptance runs.
+
+### Checkpoint isolation from the search cache
+
+A checkpoint that inspects a changed leaf validates the cursor, source
+coverage, payload state, chunk checksums and ordered membership. It can
+reuse an existing reader. On a miss it compares the runs directly with
+the packed node and releases the temporary snapshot. Only a reader
+needs to retain a materialized membership array for that generation.
+This bounds the lifetime of discovery allocations. It still reads the
+chunks on a miss.
+
+The combined command above checks the observed arm order, reported
+fixture settings, distance loader, workload boundaries, recall, load
+mode and fragmentation. It excludes calibration and matched bursts.
+Run both orders from the same binary with the same environment apart
+from arm order. Save the binary digest and environment alongside the
+logs since the fixture header does not identify every experiment flag.
+
+We repeated the synthetic Linux fixture with 4 CPUs, 8 GiB and 300 read
+IOPS. The main ReleaseFast binary had SHA-256
+`84044505ddb4fe6bad67daf3db888670ac8241ee8eb579c8787dfc2fb73bfd0a`.
+Both continuous and intermittent trials passed in both orders, including
+the full rewrite in window nine. Every order matched rankings and
+recovered 549 of 800 exhaustive hits. Across all windows and paired
+live and reopened comparisons, the largest steady p95 increase was
+4.67%. Keep the strict 5% limit. These runs compare the entire candidate
+against PR defaults and cannot isolate the contribution of cache isolation.
+
+| Measure across four runs | PR defaults | Incremental rows |
+|---|---:|---:|
+| Final window ingestion p95 | 3.19–3.72 ms | 1.56–1.73 ms |
+| Final window before consolidation p95 | 1.62–1.79 ms | 1.31–1.53 ms |
+| Continuous pooled worker p95 | 1.54–1.56 ms | 1.37–1.38 ms |
+| Intermittent pooled worker p95 | 1.44–1.67 ms | 2.38–2.67 ms |
+| Final window after consolidation p95 | 1.24–2.13 ms | 1.28–1.37 ms |
+| Maximum fragmented leaves / chunks | 0 / 0 | 228 / 990 |
+| Guest reads / writes | 3,289 / 104–120 | 269–270 / 103–116 |
+| Device write bytes per WAL byte | 2.666 | 2.300 |
+| Consolidation work over nine windows | 3.57–3.92 s | 0.22–0.28 s |
+| Policy wait over nine forced drains | 0 s | 18.02–18.25 s |
+| Apply rows/s | 6,467–6,867 | 28,904–29,937 |
+| Rows/s charging work and policy waits | 2,782–2,892 | 962–977 |
+
+The intermittent worker samples remain uneven (94–100 probes for rows
+versus 2,969–3,226 for defaults). The forced drains serialize a
+two-second age threshold with each append window. Measure sustained
+progress separately before changing defaults.
+
+Both additional matched-burst diagnostics on the same binary preserved
+rankings but exceeded the steady threshold. With defaults first, windows
+one and three regressed 12.8% and 18.3%. With rows first, window nine
+regressed 6.9%. At all 72 matched worker positions per order, p95 was
+3.11 versus 3.49 ms and 2.90 versus 3.04 ms (defaults versus rows).
+Neither arm incurred major faults in those bursts. In window three of
+the first order, mean post-drain scoring rose from 288 to 340 µs while
+mean reranking fell from 616 to 552 µs. The maximum probe used 536 µs
+for candidate scoring versus 294 µs for defaults. Inspect
+`window_mean_ms` and `window_max_counters` separately. The slowest
+probe does not identify the probe at p95. The cause of the remaining
+variation is unresolved. Keep the candidate opt-in.
 
 Linux builds also print `checkpoint_slowest` for the slowest probe in
 each measured phase. These thread counters cover CPU time, major faults

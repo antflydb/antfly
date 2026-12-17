@@ -4452,12 +4452,6 @@ const NativePostingRows = struct {
     owned_members: ?[]u64,
     hot: vectorindex_quantized_directory.HotRows = .{},
 
-    fn create(alloc: Allocator, bytes: []const u8, resolver: anytype) !*NativePostingRows {
-        var snapshot = try posting_rows.Snapshot.decode(alloc, bytes, resolver);
-        errdefer snapshot.deinit();
-        return fromSnapshot(alloc, snapshot);
-    }
-
     /// Ownership transfers on success only.
     fn fromSnapshot(alloc: Allocator, snapshot: posting_rows.Snapshot) !*NativePostingRows {
         const owned_members = if (snapshot.runs.len == 1) null else try alloc.alloc(u64, snapshot.row_count);
@@ -4815,6 +4809,16 @@ const ExperimentalPostingReadGeneration = struct {
     }
 
     fn readRows(self: *@This(), posting_id: u64, search: ?*HBCIndex) !?*NativePostingRows {
+        return self.resolveRows(posting_id, search, false);
+    }
+
+    // Checkpoint discovery needs the same integrity proof as a reader, but
+    // must not populate the serving cache with every leaf in a folded suffix.
+    fn validatesNativeRows(self: *@This(), posting_id: u64) !bool {
+        return try self.resolveRows(posting_id, null, true) != null;
+    }
+
+    fn resolveRows(self: *@This(), posting_id: u64, search: ?*HBCIndex, comptime check_only: bool) !?(if (check_only) void else *NativePostingRows) {
         // Unchanged leaves share the parent view. Any membership/state change
         // requires validation against this exact publication, even if the
         // scoring origin and quantized manifest did not change.
@@ -4822,13 +4826,13 @@ const ExperimentalPostingReadGeneration = struct {
             var changed = false;
             inline for (.{ vectorindex_posting_wal.RecordKind.base, .posting_state, .quantized_checkpoint }) |kind|
                 changed = changed or self.values.contains(experimentalPostingValueKey(posting_id, kind));
-            if (!changed) return parent.readRows(posting_id, search);
+            if (!changed) return parent.resolveRows(posting_id, search, check_only);
         }
         // A published view already proved membership and the allocation
         // cursor against this immutable owner. Avoid probing mapped segments
         // again, including when a later overlay inherits the same leaf.
         const record = if (search) |idx| if (idx.resource_manager) |m| m.dense_stage_hot_rows else false else false;
-        if (self.cachedRows(posting_id, record)) |rows| return rows;
+        if (self.cachedRows(posting_id, record)) |rows| return if (check_only) {} else rows;
         if (self.rowManifestKnown(posting_id) == false) return null;
         // Only cold scoring misses enter the storage queue. Mutation and
         // checkpoint callers may already own admission. Never wait under
@@ -4837,7 +4841,7 @@ const ExperimentalPostingReadGeneration = struct {
         defer permit.release();
         if (search) |idx| {
             permit = try resource_manager_mod.StorageIo.acquireFor(idx.resource_manager, resource_manager_mod.StorageIo.current, idx.runtimeIo());
-            if (permit.owner != null) if (self.cachedRows(posting_id, record)) |rows| return rows;
+            if (permit.owner != null) if (self.cachedRows(posting_id, record)) |rows| return if (check_only) {} else rows;
         }
         if (!try self.hasValue(0, .row_chunk)) return null;
         var encoded = (try self.resolveValueAlloc(self.alloc, posting_id, .quantized_checkpoint)) orelse return null;
@@ -4849,16 +4853,27 @@ const ExperimentalPostingReadGeneration = struct {
         const alloc = self.rowAllocator();
         var resolver = NativePostingRowResolver{ .alloc = self.alloc, .generation = self };
         defer resolver.deinit();
-        const staged = try NativePostingRows.create(alloc, encoded.bytes, &resolver);
-        errdefer staged.destroy();
+        var snapshot = try posting_rows.Snapshot.decode(alloc, encoded.bytes, &resolver);
+        var owns_snapshot = true;
+        defer if (owns_snapshot) snapshot.deinit();
         const cursor = try posting_rows.Allocation.decode((try self.value(0, .row_chunk)) orelse return error.MissingPostingChunk);
-        if (staged.snapshot.identity.leaf != posting_id or staged.snapshot.identity.incarnation != cursor.incarnation or
-            staged.snapshot.revision > cursor.serial or staged.snapshot.coverage > self.covered_source_sequence.load(.acquire)) return error.Corrupted;
+        if (snapshot.identity.leaf != posting_id or snapshot.identity.incarnation != cursor.incarnation or
+            snapshot.revision > cursor.serial or snapshot.coverage > self.covered_source_sequence.load(.acquire)) return error.Corrupted;
         var node = (try self.resolveValueAlloc(alloc, posting_id, .base)) orelse return error.Corrupted;
         defer node.deinit(alloc);
         const packed_node = try vectorindex_hbc.decodePackedNodeValue(node.bytes);
-        if (!packed_node.header.is_leaf or packed_node.header.parent == 0 or packed_node.ids_bytes.len != staged.members.len * 8) return error.Corrupted;
-        for (staged.members, 0..) |id, i| if (std.mem.readInt(u64, packed_node.ids_bytes[i * 8 ..][0..8], .little) != id) return error.Corrupted;
+        if (!packed_node.header.is_leaf or packed_node.header.parent == 0 or packed_node.ids_bytes.len != @as(usize, snapshot.row_count) * 8) return error.Corrupted;
+        var offset: usize = 0;
+        for (snapshot.runs) |run| {
+            for (run.scan().member_ids) |id| {
+                if (std.mem.readInt(u64, packed_node.ids_bytes[offset..][0..8], .little) != id) return error.Corrupted;
+                offset += 8;
+            }
+        }
+        if (check_only) return {};
+        const staged = try NativePostingRows.fromSnapshot(alloc, snapshot);
+        owns_snapshot = false;
+        errdefer staged.destroy();
         if (resolver.mapped and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_HOT_ROW_CHUNKS"))
             staged.hot = vectorindex_quantized_directory.HotRows.init(hotPostingLimit());
         // All disk reads, decoding and budget admission precede this cache
@@ -14043,7 +14058,7 @@ pub const HBCIndex = struct {
         defer alloc.free(ids);
         for (ids) |*id| {
             try yieldExperimentalCheckpointForForeground(manager, pacing);
-            if (try generation.rowView(id.*)) |_| continue;
+            if (try generation.validatesNativeRows(id.*)) continue;
             // A folded suffix retires its old files. Copy only a still-current
             // immutable row, retaining all encoded subgroup/projection planes.
             // The generation check includes live overlays: an older row must
@@ -36483,6 +36498,8 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
                 const manifest = try old_rows.snapshot.encode();
                 defer old_rows.snapshot.alloc.free(manifest);
                 try overlay.set(leaf, .quantized_checkpoint, manifest);
+                try std.testing.expect(try overlay.validatesNativeRows(leaf));
+                try std.testing.expect(overlay.cachedRows(leaf, false) == null);
                 try std.testing.expectError(error.Canceled, overlay.readRows(leaf, &idx));
                 try std.testing.expect(overlay.cachedRows(leaf, false) == null);
                 Io.request = .{};
@@ -36501,6 +36518,7 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
                 try broken.set(leaf, .quantized_checkpoint, manifest);
                 try std.testing.expect(!try broken.retainedRowManifest(leaf, false));
                 try broken.set(old_serial, .row_chunk, null);
+                try std.testing.expectError(error.MissingPostingChunk, broken.validatesNativeRows(leaf));
                 try std.testing.expectError(error.MissingPostingChunk, broken.rowView(leaf));
             }
             try idx.beginExperimentalPostingMutationCapture();
