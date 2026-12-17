@@ -3759,3 +3759,74 @@ Newer receipts report the query position and mean times for its other
 repetitions within each wave. `changed_work` counts repetitions whose
 rerank candidate count or native row scan count differs from the p95
 probe. These diagnostics do not change the percentile or the gate.
+
+### First native rows after classic checkpoints
+
+The first native manifest requires the row allocation cursor at key zero.
+On publication and reopen, debt accounting skips older immutable segments
+that precede the first cursor. It still resolves patch dependencies across
+that boundary and accounts for WAL overrides.
+
+Run the standalone segmented HBC checkpoint fixture with 8,448 synthetic
+1,536-dimensional rows, an 8,192-row prefix, DB policy, scan edges,
+patch windows, inherited delta scans, delta patch reads and grouped delta
+reads. Set `ANTFLY_BENCH_ROW_TRANSITION=1` and
+`ANTFLY_BENCH_RESTART_PATH=fixture`. Set
+`ANTFLY_BENCH_RESCAN_CLASSIC_PREFIX=1` for the control only. Use fresh
+volumes, verify device counters, and repeat in reverse order.
+`python3 hbc_lifecycle.py control.log --row-transition candidate.log`
+checks the ordered trace, recall, segment lengths, and eviction of the
+base and three deltas. It requires fewer physical reads, bytes read and
+lower checkpoint time, less than 5% reopen regression and no increase
+in reads or bytes for debt accounting on reopen.
+
+Linux ReleaseFast, 4 CPUs, 8 GiB, 300 read IOPS, both orders.
+The fourth 64-row update produced 47 native manifests in each trial.
+
+| Metric | Forced rescan | Skip classic prefix |
+|---|---:|---:|
+| Checkpoint device reads | 521 | 258 |
+| Checkpoint bytes read | 6,246,400 | 1,409,024 |
+| Checkpoint seconds | 1.656–1.658 | 0.753–0.765 |
+| Reopen ms | 7.98–8.58 | 3.18–3.81 |
+| Reopen reads for row debt | 2 | 0 |
+
+All eight queries matched in order across five boundaries. Exhaustive
+recall was 508/800 in both arms. The checkpoint still wrote 5,356,724
+segment bytes for 5,067,512 WAL bytes. This fixture isolates reader
+setup. Sustained ingestion and consolidation require separate gates.
+
+### Isolated lifecycle after the prefix change
+
+The Linux ReleaseFast binary above had SHA-256
+`d1083e117b9d29da71aa1ada78e6b9259d166b31b1c96455a5234feb08fd3d43`.
+The 22,528-vector in-memory exact-loader profile starts with native
+rows in the candidate, so it does not measure the classic transition.
+The four runs cover both orders under sustained and intermittent traffic.
+Search rows show the last window except for matched worker overlap and
+the maximum first-wave request across all windows.
+
+| Metric | PR defaults | Candidate |
+|---|---:|---:|
+| Ingestion p95 ms | 3.38–4.24 | 1.46–3.79 |
+| Before consolidation p95 ms | 1.86–2.11 | 1.17–1.44 |
+| Paired background worker p95 ms | 1.67–1.81 | 1.14–1.49 |
+| After consolidation warm p95 ms | 1.38–1.64 | 1.03–1.16 |
+| First wave after consolidation max ms | 613–627 | 40–94 |
+| Peak leaves in debt / chunks | 0 / 0 | 228 / 990 |
+| Active consolidation seconds | 5.58–5.83 | 1.84–2.04 |
+| Drain seconds including waits | 5.58–5.83 | 6.34–6.57 |
+| Apply and drain rows/s | 2,127–2,195 | 2,497–2,619 |
+| Guest reads / writes | 3,290 / 106–120 | 269–270 / 111–116 |
+| Write bytes per insert | 1,460 | 1,470 |
+| Write bytes per WAL byte | 2.666 | 2.300 |
+
+The strict steady gate failed. Ordered results matched, including
+reopen, and recall was 549/800. With intermittent traffic and defaults
+first, window eight reached 2.892 ms versus 1.762 ms (+64.1%).
+The responsible query spent 2.896 ms on CPU with no major faults or
+task switches. Every repeat reported 107 native row scans
+and 900 candidates. The four quarters of that
+wave took 26.6–31.5 ms, versus 14.1–15.5 ms with the order reversed.
+In the reverse run, ingestion p95 in window eight rose from 4.07 to
+6.61 ms. Neither observation establishes the cause of the slowdown.
