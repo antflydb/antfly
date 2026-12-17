@@ -130,6 +130,41 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, msg):
                 summarize(log.replace(before, after, 1))
 
+    def test_worker_window_change_keeps_fragmentation_boundaries(self):
+        from hbc_lifecycle import worker_cycle
+
+        records = []
+        for arm in ("defaults", "rows"):
+            for window in (1, 2):
+                records.append(("window", {"arm": arm, "window": window}))
+                records.append(("cycle", {"arm": arm, "queries": 2}))
+                for i in range(2):
+                    delta = (1 if window == 1 else -1) if arm == "rows" else 0
+                    records.append(
+                        (
+                            "cycle_sample",
+                            {
+                                "arm": arm,
+                                "query": i,
+                                "pos": i,
+                                "ns": (3 + delta) * 1000000,
+                                "major": 1 + delta,
+                                "cpu_ns": "null",
+                                "score_ns": 500,
+                                "rerank_ns": 200,
+                            },
+                        )
+                    )
+        report = worker_cycle(records, 2)
+        self.assertEqual(report["paired_change_ms"]["mean"], 0)
+        early, late = report["by_window"]
+        self.assertEqual(early["paired"], 2)
+        self.assertEqual(early["latency_mean_delta_ms"], 1)
+        self.assertEqual(early["slower"], 2)
+        self.assertEqual(late["max_delta_ms"], -1)
+        self.assertEqual(late["major_faults_delta"], -2)
+        self.assertNotIn("cpu_mean_delta_ms", late)
+
     def test_worker_cycle_intersection(self):
         log = receipt()
         self.assertIsNone(summarize(log)["worker_cycle"])
@@ -159,6 +194,7 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(slower["paired_change_ms"]["mean"], 2)
         self.assertEqual(slower["paired_change_ms"]["slower"], 1)
         self.assertEqual(result["same_position"], 0)
+        self.assertEqual(result["by_window"], [{"window": 1, "paired": 0}])
         self.assertIsNone(result["defaults"]["p95_ms"])
         self.assertEqual(result["defaults"]["latency_mean_ms"], 2)
         self.assertEqual(result["rows"]["major_faults"], 0)

@@ -1839,6 +1839,40 @@ Serving continued during the wait. Include it in time to consolidation,
 and keep the active apply rate separate from end-to-end throughput.
 These results do not qualify a default change.
 
+### ReleaseFast lifecycle control with checkpoint row lookup disabled
+
+The 22,528-row synthetic fixture starts at 4,096 rows and adds nine
+2,048-row windows. Four runs cover both arm orders and both worker load
+profiles at four CPUs, 8 GiB and 300 read IOPS. The incremental arm reached
+228 fragmented leaves and 990 chunks before the final drain. Ordered
+results matched and each arm found 549/800 exhaustive neighbors. Ranges
+below span trials. The first three latency rows use the last window.
+Worker p95 uses same-position, overlapping query pairs across all windows.
+
+| Measure | PR defaults | Incremental |
+|---|---:|---:|
+| Ingestion search p95 (ms) | 3.17–3.59 | 1.27–1.32 |
+| Published before drain p95 (ms) | 1.62–1.81 | 1.09–1.23 |
+| Drained warm p95 (ms) | 1.29–1.56 | 0.91–1.20 |
+| Worker p95 after idle (ms) | 1.62–1.66 | 2.23–2.40 |
+| Worker p95 under sustained probes (ms) | 1.64–1.67 | 1.11–1.17 |
+| Active consolidation total (s) | 3.57–3.71 | 0.21–0.26 |
+| Inserts/s including drain waits | 2,812–2,911 | 3,369–3,447 |
+| Guest reads / writes across phases | 3,290 / 110–120 | 270 / 107–115 |
+| Logical bytes per insert | 1,448 | 1,458 |
+| Logical bytes per WAL byte | 2.645 | 2.281 |
+
+All four steady and throughput gates passed. The lower amplification
+ratio includes a larger WAL. The after-idle worker penalty persists
+when excluding the first request (1.96–2.08 ms versus 1.60–1.65 ms).
+Inspect `worker_cycle.by_window` alongside `window_costs` by window
+number for paired changes in latency, scoring, reranking, CPU and major
+faults. Positive values mean extra cost in the incremental arm. The
+after-idle runs show increased mean scoring time in most
+windows and falling rerank costs with no excess major faults. The
+timings alone cannot establish a cause. Keep this load profile visible
+even when sustained traffic improves.
+
 ### Focused consolidation measurement, December 17
 
 On main dfb1aa4d09, the five-window synthetic case used Debug, DB policy,
