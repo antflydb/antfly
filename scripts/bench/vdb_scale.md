@@ -2841,6 +2841,60 @@ A separate controlled experiment must distinguish shared pressure from
 contention induced by the probe. Neither rate includes post-ingestion
 drain arrivals.
 
+### Isolate file cache eviction in the standalone Zig fixture
+
+Build `install-checkpoint-layout-bench` in ReleaseFast for Linux. Run in
+a disposable directory on the capped device with the cgroup device
+number in `device` and the absolute binary path in `bench`. Start with
+no experimental flags. Use the same binary twice.
+
+```sh
+export ANTFLY_BENCH_DENSE_IO_DEVICE="$device"
+export ANTFLY_BENCH_EVICT_SERVING_POSTINGS=1 ANTFLY_BENCH_DB_POLICY=1
+export ANTFLY_BENCH_SYNTHETIC_ROWS=5120 ANTFLY_CHECKPOINT_PREFIX=4096
+export ANTFLY_BENCH_SYNTHETIC_DIMS=768
+filter="segmented HBC compares checkpoint layouts"
+"$bench" --suite-filter "$filter"
+ANTFLY_EXPERIMENT_HOT_POSTING_MIB=64 "$bench" --suite-filter "$filter"
+```
+
+This diagnostic stops after publishing the 4,096-row four-bit base.
+Each phase runs eight serial top-100 queries against the same generation.
+The first two passes expose and promote eligible leaves. The fixture
+times a warm pass, syncs and evicts the fixture's own posting files,
+verifies eviction, then measures the first and second passes after
+eviction. Each query checks ordered IDs against its pre-publication
+reference. Compare `order` across processes too. The control requires
+physical reads after eviction. The protected run requires actual reuse.
+Device counts include directory metadata. Exact vectors are in memory.
+This isolates a cold serving set without replay or competing scan traffic.
+
+#### Partial residency under eviction
+
+With 17,408 synthetic vectors and a 16,384-row prefix, the main fixture
+produced the following eight-query totals on Linux arm64 with four CPUs,
+8 GiB and a 300 read-IOPS cap. The ReleaseFast fixture SHA-256 was
+`f853911055606e56d64bb4a299837e96468d2e62f0849e2010cc825eaff099d7`.
+Vary only `ANTFLY_EXPERIMENT_HOT_POSTING_MIB` in the command above.
+
+| Budget | Warm ms | Reused leaf scans after eviction / 712 | Device reads | Post-eviction ms |
+|---|---:|---:|---:|---:|
+| Off | 39.5 | 0 | 2,264 | 7,414 |
+| 1 MiB | 41.0 | 55 | 2,264 | 7,384 |
+| 4 MiB | 40.6 | 321 | 1,976 | 6,484 |
+| 8 MiB | 40.7 | 595 | 1,038 | 3,395 |
+| 16 MiB | 39.8 | 712 | 95 | 209 |
+
+Every run matched order digest `b018595747b9f0ad`. The release branch
+repeated the off, 1 and 16 MiB cases with identical reuse and read counts.
+The initial 1 MiB policy had reused nine scans after eviction and took
+58.4 ms warm on main. When an evicted image has never been reused, the
+updated cache skips the next 31 replacement opportunities. It can still
+fill available space immediately. At 1 MiB the warm copy cost fell, but
+even 55 reused scans saved no device reads because the file pages could
+still be touched by other scans. These single-pass totals do not establish
+steady p95 or an appropriate production budget. The feature remains opt-in.
+
 ### Isolate a replacement scan on the 1M snapshot
 
 Run these diagnostics in separate slots on the same guest. Each command
@@ -2938,6 +2992,21 @@ arrival counts and includes only completed requests in latency summaries.
 Inspect skips and errors even when latency improves. A wave with zero
 overlapping completions or no timed probe yield cannot demonstrate that
 handoff improved serving. These diagnostics never qualify a configuration.
+
+To isolate posting residency, use the same commands with just
+`shipping protected` or `timed_rotation timed_protected` as the two arms.
+Pass both trial directories in that order to the scan comparator. Each
+pair changes only `ANTFLY_EXPERIMENT_HOT_POSTING_MIB=256`. Compare device
+traffic, skipped slots and latency alongside cgroup memory before and
+after each wave and peak memory since startup. The peak includes startup
+and prior waves. Compare anonymous and file-backed byte gauges with
+the wave's major faults and file refaults. Event counters cover the
+whole cgroup and cannot attribute eviction to a particular file.
+A serving wave needs observed reuse to demonstrate
+benefit from the cache. `hbc_native_directory_reuses` counts only ready
+directory views borrowed before storage admission. Promotion, mapped
+fallback and incremental row images do not count. The control must show
+zero reuses. Empty waves provide no evidence.
 
 Restoring a snapshot can trigger acceleration checkpoints even without
 client writes. Each wave records the guest monotonic interval spanning its
@@ -3106,6 +3175,34 @@ The cause is unresolved. Subsequent fixtures record the individual
 switches alongside `steady_tail`. These are separate from the measured
 binary above. Keep incremental rows opt-in until the seeded ingestion
 test validates serving and convergence at scale.
+
+### Restored scan diagnostic on main at `1f42bc4a02`
+
+One trial per policy used a fresh copy of the same 1M snapshot. The
+machine had four CPUs, 8 GiB and a 300 read-IOPS cap. Each wave scheduled
+32 reads. Entries show completed-query p95 in milliseconds and skipped
+arrivals. All completed searches matched the serving order, all replacement
+probes agreed, and all three servers shut down cleanly.
+
+| Policy | Before | Competing scan | After | Replacement probe, s |
+|---|---:|---:|---:|---:|
+| PR defaults | 8.7 / 0 | 3,594 / 1 | 16,808 / 9 | 6.27 |
+| Rotation | 9.4 / 0 | 1,933 / 0 | 8.7 / 0 | 10.23 |
+| Timed rotation | 9.3 / 0 | 42,836 / 9 | unavailable / 19 | 3.58 |
+
+Only 13 requests completed in the final timed-rotation wave. Only ten
+positions completed in every wave of every policy. The default and
+rotation trials each logged a checkpoint worker. The timed trial logged
+none. These receipts predate the guest-clock wave brackets and the
+ordered-read handoff. They cannot isolate scheduling from background I/O.
+
+For completed requests over 100 ms during the competing scan, the
+default arm spent 18.67 of 18.77 summed request seconds queued for scan
+bandwidth. Timed rotation yielded seven times and spent 2.76 of 316.80
+summed request seconds in that queue and 271.91 seconds scoring leaves.
+The whole container issued 15,389 reads during that wave. Timings sum
+over overlapping requests. The apparent improvement in queue time came
+with worse serving latency and coverage. Neither rotation policy qualifies here.
 
 ### Fragmented search and consolidation repeat on main at `1e04fc83f4`
 

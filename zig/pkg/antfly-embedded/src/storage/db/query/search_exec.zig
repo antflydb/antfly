@@ -19763,6 +19763,7 @@ fn searchDenseInternalScoped(
             profile.hbc_leaf_payload_stale = profiled.profile.leaf_payload_stale;
             profile.hbc_leaf_payload_missing = profiled.profile.leaf_payload_missing;
             profile.hbc_native_leaf_scan_hits = profiled.profile.native_leaf_scan_hits;
+            profile.hbc_native_directory_reuses = profiled.profile.native_directory_reuses;
             if (profiled.profile.native_row_scans != 0 and @import("../../dense_perf_experiments.zig").enabled("ANTFLY_BENCH_METRICS")) {
                 std.log.info("antfly_bench_row_scoring leaves={} resident={}", .{ profiled.profile.native_row_scans, profiled.profile.native_row_resident_hits });
             }

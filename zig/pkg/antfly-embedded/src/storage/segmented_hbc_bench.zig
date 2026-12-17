@@ -801,6 +801,40 @@ fn pairedSearch(slots: []CheckpointArm, data: *const Data, expected: []const Top
 
 // Compare layouts at identical boundaries. The database normally decides
 // when to checkpoint. This experiment forces the same prefix in each arm.
+// Isolate loss of the file-backed serving set from scan admission and
+// background work. Only the synthetic fixture owns the files being evicted.
+fn probePostingResidency(comptime Driver: type, idx: *hbc.HBCIndex, data: *const Data, through: usize, expected: []const Top) !void {
+    if (expected.len != 8) return error.IncompleteServingSet;
+    const digest = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(expected));
+    for ([_][]const u8{ "expose", "promote", "warm", "evicted", "rewarm" }, 0..) |phase, n| {
+        const initial = if (n == 3) try Driver.coldBase(idx, through, true) else try IoStart.Device.sample() orelse return error.MissingBenchmarkDevice;
+        const start = now();
+        var reuses: u64 = 0;
+        var scans: u64 = 0;
+        var score_ns: u64 = 0;
+        for (expected, 0..) |order, i| {
+            var answer = try idx.searchProfiledRequest(request(idx, data.queries[i * data.dims ..][0..data.dims], 0.50, k));
+            defer answer.results.deinit();
+            const hits = answer.results.getHits();
+            if (hits.len != k) return error.ShortRanking;
+            for (hits, order) |hit, id| if (hit.vector_id != id or !std.math.isFinite(hit.distance)) return error.ChangedRanking;
+            reuses += answer.profile.native_directory_reuses;
+            scans += answer.profile.native_leaf_scan_hits;
+            score_ns += answer.profile.leaf_score_ns;
+        }
+        const ns = now() - start;
+        const end = try IoStart.Device.sample() orelse return error.MissingBenchmarkDevice;
+        const delta = try end.difference(initial);
+        std.debug.print("posting_residency phase={s} through={} order={x} hits={} reused={} reads={} bytes={} ns={} score_ns={}\n", .{ phase, through, digest, scans, reuses, delta.reads, delta.bytes, ns, score_ns });
+        if (scans == 0 or reuses > scans) return error.InvalidServingScan;
+        if (n == 3) {
+            if (platform.env.getenv("ANTFLY_EXPERIMENT_HOT_POSTING_MIB") != null) {
+                if (reuses == 0) return error.NoDirectoryReuse;
+            } else if (reuses != 0 or delta.reads == 0) return error.MissingColdControl;
+        }
+    }
+}
+
 pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     var state: @import("test_allocator.zig").TestAllocator = .{};
     defer state.deinit();
@@ -1037,6 +1071,10 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                         if (position == 0) reference[round][q] = hits else try std.testing.expectEqualSlices(u64, &reference[round][q], &hits);
                     }
                     const cost = if (concurrent) CheckpointCost{} else try Driver.publish(idx, if (round == 0) .full else layout, through);
+                    if (round == 0 and platform.env.getenvBool("ANTFLY_BENCH_EVICT_SERVING_POSTINGS")) {
+                        if (lifecycle or cold_rows or measure_idle or native_base or platform.env.getenv("ANTFLY_SEGMENT_FIXTURE") != null) return error.InvalidServingProfile;
+                        return probePostingResidency(Driver, idx, &data, through, reference[round][0..count]);
+                    }
                     if (lifecycle and round == 0) try Driver.beginSuffix(idx);
                     if (round > 0) {
                         apply_ns += elapsed;

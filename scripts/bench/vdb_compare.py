@@ -28,7 +28,10 @@ from vdb_scale import (
     BASE_SCAN_FIELDS,
     MATCHED_LIMITS,
     POLICY_FLAGS,
+    PROTECTED_ARMS,
+    SCAN_ARMS,
     SCAN_FIELDS,
+    TIMED_SCAN_FIELDS,
     N,
     arm_args,
     backlog,
@@ -69,16 +72,23 @@ def scan_costs(rows):
         return None
     # Older profiled receipts carried only scan admission and scoring.
     # Require a complete schema per group. Never fill absent stages with zeros.
-    fields = (
-        BASE_SCAN_FIELDS
-        if isinstance(scans[0], dict) and set(scans[0]) == set(BASE_SCAN_FIELDS)
-        else SCAN_FIELDS
+    fields = next(
+        (
+            schema
+            for schema in (BASE_SCAN_FIELDS, TIMED_SCAN_FIELDS, SCAN_FIELDS)
+            if isinstance(scans[0], dict) and set(scans[0]) == set(schema)
+        ),
+        SCAN_FIELDS,
     )
     check(
         all(
             isinstance(s, dict)
             and set(s) == set(fields)
             and all(type(v) is int and v >= 0 for v in s.values())
+            and (
+                fields is not SCAN_FIELDS
+                or s["hbc_native_directory_reuses"] <= s["hbc_native_leaf_scan_hits"]
+            )
             for s in scans
         ),
         "invalid scan telemetry",
@@ -1507,9 +1517,17 @@ def scan_comparison(receipts, device):
     receipts = tuple(receipts)
     common = set(range(32))
     shipping_slots = []
-    for arm, receipt in zip(
-        ("shipping", "rotation", "timed_rotation"), receipts, strict=True
-    ):
+    policies = tuple(r["arm"] for r in receipts)
+    check(
+        policies == SCAN_ARMS
+        or (
+            len(policies) == 2
+            and policies[1] in PROTECTED_ARMS
+            and PROTECTED_ARMS[policies[1]] == policies[0]
+        ),
+        "unmatched scan policies",
+    )
+    for arm, receipt in zip(policies, receipts, strict=True):
         check(
             receipt["arm"] == arm and receipt["flags"] == arm_args(arm),
             "wrong scan policy",
@@ -1597,6 +1615,7 @@ def scan_comparison(receipts, device):
                 **counts,
                 "completed": len(done),
                 "checkpoint": coverage,
+                "memory": wave.get("memory"),
                 "io": io,
                 "latency_ms": summary([r["ms"] for r in done])
                 if len(done) >= 20
@@ -1624,7 +1643,7 @@ def scan_comparison(receipts, device):
             len(scheduled) == probe["scheduled_during_probe"],
             "invalid scheduled probe overlap",
         )
-        if arm == "shipping":
+        if arm == policies[0]:
             shipping_slots = scheduled
         cost = scan_costs([{"scan": probe["probe_scan"]}])
         report["overlap"].update(
@@ -1639,11 +1658,29 @@ def scan_comparison(receipts, device):
         report["all_slots_verified"] = all(
             r["completed"] == 32 for r in report.values()
         )
+        if len(policies) == 2:
+            for name in waves:
+                scan = report[name]["scan"]
+                if not scan:
+                    report[name]["observed_reuse"] = None
+                    continue
+                check(
+                    "hbc_native_directory_reuses" in scan["counters"],
+                    "missing residency counters",
+                )
+                reused = scan["counters"]["hbc_native_directory_reuses"]["total"]
+                check(
+                    arm in PROTECTED_ARMS or not reused, "unexpected protected control"
+                )
+                report[name]["observed_reuse"] = reused > 0
     # A faster competing request changes which queries arrive during it.
     # Compare the same slots across all arms, including queries that finish
     # after a faster probe. Report lost coverage even for a flanking miss.
     paired = {}
-    for name, slots in (("all", range(32)), ("shipping_exposure", shipping_slots)):
+    exposure = (
+        "shipping_exposure" if policies[0] == "shipping" else "timed_rotation_exposure"
+    )
+    for name, slots in (("all", range(32)), (exposure, shipping_slots)):
         shared = sorted(common.intersection(slots))
         paired[name] = {
             "positions": len(slots),
@@ -2432,8 +2469,8 @@ if __name__ == "__main__":
     ):
         parser.error("--require-matched requires lifecycle trials")
     if args.scan_interference:
-        if len(args.trials) != 3:
-            parser.error("expected shipping, rotation and timed_rotation")
+        if len(args.trials) not in (2, 3):
+            parser.error("expected three scan policies or a matched protected pair")
         print(
             json.dumps(
                 scan_comparison(

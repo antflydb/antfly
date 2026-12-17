@@ -22535,6 +22535,8 @@ fn consumerTests() type {
                 .route_reason = "exact_storage_work_lower",
                 .route_estimated_exact_storage_bytes = 123,
                 .route_estimated_hbc_storage_bytes = 456,
+                .hbc_native_leaf_scan_hits = 13,
+                .hbc_native_directory_reuses = 11,
                 .exact_candidate_count = 17,
                 .exact_batch_count = 2,
                 .exact_raw_batch_reads = 2,
@@ -22558,6 +22560,8 @@ fn consumerTests() type {
                 .hbc_leaf_scan_bytes = 64,
             });
             try std.testing.expectEqualStrings("exact_native_filter", public.search_route);
+            try std.testing.expectEqual(13, public.hbc_native_leaf_scan_hits);
+            try std.testing.expectEqual(11, public.hbc_native_directory_reuses);
             try std.testing.expectEqual(@as(u64, 123), public.route_estimated_exact_storage_bytes);
             try std.testing.expectEqual(@as(u64, 456), public.route_estimated_hbc_storage_bytes);
             try std.testing.expectEqual(@as(u64, 17), public.exact_candidate_count);
