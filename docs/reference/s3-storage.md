@@ -1240,8 +1240,14 @@ blocks retirement even when its inventory is complete.
   For `gcs-restore`, `s3-restore` and `s3-managed-restore`, match the
   generation or version in the scope's archive recovery pins. The time is
   the drill's completion time. On GCS the link is on the application
-  resource, alongside the archive digest. A temporary destination file
-  from a restore drill does not add a retained key dependency.
+  resource, alongside the archive digest. For Lite drills,
+  `lite_restore.documents` counts documents verified by a full scan.
+  For managed drills, compare `managed_restore.checks_sha256` and
+  `verified_probe_count` with the approved checks file and its probe count.
+  The same object reports `managed_table_count` and `ordinary_table_count`.
+  A probe verifies selected values. It does not establish that every row
+  was read. Older manifests can omit these details. A temporary destination
+  file from a restore drill does not add a retained key dependency.
   A missing link gives no evidence of recovery. Older inventory-only
   plans can still list the resource without one. Identical ciphertext at
   two locations requires a separate observation for each location.

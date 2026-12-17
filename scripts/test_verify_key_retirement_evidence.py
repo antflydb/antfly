@@ -5121,6 +5121,9 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
         "method": "gcs-restore",
         "report_sha256": hashlib.sha256(receipt.read_bytes()).hexdigest(),
         "recovered_at": restore["completed_at"],
+        "lite_restore": {
+            "documents": restore["lite_restore"]["file_protection"]["documents"]
+        },
     }
     entry["key_dependency_version"] = 1
     assert reconcile()["status"] == evidence.UNVERIFIED
@@ -5614,7 +5617,22 @@ def test_managed_checks_bind_same_probes_across_clouds(inventories, tmp_path, ch
         pin_gcs_recovery(tmp_path, *gcs, archive, managed=managed)
         return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
 
-    assert verify()["status"] == evidence.CLEAR
+    result = verify()
+    assert result["status"] == evidence.CLEAR
+    scopes = manifest_scopes(result)
+    for scope in ("s3", "gcs"):
+        (proof,) = [
+            row["backup_recovery"]
+            for row in scopes[scope]["resources"]
+            if "backup_recovery" in row
+        ]
+        assert proof["managed_restore"] == {
+            "checks_sha256": pin["managed_checks_sha256"],
+            "verified_probe_count": pin["probe_count"],
+            "managed_table_count": len(managed["tables"]),
+            "ordinary_table_count": len(managed["ordinary_tables"]),
+        }
+        assert "lite_restore" not in proof
     if change == "count":
         managed["verified_probe_count"] += 1
     elif change == "managed":
@@ -5695,6 +5713,12 @@ def test_pinned_managed_s3_drill_replaces_summary_for_exact_version(
         "method": "s3-managed-restore",
         "report_sha256": pin["report_sha256"],
         "recovered_at": report["completed_at"],
+        "managed_restore": {
+            "checks_sha256": pin["managed_checks_sha256"],
+            "verified_probe_count": pin["probe_count"],
+            "managed_table_count": len(copy["managed_tables"]),
+            "ordinary_table_count": len(copy["ordinary_tables"]),
+        },
     }
     for key, value in [
         ("version", "different"),
@@ -6819,6 +6843,9 @@ def test_manifest_links_identical_s3_versions_by_location(pinned_s3_versions):
             "method": "s3-restore",
             "report_sha256": pin["report_sha256"],
             "recovered_at": receipt["completed_at"],
+            "lite_restore": {
+                "documents": receipt["lite_restore"]["file_protection"]["documents"]
+            },
         }
 
 

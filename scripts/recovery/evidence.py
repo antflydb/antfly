@@ -201,13 +201,28 @@ class RecoveryReceiptIndex:
         }
 
     def verified_archive(self, pin, receipt):
-        self.backup(
+        proof = self.backup(
             pin,
             receipt["archive"]["sha256"],
             receipt["audit"],
             pin["report_sha256"],
             receipt["completed_at"],
         )
+        # Only report the work authenticated for this exact archive. The
+        # destination's temporary key and the probe contents stay out of
+        # the retained inventory.
+        if "managed_restore" in receipt:
+            managed = receipt["managed_restore"]
+            proof["managed_restore"] = {
+                "checks_sha256": managed["checks_sha256"],
+                "verified_probe_count": managed["verified_probe_count"],
+                "managed_table_count": len(managed["tables"]),
+                "ordinary_table_count": len(managed["ordinary_tables"]),
+            }
+        else:
+            proof["lite_restore"] = {
+                "documents": receipt["lite_restore"]["file_protection"]["documents"],
+            }
 
     def backup(
         self,
@@ -227,3 +242,4 @@ class RecoveryReceiptIndex:
         }
         if native_restore is not None:
             row["backup_recovery"]["native_restore"] = native_restore
+        return row["backup_recovery"]
