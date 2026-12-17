@@ -71,12 +71,13 @@ pub const QuickResources = resource_manager_mod.ResourceManager;
 pub fn quickStart(idx: *HBCIndex, full: bool) !void {
     if (!try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, if (full) .full else .delta)) return error.NotStarted;
 }
-pub fn quickWait(idx: *HBCIndex) !void {
+pub fn quickWait(idx: *HBCIndex) !struct { queued_ns: u64, completed_ns: u64 } {
     const job = idx.experimental_posting_checkpoint_build.?;
     job.awaitCompletion();
     if (job.build_error) |err| return err;
     const result = job.result orelse return error.NoOutput;
     std.debug.print("quick_build wal={} bytes={} readers_ns={} append_ns={}\n", .{ job.flattened_wal_bytes, result.segment_len, job.readers_stage_ns, job.delta_append_ns });
+    return .{ .queued_ns = job.queued_ns, .completed_ns = job.completed_ns };
 }
 ZIG
 set -- bench-hbc-publication -j3 -Doptimize="$opt"

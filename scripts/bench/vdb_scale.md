@@ -4436,3 +4436,9 @@ concurrent searches during the build and measures the same number of
 warm searches on each side of publication. Keep the same edge-flag
 order, CPU, memory, disk limit and small-output policy. The cold mixed
 series and warm control answer different questions.
+
+`quick_boundaries` separates synchronous preparation before enqueue
+(including WAL sealing), the interval from enqueue through worker
+completion, and the remaining time until the driver observes completion.
+The three durations sum to `quick_checkpoint.build_us` before rounding.
+`start_call_ns` can overlap the worker. Publication is timed separately.

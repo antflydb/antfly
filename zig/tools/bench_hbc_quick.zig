@@ -228,6 +228,7 @@ fn checkpoint(idx: *Index, full: bool, expected: ?Order, times: []u64) !void {
     var latency = Latency.init(times);
     const t = now();
     try hbc.quickStart(idx, full);
+    const dispatched = now();
     if (expected) |ref| {
         while (!idx.experimentalPostingCheckpointBuildCompleted()) {
             const i = latency.n % queries;
@@ -239,11 +240,14 @@ fn checkpoint(idx: *Index, full: bool, expected: ?Order, times: []u64) !void {
             latency.add(end - start);
         }
     }
-    try hbc.quickWait(idx);
+    const job = try hbc.quickWait(idx);
     const prepared = now();
     if (!try idx.publishReadyExperimentalPostingCheckpointForRecovery()) return error.NotPublished;
     const installed = now();
     if (expected != null) latency.report("consolidating");
+    // Only the three queue-boundary intervals add up to build_us.
+    // The synchronous call can overlap a running or inline worker.
+    std.debug.print("quick_boundaries full={} prequeue_ns={} queued_to_done_ns={} postcompletion_ns={} start_call_ns={}\n", .{ full, job.queued_ns -| t, job.completed_ns -| job.queued_ns, prepared -| job.completed_ns, dispatched -| t });
     std.debug.print("quick_checkpoint full={} build_us={} publish_us={}\n", .{ full, (prepared - t) / 1000, (installed - prepared) / 1000 });
 }
 pub fn main(init: std.process.Init) !void {
