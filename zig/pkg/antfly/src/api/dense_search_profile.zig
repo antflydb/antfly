@@ -36,6 +36,7 @@ pub fn fromStorage(profile: db_query_search.DenseSearchProfile) query_api.QueryR
         .hbc_admission_selected_scan_bytes = profile.hbc_admission_selected_scan_bytes,
         .hbc_admission_peak_reserved_bytes = profile.hbc_admission_peak_reserved_bytes,
         .hbc_admission_reservations = profile.hbc_admission_reservations,
+        .hbc_timed_scan_yields = profile.hbc_timed_scan_yields,
         .hbc_admission_fallback_leaves = profile.hbc_admission_fallback_leaves,
         .hbc_leaf_scan_bytes = profile.hbc_leaf_scan_bytes,
         .hbc_native_leaf_lookup_ns = profile.hbc_native_leaf_lookup_ns,

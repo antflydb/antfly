@@ -71,6 +71,7 @@ pub const DenseSearchProfile = struct {
     hbc_admission_selected_scan_bytes: u64 = 0,
     hbc_admission_peak_reserved_bytes: u64 = 0,
     hbc_admission_reservations: u64 = 0,
+    hbc_timed_scan_yields: u64 = 0,
     hbc_admission_fallback_leaves: u64 = 0,
     hbc_leaf_scan_bytes: u64 = 0,
     hbc_native_leaf_lookup_ns: u64 = 0,

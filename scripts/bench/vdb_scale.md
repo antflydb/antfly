@@ -2607,3 +2607,55 @@ The replacement probe and active reader may stall on the same resource.
 A separate controlled experiment must distinguish shared pressure from
 contention induced by the probe. Neither rate includes post-ingestion
 drain arrivals.
+
+### Isolate a replacement scan on the 1M snapshot
+
+Run these diagnostics in separate slots on the same guest. Each command
+restores a fresh copy. Keep the original snapshot and benchmark receipts.
+Use the same binary in all three arms.
+
+```sh
+for arm in shipping rotation timed_rotation; do
+    python3 scripts/bench/vdb_scale.py --dataset "$dataset" --binary "$binary" \
+        --output "$root/scan-$arm" --arm "$arm" --snapshot "$snapshot" \
+        --rows 1000000 --scan-interference --read-iops-device "$disk"
+done
+```
+
+No rows are inserted. After verifying the serving order against the seed,
+the driver runs three 32-slot waves at two scheduled queries per second
+with eight outstanding requests allowed. The middle wave adds one top-10
+replacement query a quarter second after the first scheduled slot. Both
+sides finish before the next wave. The driver verifies the replacement
+order again afterward. This first replacement query uses the first frozen
+test vector. It does not require the replacement to be cold. Restoring
+the snapshot and background maintenance can affect cache residency.
+
+Check `scan_waves` in each summary. Compare the two flanking waves to the
+middle one, retaining skips, errors, completed counts, whole-wave device
+I/O and actual request overlap. A wave with fewer than 20 successes has
+no latency distribution. Zero overlap cannot establish a contention
+benefit. Inspect `hbc_scan_bandwidth_queue_ns`, leaf lookup and scoring
+time, rerank time and `hbc_timed_scan_yields`. These timings may overlap.
+The last field counts voluntary early FIFO rejoins. It cannot establish
+which other request received the permit.
+
+The rotation control checks for waiters every 16 leaves. The candidate
+also sets `ANTFLY_EXPERIMENT_TIMED_SCAN_ROTATION=1`. A pinned scan with a
+waiter can rejoin the FIFO after one millisecond at a leaf boundary. A
+single slow leaf can still exceed that time. Neither policy changes the
+requested bytes, leaf order, generation or scoring. For an injected test
+run `zig build antfly-checkpoint-layout-test` from `zig/`. With two
+milliseconds of synthetic delay per leaf the existing control queued the
+reader for 16 flat leaves or 17 progressive tree leaves. Tree admission
+acquires the initial permit inside the first leaf. The control counted
+only subsequent boundaries. In local Debug tests across both branches,
+the reader waited 43.7–46.5 ms with ordinary rotation versus 2.2–3.1 ms
+with timed handoff after one leaf. This tests the admission mechanism
+independently of physical disk behavior.
+
+For a separate ingestion diagnostic, add `--profile-scans` to each
+1M plus 250K arm and use `vdb_compare.py --policy timed_rotation`.
+Only selected numeric scan counters are retained. The comparison rejects
+mixed profiling settings and flags diagnostic runs for review. Use
+ordinary unprofiled traffic to qualify any performance claim.

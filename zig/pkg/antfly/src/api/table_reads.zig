@@ -21199,6 +21199,7 @@ fn consumerTests() type {
                 .hbc_rerank_admission_wait_ns = 91,
                 .hbc_admission_peak_reserved_bytes = 80,
                 .hbc_admission_reservations = 2,
+                .hbc_timed_scan_yields = 1,
                 .hbc_admission_fallback_leaves = 1,
                 .hbc_leaf_scan_bytes = 64,
             });
@@ -21223,6 +21224,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 91), public.hbc_rerank_admission_wait_ns);
             try std.testing.expectEqual(@as(u64, 80), public.hbc_admission_peak_reserved_bytes);
             try std.testing.expectEqual(@as(u64, 2), public.hbc_admission_reservations);
+            try std.testing.expectEqual(@as(u64, 1), public.hbc_timed_scan_yields);
             try std.testing.expectEqual(@as(u64, 1), public.hbc_admission_fallback_leaves);
             try std.testing.expectEqual(@as(u64, 64), public.hbc_leaf_scan_bytes);
         }

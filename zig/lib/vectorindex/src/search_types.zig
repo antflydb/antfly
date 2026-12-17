@@ -205,6 +205,7 @@ pub const SearchProfile = struct {
     admission_selected_scan_bytes: u64 = 0,
     admission_peak_reserved_bytes: u64 = 0,
     admission_reservations: u64 = 0,
+    timed_scan_yields: u64 = 0,
     admission_fallback_leaves: u64 = 0,
     leaf_scan_bytes: u64 = 0,
     native_leaf_lookup_ns: u64 = 0,

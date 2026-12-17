@@ -512,7 +512,33 @@ def serving_phases(samples, ingestion_s):
     return phases
 
 
+# Persist aggregate numeric counters only. Raw dense profiles may include
+# candidate identities and other unneeded diagnostics.
+SCAN_FIELDS = (
+    "hbc_scan_bandwidth_queue_ns",
+    "hbc_timed_scan_yields",
+    "hbc_admission_reservations",
+    "hbc_leaf_score_ns",
+    "hbc_native_leaf_lookup_ns",
+    "hbc_rerank_ns",
+    "hbc_rerank_admission_wait_ns",
+    "hbc_admission_peak_reserved_bytes",
+)
+
+
+def scan_profile(response):
+    profile = response.get("profile")
+    dense = profile.get("dense_search") if isinstance(profile, dict) else None
+    if not isinstance(dense, dict) or any(
+        type(dense.get(k)) is not int or dense[k] < 0 for k in SCAN_FIELDS
+    ):
+        raise ValueError("missing or invalid scan profile")
+    return {k: dense[k] for k in SCAN_FIELDS}
+
+
 POLICY_FLAGS = {
+    "rotation": ("SCAN_ROTATION",),
+    "timed_rotation": ("SCAN_ROTATION", "TIMED_SCAN_ROTATION"),
     "apply": ("DENSE_APPLY_BUDGET",),
     "slices": ("DENSE_REPLAY_SLICES",),
     "capture": ("CHECKPOINT_DURING_CAPTURE",),
@@ -755,6 +781,61 @@ def collect_restart_profiles(name):
         return restart_profiles(stream, started)
 
 
+def scan_interference(serve, samples, replacement, sample, timer=clock):
+    """Three identical schedules on the restored prefix. All activity joins between waves."""
+    waves = {}
+    for name in ("before", "overlap", "after"):
+        first = sample()
+        offset = len(samples)
+        with ThreadPoolExecutor(max_workers=1) as scheduler:
+            start = timer()
+            background = scheduler.submit(serve, start, 32)
+            wave = {}
+            if name == "overlap":
+                # Dispatch the competing request between slots 0 and 1.
+                time.sleep(max(0, start + 0.25 - timer()))
+                observation = {}
+                begin = timer()
+                hits = replacement(observation)
+                end = timer()
+                wave.update(
+                    probe_start_s=begin - start,
+                    probe_end_s=end - start,
+                    probe_ms=(end - begin) * 1000,
+                    probe_order=ranking_digest(hits),
+                    probe_scan=observation["scan"],
+                )
+            background.result()
+        arrivals = samples[offset:]
+        wave.update(serving_counts(arrivals, 16))
+        if len(arrivals) != 32:
+            raise ValueError("wrong diagnostic arrival count")
+        finished = sample()
+        wave["device"] = device_difference(first, finished)
+        wave["elapsed_s"] = timer() - start
+        latencies = [r["ms"] for r in arrivals if "ms" in r]
+        wave["completed"] = len(latencies)
+        wave["latency_ms"] = summary(latencies) if len(latencies) >= 20 else None
+        wave["requests"] = sorted(arrivals, key=lambda r: r["i"])
+        if name == "overlap":
+            wave["scheduled_during_probe"] = sum(
+                wave["probe_start_s"] <= r["i"] * 0.5 < wave["probe_end_s"]
+                for r in arrivals
+            )
+            wave["requests_overlapping_probe"] = sum(
+                "ms" in r
+                and r["i"] * 0.5 + r["dispatch_ms"] / 1000 < wave["probe_end_s"]
+                and r["i"] * 0.5 + r["ms"] / 1000 > wave["probe_start_s"]
+                for r in arrivals
+            )
+        waves[name] = wave
+    # Recheck the replacement order after all three schedules without
+    # warming the replacement index before the competing request.
+    if ranking_digest(replacement({})) != waves["overlap"]["probe_order"]:
+        raise ValueError("replacement diagnostic ranking changed")
+    return waves
+
+
 def run(a):
     import httpx
 
@@ -772,6 +853,9 @@ def run(a):
         if oracle:
             raise ValueError("full run uses published neighbors")
         stage(a.dataset)
+    elif getattr(a, "scan_interference", False):
+        # The restored diagnostic consumes only queries and neighbors.
+        stage(a.dataset, 0)
     elif oracle or a.seed_only:
         stage(a.dataset, max(a.preload, a.rows))
     q = queries(a.dataset)
@@ -783,12 +867,14 @@ def run(a):
             raise ValueError("invalid neighbors")
         q = [(v, ids) for (v, _), ids in zip(q, data["neighbors"], strict=True)]
     args = arm_args(a.arm)
+    profile_scans = getattr(a, "profile_scans", False)
     disk = getattr(a, "read_iops_device", None)
     cap_args = read_cap_args(disk)
     receipt = {
         "container": name,
         "binary_sha256": digest(binary),
         "arm": a.arm,
+        "profile_scans": profile_scans,
         "flags": args,
         "rows": a.rows,
         "preload": a.preload,
@@ -796,7 +882,7 @@ def run(a):
         "complete": False,
         "full": a.rows == N,
         "input_manifest_sha256": digest(MANIFEST)
-        if a.rows == N or oracle or a.seed_only
+        if a.rows == N or oracle or a.seed_only or seed
         else None,
         "oracle_sha256": digest(oracle) if oracle else None,
         "driver_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
@@ -844,7 +930,7 @@ def run(a):
             t["replay_target_sequence"], s["dense_replay_target_sequence"]
         )
 
-    def search(table, vec, k=100, *, effort=None):
+    def search(table, vec, k=100, *, effort=None, observation=None):
         body = {
             "embeddings": {"vec": vec},
             "indexes": ["vec"],
@@ -853,8 +939,13 @@ def run(a):
         }
         if effort is not None:
             body["search_effort"] = effort
+        if profile_scans and observation is not None:
+            body["profile"] = True
         res = call(table + "/query", body)
-        hits = res.get("responses", [res])[0]["hits"]["hits"]
+        response = res.get("responses", [res])[0]
+        if profile_scans and observation is not None:
+            observation["scan"] = scan_profile(response)
+        hits = response["hits"]["hits"]
         ids = [int(h["_id"].removeprefix("key:")) for h in hits]
         if len(set(ids)) != k or len(ids) != k:
             raise ValueError("incomplete vector result")
@@ -922,12 +1013,13 @@ def run(a):
     samples = []
     writes = []
 
-    def serve(start_time):
+    def serve(start_time, slots=None):
         def probe(i, due):
             began = clock()
             dispatch_ms = 1000 * (began - due)
             try:
-                ids = search("serve", q[i % 32][0])
+                observation = {}
+                ids = search("serve", q[i % 32][0], observation=observation)
                 if ids != expected[i % 32]:
                     raise ValueError("ranking changed")
                 if i % 8 == 0 and not lexical("serve", witness):
@@ -937,6 +1029,7 @@ def run(a):
                     "i": i,
                     "ms": 1000 * (finished - due),
                     "dispatch_ms": dispatch_ms,
+                    **observation,
                     "request_ms": 1000 * (finished - began),
                 }
             except (
@@ -955,7 +1048,9 @@ def run(a):
             pending = []
             due = start_time
             i = 0
-            while not _wait_until(stop_read, due, tick):
+            while (slots is None or i < slots) and not _wait_until(
+                stop_read, due, tick
+            ):
                 for f in pending.copy():
                     if f.done():
                         samples.append(f.result())
@@ -977,7 +1072,7 @@ def run(a):
                 i += 1
                 due += 0.5
             # A late scheduler can miss the final slots before stop wakes it.
-            while due < ended:
+            while slots is None and due < ended:
                 samples.append({"i": i, "skip": True, "reason": "scheduler_late"})
                 due += 0.5
                 i += 1
@@ -1020,7 +1115,9 @@ def run(a):
                                 rec,
                                 origin,
                                 "vector_probe",
-                                lambda: search("replacement", vec, 10),
+                                lambda: search(
+                                    "replacement", vec, 10, observation=probe
+                                ),
                             )
                             probe["rank"] = hits.index(key) + 1 if key in hits else None
                         else:
@@ -1239,6 +1336,22 @@ def run(a):
         if seed and receipt["ordered_sha256"] != seed["ordered_sha256"]:
             raise ValueError("snapshot ordered serving rankings changed")
         receipt["warm_before"] = warm()
+        if getattr(a, "scan_interference", False):
+            receipt["diagnostic_only"] = True
+            receipt["scan_waves"] = scan_interference(
+                serve,
+                samples,
+                lambda observation: search(
+                    "replacement", q[0][0], 10, observation=observation
+                ),
+                sample,
+            )
+            if disk:
+                receipt["read_cap"]["pre_restart"] = read_cap(name, disk)
+            if not ready("replacement", offset) or not ready("serve", a.preload):
+                raise ValueError("restored indexes lost readiness")
+            stop()
+            return
         target_before_batch = status("replacement").get("dense_replay_target_sequence")
         receipt["baseline"] = sample()
         scheduler = ThreadPoolExecutor(max_workers=1)
@@ -1443,8 +1556,18 @@ def parse_args(argv=None):
     p.add_argument("--batch", type=int, default=128)
     p.add_argument("--skip-effort-sweep", action="store_true")
     p.add_argument(
+        "--profile-scans",
+        action="store_true",
+        help="Diagnostic only. Profile scheduled serving queries and replacement vector witnesses.",
+    )
+    p.add_argument(
         "--read-iops-device",
         help="Limit the Docker guest data disk (e.g. /dev/vdb) to 300 read IOPS",
+    )
+    p.add_argument(
+        "--scan-interference",
+        action="store_true",
+        help="Diagnostic only. Serve three waves on a restored 1M snapshot without inserting rows.",
     )
     snapshots = p.add_mutually_exclusive_group()
     snapshots.add_argument("--seed-only", action="store_true")
@@ -1452,7 +1575,18 @@ def parse_args(argv=None):
     a = p.parse_args(argv)
     if a.seed_only and (a.rows != 1_000_000 or a.arm != "shipping" or a.prefix_oracle):
         p.error("build a shipping seed with --rows 1000000 and no oracle")
-    if a.snapshot and (a.rows != 1_250_000 or not a.prefix_oracle):
+    if a.scan_interference:
+        if (
+            not a.snapshot
+            or a.rows != 1_000_000
+            or a.prefix_oracle
+            or a.arm not in ("shipping", "rotation", "timed_rotation")
+        ):
+            p.error(
+                "scan interference requires --snapshot, --rows 1000000, no oracle and a scan policy"
+            )
+        a.profile_scans = True
+    elif a.snapshot and (a.rows != 1_250_000 or not a.prefix_oracle):
         p.error("snapshot trials require --rows 1250000 and a prefix oracle")
     if not (100 <= a.rows <= N and 100 <= a.preload <= N and a.batch > 0):
         p.error("invalid size")

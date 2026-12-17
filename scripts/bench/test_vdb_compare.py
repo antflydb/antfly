@@ -253,6 +253,63 @@ def fixture(arm):
 
 
 class CompareTests(unittest.TestCase):
+    def test_timed_scan_diagnostic_requires_matching_control_and_observed_handoff(self):
+        from vdb_compare import scan_costs
+        from vdb_scale import SCAN_FIELDS, scan_profile
+
+        fields = dict.fromkeys(SCAN_FIELDS, 0)
+        fields.update(
+            hbc_scan_bandwidth_queue_ns=20,
+            hbc_timed_scan_yields=1,
+            private_candidate="omit",
+        )
+        response = {"profile": {"dense_search": fields}}
+        observed = scan_profile(response)
+        self.assertNotIn("private_candidate", observed)
+        fields["hbc_timed_scan_yields"] = True
+        with self.assertRaisesRegex(ValueError, "invalid scan"):
+            scan_profile(response)
+        with self.assertRaisesRegex(ValueError, "invalid scan"):
+            scan_costs([{"scan": fields}])
+        costs = scan_costs([{"scan": observed}, {"skip": True}])
+        self.assertEqual(costs["queries"], 1)
+        self.assertEqual(costs["yielding"], 1)
+        self.assertEqual(costs["counters"]["hbc_scan_bandwidth_queue_ns"]["total"], 20)
+        self.assertEqual(
+            arm_args("timed_rotation"),
+            arm_args("rotation") + ["-e", "ANTFLY_EXPERIMENT_TIMED_SCAN_ROTATION=1"],
+        )
+        inputs = {
+            name: fixture(name) for name in ("shipping", "rotation", "timed_rotation")
+        }
+        self.assertIn(
+            "scan_contention_unverified",
+            compare(inputs, policy="timed_rotation")["arms"]["timed_rotation"][
+                "review"
+            ],
+        )
+        inputs["shipping"][0]["profile_scans"] = True
+        with self.assertRaisesRegex(ValueError, "unmatched scan profiling"):
+            compare(inputs, policy="timed_rotation")
+        for r, m in inputs.values():
+            r["profile_scans"] = True
+        self.assertIn(
+            "no_observed_yielding",
+            compare(inputs, policy="timed_rotation")["arms"]["timed_rotation"][
+                "review"
+            ],
+        )
+        inputs["timed_rotation"][1]["source_progress"]["driver_timing"] = {
+            "scan_costs": {"witness": costs}
+        }
+        result = compare(inputs, policy="timed_rotation")
+        self.assertIn(
+            "diagnostic_scan_profile", result["arms"]["timed_rotation"]["review"]
+        )
+        self.assertNotIn(
+            "no_observed_yielding", result["arms"]["timed_rotation"]["review"]
+        )
+
     def test_compare_enforces_same_disk_limit_across_restart_and_arms(self):
         from vdb_compare import verified_cap
 
