@@ -506,6 +506,36 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different revision ranking_trace"):
             compare_revision(a, b, "defaults")
 
+    def test_paired_refinement(self):
+        log = receipt()
+        scalar = (
+            next(
+                line
+                for line in log.splitlines()
+                if "arm=rows phase=interleaved" in line
+            )
+            .replace("interleaved", "scalar_probe")
+            .replace("score_ns=0", "score_ns=75")
+        )
+        with self.assertRaisesRegex(ValueError, "mask_probe"):
+            summarize(scalar + "\n" + log)
+        paired = (
+            scalar + "\n" + scalar.replace("scalar_probe", "mask_probe") + "\n" + log
+        )
+        result = summarize(paired)
+        self.assertEqual(result["refinement_probe"]["mask_probe"]["queries"], 20)
+        self.assertEqual(result["steady_ok"], summarize(log)["steady_ok"])
+        with self.assertRaisesRegex(ValueError, "invalid paired refinement"):
+            summarize(paired.replace("mask_probe probes=20", "mask_probe probes=21"))
+
+    def test_refinement_profile(self):
+        header = "checkpoint_lifecycle calibration=false rows_first=false\ncheckpoint_refine_mask enabled=true\n"
+        self.assertTrue(summarize(header + receipt())["configuration"]["refine_mask"])
+        with self.assertRaisesRegex(ValueError, "invalid refinement profile"):
+            summarize(
+                header.replace("calibration=false", "calibration=true") + receipt()
+            )
+
     def test_opposite_orders(self):
         headers = "1/1 test...checkpoint_fixture dims=64\ncheckpoint_loader mode=distance\ncheckpoint_lifecycle rows_first=false calibration=false\n"
 
@@ -863,6 +893,11 @@ class Lifecycle(unittest.TestCase):
             )
         result["worker_cycle"] = {"defaults": {"p95_ms": 1}, "rows": {"p95_ms": 2}}
         costs = lifecycle_costs(result)
+        self.assertEqual(costs["failed_steady_checks"], [])
+        self.assertEqual(
+            costs["arms"]["rows"]["window_median_p95_ms"]["drained_warm"], 104 / 1e6
+        )
+        self.assertEqual(costs["arms"]["rows"]["device"], result["rows"]["device"])
         self.assertAlmostEqual(costs["worst_p95_change_pct"]["steady"], 4)
         self.assertEqual(costs["worst_p95_change_pct"]["worker_paired"], 100)
         self.assertEqual(result["steady_p95_regression_pct"]["window_pairs"], [])

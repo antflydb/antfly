@@ -797,6 +797,30 @@ const CheckpointArm = struct {
     }
 };
 
+// Run only on the reopened, quiescent candidate after the lifecycle gates.
+// Both orders see the same generation, query, heap policy and expected IDs.
+fn compareRefinement(slot: *CheckpointArm, data: *const Data, expected: []const Top, pin: bool) !void {
+    const original = slot.resources.dense_refine_mask;
+    defer slot.resources.dense_refine_mask = original;
+    var samples = [_]ServingProbe.Summary{ .{}, .{} };
+    var streams: [2]ServingProbe = @splat(.{ .data = data, .expected = expected, .pin_request = pin });
+    for (0..34) |wave| {
+        for (0..expected.len) |q| {
+            const first = (wave + q) % 2;
+            for ([_]usize{ first, 1 - first }) |which| {
+                slot.resources.dense_refine_mask = which == 1;
+                if (slot.index.nativeRefineMask() != (which == 1)) return error.MissingRefinementControl;
+                const sample = try streams[which].run(&slot.index);
+                if (wave >= 2) samples[which].add(sample);
+            }
+        }
+    }
+    for (&samples, 0..) |*stats, which| {
+        if (stats.n != 32 * expected.len or stats.n < 20 or stats.score == 0) return error.InsufficientSteadySamples;
+        stats.report("rows", if (which == 0) "scalar_probe" else "mask_probe");
+    }
+}
+
 fn pairedSearch(slots: []CheckpointArm, data: *const Data, expected: []const Top, phase: []const u8, calibration: bool) !bool {
     var samples = [_]ServingProbe.Summary{ .{}, .{} };
     var streams: [2]ServingProbe = @splat(.{ .data = data, .expected = expected, .pin_request = platform.env.getenvBool("ANTFLY_BENCH_PIN_REQUEST") });
@@ -897,6 +921,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const compact_sort = lifecycle and !calibration and platform.env.getenvBool("ANTFLY_EXPERIMENT_COMPACT_RERANK_SORT");
     const skip_overflow = lifecycle and !calibration and platform.env.getenvBool("ANTFLY_EXPERIMENT_SKIP_STABLE_OVERFLOW");
     const count_bounds = lifecycle and !calibration and platform.env.getenvBool("ANTFLY_EXPERIMENT_COUNT_RERANK_BOUNDS");
+    const mask = lifecycle and !calibration and platform.env.getenvBool("ANTFLY_EXPERIMENT_REFINE_MASK");
     const fused = lifecycle and !calibration and platform.env.getenvBool("ANTFLY_EXPERIMENT_FUSED_NO_COPY");
     if (reverse and calibration) return error.InvalidBenchmarkOrder;
     const pin_request = lifecycle and platform.env.getenvBool("ANTFLY_BENCH_PIN_REQUEST");
@@ -911,6 +936,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const payload_advice = platform.env.getenvBool("ANTFLY_BENCH_PAYLOAD_ADVICE");
     if (payload_advice and !disk_payload) return error.MissingPayload;
     if (disk_payload and (!distance or paired_windows or calibration)) return error.ColdPayloadRequiresDistanceLifecycle;
+    if (mask) std.debug.print("checkpoint_refine_mask enabled=true\n", .{});
     if (lifecycle) std.debug.print("checkpoint_loader mode={s}\n", .{if (distance) "distance" else if (batch) "batch" else "scalar"});
     if (lifecycle) std.debug.print("checkpoint_lifecycle batch_rerank={} native_base={} calibration={} rows_first={} paired_windows={} fused={} count_bounds={} skip_overflow={} compact_sort={} disk_payload={} payload_advice={}\n", .{ batch, native_base, calibration, reverse, paired_windows, fused, count_bounds, skip_overflow, compact_sort, disk_payload, payload_advice });
     const measure_idle = lifecycle or platform.env.getenvBool("ANTFLY_BENCH_DRAIN_ROWS");
@@ -964,6 +990,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             if (lifecycle) resources.dense_count_rerank_bounds = row_arm and count_bounds;
             if (lifecycle) resources.dense_compact_rerank_sort = row_arm and compact_sort;
             if (lifecycle) resources.dense_skip_stable_overflow = row_arm and skip_overflow;
+            if (lifecycle) resources.dense_refine_mask = row_arm and mask;
             if (lifecycle) resources.dense_fused_no_copy = row_arm and fused;
             // Isolate process-wide experimental options from the PR control,
             // including the second defaults arm in calibration runs.
@@ -1244,6 +1271,8 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         const ingest_ok = ingest_ns[0] > 0 and ingest_ns[1] > 0 and @as(u128, ingest_ns[0]) * 100 > @as(u128, ingest_ns[1]) * 95;
         std.debug.print("checkpoint_{s} ordered=true defaults_ns={} candidate_ns={} steady_ok={} throughput_ok={}\n", .{ if (calibration) "calibration" else "gate", steady[0], steady[1], search_ok, ingest_ok });
         const paired_ok = try pairedSearch(slots, &data, reference[rounds][0..count], "interleaved", calibration);
+        if (!calibration and platform.env.getenvBool("ANTFLY_BENCH_MASK_PAIRS"))
+            try compareRefinement(&slots[1], &data, reference[rounds][0..count], pin_request);
         if (!search_ok or !live_ok or !paired_ok) return error.SteadySearchRegression;
         if (!ingest_ok) return error.IngestThroughputRegression;
         // Run only after all timing gates so exhaustive probes cannot warm

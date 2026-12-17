@@ -18,6 +18,7 @@
 import argparse
 import json
 from pathlib import Path
+from statistics import median
 
 
 def require(ok, reason):
@@ -870,6 +871,13 @@ def summarize(log, *, payload_only=False):
             config["request"] = request
             if request.get("foreground") == "true":
                 require(pacing, "missing foreground pacing trace")
+        if any(k == "refine_mask" for k, _ in records):
+            require(
+                get("refine_mask")[0] == {"enabled": "true"}
+                and config.get("calibration") == "false",
+                "invalid refinement profile",
+            )
+            config["refine_mask"] = True
         result["configuration"] = config
         if any(k == "fixture" for k, _ in records):
             result["fixture"] = get("fixture")[0]
@@ -1456,6 +1464,23 @@ def summarize(log, *, payload_only=False):
             result[arm]["paired_window_p95_ms"] = [
                 int(s["p95_ns"]) / 1e6 for s in samples
             ]
+    # Post-gate diagnostics cannot replace any control measurement.
+    if any(row.get("phase") in ("scalar_probe", "mask_probe") for _, row in records):
+        expected = int(get("search", "rows", "interleaved")[0]["probes"])
+        result["refinement_probe"] = {}
+        for phase in ("scalar_probe", "mask_probe"):
+            sample = get("search", "rows", phase)[0]
+            require(
+                int(sample["probes"]) == expected
+                and int(sample["score_ns"]) > 0
+                and int(sample["p95_ns"]) > 0,
+                "invalid paired refinement probe",
+            )
+            result["refinement_probe"][phase] = {
+                "mean_ms": mean_ms(sample),
+                "p95_ms": int(sample["p95_ns"]) / 1e6,
+                "queries": expected,
+            }
     for phase in ("live_pair", "interleaved"):
         pair = get(phase)[0]
         for name, key in (("defaults", "defaults_ns"), ("rows", "candidate_ns")):
@@ -1664,6 +1689,27 @@ def lifecycle_costs(run):
         )
         recovery = {key: after[key] - before[key] for key in before}
     return {
+        "arms": {
+            name: {
+                "window_median_p95_ms": {
+                    phase: median(a["search_p95_ms"][phase])
+                    for phase in ("ingest", "published_warm", "drained_warm")
+                },
+                "worker_pooled_p95_ms": a["search_p95_ms"]["building_all"],
+                "peak_debt_leaves": max(a["debt_leaves"]),
+                "peak_chunks": max(a["chunks"]),
+                "worker_s": a["worker_s"],
+                "drain_wall_s": sum(a["drain_s"]),
+                "apply_rows_s": a["apply_rows_s"],
+                "charged_rows_s": a["apply_and_drain_rows_s"],
+                "physical_bytes_per_insert": a["physical_bytes_per_insert"],
+                "write_bytes_per_wal_byte": a["device_write_bytes_per_wal_byte"],
+                "device": a["device"],
+            }
+            for name in ("defaults", "rows")
+            for a in (run[name],)
+        },
+        "failed_steady_checks": run["failed_steady_checks"],
         "reopen_through_first_wave_change": recovery,
         "first_arm": run["first_arm"],
         "sustained": run["sustained_drain"],
