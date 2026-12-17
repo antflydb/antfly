@@ -3686,10 +3686,14 @@ const ExperimentalPostingReadState = struct {
     }
 
     fn checkpointPatchBase(self: *ExperimentalPostingReadState, alloc: Allocator, id: u64, kind: vectorindex_posting_wal.RecordKind, compact: bool) !?CheckpointPatchBase {
+        return self.checkpointPatchBaseWindow(alloc, id, kind, compact, null);
+    }
+
+    fn checkpointPatchBaseWindow(self: *ExperimentalPostingReadState, alloc: Allocator, id: u64, kind: vectorindex_posting_wal.RecordKind, compact: bool, window: ?*PatchReadWindow) !?CheckpointPatchBase {
         if (!compact) {
             if (self.cachedCheckpointBase(id, kind)) |cached| return cached;
         }
-        const resolved = self.resolveSegmentValueAlloc(alloc, if (compact) 1 else self.segments.len, id, kind) catch |err| switch (err) {
+        const resolved = self.resolveSegmentWindow(alloc, if (compact) 1 else self.segments.len, id, kind, window) catch |err| switch (err) {
             error.NotFound => null,
             else => return err,
         };
@@ -3714,6 +3718,17 @@ const ExperimentalPostingReadState = struct {
         posting_id: u64,
         kind: vectorindex_posting_wal.RecordKind,
     ) !?ExperimentalPostingResolvedValue {
+        return self.resolveSegmentWindow(alloc, segment_count, posting_id, kind, null);
+    }
+
+    fn resolveSegmentWindow(
+        self: *ExperimentalPostingReadState,
+        alloc: Allocator,
+        segment_count: usize,
+        posting_id: u64,
+        kind: vectorindex_posting_wal.RecordKind,
+        window: ?*PatchReadWindow,
+    ) !?ExperimentalPostingResolvedValue {
         const entry_kind = experimentalPostingSegmentKind(kind) orelse return null;
         var index = @min(segment_count, self.leafSegmentLimit(posting_id, kind));
         while (index > 1) {
@@ -3726,7 +3741,7 @@ const ExperimentalPostingReadState = struct {
             }
             if (experimentalPostingSegmentPatchKind(kind)) |patch_kind| {
                 if (try self.segments[index].getValue(posting_id, patch_kind)) |patch_bytes| {
-                    var base = (try self.resolveSegmentValueAlloc(alloc, index, posting_id, kind)) orelse
+                    var base = (try self.resolveSegmentWindow(alloc, index, posting_id, kind, window)) orelse
                         return error.PostingPatchBaseMismatch;
                     defer base.deinit(alloc);
                     const decoded = vectorindex_posting_wal.applyReplacementPatchAlloc(alloc, patch_bytes, base.bytes) catch |err| {
@@ -3772,7 +3787,9 @@ const ExperimentalPostingReadState = struct {
         // pay this serialization cost.
         if (kind == .quantized_checkpoint) {
             if (self.quantized_directory) |*directory| {
-                if (try directory.get(posting_id)) |view| {
+                const borrowed = if (window) |w| try w.read(self, directory, posting_id) else null;
+                const candidate = borrowed orelse try directory.get(posting_id);
+                if (candidate) |view| {
                     var canonical = try view.canonical(alloc);
                     defer canonical.deinit(alloc);
                     const encoded = try canonical.value.encode(alloc);
@@ -5867,7 +5884,81 @@ pub const PostingCheckpointStats = struct {
     flattened_generation: bool,
 };
 
+// A single checkpoint worker borrows a single immutable root. Resolve
+// override chains normally, substituting only the terminal directory read.
+// Never populate a shared cache or publish a borrowed window slice.
+const PatchReadWindow = struct {
+    const limit = 1024 * 1024;
+    const Directory = vectorindex_quantized_directory.VerifiedReader;
+    alloc: Allocator,
+    mapping: @import("../segment_source.zig").MappedArtifact,
+    latest: *const ExperimentalPostingLatestValues,
+    repacked: *const std.AutoHashMapUnmanaged(u64, void),
+    remaining: []const u128 = &.{},
+    scratch: []align(64) u8 = &.{},
+    offset: usize = 0,
+    len: usize = 0,
+    calls: usize = 0,
+    used: usize = 0,
+    requested: usize = 0,
+
+    fn deinit(self: *@This()) void {
+        self.alloc.free(self.scratch);
+    }
+
+    fn needsBase(root: *ExperimentalPostingReadState, id: u64) !bool {
+        const kind = vectorindex_posting_wal.RecordKind.quantized_checkpoint;
+        if (root.cachedCheckpointBase(id, kind)) |cached| {
+            cached.pin.?.release();
+            return false;
+        }
+        for (root.segments[0..root.leafSegmentLimit(id, kind)]) |*seg| {
+            if (try seg.containsEntry(id, .quantized_checkpoint) or
+                try seg.containsEntry(id, .quantized_checkpoint_tombstone)) return false;
+        }
+        return true;
+    }
+
+    fn read(self: *@This(), root: *ExperimentalPostingReadState, dir: *Directory, id: u64) !?vectorindex_quantized_directory.View {
+        const location = dir.entryLocation(id) orelse return null;
+        if (location.len >= limit) return null;
+        const start = std.math.cast(usize, location.offset) orelse return null;
+        if (start < self.offset or start + location.len > self.offset + self.len) {
+            // Limit planning as well as I/O between cancellation checks.
+            var size = location.len;
+            for (self.remaining[0..@min(128, self.remaining.len)]) |key| {
+                if (try experimentalPostingValueKeyKind(key) != .quantized_checkpoint) continue;
+                const next = experimentalPostingValueKeyId(key);
+                const loc = dir.entryLocation(next) orelse continue;
+                if (loc.offset != start + size or loc.len > limit - size) break;
+                const value = self.latest.get(key).? orelse break;
+                if (posting_rows.isManifest(value) or self.repacked.contains(next) or !try needsBase(root, next)) break;
+                size += loc.len;
+            }
+            if (size == location.len) return null;
+            const bytes = dir.encodedBytes();
+            const origin = @intFromPtr(self.mapping.bytes.ptr);
+            const base = @intFromPtr(bytes.ptr);
+            if (base < origin or base - origin > self.mapping.bytes.len or bytes.len > self.mapping.bytes.len - (base - origin)) return error.InvalidQuantizedDirectory;
+            if (self.scratch.len == 0) self.scratch = self.alloc.alignedAlloc(u8, .fromByteUnits(64), limit) catch return null;
+            self.len = 0;
+            if (!try self.mapping.tryReadAllAt(self.scratch[0..size], base - origin + start)) return null;
+            self.offset = start;
+            self.len = size;
+            self.calls += 1;
+            self.requested += size;
+        }
+        // This private read must be authenticated even after a warm search.
+        const result = try dir.decodeBorrowedEntry(id, @alignCast(self.scratch[start - self.offset ..][0..location.len]));
+        self.used += 1;
+        return result;
+    }
+};
+
 const CheckpointPatchStats = struct {
+    window_calls: usize = 0,
+    window_entries: usize = 0,
+    window_bytes: usize = 0,
     attempts: u64 = 0,
     hits: u64 = 0,
     hit_bytes: u64 = 0,
@@ -11447,7 +11538,7 @@ pub const HBCIndex = struct {
         // installed prefix independently of any rebased WAL tail. An
         // unstaged publication has unknown coverage, not zero manifests.
         const staged_root = if (build.staged_readers) |readers| experimentalPostingRootState(readers) else null;
-        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{}", .{
+        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={}", .{
             build.segment_generation,
             build.covered_source_sequence,
             result.segment_len,
@@ -11465,6 +11556,9 @@ pub const HBCIndex = struct {
             build.flattened_wal_bytes,
             build.queued_ns,
             build.attempt,
+            result.patch_stats.window_calls,
+            result.patch_stats.window_entries,
+            result.patch_stats.window_bytes,
         });
         if (build.kind == .delta) std.log.info("dense posting delta acceleration source_values={} changed_leaves={} scan_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={}", .{
             result.source_value_count,
@@ -13971,6 +14065,15 @@ pub const HBCIndex = struct {
         } else null;
         const keys = try orderedPostingKeys(u128, alloc, &latest, &scan);
         defer alloc.free(keys);
+        var window: ?PatchReadWindow = null;
+        if (!compact_deltas and !resident_only and pacing != null and root.quantized_directory != null and
+            root.retained_segments.len != 0 and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_PATCH_WINDOW"))
+        {
+            if (root.retained_segments[0].borrowMapping()) |mapping| {
+                if (mapping.try_read_into != null) window = .{ .alloc = alloc, .mapping = mapping, .latest = &latest, .repacked = &repacked };
+            }
+        }
+        defer if (window) |*w| w.deinit();
         for (keys, 1..) |key, visited| {
             const id = experimentalPostingValueKeyId(key);
             const record_kind = try experimentalPostingValueKeyKind(key);
@@ -14017,10 +14120,11 @@ pub const HBCIndex = struct {
                 var emitted_patch = false;
                 if (if (posting_rows.isManifest(value_bytes)) null else experimentalPostingSegmentPatchKind(record_kind)) |patch_kind| {
                     const lookup_start = nowNs();
+                    if (window) |*w| w.remaining = keys[visited..];
                     var base_value = if (resident_only)
                         root.cachedCheckpointBase(id, record_kind)
                     else
-                        try root.checkpointPatchBase(alloc, id, record_kind, compact_deltas);
+                        try root.checkpointPatchBaseWindow(alloc, id, record_kind, compact_deltas, if (window) |*w| w else null);
                     patch_stats.attempts += 1;
                     if (record_kind == .base) {
                         patch_stats.node_lookup_ns +|= elapsedSince(lookup_start);
@@ -14083,6 +14187,11 @@ pub const HBCIndex = struct {
             projection_source,
             compact_deltas,
         ) else ExperimentalPostingScanBuildStats{};
+        if (window) |*w| {
+            patch_stats.window_calls = w.calls;
+            patch_stats.window_entries = w.used;
+            patch_stats.window_bytes = w.requested;
+        }
         return .{
             .segment_len = 0,
             .posting_count = posting_count,
@@ -28379,6 +28488,96 @@ test "posting capture value leases release reconstructed patches at transaction 
     try std.testing.expectEqual(@as(u64, 0), state.patch_cache_accounting.current());
 }
 
+test "checkpoint patch window coalesces adjacent bases and authenticates every private read" {
+    const alloc = std.testing.allocator;
+    const Device = struct {
+        file: []const u8,
+        n: usize = 0,
+        corrupt: bool = false,
+        fn read(ctx: *anyopaque, offset: usize, out: []u8) !bool {
+            const d: *@This() = @ptrCast(@alignCast(ctx));
+            d.n += 1;
+            @memcpy(out, d.file[offset..][0..out.len]);
+            if (d.corrupt) out[0] ^= 1;
+            return true;
+        }
+    };
+    var small = proto.RaBitQuantizedVectorSet{
+        .metric = .l2_squared,
+        .centroid = @constCast(&[_]f32{ 0, 0 }),
+        .codes = .{ .count = 2, .width = 1, .data = @constCast(&[_]u64{ 1, 2 }) },
+        .code_counts = @constCast(&[_]u32{ 1, 1 }),
+        .centroid_distances = @constCast(&[_]f32{ 0, 0 }),
+        .quantized_dot_products = @constCast(&[_]f32{ 0, 0 }),
+        .centroid_dot_products = @constCast(&[_]f32{}),
+    };
+    var writer = try vectorindex_quantized_directory.Writer.init(alloc, 2, @backingInt(vec.DistanceMetric.l2_squared));
+    defer writer.deinit();
+    var latest: ExperimentalPostingLatestValues = .empty;
+    defer latest.deinit(alloc);
+    var keys: [5]u128 = undefined;
+    for (&keys, 1..) |*key, id| {
+        try writer.appendWithMemberBytes(id, &small, std.mem.sliceAsBytes(&[_]u64{ id, id + 10 }));
+        key.* = experimentalPostingValueKey(id, .quantized_checkpoint);
+        try latest.put(alloc, key.*, "new");
+    }
+    const data = try writer.build();
+    defer alloc.free(data);
+    const file = try alloc.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), data.len + 64);
+    defer alloc.free(file);
+    @memcpy(file[64..], data);
+    var device = Device{ .file = file };
+    const base = try buildTestExperimentalPostingSegment(alloc, 0, .index_metadata, 1, &.{1});
+    defer alloc.free(base);
+    const delta = try buildTestExperimentalPostingSegment(alloc, 4, .quantized_checkpoint, 2, "override");
+    defer alloc.free(delta);
+    const state = try createTestExperimentalPostingReadState(alloc, &.{ base, delta });
+    defer {
+        state.deinit();
+        alloc.destroy(state);
+    }
+    state.quantized_directory = try PatchReadWindow.Directory.init(alloc, file[64..]);
+    const dir = &state.quantized_directory.?;
+    var repacked = std.AutoHashMapUnmanaged(u64, void).empty;
+    defer repacked.deinit(alloc);
+    var window = PatchReadWindow{
+        .alloc = alloc,
+        .mapping = .{ .bytes = file, .context = &device, .try_read_into = Device.read },
+        .latest = &latest,
+        .repacked = &repacked,
+    };
+    defer window.deinit();
+    window.remaining = keys[2..];
+    try std.testing.expect(try window.read(state, dir, 1) == null);
+    window.remaining = keys[1..];
+    try repacked.put(alloc, 2, {});
+    try std.testing.expect(try window.read(state, dir, 1) == null);
+    repacked.clearRetainingCapacity();
+    latest.getPtr(keys[1]).?.* = null;
+    try std.testing.expect(try window.read(state, dir, 1) == null);
+    latest.getPtr(keys[1]).?.* = "new";
+    try std.testing.expectEqual(0, device.n);
+    for (1..6) |id| {
+        window.remaining = keys[id..];
+        var scalar = (try state.checkpointPatchBase(alloc, id, .quantized_checkpoint, false)).?;
+        defer scalar.deinit(alloc);
+        var batched = (try state.checkpointPatchBaseWindow(alloc, id, .quantized_checkpoint, false, &window)).?;
+        defer batched.deinit(alloc);
+        try std.testing.expectEqualSlices(u8, scalar.value.bytes, batched.value.bytes);
+    }
+    try std.testing.expectEqual(1, device.n);
+    try std.testing.expectEqual(3, window.used);
+    try std.testing.expectEqual(dir.entryLocation(4).?.offset - dir.entryLocation(1).?.offset, window.requested);
+    window.len = 0;
+    window.remaining = keys[1..];
+    window.mapping.try_read_into = null;
+    try std.testing.expect(try window.read(state, dir, 1) == null);
+    try std.testing.expectEqual(1, window.calls);
+    window.mapping.try_read_into = Device.read;
+    device.corrupt = true;
+    try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, window.read(state, dir, 1));
+}
+
 test "checkpoint patch base pins only immutable values and bypasses newer deltas for compaction" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
@@ -40815,9 +41014,10 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             }
             std.debug.print("checkpoint_component layout={s} through={} kind=framing entries=1 bytes={} deferred_append_repack={} repacked_leaves={}\n", .{ @tagName(layout), through, overhead, @intFromBool(result.deferred_append_repack), result.repacked_leaves });
             const patches = result.patch_stats;
-            std.debug.print("checkpoint_layout layout={s} through={} broad={} wal={} written={} build_ns={} publish_ns={} readers_ns={} append_ns={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} scan_ns={} manifests={} patch_attempts={} patch_hits={} patches={} patch_savings={}\n", .{
-                @tagName(layout),       through,                     broad,             wal,                          result.segment_len,               prepared - started, installed - prepared, readers,            append,
-                patches.node_lookup_ns, patches.quantized_lookup_ns, patches.encode_ns, result.scan_build.rebuild_ns, gen.root.?.row_manifests.count(), patches.attempts,   patches.hits,         result.patch_count, result.patched_value_bytes - result.encoded_patch_bytes,
+            std.debug.print("checkpoint_layout layout={s} through={} broad={} wal={} written={} build_ns={} publish_ns={} readers_ns={} append_ns={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} scan_ns={} manifests={} patch_attempts={} patch_hits={} patches={} patch_savings={} window_calls={} window_entries={} window_bytes={}\n", .{
+                @tagName(layout),       through,                     broad,                wal,                          result.segment_len,               prepared - started, installed - prepared, readers,            append,
+                patches.node_lookup_ns, patches.quantized_lookup_ns, patches.encode_ns,    result.scan_build.rebuild_ns, gen.root.?.row_manifests.count(), patches.attempts,   patches.hits,         result.patch_count, result.patched_value_bytes - result.encoded_patch_bytes,
+                patches.window_calls,   patches.window_entries,      patches.window_bytes,
             });
             return .{ .wal = wal, .segment = result.segment_len, .build_ns = prepared - started, .publish_ns = installed - prepared };
         }

@@ -1124,6 +1124,44 @@ class CompareTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ranking changed"):
             replacement_warm(queries, oracle, search, status, 32)
 
+    def test_patch_window_requires_committed_group_reads(self):
+        self.assertEqual(
+            arm_args("patch_window"), ["-e", "ANTFLY_EXPERIMENT_PATCH_WINDOW=1"]
+        )
+        trials = {a: fixture(a) for a in ("shipping", "patch_window")}
+        for arm, (_, metrics) in trials.items():
+            metrics["guest_reads_per_row"] = 1 if arm == "shipping" else 0.5
+            metrics["reads_per_row_through_validation"] = (
+                2 if arm == "shipping" else 1.5
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            event = (
+                "dense posting checkpoint published generation=4 sequence=9 kind=delta"
+            )
+            path.write_text(event)
+            trials["shipping"][1]["checkpoint_work"] = checkpoint_work(path)
+            for used, size, accepted in (
+                (1, 100, False),
+                (2, 1048577, False),
+                (3, 85000, True),
+            ):
+                path.write_text(
+                    f"{event} window_calls=1 window_entries={used} window_bytes={size}"
+                )
+                trials["patch_window"][1]["checkpoint_work"] = checkpoint_work(path)
+                report = compare(trials, policy="patch_window")["arms"]["patch_window"]
+                self.assertEqual(
+                    report["review"],
+                    [] if accepted else ["checkpoint_policy_not_exercised"],
+                )
+
+        trials["patch_window"][1]["reads_per_row_through_validation"] = 2
+        self.assertIn(
+            "no_saving_reads_per_row_through_validation",
+            compare(trials, policy="patch_window")["arms"]["patch_window"]["review"],
+        )
+
     def test_threshold(self):
         m = self.inputs["incremental"][1]
         m["tail_rows_per_s"] = 95

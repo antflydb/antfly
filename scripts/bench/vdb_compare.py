@@ -419,6 +419,9 @@ def checkpoint_work(path):
             "patches",
             "patched_value_bytes",
             "encoded_patch_bytes",
+            "window_calls",
+            "window_entries",
+            "window_bytes",
             "trimmed_row_bytes",
             "repacked_leaves",
             "deferred_append_repack",
@@ -897,6 +900,11 @@ def validation_metrics(r, device, rows):
     return {
         "validation_s": r["validation_s"],
         "validation_io": extra[device],
+        **(
+            {"reads_per_row_through_validation": through[device]["rios"] / rows}
+            if "rios" in through[device]
+            else {}
+        ),
         "write_bytes_per_row_through_validation": through[device]["wbytes"] / rows,
         "peak_cgroup_through_validation": end["peak"],
         "disk_growth_through_validation": r["baseline"]["disk_free"] - end["disk_free"],
@@ -944,6 +952,7 @@ def read(root, device):
         "checkpoint_work": checkpoint_work(root / "server.log"),
         "checkpoint_bytes_per_row": checkpoints["written_bytes"] / rows,
         "guest_io": io[device],
+        "guest_reads_per_row": io[device]["rios"] / rows,
         "publication_windows": publication_windows(
             root / "progress.jsonl", device, samples
         ),
@@ -1079,6 +1088,8 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
         for metric in (
             "checkpoint_bytes_per_row",
             "guest_read_bytes_per_row",
+            "guest_reads_per_row",
+            "reads_per_row_through_validation",
             "guest_write_bytes_per_row",
             "write_bytes_per_row_through_validation",
             "recovered_ready_s",
@@ -1161,6 +1172,31 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     "events", {}
                 ).get("omitted_row_payload_bytes"):
                     report["review"].append("no_wal_rows_pruned")
+            elif arm == "patch_window":
+                work = counters.get("work", {})
+                calls, entries, size = (
+                    work.get("published.delta.window_" + field, {}).get("total", 0)
+                    for field in ("calls", "entries", "bytes")
+                )
+                triggered = (
+                    calls if calls < entries and 0 < size <= calls * 1048576 else 0
+                )
+                if (
+                    not control.get("checkpoint_work", {})
+                    .get("events", {})
+                    .get("published.delta")
+                ):
+                    report["review"].append("missing_delta_control")
+                # A lower count of positional calls can hide mapped reads
+                # or simply move the same traffic past searchable catch-up.
+                for field in (
+                    "guest_reads_per_row",
+                    "reads_per_row_through_validation",
+                ):
+                    if not 0 < m.get(field, 0) < control.get(field, 0):
+                        report["review"].append("no_saving_" + field)
+                if "_ranking_proof" not in base or "_ranking_proof" not in r:
+                    report["review"].append("missing_ordered_comparison")
             elif arm == "capture":
                 triggered = (
                     counters.get("work", {})

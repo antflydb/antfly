@@ -798,6 +798,11 @@ pub const VerifiedReader = struct {
         return true;
     }
 
+    /// Index-only planning hint. Reading a payload still requires getValue.
+    pub fn containsEntry(self: *const VerifiedReader, id: PostingId, kind: EntryKind) !bool {
+        return try self.reader.latestIndex(id, kind) != null;
+    }
+
     pub fn getValue(self: *VerifiedReader, id: PostingId, kind: EntryKind) !?[]const u8 {
         const result = try self.getLatest(id, kind);
         return if (result) |found| found.value else null;
