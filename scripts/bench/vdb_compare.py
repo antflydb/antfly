@@ -295,7 +295,7 @@ def source_progress(
     return out
 
 
-def checkpoint_layouts(attempts, *, broad_only=False):
+def checkpoint_layouts(attempts, *, broad_only=False, by_trigger=False):
     """Account only for unambiguous, successful positive-prefix publications."""
     totals = {}
     for (_, _, kind, _), events in attempts.items():
@@ -339,8 +339,15 @@ def checkpoint_layouts(attempts, *, broad_only=False):
                 or keys < nodes - nodes // 4
             ):
                 continue
+        # A readiness rewrite and a WAL-driven checkpoint can differ by
+        # orders of magnitude. Keep trigger and input depth for attribution.
+        group = kind
+        if by_trigger:
+            trigger = start.get("trigger", "unknown")
+            depth = start.get("chain_deltas", "")
+            group = f"{kind}.{trigger}.{depth if depth.isdecimal() else 'unknown'}"
         row = totals.setdefault(
-            kind,
+            group,
             {
                 "count": 0,
                 "prefix_bytes": 0,
@@ -519,6 +526,7 @@ def checkpoint_work(path):
     return {
         "events": counts,
         "matched_layouts": checkpoint_layouts(attempts),
+        "layouts_by_trigger_depth": checkpoint_layouts(attempts, by_trigger=True),
         "broad_eligible_layouts": checkpoint_layouts(attempts, broad_only=True),
         "work": {
             k: dict(samples=len(v), total=sum(v), **summary(v)) for k, v in work.items()

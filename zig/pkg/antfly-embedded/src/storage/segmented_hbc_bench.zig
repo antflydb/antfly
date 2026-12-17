@@ -259,3 +259,86 @@ pub fn run() !void {
     if (only) |value| return measure(alloc, data, std.meta.stringToEnum(Mode, value) orelse return error.InvalidMode);
     for ([_]Mode{ .incremental, .replay, .bulk, .segmented }) |mode| try measure(alloc, data, mode);
 }
+
+// Compare layouts at identical boundaries. The database normally decides
+// when to checkpoint. This experiment forces the same prefix in each arm.
+pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
+    var state: @import("test_allocator.zig").TestAllocator = .{};
+    defer state.deinit();
+    const alloc = state.allocator();
+    const data = if (platform.env.getenv("ANTFLY_SEGMENT_FIXTURE")) |path| try Data.load(alloc, path) else try Data.synthetic(alloc);
+    defer data.deinit(alloc);
+    const rows = data.rows;
+    if (rows % 8 != 0) return error.UnequalCheckpoints;
+    const items = try alloc.alloc(hbc.BatchInsertItem, rows);
+    defer alloc.free(items);
+    for (items, 0..) |*item, i| {
+        item.* = .{ .vector_id = i + 1, .vector = data.train[i * data.dims ..][0..data.dims] };
+        item.metadata = std.mem.asBytes(&item.vector_id);
+    }
+    const config: hbc.HBCConfig = .{ .dims = @intCast(data.dims), .metric = .cosine, .leaf_size = 128, .branching_factor = 128, .quantization_bits = 4, .use_random_ortho_trans = true, .storage_backend = .lsm };
+    var runtime = std.Io.Threaded.init(alloc, .{});
+    defer runtime.deinit();
+    const count = @min(8, data.truth.len);
+    var reference: [5][8]Top = undefined;
+    for ([_]Layout{ .full, .delta, .rows }, 0..) |layout, arm| {
+        var resources = @import("resource_manager.zig").ResourceManager.init(.{});
+        defer resources.deinit(alloc);
+        resources.dense_posting_row_deltas = false;
+        resources.dense_trim_row_delta = false;
+        var dir = try Directory.init("checkpoint-layout");
+        defer dir.cleanup();
+        var source = Source{ .items = items[0..0], .first_id = 1 };
+        {
+            var idx = try hbc.HBCIndex.open(alloc, dir.path().ptr, config);
+            defer idx.close();
+            idx.setIo(runtime.io());
+            idx.manual_checkpoint_test = true;
+            idx.attachResourceManager(&resources);
+            idx.setExternalVectorLoader(&source, Source.load);
+            idx.setBypassExternalVectorCache(true);
+            idx.setExperimentalPostingAuthorityTransitionPermitted(true);
+            try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
+            var offset: usize = 0;
+            for (0..5) |round| {
+                if (round == 1 and layout == .rows) {
+                    resources.dense_posting_row_deltas = true;
+                    resources.dense_trim_row_delta = true;
+                }
+                const through = rows / 2 + round * (rows / 8);
+                const start = now();
+                try idx.beginExperimentalPostingMutationCapture();
+                while (offset < through) {
+                    const end = @min(through, offset + 768);
+                    source.items = items[0..end];
+                    try idx.batchApplyOptions(items[offset..end], &.{}, .{ .skip_vector_store = true, .assume_absent_ids = true });
+                    offset = end;
+                }
+                try idx.persistExperimentalPostingSidecarAtAppliedSequence(through, .{});
+                std.debug.print("checkpoint_apply arm={s} through={} ns={}\n", .{ @tagName(layout), through, now() - start });
+                if (idx.stats().active_count != through) return error.IncompleteSegment;
+                for (0..count) |q| {
+                    const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(&idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5);
+                    if (arm == 0) reference[round][q] = hits else try std.testing.expectEqualSlices(u64, &reference[round][q], &hits);
+                }
+                try Driver.publish(&idx, if (round == 0) .full else layout, through);
+                for (0..count) |q| {
+                    const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(&idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5);
+                    try std.testing.expectEqualSlices(u64, &reference[round][q], &hits);
+                }
+            }
+        }
+        var reopened = try hbc.HBCIndex.open(alloc, dir.path().ptr, config);
+        defer reopened.close();
+        reopened.setIo(runtime.io());
+        reopened.attachResourceManager(&resources);
+        reopened.setExternalVectorLoader(&source, Source.load);
+        reopened.setBypassExternalVectorCache(true);
+        try reopened.activateExperimentalPostingReads(rows);
+        if (reopened.stats().active_count != rows) return error.IncompleteReopen;
+        for (0..count) |q| {
+            const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(&reopened)), data.queries[q * data.dims ..][0..data.dims], rows, 0.5);
+            try std.testing.expectEqualSlices(u64, &reference[4][q], &hits);
+        }
+    }
+}

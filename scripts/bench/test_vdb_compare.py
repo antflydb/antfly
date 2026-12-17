@@ -438,6 +438,44 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(result["delta"]["written_per_prefix_byte"], 4)
         self.assertEqual(result["full"]["build_s_per_prefix_gib"], 1)
 
+    def test_checkpoint_costs_separate_triggers_and_input_depth(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            with log.open("w") as f:
+                for i, group in enumerate(
+                    [
+                        "trigger=wal chain_deltas=3",
+                        "trigger=obsolete chain_deltas=3",
+                        "trigger=wal chain_deltas=2",
+                        "",
+                    ]
+                ):
+                    key = f"generation=1 sequence=1 kind=full attempt=1_{i + 1}"
+                    print(
+                        f"dense posting checkpoint build started {key} wal_prefix_bytes=10 {group}",
+                        file=f,
+                    )
+                    print(
+                        f"dense checkpoint worker {key} success=true build_wall_ns=100",
+                        file=f,
+                    )
+                    print(
+                        f"dense checkpoint handoff {key} completed_wait_ns=1 written_bytes={10 * (i + 1)}",
+                        file=f,
+                    )
+            result = checkpoint_work(log)
+        self.assertEqual(result["matched_layouts"]["full"]["count"], 4)
+        groups = result["layouts_by_trigger_depth"]
+        self.assertEqual(
+            {k: v["written_per_prefix_byte"] for k, v in groups.items()},
+            {
+                "full.wal.3": 1,
+                "full.obsolete.3": 2,
+                "full.wal.2": 3,
+                "full.unknown.unknown": 4,
+            },
+        )
+
     def test_handoff_by_layout_does_not_join_other_indexes(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "server.log"

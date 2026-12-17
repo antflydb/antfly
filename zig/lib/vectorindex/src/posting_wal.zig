@@ -79,6 +79,33 @@ pub fn encodeReplacementPatchAlloc(
     base: []const u8,
     replacement: []const u8,
 ) ![]u8 {
+    return encodeReplacementPatchImpl(alloc, target, base, replacement, false);
+}
+
+/// Skip negative hash-table probes on large, fragmented replacements. A
+/// positive still requires the original full anchor lookup and run match.
+pub fn encodeFilteredReplacementPatchAlloc(
+    alloc: Allocator,
+    target: RecordKind,
+    base: []const u8,
+    replacement: []const u8,
+) ![]u8 {
+    if (base.len < 4096 or replacement.len < 4096 or base.len > 512 * 1024)
+        return encodeReplacementPatchAlloc(alloc, target, base, replacement);
+    return encodeReplacementPatchImpl(alloc, target, base, replacement, true);
+}
+
+fn anchorBit(anchor: u64) u15 {
+    return @truncate((anchor *% 0x9e3779b97f4a7c15) >> 49);
+}
+
+fn encodeReplacementPatchImpl(
+    alloc: Allocator,
+    target: RecordKind,
+    base: []const u8,
+    replacement: []const u8,
+    comptime filter: bool,
+) ![]u8 {
     if (!isLookupValueKind(target)) return error.InvalidPostingPatchTarget;
     if (base.len > std.math.maxInt(u32) or replacement.len > std.math.maxInt(u32)) {
         return error.PostingWalRecordTooLarge;
@@ -101,6 +128,8 @@ pub fn encodeReplacementPatchAlloc(
     // shifted runs still find the next aligned anchor while the per-mutation
     // hash table is four times smaller than the original four-byte sampling.
     // Runs too short to contain an aligned anchor are cheaper as literals.
+    // One 4 KiB bitmap per encoder invocation. Collisions only add probes.
+    var present: [if (filter) 512 else 0]u64 = @splat(0);
     var anchors = std.AutoHashMapUnmanaged(u64, u32).empty;
     defer anchors.deinit(alloc);
     if (base.len >= replacement_patch_anchor_len) {
@@ -109,6 +138,10 @@ pub fn encodeReplacementPatchAlloc(
         var base_offset: usize = 0;
         while (base_offset + replacement_patch_anchor_len <= base.len) : (base_offset += replacement_patch_anchor_stride) {
             const anchor = std.mem.readInt(u64, base[base_offset..][0..replacement_patch_anchor_len], .little);
+            if (filter) {
+                const bit = anchorBit(anchor);
+                present[bit >> 6] |= @as(u64, 1) << @truncate(bit);
+            }
             const gop = anchors.getOrPutAssumeCapacity(anchor);
             if (!gop.found_existing) gop.value_ptr.* = @intCast(base_offset);
         }
@@ -122,6 +155,13 @@ pub fn encodeReplacementPatchAlloc(
         var copy_len: usize = 0;
         if (replacement_offset + replacement_patch_anchor_len <= replacement.len) {
             const anchor = std.mem.readInt(u64, replacement[replacement_offset..][0..replacement_patch_anchor_len], .little);
+            if (filter) {
+                const bit = anchorBit(anchor);
+                if (present[bit >> 6] & (@as(u64, 1) << @truncate(bit)) == 0) {
+                    replacement_offset += 1;
+                    continue;
+                }
+            }
             if (anchors.get(anchor)) |candidate_u32| {
                 const candidate: usize = @intCast(candidate_u32);
                 // The anchor already proves the first bytes equal. Use the
@@ -1182,6 +1222,34 @@ test "posting WAL replacement patches preserve fragmented unaligned long runs" {
         const decoded = try applyReplacementPatchAlloc(alloc, patch, &base);
         defer alloc.free(decoded.replacement);
         try std.testing.expectEqualSlices(u8, &replacement, decoded.replacement);
+    }
+}
+
+test "posting WAL anchor filter preserves exact patch bytes through collisions and shifts" {
+    const alloc = std.testing.allocator;
+    const base = try alloc.alloc(u8, 96 * 1024);
+    defer alloc.free(base);
+    const next = try alloc.alloc(u8, base.len);
+    defer alloc.free(next);
+    var random = std.Random.DefaultPrng.init(414);
+    random.random().bytes(base);
+    // Distinct aligned anchors sharing a bit must retain separate offsets.
+    const first = std.mem.readInt(u64, base[0..8], .little);
+    var collision = first +% 1;
+    while (anchorBit(collision) != anchorBit(first)) collision +%= 1;
+    std.mem.writeInt(u64, base[32..40], collision, .little);
+    for ([_]usize{ 4096, 4097, 16385, base.len }) |len| {
+        random.random().bytes(next);
+        @memcpy(next[13..77], base[0..64]);
+        @memcpy(next[len / 2 ..][0 .. len / 4], base[128..][0 .. len / 4]);
+        const original = try encodeReplacementPatchAlloc(alloc, .quantized_checkpoint, base[0..len], next[0..len]);
+        defer alloc.free(original);
+        const filtered = try encodeFilteredReplacementPatchAlloc(alloc, .quantized_checkpoint, base[0..len], next[0..len]);
+        defer alloc.free(filtered);
+        try std.testing.expectEqualSlices(u8, original, filtered);
+        const decoded = try applyReplacementPatchAlloc(alloc, filtered, base[0..len]);
+        defer alloc.free(decoded.replacement);
+        try std.testing.expectEqualSlices(u8, next[0..len], decoded.replacement);
     }
 }
 
