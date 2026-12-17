@@ -4204,7 +4204,7 @@ pub const AntflyApiHandler = struct {
             }
         }
         switch (input.value.operation) {
-            .lookup => return self.internalGroupLookupKey(ctx, params.group_id, params.table_name, key, input.value.query),
+            .lookup => return self.internalGroupLookupKey(ctx, params.group_id, params.table_name, key, input.value.query, input.value.credential_filter_json orelse ""),
             .manifest => {
                 var result = self.internalGroupOperations().documentArtifactManifest(ctx.allocator, manifest_context, params.group_id, params.table_name, key, input.value.artifact_name) catch |err| return internalGroupErrorResponse(ctx, err);
                 defer result.deinit(ctx.allocator);
@@ -4225,14 +4225,15 @@ pub const AntflyApiHandler = struct {
         const key = (try decodePathParamOrBadRequest(ctx, encoded_key)) orelse
             return textResponse(ctx, 400, "invalid path parameter");
         defer ctx.allocator.free(key);
-        return self.internalGroupLookupKey(ctx, params.group_id, params.table_name, key, ctx.request.uri.query orelse "");
+        return self.internalGroupLookupKey(ctx, params.group_id, params.table_name, key, ctx.request.uri.query orelse "", "");
     }
 
     const seed_plan_max_body_bytes: usize = 64 * 1024 * 1024;
 
-    fn internalGroupLookupKey(self: *AntflyApiHandler, ctx: *httpx.Context, group_id: u64, table_name: []const u8, key: []const u8, query: []const u8) !httpx.Response {
+    fn internalGroupLookupKey(self: *AntflyApiHandler, ctx: *httpx.Context, group_id: u64, table_name: []const u8, key: []const u8, query: []const u8, credential_filter: []const u8) !httpx.Response {
         var lookup_options = http_route_helpers.parseInternalLookupOptions(ctx.allocator, query) catch return textResponse(ctx, 400, "invalid lookup options");
         defer lookup_options.deinit(ctx.allocator);
+        lookup_options.opts.credential_filter_json = credential_filter;
         if (ctx.request.method == .POST and !@import("http_routes.zig").isInternalDocumentReadPath(ctx.request.uri.path)) {
             const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
             var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
@@ -4278,7 +4279,7 @@ pub const AntflyApiHandler = struct {
             lookup_options.opts.row_policy_database = decoded_policy_database.?;
         }
         const private_artifact_evidence = try @import("antfly_local_sources").storage_db_context_host_wire.isPrivateArtifactEvidenceRead(ctx.allocator, lookup_options.opts.relational_topology_json);
-        if (private_artifact_evidence or lookup_options.opts.include_json_null_fields or lookup_options.opts.privacy_original or lookup_options.opts.privacy_policy_version != null or @import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(lookup_options.opts.relational_topology_json) or std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_install\"}") or
+        if (credential_filter.len != 0 or private_artifact_evidence or lookup_options.opts.include_json_null_fields or lookup_options.opts.privacy_original or lookup_options.opts.privacy_policy_version != null or @import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(lookup_options.opts.relational_topology_json) or std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_install\"}") or
             std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_identity\"}"))
         {
             // These controls require a service credential even on the legacy
@@ -4319,6 +4320,7 @@ pub const AntflyApiHandler = struct {
         ) catch |err| return internalLookupErrorResponse(ctx, err);
         defer result.deinit(ctx.allocator);
         try privacyFenceAck(ctx, lookup_options.opts.privacy_policy_version);
+        if (credential_filter.len != 0) try ctx.setHeader("X-Antfly-Credential-Filter-Applied", "1");
         var version_buf: [20]u8 = undefined;
         const version = try std.fmt.bufPrint(&version_buf, "{d}", .{result.version});
         try ctx.setHeader("X-Antfly-Version", version);
@@ -14332,7 +14334,7 @@ pub const AntflyApiHandler = struct {
             return respondOwnedContextualResponse(ctx, &response, self.api_server.alloc);
         }
 
-        var result = (self.api_server.lookupWithReadinessRetry(
+        var result = (self.api_server.lookupVisibleDocument(
             alloc,
             source,
             decoded_table_name,
@@ -14340,6 +14342,7 @@ pub const AntflyApiHandler = struct {
             lookup_opts.opts,
             consistency,
             operationContext(ctx, authenticated_identity),
+            authenticated_identity,
         ) catch |err| switch (err) {
             error.TableNotFound => {
                 binding.validateAbsence(self.api_server, alloc, operationContext(ctx, authenticated_identity)) catch |binding_err| {
@@ -14416,14 +14419,6 @@ pub const AntflyApiHandler = struct {
         const filtered = try self.api_server.filterPublicLookupArtifactProjection(alloc, tableReadContext(ctx, &authenticated_identity), decoded_table_name, decoded_key, lookup_opts.opts, result.json);
         defer if (filtered) |json| alloc.free(json);
         const visible_json = filtered orelse result.json;
-        const row_filter_json = try http_server_mod.resolveEffectiveRowFilterJson(alloc, authenticated_identity, decoded_table_name);
-        defer if (row_filter_json) |value| alloc.free(value);
-        if (row_filter_json) |value| {
-            if (!(try self.api_server.docJsonMatchesRowFilter(decoded_key, visible_json, value))) {
-                _ = ctx.status(404);
-                return ctx.text("not found");
-            }
-        }
         return formatDocumentLookup(ctx, visible_json, result.version);
     }
 
