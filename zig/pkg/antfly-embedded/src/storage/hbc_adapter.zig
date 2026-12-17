@@ -4175,6 +4175,7 @@ const NativePostingRowDebts = std.AutoHashMapUnmanaged(u64, ?NativePostingRowDeb
 
 const NativePostingRowDebtPlan = struct {
     entries: [64]NativePostingRowDebt = undefined,
+    workspace: ?[]NativePostingRowDebt = null,
     len: usize = 0,
 
     ingest: bool = false,
@@ -4189,34 +4190,42 @@ const NativePostingRowDebtPlan = struct {
             self.deferred_append = true;
             return;
         }
-        for (self.entries[0..self.len]) |entry| if (entry.stats.identity.leaf == debt.stats.identity.leaf) return;
-        var position: usize = 0;
-        while (position < self.len) : (position += 1) {
-            const other = self.entries[position];
-            if (debt.observed_ns < other.observed_ns or
-                (debt.observed_ns == other.observed_ns and debt.stats.identity.leaf < other.stats.identity.leaf)) break;
+        const entries = self.workspace orelse &self.entries;
+        // Each observation is resolved at the same pinned revision. The
+        // oldest-first sort key therefore identifies duplicates as well.
+        var lo: usize = 0;
+        var hi = self.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const other = entries[mid];
+            if (other.stats.identity.leaf == debt.stats.identity.leaf) return;
+            if (other.observed_ns < debt.observed_ns or
+                (other.observed_ns == debt.observed_ns and other.stats.identity.leaf < debt.stats.identity.leaf))
+                lo = mid + 1
+            else
+                hi = mid;
         }
-        if (position == self.entries.len) return;
-        self.len = @min(self.len + 1, self.entries.len);
+        if (lo == entries.len) return;
+        self.len = @min(self.len + 1, entries.len);
         var i = self.len - 1;
-        while (i > position) : (i -= 1) self.entries[i] = self.entries[i - 1];
-        self.entries[position] = debt;
+        while (i > lo) : (i -= 1) entries[i] = entries[i - 1];
+        entries[lo] = debt;
+    }
+
+    fn selected(self: *const @This()) []const NativePostingRowDebt {
+        const entries: []const NativePostingRowDebt = self.workspace orelse &self.entries;
+        return entries[0..self.len];
     }
 
     fn boundBytes(self: *@This()) void {
         var bytes: u64 = 0;
-        for (self.entries[0..self.len], 0..) |entry, i| {
+        for (self.selected(), 0..) |entry, i| {
             bytes +|= entry.stats.physical_bytes;
             if (i != 0 and bytes > posting_rows.Policy.hard_bytes) {
                 self.len = i;
                 return;
             }
         }
-    }
-
-    fn get(self: *const @This(), id: u64) ?NativePostingRowDebt {
-        for (self.entries[0..self.len]) |entry| if (entry.stats.identity.leaf == id) return entry;
-        return null;
     }
 };
 
@@ -4887,7 +4896,11 @@ const ExperimentalPostingReadGeneration = struct {
     }
 
     fn rowDebtPlan(self: *@This(), at_ns: u64, ingest: bool) NativePostingRowDebtPlan {
-        var result = NativePostingRowDebtPlan{ .ingest = ingest };
+        return self.planRows(at_ns, ingest, null);
+    }
+
+    fn planRows(self: *@This(), at_ns: u64, ingest: bool, workspace: ?[]NativePostingRowDebt) NativePostingRowDebtPlan {
+        var result = NativePostingRowDebtPlan{ .ingest = ingest, .workspace = workspace };
         var current: ?*@This() = self;
         while (current) |generation| : (current = generation.parent) {
             var ids = generation.row_debts.keyIterator();
@@ -5819,6 +5832,7 @@ const ExperimentalPostingCheckpointBuild = struct {
     // and can force a full rewrite without repairing a single scan.
     scan_only: bool = false,
     ingest_repack: bool = false,
+    idle_repack: bool = false,
     wal_generation: u64,
     staging_store: posting_segment_store_mod.Store,
     resource_manager: ?*resource_manager_mod.ResourceManager,
@@ -6119,7 +6133,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.projection_source,
             &writer,
             self.kind == .compact_deltas,
-            if (self.scan_only) null else .{ .generation = self.segment_generation, .ingest = self.ingest_repack },
+            if (self.scan_only) null else .{ .generation = self.segment_generation, .ingest = self.ingest_repack, .idle = self.idle_repack },
         );
         self.delta_append_ns = elapsedSince(append_start);
         // Report completed scan work even when no rows can be published.
@@ -11316,6 +11330,7 @@ pub const HBCIndex = struct {
             .covered_source_sequence = source_sequence,
             .flattened_wal_bytes = source_wal_bytes,
             .scan_only = scan_only,
+            .idle_repack = kind == .delta and (trigger == .idle_wal or trigger == .row_idle),
             .ingest_repack = kind == .delta and (trigger == .wal or trigger == .row_ingest) and
                 self.resource_manager != null and self.resource_manager.?.dense_ingest_row_repack,
             .wal_generation = posting_store.wal_generation,
@@ -13862,7 +13877,7 @@ pub const HBCIndex = struct {
         projection_source: ?vectorindex_hbc_runtime.NativeProjectionBuildSource,
         writer: anytype,
         compact_deltas: bool,
-        row_repack: ?struct { generation: u64, ingest: bool = false },
+        row_repack: ?struct { generation: u64, ingest: bool = false, idle: bool = false },
     ) !ExperimentalPostingCheckpointBuildResult {
         var scan: PostingCheckpointScan = .{ .manager = foreground_manager, .pacing = pacing };
         const filter_anchors = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CHECKPOINT_ANCHOR_FILTER");
@@ -13894,10 +13909,21 @@ pub const HBCIndex = struct {
             row_values.deinit(alloc);
         }
         const repack_at_ns = nowNs();
-        const row_plan = if (row_repack) |policy| generation.rowDebtPlan(repack_at_ns, policy.ingest) else NativePostingRowDebtPlan{};
+        // In the batched policy, combine already-due work into fewer
+        // immutable reader handoffs. Keep the byte cap and the small plan
+        // on ingestion, pressure, or allocation failure.
+        const workspace: ?[]NativePostingRowDebt = if (row_repack != null and row_repack.?.idle and
+            foreground_manager != null and foreground_manager.?.dense_batch_row_repack and
+            pacing != null and !pacing.?.forced.load(.acquire) and
+            !foreground_manager.?.storage_io.readPressure())
+            alloc.alloc(NativePostingRowDebt, 256) catch null
+        else
+            null;
+        defer if (workspace) |buffer| alloc.free(buffer);
+        const row_plan = if (row_repack) |policy| generation.planRows(repack_at_ns, policy.ingest, workspace) else NativePostingRowDebtPlan{};
         // Bounded, oldest-first per-leaf work; no broad scan of every segment
         // and no global age that makes an unrelated new leaf immediately due.
-        for (row_plan.entries[0..row_plan.len]) |debt| {
+        for (row_plan.selected()) |debt| {
             try scan.visit();
             const id = debt.stats.identity.leaf;
             const value_key = experimentalPostingValueKey(id, .quantized_checkpoint);
@@ -13917,14 +13943,12 @@ pub const HBCIndex = struct {
         // Prepare replacements before streaming ordinary values, so an input
         // chunk present in the captured WAL cannot overwrite its redirect.
         if (row_repack) |policy| {
-            var manifests = latest.iterator();
-            while (manifests.next()) |entry| {
+            for (row_plan.selected()) |debt| {
                 try scan.visit();
-                if (try experimentalPostingValueKeyKind(entry.key_ptr.*) != .quantized_checkpoint) continue;
-                const bytes = entry.value_ptr.* orelse continue;
+                const id = debt.stats.identity.leaf;
+                const manifest_value = latest.get(experimentalPostingValueKey(id, .quantized_checkpoint)) orelse continue;
+                const bytes = manifest_value orelse continue;
                 if (!posting_rows.isManifest(bytes)) continue;
-                const id = experimentalPostingValueKeyId(entry.key_ptr.*);
-                const debt = row_plan.get(id) orelse continue;
                 // A single selected leaf can fault many chunks. The scan's
                 // 256-key interval is only appropriate for cheap lookups.
                 if (pacing != null) try yieldExperimentalCheckpointForForeground(foreground_manager, pacing);
@@ -35989,6 +36013,8 @@ test "native posting row debt is revision scoped oldest first and bounded" {
     const at_ns = old.deadline();
     plan.consider(renewed, at_ns);
     try std.testing.expectEqual(@as(usize, 0), plan.len);
+    var workspace: [256]NativePostingRowDebt = undefined;
+    var wide = NativePostingRowDebtPlan{ .workspace = &workspace };
     // Reverse arrival order cannot starve the oldest leaves; duplicate
     // overlay observations do not consume additional slots.
     for (0..100) |i| {
@@ -35997,7 +36023,14 @@ test "native posting row debt is revision scoped oldest first and bounded" {
         const debt = NativePostingRowDebt.observe(sample, null, 100 - i);
         plan.consider(debt, at_ns);
         plan.consider(debt, at_ns);
+        wide.consider(debt, at_ns);
+        wide.consider(debt, at_ns);
     }
+    try std.testing.expectEqual(100, wide.len);
+    for (wide.selected(), 1..) |entry, id| try std.testing.expectEqual(id, entry.stats.identity.leaf);
+    for (workspace[0..wide.len]) |*entry| entry.stats.physical_bytes = 1024 * 1024;
+    wide.boundBytes();
+    try std.testing.expectEqual(64, wide.len);
     try std.testing.expectEqual(@as(usize, 64), plan.len);
     for (plan.entries[0..plan.len], 1..) |entry, id| try std.testing.expectEqual(@as(u64, id), entry.stats.identity.leaf);
     for (plan.entries[0..plan.len]) |*entry| entry.stats.physical_bytes = 40 * 1024 * 1024;
