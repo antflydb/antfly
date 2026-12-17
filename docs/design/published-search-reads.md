@@ -60,6 +60,56 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
 
 ## Verification ledger for #2172
 
+### December 17, publication and permission recovery
+
+- [x] Serial server builds succeeded on main (152/152 steps) and
+  v0.3.x (175/175). Run from each Zig root with
+  `zig build antfly-api-ranked-cohort-test antfly-statement-frontier-test antfly-statement-frontier-worker-test antfly-api-retained-snapshot-test antfly -Dstrip=true -j1 --summary all`.
+  No reported skips or leaks. The retained-owner test reproduced a
+  disconnect during search that surfaced as encoder cancellation.
+  Check lease validity both before encoding and before returning bytes.
+- [x] Colony ran 483 top-level import tests with disposable PostgreSQL,
+  grepaf and a local standalone runtime. All 177 gated SSO cases passed
+  separately on the migrated fixture. Reconnect and membership loss
+  immediately before activation produced no catalog writes. The staging
+  test exposed an empty artifact_view on main. The SDK now requests
+  descriptive fields and read_index explicitly. Both local binaries
+  passed the injected second-batch failure with four batches, two
+  downloads, two staged writes and no extension calls.
+- [x] Both branches passed the ranked cohort target with an asymmetric
+  three-owner handoff and an injected placement transport loss. A lost
+  attestation discards the historical proof. A replacement reader must
+  match the original fenced revision, identity, domain and bounds.
+  Optional publication samples run only after the last mandatory
+  validation, before releasing readers. A late RPC cannot contend with
+  scoring on the same lease. Per-table sampling shares a 64-table
+  admission limit per second. The queue retains at most 16 candidates,
+  2 MiB each and 4 MiB total, with no retained reader references.
+- [x] Both single-voter metadata worker tests rejected inactive and
+  replaced incarnations. After explicit activation, a missing route
+  advanced the log without certifying a head. A registered store,
+  enrolled root and serving replica produced the expected durable digest
+  through a normal service round. This fixture supplies the candidate
+  using synthetic sequence data. It exercises metadata application only.
+- [ ] Prove the full path with real remote owners and a new coordinator.
+  Require a safe decoder floor across cold restart and learner admission,
+  progress when only followers receive reads, safe authority transfer
+  while an old voter remains enrolled, and recovery when a primary-only
+  aggregation advances ahead of text coverage. A fresh cluster cannot
+  activate the protocol by reading. Uncertified cuts still need exact
+  alignment. Bound aggregate cleanup time for unreachable owners.
+- [x] Sources tests at db684867a1 and 4bfd663166 checked a live,
+  paginated Gmail label selection before renewing retained messages and
+  attachments. Missing parents fail closed. An upstream failure remains
+  retryable. Verification fetches IDs without downloading message bodies.
+- [ ] Production read-only check on December 17 returned one Engineering
+  match for roadmap with no partial results and unretained consistency.
+  Personal jobs remained paused. Calendar's permission lease expired.
+  Drive and Gmail had partial imports. The completed Gmail attempt
+  wrote 900 of 6,302 rows and needs a new sync. An active Slack
+  installation lacked the employee's live grant. Require explicit consent,
+  verified personal results and cross-user denial before closing this gate.
+
 ### December 17, native admission and recovery
 
 - [x] Separate logical mutation exclusion from physical compaction.

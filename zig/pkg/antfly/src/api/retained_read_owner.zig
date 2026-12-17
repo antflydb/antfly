@@ -182,7 +182,7 @@ pub const Owner = struct {
         var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
-        if (value.executing) return error.RetainedReadSequenceMismatch;
+        // Placement is immutable and can also be attested at final handoff.
         const read = value.read orelse return error.RetainedReadSequenceMismatch;
         const result = try read.retainedPlacement();
         try lease.validate(time.monotonicNs());
@@ -249,6 +249,9 @@ pub const Owner = struct {
         value.executing = true;
         var page = try read.search(a, lists);
         defer page.deinit();
+        // A disconnect during search revokes the lease and cancels the
+        // encoder. Report the lease failure before serializing any hits.
+        try lease.validate(time.monotonicNs());
         const req = value.query.req;
         const wire = if (lists.len == 0 and req.dense_queries.len == 0 and req.limit == 0 and req.aggregations_json.len != 0)
             @import("antfly_local_sources").api_aggregation_plan.statementScanPage(req)
