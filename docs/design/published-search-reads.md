@@ -92,11 +92,22 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
   distributed minimum revisions. The 120,000-row case ran 60 writes and
   28 reads with p99 of 296 ms and 3,015 ms respectively. The 11 selected
   Lake, retention and finalization cases passed on both merge builds.
-- [ ] Repeat the 60-batch distributed run without build contention.
+- [x] After merging #2171 and #2175, exercise authorization before
+  projection on logical rows and virtual pages, single-revision primary
+  and derived fields, and remote owner acknowledgement. On the merged
+  bases `99da63758e` and `41a5187011` with these test filters,
+  `zig build antfly-api-ranked-cohort-test statement-admission-test antfly-api-owner-authorization-test -Dstrip=true -j1`
+  passed 52 tests on main and 51 on v0.3.x without skips or leaks.
+  Revocation during delivery and cross-user reuse remain separate gates.
+- [ ] Explain the intermittent release timeout under concurrent load.
   On v0.3.x `18bfe75df9` the 120,000-row, 16-shard case completed all
   writes. One reader took 125.943 s and another exceeded 180 s. The
   suite passed 17 of 18. Swap activity was high after the run. Causation
-  is unproven. Keep the timeout and mixed-bin oracle unchanged.
+  is unproven. A standalone repeat with the same binary, timeout and
+  mixed-bin oracle passed. Four readers completed 49 queries across 60
+  writes in 10.159 s (read/batch p99 2,225/350 ms). This project's Zig
+  runner was idle during that repeat. Other work shared the host.
+  No query triggered the 15 s sampling threshold on the repeat.
   Reproduce from `zig/` with `ANTFLY_HOURLY_BATCHES=60 python -m pytest -s
   'e2e/antfly/test_hourly_statement.py::test_hourly_statement_versions[distributed-120000-16-20]'`.
 - [ ] Enable only after every Raft writer, including topology and recovery,

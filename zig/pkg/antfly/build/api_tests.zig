@@ -2000,6 +2000,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     normalization_transport_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-normalization-transport-test", "Verify exact normalization errors, owned pages and non-replayable retained-read failures")
         .dependOn(&normalization_transport_run.step);
+    const owner_auth_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{"remote credential-filtered lookup requires owner acknowledgement"});
+    owner_auth_run.addArg("--require-no-skips");
+    b.step("antfly-api-owner-authorization-test", "Verify filtered projection acknowledgement at the remote owner").dependOn(&owner_auth_run.step);
     const retained_snapshot_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{ "retained read client", "retained read owner" });
     retained_snapshot_run.addArg("--require-no-skips");
     b.step("antfly-api-retained-snapshot-test", "Verify retained snapshot lifetimes, authenticated renewal and ambiguous transport cleanup")
