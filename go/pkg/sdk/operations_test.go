@@ -1186,3 +1186,23 @@ func TestTransactionCommitPreservesStructuredConflict(t *testing.T) {
 	}
 	assertCompleteTransactionConflict(t, result.Conflict)
 }
+
+func TestProjectedLookupUsesValidDefaults(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("fields") != "title" || q.Get("consistency") != "read_index" || q.Get("artifact_view") != "descriptive" {
+			t.Errorf("unexpected lookup parameters %v", q)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"title":"pinned"}`))
+	}))
+	defer server.Close()
+	client, err := NewAntflyClientWithOptions(server.URL, oapi.WithHTTPClient(server.Client()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := client.LookupKeyWithFields(t.Context(), "docs", "row", "title")
+	if err != nil || result["title"] != "pinned" {
+		t.Fatalf("lookup result %v, error %v", result, err)
+	}
+}
