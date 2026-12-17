@@ -4221,3 +4221,35 @@ Reserving space prevented those reads on the mixed fixture. Pairing
 helped the aligned stress case and showed no repeatable advantage on
 the mixed stream. No serving or sustained indexing claim follows from
 this isolated admission test.
+
+### Reusing a seeded control
+
+Keep the shipping control on the benchmark host. Use a new archive directory
+for each distinct baseline. The archive includes the server, driver, dataset
+manifest, seed metadata and IDs, oracle and receipts. Keep the original seed
+volume and dataset separately. The archive does not copy those large inputs.
+It can contain identifiers and server logs and must stay out of Git.
+
+```sh
+# Once the initial resource limits are in summary.json
+python vdb_control.py "$archive" prepare "$run/shipping" "$binary" "$bench" "$seed" "$oracle"
+# After the shipping driver exits, including on failure
+python vdb_control.py "$archive" capture "$run/shipping"
+python vdb_control.py "$archive" verify
+# For a complete control, check compatibility before the normal comparison
+python vdb_control.py "$archive" verify --candidate "$run/row_lifecycle"
+python vdb_compare.py --device 253:16 --policy row_lifecycle "$archive/shipping" "$run/row_lifecycle"
+# If either load stopped early, compare only the shared prefix
+python vdb_control.py "$archive" prefix "$run/row_lifecycle"
+```
+
+Reuse the archive for matching binary, driver, seed, oracle, dataset,
+schedule, instrumentation and machine limits. Verify the host and volume
+setup separately. Recheck the comparison gates for each candidate.
+An intact archive can contain a failed run. A partial load gives diagnostic
+evidence only. The prefix report cuts writes at the last common acknowledged
+batch and reports reads both through each arm's own cutoff and through the
+earlier cutoff for equal scheduled positions. It retains overall skips and
+errors. An unconfirmed write may have committed. Neither convergence nor
+recovery can be inferred from that prefix. Run another control only when
+the comparison changes or requires evidence the saved control lacks.
