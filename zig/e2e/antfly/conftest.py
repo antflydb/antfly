@@ -378,11 +378,7 @@ def wait_for_server(
             resp = requests.get(f"{url}{path}", timeout=request_timeout)
             if _dead_process_statuses(processes):
                 return False
-            if resp.ok:
-                consecutive_successes += 1
-                if consecutive_successes >= required_successes:
-                    return True
-            elif allow_unauthorized and resp.status_code == 401:
+            if resp.ok or allow_unauthorized and resp.status_code == 401:
                 consecutive_successes += 1
                 if consecutive_successes >= required_successes:
                     return True
@@ -462,7 +458,7 @@ def _cleanup_created_tables(api: Any, table_names: set[str]) -> list[str]:
     """Remove resources owned by one test and return any cleanup diagnostics."""
 
     cleanup_errors: list[str] = []
-    for table_name in reversed(sorted(table_names)):
+    for table_name in sorted(table_names, reverse=True):
         try:
             _delete_created_table(api, table_name)
         except (requests.RequestException, RuntimeError) as err:
@@ -712,7 +708,7 @@ def _index_ready_timeout_message(
     if server is not None:
         try:
             logs = server.debug_logs().strip()
-        except Exception as exc:  # pragma: no cover - diagnostic best effort
+        except (OSError, ValueError, RuntimeError) as exc:
             logs = f"<failed to read server logs: {exc!r}>"
         if logs:
             parts.append("[server logs tail]")
@@ -1552,9 +1548,9 @@ class StandaloneAntflyServer:
         config_path: Path | None = None,
         storage_engine: str | None = None,
         inference_host_budget_mb: int | None = None,
-        on_first_ready: Callable[["StandaloneAntflyServer"], None] | None = None,
+        on_first_ready: Callable[[StandaloneAntflyServer], None] | None = None,
         on_process_started: Callable[[subprocess.Popen], None] | None = None,
-        on_startup_failed: Callable[["StandaloneAntflyServer"], None] | None = None,
+        on_startup_failed: Callable[[StandaloneAntflyServer], None] | None = None,
     ):
         self.binary = resolve_binary_path(binary)
         self.host = host
@@ -1613,11 +1609,11 @@ class StandaloneAntflyServer:
             if observer is not None:
                 try:
                     observer(self)
-                except BaseException as exc:
+                except BaseException as exc:  # noqa: BLE001 - preserve the startup exception even if teardown is interrupted
                     primary.add_note(f"Startup diagnostic capture failed: {exc!r}")
             try:
                 self.stop(test_failed=True)
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - preserve the startup exception even if teardown is interrupted
                 primary.add_note(f"Startup cleanup also failed: {exc!r}")
             raise
 
@@ -1773,7 +1769,7 @@ class InferenceRerankerServer:
             # framing so this fixture exercises that connection-reuse path.
             protocol_version = "HTTP/1.1"
 
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 if self.path != "/rerank":
                     self.send_error(404)
                     return
@@ -1826,7 +1822,7 @@ class InferenceGeneratorServer:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 if self.path != "/generate":
                     self.send_error(404)
                     return
@@ -1908,6 +1904,7 @@ class PdfOcrE2EServer:
         self.generator_calls = []
         self.generator_text = "FOOTER"
         self.generator_finish_reason = "stop"
+        self.whole_page_text: str | None = None
         self.recovery_crop_text: str | None = None
         self.truncating_widths: set[int] = set()
         self._requests: list[dict[str, Any]] = []
@@ -1915,7 +1912,7 @@ class PdfOcrE2EServer:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802
+            def do_GET(self) -> None:
                 if self.path.startswith(f"{INFERENCE_PUBLIC_API_ROOT}/models?"):
                     catalog = {
                         "readers": {
@@ -1994,7 +1991,7 @@ class PdfOcrE2EServer:
                 self.end_headers()
                 self.wfile.write(pdf)
 
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 if self.path == f"{INFERENCE_PUBLIC_API_ROOT}/generate/batch":
                     payload = json.loads(
                         self.rfile.read(int(self.headers["Content-Length"]))
@@ -2091,6 +2088,8 @@ class PdfOcrE2EServer:
                         ):
                             status = "truncated"
                             text = "partial"
+                        elif outer.whole_page_text is not None:
+                            text = outer.whole_page_text
                         elif page_number == 0:
                             text = (
                                 "OfficeQA scanned table transcription.\n"
@@ -2233,7 +2232,7 @@ class OpenAiEmbeddingServer:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 with outer._request_lock:
                     outer._accepted_requests += 1
                     request_id = outer._accepted_requests
@@ -2393,7 +2392,7 @@ class RateLimitedOpenAiEmbeddingServer:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 if self.path != "/v1/embeddings":
                     self.send_error(404)
                     return
@@ -2508,7 +2507,7 @@ class PacingSensitiveOpenAiEmbeddingServer:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 if self.path != "/v1/embeddings":
                     self.send_error(404)
                     return
@@ -2630,7 +2629,7 @@ class InferenceEmbeddingServer:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 content_length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(content_length)
                 payload = json.loads(raw.decode("utf-8") or "{}")

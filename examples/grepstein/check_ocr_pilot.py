@@ -494,6 +494,54 @@ def load_response(path):
         return None
 
 
+def score_content(image, response, reference):
+    """Score independent labels. Return counts only, never source or candidate text."""
+    digest = hashlib.sha256(image).hexdigest()
+    require(
+        isinstance(reference, dict)
+        and reference.get("image_sha256") == digest
+        and source_hash(response) == digest,
+        "content image mismatch",
+    )
+    for key in ("reviewer", "source_generation", "transcript"):
+        require(
+            isinstance(reference.get(key), str) and reference[key].strip(),
+            "missing reviewed content",
+        )
+    expected = reference["transcript"]
+    actual = page(response)["text"]
+    from collections import Counter
+
+    omitted = Counter(expected.split()) - Counter(actual.split())
+    added = Counter(actual.split()) - Counter(expected.split())
+    identifiers = reference.get("identifiers", [])
+    barcodes = reference.get("barcodes", [])
+    for items in (identifiers, barcodes):
+        require(
+            isinstance(items, list)
+            and all(isinstance(v, str) and v and v.strip() == v for v in items),
+            "invalid identifier evidence",
+        )
+
+    def contains(text, value):
+        return bool(re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", text))
+
+    require(all(contains(expected, v) for v in identifiers), "unbound identifier")
+    conflicts = sum(not contains(actual, v) for v in barcodes)
+    marker = reference.get("redaction_marker", "[REDACTED]")
+    require(isinstance(marker, str) and marker.strip(), "invalid marker")
+    return {
+        "literal_exact": expected == actual,
+        "omitted_tokens": omitted.total(),
+        "added_tokens": added.total(),
+        "identifier_count": len(identifiers),
+        "identifier_matches": sum(contains(actual, v) for v in identifiers),
+        "identifier_disagreement": conflicts,
+        "missing_redactions": max(0, expected.count(marker) - actual.count(marker)),
+        "exact": expected == actual and not conflicts,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -516,7 +564,35 @@ def main():
         metavar=("CANDIDATE", "VERIFIER"),
         help="Compare paired single-image responses for the same input",
     )
+    parser.add_argument("--reference-content", type=Path)
     args = parser.parse_args()
+    if args.reference_content:
+        if (
+            not args.image
+            or not args.response
+            or any(
+                x is not None
+                for x in (
+                    args.audit,
+                    args.compare,
+                    args.require,
+                    args.reference_grid,
+                    args.rows,
+                    args.columns,
+                )
+            )
+        ):
+            parser.error("--reference-content takes only an image and response")
+        try:
+            report = score_content(
+                args.image.read_bytes(),
+                load_response(args.response),
+                load_response(args.reference_content),
+            )
+        except InvalidEvidence as exc:
+            parser.error(str(exc))
+        print(json.dumps(report))
+        raise SystemExit(int(not report["exact"]))
     if args.reference_grid:
         if (
             not args.image
