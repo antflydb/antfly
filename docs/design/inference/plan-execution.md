@@ -1041,7 +1041,11 @@ message, keeps their position, echoes each attachment, and refuses media
 the model has no encoder for; `/image`, `/audio`, `--image` and `--audio`
 attach explicitly. The server accepts `input_audio` parts. Warm-server
 image TTFT on an M4 Max, branch against main with identical outputs: E2B
-297 against 488 ms, E4B 424 against 633 ms. On the GB10 every model and
+297 against 488 ms, E4B 424 against 633 ms. The vision tower's BF16
+projections then moved to the MPP tensor-op tiles LightOnOCR uses (F32
+activations and accumulation, the same text over 96 tokens): E2B 269 ms,
+E4B 395 ms (`ANTFLY_METAL_GEMMA4_VISION_MPP=0` keeps the SIMD-group
+kernels). On the GB10 every model and
 modality matches main's output hash and speed (best of six interleaved
 rounds).
 

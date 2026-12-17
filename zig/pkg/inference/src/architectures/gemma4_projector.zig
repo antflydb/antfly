@@ -4882,10 +4882,12 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
     defer if (comptime @import("build_options").enable_metal) if (vision_row_norm) {
         _ = Metal.setVisionRowNorm(cb, false);
     };
-    // ANTFLY_METAL_GEMMA4_VISION_MPP=1: the tower's projections on the MPP
-    // tensor-op tiles (an A/B against the SIMD-group BF16 kernels).
+    // The tower's projections take the MPP tensor-op tiles: warm image TTFT
+    // on an M4 Max E2B 300 -> 269 ms, E4B 425 -> 395 ms, the same text.
+    // ANTFLY_METAL_GEMMA4_VISION_MPP=0 keeps the SIMD-group BF16 kernels.
     const vision_mpp = if (comptime @import("build_options").enable_metal)
-        vision_row_norm and platform.env.getenvBool("ANTFLY_METAL_GEMMA4_VISION_MPP") and Metal.setVisionMppProjections(cb, true)
+        vision_row_norm and !std.mem.eql(u8, platform.env.getenv("ANTFLY_METAL_GEMMA4_VISION_MPP") orelse "", "0") and
+            Metal.setVisionMppProjections(cb, true)
     else
         false;
     defer if (comptime @import("build_options").enable_metal) if (vision_mpp) {
