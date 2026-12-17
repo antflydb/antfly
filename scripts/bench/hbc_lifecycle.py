@@ -302,6 +302,16 @@ def summarize(log):
             for p in ("ingest", "published", "drain", "steady")
         }
 
+        require(
+            all(
+                row.get(field, "").isdecimal()
+                for phase in devices.values()
+                for row in phase
+                for field in ("reads", "writes", "read_bytes", "write_bytes")
+            ),
+            "invalid device counters",
+        )
+
         def search(p, count=1, arm=arm):
             probes = get("search", arm, p, count)
             for r in probes:
@@ -613,6 +623,9 @@ def summarize(log):
         == ("1 passed; 0 skipped; 0 failed; 0 leaked." in log),
         "inconsistent benchmark exit",
     )
+    result["full_coverage"] = all(
+        result[arm]["full_windows"] for arm in ("defaults", "rows")
+    )
     return result
 
 
@@ -653,6 +666,30 @@ def check_orders(a, b):
     return all(r["steady_ok"] and r["throughput_ok"] for r in (a, b))
 
 
+def check_lifecycle(a, b, c, d):
+    """Require opposite orders under both loads, including full compaction."""
+    first = check_orders(a, b)
+    second = check_orders(c, d)
+    require(a["sustained_drain"] != c["sustained_drain"], "missing load profile")
+    require(
+        a["configuration"] == c["configuration"] and a["fixture"] == c["fixture"],
+        "different lifecycle configuration",
+    )
+    for field in ("inserts", "window_boundaries", "recall_hits", "recall_total"):
+        require(
+            a["defaults"][field] == c["defaults"][field], "different lifecycle workload"
+        )
+    return (
+        first
+        and second
+        and all(
+            run[arm]["full_windows"]
+            for run in (a, b, c, d)
+            for arm in ("defaults", "rows")
+        )
+    )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
@@ -664,20 +701,31 @@ if __name__ == "__main__":
         action="store_true",
         help="Require an idle full rewrite in both arms",
     )
-    args = parser.parse_args()
-    report = summarize(args.log.read_text())
-    report["full_coverage"] = all(
-        report[arm]["full_windows"] for arm in ("defaults", "rows")
+    parser.add_argument(
+        "--other-load",
+        nargs=2,
+        type=Path,
+        metavar=("FORWARD", "REVERSE"),
+        help="Require both loads in both orders with full rewrites",
     )
+    args = parser.parse_args()
+    if args.other_load and not args.opposite_order:
+        parser.error("--other-load requires --opposite-order")
+    report = summarize(args.log.read_text())
     if args.opposite_order:
         other = summarize(args.opposite_order.read_text())
+        if args.other_load:
+            runs = [
+                report,
+                other,
+                *(summarize(path.read_text()) for path in args.other_load),
+            ]
+            passed = check_lifecycle(*runs)
+            print(json.dumps({"lifecycle_ok": passed, "runs": runs}, indent=2))
+            raise SystemExit(0 if passed else 1)
         passed = check_orders(report, other)
         if args.require_full:
-            passed = (
-                passed
-                and report["full_coverage"]
-                and all(other[arm]["full_windows"] for arm in ("defaults", "rows"))
-            )
+            passed = passed and report["full_coverage"] and other["full_coverage"]
         print(json.dumps({"both_orders_ok": passed, "runs": [report, other]}, indent=2))
         raise SystemExit(0 if passed else 1)
     if args.require_full and (

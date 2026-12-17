@@ -560,6 +560,14 @@ match throughout and after restart. Each post-drain p95 and the paired
 live and reopened p95s must rise by less than 5% against PR defaults.
 Keep apply throughput above 95% of the control and report all waiting
 time. Repeat with sparse traffic before enabling any policy by default.
+Unset `ANTFLY_BENCH_SUSTAINED_DRAIN` for both intermittent runs. Use
+one command to require full rewrites under both loads and reject any
+failed order, missing profile or mismatched fixture.
+
+```sh
+python3 scripts/bench/hbc_lifecycle.py forward.log --opposite-order reverse.log \
+  --other-load intermittent.log intermittent-reverse.log
+```
 
 During an idle full rewrite, packed batching can consolidate fragmented
 leaves it has already decoded. Extra work is capped at 128 leaves and
@@ -848,6 +856,25 @@ window and query it subtracts the defaults' worker-minus-alone latency
 from the candidate's worker-minus-alone latency. Positive values indicate
 greater additional latency for the candidate. Both bursts still run in
 a fixed order, so the second can benefit from the first warming caches.
+
+We repeated the diagnostic with a two-second pause before each burst
+using ReleaseFast binary SHA-256
+`c6e46b28c78e3f49c9b2388903d94ba1ce7c9407e6e1b8d22d97f434f7ec09a9`.
+All ordered results matched. Neither order incurred major faults on the
+matched requests.
+
+| First arm | Overlapping pairs | Defaults worker p95 | Candidate worker p95 | Mean excess | p95 excess |
+|---|---:|---:|---:|---:|---:|
+| Defaults | 71/72 | 3.20 ms | 3.01 ms | +0.041 ms | +1.15 ms |
+| Rows | 72/72 | 2.89 ms | 2.87 ms | −0.218 ms | +0.89 ms |
+
+The first worker probe averaged 2.62–2.79 ms across arms and orders.
+The eighth averaged 1.15–1.40 ms. Shorter workers put more weight on
+those first probes in the pooled measurement. The matched comparison
+found no consistent increase in mean interference, but individual
+queries still slowed. Retain both measurements. The forced drains also
+reduce effective throughput, so these tests alone cannot authorize a
+default change.
 
 ### Checkpoint isolation from the search cache
 
