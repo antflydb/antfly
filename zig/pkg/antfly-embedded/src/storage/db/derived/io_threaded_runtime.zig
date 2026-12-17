@@ -1979,9 +1979,15 @@ fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplay
     // The last completed batch cannot predict the first cold one. Poll
     // cumulative apply time between complete slices even without a builder.
     // Preserve the original item and byte envelopes and one capture per call.
-    const max_slices: usize = if (adaptive) 32 else 8;
-    const items_per_slice: usize = if (adaptive) 768 else 2048;
-    const slices: usize = if ((adaptive or window.checkpoint_epoch != null) and !window.forced and quantum.windows == 1 and
+    // Keep bootstrap and forced visibility barriers unchanged. A supplied
+    // embedding typically charges both a document and an artifact key.
+    // Divide the existing capture envelope, never multiply its byte limit.
+    // Adaptive time slicing takes precedence when enabled separately.
+    const split_replay = !adaptive and window.applied != 0 and worker.kind.kind == .dense_vector and
+        runtime.backlog.resource_manager != null and runtime.backlog.resource_manager.?.dense_replay_slices;
+    const max_slices: usize = if (adaptive) 32 else if (split_replay) 16 else 8;
+    const items_per_slice: usize = if (adaptive) 768 else if (split_replay) 1536 else 2048;
+    const slices: usize = if ((adaptive or split_replay or window.checkpoint_epoch != null) and !window.forced and quantum.windows == 1 and
         item_limit > 2048 and quantum.bytes >= max_slices and
         (policy.max_work_chunk_bytes == 0 or policy.max_work_chunk_bytes >= max_slices))
         @min(max_slices, 1 + (item_limit - 1) / items_per_slice)
@@ -2026,6 +2032,7 @@ fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplay
             .max_windows_per_call = if (slices > 1) slices else quantum.windows,
             .dense_checkpoint_epoch = if (slices > 1) window.checkpoint_epoch else null,
             .dense_apply_ns = apply_limit_ns,
+            .bounded_dense_slices = slices > 1,
             .max_call_ns = policy.max_call_ns,
             .max_call_bytes = if (slices > 1 and policy.max_call_bytes == 0) quantum.bytes else policy.max_call_bytes,
             .max_items_per_window = item_limit / slices,
@@ -2036,6 +2043,11 @@ fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplay
             .target_sequence = window.target,
         },
     );
+    if (split_replay and slices > 1 and stats.applied_entries > 1) {
+        index_manager_mod.IndexManager.logDenseBenchmark("dense replay sliced apply windows={} items={} apply_ns={} collect_ns={}", .{
+            stats.applied_entries, stats.applied_items, stats.apply_ns, stats.window_collect_ns,
+        });
+    }
     if (adaptive) {
         worker.dense_apply_budget.observe(policy.max_items_per_window, stats.applied_items, stats.apply_ns);
         if (apply_limit_ns != null and stats.apply_ns >= apply_limit_ns.? and !stats.checkpoint_yield and
@@ -3901,6 +3913,60 @@ test "io threaded shutdown during dense capture leaves collected records replaya
             try std.testing.expect(worker.replay_cursor == null and !worker.catch_up_open);
             try runtime.failIfUnhealthy();
         }
+    }
+}
+
+test "io threaded dense replay slices share one capture and preserve bootstrap and forced drains" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/dense-slice", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var journal = try change_journal_mod.Journal.open(path, testThreadedRuntimeJournalOpenOptions());
+    defer journal.close();
+    const keys: [256][]const u8 = @splat("doc:a");
+    for (1..49) |sequence| try appendTestThreadedRuntimeRecord(&journal, alloc, .{
+        .sequence = sequence,
+        .changed_doc_keys = &keys,
+        .target_hints = &.{.dense_vector},
+    });
+    const oversized: [4096][]const u8 = @splat("doc:b");
+    for (49..64) |sequence| try appendTestThreadedRuntimeRecord(&journal, alloc, .{
+        .sequence = sequence,
+        .changed_doc_keys = if (sequence == 49) &oversized else &keys,
+        .target_hints = &.{.dense_vector},
+    });
+    for ([_]bool{ false, true }) |enabled| {
+        var manager = resource_manager_mod.ResourceManager.init(.{});
+        defer manager.deinit(alloc);
+        manager.dense_replay_slices = enabled;
+        manager.dense_deferred_source_capture = true;
+        var capture: TestThreadedRuntimeCapture = .{};
+        var runtime = try DerivedRuntime.init(alloc, replay_source_mod.Source.fromJournal(&journal), &capture, testThreadedRuntimeApply, testThreadedRuntimePersist, testThreadedRuntimeTruncate, testThreadedRuntimeBeginCatchUp, testThreadedRuntimeFinishCatchUp, null, null, &manager, null);
+        defer runtime.deinit();
+        var name = "dense".*;
+        var worker: Worker = .{ .runtime = &runtime, .name = &name, .kind = .{ .name = &name, .kind = .dense_vector }, .applied_sequence = 0, .persisted_sequence = 0, .target_sequence = 12 };
+        defer _ = closeWorkerCatchUpState(&runtime, &worker, null, false) catch {};
+        capture.require_capture_worker = &worker;
+        _ = workerStep(&worker);
+        try std.testing.expectEqual(12, worker.persisted_sequence);
+        try std.testing.expectEqual(1, capture.apply_calls.load(.monotonic));
+        worker.target_sequence = 48;
+        _ = workerStep(&worker);
+        try std.testing.expectEqual(48, worker.persisted_sequence);
+        try std.testing.expectEqual(@as(u64, if (enabled) 7 else 2), capture.apply_calls.load(.monotonic));
+        try std.testing.expectEqual(2, capture.begin_calls.load(.monotonic));
+        try std.testing.expectEqual(2, capture.finish_calls.load(.monotonic));
+        worker.target_sequence = 50;
+        _ = workerStep(&worker);
+        try std.testing.expectEqual(@as(u64, if (enabled) 49 else 50), worker.persisted_sequence);
+        const before = capture.apply_calls.load(.monotonic);
+        worker.target_sequence = 63;
+        runtime.forceSequence(63);
+        _ = workerStep(&worker);
+        try std.testing.expectEqual(63, worker.persisted_sequence);
+        try std.testing.expectEqual(before + 1, capture.apply_calls.load(.monotonic));
+        try runtime.failIfUnhealthy();
     }
 }
 

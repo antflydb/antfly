@@ -153,6 +153,8 @@ pub const CatchUpOptions = struct {
     /// Soft cumulative apply limit for a sliced dense source transaction.
     /// Never split a journal record or abandon an already collected slice.
     dense_apply_ns: ?u64 = null,
+    /// Apply the single-record exception at most once per sliced capture.
+    bounded_dense_slices: bool = false,
     /// Cooperative publication quantum; expires only between complete chunks.
     max_call_ns: u64 = 0,
     max_call_bytes: u64 = 0,
@@ -519,7 +521,7 @@ pub fn catchUpIndexFromMatchingCursor(
             }
         }
         if (options.dense_apply_ns) |limit| if (stats.apply_ns >= limit) break;
-        if (options.dense_checkpoint_epoch != null or options.dense_apply_ns != null) {
+        if (options.bounded_dense_slices or options.dense_checkpoint_epoch != null or options.dense_apply_ns != null) {
             // One oversized record must make progress, but do not multiply
             // that exception by the number of slices sharing this capture.
             if (builder.item_count > builder.max_items or collected_bytes > builder.max_chunk_bytes) break;

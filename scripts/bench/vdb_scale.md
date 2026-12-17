@@ -381,6 +381,21 @@ wait, preparation, installation, and retained and written bytes separately.
 These break down the same publications counted in the aggregate metrics.
 Do not add them to those totals or interpret retained bytes as new writes.
 
+To isolate apply size, run `--arm slices` and compare with
+`python vdb_compare.py --policy slices --device "$DEVICE" "$OUT/shipping" "$OUT/slices"`.
+This enables only `ANTFLY_EXPERIMENT_DENSE_REPLAY_SLICES`. After the first
+applied sequence, the worker divides a single ordinary dense replay window
+into up to 16 groups sharing a source capture. At the default 25,000-item
+limit, a record with 128 document keys and 128 embedding keys fits six
+times per group, subject to byte limits. Whole records stay intact and
+explicit catch-up barriers keep their normal behavior. The first applied
+sequence need not coincide with the first nonempty HBC build.
+Check `checkpoint_work.events.sliced_calls` for calls with multiple
+successful applies. The corresponding `sliced_windows`, `sliced_items`,
+`sliced_collect_ns` and `sliced_apply_ns` cover only those calls before
+durable publication. Compare end-to-end convergence, serving, checkpoint
+amplification and exhaustive recall separately.
+
 To test elapsed apply time independently, run `--arm apply` and compare
 with `python vdb_compare.py --policy apply --device "$DEVICE" "$OUT/shipping" "$OUT/apply"`.
 This sets only `ANTFLY_EXPERIMENT_DENSE_APPLY_BUDGET`. Check
