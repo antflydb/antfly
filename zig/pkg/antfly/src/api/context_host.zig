@@ -1270,6 +1270,36 @@ test "ranked primary source requires negotiated evidence for the exact corpus" {
         try std.testing.expectEqualStrings("srv:17", result.absent[0].table_id);
         try std.testing.expect(!result.queries[0].complete);
     }
+
+    var graph = try ctx.parsePublicJson(a,
+        \\{"walk":{"query":{"table":"refs","graph_queries":{"links":{"index":"refs","traverse":{"max_depth":2}}}},"fields":["title"]},"ranked":{"query":{"table":"one","full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"limit":1},"fields":["title"]}}
+    , "");
+    defer graph.deinit();
+    for (graph.sources) |*source| @constCast(source).table_id = if (source.kind == .graph) "srv:17" else "srv:42";
+    for (0..3) |mode| {
+        if (mode == 1) {
+            try tables.put("edges:refs", "dep|cites|second", "{}");
+            try tables.put("edges:refs", "second|cites|last", "{}");
+            try tables.put("srv:17", "last", "{\"title\":\"moon\"}");
+        }
+        if (mode == 2) {
+            for (graph.sources) |*source| {
+                if (source.kind == .graph) @constCast(source).graph.include_generated = true;
+            }
+        }
+        var bindings = try ctx.bindForKeyAlloc(a, &graph, "dep", document);
+        defer bindings.deinit();
+        var result = try resolution.resolveAlloc(a, reader, &bindings, .{});
+        defer result.deinit(a);
+        try std.testing.expectEqual(mode != 2, result.inherited_audience_complete);
+        try std.testing.expectEqual(@as(usize, 0), result.inherited_rows.len);
+        if (mode != 2) {
+            try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "srv:17", "srv:42" }), result.inherited_source_table_ids);
+            if (mode == 1) try std.testing.expect(std.mem.indexOf(u8, result.rendered.json, "moon") != null);
+        } else {
+            try std.testing.expectEqualStrings(local.storage_db_enrichment_context_dependency_store.incomplete_inherited_audience, result.inherited_source_table_ids[0]);
+        }
+    }
 }
 
 test "ranked primary and captured artifact audiences activate together and remain inseparable" {

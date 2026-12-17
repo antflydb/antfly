@@ -38203,11 +38203,23 @@ fn consumerTests() type {
             source.endGroupOperation("docs", 7001);
             try std.testing.expect(source.tryBeginGroupRefreshActivity("docs", 7001) == null);
 
+            // Already committed entries must drain behind a queued table
+            // reservation even while it fences fresh client proposals.
+            try std.testing.expect(!source.tryBeginTableRequest("docs"));
+            try std.testing.expect(source.tryBeginReplicatedApplyOperation("docs", 7001, null));
+            source.endGroupOperation("docs", 7001);
             source.beginReservedStructuralReconcileActivity("docs");
             try std.testing.expect(source.tryBeginGroupRefreshActivity("docs", 7001) == null);
             // The reconcile owner uses the explicitly read-compatible path to advance
             // one bounded shard quantum while its table reservation remains active.
             try std.testing.expect(source.tryBeginReadCompatibleGroupOperation("docs", 7001, @src().fn_name));
+            try std.testing.expect(!source.tryBeginReplicatedApplyOperation("docs", 7001, null));
+            try std.testing.expect(source.tryBeginReplicatedApplyOperation("docs", 7002, null));
+            source.endGroupOperation("docs", 7002);
+            source.endGroupOperation("docs", 7001);
+            // The same shard resumes before the table opens for new proposals.
+            try std.testing.expect(!source.tryBeginTableRequest("docs"));
+            try std.testing.expect(source.tryBeginReplicatedApplyOperation("docs", 7001, null));
             source.endGroupOperation("docs", 7001);
             source.endStructuralReconcileActivity("docs");
 

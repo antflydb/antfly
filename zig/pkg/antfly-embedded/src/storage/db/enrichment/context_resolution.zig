@@ -333,7 +333,10 @@ fn negotiateAudience(a: Allocator, reader: *Reader, bindings: *const ctx.Binding
             .document, .query => {},
             .graph => {
                 generated_edges = generated_edges or source.graph.include_generated;
-                eligible = false;
+                // The edge reader excludes field- and artifact-derived
+                // edges unless explicitly requested. Generated edges lack
+                // the producer evidence needed for inheritance.
+                if (source.graph.include_generated) eligible = false;
             },
             .search => {
                 ranked = true;
@@ -450,6 +453,8 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
             },
             .graph => {
                 const members = try resolveGraph(a, alloc, reader, bound, &tuples, &audience, capture_row_images);
+                // Unreturned nodes can affect reachability even for an empty traversal.
+                if (attest_ranked) try audience.includeCorpus(a, table_identity);
                 for (members) |m| try inputs.append(a, .{
                     .source = source_name,
                     .table_id = table_identity,
@@ -591,6 +596,15 @@ const InputAudience = struct {
     rows_complete: bool = true,
     rows: std.ArrayListUnmanaged(store.BoundSourceRow) = .empty,
     row_key_bytes: usize = 0,
+
+    fn includeCorpus(self: *InputAudience, a: Allocator, identity: []const u8) !void {
+        self.rows_complete = false;
+        if (store.parseServerTableIdentity(identity) == null) {
+            self.complete = false;
+            return;
+        }
+        if (!self.identities.contains(identity)) try self.identities.put(a, try a.dupe(u8, identity), {});
+    }
 
     fn qualifiedRows(self: *InputAudience) []const store.BoundSourceRow {
         if (!self.complete or !self.rows_complete) return &.{};
@@ -801,8 +815,7 @@ fn resolveSearch(a: Allocator, alloc: Allocator, reader: Reader, bound: *const c
     {
         // Include the corpus in the generation fingerprint and durable audience.
         // A top-k page can never prove membership for a filtered reader.
-        try audience.identities.put(a, try a.dupe(u8, identity), {});
-        audience.rows_complete = false;
+        try audience.includeCorpus(a, identity);
     } else {
         audience.complete = false;
     }

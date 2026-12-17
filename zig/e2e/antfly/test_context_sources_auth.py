@@ -28,6 +28,7 @@ import copy
 import json
 import os
 import secrets
+import threading
 from pathlib import Path
 from urllib.parse import quote
 
@@ -1183,6 +1184,7 @@ def test_artifact_row_filter_checks_bound_source_image(
         ("encrypted-raft", "live"),
         ("encrypted-raft", "generated_hit"),
         ("encrypted-raft", "generated_document"),
+        ("encrypted-raft", "graph"),
     ],
     indirect=["derived_artifact_auth_api"],
 )
@@ -1210,7 +1212,8 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
     )
     mixed = predicate in ("document", "live")
     generated = predicate in ("generated_hit", "generated_document")
-    multiple = generated or mixed or predicate in ("multiple", "partial")
+    graph = predicate == "graph"
+    multiple = generated or mixed or graph or predicate in ("multiple", "partial")
     if multiple:
         api.create_table(
             "ranked_articles",
@@ -1219,18 +1222,26 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
                 "indexes": {"titles": {"type": "full_text", "field": "title"}},
             },
         )
+        articles = {
+            "article": {
+                "org": "one",
+                "org-id": "one",
+                "title": "moon reference article",
+            }
+        }
+        if graph:
+            api.post(
+                "/tables/ranked_articles/indexes/links",
+                {"type": "graph", "edge_types": [{"name": "cites"}]},
+            )
+            for start, target in (("start", "middle"), ("middle", "article")):
+                articles[start] = {
+                    "org": "two",
+                    "_edges": {"links": {"cites": [{"target": target}]}},
+                }
         api.batch_write(
             "ranked_articles",
-            {
-                "inserts": {
-                    "article": {
-                        "org": "one",
-                        "org-id": "one",
-                        "title": "moon reference article",
-                    }
-                },
-                "sync_level": "full_index",
-            },
+            {"inserts": articles, "sync_level": "full_index"},
         )
     if generated:
         api.put(
@@ -1305,6 +1316,23 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
                 "document": {"table": "ranked_inputs", "key_from": "/details"},
                 "fields": ["_artifacts.note"],
             }
+    elif graph:
+        sources["articles"] = {
+            "query": {
+                "table": "ranked_articles",
+                "graph_queries": {
+                    "walk": {
+                        "index": "links",
+                        "traverse": {
+                            "start": {"keys": [{"$source": "/start"}]},
+                            "edge_types": ["cites"],
+                            "max_depth": 2,
+                        },
+                    }
+                },
+            },
+            "fields": ["title"],
+        }
     elif multiple:
         second = {
             "table": "ranked_articles",
@@ -1343,6 +1371,7 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
                     "article": "article",
                     "org": "one",
                     "details": "visible",
+                    "start": "start",
                 }
             },
             "sync_level": "enrichments",
@@ -1507,7 +1536,9 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         timeout=30,
     ), api._server.debug_logs()
 
-    filtered_table = "ranked_articles" if mixed or generated else "ranked_inputs"
+    filtered_table = (
+        "ranked_articles" if mixed or generated or graph else "ranked_inputs"
+    )
     warmed_reader_filter = f"/auth/v1/users/{unfiltered}/row-filters/{filtered_table}"
     for restart in (False, True):
         if restart:
@@ -1524,10 +1555,12 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             assert not publication.get("inherited_rows")
             queries = publication["queries"]
             assert len(queries) == (
-                2 if predicate in ("multiple", "partial", "live") else 1
+                2 if predicate in ("multiple", "partial", "live", "graph") else 1
             )
-            assert sum(q["complete"] for q in queries) == int(predicate == "live")
-            if mixed:
+            assert sum(q["complete"] for q in queries) == int(
+                predicate in ("live", "graph")
+            )
+            if mixed or graph:
                 assert any(entry["key"] == "article" for entry in publication["inputs"])
             if unproven:
                 assert not publication.get("inherited_source_table_ids")
@@ -1572,7 +1605,19 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             )
             _as(api, unfiltered, unfiltered)
         assert_ranked_denied()
-        if mixed or generated:
+        if mixed or generated or graph:
+            if graph:
+                # The final hit is readable but the path through "middle" is hidden.
+                assert (
+                    api.get("/tables/ranked_articles/documents/article")["title"]
+                    == "moon reference article"
+                )
+                assert (
+                    api.request_raw(
+                        "GET", "/tables/ranked_articles/documents/middle"
+                    ).status_code
+                    == 404
+                )
             assert_digest_hidden()
             assert api.request_raw("GET", origin_report).status_code == 404
         _as(api, reader, reader)
@@ -2130,6 +2175,83 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
     api.put(policy, {"term": {"tier": "silver"}})
     api._server.restart()
     check("person:2", "Alpha Silver", "Alpha Gold")
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("derived_artifact_auth_api", ["encrypted-raft"], indirect=True)
+def test_encrypted_write_during_producer_backfill(
+    derived_artifact_auth_api: AuthApi,
+    echo_generator,  # noqa: F811
+    monkeypatch,
+):
+    api = derived_artifact_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.create_table("orgs", {"num_shards": 1})
+    api.create_table("people", {"num_shards": NUM_SHARDS})
+    _create_user(api, "reader", [("people", "read")])
+    marker = "Protected backfill context"
+    api.batch_write(
+        "orgs", {"inserts": {"org": {"title": marker}}, "sync_level": "full_index"}
+    )
+    old = {"body": "initial person", "ref": "org"}
+    new = {"body": "incoming person", "ref": "org"}
+    api.batch_write(
+        "people", {"inserts": {"person_old": old}, "sync_level": "full_index"}
+    )
+
+    table_id = api.get("/tables/people")["table_id"]
+    assert _artifact_owner_url(api, table_id, "person_old") == _artifact_owner_url(
+        api, table_id, "person_new"
+    )
+    started = threading.Event()
+    release = threading.Event()
+    reply = echo_generator.reply
+
+    def pause_backfill(body):
+        response = reply(body)
+        if old["body"].encode() in response:
+            started.set()
+            assert release.wait(45), "foreground write stalled during backfill"
+        return response
+
+    monkeypatch.setattr(echo_generator, "reply", pause_backfill)
+    try:
+        api.put(
+            "/tables/people/artifacts/brief/enrichment",
+            _enrichment(
+                echo_generator,
+                {
+                    "org": {
+                        "document": {"table": "orgs", "key_from": "/ref"},
+                        "fields": ["title"],
+                    }
+                },
+            ),
+        )
+        assert started.wait(30), echo_generator.errors
+        api.batch_write("people", {"inserts": {"person_new": new}})
+        assert api.lookup_key("people", "person_new")["body"] == new["body"]
+    finally:
+        release.set()
+
+    def check():
+        _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        for key, row in (("person_old", old), ("person_new", new)):
+            assert _wait_until(
+                _statement_containing(api, "people", key, "brief", row["body"], marker),
+                timeout=60,
+            ), echo_generator.errors
+        assert not echo_generator.errors
+        _as(api, "reader", "reader")
+        for key, row in (("person_old", old), ("person_new", new)):
+            result = api.get(f"/tables/people/documents/{key}?fields=body,_artifacts")
+            assert result["body"] == row["body"]
+            assert "brief" not in result.get("_artifacts", {})
+            assert marker not in str(result)
+
+    check()
+    api._server.restart()
+    check()
 
 
 def test_context_sources_honor_auth_and_row_policies(

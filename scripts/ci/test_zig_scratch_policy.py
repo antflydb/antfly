@@ -784,6 +784,63 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn("tryauthorizeSnapshotRead(a,caller,name,current)", flow)
         self.assertIn("trymanager.confirmReadRevision(self.revision,", flow)
 
+    def test_ranked_and_graph_inputs_share_publication_audience(self):
+        source = (
+            ROOT / "antfly-embedded/src/storage/db/enrichment/context_resolution.zig"
+        ).read_text()
+
+        ts = tokens(source)
+        pairs = delimiter_pairs(ts)
+        values = [t.value for t in ts]
+
+        def function(name):
+            start = next(
+                i
+                for i, value in enumerate(values)
+                if value == "fn" and values[i + 1] == name
+            )
+            body = values.index("{", pairs[start + 2] + 1)
+            return "".join(values[body + 1 : pairs[body]])
+
+        policy = function("negotiateAudience")
+        self.assertIn("if(source.graph.include_generated)eligible=false;", policy)
+        self.assertIn("if(bound.unsatisfiable)eligible=false;", policy)
+        self.assertIn("rankedandeligibleandreader.artifact_inputs_fn!=null", policy)
+        self.assertIn("attest=activeandcandidate;", policy)
+
+        flow = function("resolveAlloc")
+        self.assertEqual(flow.count("negotiateAudience("), 1)
+        decision = flow.index(
+            "constattest_ranked=trynegotiateAudience(a,&reader,bindings);"
+        )
+        graph = flow.index("tryresolveGraph(", decision)
+        # Empty traversals still depend on intermediate nodes and edges.
+        members = flow.index("for(members)", graph)
+        self.assertIn(
+            "if(attest_ranked)tryaudience.includeCorpus(a,table_identity);",
+            flow[graph:members],
+        )
+        search = flow.index("tryresolveSearch(", decision)
+        self.assertIn("&audience,capture_row_images,attest_ranked)", flow[search:])
+        self.assertIn("store.incomplete_inherited_audience", flow[search:])
+
+        ranked = function("resolveSearch")
+        self.assertIn(
+            "if(attestandpage.ranked_primary_table_id!=nulland"
+            "page.ranked_primary_table_id.?!=0and"
+            "store.parseServerTableIdentity(identity)==page.ranked_primary_table_id)"
+            "{tryaudience.includeCorpus(a,identity);}else{audience.complete=false;}",
+            ranked[: ranked.index("for(page.rows")],
+        )
+        corpus = function("includeCorpus")
+        self.assertIn("self.rows_complete=false;", corpus)
+        self.assertIn(
+            "if(store.parseServerTableIdentity(identity)==null)"
+            "{self.complete=false;return;}",
+            corpus,
+        )
+        self.assertIn("tryself.identities.put(", corpus)
+
     def test_statement_producers_share_read_policy_and_confirm_before_delivery(self):
         api = ROOT / "antfly/src/api"
         server = (api / "http_server.zig").read_text()

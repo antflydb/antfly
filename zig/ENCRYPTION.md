@@ -4367,7 +4367,8 @@ representation, temporary file or transferred snapshot. Encrypted host
 volumes remain required.
 
 A producer can inherit table permissions from multiple ranked searches
-and combine them with direct documents or live filter queries.
+and combine them with direct documents, live filter queries or traversals
+over directly written edges.
 Each search must name a physical full-text index on a simple primary
 field. The host pins its incarnation for the read. For supported term
 filters and Boolean combinations on primary fields, it also pins the
@@ -4388,20 +4389,30 @@ with the ranked corpus. A change to either audience changes the
 publication fingerprint even if the rendered bytes are identical.
 An incomplete capture or missing corpus proof leaves an explicit
 incomplete marker on the captured dependencies. A generated index used
-to rank hits, a graph traversal or additional query stages still need
-independent evidence.
+to rank hits, traversals that opt into generated edges and additional
+query stages still need independent evidence.
+
+When a ranked source and a traversal share a publication, the resolver
+includes the traversal table in the inherited audience even for an empty
+result. Intermediate nodes can change which documents are reachable.
+Access to the endpoint alone cannot establish access to the path.
+The direct-edge reader excludes both field-derived and artifact-derived
+edges. Focused tests cover an empty result, a two-hop path and refusal
+to attest a traversal that opts into generated edges.
 
 A top-k result never proves the entire corpus satisfies a reader's row
 filter. The query records incomplete membership even when every returned
 hit is visible. A descendant requires unfiltered access to every corpus.
 Earlier manifests without that evidence cannot be upgraded by a read.
 
-The stripped Debug CLI passed one directory and ten encrypted Raft
+The stripped Debug CLI passed one directory and eleven encrypted Raft
 ranked snapshot cases. The encrypted runs covered an unfiltered match,
 term and Boolean filters, an unsupported predicate, two proven sources,
 one proven plus one unproven source, and ranked search paired with a
-direct document or a live filter. Two further cases projected a generated
-note from a ranked hit or a separate document. In all four mixed
+direct document, a live filter or a two-hop traversal. The traversal
+case confirmed that the reader could read the destination and could
+not see the intermediate node. Two further cases projected a generated
+note from a ranked hit or a separate document. In all five mixed
 cases the reader queried the generated index before a filter restricted
 the second table. The tests required denial through restart and restored
 access after the restriction was removed. A reader missing the second
@@ -4414,8 +4425,15 @@ producer registration. A fresh run timed out before write admission.
 The test now checks the new producer's output on an existing row before
 writing another row. This verifies the declarer's filter during backfill.
 Both storage modes passed that check on stripped Debug CLI
-`54c904b21875`. Writes racing structural reconciliation still need
-separate qualification.
+`54c904b21875`.
+
+A separate encrypted Raft test paused the generator during backfill and
+verified that a foreground write to the same group became readable before
+the generator resumed. Both publications included the protected source for
+the administrator and hid it from a reader with only the destination grant,
+including after restart. The test also checked key dependencies and scanned
+the stopped store for the source marker. It exercises a running producer.
+It does not reproduce every admission or apply timing during registration.
 
 Ranked search checks generated fields requested for highlights, grouped
 matches and source and unit ancestors independently of the top-level
