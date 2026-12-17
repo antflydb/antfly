@@ -1534,8 +1534,10 @@ pub const ApiHttpClient = struct {
             .cancellation = &cancellation,
         }) catch |err| {
             const delivery = delivery_tracker.load();
-            if (delivery != .not_sent and !(delivery == .unknown and err == error.ConnectionRefused))
+            if (delivery != .not_sent and !(delivery == .unknown and err == error.ConnectionRefused)) {
+                std.log.warn("backup shard outcome unknown group_id={d} delivery={s} err={s}", .{ group_id, @tagName(delivery), @errorName(err) });
                 return error.BackupOutcomeAmbiguous;
+            }
             return err;
         };
         defer resp.deinit(self.alloc);
@@ -1543,13 +1545,19 @@ pub const ApiHttpClient = struct {
             200 => .{ .body = try self.alloc.dupe(u8, resp.body) },
             404 => error.NotFound,
             409 => error.CatalogChanged,
-            408, 504 => if (resp.header(backup_contract.backup_outcome_header)) |outcome|
-                if (std.mem.eql(u8, outcome, backup_contract.backup_outcome_stopped_v1))
-                    error.Timeout
-                else
-                    error.BackupOutcomeAmbiguous
-            else
-                error.BackupOutcomeAmbiguous,
+            // The shard reports ambiguous publication as 500. A gateway
+            // failure can also hide a completed write. Neither response
+            // permits the coordinator to roll back another live publisher.
+            408, 500, 502, 504 => blk: {
+                if (resp.status == 408 or resp.status == 504) {
+                    if (resp.header(backup_contract.backup_outcome_header)) |outcome| {
+                        if (std.mem.eql(u8, outcome, backup_contract.backup_outcome_stopped_v1))
+                            break :blk error.Timeout;
+                    }
+                }
+                std.log.warn("backup shard outcome unknown group_id={d} status={d}", .{ group_id, resp.status });
+                break :blk error.BackupOutcomeAmbiguous;
+            },
             else => error.UnexpectedHttpStatus,
         };
     }
@@ -8029,6 +8037,35 @@ fn consumerTests() type {
                     .writer_not_after_unix_ns = 123,
                 },
             ));
+
+            const Unconfirmed = struct {
+                status: u16,
+
+                fn execute(ptr: *anyopaque, _: std.mem.Allocator, _: http_common.HttpRequest) anyerror!http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    return .{ .status = self.status };
+                }
+            };
+            for ([_]u16{ 408, 500, 502, 504 }) |status| {
+                var unconfirmed: Unconfirmed = .{ .status = status };
+                var shard_client = ApiHttpClient.init(std.testing.allocator, .{ .ptr = &unconfirmed, .vtable = &.{ .execute = Unconfirmed.execute } });
+                try std.testing.expectError(error.BackupOutcomeAmbiguous, shard_client.fetchBackupShardFenced(
+                    "http://127.0.0.1:7777",
+                    7001,
+                    "docs",
+                    "{}",
+                    .{
+                        .metadata_group_id = 3,
+                        .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
+                        .table_id = 7,
+                        .definition_digest = @splat(0x11),
+                        .topology_range_count = 1,
+                        .topology_digest = @splat(0x22),
+                        .writer_not_after_unix_ns = 123,
+                    },
+                    .{ .deadline_ns = platform_time.monotonicNs() + std.time.ns_per_s },
+                ));
+            }
 
             const ControlledExecutor = struct {
                 fn iface() http_common.RequestExecutor {

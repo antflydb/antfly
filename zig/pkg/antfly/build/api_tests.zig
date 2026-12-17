@@ -728,6 +728,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const api_storage_authority_test_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/api_storage_authority_test_root.zig"),
         .target = target,
+        .strip = antfly_test_mod.strip,
         .optimize = optimize,
     });
     test_imports.configure(b, api_storage_authority_test_mod, true);
@@ -743,6 +744,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "public table backup handler exposes non-retryable fenced outcomes",
             "backup fence headers require a complete canonical fence",
             "fenced backup forwarding treats post-send transport failure as ambiguous",
+            "hosted backup fanout makes ambiguous publication dominate ordered failures",
             "cluster backup APIs require named connections",
             "cluster backup vtable preserves request context and canceled ingress stops before parsing",
             "cluster backup format defaults portable and preserves explicit native",
