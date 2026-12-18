@@ -48,7 +48,7 @@ from vdb_scale import arm_args
 from vdb_scale_inputs import digest
 
 
-def capture(trial, archive, revision, binary, driver):
+def capture(trial, archive, revision, binary, driver, *, startup_failure=False):
     check(re.fullmatch("[0-9a-f]{40}", revision), "expected full git revision")
     r = load(trial / "summary.json")
     identity = {
@@ -61,10 +61,29 @@ def capture(trial, archive, revision, binary, driver):
         and identity["driver"] == r["driver_sha256"],
         "wrong artifact",
     )
-    key(r)
     check(r["flags"] == arm_args(r["arm"]), "unexpected flags")
     files = {name: trial / name for name in RECEIPTS if (trial / name).exists()}
     check("server.log" in files, "missing final log")
+    if startup_failure:
+        # A downlevel reader can reject a newer snapshot before the driver
+        # has a live server on which to install and verify the IOPS cap.
+        check(
+            r.get("complete") is False
+            and r.get("acknowledged") == 0
+            and "read_cap" not in r
+            and not (trial / "progress.jsonl").exists()
+            and re.fullmatch("[0-9a-f]{64}", r.get("seed_sha256") or ""),
+            "expected a seeded failure before timing",
+        )
+        with files["server.log"].open("rb") as log:
+            check(
+                any(b"standalone startup failed step=" in line for line in log),
+                "missing startup failure evidence",
+            )
+        identity.update(diagnostic="startup_failure", seed=r["seed_sha256"])
+    else:
+        check("read_cap" in r, "missing timing preflight")
+        key(r)
     seal(archive, files, identity)
 
 
@@ -79,6 +98,7 @@ def receipt(path, revision):
         "wrong artifact",
     )
     check(r["flags"] == arm_args(r["arm"]), "unexpected flags")
+    check("diagnostic" not in meta and "read_cap" in r, "expected a timed trial")
     if set(r["read_cap"]) != {"initial"}:
         verified_cap(r, restart="reopened" in r["read_cap"])
     return r
@@ -531,6 +551,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     freeze = commands.add_parser("capture")
+    freeze.add_argument(
+        "--startup-failure",
+        action="store_true",
+        help="Seal a seeded startup diagnostic excluded from timing comparisons",
+    )
     for name in ("trial", "archive", "revision", "binary", "driver"):
         freeze.add_argument(name, type=str if name == "revision" else Path)
     pair = commands.add_parser("compare")
@@ -572,7 +597,14 @@ if __name__ == "__main__":
         print(json.dumps(report, allow_nan=False))
         raise SystemExit({"pass": 0, "fail": 1, "inconclusive": 2}[report["decision"]])
     if args.action == "capture":
-        capture(args.trial, args.archive, args.revision, args.binary, args.driver)
+        capture(
+            args.trial,
+            args.archive,
+            args.revision,
+            args.binary,
+            args.driver,
+            startup_failure=args.startup_failure,
+        )
         raise SystemExit(0)
     print(
         json.dumps(
