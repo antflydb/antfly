@@ -32945,25 +32945,23 @@ pub const DB = struct {
             defer read.abort();
             _ = try @import("../source_authority.zig").require(&read, .raft, @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace));
         }
-        switch (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), identity)) {
-            .already_applied => {
-                if (producer != .unlabelled) {
-                    var manager = try self.core.initTxnManager();
-                    defer manager.deinit();
-                    const ordinary = manager.isOrdinaryProducer(txn_id) catch |err| return if (err == error.TxnNotFound) error.SourceOutcomeUnresolved else err;
-                    if (ordinary != (producer == .ordinary) or try manager.isLegacyProducer(txn_id) != (producer == .legacy_cdc)) return error.SourceTransactionIdentityConflict;
-                }
-                return txn_id;
-            },
-            .apply => {},
-        }
+        // BEGIN advances ordered position without changing the visible row
+        // image. Install the roster and the matching timeline head together.
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const markers = try metadata.prepareAt(self.core.store, identity, .metadata, self.statementBinding()) orelse {
+            if (producer != .unlabelled) {
+                var manager = try self.core.initTxnManager();
+                defer manager.deinit();
+                const ordinary = manager.isOrdinaryProducer(txn_id) catch |err| return if (err == error.TxnNotFound) error.SourceOutcomeUnresolved else err;
+                if (ordinary != (producer == .ordinary) or try manager.isLegacyProducer(txn_id) != (producer == .legacy_cdc)) return error.SourceTransactionIdentityConflict;
+            }
+            return txn_id;
+        };
         if (self.local_execution.restore_staging_required.load(.acquire) or scope != null) {
             var read = try self.core.store.beginReadTxn();
             defer read.abort();
             try @import("restore_staging.zig").requireMutableScope(self.alloc, &read, scope);
         }
-        var value_buf: [ordered_apply_receipt_value_len]u8 = undefined;
-        const marker = orderedApplyReceiptWrite(identity, &value_buf);
         return try self.core.beginTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(
             txn_id,
             timestamp_ns,
@@ -32971,7 +32969,7 @@ pub const DB = struct {
             participants,
             coordinator,
             retain_terminal,
-            .{ .ordinary_producer = producer == .ordinary, .legacy_producer = producer == .legacy_cdc, .writes = &.{marker} },
+            .{ .ordinary_producer = producer == .ordinary, .legacy_producer = producer == .legacy_cdc, .writes = markers },
         );
     }
 
@@ -54215,7 +54213,10 @@ pub const DB = struct {
     /// Only ranked statement execution validates the pinned visibility
     /// interval before doing any work. Keep ordinary scans conservative.
     pub fn tryRankedStatementReadFence(self: *DB) !?StatementReadFence {
-        if (comptime storage_engine.enabled) return self.tryStatementReadFence();
+        if (comptime storage_engine.enabled) {
+            const handle = try storage_engine.call("tryRankedStatementReadFence", .{self});
+            return if (handle) |issued| try StatementReadFence.fromHandle(issued, self) else null;
+        }
         return self.tryPrimaryReadFence(.ranked);
     }
 

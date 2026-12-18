@@ -9330,6 +9330,9 @@ pub const StorageRelationalRead = struct {
             try validate(ptr);
             return .{ .ptr = pinned, .vtable = &.{ .open = Pinned.open, .graph_page = Pinned.graphPage, .release = Pinned.release } };
         }
+        pub fn rejectScan(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: db_mod.types.ScanOptions) !View {
+            return error.UnsupportedQueryRequest;
+        }
         pub fn captureRanked(ptr: *anyopaque, alloc: std.mem.Allocator, input: antfly.capi_dependencies.statement_read_fence.RankedInput) !antfly.capi_dependencies.statement_read_fence.RankedRead {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try validate(ptr);
@@ -9352,12 +9355,13 @@ pub const StorageRelationalRead = struct {
         const handle = asHandle(ptr) orelse return error.InvalidArgument;
         _ = storageOwnerTableName(handle, .fromSlice(table)) orelse return error.InvalidArgument;
         if (opts.cancellation) |token| try token.check();
-        var fence = (try handle.db.tryStatementReadFence()) orelse return null;
+        var fence = (try if (opts.ranked_fence_only) handle.db.tryRankedStatementReadFence() else handle.db.tryStatementReadFence()) orelse return null;
         errdefer fence.release();
         const capture = try alloc.create(Capture);
         errdefer alloc.destroy(capture);
         capture.* = .{ .alloc = alloc, .db = &handle.db, .fence = fence, .cancellation = opts.cancellation, .deadline_ns = opts.execution_deadline_ns };
         try Capture.validate(capture);
+        if (opts.ranked_fence_only) return .{ .ptr = capture, .vtable = &.{ .validate = Capture.validate, .native_sequence = Capture.nativeSequence, .open = Capture.rejectScan, .capture_ranked = Capture.captureRanked, .release = Capture.release } };
         return .{ .ptr = capture, .vtable = &.{ .validate = Capture.validate, .native_sequence = Capture.nativeSequence, .open = Capture.open, .capture_snapshot = Capture.captureSnapshot, .capture_snapshot_with_graphs = Capture.captureSnapshotWithGraphs, .capture_graph = Capture.captureGraph, .capture_ranked = Capture.captureRanked, .release = Capture.release } };
     }
 

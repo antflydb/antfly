@@ -97,7 +97,7 @@ pub const Command = union(enum) {
     /// Only after a drained, fenced baseline with no unresolved legacy work.
     baseline: Time,
     commit: Assignment,
-    prepare: struct { id: Id, vote: Assignment },
+    prepare: struct { id: Id, vote: Assignment, ordinal: ?u32 = null },
     resolve: struct { id: Id, commit: ?Time },
     /// The participant has a durable BEGIN but never voted. An abort
     /// records the decision without releasing another transaction's debt.
@@ -476,9 +476,20 @@ pub fn verifyHead(txn: anytype, owner: Owner, marker: @import("db/types.zig").Or
 }
 
 pub fn reservation(txn: anytype, id: Id) !Time {
-    const t = try decodeTime((try raw(txn, &(intent_prefix ++ id))) orelse return error.MissingTimelineVote);
+    return (try readReservation(txn, id)).at;
+}
+
+// Legacy reservations remain resolvable but cannot be reissued as
+// authenticated participant replies without the local BEGIN ordinal.
+pub fn readReservation(txn: anytype, id: Id) !struct { at: Time, ordinal: ?u32 } {
+    const bytes = (try raw(txn, &intentKey(id))) orelse return error.MissingTimelineVote;
+    if (bytes.len != 16 and bytes.len != 20) return error.InvalidTimelineRecord;
+    const ordinal = if (bytes.len == 20) std.mem.readInt(u32, bytes[16..20], .big) else null;
+    const t = try decodeTime(bytes[0..16]);
     if (@backingInt(t) == 0) return error.InvalidTimelineRecord;
-    return t;
+    const member = (try raw(txn, &orderedKey(t, id))) orelse return error.MissingTimelineVote;
+    if (!std.mem.eql(u8, member, &id)) return error.InvalidTimelineRecord;
+    return .{ .at = t, .ordinal = ordinal };
 }
 
 fn orderedKey(t: Time, id: Id) [debt_prefix.len + 32]u8 {
@@ -540,15 +551,17 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
             const ordered = orderedKey(s.last, p.id);
             if (s.debts == 0) s.oldest = s.last;
             s.debts = try std.math.add(u64, s.debts, 1);
-            try txn.put(&key, ordered[debt_prefix.len..][0..16]);
+            var reservation_bytes: [20]u8 = undefined;
+            @memcpy(reservation_bytes[0..16], ordered[debt_prefix.len..][0..16]);
+            if (p.ordinal) |ordinal| std.mem.writeInt(u32, reservation_bytes[16..20], ordinal, .big);
+            try txn.put(&key, reservation_bytes[0..if (p.ordinal == null) @as(usize, 16) else 20]);
             try txn.put(&ordered, &p.id);
         },
         .resolve => |r| {
             if (try outcome(txn, r.id) != null) return error.InvalidTimelineDecision;
             const t = try reservation(txn, r.id);
             const key = orderedKey(t, r.id);
-            if (s.debts == 0 or !std.mem.eql(u8, (try raw(txn, &key)) orelse return error.MissingTimelineVote, &r.id))
-                return error.InvalidTimelineRecord;
+            if (s.debts == 0) return error.InvalidTimelineRecord;
             if (r.commit) |commit| {
                 // A reserved commit may precede a later close. Its vote
                 // has prevented that close from exposing a partial batch.

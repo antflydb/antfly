@@ -379,6 +379,26 @@ prepared intents out of split row projections. Only resolution may
 publish committed post-images. External decision owners, provisional
 graph writes and publication commands need their own effect validation.
 
+The BEGIN receipt advances the physical cursor and preserves the row
+interval in the same batch as the roster. A recoverable reservation stores
+the vote time and local roster ordinal. Check both the ordered debt key
+and the participant identity when recovering it. Old time-only entries
+can resolve, but cannot issue a new reply. A coordinator-role bit alone
+cannot distinguish two followers.
+
+At admission, the baseline drain and atomic prohibition on unstamped
+prepares allow a ranked owner to verify the oldest debt once per root.
+An activated owner must still prove its interval from the actual pin.
+The external read barrier remains authoritative. Avoid walking all votes
+under the apply fence or imposing the external transaction count limit
+on ordinary ranked reads.
+
+The remote `ranked_fence` operation requires a timeline-bound route.
+It retains ordinary ownership, cancellation, lease and sequence validation.
+The compiled provider and remote registry reject converting that fence
+into a relational scan, snapshot or graph traversal. Legacy routes keep
+the existing capture operation. No public query flag selects this path.
+
 ### Durable phase two and idle progress
 
 For a stamped decision, the native transaction manager owns the only

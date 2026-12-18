@@ -1906,6 +1906,8 @@ pub const RelationalRowQuery = struct {
 pub const sql_view_index_requirements = @import("../../common/sql_view_index_requirement.zig");
 
 pub const ScanOptions = struct {
+    /// Internal acquisition hint. This fence cannot open scans or snapshots.
+    ranked_fence_only: bool = false,
     /// Trusted owner input for a definition-bound SQL document view.
     required_sql_indexes: []const @import("../../common/sql_view_index_requirement.zig").Requirement = &.{},
     /// Trusted local authority capsule; transport serializers never emit it.

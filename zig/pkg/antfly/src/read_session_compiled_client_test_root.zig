@@ -246,6 +246,9 @@ test "opaque read session capture fence allocation failure releases both admissi
         pub fn captureRelationalStatementSnapshotAtFence(_: *@This(), _: *const Fence) !DB.RelationalStatementSnapshot {
             return error.TestUnexpectedResult;
         }
+        pub fn tryRankedStatementReadFence(self: *@This()) !?Fence {
+            return self.tryStatementReadFence();
+        }
         pub fn tryEmbeddedBackupReadFence(self: *@This()) !?Fence {
             self.backup_requested = true;
             return self.tryStatementReadFence();
@@ -259,6 +262,13 @@ test "opaque read session capture fence allocation failure releases both admissi
     var replay = db.replay.tryAcquireCapture() orelse return error.TestUnexpectedResult;
     replay.release();
     db.alloc = std.testing.allocator;
+    {
+        const restricted = (try provider.tryRankedFence(&db)) orelse return error.TestUnexpectedResult;
+        defer provider.closeFence(restricted) catch unreachable;
+        _ = try provider.resolveRankedFence(restricted, &db);
+        try std.testing.expectError(error.UnsupportedQueryRequest, provider.resolveFence(restricted, &db));
+        try std.testing.expect(!db.backup_requested);
+    }
     const handle = (try provider.tryFence(&db, true)) orelse return error.TestUnexpectedResult;
     try std.testing.expect(db.backup_requested);
     try std.testing.expect(db.primary.tryAcquireCapture() == null);
