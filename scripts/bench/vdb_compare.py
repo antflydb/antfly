@@ -2029,6 +2029,47 @@ def failed_write_overlap(root, last, terminal, interval):
     return {"clock_uncertainty_ns": high - low, "workers": workers}
 
 
+def slowest_acknowledged_write(root, intervals, arrivals):
+    """Join the worst confirmed batch with scheduled reads and observed workers."""
+    if not intervals:
+        return None
+    begin, end = max(intervals, key=lambda pair: pair[1] - pair[0])
+    left = right = None
+    probe_s = 0.0
+    incomplete = False
+    with (root / "progress.jsonl").open() as stream:
+        for record in map(json.loads, stream):
+            if record.get("table") != "replacement":
+                continue
+            bounds = record.get("observation_s", {})
+            anchor = bounds.get("system")
+            if anchor and record.get("system", {}).get("monotonic_ns"):
+                if anchor[1] <= begin:
+                    left = record
+                if anchor[0] >= end and right is None:
+                    right = record
+            if record.get("witness_scheduled") and "witness_s" not in record:
+                incomplete = True
+            probe = record.get("witness_s", bounds).get("vector_probe")
+            if probe:
+                probe_s += max(0, min(end, probe[1]) - max(begin, probe[0]))
+    during = [item for item in arrivals if begin <= item["i"] * 0.5 < end]
+    return {
+        "begin_s": begin,
+        "end_s": end,
+        "duration_ms": (end - begin) * 1000,
+        "scheduled": len(during),
+        "skips": sum("skip" in item for item in during),
+        "errors": sum("error" in item for item in during),
+        "vector_probe_overlap_s": None if incomplete else probe_s,
+        "checkpoint_overlap": (
+            failed_write_overlap(root, left, right, {"begin_s": begin, "end_s": end})
+            if left and right
+            else {"unavailable": "write outside clock anchors"}
+        ),
+    }
+
+
 def partial_ingestion(root, device):
     """A stopped prefix cannot demonstrate convergence, recovery or throughput."""
     r = json.loads((root / "summary.json").read_text())
@@ -2101,6 +2142,9 @@ def partial_ingestion(root, device):
         "planned_inserts": inserted(r),
         "scheduled_seconds": end,
         "acknowledged_writes_ms": summary(writes),
+        "slowest_acknowledged_write": slowest_acknowledged_write(
+            root, write_intervals, samples
+        ),
         "unconfirmed_batch": interval,
         "scheduled_reads_by_unconfirmed_batch": exposure,
         "unconfirmed_write_checkpoint_overlap": failed_write_overlap(
@@ -2573,6 +2617,9 @@ def read(root, device):
         "missing or inconsistent guest I/O",
     )
     metrics = {
+        "slowest_acknowledged_write": slowest_acknowledged_write(
+            root, write_intervals, samples
+        ),
         "source_progress": source_progress(
             root / "progress.jsonl",
             r["preload"],

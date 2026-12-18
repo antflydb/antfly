@@ -113,6 +113,56 @@ class DiagnosticTests(unittest.TestCase):
         )
         self.save()
 
+    def test_slowest_confirmed_batch_uses_bracketed_guest_time_and_half_open_slots(
+        self,
+    ):
+        from vdb_compare import slowest_acknowledged_write
+
+        records = [
+            {
+                "table": "replacement",
+                "observation_s": {"system": [t, t + 0.125]},
+                "system": {"monotonic_ns": (t + 1) * 10**9},
+            }
+            for t in (1, 4)
+        ]
+        records[0].update(
+            witness_scheduled=True, witness_s={"vector_probe": [1.9, 3.2]}
+        )
+        tag = "generation=2 sequence=10 kind=full attempt=2400000000_1"
+        (self.root / "server.log").write_text(
+            f"dense posting checkpoint build started {tag} trigger=obsolete wal_prefix_bytes=111\n"
+            f"dense checkpoint worker {tag} queue_ns=100000000 admission_ns=0 build_wall_ns=3000000000 success=true\n"
+        )
+
+        def run():
+            (self.root / "progress.jsonl").write_text(
+                "\n".join(map(json.dumps, records))
+            )
+            return slowest_acknowledged_write(
+                self.root,
+                [(0, 0.5), (2, 4)],
+                [
+                    {"i": 4, "skip": True},
+                    {"i": 7, "error": "test"},
+                    {"i": 8, "skip": True},
+                ],
+            )
+
+        result = run()
+        self.assertEqual(
+            (result["scheduled"], result["skips"], result["errors"]), (2, 1, 1)
+        )
+        self.assertAlmostEqual(result["vector_probe_overlap_s"], 1.2)
+        self.assertEqual(
+            result["checkpoint_overlap"]["workers"][0]["overlap_lower_s"], 1.875
+        )
+        records.pop()
+        del records[0]["witness_s"]
+        result = run()
+        self.assertIsNone(result["vector_probe_overlap_s"])
+        self.assertIn("unavailable", result["checkpoint_overlap"])
+
     def test_unconfirmed_worker_overlap_requires_bracketed_attempts(self):
         from vdb_compare import failed_write_overlap
 
