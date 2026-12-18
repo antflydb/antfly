@@ -2808,6 +2808,24 @@ A limit bounds issued reads and does not guarantee device throughput.
 
 ### Iterate from one million indexed vectors
 
+Before comparing revisions, run the catalog compatibility smoke test with
+the oldest intended writer first. Use local Linux executables for the Docker
+host architecture and the same local Python image as the benchmark.
+
+```sh
+python scripts/bench/vdb_seed_probe.py "$RELEASE_BIN" "$MAIN_BIN" "$PR_BIN"
+```
+
+The probe creates a single synthetic document with a 1,536-dimensional
+external embedding and a four-bit index. It cleanly stops the writer,
+then checks dense and lexical retrieval on independent copies for each
+binary, including the writer. The disposable database stays in memory.
+A successful smoke test still requires the full ordered serving check.
+A newer writer can persist catalog fields an older reader rejects. If
+startup fails before the IOPS check, archive the diagnostic separately
+with `vdb_revisions.py capture --startup-failure`. Never compare timings
+across different seed hashes. Keep prior sealed controls for their own seed.
+
 Build one cleanly stopped four-bit seed. Keep its stopped container,
 anonymous data volume, ID bitmap and seed manifest together. Use a fresh
 output directory for every invocation and the same Docker context throughout.
