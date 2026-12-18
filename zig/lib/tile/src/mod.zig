@@ -44,6 +44,7 @@ pub const decode_attention = @import("decode_attention.zig");
 pub const row_gemv = @import("row_gemv.zig");
 pub const kquant_q8_1_gemv = @import("kquant_q8_1_gemv.zig");
 pub const route_select = @import("route_select.zig");
+pub const q8_1_quantize = @import("q8_1_quantize.zig");
 pub const quant_matmul = @import("quant_matmul.zig");
 pub const prefill_attention = @import("prefill_attention.zig");
 pub const qkv_heads = @import("qkv_heads.zig");

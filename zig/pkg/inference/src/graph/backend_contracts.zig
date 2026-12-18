@@ -269,10 +269,6 @@ pub fn buildA4bInferenceConfig(
     else
         request.memory_budget_mb;
     const budget_bytes = @as(u64, budget_mb) * 1024 * 1024;
-    const kv_budget_bytes = if (request.kv_budget_mb == 0)
-        A4bInferenceConfig.kvBudgetBytesForBudget(budget_bytes)
-    else
-        @as(u64, request.kv_budget_mb) * 1024 * 1024;
     const arena_bytes = std.mem.alignForward(
         u64,
         geometry.encoded_expert_bytes,
@@ -282,6 +278,17 @@ pub fn buildA4bInferenceConfig(
         A4bInferenceConfig.default_safety_reserve_bytes
     else
         @as(u64, request.scratch_reserve_mb) * 1024 * 1024;
+    // A resident request without a KV budget gives the cache everything the
+    // full expert set leaves, so its context is not held to the streamed cap.
+    const resident_kv_bytes = if (request.residency_mode == .resident)
+        budget_bytes -| A4bInferenceConfig.static_overhead_bytes -| reserve_bytes -|
+            @as(u64, geometry.moe_layer_count) * arena_bytes * geometry.expert_count
+    else
+        0;
+    const kv_budget_bytes = if (request.kv_budget_mb == 0)
+        @max(A4bInferenceConfig.kvBudgetBytesForBudget(budget_bytes), resident_kv_bytes)
+    else
+        @as(u64, request.kv_budget_mb) * 1024 * 1024;
     if (reserve_bytes < A4bInferenceConfig.default_safety_reserve_bytes)
         return error.A4bBudgetTooSmall;
     const available = budget_bytes -| A4bInferenceConfig.static_overhead_bytes -|
@@ -339,6 +346,14 @@ test "A4B explicit KV reservation fits inside the resident or streamed envelope"
     try std.testing.expectEqual(@as(u64, 2304 * 1024 * 1024), config.kv_budget_bytes);
     try std.testing.expect(config.fullResidencyFloorBytes() <= config.memory_budget_bytes);
     try std.testing.expectError(error.A4bBudgetTooSmall, buildA4bInferenceConfig(.{ .residency_mode = .streamed, .memory_budget_mb = 2048, .kv_budget_mb = 2048 }, geometry));
+}
+
+test "A4B resident request without a KV budget takes what the full expert set leaves" {
+    const g = qualified_a4b_geometries[0];
+    const config = try buildCudaA4bInferenceConfig(null, g);
+    try std.testing.expectEqual(A4bResidencyMode.resident, config.residency_mode);
+    try std.testing.expect(config.kv_budget_bytes > A4bInferenceConfig.kvBudgetBytesForBudget(config.memory_budget_bytes));
+    try std.testing.expect(config.fullResidencyFloorBytes() <= config.memory_budget_bytes);
 }
 
 test "A4B explicit scratch reserve stays inside the model envelope" {

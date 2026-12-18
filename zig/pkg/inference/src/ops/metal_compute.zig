@@ -8792,8 +8792,90 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.takeTensor(summed);
     }
 
+    /// Block-scaled experts (NVFP4/MXFP8) with capped SwiGLU: the stages of
+    /// `RoutedBlockScaledFfn` on routes from any selector. BF16 rows in and
+    /// out.
+    fn routedExpertsBlockScaled(self: *MetalCompute, request: *const ops.MoeRoutedExpertsRequest, experts: ops.BlockScaledExperts) !?CT {
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const route_count = request.total * request.top_k;
+        const ptr = struct {
+            fn of(ct: CT) ?*MetalTensor {
+                return if (toBuf(ct).metal_tensor) |*t| t else null;
+            }
+        }.of;
+        const ids = ptr(request.route_ids) orelse return null;
+        const weights = ptr(request.route_weights) orelse return null;
+        const input = ptr(request.input) orelse return null;
+        if (!ids.isDevice() or !weights.isDevice() or ids.elemCount() != route_count or weights.elemCount() != route_count or
+            input.dtype != .i16 or input.elemCount() != request.total * request.hidden_size)
+        {
+            deviceRouteDecline("experts", "block-scaled-shape");
+            return null;
+        }
+        const gate_up: metal_runtime.RoutedBlockScaledFfn.Weights = .{
+            .values = ptr(experts.gate_up.values) orelse return null,
+            .scales = ptr(experts.gate_up.scales) orelse return null,
+            .amax = if (experts.gate_up.amax) |t| ptr(t) orelse return null else null,
+            .denominator = if (experts.gate_up.denominator) |t| ptr(t) orelse return null else null,
+        };
+        const down: metal_runtime.RoutedBlockScaledFfn.Weights = .{
+            .values = ptr(experts.down.values) orelse return null,
+            .scales = ptr(experts.down.scales) orelse return null,
+            .amax = if (experts.down.amax) |t| ptr(t) orelse return null else null,
+            .denominator = if (experts.down.denominator) |t| ptr(t) orelse return null else null,
+        };
+        const ffn: metal_runtime.RoutedBlockScaledFfn = .{
+            .rows = std.math.cast(u32, request.total) orelse return null,
+            .hidden = std.math.cast(u32, request.hidden_size) orelse return null,
+            .intermediate = std.math.cast(u32, request.inter_size) orelse return null,
+            .experts = std.math.cast(u32, request.num_experts) orelse return null,
+            .top_k = std.math.cast(u32, request.top_k) orelse return null,
+            .format = switch (experts.format) {
+                .nvfp4 => .nvfp4,
+                .mxfp8 => .mxfp8,
+            },
+            .route_scale = 1,
+            .gate_cap = experts.gate_cap,
+            .up_cap = experts.up_cap,
+            .weight_after_projection = experts.weight_after_projection,
+        };
+        const shape = ffn.scratchShape() catch {
+            deviceRouteDecline("experts", "block-scaled-geometry");
+            return null;
+        };
+        const Owned = struct {
+            tensors: [5]?MetalTensor = .{ null, null, null, null, null },
+            fn add(owned: *@This(), slot: usize, a: std.mem.Allocator, rt: *metal_runtime.RawMetalDecodeRuntime, dtype: metal_tensor_mod.DType, elements: usize, columns: usize) !*MetalTensor {
+                const dims = [_]i32{ std.math.cast(i32, elements / columns) orelse return error.InvalidShape, std.math.cast(i32, columns) orelse return error.InvalidShape };
+                owned.tensors[slot] = try MetalTensor.deviceAllocateTyped(a, @ptrCast(rt), dtype, .private, &dims);
+                return &owned.tensors[slot].?;
+            }
+        };
+        var owned: Owned = .{};
+        defer for (&owned.tensors) |*entry| if (entry.*) |*t| self.retireTemporaryWorkspaceValue(t);
+        const group_elements = try ffn.groupElements();
+        const scratch: metal_runtime.RoutedBlockScaledFfn.Workspace = .{
+            .selected = ids,
+            .weights = weights,
+            .gate_up = try owned.add(0, self.allocator, runtime, .i16, @intCast(shape.gate_up), 1),
+            .activated = try owned.add(1, self.allocator, runtime, .i16, @intCast(shape.activated), 1),
+            .projected = try owned.add(2, self.allocator, runtime, .i16, @intCast(shape.projected), 1),
+            .groups = if (group_elements != 0) try owned.add(3, self.allocator, runtime, .i32, group_elements, 1) else null,
+        };
+        const output = try owned.add(4, self.allocator, runtime, .i16, request.total * request.hidden_size, request.hidden_size);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try ids.retainForActiveFrame();
+        try weights.retainForActiveFrame();
+        try ffn.encodeSelected(runtime, input, gate_up, down, scratch, output);
+        const result = owned.tensors[4].?;
+        owned.tensors[4] = null;
+        return self.takeTensor(result);
+    }
+
     fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (request.block_scaled) |experts| return self.routedExpertsBlockScaled(request, experts);
         // Schedules: the tuned A4B mapped decode (one token, resident
         // contract), the tuned A4B grouped prefill (its geometry), otherwise
         // the generic routed experts.
@@ -63427,4 +63509,112 @@ test "complete Metal adapter gradient frames publish full B-only and transposed 
             try std.testing.expectEqualSlices(f32, want, found);
         }
     }
+}
+
+test "metal_compute: block-scaled routed experts match the routed FFN stages" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var store = testMetalWeightStoreInit(a);
+    defer {
+        deinitSharedNativeProvider(&store);
+        store.lazy_weights.deinit(a);
+    }
+    var compute = try MetalCompute.init(a, &store, null);
+    defer compute.deinit();
+    const runtime = compute.provider_impl.raw_decode_runtime orelse return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    var input_values: [64]u16 = undefined;
+    for (&input_values, 0..) |*v, i| v.* = @bitCast(@as(i16, @intCast(0x3f00 + @as(i32, @intCast(i % 7)) * 0x20)));
+    var gate_values: [1024]u8 = undefined;
+    for (&gate_values, 0..) |*v, i| v.* = @truncate(i *% 37 +% 0x11);
+    const gate_scales: [128]u8 = @splat(0x38);
+    var down_values: [512]u8 = undefined;
+    for (&down_values, 0..) |*v, i| v.* = @truncate(i *% 53 +% 0x22);
+    const down_scales: [64]u8 = @splat(0x38);
+    const amax = [2]f32{ 1, 1.5 };
+    const divisor = [_]f32{2};
+    const route_ids = [4]i32{ 1, 0, 0, 1 };
+    const route_weights = [4]f32{ 0.75, 0.25, 0.5, 0.5 };
+    const payloads = [_]struct { dtype: metal_tensor_mod.DType, bytes: []const u8 }{
+        .{ .dtype = .i16, .bytes = std.mem.asBytes(&input_values) },
+        .{ .dtype = .u8, .bytes = &gate_values },
+        .{ .dtype = .u8, .bytes = &gate_scales },
+        .{ .dtype = .u8, .bytes = &down_values },
+        .{ .dtype = .u8, .bytes = &down_scales },
+        .{ .dtype = .f32, .bytes = std.mem.asBytes(&amax) },
+        .{ .dtype = .f32, .bytes = std.mem.asBytes(&divisor) },
+        .{ .dtype = .i32, .bytes = std.mem.asBytes(&route_ids) },
+        .{ .dtype = .f32, .bytes = std.mem.asBytes(&route_weights) },
+    };
+    var cts: [payloads.len]CT = undefined;
+    var made: usize = 0;
+    defer for (cts[0..made]) |ct| cb.free(ct);
+    for (payloads, 0..) |payload, i| {
+        var t = try MetalTensor.deviceAllocateTyped(a, @ptrCast(runtime), payload.dtype, .shared, &.{@intCast(payload.bytes.len / payload.dtype.byteSize())});
+        errdefer t.deinit();
+        try t.uploadBytes(payload.bytes);
+        cts[i] = try compute.takeTensor(t);
+        made += 1;
+    }
+    const experts: ops.BlockScaledExperts = .{
+        .format = .nvfp4,
+        .gate_up = .{ .values = cts[1], .scales = cts[2], .amax = cts[5], .denominator = cts[6] },
+        .down = .{ .values = cts[3], .scales = cts[4], .amax = cts[5], .denominator = cts[6] },
+        .gate_cap = 3,
+        .up_cap = 2,
+    };
+    const out = (try cb.moeRoutedExperts(&.{
+        .layer_index = 0,
+        .input = cts[0],
+        .route_ids = cts[7],
+        .route_weights = cts[8],
+        .w1 = cts[1],
+        .w3 = cts[1],
+        .w2 = cts[3],
+        .expert_scale = null,
+        .total = 2,
+        .hidden_size = 32,
+        .inter_size = 16,
+        .num_experts = 2,
+        .top_k = 2,
+        .activation = .silu,
+        .block_scaled = experts,
+    })) orelse return error.TestUnexpectedResult;
+    defer cb.free(out);
+    var actual: [64]u16 = undefined;
+    try MetalCompute.toBuf(out).metal_tensor.?.downloadBytesInto(std.mem.asBytes(&actual));
+
+    // Reference: the routed FFN stages encoded directly on the same routes.
+    const ffn: metal_runtime_mod.RoutedBlockScaledFfn = .{ .rows = 2, .hidden = 32, .intermediate = 16, .experts = 2, .top_k = 2, .format = .nvfp4, .route_scale = 1, .gate_cap = 3, .up_cap = 2 };
+    const shape = try ffn.scratchShape();
+    var scratch: [4]MetalTensor = undefined;
+    var scratch_made: usize = 0;
+    defer for (scratch[0..scratch_made]) |*t| t.deinit();
+    for ([_]i32{ shape.gate_up, shape.activated, shape.projected, 64 }) |extent| {
+        scratch[scratch_made] = try MetalTensor.deviceAllocateTyped(a, @ptrCast(runtime), .i16, .shared, &.{extent});
+        scratch_made += 1;
+    }
+    const m = struct {
+        fn of(ct: CT) *MetalTensor {
+            return &MetalCompute.toBuf(ct).metal_tensor.?;
+        }
+    }.of;
+    try metal_runtime_mod.beginFrame(runtime);
+    errdefer metal_runtime_mod.cancelFrame(runtime) catch {};
+    try ffn.encodeSelected(runtime, m(cts[0]), .{ .values = m(cts[1]), .scales = m(cts[2]), .amax = m(cts[5]), .denominator = m(cts[6]) }, .{ .values = m(cts[3]), .scales = m(cts[4]), .amax = m(cts[5]), .denominator = m(cts[6]) }, .{
+        .selected = m(cts[7]),
+        .weights = m(cts[8]),
+        .gate_up = &scratch[0],
+        .activated = &scratch[1],
+        .projected = &scratch[2],
+    }, &scratch[3]);
+    try metal_runtime_mod.submitFrame(runtime);
+    try metal_runtime_mod.waitFrame(runtime);
+    var expected: [64]u16 = undefined;
+    try scratch[3].downloadBytesInto(std.mem.asBytes(&expected));
+    try std.testing.expectEqualSlices(u16, &expected, &actual);
+    var nonzero = false;
+    for (expected) |v| nonzero = nonzero or (v & 0x7fff) != 0;
+    try std.testing.expect(nonzero);
 }

@@ -127,6 +127,14 @@ pub const FfnRequest = struct {
     gate_cap: f32,
     up_cap: f32,
     activation_precision: ActivationPrecision = .block_scaled,
+    /// Routes chosen by another selector (`ids` u32, `weights` f32, one per
+    /// row and route). When set, `logits` and `router_bias` are unused.
+    selected: ?SelectedRoutes = null,
+};
+
+pub const SelectedRoutes = struct {
+    ids: DeviceBuffer,
+    weights: DeviceBuffer,
 };
 
 const threads = 128;
@@ -634,14 +642,15 @@ pub const Module = struct {
         const scale_group: usize = if (fp4) 16 else 32;
         const amax_bytes: usize = if (fp4) @as(usize, r.experts) * 4 else 0;
         const denominator_bytes: usize = if (fp4) 4 else 0;
+        const selected = r.selected != null;
         try buffer.validateRegions(13, .{
             r.input,       r.logits,      r.router_bias, r.gate_up.values,   r.gate_up.scales, r.gate_up.amax, r.gate_up.denominator,
             r.down.values, r.down.scales, r.down.amax,   r.down.denominator, r.output,         r.scratch,
         }, .{
-            row_bytes,                         @as(usize, r.rows) * r.experts * 4, @as(usize, r.experts) * 4,
-            if (fp4) columns else 2 * columns, 2 * columns / scale_group,          amax_bytes,
-            denominator_bytes,                 if (fp4) columns / 2 else columns,  columns / scale_group,
-            amax_bytes,                        denominator_bytes,                  row_bytes,
+            row_bytes,                         if (selected) 0 else @as(usize, r.rows) * r.experts * 4, if (selected) 0 else @as(usize, r.experts) * 4,
+            if (fp4) columns else 2 * columns, 2 * columns / scale_group,                               amax_bytes,
+            denominator_bytes,                 if (fp4) columns / 2 else columns,                       columns / scale_group,
+            amax_bytes,                        denominator_bytes,                                       row_bytes,
             layout.bytes,
         }, .{ 2, 4, 4, 1, 1, 4, 4, 1, 1, 4, 4, 2, 16 }, 11);
 
@@ -652,7 +661,12 @@ pub const Module = struct {
         const outer_scale = try layout.outer_scale.view(r.scratch);
         const projected = try layout.projected.view(r.scratch);
         const activated = try layout.activated.view(r.scratch);
-        try self.selectRoutes(ctx, .{
+        if (r.selected) |routes| {
+            const bytes = @as(usize, layout.routed_rows) * 4;
+            if (routes.ids.len < bytes or routes.weights.len < bytes) return error.InvalidShape;
+            try ids.copyFromCurrentDevice(ctx, routes.ids, bytes);
+            try route_weights.copyFromCurrentDevice(ctx, routes.weights, bytes);
+        } else try self.selectRoutes(ctx, .{
             .logits = r.logits,
             .bias = r.router_bias,
             .ids = ids,

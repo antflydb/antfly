@@ -5132,6 +5132,8 @@ pub const CudaCompute = struct {
     // memory. Each lookup owns its transient device compute tensor.
     offloaded_nf4: std.StringHashMapUnmanaged(OffloadedWeight) = .empty,
     block_scaled_weight_decoder: @import("block_scaled_projection_training.zig").Module = .{},
+    /// Block-scaled routed experts behind `moeRoutedExperts`.
+    block_scaled_experts: @import("routed_block_scaled_projection.zig").Module = .{},
     resident_weights: std.StringHashMapUnmanaged(CudaTensor) = .{},
     packed_dense_weight_storage: buffer_mod.DeviceBuffer = .{},
     immutable_scalar_cache: std.StringHashMapUnmanaged(ImmutableScalarCacheEntry) = .{},
@@ -7475,6 +7477,7 @@ pub const CudaCompute = struct {
         @import("video.zig").closeCachedDecoderWithCleanup(&self.ctx, current) catch platform.inference_process_supervisor.restartWorker();
         var auxiliary_quotas = self.detachAuxiliaryCacheData(current) catch platform.inference_process_supervisor.restartWorker();
         self.block_scaled_weight_decoder.deinit(&self.ctx);
+        self.block_scaled_experts.deinit(&self.ctx);
         self.scalar_clamp_kernel.deinit(&self.ctx);
         self.row_selection_stats.deinit(&self.ctx);
         self.relative_score_softmax.deinitChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
@@ -29762,7 +29765,68 @@ fn routedRowFormat(tensor: *const CudaTensor) ?kernels_mod.KernelModule.RoutedRo
 /// token's routes against its own input row), the gated activation, down
 /// per route and the weighted route sum. Route weights already carry any
 /// per-expert scale.
+/// Block-scaled experts (NVFP4/MXFP8) with capped SwiGLU on routes from any
+/// selector: the routed block-scaled FFN's stages. BF16 rows in and out.
+fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExpertsRequest, experts: ops.BlockScaledExperts) !?CT {
+    const block = @import("routed_block_scaled_projection.zig");
+    // The CUDA stages weight the activation; route weights after the down
+    // projection are the Metal adapter numerics only.
+    if (experts.weight_after_projection) return null;
+    const routes = try checkedMul(request.total, request.top_k);
+    const input = tensorFromCt(request.input);
+    const ids = tensorFromCt(request.route_ids);
+    const weights = tensorFromCt(request.route_weights);
+    if (input.dtype != .bf16 or input.elem_count != try checkedMul(request.total, request.hidden_size) or
+        ids.elem_count != routes or weights.elem_count != routes) return null;
+    const packed_weights = struct {
+        fn run(w: ops.BlockScaledWeights) block.PackedWeights {
+            return .{
+                .values = tensorFromCt(w.values).buffer,
+                .scales = tensorFromCt(w.scales).buffer,
+                .amax = if (w.amax) |t| tensorFromCt(t).buffer else .{},
+                .denominator = if (w.denominator) |t| tensorFromCt(t).buffer else .{},
+            };
+        }
+    }.run;
+    var ffn: block.FfnRequest = .{
+        .format = switch (experts.format) {
+            .nvfp4 => .nvfp4,
+            .mxfp8 => .mxfp8,
+        },
+        .input = input.buffer,
+        .logits = .{},
+        .router_bias = .{},
+        .gate_up = packed_weights(experts.gate_up),
+        .down = packed_weights(experts.down),
+        .output = .{},
+        .scratch = .{},
+        .rows = std.math.cast(u32, request.total) orelse return null,
+        .hidden = std.math.cast(u32, request.hidden_size) orelse return null,
+        .intermediate = std.math.cast(u32, request.inter_size) orelse return null,
+        .experts = std.math.cast(u32, request.num_experts) orelse return null,
+        .topk = std.math.cast(u32, request.top_k) orelse return null,
+        .route_scale = 1,
+        .gate_cap = experts.gate_cap,
+        .up_cap = experts.up_cap,
+        .selected = .{ .ids = ids.buffer, .weights = weights.buffer },
+    };
+    const scratch_bytes = block.ffnScratchBytes(ffn) catch return null;
+    var scratch = try allocDeviceBuffer(self, scratch_bytes);
+    defer releaseDeviceBuffer(self, &scratch);
+    const shape = try dupeShape(self.allocator, &.{ @intCast(request.total), @intCast(request.hidden_size) });
+    const count = try checkedMul(request.total, request.hidden_size);
+    var output = try OwnedF32Output.fromOwnedShapeBytes(self, shape, count, try checkedMul(count, @sizeOf(u16)));
+    defer output.deinit();
+    ffn.scratch = scratch;
+    ffn.output = output.buffer;
+    try self.block_scaled_experts.runFfn(&self.ctx, ffn);
+    const result = output.intoTensor();
+    tensorFromCt(result).dtype = .bf16;
+    return result;
+}
+
 fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
+    if (request.block_scaled) |experts| return routedExpertsBlockScaled(@ptrCast(@alignCast(ctx)), request, experts);
     if (moeTunedSchedulesEnabled()) if (try gemma4_family.a4bScheduleRoutedExperts(ctx, request)) |output| return output;
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const k = request.top_k;

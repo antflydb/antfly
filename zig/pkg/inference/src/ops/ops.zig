@@ -1123,6 +1123,34 @@ pub const MoeRoutedExpertsRequest = struct {
     num_experts: usize,
     top_k: usize,
     activation: DecoderRuntimeActivationKind,
+    /// Block-scaled experts (interleaved gate/up `w13`, then `w2`) with
+    /// capped SwiGLU. When set, `w1`/`w3`/`w2` and `activation` are unused,
+    /// and `input`/output are BF16 rows.
+    block_scaled: ?BlockScaledExperts = null,
+};
+
+pub const BlockScaledFormat = enum { nvfp4, mxfp8 };
+
+/// One block-scaled projection: packed values and their per-block scales
+/// (NVFP4: E2M1 with E4M3 per 16, plus per-expert amax and a shared
+/// denominator; MXFP8: E4M3 with E8M0 per 32).
+pub const BlockScaledWeights = struct {
+    values: CT,
+    scales: CT,
+    amax: ?CT = null,
+    denominator: ?CT = null,
+};
+
+pub const BlockScaledExperts = struct {
+    format: BlockScaledFormat,
+    gate_up: BlockScaledWeights,
+    down: BlockScaledWeights,
+    /// SwiGLU with `gate_cap * tanh(gate / gate_cap)` and the same cap on up.
+    gate_cap: f32,
+    up_cap: f32,
+    /// Apply the route weight after the down projection instead of to the
+    /// activation.
+    weight_after_projection: bool = false,
 };
 
 /// Prepare the page-backed packed projections consumed by the qualified A4B

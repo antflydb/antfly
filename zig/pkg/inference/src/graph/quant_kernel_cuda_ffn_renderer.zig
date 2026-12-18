@@ -241,7 +241,7 @@ pub fn renderBody(allocator: std.mem.Allocator, comptime g: Geometry) ![]u8 {
     if (g == .columns_first or g == .rows_first) {
         try e.raw("antfly_store_q8_1_zero_sum_warp(dst_q8, row, out_row_blocks, q8_out_block, lane, x);\n");
     } else {
-        try e.add("#define ANTFLY_Q8_OUTPUT_BLOCK {s}\n#include \"../kernels/q8_1_zero_sum_store.cuh\"\n", .{if (g == .single) "global_q8_out_block" else "(row * out_row_blocks + q8_out_block)"});
+        try e.add("antfly_q8_1_store_block(dst_q8 + {s} * 36u, lane, x);\n", .{if (g == .single) "global_q8_out_block" else "(row * out_row_blocks + q8_out_block)"});
     }
     try e.raw("}\n");
     return e.bytes.toOwnedSlice(allocator);

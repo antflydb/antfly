@@ -19175,16 +19175,18 @@ pub const Node = struct {
                 generateMessagesHaveMedia(effective_messages),
             );
         // Models a planned decode step serves batch concurrent requests on
-        // Metal and CUDA: admission is shared, setup, steps and cleanup take
+        // Metal: admission is shared, setup, steps and cleanup take
         // the model's step lane, and the scheduler hands decode steps of
         // several sequences to one planned forward (`planned_batch.zig`).
-        // ANTFLY_INFERENCE_PLANNED_BATCH=0 keeps exclusive requests.
-        const planned_cooperative = !cooperative_cuda and native_transfer == null and !selected_kv and backend_kind != .native and
+        // Opt-in (ANTFLY_INFERENCE_PLANNED_BATCH=1); exclusive requests
+        // otherwise. On CUDA the scheduled step fails concurrent requests
+        // with InvalidBatchDecodeState, so CUDA keeps its cooperative path.
+        const planned_cooperative = !cooperative_cuda and native_transfer == null and !selected_kv and backend_kind == .metal and
             effective_compiled_partition_backend == null and !backend_selection.graph_mode_requested and !graphModeEnabled() and
             effective_draft_model_name == null and auto_draft_sibling == null and !config.speculation_requested and
             !config.prompt_cache_enabled and !generateMessagesHaveMedia(effective_messages) and
             @import("../architectures/gpt.zig").plainKvServes(&gpt_config) and
-            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLANNED_BATCH", true);
+            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLANNED_BATCH", false);
         const cooperative = cooperative_cuda or planned_cooperative;
         if (cooperative_cuda and self.config.generation_batching.mode == .on and self.config.generation_batching.max_step_items > model.session.executionCapabilities().max_batch_rows)
             return ctx.status(400).json(.{ .@"error" = "UNQUALIFIED_COOPERATIVE_BATCH", .message = "Requested row count exceeds the backend cooperative decode-batching capability" });
@@ -19860,6 +19862,7 @@ pub const Node = struct {
 
         var cb = (blk: {
             if (comptime build_options.enable_cuda) if (cooperative and backend_kind == .cuda) break :blk session_factory.getCoordinatedCudaComputeBackend(model.session, &run_budget, generation_slot.owner_id);
+            if (comptime build_options.enable_metal) if (planned_cooperative and backend_kind == .metal) break :blk session_factory.getCoordinatedMetalComputeBackend(model.session);
             if (comptime build_options.enable_cuda) if (prepared_generation) |prepared| break :blk prepared.acquireBackend(0, execution_allocator, &run_budget);
             if (publication_cleanup) |*owner| break :blk @import("../execution/architecture_session.zig").getComputeBackendWithBudgetAndCleanup(model.session, execution_allocator, &run_budget, .{ .boundary = owner.epoch() });
             break :blk session_factory.getComputeBackendWithBudget(model.session, execution_allocator, &run_budget);
@@ -19877,7 +19880,11 @@ pub const Node = struct {
                 null;
             defer if (cleanup_scope) |*scope| scope.deinit();
             if (cleanup_scope) |*scope| scope.bindCleanup(cb);
-            if (native_host_state) |owned| {
+            // The cooperative Metal compute is shared: its last request
+            // retires it, and no request deinitializes the borrowed view.
+            if (planned_cooperative and backend_kind == .metal) {
+                session_factory.releaseCoordinatedMetalComputeBackend(model.session);
+            } else if (native_host_state) |owned| {
                 cb.deinitWithCleanup(.{ .boundary = owned.cleanupOwner().epoch(), .operation = cb.operationToken() });
             } else if (publication_cleanup) |*owner| {
                 cb.deinitWithCleanup(.{ .boundary = owner.epoch(), .operation = cb.operationToken() });

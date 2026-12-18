@@ -332,6 +332,7 @@ test {
     _ = @import("row_gemv.zig");
     _ = @import("kquant_q8_1_gemv.zig");
     _ = @import("route_select.zig");
+    _ = @import("q8_1_quantize.zig");
     _ = @import("quant_matmul.zig");
     _ = @import("prefill_attention.zig");
     _ = @import("qkv_heads.zig");

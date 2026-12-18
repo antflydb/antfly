@@ -1019,6 +1019,12 @@ fn mmaM32GqaPrefillEnabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_MMA_M32", true);
 }
 
+/// The automatic profile's tensor-core prefill for geometries without a
+/// qualified route. `0` restores the one-query decode kernel per row.
+fn automaticMmaGqaPrefillEnabled() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_AUTOMATIC_MMA", true);
+}
+
 fn fastGqaDecodeEligible(batch: usize, q_seq_len: usize, num_heads: usize, num_kv_heads: usize, head_dim: usize, mask_len: usize, bias_mode: u32) bool {
     return batch == 1 and
         q_seq_len == 1 and
@@ -11201,6 +11207,18 @@ pub const KernelModule = struct {
                         if (mma32_function) |mma_m32_function| {
                             function = mma_m32_function;
                             launch_kind = .prefill_mma_m32;
+                        }
+                    }
+                    // Any other prefill takes the tensor-core tiles rather
+                    // than the one-query decode kernel over every row. The
+                    // paired F16 layout keeps its own prefill below.
+                    if (launch_kind != .prefill_mma_m32 and ctx.driver.fns.cuFuncSetAttribute != null and
+                        automaticMmaGqaPrefillEnabled() and !pairedF16PrefillLayout(ctx, r) and
+                        (r.head_dim <= 256 or (r.head_dim <= 512 and ctx.info.compute_major >= 8)))
+                    {
+                        if (mma16_function) |mma_function| {
+                            function = mma_function;
+                            launch_kind = .prefill_mma;
                         }
                     }
                 },

@@ -2988,6 +2988,12 @@ const ArchSession = struct {
     generation_workspace: ?runtime.tier.memory.ReservedGenerationWorkspace = null,
     shared_cache_budget_floor: runtime.tier.cache.Budget = .{},
     backend_data: BackendData,
+    /// One Metal compute shared by cooperative (planned-batch) requests: a
+    /// request-built compute holds the shared provider for its life, so
+    /// concurrent requests borrow this one. The model's step lane serializes
+    /// acquisition, release and every operation on it.
+    cooperative_metal: ?ops.ComputeBackend = null,
+    cooperative_metal_users: usize = 0,
     /// Optional Io for parallel GEMM dispatch via lib/linalg's Io variants.
     /// Set by `attachIo` (called from SessionManager when its `io` field is
     /// non-null).  Threaded through `makeComputeBackend` to NativeCompute
@@ -7394,6 +7400,35 @@ pub fn getCoordinatedCudaComputeBackend(session: Session, budget: *runtime.tier.
     } else return error.CudaNotEnabled;
 }
 
+/// The cooperative requests' shared Metal compute. Callers hold the model's
+/// step lane and pair this with `releaseCoordinatedMetalComputeBackend`.
+pub fn getCoordinatedMetalComputeBackend(session: Session) !ops.ComputeBackend {
+    if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
+    if (session.vtable != &arch_vtable) return error.NotArchSession;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (self.backend_type != .metal) return error.MetalNotEnabled;
+    if (self.cooperative_metal == null) self.cooperative_metal = try makeMetalHostedComputeBackend(self, self.allocator, null);
+    const compute: *metal_compute_mod.MetalCompute = @ptrCast(@alignCast(self.cooperative_metal.?.ptr));
+    var cb = compute.computeBackend();
+    cb.session_projector = getSessionProjector(session);
+    try @import("../backends/compute_factory.zig").beginRequest(session, &cb);
+    self.cooperative_metal_users += 1;
+    return cb;
+}
+
+/// The last cooperative request retires the shared compute, which returns
+/// the shared provider to ordinary requests.
+pub fn releaseCoordinatedMetalComputeBackend(session: Session) void {
+    if (comptime !build_options.enable_metal) return;
+    if (session.vtable != &arch_vtable) return;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (self.cooperative_metal_users == 0) return;
+    self.cooperative_metal_users -= 1;
+    if (self.cooperative_metal_users != 0) return;
+    if (self.cooperative_metal) |*owned| owned.deinit();
+    self.cooperative_metal = null;
+}
+
 pub fn getGenericEncoderArchConfig(session: Session) !GenericEncoderArchConfig {
     if (session.vtable != &arch_vtable) return error.NotArchSession;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
@@ -11017,6 +11052,8 @@ fn cudaCloseRequiresOwnerEmpty(lifetime: *const Session.ModelLifetime, current: 
 
 fn archCloseWithCleanup(ptr: *anyopaque, current: @import("cleanup_context.zig").Context) void {
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
+    if (self.cooperative_metal) |*owned| owned.deinit();
+    self.cooperative_metal = null;
     if (self.backend_type == .metal) {
         if (comptime build_options.enable_metal)
             metal_compute_mod.validateSharedNativeProviderWorkspaceRetirement(gpuBackendData(self), current) catch platform.inference_process_supervisor.restartWorker();

@@ -10318,6 +10318,29 @@ __device__ __forceinline__ float antfly_q4_0_q8_1_partial_mmvq2(
 }
 // quant-kernel-codegen:end Q4 Q8 packed-pair dot
 
+// tile-codegen:begin quant_cuda.quantize_q8_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+__device__ __forceinline__ void antfly_q8_1_store_block(unsigned char* bp, unsigned int lane, float x) {
+    float amax = antfly_device_warp_reduce_max_f32(fabsf(x));
+    float d = amax > 0.0f ? amax / 127.0f : 0.0f;
+    int q = 0;
+    if (d > 0.0f) {
+        q = __float2int_rn(x / d);
+        q = max(-127, min(127, q));
+    }
+    bp[4u + lane] = (unsigned char)(signed char)q;
+    if (lane == 0u) {
+        antfly_store_half_bytes(bp, d);
+        bp[2u] = 0u;
+        bp[3u] = 0u;
+    }
+}
+
+__device__ __forceinline__ void antfly_store_q8_1_zero_sum_warp(unsigned char* dst_q8,
+    unsigned int row, unsigned int out_row_blocks, unsigned int q8_out_block,
+    unsigned int lane, float x) {
+    antfly_q8_1_store_block(dst_q8 + (row * out_row_blocks + q8_out_block) * 36u, lane, x);
+}
+
 template<bool Gated>
 __device__ __forceinline__ void antfly_quantize_q8_1_rows_impl(
     unsigned char* dst,
@@ -10340,12 +10363,9 @@ __device__ __forceinline__ void antfly_quantize_q8_1_rows_impl(
     unsigned int block = q8_block - row * row_blocks;
     unsigned int index = row * in_dim + block * 32u + lane;
     float x = Gated ? antfly_decoder_activation_precise_f32(gate[index], activation) * up[index] : gate[index];
-#define ANTFLY_Q8_OUTPUT_DST dst
-#define ANTFLY_Q8_OUTPUT_BLOCK q8_block
-#include "../kernels/q8_1_zero_sum_store.cuh"
+    antfly_q8_1_store_block(dst + q8_block * 36u, lane, x);
 }
 
-// tile-codegen:begin quant_cuda.quantize_q8_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_quantize_f32_q8_1_rows(
     unsigned char* dst,
     const float* input,
@@ -14004,8 +14024,7 @@ __syncthreads();
 }
 if (warp == 0u) {
 float x = activated[lane];
-#define ANTFLY_Q8_OUTPUT_BLOCK global_q8_out_block
-#include "../kernels/q8_1_zero_sum_store.cuh"
+antfly_q8_1_store_block(dst_q8 + global_q8_out_block * 36u, lane, x);
 }
 // quant-kernel-codegen:end cuda e4b ffn single
 }
@@ -14134,19 +14153,9 @@ __syncthreads();
 if (warp < rows_per_block && (warp == 0u || has_row1)) {
 unsigned int row = row0 + warp;
 float x = activated[warp][lane];
-#define ANTFLY_Q8_OUTPUT_BLOCK (row * out_row_blocks + q8_out_block)
-#include "../kernels/q8_1_zero_sum_store.cuh"
+antfly_q8_1_store_block(dst_q8 + (row * out_row_blocks + q8_out_block) * 36u, lane, x);
 }
 // quant-kernel-codegen:end cuda e4b ffn pair
-}
-
-// This producer uses a zero auxiliary header, distinct from raw-sum GGML Q8_1.
-
-__device__ __forceinline__ void antfly_store_q8_1_zero_sum_warp(unsigned char* dst_q8,
-    unsigned int row, unsigned int out_row_blocks, unsigned int q8_out_block,
-    unsigned int lane, float x) {
-#define ANTFLY_Q8_OUTPUT_BLOCK (row * out_row_blocks + q8_out_block)
-#include "../kernels/q8_1_zero_sum_store.cuh"
 }
 
 extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows4(
@@ -14500,8 +14509,7 @@ __syncthreads();
 if (warp < rows_per_block && row_base + warp < rows) {
 unsigned int row = row_base + warp;
 float x = activated[warp][lane];
-#define ANTFLY_Q8_OUTPUT_BLOCK (row * out_row_blocks + q8_out_block)
-#include "../kernels/q8_1_zero_sum_store.cuh"
+antfly_q8_1_store_block(dst_q8 + (row * out_row_blocks + q8_out_block) * 36u, lane, x);
 }
 // quant-kernel-codegen:end cuda e4b ffn packed_weights_first
 }

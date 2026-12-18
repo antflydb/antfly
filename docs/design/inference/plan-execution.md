@@ -1293,6 +1293,107 @@ would also replay its 2,800 ops instead of encoding them, which needs the
 PLE rows gathered on the device (the table is 14 GB, past 32-bit
 offsets).
 
+## Generic routed experts
+
+`moeSelectRoutesTensor` and `moeRoutedExperts` serve any packed Q4_0,
+Q4_K or Q6_K experts on Metal and CUDA. A model-specific schedule stays in
+front only where its contract applies (the resident A4B mapped path on
+Metal, the A4B q8_1 kernels on CUDA). Neither shape is hard-coded, and
+both backends take the same request:
+
+- Selection is the top `k` by router logit, weighted by a softmax over
+  the selected logits. On CUDA, `moe_topk_rows_f32` handles up to 1024
+  experts with a thread-strided pre-reduction, and is bit-identical to the
+  old 128-thread tree at 128 experts. CUDA folds a per-expert scale into
+  the route weights; Metal applies it in the route reduction.
+- Gate, up and down run through `lib/tile` `row_gemv`'s routed form for
+  Q4_0, Q4_K and Q6_K. Route `r` reads input row `r / routes_per_input`
+  (the linear_id ABI's former `reserved` field, which the Q4_0 indexed
+  projection already used), so one dispatch covers every token's routes.
+  Then come the gated activation (SiLU or GELU), down per route, and the
+  per-token weighted route sum (`antfly_moe_slot_reduce` on Metal,
+  `moe_combine_rows_f32` on CUDA).
+- Qwen4 runs through it on both backends with the same tokens as llama.cpp:
+  "The capital of France is **Paris**." (`qwen4-ops --backend
+  metal|cuda`). On CUDA the ops step reaches 2.75 tok/s, against the
+  bespoke graph's 66, so `chat` and the server keep the graph.
+- Block-scaled experts (NVFP4 and MXFP8, interleaved gate/up) with capped
+  SwiGLU are a variant of the same request (`block_scaled`). The backends
+  run Inkling 2's stages on routes from any selector: on Metal,
+  `RoutedBlockScaledFfn.encodeSelected`; on CUDA, `runFfn` with `selected`
+  routes in place of its own selection. Inkling 2's sessions still call
+  those stages directly with their own adapter-numerics selector.
+- On CUDA the A4B schedule stays in front. With
+  `ANTFLY_INFERENCE_MOE_TUNED_SCHEDULES=0`, a 3000-token prompt prefills in
+  6.8 s against the schedule's 5.0 s, and decode runs at 79.9 tok/s against
+  82.5. Both the prompt ids and the text differ from the schedule's (which
+  matches Metal), because the generic path's F32 row GEMV and F16 tiles do
+  not reproduce the schedule's q8_1 numerics.
+
+## Prefill kernels
+
+On CUDA, the automatic prefill profile chose a prefill kernel only for
+Qwen3-VL and LightOnOCR-3 geometries. Every other model's prompt fell to
+the generic one-query decode kernel over every row (`gqa_decode` counted
+each prefill call). A 3000-token Qwen3 0.6B prompt spent 31.6 of its
+32.6 s there. Any other prefill-eligible request now takes the
+tensor-core MMA tiles (`ANTFLY_INFERENCE_CUDA_GQA_PREFILL_AUTOMATIC_MMA=0`
+restores the decode kernel). The 3000-token prompt now prefills in 5.1 s
+(6.4 s through the F32 tiles), with the same token ids. The continuation
+matches llama.cpp's ("The history of Paris spans over two thousand
+years, from a Celtic settlement on an island in the Seine to a Roman
+town"). llama.cpp prefills the same 3614 tokens in 0.2 s; attention is
+still 4.7 s of ours, so the next step is a CUDA dialect of the
+`prefill_attention` description. The SM121 paired F16 layout keeps its
+own prefill (A4B, 5.1 s; through the MMA tiles it was 6.1 s).
+
+A resident A4B request without a KV budget sizes its cache from what the
+full expert set leaves in the envelope (about 3.3 GiB of 16 GiB on CUDA)
+instead of the streamed 1 GiB cap. Before, a 3600-token prompt failed with
+`MemoryBudgetExceeded` unless given `--a4b-kv-budget-mb`.
+
+### Metal
+
+- Causal flash prefill for head_dim 64 and 128
+  (`attention.prefill_sg8`). Each simdgroup owns eight query rows and
+  walks 32-key chunks with no threadgroup barrier; the four simdgroups of
+  a threadgroup share K/V through the cache. It accepts contiguous or
+  8-aligned paged F16 K/V. On a Qwen3 12k prompt, attention fell from
+  8.2 s to 6.4 s with the same tokens. Standalone, it runs at 8.5 TFLOPS
+  on the laptop and 4.2 on the shared M4 Max.
+- The Q4_K/Q6_K matrix kernels for many rows use 32x32 simdgroup tiles
+  with half staging. out_proj at 14.4k fell from 454 to 286 ms, with the
+  same tokens.
+- Resident A4B prefill, with the same tokens:
+  - local-layer hd256 flash prefill is on by default (it was opt-in, so
+    sliding layers ran the decode kernel over whole chunks, 59% of the GPU
+    time);
+  - 896-row chunks;
+  - grouped device routes at any prompt length.
+
+  A 3000-token prompt prefills in 6.4 s warm, down from 13 s; llama.cpp
+  takes 2.3 s, and the qualified `--a4b-metal-long-prefill` lane 3.4 s.
+  Image TTFT fell from 1.92 s to 1.52 s (llama.cpp 0.76 s). Of that, the
+  27-layer vision tower takes about 1.0 s warm.
+
+Measured gaps that remain (M4 Max and GB10, warm):
+
+| Model, work | Ours | llama.cpp |
+|---|---|---|
+| Qwen3 0.6B Q4_K_M, Metal prefill 3k / 12k | 2.2 s / 11.3 s | 0.41 s / 3.1 s |
+| Qwen3 0.6B Q4_K_M, CUDA decode | 82 tok/s | 350 tok/s |
+| Qwen3 0.6B Q4_K_M, CUDA prefill 3.6k | 5.1 s | 0.2 s |
+| A4B, Metal prefill 3k | 6.4 s | 2.3 s |
+| A4B, Metal image TTFT | 1.52 s | 0.76 s |
+| Qwen4, Metal decode | 46 tok/s | 68 tok/s |
+
+On CUDA, Qwen3 GGUF decode costs 12 ms a token in every mode (planned,
+legacy replay, eager). The Q4_K/Q6_K tile kernels reach 65 and 100 GB/s
+standalone, about 4 ms of that; the rest is launch count, about 560 nodes a
+token. An f32 row GEMV was slower (70 tok/s). The lever is a Q4_K×q8_1
+dp4a projection, like the Gemma q8_1 kernels, plus fused norm-quantize
+steps.
+
 ## Not done
 
 - **Decoders beyond the plain step.** A planned decode step serves the
@@ -1407,10 +1508,19 @@ offsets).
 - **Servers.** A Metal server prefills Qwen3 through the compiled
   whole-model runtime, whose KV is not in the paged pool, so planned steps
   decline there (`NativeGenerationPipeline.compiledWholeModel`); with
-  `"mode": "eager"` requests take planned steps. The scheduler does not hand
-  the executor several sequences' decode steps in these runs, so the
-  batched planned step (`planned_batch.zig`, tested on native and Metal) is
-  not reached from the server.
+  `"mode": "eager"` requests take planned steps. With
+  `ANTFLY_INFERENCE_PLANNED_BATCH=1`, concurrent Metal requests for a model
+  a planned step serves are admitted together: setup, steps and cleanup take
+  the model's step lane, and the scheduler hands several sequences' decode
+  steps to one planned forward (`planned_batch.zig`). They share one
+  session-owned `MetalCompute` (`getCoordinatedMetalComputeBackend`). A
+  request-built compute holds the shared provider for its life, so before
+  this the second concurrent request failed with `QueueFull`. The last
+  request releases it. Four concurrent Qwen3 requests give the same text as
+  four sequential ones. The switch stays off by default until release timings
+  show the shared compute's churn does not cost sequential requests. On CUDA
+  the same admission failed concurrent requests with
+  `InvalidBatchDecodeState`, so CUDA keeps its cooperative path.
 - **TDT.** The device prediction network runs as a relaunched step where
   the backend can relaunch; on native and Metal it gives the host step
   loop's text, tokens and steps (Parakeet TDT 0.6B v3). The joint network

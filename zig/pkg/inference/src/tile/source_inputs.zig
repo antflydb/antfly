@@ -41,6 +41,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/prefill_attention.zig",
     "../../lib/tile/src/q4_q8_projection.zig",
     "../../lib/tile/src/q6_q8_head.zig",
+    "../../lib/tile/src/q8_1_quantize.zig",
     "../../lib/tile/src/qkv_heads.zig",
     "../../lib/tile/src/quant_matmul.zig",
     "../../lib/tile/src/rms_q8_1.zig",
