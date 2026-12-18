@@ -3725,6 +3725,8 @@ def comparison_arms(checkpoint_policies, policy):
             not checkpoint_policies and (policy in POLICY_FLAGS or policy == "layouts"),
             "invalid policy selection",
         )
+        if policy == "broad_defer":
+            return ("shipping", "broad", "defer_wide", policy)
         if policy == "logical_reopen":
             return ("shipping", "checkpoint_stages", "logical_stages", policy)
         if policy == "logical_stages":
@@ -4988,15 +4990,61 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                                 report["review"].append(
                                     f"write_amplification_{field}_vs_{baseline}"
                                 )
-            elif arm in ("defer_wide", "defer_obsolete", "coalesce_growth"):
+            elif arm in (
+                "defer_wide",
+                "broad_defer",
+                "defer_obsolete",
+                "coalesce_growth",
+            ):
                 resumed = counters.get(
                     "resumed_obsolete_layouts"
-                    if arm != "defer_wide"
+                    if arm not in ("defer_wide", "broad_defer")
                     else "resumed_layouts",
                     {},
                 )
                 report["resumed_layouts"] = resumed
                 triggered = resumed.get("advanced", {}).get("count", 0)
+                if arm == "broad_defer":
+                    # A faster combined trial can hide an unused switch.
+                    # Require published broad rewrites and real deferral in
+                    # both the combined trial and their isolated controls.
+                    triggered = min(
+                        triggered,
+                        counters.get("broad_eligible_layouts", {})
+                        .get("full", {})
+                        .get("count", 0),
+                    )
+                    for label in ("broad", "defer_wide"):
+                        prior, metrics = receipts[label]
+                        if (
+                            "checkpoint_policy_not_exercised" in result[label]["review"]
+                            or "unmatched_deferred_checkpoint"
+                            in result[label]["review"]
+                        ):
+                            report["review"].append("missing_isolated_effect_" + label)
+                        if not r.get("_ranking_proof") or r[
+                            "_ranking_proof"
+                        ] != prior.get("_ranking_proof"):
+                            report["review"].append("replacement_order_vs_" + label)
+                        if (
+                            m["rows_per_s_through_catchup"]
+                            <= metrics["rows_per_s_through_catchup"]
+                        ):
+                            report["review"].append("no_faster_convergence_vs_" + label)
+                        for field in (
+                            "checkpoint_bytes_per_row",
+                            "completed_segment_bytes_per_row",
+                            "write_bytes_per_row_through_validation",
+                        ):
+                            if not 0 < (m.get(field) or 0) < (metrics.get(field) or 0):
+                                report["review"].append(
+                                    "no_saving_" + field + "_vs_" + label
+                                )
+                        isolated = review(r, m, metrics)
+                        report[f"percent_vs_{label}"] = isolated["percent_vs_shipping"]
+                        report[f"review_vs_{label}"] = isolated["review"]
+                        if isolated["review"]:
+                            report["review"].append(f"review_vs_{label}")
                 if arm == "coalesce_growth":
                     triggered = resumed.get("advanced", {}).get("extended", 0)
                     fixed = receipts["defer_obsolete"][1]

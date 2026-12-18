@@ -19,13 +19,25 @@ import json
 import sys
 from pathlib import Path
 
-from hbc_lifecycle import checkpoint_records, member_chain, require
+from hbc_lifecycle import checkpoint_records, member_chain, require, suffix_costs
 
 
 def validated(log, arm):
     result = member_chain(log)
     records = checkpoint_records(log)
 
+    validate_patches(records, result, arm, False)
+    result["segment_per_wal_byte"] = result["segment_bytes"] / sum(result["wal_by_cut"])
+    result["checkpoint_read_bytes"] = sum(
+        r["read_bytes"] for r in result["phases"].values()
+    )
+    result["checkpoint_write_bytes"] = sum(
+        r["write_bytes"] for r in result["phases"].values()
+    )
+    return result
+
+
+def validate_patches(records, result, arm, logical):
     def cuts(name):
         rows = [
             r
@@ -39,6 +51,7 @@ def validated(log, arm):
         return rows
 
     layouts = cuts("layout")
+    result["fallback_lookups"] = sum(int(r["patch_attempts"]) for r in layouts)
     audits = cuts("patch_audit")
     verified = [int(r["verified"]) for r in audits]
     full = [int(r["full"]) for r in audits]
@@ -82,16 +95,8 @@ def validated(log, arm):
         scan_bytes += sum(
             int(r["bytes"]) for r in components if r["kind"] == "quantized_directory"
         )
-    require(scan_bytes > 0, "missing scan directories")
+    require((scan_bytes > 0) != logical, "unmatched scan directories")
     result["scan_directory_bytes"] = scan_bytes
-    result["segment_per_wal_byte"] = result["segment_bytes"] / sum(result["wal_by_cut"])
-    result["fallback_lookups"] = sum(int(r["patch_attempts"]) for r in layouts)
-    result["checkpoint_read_bytes"] = sum(
-        r["read_bytes"] for r in result["phases"].values()
-    )
-    result["checkpoint_write_bytes"] = sum(
-        r["write_bytes"] for r in result["phases"].values()
-    )
     advice = cuts("delta_advice")
     calls = [int(r["page_plan_calls"]) for r in advice]
     sizes = [int(r["page_plan_bytes"]) for r in advice]
@@ -108,7 +113,7 @@ def validated(log, arm):
     if arm in ("compose", "direct"):
         rows = cuts("composed")
         require(
-            [int(r["wal"]) for r in rows] == result["wal_by_cut"],
+            [int(r["wal"]) for r in rows] == result["wal_by_cut"][: len(rows)],
             "wrong sealed WAL cut",
         )
         result["direct"] = sum(int(row["direct"]) for row in rows)
@@ -120,10 +125,86 @@ def validated(log, arm):
         for kind in ("nodes", "quantized"):
             result[kind] = sum(int(r[kind]) for r in rows)
         require(result["quantized"] > 0, "no quantized reuse")
+
+
+def lifecycle_trial(log, arm):
+    policy, mode = arm.split("-")
+    require(
+        policy in ("direct", "plan") and mode in ("logical", "scan"),
+        "wrong lifecycle arm",
+    )
+    logical = mode == "logical"
+    result = suffix_costs(log, logical)
+    fixture, order, cuts, *_ = result["identity"]
+    require(
+        fixture.get("dims") == "1536"
+        and fixture.get("db_policy") == "true"
+        and int(order["queries"]) == 8
+        and list(map(int, cuts)) == [3904, 3968, 4032, 4096]
+        and result["cold_restart"]
+        and result["identity"][-1],
+        "missing lifecycle proof",
+    )
+    records = checkpoint_records(log)
+    layouts = [r for k, r in records if k == "layout" and r["layout"] == "delta"]
+    result["boundaries"] = list(map(int, cuts[:3]))
+    result["wal_by_cut"] = [int(r["wal"]) for r in layouts]
+    (flatten,) = [r for k, r in records if k == "flatten"]
+    require(
+        min(result["wal_by_cut"]) > 0
+        and int(flatten["wal"]) > 0
+        and sum(result["wal_by_cut"]) + int(flatten["wal"]) == result["wal_bytes"],
+        "unbalanced WAL coverage",
+    )
+    result["wal_by_cut"].append(int(flatten["wal"]))
+    # The final flatten has no staged delta reader. Keep it out of this
+    # breakdown and in the lifecycle total. Null counters are not zeros.
+    readers = [r for k, r in records if k == "reader"]
+    require(
+        [int(r["through"]) for r in readers] == list(map(int, cuts)),
+        "missing or repeated reader preparation",
+    )
+    stages = ("open_ns", "blocks_ns", "scan_ns", "debt_ns")
+    result["staged_reader_ns"] = dict.fromkeys(stages, 0)
+    for layout, reader in zip(layouts, readers[:-1], strict=True):
+        for stage in stages:
+            elapsed = int(reader[stage])
+            require(0 <= elapsed <= int(layout["readers_ns"]), "invalid reader stage")
+            result["staged_reader_ns"][stage] += elapsed
+    validate_patches(records, result, policy, logical)
+    totals = result["totals"]
+    require(
+        totals["warm_reads"] == 0 and totals["warm_read_bytes"] == 0,
+        "cold warm repeats",
+    )
+    restart = result["cold_restart"]
+    # Count the first search exactly once. It is already included in search_ns.
+    result["checkpoint_restart_search"] = {
+        key: totals["checkpoint_" + key] + restart[key] + totals["search_" + key]
+        for key in ("reads", "read_bytes", "ns")
+    }
+    result["segment_per_wal_byte"] = totals["segment_bytes"] / result["wal_bytes"]
     return result
 
 
+def lifecycle_comparison(folder):
+    runs = {}
+    for n in (1, 2):
+        for arm in ("plan-scan", "plan-logical", "direct-scan", "direct-logical"):
+            name = f"{n}-{arm}"
+            row = lifecycle_trial((folder / (name + ".log")).read_text(), arm)
+            for key in ("identity", "wal_by_cut"):
+                require(
+                    row[key] == runs.get("1-plan-scan", row)[key],
+                    "unmatched " + name + " " + key,
+                )
+            runs[name] = row
+    return {"diagnostic_only": True, "runs": runs}
+
+
 def compare(folder):
+    if (folder / "1-direct-logical.log").exists():
+        return lifecycle_comparison(folder)
     trials = {}
     for arm in ("control", "plan", "compose", "direct"):
         if arm == "direct" and trials["1-control"]["fixture"]["dims"] == "384":

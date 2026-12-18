@@ -897,6 +897,7 @@ POLICY_FLAGS = {
         "DELTA_METADATA_RANGES",
     ),
 }
+POLICY_FLAGS["broad_defer"] = (*POLICY_FLAGS["broad"], *POLICY_FLAGS["defer_wide"])
 POLICY_FLAGS["flatten_stages"] = (
     *POLICY_FLAGS["flatten_scans"],
     "FLATTEN_PAGE_PLAN",

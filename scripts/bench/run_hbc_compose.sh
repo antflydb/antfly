@@ -24,11 +24,16 @@ out=${4:?new output directory}
 dims=${ANTFLY_BENCH_SYNTHETIC_DIMS:-1536}
 [[ -f "$binary" && "$number" =~ ^[0-9]+:[0-9]+$ ]] || exit 2
 [[ "$dims" == 384 || "$dims" == 1536 ]] || exit 2
+life=${ANTFLY_BENCH_WAL_LIFECYCLE:-0}
+[[ "$life" == 0 || ( "$life" == 1 && "$dims" == 1536 ) ]] || exit 2
 mkdir "$out"
 digest=$(shasum -a 256 "$binary" | awk '{print $1}')
 echo "$digest" >"$out/binary.sha256"
 arms=(1-direct 1-compose 1-plan 1-control 2-control 2-plan 2-compose 2-direct)
-if [[ "$dims" == 384 ]]; then
+if [[ "$life" == 1 ]]; then
+    arms=(1-direct-logical 1-plan-logical 1-plan-scan 1-direct-scan
+          2-direct-scan 2-plan-scan 2-plan-logical 2-direct-logical)
+elif [[ "$dims" == 384 ]]; then
     # The smoke fixture does not emit full replacements.
     arms=(1-compose 1-plan 1-control 2-control 2-plan 2-compose)
 fi
@@ -37,15 +42,24 @@ for spec in "${arms[@]}"; do
     plan=0
     compose=0
     direct=0
+    logical=0
+    case "$spec" in *-logical) logical=1 ;; esac
     case "$spec" in
-        *-plan) plan=1 ;;
+        *-plan|*-plan-*) plan=1 ;;
         *-compose) compose=1 ;;
-        *-direct) compose=1; direct=1 ;;
+        *-direct|*-direct-*) compose=1; direct=1 ;;
     esac
     docker run --rm -i --network=none --cpus=4 --memory=8g --memory-swap=8g \
         --tmpfs /runner:exec,size=192m --device-read-iops "$device:300" -v /work -w /work \
         -e "FIXTURE_SHA256=$digest" -e "ANTFLY_BENCH_DENSE_IO_DEVICE=$number" \
-        -e ANTFLY_BENCH_RESTART_PATH=fixture -e ANTFLY_BENCH_COLD_PATCH_CHAIN=1 \
+        -e ANTFLY_BENCH_RESTART_PATH=fixture -e "ANTFLY_BENCH_COLD_PATCH_CHAIN=$((1-life))" \
+        -e "ANTFLY_BENCH_FLATTEN_CHAIN=$life" -e "ANTFLY_BENCH_COLD_FLATTEN=$life" \
+        -e "ANTFLY_BENCH_FLATTEN_HASH=$life" -e "ANTFLY_BENCH_COLD_SUFFIX=$life" \
+        -e "ANTFLY_BENCH_REOPEN_SUFFIX=$life" -e "ANTFLY_BENCH_EVICT_SUFFIX=$life" \
+        -e "ANTFLY_BENCH_COLD_RESTART_SUFFIX=$life" -e "ANTFLY_BENCH_LOGICAL_DELTAS=$logical" \
+        -e "ANTFLY_EXPERIMENT_REOPEN_NODE_PLAN=$life" -e "ANTFLY_EXPERIMENT_FLATTEN_SCAN_PLAN=$life" \
+        -e "ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES=$life" \
+        -e "ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN=$life" -e "ANTFLY_EXPERIMENT_FLATTEN_DIRECTORY_PLAN=$life" \
         -e ANTFLY_BENCH_TIGHT_SCAN_EDGES=1 -e ANTFLY_BENCH_DB_POLICY=1 \
         -e "ANTFLY_BENCH_SYNTHETIC_DIMS=$dims" -e ANTFLY_BENCH_SYNTHETIC_ROWS=4096 \
         -e ANTFLY_CHECKPOINT_PREFIX=3840 -e ANTFLY_BENCH_WAL_CONTROL=1 -e "ANTFLY_BENCH_WAL_DIRECT=$direct" \
@@ -66,4 +80,4 @@ for spec in "${arms[@]}"; do
     echo "$spec"
     grep -E '^checkpoint_(patch_audit|composed|cold|suffix arm=delta)' "$log"
 done
-python3 "$(dirname "$0")/hbc_compose.py" "$out" >"$out/summary.json"
+"${PYTHON:-python3}" "$(dirname "$0")/hbc_compose.py" "$out" >"$out/summary.json"

@@ -3645,6 +3645,38 @@ class CompareTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid worker clock"):
                 worker_windows(root, "x", samples)
 
+    def test_broad_defer_needs_both_isolated_effects(self):
+        arms = ("shipping", "broad", "defer_wide", "broad_defer")
+        trials = {arm: fixture(arm) for arm in arms}
+        self.assertEqual(
+            arm_args("broad_defer"), arm_args("broad") + arm_args("defer_wide")
+        )
+        for arm, (_, metrics) in trials.items():
+            metrics["checkpoint_bytes_per_row"] = 10 if arm == "shipping" else 8
+            metrics["checkpoint_work"] = {
+                "broad_eligible_layouts": {
+                    "full" if "broad" in arm else "delta": {"count": 1}
+                }
+            }
+            if "defer" in arm:
+                metrics["checkpoint_work"].update(
+                    events={"wide_resumed": 1},
+                    resumed_layouts={"advanced": {"count": 1}},
+                )
+
+        def issues():
+            return compare(trials, policy="broad_defer")["arms"]["broad_defer"][
+                "review"
+            ]
+
+        self.assertNotIn("checkpoint_policy_not_exercised", issues())
+        self.assertIn("no_faster_convergence_vs_broad", issues())
+        self.assertIn("no_saving_checkpoint_bytes_per_row_vs_defer_wide", issues())
+        trials["broad_defer"][1]["checkpoint_work"]["broad_eligible_layouts"].clear()
+        self.assertIn("checkpoint_policy_not_exercised", issues())
+        trials["defer_wide"][1]["checkpoint_work"]["resumed_layouts"].clear()
+        self.assertIn("missing_isolated_effect_defer_wide", issues())
+
     def test_defer_wide_requires_resumption(self):
         trials = {a: fixture(a) for a in ("shipping", "defer_wide")}
 
