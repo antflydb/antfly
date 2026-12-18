@@ -239,6 +239,46 @@ class Lifecycle(unittest.TestCase):
             return "\n".join(output)
 
         base, planned = planner_log(0), planner_log(1)
+
+        def focused(text):
+            waves = "\n".join(
+                f"checkpoint_focused_wave phase={phase} pass={i} rows=4096 segments={count} queries=16 hits10=100 hits100=1200 p50_ns=1 p95_ns=3"
+                for phase, count in (
+                    ("fragmented", 4),
+                    ("consolidated", 1),
+                    ("reopened", 1),
+                )
+                for i in (0, 1)
+            )
+            text = text.replace("1 passed;", waves + "\n1 passed;")
+            return "checkpoint_focused schedules=3\n" + "\n".join(
+                line
+                for line in text.splitlines()
+                if not any(
+                    "schedule=" + arm + " " in line
+                    for arm in ("final_only", "deltas", "alternate")
+                )
+            )
+
+        left, right = focused(base), focused(planned)
+        self.assertTrue(
+            compare_record_plans(left, right, focused=True)["control"]["focused"]
+        )
+        with self.assertRaises(ValueError):
+            compare_record_plans(left, right)
+        for bad in (
+            planned,
+            right.replace("schedule=regroup", "schedule=other"),
+            right.replace("changed=1", "changed=0"),
+            right.replace("checkpoint_focused", "missing"),
+            right.replace("schedules=3", "schedules=4"),
+            right.replace("phase=reopened", "phase=fragmented"),
+            right.replace("hits10=100", "hits10=99", 1),
+            right.replace("hits100=1200", "hits100=1199"),
+            right.replace("p95_ns=3", "p95_ns=0"),
+        ):
+            with self.assertRaises(ValueError):
+                compare_record_plans(left, bad, focused=True)
         edges = planner_log(1, 4096)
         reuse = planner_log(1, 4096, 1)
         result = compare_record_plans(planned, edges, reuse)

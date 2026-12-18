@@ -17,7 +17,7 @@
 # Run from zig/ after install-checkpoint-layout-bench.
 set -euo pipefail
 mode=${3:-quick}
-[[ $mode == captures || $mode == quick || $mode == extended || $mode == chains || $mode == planner || $mode == readers ]] || exit 2
+[[ $mode == captures || $mode == quick || $mode == extended || $mode == chains || $mode == planner || $mode == readers || $mode == focused ]] || exit 2
 bin=$1
 out=$2
 mkdir "$out"
@@ -51,17 +51,28 @@ if [[ $mode == captures ]]; then
   exit 0
 fi
 
-if [[ $mode == planner || $mode == readers ]]; then
+if [[ $mode == planner || $mode == readers || $mode == focused ]]; then
   device=${4:?Linux Docker volume device}
   number=${5:?cgroup major:minor}
   [[ -f $bin && $number =~ ^[0-9]+:[0-9]+$ ]] || exit 2
   digest=$(shasum -a 256 "$bin" | awk '{print $1}')
   echo "$digest" >"$out/binary.sha256"
-  for spec in 4096:64 2048:1536; do
+  specs=(4096:64 2048:1536)
+  focused=0
+  if [[ $mode == focused ]]; then
+    specs=(10240:1536)
+    focused=1
+  fi
+  for spec in "${specs[@]}"; do
     rows=${spec%:*}
     dims=${spec#*:}
     arms=(0 1)
     if [[ $mode == readers ]]; then arms=(1 edges inherit); fi
+    prefix=$((rows / 2))
+    if [[ $mode == focused ]]; then
+      arms=(0 1 edges inherit)
+      prefix=8192
+    fi
     for arm in "${arms[@]}"; do
       plan=1 edges=0 inherit=0
       case "$arm" in
@@ -73,6 +84,8 @@ if [[ $mode == planner || $mode == readers ]]; then
       docker run --rm --pull=never -i --network none --cpus 4 --memory 8g --memory-swap 8g \
         --tmpfs /runner:exec,size=192m --device-read-iops "$device:300" -v /work -w /work \
         -e "FIXTURE_SHA256=$digest" -e "ANTFLY_BENCH_DENSE_IO_DEVICE=$number" \
+        -e "ANTFLY_CHECKPOINT_PREFIX=$prefix" -e "ANTFLY_BENCH_FOCUSED_REPLAY=$focused" \
+        -e "ANTFLY_BENCH_SMP_ALLOCATOR=$focused" \
         -e ANTFLY_BENCH_CHECKPOINT_SCHEDULES=1 -e ANTFLY_BENCH_DB_POLICY=1 \
         -e ANTFLY_BENCH_SCHEDULE_REPLAY=1 -e ANTFLY_BENCH_SCHEDULE_BATCH=256 \
         -e "ANTFLY_BENCH_SYNTHETIC_ROWS=$rows" -e ANTFLY_BENCH_RECORDS_PER_CAPTURE=1 \
@@ -92,7 +105,10 @@ if [[ $mode == planner || $mode == readers ]]; then
           exec /runner/fixture --suite-filter "segmented HBC compares checkpoint layouts"
         ' <"$bin" >"$log" 2>&1 || { tail -15 "$log" >&2; exit 1; }
     done
-    if [[ $mode == readers ]]; then
+    if [[ $mode == focused ]]; then
+      python3 -B "$checker" --focused "$out/plan-$dims-0.log" --planned-log "$out/plan-$dims-1.log" >"$out/planner.json"
+      python3 -B "$checker" --focused "$out/plan-$dims-1.log" --reader-logs "$out/plan-$dims-edges.log" "$out/plan-$dims-inherit.log" >"$out/readers.json"
+    elif [[ $mode == readers ]]; then
       python3 -B "$checker" "$out/plan-$dims-1.log" --reader-logs "$out/plan-$dims-edges.log" "$out/plan-$dims-inherit.log" >"$out/plan-$dims.json"
     else
       python3 -B "$checker" "$out/plan-$dims-0.log" --planned-log "$out/plan-$dims-1.log" >"$out/plan-$dims.json"

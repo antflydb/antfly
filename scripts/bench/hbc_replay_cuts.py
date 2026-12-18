@@ -82,7 +82,7 @@ def capture_costs(events, step, n, joined):
     return result
 
 
-def check_schedule(log, *, require_costs=False):
+def check_schedule(log, *, require_costs=False, focused=False):
     records = checkpoint_records(log)
 
     def one(tag):
@@ -111,7 +111,16 @@ def check_schedule(log, *, require_costs=False):
         "missing coalescing contrast",
     )
     runs = [r for k, r in records if k == "schedule"]
-    arms = ("every", "final_only", "deltas", "alternate", "regroup", "records")
+    markers = [r for k, r in records if k == "focused"]
+    require(
+        markers == ([{"schedules": "3"}] if focused else []),
+        "unexpected focused replay mode",
+    )
+    arms = (
+        ("every", "regroup", "records")
+        if focused
+        else ("every", "final_only", "deltas", "alternate", "regroup", "records")
+    )
     require(
         [(r["schedule"], int(r["cut"])) for r in runs]
         == [(a, i) for a in arms for i in range(5)],
@@ -151,6 +160,41 @@ def check_schedule(log, *, require_costs=False):
         in log.split("checkpoint_schedule schedule=records cut=4 ")[-1],
         "missing successful reopen",
     )
+    waves = [r for k, r in records if k == "focused_wave"]
+    lifecycle = {}
+    if focused:
+        phases = ("fragmented", "consolidated", "reopened")
+        require(
+            [(r["phase"], int(r["pass"])) for r in waves]
+            == [(phase, i) for phase in phases for i in (0, 1)],
+            "incomplete focused lifecycle",
+        )
+        hits = set()
+        for r in waves:
+            phase = r["phase"]
+            ten, hundred = int(r["hits10"]), int(r["hits100"])
+            require(
+                int(r["queries"]) == queries
+                and int(r["rows"]) == rows
+                and int(r["segments"]) == (4 if phase == "fragmented" else 1)
+                and 0 <= ten <= 10 * queries
+                and ten <= hundred <= 100 * queries,
+                "inconsistent focused results",
+            )
+            hits.add((ten, hundred))
+            p50, p95 = int(r["p50_ns"]), int(r["p95_ns"])
+            require(0 < p50 <= p95, "invalid focused timing")
+            lifecycle.setdefault(phase, []).append(
+                {
+                    "p50_ns": p50,
+                    "p95_ns": p95,
+                    "recall10": ten / (10 * queries),
+                    "recall100": hundred / (100 * queries),
+                }
+            )
+        require(len(hits) == 1, "recall changed across consolidation")
+    else:
+        require(not waves, "unexpected focused measurements")
     costs = [r for k, r in records if k == "record_cost"]
     require(costs or not require_costs, "missing capture costs")
     return {
@@ -158,6 +202,7 @@ def check_schedule(log, *, require_costs=False):
         "rows": rows,
         "queries": queries,
         "joined_changes": changes,
+        "lifecycle": lifecycle,
         "separated_changes": 0,
         "records_per_cut": n,
     }
@@ -223,7 +268,7 @@ def paired_logical_scans(records, queries):
     return result
 
 
-def compare_record_plans(control, planned, inherited=None):
+def compare_record_plans(control, planned, inherited=None, *, focused=False):
     """Compare installed bytes only for the identical records schedule."""
     identities = []
     reports = {}
@@ -232,7 +277,7 @@ def compare_record_plans(control, planned, inherited=None):
     if inherited is not None:
         trials = (("planned", control), ("edges", planned), ("inherit", inherited))
     for label, log in trials:
-        summary = check_schedule(log, require_costs=True)
+        summary = check_schedule(log, require_costs=True, focused=focused)
         records = checkpoint_records(log)
         fixture = next(r for k, r in records if k == "fixture")
         require(
@@ -369,9 +414,20 @@ def compare_record_plans(control, planned, inherited=None):
             len(cuts) == 5 and not pending and not evicted and not phases,
             "incomplete publication proof",
         )
-        identities.append((fixture, summary["queries"], cuts))
+        quality = summary["lifecycle"].get("fragmented", [{}])[0]
+        identities.append(
+            (
+                fixture,
+                summary["queries"],
+                cuts,
+                quality.get("recall10"),
+                quality.get("recall100"),
+            )
+        )
         reports[label] = dict(
             summary["costs"]["records"],
+            focused=focused,
+            lifecycle=summary["lifecycle"],
             hint_calls=calls,
             hint_bytes=byte_count,
             delta_io=io,
@@ -596,12 +652,23 @@ if __name__ == "__main__":
     pair.add_argument("--planned-log", type=Path)
     pair.add_argument("--reader-logs", type=Path, nargs=2)
     parser.add_argument("--require-paired-scans", action="store_true")
+    parser.add_argument(
+        "--focused",
+        action="store_true",
+        help="Require the three-schedule physical I/O screen",
+    )
     args = parser.parse_args()
+    if args.focused and not (args.reader_logs or args.planned_log):
+        parser.error("--focused requires --reader-logs or --planned-log")
     log = args.log.read_text()
     if args.reader_logs:
-        report = compare_record_plans(log, *(p.read_text() for p in args.reader_logs))
+        report = compare_record_plans(
+            log, *(p.read_text() for p in args.reader_logs), focused=args.focused
+        )
     elif args.planned_log:
-        report = compare_record_plans(log, args.planned_log.read_text())
+        report = compare_record_plans(
+            log, args.planned_log.read_text(), focused=args.focused
+        )
     elif args.shared_capture_log:
         report = compare_record_deltas(
             log, args.shared_capture_log.read_text(), share_captures=True
