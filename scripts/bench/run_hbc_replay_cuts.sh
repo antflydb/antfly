@@ -17,7 +17,7 @@
 # Run from zig/ after install-checkpoint-layout-bench.
 set -euo pipefail
 mode=${3:-quick}
-[[ $mode == quick || $mode == extended || $mode == chains || $mode == planner ]] || exit 2
+[[ $mode == quick || $mode == extended || $mode == chains || $mode == planner || $mode == readers ]] || exit 2
 bin=$1
 out=$2
 mkdir "$out"
@@ -32,7 +32,7 @@ run() {
     "$bin" --suite-filter 'segmented HBC compares checkpoint layouts' >"$out/$name.log" 2>&1
 }
 
-if [[ $mode == planner ]]; then
+if [[ $mode == planner || $mode == readers ]]; then
   device=${4:?Linux Docker volume device}
   number=${5:?cgroup major:minor}
   [[ -f $bin && $number =~ ^[0-9]+:[0-9]+$ ]] || exit 2
@@ -41,8 +41,16 @@ if [[ $mode == planner ]]; then
   for spec in 4096:64 2048:1536; do
     rows=${spec%:*}
     dims=${spec#*:}
-    for plan in 0 1; do
-      log="$out/plan-$dims-$plan.log"
+    arms=(0 1)
+    if [[ $mode == readers ]]; then arms=(1 edges inherit); fi
+    for arm in "${arms[@]}"; do
+      plan=1 edges=0 inherit=0
+      case "$arm" in
+        0) plan=0 ;;
+        edges) edges=1 ;;
+        inherit) edges=1; inherit=1 ;;
+      esac
+      log="$out/plan-$dims-$arm.log"
       docker run --rm --pull=never -i --network none --cpus 4 --memory 8g --memory-swap 8g \
         --tmpfs /runner:exec,size=192m --device-read-iops "$device:300" -v /work -w /work \
         -e "FIXTURE_SHA256=$digest" -e "ANTFLY_BENCH_DENSE_IO_DEVICE=$number" \
@@ -54,6 +62,8 @@ if [[ $mode == planner ]]; then
         -e ANTFLY_BENCH_LOGICAL_DELTAS=0 -e ANTFLY_BENCH_RECORD_HASH=1 \
         -e ANTFLY_BENCH_COLD_PATCH_CHAIN=1 -e "ANTFLY_BENCH_SYNTHETIC_DIMS=$dims" \
         -e "ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=$plan" \
+        -e "ANTFLY_EXPERIMENT_DELTA_SCAN_EDGES=$edges" -e "ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES=$edges" \
+        -e "ANTFLY_EXPERIMENT_REUSE_DELTA_PREFIX=$inherit" \
         "${ANTFLY_BENCH_ALPINE_IMAGE:-alpine:3.22}" sh -ec '
           cat >/runner/fixture
           chmod 500 /runner/fixture
@@ -63,7 +73,11 @@ if [[ $mode == planner ]]; then
           exec /runner/fixture --suite-filter "segmented HBC compares checkpoint layouts"
         ' <"$bin" >"$log" 2>&1 || { tail -15 "$log" >&2; exit 1; }
     done
-    python3 -B "$checker" "$out/plan-$dims-0.log" --planned-log "$out/plan-$dims-1.log" >"$out/plan-$dims.json"
+    if [[ $mode == readers ]]; then
+      python3 -B "$checker" "$out/plan-$dims-1.log" --reader-logs "$out/plan-$dims-edges.log" "$out/plan-$dims-inherit.log" >"$out/plan-$dims.json"
+    else
+      python3 -B "$checker" "$out/plan-$dims-0.log" --planned-log "$out/plan-$dims-1.log" >"$out/plan-$dims.json"
+    fi
   done
   exit 0
 fi

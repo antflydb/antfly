@@ -1257,6 +1257,7 @@ def checkpoint_work(path):
             "reader_captured_costs",
             "reader_resolved_costs",
             "reader_inherited_scans",
+            "reader_prefix_segments",
             "reader_classic_prefix",
             "reader_latest_rows",
             "reader_prior_rows",
@@ -4030,6 +4031,7 @@ POLICY_PARENT = {
     "record_handoff": "record_shared",
     "record_shared_plan": "record_shared_prefix",
     "record_shared_logical": "record_shared_prefix",
+    "planned_prefix": "planned_reserved",
     "planned_paired": "planned_reserved",
     "planned_elastic": "planned_paired",
     "planned_refill": "checkpoint_plan",
@@ -4143,6 +4145,7 @@ def comparison_arms(checkpoint_policies, policy):
             "flatten_members",
             "flatten_stages",
             "delta_paired",
+            "planned_prefix",
             "planned_paired",
             "planned_elastic",
             "paired_members",
@@ -4160,6 +4163,76 @@ def comparison_arms(checkpoint_policies, policy):
             return ("shipping", "broad", "rows")
         return ("shipping", policy)
     return CHECKPOINT_ARMS if checkpoint_policies else ARMS
+
+
+def review_planned_prefix(receipts, report):
+    """Count skipped immutable segments even when no old leaf survives."""
+    flags = report["review"]
+    candidate, metrics = receipts["planned_prefix"]
+    costs = {}
+    skipped = 0
+    for label in ("planned_reserved", "planned_prefix"):
+        receipt, trial = receipts[label]
+        if not receipt.get("_ranking_proof") or receipt[
+            "_ranking_proof"
+        ] != candidate.get("_ranking_proof"):
+            flags.append("missing_or_different_parent_order")
+        stats = trial.get("checkpoint_work", {})
+        work = stats.get("work", {})
+        count = stats.get("events", {}).get("worker.delta.true", 0)
+        prefix = "worker.delta.true.reader_"
+        fields = (
+            "prefix_segments",
+            "latest_rows",
+            "prior_rows",
+            "inherited_scans",
+            "captured_costs",
+        )
+        values = [work.get(prefix + field, {}) for field in fields]
+        blocks = stats.get("stages_ms", {}).get(prefix + "blocks", {})
+        if not count or any(
+            x.get("samples") != count or x.get("total", -1) < 0
+            for x in (*values, blocks)
+        ):
+            flags.append("incomplete_prefix_evidence_" + label)
+            continue
+        segments, latest, prior, inherited, captured = (x["total"] for x in values)
+        if captured or (label == "planned_reserved" and (inherited or segments)):
+            flags.append("contaminated_prefix_" + label)
+        if label == "planned_prefix":
+            skipped = segments
+        if latest <= 0 or blocks["total"] <= 0:
+            flags.append("missing_prefix_work_" + label)
+            continue
+        costs[label] = blocks["total"] / (latest + prior + inherited)
+        pubs = [
+            work.get("published.delta." + field, {})
+            for field in ("page_plan_calls", "scan_edge_bytes", "edge_hint_bytes")
+        ]
+        if (
+            not pubs[0].get("samples")
+            or any(
+                x.get("samples") != pubs[0]["samples"] or not x.get("total")
+                for x in pubs
+            )
+            or pubs[1]["total"] > pubs[2]["total"]
+            or stats.get("events", {}).get("invalid_page_plan")
+        ):
+            flags.append("missing_prefix_planning_" + label)
+    report["reader_blocks_ms_per_directory"] = costs
+    if len(costs) == 2 and costs["planned_prefix"] >= costs["planned_reserved"]:
+        flags.append("no_prefix_preparation_saving")
+    for label in ("shipping", "planned_reserved"):
+        for field in (
+            "guest_reads_per_row",
+            "reads_per_row_through_validation",
+            "guest_write_bytes_per_row",
+            "write_bytes_per_row_through_validation",
+        ):
+            ratio = 1.05 if "write_bytes" in field else 1
+            if not 0 < metrics.get(field, 0) < ratio * receipts[label][1].get(field, 0):
+                flags.append("prefix_" + field + "_vs_" + label)
+    return skipped
 
 
 def review_classic_inheritance(receipts, report):
@@ -5646,6 +5719,8 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("wide_resumed")
                 ):
                     report["review"].append("contaminated_wide_control")
+            elif arm == "planned_prefix":
+                triggered = review_planned_prefix(receipts, report)
             elif arm == "classic_inherit":
                 triggered = review_classic_inheritance(receipts, report)
             elif arm == "delta_write_slice":
