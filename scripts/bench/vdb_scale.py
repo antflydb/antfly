@@ -1472,11 +1472,19 @@ def write_phase_report(path, token, interval):
 
     phases = []
     events = Counter()
+    readers = Counter()
     for line in write_trace(path, token):
         marker = re.search(r"\bantfly_stall_([a-z_]+) ", line)
         if not marker or line.count("antfly_stall_") != 1:
             continue
         events[marker[1]] += 1
+        if marker[1] in ("reader", "last_reader"):
+            field = "operation" if marker[1] == "reader" else "activity"
+            label = re.search(
+                rf"\b{field}=([A-Za-z_][A-Za-z_0-9]{{0,95}})(?=\s|$)", line
+            )
+            if label:
+                readers[f"{marker[1]}.{label[1]}"] += 1
         if marker[1] != "phase":
             continue
         fields = dict(re.findall(r"\b(\w+)=(\S+)", line))
@@ -1496,6 +1504,7 @@ def write_phase_report(path, token, interval):
     result = {
         "request_ms": elapsed_ms,
         "events": dict(events),
+        "apply_wait_readers": dict(readers),
         "phase_count": len(phases),
     }
     if len(phases) < 2:
@@ -1506,6 +1515,74 @@ def write_phase_report(path, token, interval):
         "span_exceeds_client_interval": span_ms > elapsed_ms + 1,
         "phase_gaps": gaps,
     }
+
+
+def bound_probe_gaps(report, interval, probe):
+    """Bound overlap without assuming a shared host/guest clock origin."""
+    if "phase_gaps" not in report:
+        return
+    begin, end = interval
+    slack = (end - begin) * 1000 - report["observed_ms"]
+    if slack < 0:
+        report["probe_bounds_unavailable"] = "server span exceeds request"
+        return
+    # The first event must be inside [0, slack] on the client timeline.
+    # For each gap the overlap is minimized at one of those two extremes.
+    left, right = ((t - begin) * 1000 for t in probe)
+    start = 0.0
+    for gap in report["phase_gaps"]:
+        stop = start + gap["ms"]
+        earliest = min(stop, right) - max(start, left)
+        latest = min(stop + slack, right) - max(start + slack, left)
+        gap["min_overlap_ms"] = max(0, min(earliest, latest))
+        gap["max_overlap_ms"] = max(
+            0, min(stop + slack - left, right - start, gap["ms"], right - left)
+        )
+        start = stop
+
+
+def probe_phase_report(root, tokens, intervals):
+    """Contrast the largest single intersection with the slowest unexposed write."""
+    if len(tokens) < len(intervals) or len(set(tokens)) != len(tokens):
+        raise ValueError("ambiguous write tokens")
+    probes = []
+    with (root / "progress.jsonl").open() as stream:
+        for line in stream:
+            rec = json.loads(line)
+            if rec.get("witness_scheduled"):
+                pair = rec.get("witness_s", {}).get("vector_probe")
+                if (
+                    not pair
+                    or not (0 <= pair[0] <= pair[1] and math.isfinite(pair[1]))
+                    or (probes and probes[-1][1] > pair[0])
+                ):
+                    raise ValueError("missing or invalid vector probe window")
+                probes.append(pair)
+    best = control = None
+    for i, (begin, end) in enumerate(intervals):
+        exposed = False
+        for left, right in probes:
+            duration = min(end, right) - max(begin, left)
+            if duration > 0:
+                exposed = True
+                if best is None or duration > best[0]:
+                    best = duration, i, (left, right)
+        if not exposed and (control is None or end - begin > control[0]):
+            control = end - begin, i
+
+    def phases(i):
+        return write_phase_report(root / "server.log", tokens[i], intervals[i])
+
+    result = {"probes": len(probes), "overlap": None, "outside": None}
+    if best:
+        duration, i, probe = best
+        report = phases(i)
+        report["overlap_ms"] = duration * 1000
+        bound_probe_gaps(report, intervals[i], probe)
+        result["overlap"] = report
+    if control:
+        result["outside"] = phases(control[1])
+    return result
 
 
 def prefix_questions(questions, data, rows, manifest, *, replay_probe=False):
@@ -2409,6 +2486,10 @@ def run(a):
                         root / "server.log",
                         tokens[-1],
                         (failed["begin_s"], failed["end_s"]),
+                    )
+                if write_intervals and (root / "progress.jsonl").exists():
+                    receipt["probe_write_trace"] = probe_phase_report(
+                        root, tokens, write_intervals
                     )
             except (OSError, ValueError) as exc:
                 receipt["trace_error"] = type(exc).__name__
