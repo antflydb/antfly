@@ -981,12 +981,13 @@ pub const UserManager = struct {
         try self.addPermissionToSubjectUnlocked(username, permission);
     }
 
-    pub fn policyStamp(self: *UserManager, username: []const u8) ![80]u8 {
+    pub fn userWithPolicyStamp(self: *UserManager, username: []const u8) !struct { user: User, stamp: [80]u8 } {
         var receiver = try self.io_borrow.receive();
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
         defer self.mutation_mutex.unlock(io);
-        return self.policyStampUnlocked(username);
+        const stamp = try self.policyStampUnlocked(username);
+        return .{ .user = try self.cloneUserUnlocked(username), .stamp = stamp };
     }
 
     fn policyStampUnlocked(self: *UserManager, username: []const u8) ![80]u8 {

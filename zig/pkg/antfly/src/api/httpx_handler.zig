@@ -15673,22 +15673,19 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        var user = manager.getUser(user_name) catch |err| switch (err) {
+        var snapshot = manager.userWithPolicyStamp(user_name) catch |err| switch (err) {
             error.UserNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             },
             else => return err,
         };
-        defer user.deinit(alloc);
+        defer snapshot.user.deinit(manager.alloc);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
-        const stamp = try manager.policyStamp(user_name);
-        const instance = std.fmt.bytesToHex(user.instance_id, .lower);
-        if (!std.mem.eql(u8, stamp[0..32], &instance)) return ctx.status(409).text("user changed");
         try ctx.setHeader("Cache-Control", "no-store");
-        try ctx.setHeader("X-Antfly-Policy-Stamp", try alloc.dupe(u8, &stamp));
-        const generated = try http_server_mod.userToOpenApi(arena_impl.allocator(), user);
+        try ctx.setHeader("X-Antfly-Policy-Stamp", try alloc.dupe(u8, &snapshot.stamp));
+        const generated = try http_server_mod.userToOpenApi(arena_impl.allocator(), snapshot.user);
         return ctx.openApiJson(generated);
     }
 

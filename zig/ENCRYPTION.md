@@ -6557,6 +6557,28 @@ coordinator still owns its own users and roles. A revocation on one
 coordinator does not edit another coordinator's independent accounts.
 Writes already admitted to Raft continue through deterministic replay.
 
+Use [revoke_cluster_access.py](../scripts/revoke_cluster_access.py) with
+Python and Requests to remove one direct assignment on every listed
+coordinator. Supply the password through `ANTFLY_POLICY_ADMIN_PASSWORD`
+and use direct HTTPS origins. Review the plan before applying it.
+
+```sh
+set -- --coordinator https://data1.example.org --coordinator https://data2.example.org \
+  --admin operator --user reader --role decrypt
+python3 scripts/revoke_cluster_access.py "$@" > revoke.json
+python3 scripts/revoke_cluster_access.py "$@" --apply revoke.json
+```
+
+For a scoped table permission replace `--role decrypt` with
+`--database default --namespace public --table orders`. Each conditional
+delete checks the user identity, process incarnation and policy revision
+under the local mutation lock. A partial run can be retried with the same
+plan. Review a fresh plan if a pending assignment changed or its process
+restarted. The final read checks removal on each listed coordinator.
+Inventory completeness, concurrent changes after each check and access
+through other grants require separate review. There is no cluster-wide
+atomic commit.
+
 The query coordinator also carries its release check through derived
 search requests. It checks source and graph permissions before rendering
 custom reranker templates and again before handing candidates to the
@@ -8426,6 +8448,12 @@ even when the current generation has already been rewrapped. Secondary
 indexes that inherit a primary key need no separate envelope. A scan
 cannot prove a whole directory was never removed. Reconcile it with the
 planned voter inventory before retirement.
+
+Raft and QuePaxa use the same managed image classifier during apply.
+Raft peer admission and retained payload verification also check the
+portable format version. A truncated or unsupported portable header
+cannot be accepted as a plaintext checkpoint. The classifier selects
+the reader. Authentication still runs when opening the image.
 
 Each local Raft snapshot payload carries a separate wrapped key. Keep
 its historical WAL wrapping key until every dependent snapshot has been
@@ -10943,6 +10971,14 @@ stops enrollment. A cluster that supports key enrollment at 300 can stage
 the verifier and renew it after upgrading. QuePaxa still checks its own
 catalog command allowlist.
 
+Decoder 354 requires an ML-DSA-87 countersignature on fresh standalone
+native reporter registrations for enrolled roots. The owner obtains
+the pinned key ID through a catalog projection. Metadata rechecks the
+enrollment when admitting the registration. If a restart left an
+unfinished registration under an older activation, startup first
+replays that cursor under the previous policy with the physical lease.
+It then upgrades before preparing a fresh reporter.
+
 Upgrade native data owners to restore capability 6 before activating
 decoder 343. When an owner with an enrolled ML-DSA-87 key publishes
 a native foreign-key parent or source receipt, metadata requires a
@@ -11600,7 +11636,11 @@ For rolling rotation, include `voter_recovery.rolling` in the
 [fleet plan](../docs/reference/s3-storage.md) starting at version 4.
 Pin membership, quorum per consensus group and restart order. Require
 operator evidence of replacement-only recovery on every voter and a
-second round of direct reads after the final restart.
+second round of direct reads after the final restart. Pin each voter's
+exact successor key set with `voter_recovery.rolling[cluster].keyrings`
+to reject extra keys as well as missing keys. Include pending voters.
+Version 3 resume checkpoints bind retirement blockers to the evidence.
+Regenerate earlier PR checkpoints before resuming.
 
 For fleet retirement use a version 3 through 7 plan with independent inventory files
 for local, EBS, AWS Backup, S3 and GCS scopes. The verifier hashes each
