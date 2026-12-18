@@ -75,7 +75,7 @@ pub fn supportsPreparedDenseRuntimeConfig(config: gpt_mod.Config) bool {
 /// Apple Silicon systems to retain all packed experts and backend descriptors.
 pub fn supportsPreparedA4bRuntimeConfig(config: gpt_mod.Config) bool {
     if (!isQualifiedA4bArchitecture(config)) return false;
-    if (getenvBool("ANTFLY_METAL_DISABLE_A4B_PREPARED_DECODE")) return false;
+    if (@import("../util/resident_experts.zig").scheduleOff("prepared_decode")) return false;
     // Keep the backend-owned A4B frame independent from the qualified
     // high-memory bundle until its token-level parity gate passes.  This also
     // gives us a stable, same-binary rollback/control lane while iterating on

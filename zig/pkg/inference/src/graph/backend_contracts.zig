@@ -122,6 +122,43 @@ pub fn effectiveCudaA4bRequest(request: ?A4bInferenceRequest) A4bInferenceReques
     return effective;
 }
 
+/// A CUDA request without a memory or KV budget gets the qualified envelope
+/// plus a larger KV cache where the device has room for it. The non-KV part
+/// (resident experts, dense weights, overhead) is the qualified envelope's,
+/// so only the cache grows: the streamed 1 GiB cap held prompts to about
+/// 2200 tokens.
+pub const cuda_a4b_max_kv_budget_mb: u32 = 8 * 1024;
+pub const cuda_a4b_device_headroom_mb: u32 = 4 * 1024;
+
+pub fn deviceSizedCudaA4bRequest(request: ?A4bInferenceRequest, device_bytes: u64) ?A4bInferenceRequest {
+    const base = request orelse A4bInferenceRequest{};
+    if (base.memory_budget_mb != 0 or base.kv_budget_mb != 0 or base.residency_mode == .streamed or device_bytes == 0) return request;
+    const device_mb = device_bytes / (1024 * 1024);
+    const default_kv_mb: u64 = A4bInferenceConfig.kvBudgetBytesForBudget(@as(u64, qualified_cuda_a4b_memory_budget_mb) * 1024 * 1024) / (1024 * 1024);
+    const fixed_mb = @as(u64, qualified_cuda_a4b_memory_budget_mb) - default_kv_mb;
+    const room_mb = device_mb -| (fixed_mb + cuda_a4b_device_headroom_mb);
+    const kv_mb = @min(room_mb, cuda_a4b_max_kv_budget_mb);
+    if (kv_mb <= default_kv_mb) return request;
+    var sized = base;
+    sized.kv_budget_mb = @intCast(kv_mb);
+    sized.memory_budget_mb = @intCast(fixed_mb + kv_mb);
+    return sized;
+}
+
+test "CUDA A4B KV grows with device room and leaves the qualified non-KV envelope" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    const large = deviceSizedCudaA4bRequest(null, 128 * gib).?;
+    try std.testing.expectEqual(cuda_a4b_max_kv_budget_mb, large.kv_budget_mb);
+    try std.testing.expectEqual(qualified_cuda_a4b_memory_budget_mb - 1024 + cuda_a4b_max_kv_budget_mb, large.memory_budget_mb);
+    const config = try buildCudaA4bInferenceConfig(large, qualified_a4b_geometries[0]);
+    try std.testing.expectEqual(A4bResidencyMode.resident, config.residency_mode);
+    // A 24 GiB device keeps the qualified envelope's 1 GiB cache.
+    try std.testing.expect(deviceSizedCudaA4bRequest(null, 20 * gib) == null);
+    // Explicit budgets and streamed requests are left alone.
+    try std.testing.expectEqual(@as(u32, 4096), deviceSizedCudaA4bRequest(.{ .kv_budget_mb = 4096 }, 128 * gib).?.kv_budget_mb);
+    try std.testing.expectEqual(@as(u32, 0), deviceSizedCudaA4bRequest(.{ .residency_mode = .streamed }, 128 * gib).?.kv_budget_mb);
+}
+
 /// The Metal envelope a request without a budget gets on a machine with room
 /// for every expert: the qualified resident lane, which decodes about ten
 /// times faster than the 2 GiB streamed floor.

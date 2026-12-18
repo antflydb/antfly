@@ -12732,8 +12732,7 @@ test "metal runtime source narrowly gates the small-row split GQA route" {
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "const bool legacy_geometry = num_heads == 8u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "const bool a4b_geometry = num_heads == 16u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "num_kv_heads == 8u && head_dim == 256u && sliding_window == 1024u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_ENABLE_A4B_DECODE_GQA_SPLIT"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_DISABLE_A4B_DECODE_GQA_SPLIT"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "\"decode_gqa_split\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "q_len > 2u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "output_offset % (4u * sizeof(float)) != 0u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "head_dim == 256u && sliding_window == 512u"));

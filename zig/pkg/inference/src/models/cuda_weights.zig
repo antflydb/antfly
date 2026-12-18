@@ -116,7 +116,11 @@ pub fn resolveCudaA4bGptInferenceConfig(
         if (request != null) effective else null,
         artifact_qualified,
     )) orelse return null;
-    return try backend_contracts.buildCudaA4bInferenceConfig(request, detected.geometry);
+    // Tests resolve against the qualified envelope; the device sizing has its
+    // own test in backend_contracts.
+    const device_bytes: u64 = if (@import("builtin").is_test) 0 else @import("../backends/backends.zig").cudaDeviceMemoryBytes(.cuda);
+    const sized = backend_contracts.deviceSizedCudaA4bRequest(request, device_bytes);
+    return try backend_contracts.buildCudaA4bInferenceConfig(sized, detected.geometry);
 }
 
 pub fn cudaProfileForArch(

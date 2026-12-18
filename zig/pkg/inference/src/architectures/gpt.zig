@@ -4089,12 +4089,12 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     const frame_needed = cb.kind() == .metal and isDecodeStep(decode_context) and
         decode_context.?.plain_kv == null and
         gemma4_runtime.isQualifiedA4bArchitecture(config) and
-        !getenvBool("ANTFLY_METAL_DISABLE_A4B_LAYER_FRAME") and
-        !getenvBool("ANTFLY_METAL_DISABLE_A4B_FORWARD_FRAME");
+        !@import("../util/resident_experts.zig").scheduleOff("layer_frame") and
+        !@import("../util/resident_experts.zig").scheduleOff("forward_frame");
     const a4b_metal_prefill = cb.kind() == .metal and batch == 1 and trace_sink == null and
         decode_context != null and decode_context.?.attention_mode == .paged_prefill and query_seq_len > 1 and
         gemma4_runtime.isQualifiedA4bArchitecture(config) and resident_experts.fastPathFor(config.resident_experts) and
-        !getenvBool("ANTFLY_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME");
+        !@import("../util/resident_experts.zig").scheduleOff("prefill_layer_frame");
     const prefill_frame_layers: usize = if (a4b_metal_prefill) blk: {
         // These resident prompt chunks fit one command frame on the qualified M4 Max.
         const resident_chunk = resident_experts.resident_decode_request and
@@ -7285,10 +7285,10 @@ fn decoderBlock(
         if (cb.kind() != .metal) break :regime null;
         const decode = isDecodeStep(decode_context);
         if (decode and gemma4_runtime.isQualifiedA4bArchitecture(config) and
-            !getenvBool("ANTFLY_METAL_DISABLE_A4B_LAYER_FRAME")) break :regime .decode;
+            !@import("../util/resident_experts.zig").scheduleOff("layer_frame")) break :regime .decode;
         if (batch == 1 and decode_context != null and decode_context.?.attention_mode == .paged_prefill and
             decode_context.?.query_sequence_len > 1 and gemma4_runtime.isQualifiedA4bArchitecture(config) and
-            !getenvBool("ANTFLY_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME") and
+            !@import("../util/resident_experts.zig").scheduleOff("prefill_layer_frame") and
             (getenvBool("ANTFLY_METAL_ENABLE_A4B_PREFILL_LAYER_FRAME") or
                 resident_experts.fastPathFor(config.resident_experts))) break :regime .prefill;
         if (config.family == .qwen3_vl) {
@@ -7876,7 +7876,7 @@ fn decoderBlockImpl(
         const metal = @import("../ops/metal/families/gemma4.zig");
         if (!metal.prefillSplitHeadsAvailable(cb) or debugTensorStatsEnabled() or debugLastRowEnabled() or shouldDumpGatedLayer(layer) or
             getenvBool("ANTFLY_METAL_DISABLE_PAGED_SLOT_ATTENTION") or getenvBool("ANTFLY_METAL_DISABLE_RUNTIME_ATTENTION_F32") or
-            getenvBool("ANTFLY_METAL_DISABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED") or getenvBool("ANTFLY_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION")) break :fused null;
+            getenvBool("ANTFLY_METAL_DISABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED") or @import("../util/resident_experts.zig").scheduleOff("head_norm_rope_fusion")) break :fused null;
         var weights: [2]CT = undefined;
         var count: usize = 0;
         defer for (weights[0..count]) |weight| cb.free(weight);
@@ -9197,11 +9197,10 @@ fn getenvBool(comptime name: [*:0]const u8) bool {
 fn a4bParallelFfnFusionEnabled(
     cb: *const ComputeBackend,
     config: Config,
-    comptime metal_enable_name: [*:0]const u8,
-    comptime metal_disable_name: [*:0]const u8,
+    comptime property: []const u8,
 ) bool {
     return switch (cb.kind()) {
-        .metal => resident_experts.featureFor(config.resident_experts, metal_enable_name, metal_disable_name),
+        .metal => resident_experts.featureFor(config.resident_experts, property),
         .cuda => true,
         else => false,
     };
@@ -14125,12 +14124,11 @@ fn applyGemmaParallelFfnPreNorms(
     const ordered_prefill = cb.kind() == .metal and rows > 32 and rows <= 896 and
         gemma4_runtime.isQualifiedA4bArchitecture(config) and
         getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_ORDERED_TRIPLE_RMS") and
-        !getenvBool("ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS");
+        !@import("../util/resident_experts.zig").scheduleOff("parallel_ffn_norms");
     if (!ordered_prefill and !a4bParallelFfnFusionEnabled(
         cb,
         config,
-        "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
-        "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS",
+        "parallel_ffn_norms",
     )) return null;
 
     var shared_primary_buf: [256]u8 = undefined;
@@ -14217,8 +14215,7 @@ fn applyGemmaParallelFfnPostResidual(
     if (!a4bParallelFfnFusionEnabled(
         cb,
         config,
-        "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_POST_FUSION",
-        "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_POST_FUSION",
+        "parallel_ffn_post_fusion",
     )) return null;
 
     var shared_primary_buf: [256]u8 = undefined;

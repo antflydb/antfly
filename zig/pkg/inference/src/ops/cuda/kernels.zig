@@ -11216,6 +11216,8 @@ pub const KernelModule = struct {
                         automaticMmaGqaPrefillEnabled() and !pairedF16PrefillLayout(ctx, r) and
                         (r.head_dim <= 256 or (r.head_dim <= 512 and ctx.info.compute_major >= 8)))
                     {
+                        // The 32-row tiles measured no faster (Qwen3 3.6k:
+                        // 5.2 s against 5.1 s).
                         if (mma16_function) |mma_function| {
                             function = mma_function;
                             launch_kind = .prefill_mma;

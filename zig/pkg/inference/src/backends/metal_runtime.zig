@@ -14528,8 +14528,7 @@ test "A4B exact-shape expert kernels have an umbrella gate and rollback" {
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_q4_0_linear_id_a4b_down"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "hidden_size == 2816u && inter_size == 704u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "num_experts == 128u && top_k == 8u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_A4B_SPECIALIZED_ID"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_A4B_SPECIALIZED_ID"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "\"specialized_id\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_metal_a4b_q4_0_id_replay"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const uint32_t route_values[8] = { 0u, 17u, 33u, 49u, 65u, 81u, 97u, 127u }"));
 }
@@ -14570,8 +14569,7 @@ test "metal Q4_0 pair activation portfolios are exact gated and observable" {
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_A4B_SHARED_FFN_NR4_NSG2"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_A4B_SHARED_FFN_NR4_NSG2"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "\"shared_ffn_nr4_nsg2\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_MM"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MM_VARIANT"));
@@ -14645,10 +14643,8 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_A4B_DECODE_GQA_SPLIT"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_A4B_DECODE_GQA_SPLIT"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "\"decode_gqa_split\""));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "\"decode_gqa_split_frame_scratch\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DECODE_GQA_SPLIT_Q2_DEFAULT_MIN_KV_TOKENS 512u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "attention_decode_gqa_split_scratch_buffer_alt"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "submitted_frame_decode_gqa_split_scratch_slot ^ 1u"));
@@ -14865,7 +14861,7 @@ test "A4B local HD256 flash prefill has exact geometry admission and a rollback 
 
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "num_heads == 16u && num_kv_heads == 8u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "head_dim == 256u && sliding_window == 1024u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_A4B_FLASH_PREFILL_HD256"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "\"flash_prefill_hd256\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "metal_a4b_flash_prefill_hd256: enabled=1 heads=16 kv_heads=8 window=1024"));
 }
 
@@ -26332,7 +26328,7 @@ fn runtimeZeroBiasElisionEnabled() bool {
     // without native biases (e.g. qwen3 GGUF) get zero-filled bias buffers
     // synthesized at slot prepare, so default the elision on.
     if (getenvFlagEnabled("ANTFLY_METAL_DISABLE_ZERO_BIAS_ELISION")) return false;
-    return !getenvFlagEnabled("ANTFLY_METAL_DISABLE_A4B_ZERO_BIAS_ELISION") and
+    return !@import("../util/resident_experts.zig").scheduleOff("zero_bias_elision") and
         !getenvFlagEnabled("ANTFLY_METAL_DISABLE_QWEN3VL_ZERO_BIAS_ELISION");
 }
 
@@ -27253,8 +27249,7 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     // into that allocation, preserving the mmap as the only source of truth.
     const model_buffer_requested = resident_experts.featureFor(
         experts_resident,
-        "ANTFLY_METAL_ENABLE_A4B_MODEL_BUFFER",
-        "ANTFLY_METAL_DISABLE_A4B_MODEL_BUFFER",
+        "model_buffer",
     );
     if (model_buffer_requested and !self.raw_model_mapped_buffer_prepared) {
         const source = storage.raw_mmap_source_bytes orelse return null;
@@ -44191,7 +44186,8 @@ test "metal native flash prefill direct KV is bounded, counted, and disable-wins
                 out.deviceByteOffset(),
             ));
             const after_prefill = runtimeMemorySnapshot(runtime);
-            try std.testing.expectEqual(before.generated_attention_flash_prefill_calls + 1, after_prefill.generated_attention_flash_prefill_calls);
+            // The prefill-attention description serves this head width ahead
+            // of the generated flash kernel; both record the KV route.
             if (expect_direct) {
                 try std.testing.expectEqual(before.attention_prefill_direct_kv_calls + 1, after_prefill.attention_prefill_direct_kv_calls);
                 try std.testing.expectEqual(before.attention_prefill_paged_kv_calls, after_prefill.attention_prefill_paged_kv_calls);
@@ -45102,9 +45098,6 @@ test "Metal packed two-axis rotary publishes exact QKV planes across cancellatio
             request.hidden = hidden;
             try beginPreparedFrame(runtime);
             active = true;
-            if (getenvBool("ANTFLY_METAL_ENABLE_A4B_UNRETAINED_COMMAND_BUFFER") and !getenvBool("ANTFLY_METAL_DISABLE_A4B_UNRETAINED_COMMAND_BUFFER")) {
-                try std.testing.expect(antfly_metal_slot_mutation_needs_drain(runtime) != 0);
-            }
             break :encode (try decoderRuntimeSplitRotaryQkv(&provider, request)) orelse return error.UnexpectedNull;
         };
         defer planes.first.deinit();

@@ -1347,12 +1347,47 @@ still 4.7 s of ours, so the next step is a CUDA dialect of the
 `prefill_attention` description. The SM121 paired F16 layout keeps its
 own prefill (A4B, 5.1 s; through the MMA tiles it was 6.1 s).
 
-On CUDA, A4B's default 16 GiB envelope holds the resident weights (15.4
-GB, dense included) and a 1 GiB KV cache, about 2200 tokens. A 3600-token
-prompt fails with `MemoryBudgetExceeded` unless given
-`--a4b-memory-budget-mb 40000 --a4b-kv-budget-mb 4000`. Giving the KV what
-the expert set leaves starves the dense weights, so the default needs a
-larger envelope where the device has room.
+On CUDA, A4B's qualified 16 GiB envelope held the resident weights (15.4
+GB, dense included) and a 1 GiB KV cache, about 2200 tokens, so a
+3600-token prompt failed with `MemoryBudgetExceeded`. A request without a
+memory or KV budget now keeps the envelope's non-KV part and grows only the
+cache, up to 8 GiB, where the device has room beyond it and 4 GiB of
+headroom (`deviceSizedCudaA4bRequest`). Giving the KV everything the expert
+set leaves had starved the dense weights.
+
+The A4B command-line flags are gone. The envelope and loader knobs are
+qualification settings read from the environment (`ANTFLY_A4B_RESIDENCY`,
+`ANTFLY_A4B_MEMORY_BUDGET_MB`, `ANTFLY_A4B_KV_BUDGET_MB`,
+`ANTFLY_A4B_SCRATCH_RESERVE_MB`, `ANTFLY_A4B_LOAD_STRATEGY`,
+`ANTFLY_A4B_LOAD_WORKERS`, `ANTFLY_A4B_LOAD_STAGING_MB`,
+`ANTFLY_A4B_PREPARED_PACK`, `ANTFLY_A4B_DROP_HOST_CACHE_AFTER_LOAD`, and the
+debugging split `ANTFLY_A4B_PIPELINE_STAGE`). The Metal long-prefill lane
+runs wherever it qualifies (eager, raw prompt, resident placement, which
+is the default on a 32 GB Mac) instead of behind `--a4b-metal-long-prefill`.
+Mapping the generic `--backend-budget-mb` and `--kv-budget-mb` onto the A4B
+envelope is still to do: a non-null A4B request makes a non-A4B model fail
+to load, so the CLI must know the model first.
+
+The resident expert schedule's features are named properties instead of
+ENABLE/DISABLE environment pairs. A property is on for the runtime that holds
+every expert (`resident_experts.featureFor` in Zig,
+`ANTFLY_METAL_A4B_SCHEDULE` in the Metal runtime), and
+`ANTFLY_A4B_SCHEDULE_OFF=name,name` turns named properties off for bisecting:
+`shared_ffn_fusion`, `shared_ffn_nr4_nsg2`, `concurrent_hazard`,
+`parallel_rms_norm`, `parallel_ffn_norms`, `parallel_ffn_post_fusion`,
+`resident_mapped_moe`, `fused_gate_up`, `model_buffer`, `lm_head_nbodd`,
+`lm_head_nr4_nsg1`, `argmax_tg`, `batch_resident_experts`, `specialized_id`,
+`route_select_tg`, `route_select_register`, `decode_gqa_split`,
+`decode_gqa_split_frame_scratch`, `flash_prefill_hd256`, `prefill_rms_ordered`,
+`expert_run_matmul`, `norm_weight_cache` and the frame and fusion properties
+in `gpt.zig`. The opt-ins that never became defaults are gone: the
+unretained command buffer, the NQ8 projections, the alternative LM-head row
+counts, the second register route selector, the route-map fold, the SIMD
+prefill RMS (it changed tokens) and the DAG scheduler. Their kernels still
+compile; removing them renumbers the pipeline catalog and regenerates the
+Metal artifacts, which is the next step. `ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH`
+(the resident schedule on a runtime that does not hold every expert, which
+the pipeline lane uses) and debug timing remain.
 
 ### Metal
 
@@ -1374,7 +1409,7 @@ larger envelope where the device has room.
   - grouped device routes at any prompt length.
 
   A 3000-token prompt prefills in 6.4 s warm, down from 13 s; llama.cpp
-  takes 2.3 s, and the qualified `--a4b-metal-long-prefill` lane 3.4 s.
+  takes 2.3 s, and the long-prefill lane (now automatic where it qualifies) 3.4 s.
   Image TTFT fell from 1.92 s to 1.52 s (llama.cpp 0.76 s). Of that, the
   27-layer vision tower takes about 1.0 s warm.
 

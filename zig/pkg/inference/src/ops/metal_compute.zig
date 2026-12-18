@@ -241,13 +241,13 @@ fn resolveA4bMappedMoeRoute(
 }
 
 fn a4bExpertSlotArenaEnabled() bool {
-    if (getenvBool("ANTFLY_METAL_DISABLE_A4B_EXPERT_SLOT_ARENA")) return false;
+    if (@import("../util/resident_experts.zig").scheduleOff("expert_slot_arena")) return false;
     return getenvBool("ANTFLY_METAL_ENABLE_A4B_EXPERT_SLOT_ARENA");
 }
 
 fn a4bExpertSlotCheckpointReplayEnabled() bool {
     if (!a4bExpertSlotArenaEnabled() or
-        getenvBool("ANTFLY_METAL_DISABLE_A4B_EXPERT_SLOT_CHECKPOINT_REPLAY"))
+        @import("../util/resident_experts.zig").scheduleOff("expert_slot_checkpoint_replay"))
     {
         return false;
     }
@@ -383,19 +383,8 @@ fn residentExpertsFastPathEnabled(self: *const MetalCompute) bool {
     return resident_experts.fastPathFor(self.residentExperts());
 }
 
-pub fn residentExpertsFeatureEnabled(
-    self: *const MetalCompute,
-    comptime enable_name: [*:0]const u8,
-    comptime disable_name: [*:0]const u8,
-) bool {
-    return resident_experts.featureFor(self.residentExperts(), enable_name, disable_name);
-}
-
-pub fn a4bExplicitCandidateEnabled(
-    comptime enable_name: [*:0]const u8,
-    comptime disable_name: [*:0]const u8,
-) bool {
-    return getenvBool(enable_name) and !getenvBool(disable_name);
+pub fn residentExpertsFeatureEnabled(self: *const MetalCompute, comptime property: []const u8) bool {
+    return resident_experts.featureFor(self.residentExperts(), property);
 }
 
 fn donatedSlotAttentionOnFrameEnabled() bool {
@@ -8589,8 +8578,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             num_experts != config.geometry.expert_count or top_k != config.geometry.top_k) return null;
         const resident = residentExpertsFeatureEnabled(
             self,
-            "ANTFLY_METAL_ENABLE_A4B_RESIDENT_MAPPED_MOE",
-            "ANTFLY_METAL_DISABLE_A4B_RESIDENT_MAPPED_MOE",
+            "resident_mapped_moe",
         );
         const route = resolveA4bMappedMoeRoute(config, layer_index, false, resident) catch return null;
         if (route != .resident) return null;
@@ -8907,8 +8895,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const down = (try self.ensurePackedMoeLinearDescriptor(request.w2, request.inter_size, request.hidden_size)) orelse return null;
         const fuse_gate_up = residentExpertsFeatureEnabled(
             self,
-            "ANTFLY_METAL_ENABLE_A4B_FUSED_GATE_UP",
-            "ANTFLY_METAL_DISABLE_A4B_FUSED_GATE_UP",
+            "fused_gate_up",
         ) and mappedMoeGateUpCanFuse(gate, up, request.inter_size);
         var input = try self.ownedDeviceMetalTensorFromCt(request.input);
         defer self.retireTemporaryWorkspaceValue(&input);
@@ -21582,11 +21569,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     ) anyerror!?ops.RmsNormTripleResult {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const ordered_prefill = platform.env.getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_ORDERED_TRIPLE_RMS") and
-            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS");
+            !@import("../util/resident_experts.zig").scheduleOff("parallel_ffn_norms");
         if (!ordered_prefill and !residentExpertsFeatureEnabled(
             self,
-            "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
-            "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS",
+            "parallel_ffn_norms",
         )) return null;
         const input_buf = toBuf(input);
         const first_weight_buf = toBuf(first_weight);
@@ -21604,8 +21590,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (rows == 0 or (rows > 32 and (!ordered_prefill or rows > 896 or dim != 2816))) return null;
         if (rows <= 32 and !residentExpertsFeatureEnabled(
             self,
-            "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
-            "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS",
+            "parallel_ffn_norms",
         )) return null;
         var first_weight_mt = try self.ownedDeviceMetalTensorFromCt(first_weight);
         defer self.retireTemporaryWorkspaceValue(&first_weight_mt);
@@ -21633,8 +21618,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (!residentExpertsFeatureEnabled(
             self,
-            "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_POST_FUSION",
-            "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_POST_FUSION",
+            "parallel_ffn_post_fusion",
         ) or
             request.dim == 0) return null;
         const values = [_]CT{
@@ -21784,12 +21768,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn addScalarOp(ctx: *anyopaque, input: CT, scalar: f32) anyerror!?CT {
         const self: *const MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!(residentExpertsFastPathEnabled(self) or
-            getenvBool("ANTFLY_METAL_ENABLE_A4B_NORM_WEIGHT_CACHE") or
-            getenvBool("ANTFLY_METAL_ENABLE_A4B_RMS_NORM_ADD_FUSION") or
-            getenvBool("ANTFLY_METAL_ENABLE_A4B_HEAD_NORM_ROPE_FUSION") or
-            getenvBool("ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_POST_FUSION")) or
-            getenvBool("ANTFLY_METAL_DISABLE_A4B_NORM_WEIGHT_CACHE")) return null;
+        if (!residentExpertsFastPathEnabled(self) or
+            @import("../util/resident_experts.zig").scheduleOff("norm_weight_cache")) return null;
         return addScalarCacheImpl(ctx, input, scalar);
     }
 
@@ -24561,8 +24541,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (!residentExpertsFeatureEnabled(
             self,
-            "ANTFLY_METAL_ENABLE_A4B_RMS_NORM_ADD_FUSION",
-            "ANTFLY_METAL_DISABLE_A4B_RMS_NORM_ADD_FUSION",
+            "rms_norm_add_fusion",
         )) return null;
         if (dim == 0 or disableRuntimeElementwise()) return null;
         const input_buf = toBuf(input);
@@ -26379,11 +26358,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // the row norm. Outside the A4B fast path only a frame that asked
         // for the parallel row kernels takes it, and only for a single row.
         const parallel_row = self.frame_parallel_row_kernels and rows == 1 and
-            !getenvBool("ANTFLY_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION");
+            !@import("../util/resident_experts.zig").scheduleOff("head_norm_rope_fusion");
         if (!parallel_row and !residentExpertsFeatureEnabled(
             self,
-            "ANTFLY_METAL_ENABLE_A4B_HEAD_NORM_ROPE_FUSION",
-            "ANTFLY_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION",
+            "head_norm_rope_fusion",
         )) return null;
         if (rows == 0 or total_dim == 0 or head_dim == 0 or
             total_dim % head_dim != 0 or rope_dim == 0 or rope_dim > head_dim or
@@ -33166,8 +33144,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             request.rows != 1 or
             !residentExpertsFeatureEnabled(
                 self,
-                "ANTFLY_METAL_ENABLE_A4B_SHARED_FFN_FUSION",
-                "ANTFLY_METAL_DISABLE_A4B_SHARED_FFN_FUSION",
+                "shared_ffn_fusion",
             )))
         {
             return null;
@@ -35353,24 +35330,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 attention.query_sequence_len,
             );
         }
-        const use_a4b_packed_qkv = layer.moe != null and a4bExplicitCandidateEnabled(
-            "ANTFLY_METAL_ENABLE_A4B_PACKED_QKV",
-            "ANTFLY_METAL_DISABLE_A4B_PACKED_QKV",
-        );
-        const use_a4b_kv_direct_write = layer.moe != null and a4bExplicitCandidateEnabled(
-            "ANTFLY_METAL_ENABLE_A4B_KV_DIRECT_WRITE",
-            "ANTFLY_METAL_DISABLE_A4B_KV_DIRECT_WRITE",
-        );
+        const use_a4b_packed_qkv = layer.moe != null and false;
+        const use_a4b_kv_direct_write = layer.moe != null and false;
         if (use_a4b_packed_qkv and !self.a4b_packed_qkv_reported) {
             std.debug.print(
-                "metal_a4b_packed_qkv: enabled=1 class=C rollback=ANTFLY_METAL_DISABLE_A4B_PACKED_QKV\n",
+                "metal_a4b_packed_qkv: enabled=1 class=C off=ANTFLY_A4B_SCHEDULE_OFF:packed_qkv\n",
                 .{},
             );
             self.a4b_packed_qkv_reported = true;
         }
         if (use_a4b_kv_direct_write and !self.a4b_kv_direct_write_reported) {
             std.debug.print(
-                "metal_a4b_kv_direct_write: enabled=1 class=C rollback=ANTFLY_METAL_DISABLE_A4B_KV_DIRECT_WRITE\n",
+                "metal_a4b_kv_direct_write: enabled=1 class=C off=ANTFLY_A4B_SCHEDULE_OFF:kv_direct_write\n",
                 .{},
             );
             self.a4b_kv_direct_write_reported = true;
@@ -36992,15 +36963,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer if (!embedding_ended) self.abortPlannedGraphScopeForSelf(embedding_scope);
         const device_token = request.phase == .step;
         const fuse_a4b_token_embedding_scale = request.contract == .gemma4_a4b_shared_kv and
-            a4bExplicitCandidateEnabled(
-                "ANTFLY_METAL_ENABLE_A4B_EMBED_SCALE_FUSE",
-                "ANTFLY_METAL_DISABLE_A4B_EMBED_SCALE_FUSE",
-            );
+            false;
         const fuse_token_embedding_scale = request.contract != .gemma4_a4b_shared_kv or
             fuse_a4b_token_embedding_scale;
         if (fuse_a4b_token_embedding_scale and !self.a4b_embed_scale_fuse_reported) {
             std.debug.print(
-                "metal_a4b_embed_scale_fuse: enabled=1 class=B rollback=ANTFLY_METAL_DISABLE_A4B_EMBED_SCALE_FUSE\n",
+                "metal_a4b_embed_scale_fuse: enabled=1 class=B off=ANTFLY_A4B_SCHEDULE_OFF:embed_scale_fuse\n",
                 .{},
             );
             self.a4b_embed_scale_fuse_reported = true;
@@ -38611,8 +38579,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
         if (residentExpertsFeatureEnabled(
             self,
-            "ANTFLY_METAL_ENABLE_A4B_RESIDENT_MAPPED_MOE",
-            "ANTFLY_METAL_DISABLE_A4B_RESIDENT_MAPPED_MOE",
+            "resident_mapped_moe",
         )) {
             const config = self.data.a4b_inference orelse return owns_frame;
             if (config.residency_mode == .resident and
@@ -58213,9 +58180,6 @@ test "Metal unknown prepared parameters refresh once per explicit invocation and
         if (metal_runtime_mod.hasActiveFrame(runtime) or metal_runtime_mod.hasSubmittedFrame(runtime)) metal_runtime_mod.flushActiveFrame(runtime) catch @panic("prepared scope test completion failed");
         if (queued) |value| cb.free(value);
     }
-    if (getenvBool("ANTFLY_METAL_ENABLE_A4B_UNRETAINED_COMMAND_BUFFER") and !getenvBool("ANTFLY_METAL_DISABLE_A4B_UNRETAINED_COMMAND_BUFFER")) {
-        if (metal_runtime_mod.antfly_metal_slot_mutation_needs_drain(runtime) == 0) return error.ExpectedActualUnretainedPreparedFrame;
-    }
     queued = (try cb.decoderRuntimeApplyLinear(&.{ .slot = slot, .input = input, .in_dim = 64, .out_dim = 64 })) orelse return error.ExpectedQueuedProjection;
     const next_slot = (try compute.ensureDynamicLinearSlotForPreparation(weight, zero, 64, 64, nextPreparationNonce(), false)) orelse return error.ExpectedPreparedSlot;
     const refreshed = MetalCompute.preparedBindingStamp(&cb, .linear, next_slot).?;
@@ -59221,9 +59185,6 @@ test "Metal escaped backing survives submitted plus active frame cancellation un
         // The ordinary blit uses an unretained reference when that real mode is
         // enabled. Safety reference keeps this regression bounded either way.
         try metal_runtime_mod.beginPreparedFrame(rt);
-        if (getenvBool("ANTFLY_METAL_ENABLE_A4B_UNRETAINED_COMMAND_BUFFER") and !getenvBool("ANTFLY_METAL_DISABLE_A4B_UNRETAINED_COMMAND_BUFFER")) {
-            if (metal_runtime_mod.antfly_metal_slot_mutation_needs_drain(rt) == 0) return error.ExpectedActualUnretainedPreparedFrame;
-        }
         // A genuinely new allocation from THIS active frame cannot be used
         // by the older submitted command buffer and keeps normal hot reuse.
         if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_METAL_BUFFER_REUSE", true)) {
