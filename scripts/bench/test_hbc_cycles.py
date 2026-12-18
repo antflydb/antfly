@@ -21,6 +21,7 @@ import tempfile
 import unittest
 
 from summarize_hbc_cycles import parse, summarize
+from summarize_hbc_edges import Decision
 
 
 def receipt():
@@ -114,7 +115,7 @@ class TestCycles(unittest.TestCase):
                 with redirect_stdout(io.StringIO()):
                     return summarize(folder)
 
-            self.assertTrue(evaluate())
+            self.assertEqual(evaluate(), Decision.INCONCLUSIVE)
             (folder / "2-1.log").write_text("truncated")
             with self.assertRaises(ValueError):
                 summarize(folder)
@@ -124,7 +125,7 @@ class TestCycles(unittest.TestCase):
                         "published queries=2048 p95_us=102",
                         "published queries=2048 p95_us=115",
                     )
-            self.assertFalse(evaluate())
+            self.assertEqual(evaluate(), Decision.INCONCLUSIVE)
             files["2-1.log"] = files["2-1.log"].replace(
                 "ordered_hash=ab12288", "ordered_hash=cd12288"
             )

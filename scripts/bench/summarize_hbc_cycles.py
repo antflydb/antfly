@@ -21,7 +21,7 @@ import re
 from statistics import median
 import sys
 
-from summarize_hbc_edges import paired_interval, paired_order
+from summarize_hbc_edges import Decision, classify, paired_interval, paired_order
 
 
 def one(lines, pattern):
@@ -171,7 +171,7 @@ def summarize(folder):
     if len({tuple(stamps) for stamps, _ in series}) != 1:
         raise ValueError("ordered IDs changed")
     print("ordered digests", *series[0][0])
-    passed = True
+    decision = Decision.PASS if len(order) == 40 else Decision.INCONCLUSIVE
     for key in series[0][1]:
         values = [m[key] for _, m in series]
         off, on = (
@@ -180,23 +180,25 @@ def summarize(folder):
         )
         interval = ""
         if key in ("inserts/s", "next inserts/s") or key.endswith("published p95 us"):
-            low = high = on / off - 1
             if len(order) == 40:
                 low, high = paired_interval(values, order)
                 interval = f" [{low:+.1%},{high:+.1%}]"
-            passed &= low > -0.05 if key.endswith("/s") else high < 0.05
+                outcome = classify(low, high, throughput=key.endswith("/s"))
+                interval += " " + outcome.name
+                decision = max(decision, outcome)
         if key.endswith("published CPU us/query") and len(order) == 40:
             low, high = paired_interval(values, order)
             interval = f" [{low:+.1%},{high:+.1%}]"
-        if key == "checkpoint reads":
-            passed &= on < off
+        if key == "checkpoint reads" and on >= off:
+            print("No checkpoint read saving")
+            decision = max(decision, Decision.INCONCLUSIVE)
         change = f"{on / off - 1:+.1%}" if off else "n/a"
         print(f"{key:26} {off:12.2f} {on:12.2f} {change:>9}{interval}")
-    print("screen" if len(order) == 8 else "paired", "PASS" if passed else "FAIL")
-    return passed
+    print("screen" if len(order) == 8 else "paired", decision.name)
+    return decision
 
 
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit("usage: summarize_hbc_cycles.py DIR")
-    sys.exit(0 if summarize(Path(sys.argv[1])) else 1)
+    sys.exit(summarize(Path(sys.argv[1])).exit_code())

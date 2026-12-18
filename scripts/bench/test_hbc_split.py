@@ -23,7 +23,8 @@ from summarize_hbc_edges import (
     validate_trial,
     paired_interval,
     paired_order,
-    within_budget,
+    Decision,
+    classify,
 )
 from check_hbc_split import compare_lifecycle, lifecycle
 
@@ -61,9 +62,19 @@ def log(text):
 
 class LifecycleRecall(unittest.TestCase):
     def test_steady_regression_budget(self):
-        self.assertTrue(within_budget(100, 104.5))
-        self.assertFalse(within_budget(100, 105))
-        self.assertFalse(within_budget(0, 0))
+        for low, high, expected in (
+            (-0.03, 0.049, Decision.PASS),
+            (0.051, 0.12, Decision.CONFIRMED_REGRESSION),
+            (-0.035, 0.083, Decision.INCONCLUSIVE),
+            (0.05, 0.07, Decision.INCONCLUSIVE),
+            (-0.01, 0.05, Decision.INCONCLUSIVE),
+            (1.05 - 1, 1.05 - 1, Decision.INCONCLUSIVE),
+        ):
+            self.assertEqual(classify(low, high), expected)
+            self.assertEqual(classify(-high, -low, throughput=True), expected)
+        with self.assertRaises(ValueError):
+            classify(0.10, 0.01)
+        self.assertEqual([d.exit_code() for d in Decision], [0, 2, 1])
 
     def test_paired_gate(self):
         order = paired_order("0 1 1 0 " * 10)

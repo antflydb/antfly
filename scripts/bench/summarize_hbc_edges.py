@@ -14,6 +14,8 @@
 # limitations under the License.
 
 import hashlib
+import math
+from enum import IntEnum
 from pathlib import Path
 import re
 from random import Random
@@ -121,8 +123,26 @@ def parse(path, flag):
     return limit, size, metrics
 
 
-def within_budget(off, on):
-    return off > 0 and on * 100 < off * 105
+class Decision(IntEnum):
+    PASS = 0
+    INCONCLUSIVE = 1
+    CONFIRMED_REGRESSION = 2
+
+    def exit_code(self):
+        return (0, 2, 1)[self.value]
+
+
+def classify(low, high, *, throughput=False):
+    if not math.isfinite(low) or not math.isfinite(high) or low > high:
+        raise ValueError("Invalid confidence interval")
+    if throughput:
+        low, high = -high, -low
+    # Subtracting one from a floating point ratio can move an exact tie.
+    if high < 0.05 - 1e-12:
+        return Decision.PASS
+    if low > 0.05 + 1e-12:
+        return Decision.CONFIRMED_REGRESSION
+    return Decision.INCONCLUSIVE
 
 
 def paired_order(text):
@@ -226,7 +246,7 @@ def summarize(folder):
     print("process allocator", policies.pop())
     print(folder, "limit bytes", series[0][0], "segment bytes", series[0][1])
     print("metric                     off         on     change")
-    passed = True
+    decision = Decision.PASS if paired else Decision.INCONCLUSIVE
     for key in series[0][2]:
         off, on = (
             median(row[key] for (_, _, row), arm in zip(series, order) if arm == flag)
@@ -234,8 +254,6 @@ def summarize(folder):
         )
         delta = f"{(on / off - 1):+.1%}" if off else "n/a"
         print(f"{key:24} {off:9.2f} {on:9.2f} {delta:>9}")
-        if key == "published p95 us":
-            passed = within_budget(off, on)
     if paired:
         for metric in (
             "before p95 us",
@@ -248,15 +266,16 @@ def summarize(folder):
         ):
             low, high = paired_interval([row[metric] for _, _, row in series], order)
             print(f"{metric} paired 95% [{low:+.2%}, {high:+.2%}]")
-            if metric == "published p95 us":
-                passed = passed and high < 0.05
-    print("published search p95 regression <5%", "PASS" if passed else "FAIL")
-    return passed
+            if metric in ("published p95 us", "rows/s"):
+                status = classify(low, high, throughput=metric == "rows/s")
+                print(metric, status.name)
+                decision = max(decision, status)
+    print("paired" if paired else "screen", decision.name)
+    return decision
 
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit("usage: summarize_hbc_edges.py SERIES_DIR ...")
     results = [summarize(Path(arg)) for arg in sys.argv[1:]]
-    if not all(results):
-        sys.exit("Published search p95 outside regression budget")
+    sys.exit(max(results).exit_code())
