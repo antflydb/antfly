@@ -198,8 +198,18 @@ def compare_probes(sync_path, async_path, revision, *, report_drift=False):
         k: before[k] - after[k]
         for k in ("ingestion_s", "catchup_s", "elapsed_to_searchable_s")
     }
-    report["observed_write_overlap"] = (
-        after["driver_timing"]["vector_probe_writes"]["writes_overlapping"] > 0
+    # An asynchronous client can still serialize at server admission.
+    # Distinguish dispatch overlap from progress without inferring causation.
+    overlap = after["driver_timing"]["vector_probe_writes"]
+    report["observed_write_overlap"] = overlap["writes_overlapping"] > 0
+    report["async_write_progress"] = (
+        "no_overlap"
+        if not report["observed_write_overlap"]
+        else "completed_inside"
+        if overlap["writes_fully_inside"]
+        else "prior_write_completed"
+        if overlap["writes_completed_by_probe_end"]
+        else "overlap_without_completion"
     )
     report["async_over_sync"] = {
         metric: report["async"][metric] / report["sync"][metric]
