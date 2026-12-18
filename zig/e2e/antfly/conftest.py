@@ -3895,12 +3895,11 @@ def stateful_api(request: pytest.FixtureRequest):
             sync_level: str | None = None,
         ) -> tuple[int, dict]:
             payload: dict[str, object] = {}
-            if read_set:
-                payload["read_set"] = read_set
-            if tables:
-                payload["tables"] = tables
-            if sync_level is not None:
-                payload["sync_level"] = sync_level
+            if read_set is not None or tables is not None or sync_level is not None:
+                payload["read_set"] = read_set or []
+                payload["tables"] = tables or {}
+                if sync_level is not None:
+                    payload["sync_level"] = sync_level
             response = self._request(
                 "POST", f"/transactions/{transaction_id}/commit", payload or None
             )

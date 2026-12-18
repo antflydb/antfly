@@ -3541,10 +3541,46 @@ def test_catalog_graph_metric_actions_follow_identity_after_rename(stateful_api)
 
 
 def test_catalog_transaction_session_keeps_bound_identity_through_rename(stateful_api):
-    api = stateful_api
+    _assert_session_binding(stateful_api, stateful_api.restart_server)
+
+
+@both_replication_backends
+def test_distributed_session_binding_survives_name_reuse(
+    three_by_three_backup_cluster, monkeypatch, request
+):
+    cluster = three_by_three_backup_cluster
+    monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_urls[0])
+    monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
+    api = request.getfixturevalue("stateful_api")
+
+    def reopen():
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False, voters=(0, 1))
+
+    _assert_session_binding(api, reopen, cluster=cluster)
+
+
+def _assert_session_binding(api, reopen, *, cluster=None):
+    def create(name, marker):
+        if cluster is None:
+            api.post(f"/tables/{name}", {})
+            return
+        _create_cluster_table_when_admitted(cluster, api.s, name, {"num_shards": 1})
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(name, shard_count=1), timeout_s=90
+        ), cluster.debug_logs()
+
+        # Exercise the transaction protocol while every voter can attest
+        # support. A cold Raft quorum cannot activate a new wire version.
+        seed = api.begin_transaction_session(sync_level="write")["transaction_id"]
+        status, result = api.commit_transaction_session(
+            seed, tables={name: {"inserts": {"marker": {"id": marker}}}}
+        )
+        assert status == 200, result
+
     original = "txn_catalog_" + uuid.uuid4().hex[:12]
     renamed = original + "_renamed"
-    api.post(f"/tables/{original}", {})
+    create(original, "bound")
     session = api.begin_transaction_session(sync_level="write")
     txn_id = session["transaction_id"]
     api.stage_transaction_session(
@@ -3554,7 +3590,7 @@ def test_catalog_transaction_session_keeps_bound_identity_through_rename(statefu
         f"/databases/default/namespaces/public/tables/{original}/rename",
         {"name": renamed},
     )
-    api.post(f"/tables/{original}", {})
+    create(original, "replacement")
     conflicting_stage = api._request(
         "POST",
         f"/transactions/{txn_id}/stage",
@@ -3565,7 +3601,27 @@ def test_catalog_transaction_session_keeps_bound_identity_through_rename(statefu
     )
     assert conflicting_stage.status_code == 409, conflicting_stage.text
     # Reopen exercises durable bindings, not an in-memory name lookup cache.
-    api.restart_server()
+    reopen()
+
+    if cluster is not None:
+
+        def visible(name, marker):
+            response = api.s.get(
+                api.url + f"/tables/{name}/documents/marker",
+                params={"consistency": "read_index"},
+                timeout=5,
+            )
+            if response.status_code in (404, 503):
+                return False
+            response.raise_for_status()
+            assert response.json() == {"id": marker}
+            return True
+
+        assert wait_until(
+            lambda: visible(renamed, "bound") and visible(original, "replacement"),
+            timeout_s=40,
+        ), cluster.debug_logs()
+
     status, result = api.commit_transaction_session(txn_id)
     assert status == 200, result
     assert original in result["tables"]
@@ -3574,8 +3630,9 @@ def test_catalog_transaction_session_keeps_bound_identity_through_rename(statefu
     retry_status, retry_result = api.commit_transaction_session(txn_id)
     assert retry_status == 200, retry_result
     assert original in retry_result["tables"]
-    api.delete(f"/tables/{original}")
-    api.delete(f"/tables/{renamed}")
+    if cluster is None:
+        api.delete(f"/tables/{original}")
+        api.delete(f"/tables/{renamed}")
 
 
 def test_catalog_write_validation_refreshes_after_schema_change(stateful_api):

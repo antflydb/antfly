@@ -787,6 +787,16 @@ gateway must reject rollback until that process reopens. Both cases roll
 back the second increment, commit and retry through another gateway. The
 final balance must include the first increment exactly once.
 
+The [catalog session test](../../e2e/antfly/test_system_catalog.py) stages
+a write, renames its table and creates a replacement under the original name.
+A second stage targeting the replacement must conflict. After both quorums
+restart, a commit and its retry must preserve the original response name and
+write only to the renamed table. Each table receives a transaction while all
+voters are online. This exercises recovery with an active protocol version.
+In a separate run, a Raft shard that had only received ordinary writes could
+not activate the transaction protocol with one voter offline. Its first BEGIN
+returned an unknown outcome that persisted through 40 seconds of retries.
+
 The stripped ReleaseFast servers at `e038941a8e` also passed the shared
 SQL scope-retirement test on both backends. The test checks that schema
 retirement preserves a sibling table, then drops the database with
