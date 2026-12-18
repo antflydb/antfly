@@ -20,10 +20,55 @@ const Allocator = std.mem.Allocator;
 
 pub const Profile = struct {
     max_concurrent_requests: u16 = 8,
+    /// Optional per-tenant limits shared by all API servers through the
+    /// private grants table. The local admission gate remains in front.
+    cluster_quota: ?Quota = null,
     /// A private, replicated default.public.tenant_grants table. Its ID is
     /// pinned independently of classifications and cannot be tenant-readable.
     grants_table_id: ?u64 = null,
     tables: []const Table,
+
+    pub const Quota = struct {
+        concurrent: u16,
+        requests_per_minute: u32 = 0,
+        lease_ms: u32 = 60000,
+
+        pub const Nonce = [16]u8;
+        const Slot = struct { nonce: Nonce, until_ms: u64 };
+        pub const Ledger = struct {
+            minute: u64,
+            requests: u32,
+            slots: []const Slot,
+
+            // Only an absent row starts empty. Missing fields in a stored
+            // ledger must never erase another ingress's reservations.
+            pub const empty: Ledger = .{ .minute = 0, .requests = 0, .slots = &.{} };
+        };
+
+        /// Compute a new snapshot in the transaction attempt arena. Only a
+        /// committed change can admit work or free a slot.
+        pub fn advance(quota: Quota, a: Allocator, prior: Ledger, nonce: Nonce, now: u64, acquiring: bool) !Ledger {
+            if (prior.slots.len > 256) return error.TenantQuotaUnavailable;
+            var slots: std.ArrayList(Slot) = .empty;
+            var owned = false;
+            for (prior.slots) |slot| {
+                if (slot.until_ms <= now) continue;
+                if (std.mem.eql(u8, &slot.nonce, &nonce)) {
+                    if (acquiring or owned) return error.TenantQuotaUnavailable;
+                    owned = true;
+                } else try slots.append(a, slot);
+            }
+            const minute = @max(prior.minute, now / 60000);
+            var count = if (minute == prior.minute) prior.requests else 0;
+            if (acquiring) {
+                if (slots.items.len >= quota.concurrent or (quota.requests_per_minute != 0 and count >= quota.requests_per_minute))
+                    return error.TenantOverloaded;
+                try slots.append(a, .{ .nonce = nonce, .until_ms = now +| quota.lease_ms });
+                count +|= 1;
+            } else if (!owned) return error.TenantQuotaUnavailable;
+            return .{ .minute = minute, .requests = count, .slots = slots.items };
+        }
+    };
 
     pub const Table = struct {
         table_id: u64,
@@ -45,6 +90,10 @@ pub const Profile = struct {
 
     pub fn validate(self: Profile) !void {
         if (self.max_concurrent_requests == 0 or self.tables.len > 4096 or self.grants_table_id == 0) return error.InvalidConfig;
+        if (self.cluster_quota) |quota| {
+            if (self.grants_table_id == null or quota.concurrent == 0 or quota.concurrent > 256 or quota.lease_ms < 1000 or quota.lease_ms > 300000)
+                return error.InvalidConfig;
+        }
         for (self.tables, 0..) |entry, i| {
             if (entry.table_id == 0 or entry.table_id == self.grants_table_id) return error.InvalidConfig;
             if (entry.audience_scoped and (entry.shared_reference or self.grants_table_id == null)) return error.InvalidConfig;
@@ -158,4 +207,41 @@ test "automatic splits prefer whole tenant boundaries and preserve hot-tenant pr
     for ([_][]const u8{ "t//a", "t/!!/a", "t/YQ", "t/YQ/", "t/AA/d", "legacy" }) |bad| try std.testing.expectEqualStrings(bad, profile.splitKey(17, "", bad));
     try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = profile.tables, .grants_table_id = 17 }).validate());
     try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = &.{.{ .table_id = 17, .audience_scoped = true, .policy_generation = 2, .catalog_epoch = 10 }} }).validate());
+}
+
+test "cluster quota requires a private ledger and bounded leases" {
+    var profile: Profile = .{ .tables = &.{}, .cluster_quota = .{ .concurrent = 1 } };
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    profile.grants_table_id = 17;
+    try profile.validate();
+    for ([_]Profile.Quota{
+        .{ .concurrent = 0 },                  .{ .concurrent = 257 },
+        .{ .concurrent = 1, .lease_ms = 999 }, .{ .concurrent = 1, .lease_ms = 300001 },
+    }) |invalid| {
+        profile.cluster_quota = invalid;
+        try std.testing.expectError(error.InvalidConfig, profile.validate());
+    }
+}
+
+test "cluster quota preserves charges through release and clock rollback, and expires abandoned slots" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const quota: Profile.Quota = .{ .concurrent = 1, .requests_per_minute = 2, .lease_ms = 1000 };
+    const x: Profile.Quota.Nonce = @splat(1);
+    const y: Profile.Quota.Nonce = @splat(2);
+    try std.testing.expectError(error.MissingField, std.json.parseFromSliceLeaky(Profile.Quota.Ledger, a, "{}", .{}));
+    const first = try quota.advance(a, .empty, x, 60000, true);
+    try std.testing.expectError(error.TenantOverloaded, quota.advance(a, first, y, 60999, true));
+    try std.testing.expectError(error.TenantQuotaUnavailable, quota.advance(a, first, x, 61000, false));
+    const second = try quota.advance(a, first, y, 61000, true);
+    try std.testing.expectError(error.TenantQuotaUnavailable, quota.advance(a, second, x, 61001, false));
+    const released = try quota.advance(a, second, y, 61002, false);
+    try std.testing.expectEqual(0, released.slots.len);
+    for ([_]u64{ 59999, 61003, 119999 }) |now| {
+        try std.testing.expectError(error.TenantOverloaded, quota.advance(a, released, x, now, true));
+    }
+    const next = try quota.advance(a, released, x, 120000, true);
+    try std.testing.expectEqual(1, next.requests);
+    try std.testing.expectEqual(2, next.minute);
 }

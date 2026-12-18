@@ -105,3 +105,30 @@ test "full audiences refuse partial results and support deterministic exact fall
     const duplicate = [_][]const Json{ rows[0], rows[0] };
     try std.testing.expectError(error.InvalidSqlParameters, engine.search(a, req, "t", "red", &duplicate, Context{}));
 }
+
+test "published postings exceed the SQL result cap and track retractions by original ordinal" {
+    var source = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer source.deinit();
+    const a = source.allocator();
+    const rows = try a.alloc([]const Json, 10000);
+    const mask = try a.alloc(engine.Match, rows.len);
+    for (rows, mask, 0..) |*row, *match, i| {
+        const id = try std.fmt.allocPrint(a, "e{d}", .{i});
+        const label = if (i == 9999) "handbook" else "other";
+        const cells = try a.alloc(Json, 7);
+        for (cells, [_][]const u8{ "t", "red", id, id, label, "[1,0]", "[]" }) |*cell, s| cell.* = .{ .string = s };
+        row.* = cells;
+        match.* = .{ .angular = i % 2 == 0, .text = i == 9999 };
+    }
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    const req: engine.Request = .{ .vector = &.{ 1, 0 }, .text = "handbook", .k = 5 };
+    const result = try engine.run(scratch.allocator(), req, "t", "red", &.{ "e0", "e1" }, rows, mask, Context{});
+    try std.testing.expectEqual(@as(usize, 9998), result.eligible);
+    try std.testing.expectEqual(@as(usize, 5000), result.candidates);
+    try std.testing.expectEqualStrings("e9999", result.hits[0].entity_id);
+    try std.testing.expectEqual(@as(f64, 2), result.hits[0].score);
+    try std.testing.expect(!result.exact);
+    try std.testing.expect(scratch.queryCapacity() < 128 << 20);
+    std.debug.print("tenant_published rows={d} eligible={d} candidates={d} scratch_bytes={d}\n", .{ rows.len, result.eligible, result.candidates, scratch.queryCapacity() });
+}

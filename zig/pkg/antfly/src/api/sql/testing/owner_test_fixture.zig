@@ -264,6 +264,7 @@ pub fn waitForDonorRoute(alloc: std.mem.Allocator, io: std.Io, metadata: *metada
 }
 
 pub const Context = struct {
+    root: []const u8 = "",
     alloc: std.mem.Allocator,
     io: std.Io,
     metadata: *metadata_runtime.Server,
@@ -296,6 +297,11 @@ pub const Context = struct {
         client.alloc = alloc;
         const response = try client.readSystemCatalog(self.metadata_uri, input, remaining_ms, null);
         return response.body;
+    }
+
+    pub fn createDataVoter(self: *const Context, node: u64) !*@import("../../hosted_self_fk_integration_test.zig").DataPeer {
+        const peer = @import("../../hosted_self_fk_integration_test.zig").DataPeer;
+        return peer.create(self.alloc, platform.allocator.processAllocator(self.alloc), self.io, self.root, self.metadata_uri, node, trusted_secret, internal_secret, issuer);
     }
 
     pub fn checkDrivers(self: *const Context) !void {
@@ -539,7 +545,8 @@ pub fn runWithState(comptime Campaign: type, initial: Campaign) !void {
         };
         break;
     } else return error.StoreRegistrationNotVisible;
-    var data_raft = raft.ManagedProgressDriver.init(io_impl.io(), .{ .ptr = &data, .run_once = dataRaft }, std.time.ns_per_ms);
+    const data_tick = if (@hasDecl(Campaign, "three_voters")) raft.RuntimeCadence.default_raft_tick_ms * std.time.ns_per_ms else std.time.ns_per_ms;
+    var data_raft = raft.ManagedProgressDriver.init(io_impl.io(), .{ .ptr = &data, .run_once = dataRaft }, data_tick);
     var data_raft_live = true;
     defer if (data_raft_live) data_raft.deinit();
     try data_raft.start();
@@ -561,6 +568,7 @@ pub fn runWithState(comptime Campaign: type, initial: Campaign) !void {
     defer alloc.free(token);
     const headers = [_]http.RequestHeader{.{ .name = http_server.trusted_principal_header, .value = token }};
     var context: Context = .{
+        .root = root,
         .alloc = alloc,
         .io = io_impl.io(),
         .metadata = &metadata,
@@ -674,7 +682,7 @@ pub fn runWithState(comptime Campaign: type, initial: Campaign) !void {
         };
         break;
     } else return error.StoreRegistrationNotVisible;
-    data_raft = raft.ManagedProgressDriver.init(io_impl.io(), .{ .ptr = &data, .run_once = dataRaft }, std.time.ns_per_ms);
+    data_raft = raft.ManagedProgressDriver.init(io_impl.io(), .{ .ptr = &data, .run_once = dataRaft }, data_tick);
     data_raft_live = true;
     try data_raft.start();
     data_control = raft.ManagedProgressDriver.init(io_impl.io(), .{ .ptr = &data, .run_once = dataControl }, std.time.ns_per_ms);

@@ -342,8 +342,8 @@ a replacement policy, then update the pinned values on all nodes. An empty
 table list allows no table access.
 
 The limit counts concurrent SQL requests per active tenant on each API
-server. A saturated tenant receives HTTP 429. This setting provides no
-cluster-wide CPU, memory or storage guarantee. The profile denies tenant
+server. A saturated tenant receives HTTP 429. Set `cluster_quota` to
+also limit concurrent requests and admission rate across servers. The profile denies tenant
 access to document endpoints, transaction handles, prepared resources,
 write statements and other public APIs. Health and readiness remain
 available. Use a separate local account with global admin permission and
@@ -391,8 +391,12 @@ Change the revision when changing audience or restoring access. Never
 reuse revisions or recycle a principal while its old grant is active.
 
 The API reads the primary grant with ReadIndex before execution and
-again before releasing a successful result. It rejects missing, disabled,
-malformed, stale or changed grants. An unavailable read fails the statement.
+again before releasing a successful result. If a preferred remote voter
+is unavailable, a grant, quota or index page lookup can try another
+active replica with the same ReadIndex and authorization checks. A
+failed lookup cannot establish that a grant or reservation is absent.
+The API rejects missing, disabled, malformed, stale or changed grants.
+An unavailable read fails the statement.
 To revoke access, delete the grant or set `enabled` to false and wait for
 the write to commit. A revocation visible to the final read blocks the
 entire result, even for an earlier data snapshot. A response that already
@@ -406,7 +410,7 @@ valid until expiry and audience-scoped tables are unavailable.
 
 Use a tenant-protected document table with `audience_scoped: true`. Give
 the caller ordinary read permission and install the restrictive boundary.
-Only the fixed search command can read it through the tenant profile.
+Only the fixed search commands can read it through the tenant profile.
 Direct SQL, including projections that appear to filter the audience,
 is denied. The client cannot choose its audience.
 
@@ -456,8 +460,129 @@ The body limit is 64 KiB. Use at most 4,095 matching rows before
 withdrawals, 1,024 vector dimensions, 32 distinct query terms, 100 hits,
 eight hops, 128 neighbors per contribution and 32,768 edges in total.
 SQL and memory budgets also apply. The search reads the authorized input
-on each call. This bounds the feature to small audiences. Persistent
-ANN, full-text and graph indexes remain closed on these tables.
+on each call. This bounds the feature to small audiences. Use the
+published collection path below for larger, independently scoped inputs.
+
+### Cluster-wide admission
+
+Set `cluster_quota` in the same profile on every API server. Keep the
+local `max_concurrent_requests` limit as an inexpensive first check.
+
+```json
+{
+  "tenant_isolation": {
+    "grants_table_id": 23,
+    "max_concurrent_requests": 8,
+    "cluster_quota": {"concurrent":4,"requests_per_minute":120,"lease_ms":60000},
+    "tables": [
+      {"table_id":19,"policy_generation":3,"catalog_epoch":10,"audience_scoped":true}
+    ]
+  }
+}
+```
+
+The shared limits apply across credentials and audiences of a tenant.
+`concurrent` accepts 1 through 256. The optional request rate uses fixed
+UTC minute windows. Zero disables the rate limit. A reservation consumes
+a request even if execution later fails. A full quota returns HTTP 429.
+The server retries transient quota reads during leader changes within the
+request deadline. An unavailable or ambiguous quota operation fails closed
+with HTTP 503. The server does not replay a write with an unknown outcome.
+
+When using both features, allow three document shapes in the private grants table. Grant keys
+start with `v1/`, quota rows with `q1/` and immutable index objects with
+`p1/`. Use an open document schema without required grant fields on the
+other records. Keep all three prefixes outside tenant read and write
+access. Never edit the quota ledger manually. Set the same quotas on
+all ingress nodes, synchronize clocks and provision the control table
+with enough replicas to survive the intended failures.
+
+Every admitted request reserves a random identifier in a version-checked
+transaction and releases only its own slot. The API bounds query time by
+the lease and checks ownership on release. A crashed process can consume
+a slot until the next admission after expiry. Choose `lease_ms` from
+1,000 through 300,000. The default is 60,000. This is a request quota.
+It does not meter CPU, disk, or the work of unrelated background jobs.
+
+### Published collection indexes
+
+Use `SEARCH TENANT INDEX $1 ON $2` to read a durable collection produced
+from **independently authorized source records**. This gives a credential
+access to a whole published collection within its tenant and audience,
+minus its individual withdrawals. It must never be used to export records
+that have additional row restrictions into a broader collection.
+
+1. Provision a protected `audience_scoped` document table with string
+   columns `tenant_id`, `audience_id` and `collection_id`. Install the
+   tenant boundary as above. Insert one membership row per permitted
+   collection. A request requires exactly one matching row visible under
+   SQL permissions, row policies and credential filters.
+2. From the trusted source owner, assemble a complete snapshot for a
+   single tenant, audience and collection. Give each contribution a stable
+   ID and increasing positive revision. Include deletions as tombstones.
+   The latest revision wins. Conflicting copies of a revision and
+   misrouted contributions reject the entire job. Redirects and suppression
+   are scoped to the job. Rebuild with a new generation to change them.
+3. Stage the snapshot with `AntflyClient.StageTenantIndex` or run the
+   background worker below. Keep its input queue, receipts and credential
+   under operator control. Acknowledge a job only after its receipt.
+4. Verify the receipt against the trusted owner and current generation.
+   Set the grant's `publication` to the returned publication object.
+   Update the matching credential revision when changing access.
+   The worker stages data without editing grants. Have the issuer
+   serialize promotions and reject older receipts, including on replay.
+5. For immediate removal, withdraw an evidence ID from all affected
+   grants, or disable the grants before rebuilding. Retain tombstones
+   when replaying older events. Retire unreferenced pages only after
+   draining previous readers and checking retained grants and backups.
+
+Run from `go/pkg/sdk` with `ANTFLY_INDEXER_TOKEN` set to a trusted
+operator bearer credential. On a native server use the encoded API key
+of a local operator with global admin permission and no selected tenant.
+This credential can change grants. Restrict it to the trusted worker.
+The command reads one JSON snapshot per line, up to 64 MiB per line.
+
+```sh
+GOEXPERIMENT=simd GOWORK=off go run ./cmd/tenant-indexer -url https://db.example.com < jobs.ndjson > receipts.ndjson
+```
+
+A minimal job looks like this, shown expanded for readability.
+
+```json
+{
+  "scope":{"tenant_id":"alpha","audience_id":"red","collection":"handbook","generation":7,"table_id":19,"dimensions":2},
+  "events":[{
+    "tenant_id":"alpha","audience_id":"red","collection":"handbook","revision":1,
+    "evidence":{"id":"memo-1","entity_id":"contract","label":"Contract","embedding":[1,0],"neighbors":[]}
+  }]
+}
+```
+
+A search uses the same parameters as the bounded path. The table is
+the membership relation, and the grant pins its ID. The caller has no
+generation, audience or index key parameter.
+
+```json
+{"statement":"SEARCH TENANT INDEX $1 ON $2","parameters":[{"vector":[1,0],"text":"contract","k":5},"members"]}
+```
+
+The reader verifies the SHA-256 digest and scope of the manifest and
+each page. It uses persisted vector buckets, term postings and adjacency
+lists. Every request currently reads all the pages. There is no
+cross-request cache. Limits are 65,536 contributions, 262,144 edges,
+512 pages, 256 contributions per page, 24 MiB of publisher payload and
+128 MiB of reader scratch space. The first limit reached wins. Dense or
+high-dimensional collections can hit memory limits early. The original
+`SEARCH TENANT` command retains its 4,095-row limit.
+
+Use `sdk.NewTenantReader` with distinct trusted HTTPS origins in the
+same cluster, one bearer credential and a per-host timeout. Its two
+search methods retry a failed connection or retryable service error
+on the next endpoint. They do not replay writes, authorization denials
+or quota errors. Redirects are disabled. Failover can observe newer data
+or a newer grant. Each host independently authorizes the new attempt.
+An interrupted request may already have consumed quota. Call
+`reader.Close()` when done.
 
 ### Exact ranking over visible rows
 
@@ -486,8 +611,8 @@ Shared index statistics and timing isolation remain unqualified.
 | Native SQL over HTTP | Local Basic and API-key proofs use the owner evaluator. Each base relation needs its own grant. The join regression covers independent credential filters, outer join NULLs and restart. |
 | Document owners | Primary lookup, bounded scan and SQL document sessions check the complete stored document before projecting fields. The document evaluator supports top-level string columns. Missing or non-string required values deny the row. Batch and transaction gates check existing and proposed images. Distributed mutation recovery still needs qualification. |
 | Verified gateway | Ordinary read proofs require the configured issuer and secret, `aud=antfly:tenant`, `principal_kind=user`, positive integer `auth_revision`, `iat`, `exp`, a lifetime of at most 300 seconds and `metadata.tenant_id`. An optional `tenant` must agree. The proof expires with the token or earlier. The policy principal is `trusted:<issuer>:<subject>` with no local roles. Gateway writes and delegated view proofs remain denied. Strip untrusted principal and internal headers at ingress. |
-| Search and graph | Document policy publication rejects unsupported indexes, graph artifacts and external sources. Use exact SQL scoring or grant-bound search with a per-request vector index and bounded traversal. Existing graph and search APIs stay closed in the profile. |
-| Remote and forwarded requests | Participating owners need the signed proof and current generation. Rolling upgrades, remote fallbacks, restore and failover are unqualified. Upgrade every participant before creating these policies. Older readers can reject the new proof, policy program or protected document catalog. |
+| Search and graph | Document policy publication rejects unsupported indexes, graph artifacts and external sources. Use exact SQL scoring, per-request retrieval or verified collection indexes with bounded traversal. The general graph and search APIs stay closed in the profile. |
+| Remote and forwarded requests | Participating owners need the signed proof and current generation. The quota test transfers leadership and stops a data leader among three local voters. Rolling upgrades, remote fallbacks, restore and physical host failure remain unqualified. Upgrade every participant before creating these policies. Older readers can reject the new proof, policy program or protected document catalog. |
 | pgwire, MCP, agents and serverless | No end-to-end tenant qualification. Keep these paths inaccessible to untrusted tenants until the applicable credential, query and mutation cases are tested. |
 | Embedded and Lite | The host owns the files, configuration and signing material. Only trusted application code may access that boundary. |
 | Exports, backup and jobs | Keep operator-only. Recheck authorization on retries, cursors and changefeed delivery before offering tenant-scoped services. |
@@ -583,6 +708,19 @@ Run `zig test pkg/antfly-embedded/src/sql/tenant_retrieval_recall_test.zig`
 from `zig/` to compare 100 approximate searches with exhaustive scoring
 over 512 synthetic 16-dimensional vectors. This separate test measures
 recall, candidate counts and search arena capacity.
+
+To run the Go publisher and search client against the mounted servers,
+start in the repository root. This optional check publishes 10,000
+16-dimensional contributions, withdraws two and compares ten approximate
+top-ten searches with exhaustive scoring over the remaining 9,998. It
+also checks that a text posting finds a document missed by all vector
+probes.
+
+```sh
+(cd go/pkg/sdk && GOEXPERIMENT=simd GOWORK=off go test -c -o ../../../zig/.zig-cache/tenant-sdk-test .)
+cd zig
+ANTFLY_TENANT_SDK_PROBE="$PWD/.zig-cache/tenant-sdk-test" zig build antfly-api-sql-join-read-test -Dstrip=true -j2 -fno-incremental
+```
 
 ## Goals
 

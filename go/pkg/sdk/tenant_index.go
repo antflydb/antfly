@@ -1,0 +1,354 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sdk
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"sort"
+	"strings"
+)
+
+// TenantIndexScope is supplied by the trusted owner of a complete source
+// snapshot. TableID identifies the protected collection membership table.
+type TenantIndexScope struct {
+	TenantID   string `json:"tenant_id"`
+	AudienceID string `json:"audience_id"`
+	Collection string `json:"collection"`
+	Generation uint64 `json:"generation"`
+	TableID    uint64 `json:"table_id"`
+	Dimensions int    `json:"dimensions"`
+}
+
+// TenantContribution is an independent evidence revision, including
+// provenance. The input snapshot carries tombstones through replay.
+type TenantContribution struct {
+	TenantID   string         `json:"tenant_id"`
+	AudienceID string         `json:"audience_id"`
+	Collection string         `json:"collection"`
+	Revision   uint64         `json:"revision"`
+	Deleted    bool           `json:"deleted,omitempty"`
+	Evidence   TenantEvidence `json:"evidence"`
+}
+
+// TenantIndexJob contains the complete history needed to reproduce a
+// generation. Redirects and suppression belong to this scope alone.
+type TenantIndexJob struct {
+	Scope      TenantIndexScope     `json:"scope"`
+	Events     []TenantContribution `json:"events"`
+	Redirects  map[string]string    `json:"redirects,omitempty"`
+	Suppressed []string             `json:"suppressed,omitempty"`
+}
+
+// TenantPublication goes in the credential grant after durable staging.
+type TenantPublication struct {
+	TableID    uint64 `json:"table_id"`
+	Collection string `json:"collection"`
+	Generation uint64 `json:"generation"`
+	Digest     string `json:"digest"`
+}
+
+type tenantManifest struct {
+	Version    int      `json:"version"`
+	TenantID   string   `json:"tenant_id"`
+	AudienceID string   `json:"audience_id"`
+	Collection string   `json:"collection"`
+	Generation uint64   `json:"generation"`
+	Dimensions int      `json:"dimensions"`
+	Rows       int      `json:"rows"`
+	Pages      []string `json:"pages"`
+}
+type bucketPosting struct {
+	Bucket int   `json:"bucket"`
+	Docs   []int `json:"docs"`
+}
+type termPosting struct {
+	Term string `json:"term"`
+	Docs []int  `json:"docs"`
+}
+type tenantIndexPage struct {
+	TenantID   string          `json:"tenant_id"`
+	AudienceID string          `json:"audience_id"`
+	Collection string          `json:"collection"`
+	Generation uint64          `json:"generation"`
+	Rows       [][5]string     `json:"rows"`
+	Angular    []bucketPosting `json:"angular"`
+	Terms      []termPosting   `json:"terms"`
+}
+
+func (job *TenantIndexJob) resolve(ctx context.Context) ([]TenantEvidence, error) {
+	s := job.Scope
+	if !tenantKeyValid(s.TenantID) || !tenantKeyValid(s.AudienceID) || !tenantKeyValid(s.Collection) || s.Generation == 0 || s.TableID == 0 || s.Dimensions < 1 || s.Dimensions > 1024 {
+		return nil, errors.New("invalid tenant index scope")
+	}
+	// Validate all inputs before grouping. An older or deleted event from
+	// another audience is still a misrouted source snapshot.
+	type revision struct {
+		id  string
+		rev uint64
+	}
+	seen := map[revision]int{}
+	latest := map[string]TenantContribution{}
+	for i, ev := range job.Events {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		id := ev.Evidence.ID
+		if ev.TenantID != s.TenantID || ev.AudienceID != s.AudienceID || ev.Collection != s.Collection || !tenantKeyValid(id) || ev.Revision == 0 {
+			return nil, fmt.Errorf("invalid evidence ownership at event %d", i)
+		}
+		k := revision{id, ev.Revision}
+		if prev, ok := seen[k]; ok && !reflect.DeepEqual(job.Events[prev], ev) {
+			return nil, errors.New("conflicting evidence replay")
+		}
+		seen[k] = i
+		if latest[id].Revision < ev.Revision {
+			latest[id] = ev
+		}
+	}
+	blocked := map[string]bool{}
+	for _, id := range job.Suppressed {
+		if !tenantKeyValid(id) {
+			return nil, errors.New("invalid suppression")
+		}
+		blocked[id] = true
+	}
+	canonical := func(id string) (string, error) {
+		for depth := 0; depth <= 64; depth++ {
+			if !tenantKeyValid(id) {
+				return "", errors.New("invalid entity")
+			}
+			if blocked[id] {
+				return "", nil
+			}
+			next, ok := job.Redirects[id]
+			if !ok {
+				return id, nil
+			}
+			id = next
+		}
+		return "", errors.New("cyclic or excessive entity redirects")
+	}
+	for id := range job.Redirects {
+		if _, err := canonical(id); err != nil {
+			return nil, err
+		}
+	}
+	partition, _ := NewTenantPartition(s.TenantID)
+	var active []TenantEvidence
+	members := map[string]bool{}
+	for _, ev := range latest {
+		if ev.Deleted {
+			continue
+		}
+		e := ev.Evidence
+		if _, _, err := partition.EvidenceDocument(s.AudienceID, e); err != nil || len(e.Embedding) != s.Dimensions {
+			return nil, errors.New("invalid evidence record")
+		}
+		id, err := canonical(e.EntityID)
+		if err != nil {
+			return nil, err
+		}
+		if id == "" {
+			continue
+		}
+		e.EntityID = id
+		active = append(active, e)
+		members[id] = true
+	}
+	if len(active) > 65536 {
+		return nil, errors.New("tenant index row limit exceeded")
+	}
+	sort.Slice(active, func(i, j int) bool { return active[i].ID < active[j].ID })
+	edges := 0
+	for i, item := range active {
+		targets := map[string]bool{}
+		active[i].Neighbors = []string{}
+		for _, target := range item.Neighbors {
+			id, err := canonical(target)
+			if err != nil {
+				return nil, err
+			}
+			if !members[id] || targets[id] {
+				continue
+			}
+			targets[id] = true
+			active[i].Neighbors = append(active[i].Neighbors, id)
+			edges++
+		}
+		sort.Strings(active[i].Neighbors)
+		// A redirect can replace short IDs with longer canonical endpoints.
+		// Enforce the same encoded adjacency limit after resolution.
+		if links, err := json.Marshal(active[i].Neighbors); err != nil || len(links) > 32768 {
+			return nil, errors.New("resolved neighbors exceed the reader limit")
+		}
+	}
+	if edges > 262144 {
+		return nil, errors.New("tenant index edge limit exceeded")
+	}
+	return active, nil
+}
+
+// Version 1 angular planes. Use the same 32-bit operations as tenant_index.zig.
+func tenantBits(vector []float32) uint32 {
+	var sums [32]float64
+	for j, x := range vector {
+		v := uint32(j+1) * 0x9e3779b9
+		v = (v ^ (v >> 16)) * 0x85ebca6b
+		v = (v ^ (v >> 13)) * 0xc2b2ae35
+		v ^= v >> 16
+		for i := range sums {
+			if (v>>i)&1 != 0 {
+				sums[i] += float64(x)
+			} else {
+				sums[i] -= float64(x)
+			}
+		}
+	}
+	var mask uint32
+	for i, x := range sums {
+		if x >= 0 {
+			mask |= 1 << i
+		}
+	}
+	return mask
+}
+
+func tenantPage(s TenantIndexScope, items []TenantEvidence) tenantIndexPage {
+	page := tenantIndexPage{TenantID: s.TenantID, AudienceID: s.AudienceID, Collection: s.Collection, Generation: s.Generation, Terms: []termPosting{}}
+	var buckets [1024][]int
+	terms := map[string][]int{}
+	for ordinal, e := range items {
+		vector, _ := json.Marshal(e.Embedding)
+		links, _ := json.Marshal(e.Neighbors)
+		page.Rows = append(page.Rows, [5]string{e.ID, e.EntityID, e.Label, string(vector), string(links)})
+		bits := tenantBits(e.Embedding)
+		for i := 0; i < 4; i++ {
+			slot := 256*i + int((bits>>(8*i))&255)
+			buckets[slot] = append(buckets[slot], ordinal)
+		}
+		for _, word := range strings.FieldsFunc(e.Label, func(r rune) bool { return strings.ContainsRune(" \t\n\r.,!?;:/()[]{}\"", r) }) {
+			term := strings.Map(func(r rune) rune {
+				if r >= 'A' && r <= 'Z' {
+					return r + 32
+				}
+				return r
+			}, word)
+			list := terms[term]
+			if len(list) == 0 || list[len(list)-1] != ordinal {
+				terms[term] = append(list, ordinal)
+			}
+		}
+	}
+	for i, list := range buckets {
+		if len(list) > 0 {
+			page.Angular = append(page.Angular, bucketPosting{i, list})
+		}
+	}
+	for word, list := range terms {
+		page.Terms = append(page.Terms, termPosting{word, list})
+	}
+	sort.Slice(page.Terms, func(i, j int) bool { return page.Terms[i].Term < page.Terms[j].Term })
+	return page
+}
+
+type tenantPageWriter func(context.Context, string, string) error
+
+func (job *TenantIndexJob) stage(ctx context.Context, write tenantPageWriter) (*TenantPublication, error) {
+	rows, err := job.resolve(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s := job.Scope
+	manifest := tenantManifest{1, s.TenantID, s.AudienceID, s.Collection, s.Generation, s.Dimensions, len(rows), []string{}}
+	total := 0
+	put := func(b []byte) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		total += len(b)
+		if total > 24<<20 {
+			return "", errors.New("index exceeds publication budget")
+		}
+		hash := sha256.Sum256(b)
+		key := hex.EncodeToString(hash[:])
+		return key, write(ctx, "p1/"+key, string(b))
+	}
+	for len(rows) > 0 {
+		if len(manifest.Pages) >= 512 {
+			return nil, errors.New("too many index pages")
+		}
+		n := min(len(rows), 256)
+		for {
+			page, err := json.Marshal(tenantPage(s, rows[:n]))
+			if err != nil {
+				return nil, err
+			}
+			if len(page) > 512<<10 {
+				if n == 1 {
+					return nil, errors.New("oversized evidence")
+				}
+				n /= 2
+				continue
+			}
+			digest, err := put(page)
+			if err != nil {
+				return nil, err
+			}
+			manifest.Pages = append(manifest.Pages, digest)
+			rows = rows[n:]
+			break
+		}
+	}
+	root, err := json.Marshal(manifest)
+	if err != nil {
+		return nil, err
+	}
+	digest, err := put(root)
+	if err != nil {
+		return nil, err
+	}
+	return &TenantPublication{s.TableID, s.Collection, s.Generation, digest}, nil
+}
+
+// StageTenantIndex writes immutable pages first, then the manifest. Staging
+// never edits a grant, including on replay, cancellation or partial failure.
+func (c *AntflyClient) StageTenantIndex(ctx context.Context, job TenantIndexJob) (*TenantPublication, error) {
+	return job.stage(ctx, func(ctx context.Context, key, payload string) error {
+		result, err := c.Batch(ctx, "tenant_grants", BatchRequest{Inserts: map[string]any{key: map[string]string{"index_page": payload}}, SyncLevel: SyncLevelWrite})
+		if err != nil {
+			return err
+		}
+		if result == nil || len(result.Failed) != 0 || result.Inserted != 1 || result.Status != "" && result.Status != "committed" {
+			return errors.New("index write not confirmed")
+		}
+		// Batch permits empty success bodies. Verify exact stored bytes before
+		// the worker acknowledges even an idempotent replay.
+		doc, err := c.LookupKey(ctx, "tenant_grants", key)
+		if err != nil {
+			return err
+		}
+		if doc["index_page"] != payload {
+			return errors.New("index write verification failed")
+		}
+		return nil
+	})
+}

@@ -29,10 +29,11 @@ import (
 // Bump Revision whenever the audience changes. Withdrawn removes individual
 // evidence IDs from this principal's index before resolution or traversal.
 type TenantGrant struct {
-	Enabled    bool     `json:"enabled"`
-	Revision   uint64   `json:"revision"`
-	AudienceID string   `json:"audience_id"`
-	Withdrawn  []string `json:"withdrawn,omitempty"`
+	Publication *TenantPublication `json:"publication,omitempty"`
+	Enabled     bool               `json:"enabled"`
+	Revision    uint64             `json:"revision"`
+	AudienceID  string             `json:"audience_id"`
+	Withdrawn   []string           `json:"withdrawn,omitempty"`
 }
 
 // TenantGrantKey uses the authenticated credential principal, e.g.
@@ -66,9 +67,11 @@ func tenantVectorValid(v []float32) bool {
 // TenantEvidence is one independently retractable contribution. EntityID
 // groups contributions inside an audience, never across audiences.
 type TenantEvidence struct {
-	ID, EntityID, Label string
-	Embedding           []float32
-	Neighbors           []string
+	ID        string    `json:"id"`
+	EntityID  string    `json:"entity_id"`
+	Label     string    `json:"label"`
+	Embedding []float32 `json:"embedding"`
+	Neighbors []string  `json:"neighbors"`
 }
 
 // EvidenceDocument returns a stable tenant-leading key and a document for
@@ -126,6 +129,16 @@ type TenantResults struct {
 }
 
 func (c *AntflyClient) SearchTenant(ctx context.Context, table string, search TenantSearch) (*TenantResults, error) {
+	return c.searchTenant(ctx, "SEARCH TENANT $1 ON $2", table, search)
+}
+
+// SearchTenantIndex reads the immutable collection selected by the live grant.
+// table is the protected tenant and audience membership relation.
+func (c *AntflyClient) SearchTenantIndex(ctx context.Context, table string, search TenantSearch) (*TenantResults, error) {
+	return c.searchTenant(ctx, "SEARCH TENANT INDEX $1 ON $2", table, search)
+}
+
+func (c *AntflyClient) searchTenant(ctx context.Context, statement, table string, search TenantSearch) (*TenantResults, error) {
 	if !tenantIdentifier.MatchString(table) || !tenantVectorValid(search.Vector) || !utf8.ValidString(search.Text) || len(search.Text) > 4096 || search.K < 0 || search.K > 100 || search.MaxDepth < 0 || search.MaxDepth > 8 || (search.Anchor == "") != (search.MaxDepth == 0) || (search.Anchor != "" && !tenantKeyValid(search.Anchor)) {
 		return nil, errors.New("invalid scoped retrieval request")
 	}
@@ -137,7 +150,7 @@ func (c *AntflyClient) SearchTenant(ctx context.Context, table string, search Te
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.ExecuteSQL(ctx, SQLRequest{Statement: "SEARCH TENANT $1 ON $2", Parameters: []json.RawMessage{opts, name}})
+	resp, err := c.ExecuteSQL(ctx, SQLRequest{Statement: statement, Parameters: []json.RawMessage{opts, name}})
 	if err != nil {
 		return nil, err
 	}

@@ -22,6 +22,22 @@ const A = std.mem.Allocator;
 const Json = std.json.Value;
 const String = []const u8;
 pub const statement = "SEARCH TENANT $1 ON $2";
+pub const index_statement = "SEARCH TENANT INDEX $1 ON $2";
+pub const index_limit = 65536;
+pub const Publication = struct {
+    table_id: u64,
+    collection: String,
+    generation: u64,
+    digest: String,
+    pub fn validate(self: Publication) !void {
+        if (self.table_id == 0 or self.generation == 0 or self.digest.len != 64) return error.Forbidden;
+        for (self.digest) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.Forbidden;
+        try validKey(self.collection);
+    }
+    pub fn same(self: Publication, other: Publication) bool {
+        return self.table_id == other.table_id and self.generation == other.generation and std.mem.eql(u8, self.collection, other.collection) and std.mem.eql(u8, self.digest, other.digest);
+    }
+};
 pub const row_limit = 4096; // A full extra row is a refusal, never a partial index.
 pub const Request = struct {
     vector: []const f64,
@@ -61,6 +77,7 @@ const Evidence = struct {
     vector: []const f64,
     length: f64,
     lexical: f64 = 0,
+    candidate: bool = false,
 };
 const Entity = struct {
     evidence: std.ArrayList(String) = .empty,
@@ -129,8 +146,17 @@ pub fn search(a: A, req: Request, tenant: String, audience: String, rows: []cons
 }
 
 pub fn searchActive(a: A, req: Request, tenant: String, audience: String, withdrawn: []const String, rows: []const []const Json, context: anytype) !Response {
-    try req.validate();
     if (rows.len >= row_limit) return error.SqlProgramLimitExceeded;
+    return run(a, req, tenant, audience, withdrawn, rows, null, context);
+}
+
+pub const Match = struct { angular: bool = false, text: bool = false };
+
+pub fn run(a: A, req: Request, tenant: String, audience: String, withdrawn: []const String, rows: []const []const Json, matches: ?[]const Match, context: anytype) !Response {
+    try req.validate();
+    if (matches) |mask| {
+        if (mask.len != rows.len or rows.len > index_limit) return error.SqlProgramLimitExceeded;
+    } else if (rows.len >= row_limit) return error.SqlProgramLimitExceeded;
     if (tenant.len == 0 or audience.len == 0) return error.Forbidden;
     var names: std.StringHashMapUnmanaged(usize) = .empty;
     var evidence_ids: std.StringHashMapUnmanaged(void) = .empty;
@@ -142,7 +168,7 @@ pub fn searchActive(a: A, req: Request, tenant: String, audience: String, withdr
     var revoked: std.StringHashMapUnmanaged(void) = .empty;
     for (withdrawn) |id| try revoked.put(a, id, {});
     var edge_count: usize = 0;
-    for (rows) |row| {
+    for (rows, 0..) |row, ordinal| {
         try context.ensureActive();
         if (row.len != 7) return error.InvalidSqlBackendResponse;
         for (row) |v| if (v != .string) return error.InvalidSqlParameters;
@@ -166,11 +192,17 @@ pub fn searchActive(a: A, req: Request, tenant: String, audience: String, withdr
         if (vector.len != req.vector.len) return error.InvalidSqlParameters;
         const neighbors = std.json.parseFromSliceLeaky([]const String, a, row[6].string, .{}) catch return error.InvalidSqlParameters;
         edge_count += neighbors.len;
-        if (neighbors.len > 128 or edge_count > 32768) return error.SqlProgramLimitExceeded;
+        if (neighbors.len > 128 or edge_count > @as(usize, if (matches != null) 262144 else 32768)) return error.SqlProgramLimitExceeded;
         for (neighbors) |target| try validKey(target);
         try nodes[entity].evidence.append(a, id);
         try nodes[entity].edges.appendSlice(a, neighbors);
         doc.* = .{ .entity = entity, .id = id, .label = row[4].string, .vector = vector, .length = try norm(vector) };
+        if (matches) |mask| {
+            doc.candidate = mask[ordinal].angular or mask[ordinal].text;
+            if (req.text) |text| {
+                if (req.exact or mask[ordinal].text) doc.lexical = try coverage(doc.label, text);
+            }
+        }
     }
     const documents = storage[0..n];
     const count = names.count();
@@ -205,11 +237,15 @@ pub fn searchActive(a: A, req: Request, tenant: String, audience: String, withdr
     }
     const selected = try a.alloc(bool, documents.len);
     @memset(selected, req.exact);
-    var index = if (!req.exact) try Index.init(a, req.vector.len) else null;
+    var index = if (!req.exact and matches == null) try Index.init(a, req.vector.len) else null;
     for (documents, 0..) |*doc, i| {
         try context.ensureActive();
         const depth = nodes[doc.entity].depth orelse continue;
         if (req.anchor != null and depth == 0) continue;
+        if (matches != null) {
+            selected[i] = req.exact or doc.candidate;
+            continue;
+        }
         if (req.text) |text| {
             // Union every lexical match with the angular candidates. As in
             // SQL term_coverage, no hidden document affects these weights.

@@ -520,11 +520,13 @@ const GrantCampaign = struct {
             .{ .key = try grants.keyAlloc(a, "alpha", "basic:tenant-reader"), .value = grant },
         });
         self.grants_id = (try fixture.waitServingSchema(ctx, "tenant_grants", 0)).table_id;
+        const snapshot = try loadIndex(a);
+        try write(ctx, "tenant_grants", try std.json.Stringify.valueAlloc(a, .{ .inserts = snapshot.inserts, .sync_level = "write" }, .{}));
         const schema = try std.json.parseFromSliceLeaky(Json, a,
-            \\{"storage_mode":"document","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"tenant_id":{"type":"string"},"audience_id":{"type":"string"},"evidence_id":{"type":"string"},"entity_id":{"type":"string"},"label":{"type":"string"},"embedding":{"type":"string"},"neighbors":{"type":"string"}}}}}}
+            \\{"storage_mode":"document","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"tenant_id":{"type":"string"},"audience_id":{"type":"string"},"collection_id":{"type":"string"},"evidence_id":{"type":"string"},"entity_id":{"type":"string"},"label":{"type":"string"},"embedding":{"type":"string"},"neighbors":{"type":"string"}}}}}}
         , .{});
         const rows = try std.json.parseFromSliceLeaky([]const Row, a,
-            \\[{"key":"r","value":{"tenant_id":"alpha","audience_id":"red","evidence_id":"r","entity_id":"root","label":"root","embedding":"[1,0]","neighbors":"[\"hidden\",\"john\"]"}},
+            \\[{"key":"r","value":{"tenant_id":"alpha","audience_id":"red","collection_id":"handbook","evidence_id":"r","entity_id":"root","label":"root","embedding":"[1,0]","neighbors":"[\"hidden\",\"john\"]"}},
             \\ {"key":"x","value":{"tenant_id":"alpha","audience_id":"red","evidence_id":"a","entity_id":"john","label":"red name","embedding":"[0,1]","neighbors":"[]"}},
             \\ {"key":"y","value":{"tenant_id":"alpha","audience_id":"red","evidence_id":"b","entity_id":"john","label":"red source","embedding":"[1,0]","neighbors":"[]"}},
             \\ {"key":"z","value":{"tenant_id":"alpha","audience_id":"red","evidence_id":"z","entity_id":"far","label":"unreachable","embedding":"[1,0]","neighbors":"[]"}},
@@ -539,7 +541,7 @@ const GrantCampaign = struct {
         var approval = self.base.approved.?;
         approval.audience_scoped = true;
         const a = std.testing.allocator;
-        const input = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .grants_table_id = self.grants_id, .tables = .{approval} } }, .{});
+        const input = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .grants_table_id = self.grants_id, .cluster_quota = .{ .concurrent = 1, .requests_per_minute = 100 }, .tables = .{approval} } }, .{});
         defer a.free(input);
         const config = try local.common_config.Config.parseFromSlice(a, input);
         self.config.deinit();
@@ -551,6 +553,40 @@ const GrantCampaign = struct {
         errdefer std.debug.print("control batch {s} {d} {s}\n", .{ table, response.status, response.body });
         try std.testing.expectEqual(@as(u16, 201), response.status);
     }
+    const Snapshot = struct { digest: []const u8, inserts: Json };
+    fn loadIndex(a: std.mem.Allocator) !Snapshot {
+        return std.json.parseFromSliceLeaky(Snapshot, a, @embedFile("tenant_index_fixture.json"), .{});
+    }
+    fn readIndex(ctx: *fixture.Context, a: std.mem.Allocator, expected: ?[]const u8) !void {
+        const params = try std.json.parseFromSliceLeaky([]const Json, a,
+            \\[{"vector":[1,0],"k":1,"anchor":"root","max_depth":3},"tenant_docs"]
+        , .{});
+        var response = try query(ctx, search.index_statement, false, params);
+        defer response.deinit(ctx.alloc);
+        errdefer std.debug.print("index response {d} {s}\n", .{ response.status, response.body });
+        if (expected == null) {
+            try std.testing.expectEqual(@as(u16, 403), response.status);
+            return;
+        }
+        try std.testing.expectEqual(@as(u16, 200), response.status);
+        const sql = try std.json.parseFromSliceLeaky(wire.SQLResponse, a, response.body, .{});
+        try std.testing.expectEqual(@as(usize, 1), sql.rows.len);
+        const result = try std.json.parseFromSliceLeaky(search.Response, a, sql.rows[0][0].string, .{});
+        try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+        try std.testing.expectEqualStrings("john", result.hits[0].entity_id);
+        try std.testing.expectEqualStrings(expected.?, result.hits[0].label);
+        const original = std.mem.eql(u8, expected.?, "Red handbook");
+        try std.testing.expectEqual(!original, result.exact);
+        try std.testing.expectEqual(@as(usize, if (original) 2 else 1), result.hits[0].evidence.len);
+    }
+
+    fn publish(self: *@This(), ctx: *fixture.Context, a: std.mem.Allocator, digest: []const u8, generation: u64, withdrawn: []const []const u8) !void {
+        const publication: search.Publication = .{ .table_id = self.base.approved.?.table_id, .collection = "handbook", .generation = generation, .digest = digest };
+        const body = try std.json.Stringify.valueAlloc(a, .{ .enabled = true, .audience_id = "red", .revision = 1, .publication = publication, .withdrawn = withdrawn }, .{});
+        const grant_key = try grants.keyAlloc(a, "alpha", "basic:tenant-reader");
+        try write(ctx, "tenant_grants", try std.fmt.allocPrint(a, "{{\"inserts\":{{\"{s}\":{s}}},\"sync_level\":\"write\"}}", .{ grant_key, body }));
+    }
+
     const PendingProbe = struct {
         ctx: *fixture.Context,
         params: []const Json,
@@ -583,7 +619,7 @@ const GrantCampaign = struct {
         try std.testing.expectEqualStrings("john", hit.entity_id);
         try std.testing.expectEqual(@as(usize, if (std.mem.eql(u8, expected.?, "red source")) 2 else 1), hit.evidence.len);
     }
-    pub fn afterRestart(_: *@This(), ctx: *fixture.Context) !void {
+    pub fn afterRestart(self: *@This(), ctx: *fixture.Context) !void {
         _ = try fixture.waitServingSchema(ctx, "tenant_grants", 0);
         _ = try fixture.waitServingSchema(ctx, "tenant_docs", 0);
         var region = std.heap.ArenaAllocator.init(ctx.alloc);
@@ -640,6 +676,14 @@ const GrantCampaign = struct {
             if (time.monotonicNs() - started > 12 * std.time.ns_per_s) return error.TestReleaseTimeout;
             try ctx.io.sleep(.fromMilliseconds(5), .awake);
         }
+        // The data API has a different local limiter, yet must observe
+        // the metadata worker's shared reservation for this tenant.
+        var other = basic;
+        other.headers = basic.reader_headers;
+        var limited = try client.executeParameters(&other, search.statement, params, .read);
+        defer limited.deinit(ctx.alloc);
+        errdefer std.debug.print("cluster admission got {d} {s}\n", .{ limited.status, limited.body });
+        try std.testing.expectEqual(@as(u16, 429), limited.status);
         try write(ctx, "tenant_grants", try std.fmt.allocPrint(a,
             \\{{"inserts":{{"{s}":{{"enabled":true,"revision":1,"audience_id":"red","withdrawn":["b"]}}}},"sync_level":"write"}}
         , .{try key(a)}));
@@ -663,6 +707,35 @@ const GrantCampaign = struct {
             \\{{"deletes":["{s}"],"sync_level":"write"}}
         , .{try key(a)}));
         try probe(&tenant, next, null);
+
+        // Pages were staged before restart. Publication is a separate
+        // operator action, so an old producer can never reactivate a grant.
+        const snapshot = try loadIndex(a);
+        try readIndex(&basic, a, null);
+        try self.publish(ctx, a, snapshot.digest, 7, &.{});
+        try readIndex(&basic, a, "Red handbook");
+        try readIndex(&api_key, a, null);
+        try self.publish(ctx, a, snapshot.digest, 7, &.{"a"});
+        try readIndex(&basic, a, "Other source");
+        try self.publish(ctx, a, snapshot.digest, 8, &.{});
+        try readIndex(&basic, a, null);
+        try self.publish(ctx, a, snapshot.digest, 7, &.{});
+        try write(ctx, "tenant_grants", try std.fmt.allocPrint(a,
+            \\{{"inserts":{{"p1/{s}":{{"index_page":"corrupted"}}}},"sync_level":"write"}}
+        , .{snapshot.digest}));
+        try readIndex(&basic, a, null);
+
+        // Optional cross-language test using the SDK against both live
+        // loopback endpoints, including real page readback and grant writes.
+        if (@import("antfly_platform").env.getenv("ANTFLY_TENANT_SDK_PROBE")) |exe| {
+            const id = try std.fmt.allocPrint(a, "{d}", .{self.base.approved.?.table_id});
+            const run = try std.process.run(a, ctx.io, .{
+                .argv = &.{ exe, "-test.run=^TestTenantNativeIndex$", "-test.v", "--", "tenant-fixture", ctx.base, ctx.metadata_uri, id },
+            });
+            std.debug.print("{s}{s}", .{ run.stdout, run.stderr });
+            if (run.term != .exited or run.term.exited != 0 or std.mem.indexOf(u8, run.stdout, "tenant_index rows=10000") == null)
+                return error.TenantIndexProbeFailed;
+        }
     }
 };
 
@@ -750,4 +823,143 @@ fn measureConcurrent(ctx: *fixture.Context) !void {
             std.debug.print("tenant_concurrent range={d} hot75={} clients=4 samples=100 ops_s={d} p50_ns={d} p95_ns={d} p99_ns={d} quiet_p95_ns={d} throttled={d}\n", .{ count, hot, samples.len * std.time.ns_per_s / @max(1, elapsed), samples[49], samples[94], samples[98], workers[3].latencies[23], throttled });
         }
     }
+}
+
+// Exercise the same conditional writes through a real three-voter group.
+// A transfer between admission and release must preserve the lease.
+// A second tenant must still be able to make progress.
+const TenantQuorumCampaign = struct {
+    pub const native_auth = true;
+    pub const three_voters = true;
+    pub const configureAuth = GrantCampaign.configureAuth;
+    pub fn beforeRestart(_: *@This(), _: *fixture.Context) !void {}
+    pub fn afterRestart(_: *@This(), ctx: *fixture.Context) !void {
+        const hosted = @import("../../../hosted_self_fk_integration_test.zig");
+        const quota = @import("../../execution/tenant_quota.zig").Lease;
+        const second = try ctx.createDataVoter(10);
+        var second_live = true;
+        defer if (second_live) second.destroy(ctx.alloc);
+        const third = try ctx.createDataVoter(11);
+        var third_live = true;
+        defer if (third_live) third.destroy(ctx.alloc);
+        const peers = [2]*hosted.DataPeer{ second, third };
+        var arena = std.heap.ArenaAllocator.init(ctx.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const schema = try std.json.parseFromSliceLeaky(Json, a,
+            \\{"storage_mode":"document","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"enabled":{"type":"boolean"}}}}}}
+        , .{});
+        try Campaign.seed(ctx, "tenant_grants", schema, &.{.{ .key = "bootstrap", .value = try std.json.parseFromSliceLeaky(Json, a, "{\"enabled\":false}", .{}) }});
+        const table_id = (try fixture.waitServingSchema(ctx, "tenant_grants", 0)).table_id;
+        var snapshot = try ctx.metadata.server.svc.adminSnapshot();
+        defer ctx.metadata.server.svc.freeAdminSnapshot(&snapshot);
+        const group = for (snapshot.ranges) |r| {
+            if (r.table_id == table_id) break r.group_id;
+        } else return error.MissingGrantGroup;
+        const leader = try hosted.awaitThreeVoters(ctx.io, ctx.data, peers, group);
+        const m = ctx.metadata.server.owned_public_http_server orelse return error.MissingMetadataApi;
+        const d = if (ctx.data.http_server) |*server| server else return error.MissingDataApi;
+        const limit: local.common_config.TenantProfile.Quota = .{ .concurrent = 1, .lease_ms = 120000 };
+        const original = try quota.reserve(a, m, table_id, limit, "alpha", .{});
+        try hosted.transferOwnerLeadership(ctx.io, ctx.data, peers, group);
+        const next = try hosted.awaitThreeVoters(ctx.io, ctx.data, peers, group);
+        try std.testing.expect(leader != next);
+        try std.testing.expectError(error.TenantOverloaded, quota.reserve(a, d, table_id, limit, "alpha", .{}));
+        const other = try quota.reserve(a, d, table_id, limit, "beta", .{});
+        try other.release();
+        try original.release();
+        const replacement = try quota.reserve(a, d, table_id, limit, "alpha", .{});
+        try std.testing.expectError(error.TenantQuotaUnavailable, original.release());
+        try replacement.release();
+
+        // Race creation of a brand new ledger on independent API servers.
+        // Hold the winner until both attempts have finished.
+        const Attempt = struct {
+            server: *@import("../../../http_server.zig").ApiHttpServer,
+            lease: ?quota = null,
+            failure: ?anyerror = null,
+            fn run(self: *@This(), alloc: std.mem.Allocator, id: u64) std.Io.Cancelable!void {
+                self.lease = quota.reserve(alloc, self.server, id, limit, "new", .{}) catch |err| {
+                    self.failure = err;
+                    return;
+                };
+            }
+        };
+        var ingress = [_]Attempt{ .{ .server = m }, .{ .server = d } };
+        var data_arena = std.heap.ArenaAllocator.init(ctx.alloc);
+        defer data_arena.deinit();
+        var tasks: std.Io.Group = .init;
+        defer tasks.cancel(ctx.io);
+        try tasks.concurrent(ctx.io, Attempt.run, .{ &ingress[0], a, table_id });
+        try tasks.concurrent(ctx.io, Attempt.run, .{ &ingress[1], data_arena.allocator(), table_id });
+        try tasks.await(ctx.io);
+        try std.testing.expect((ingress[0].lease != null) != (ingress[1].lease != null));
+        for (ingress) |attempt| {
+            if (attempt.lease) |held| {
+                try held.release();
+            } else try std.testing.expectEqual(error.TenantOverloaded, attempt.failure.?);
+        }
+
+        // Stop the current data leader without handing off first. Keep
+        // the two remaining voters running through the election, and
+        // exercise both reads and commits with the lost node still down.
+        var stage: []const u8 = "reserve before stopping leader";
+        errdefer std.debug.print("quota failover stage={s}\n", .{stage});
+        const held = try quota.reserve(a, m, table_id, limit, "failover", .{});
+        var lost = try hosted.awaitThreeVoters(ctx.io, ctx.data, peers, group);
+        const primary = (ctx.data.data_raft.?.raftStatus(group) orelse return error.MissingGrantGroup).id;
+        if (lost == primary) {
+            try hosted.transferOwnerLeadership(ctx.io, ctx.data, peers, group);
+            lost = try hosted.awaitThreeVoters(ctx.io, ctx.data, peers, group);
+        }
+        try std.testing.expect(lost != primary);
+        const survivor = if ((second.server.data_raft.?.raftStatus(group) orelse return error.MissingGrantGroup).id == lost) blk: {
+            second_live = false;
+            second.destroy(ctx.alloc);
+            break :blk third;
+        } else blk: {
+            try std.testing.expectEqual(lost, (third.server.data_raft.?.raftStatus(group) orelse return error.MissingGrantGroup).id);
+            third_live = false;
+            third.destroy(ctx.alloc);
+            break :blk second;
+        };
+        const time = @import("antfly_platform").time;
+        const deadline = time.monotonicNs() +| 30 * std.time.ns_per_s;
+        while (time.monotonicNs() < deadline) {
+            try ctx.io.sleep(.fromMilliseconds(25), .awake);
+            const left = ctx.data.data_raft.?.raftStatus(group) orelse continue;
+            const right = survivor.server.data_raft.?.raftStatus(group) orelse continue;
+            const elected = left.soft.leader_id orelse continue;
+            if (elected != lost and elected == right.soft.leader_id and
+                left.applied_index >= left.hard.commit_index and right.applied_index >= left.hard.commit_index) break;
+        } else return error.TenantLeaderRecoveryTimeout;
+        // Election and route publication are separate. Each ingress must
+        // see the held slot through its own linearizable read before we
+        // ask the original API to release it. A successful duplicate
+        // reservation is a failure at any point during recovery.
+        for ([_]@TypeOf(m){ d, m }) |ingress_api| {
+            stage = if (ingress_api == m) "metadata route recovery" else "data route recovery";
+            while (time.monotonicNs() < deadline) {
+                _ = quota.reserve(a, ingress_api, table_id, limit, "failover", .{ .deadline_ns = deadline }) catch |err| switch (err) {
+                    error.TenantOverloaded => break,
+                    error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.StorageReadTemporarilyUnavailable, error.StorageKernelOwnerUnavailable, error.ReadIndexTimeout, error.CatalogRoutingSnapshotTimeout => {
+                        try ctx.io.sleep(.fromMilliseconds(50), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+                return error.DuplicateAdmission;
+            } else return error.TenantRouteRecoveryTimeout;
+        }
+        stage = "release held slot";
+        try held.release();
+        stage = "replace slot";
+        const recovered = try quota.reserve(a, d, table_id, limit, "failover", .{});
+        stage = "release replacement";
+        try recovered.release();
+    }
+};
+
+test "mounted SQL original joins tenant reservations survive a three-voter leader transfer and leader loss" {
+    try fixture.runWithState(TenantQuorumCampaign, .{});
 }

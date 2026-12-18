@@ -22,7 +22,9 @@ const domain = local.system_catalog_domain;
 const http = @import("../../http_server.zig");
 const authority = @import("../../../usermgr/mod.zig").row_policy_authority;
 const Allocator = std.mem.Allocator;
+const Publication = local.sql_runtime.tenant_retrieval.Publication;
 const Grant = struct {
+    publication: ?Publication = null,
     enabled: bool,
     revision: u64,
     audience_id: []const u8,
@@ -30,6 +32,7 @@ const Grant = struct {
 };
 
 pub const Cut = struct {
+    publication: ?Publication = null,
     version: u64,
     audience_id: []const u8,
     withdrawn: []const []const u8 = &.{},
@@ -41,6 +44,9 @@ pub const Cut = struct {
         if (self.version != next.version or self.revision != next.revision or
             !std.mem.eql(u8, self.audience_id, next.audience_id) or
             self.withdrawn.len != next.withdrawn.len) return error.Forbidden;
+        if (self.publication) |pub1| {
+            if (!pub1.same(next.publication orelse return error.Forbidden)) return error.Forbidden;
+        } else if (next.publication != null) return error.Forbidden;
         for (self.withdrawn, next.withdrawn) |before, after| {
             if (!std.mem.eql(u8, before, after)) return error.Forbidden;
         }
@@ -92,16 +98,9 @@ fn readGrant(a: Allocator, server: *http.ApiHttpServer, identity: http.Authentic
     if (revision == 0) return error.Forbidden;
     const key = try keyAlloc(a, tenant, identity.credential_principal);
     const reader = server.table_reads orelse return error.Forbidden;
-    // Only the fixed catalog target and derived document key are privileged.
-    // No user-controlled physical name, query, fields or consistency option.
-    const context: local.api_operation.RequestContext = .{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation };
-    const target: domain.Target = .{ .database = "default", .namespace = "public", .table = "tenant_grants" };
-    const bytes = try server.source.systemCatalog(a, context, .{ .resolve_many = .{ .targets = &.{target} } });
-    const snapshot = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{});
-    if (snapshot.tables.len != 1) return error.Forbidden;
-    const table = snapshot.tables[0] orelse return error.Forbidden;
-    if (table.table_id != id or table.native_service != null or table.sql_persistence != null) return error.Forbidden;
-    const found = (try reader.lookup(a, table.name, key, .{}, .read_index)) orelse return error.Forbidden;
+    const table = try controlTable(a, server, request, id);
+    const active = try request.platformDeadline();
+    const found = (try reader.lookup(a, table, key, .{ .retry_remote_read_index = true, .execution_deadline_ns = active.deadline_ns, .cancellation = active.cancellation }, .read_index)) orelse return error.Forbidden;
     if (found.version == 0 or found.json.len > 2048) return error.Forbidden;
     const grant = std.json.parseFromSliceLeaky(Grant, a, found.json, .{}) catch return error.Forbidden;
     if (!grant.enabled or grant.revision != revision or grant.audience_id.len == 0 or grant.audience_id.len > 256 or
@@ -109,5 +108,19 @@ fn readGrant(a: Allocator, server: *http.ApiHttpServer, identity: http.Authentic
     try request.ensureActive();
     if (grant.withdrawn.len > 128) return error.Forbidden;
     for (grant.withdrawn) |key_id| if (key_id.len == 0 or key_id.len > 256 or std.mem.indexOfScalar(u8, key_id, 0) != null) return error.Forbidden;
-    return .{ .withdrawn = grant.withdrawn, .version = found.version, .audience_id = grant.audience_id, .revision = revision };
+    if (grant.publication) |publication| publication.validate() catch return error.Forbidden;
+    return .{ .publication = grant.publication, .withdrawn = grant.withdrawn, .version = found.version, .audience_id = grant.audience_id, .revision = revision };
+}
+
+pub fn controlTable(a: Allocator, server: *http.ApiHttpServer, request: local.api_operation.RequestContext, id: u64) ![]const u8 {
+    // Only the fixed catalog target and derived document key are privileged.
+    // No user-controlled physical name, query, fields or consistency option.
+    const context: local.api_operation.RequestContext = .{ .deadline_io = request.deadline_io, .deadline_ns = request.deadline_ns, .cancellation = request.cancellation };
+    const target: domain.Target = .{ .database = "default", .namespace = "public", .table = "tenant_grants" };
+    const bytes = try server.source.systemCatalog(a, context, .{ .resolve_many = .{ .targets = &.{target} } });
+    const snapshot = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{});
+    if (snapshot.tables.len != 1) return error.Forbidden;
+    const table = snapshot.tables[0] orelse return error.Forbidden;
+    if (table.table_id != id or table.native_service != null or table.sql_persistence != null) return error.Forbidden;
+    return table.name;
 }

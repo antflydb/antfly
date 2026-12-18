@@ -8773,6 +8773,7 @@ pub const AntflyApiHandler = struct {
     const tenant_retrieval = sql_runtime.tenant_retrieval;
     const SQLJob = struct {
         retrieval: ?tenant_retrieval.Request = null,
+        indexed: bool = false,
         adapter: sql_execution.Adapter,
         statement: []const u8,
         principal: []const u8,
@@ -9283,12 +9284,33 @@ pub const AntflyApiHandler = struct {
                 try grants.capture(grant_arena.allocator(), self.adapter.server, self.adapter.identity.* orelse return error.Forbidden, self.adapter.context)
             else
                 null;
-            var audience_parameter: [1]std.json.Value = undefined;
+            const quota = @import("sql/execution/tenant_quota.zig");
+            var quota_lease = if (grant != null)
+                quota.Lease.acquire(grant_arena.allocator(), self.adapter.server, self.adapter.identity.*.?, self.adapter.context) catch |err| switch (err) {
+                    error.TenantOverloaded => return error.TenantOverloaded,
+                    else => {
+                        if (@import("builtin").is_test) std.debug.print("quota acquisition failed {s}\n", .{@errorName(err)});
+                        return error.TenantQuotaUnavailable;
+                    },
+                }
+            else
+                null;
+            defer if (quota_lease) |held| held.release() catch {};
+            if (quota_lease) |held| {
+                self.adapter.context = try self.adapter.context.platformDeadline();
+                self.adapter.context.deadline_ns = @min(self.adapter.context.deadline_ns orelse held.deadline, held.deadline);
+            }
+            var audience_parameter: [2]std.json.Value = undefined;
             if (self.retrieval != null) {
                 const admitted = grant orelse return error.Forbidden;
                 if (admitted.audience_id.len == 0) return error.Forbidden;
                 audience_parameter[0] = .{ .string = admitted.audience_id };
-                self.parameters = &audience_parameter;
+                if (self.indexed) {
+                    const publication = admitted.publication orelse return error.Forbidden;
+                    self.adapter.tenant_index_table = publication.table_id;
+                    audience_parameter[1] = .{ .string = publication.collection };
+                    self.parameters = &audience_parameter;
+                } else self.parameters = audience_parameter[0..1];
                 self.adapter.tenant_retrieval = true;
             } else self.adapter.read_delivery = .{ .ptr = self, .deliver = deliverRead };
             var execution_backend = self.adapter.backend();
@@ -9312,7 +9334,16 @@ pub const AntflyApiHandler = struct {
                 const caller = self.adapter.identity.* orelse return error.Forbidden;
                 const tenant = try usermgr.row_policy_authority.tenantFromMetadata(a, caller.metadata_json) orelse return error.Forbidden;
                 if (self.result.?.output.native_rows != null) return error.InvalidSqlBackendResponse;
-                const response = try tenant_retrieval.searchActive(a, request, tenant, grant.?.audience_id, grant.?.withdrawn, self.result.?.output.rows, self.adapter.context);
+                var index_budget: SQLMemoryBudget = .{ .backing = std.heap.page_allocator, .limit = 128 << 20 };
+                var index_arena = std.heap.ArenaAllocator.init(index_budget.allocator());
+                defer index_arena.deinit();
+                const response = if (self.indexed)
+                    @import("sql/execution/tenant_index.zig").search(index_arena.allocator(), index_budget.allocator(), self.adapter.server, try self.adapter.context.platformDeadline(), request, tenant, grant.?, self.result.?.output.rows) catch |err| {
+                        if (index_budget.exhausted) return error.SqlProgramLimitExceeded;
+                        return err;
+                    }
+                else
+                    try tenant_retrieval.searchActive(a, request, tenant, grant.?.audience_id, grant.?.withdrawn, self.result.?.output.rows, self.adapter.context);
                 const encoded = try std.json.Stringify.valueAlloc(a, response, .{});
                 const processed = try sql_runtime.Result.singleText(std.heap.page_allocator, "SELECT", "retrieval", encoded);
                 self.result.?.deinit();
@@ -9330,6 +9361,15 @@ pub const AntflyApiHandler = struct {
                             try io.sleep(.fromMilliseconds(2), .awake);
                         }
                     }
+                }
+                // Recheck the grant after any slow release transaction.
+                // No remote work should separate this check from delivery.
+                if (quota_lease) |held| {
+                    quota_lease = null;
+                    held.release() catch |err| {
+                        if (@import("builtin").is_test) std.debug.print("quota release failed {s}\n", .{@errorName(err)});
+                        return error.TenantQuotaUnavailable;
+                    };
                 }
                 const after = try grants.capture(grant_arena.allocator(), self.adapter.server, self.adapter.identity.* orelse return error.Forbidden, self.adapter.context);
                 try before.recheck(after);
@@ -10048,7 +10088,8 @@ pub const AntflyApiHandler = struct {
             return jsonErrorResponse(ctx, 403, "tenant profile requires one-shot statements");
         const tenant_policy = @import("sql/catalog/tenant_policy.zig");
         var retrieval: ?tenant_retrieval.Request = null;
-        if (std.mem.eql(u8, request.statement orelse "", tenant_retrieval.statement)) {
+        const indexed = std.mem.eql(u8, request.statement orelse "", tenant_retrieval.index_statement);
+        if (indexed or std.mem.eql(u8, request.statement orelse "", tenant_retrieval.statement)) {
             if (tenant_lease == null or self.api_server.tenantProfile().?.grants_table_id == null)
                 return ctx.status(403).json(sql_wire.SQLDiagnostic{ .code = "42501", .message = "audience grant required" });
             const invalid = sql_wire.SQLDiagnostic{ .code = "22023", .message = "invalid scoped retrieval request" };
@@ -10060,7 +10101,10 @@ pub const AntflyApiHandler = struct {
             retrieval.?.validate() catch return ctx.status(400).json(invalid);
             // Only this projection can set Adapter.tenant_retrieval. The
             // audience parameter comes from ReadIndex inside the SQL worker.
-            request.statement = try std.fmt.allocPrint(a, "SELECT tenant_id, audience_id, evidence_id, entity_id, label, embedding, neighbors FROM \"{s}\" WHERE audience_id = $1", .{table});
+            request.statement = if (indexed)
+                try std.fmt.allocPrint(a, "SELECT tenant_id, audience_id, collection_id FROM \"{s}\" WHERE audience_id = $1 AND collection_id = $2", .{table})
+            else
+                try std.fmt.allocPrint(a, "SELECT tenant_id, audience_id, evidence_id, entity_id, label, embedding, neighbors FROM \"{s}\" WHERE audience_id = $1", .{table});
             request.parameters = null;
             request.limit = tenant_retrieval.row_limit;
         }
@@ -10197,6 +10241,7 @@ pub const AntflyApiHandler = struct {
         };
         var job = SQLJob{
             .retrieval = retrieval,
+            .indexed = indexed,
             .statement_start_ns = platform_time.monotonicNs(),
             .adapter = .{ .durable_http_session = true, .read_requirements = read_requirements, .lake_visibility = if (read_requirements.visibility == .accepted) .accepted else .committed, .server = self.api_server, .identity = &identity, .context = tableMutationContext(ctx, &identity), .database = request.database orelse "default", .namespace = request.namespace orelse "public", .session_id = request.session_id, .connection_id = connection_id, .inherit_session_database = request.database == null, .inherit_session_namespace = request.namespace == null },
             .statement = statement,
@@ -10237,6 +10282,10 @@ pub const AntflyApiHandler = struct {
         defer if (job.encoded_read) |encoded| job.prepared_response_budget.allocator().free(encoded);
         completion.unknown = job.observation_unavailable;
         if (job.failure) |err| {
+            if (err == error.TenantOverloaded or err == error.TenantQuotaUnavailable) {
+                try ctx.setHeader("Retry-After", "1");
+                return ctx.status(if (err == error.TenantOverloaded) 429 else 503).json(sql_wire.SQLDiagnostic{ .code = "53300", .message = "tenant capacity unavailable", .retryable = true });
+            }
             if (err == error.SqlSessionExecutionBudgetUnsupported) return sqlSessionExecutionBudgetUnsupported(ctx);
             const captured_notices = try noticeWire(ctx.allocator, job.notice_buffer);
             defer if (captured_notices) |notices| ctx.allocator.free(notices);
