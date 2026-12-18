@@ -435,10 +435,12 @@ class ScaleTests(unittest.TestCase):
                 lambda: next(polls),
                 lambda: samples.append(now),
                 timer=lambda: now,
+                load_started=2,
             )
         self.assertEqual(samples, [11, 41, 42])
         self.assertEqual(receipt["drain_outcome"], "ready")
         self.assertEqual(receipt["seed_drain_s"], 32)
+        self.assertEqual(receipt["seed_load_to_ready_s"], 40)
 
     def test_drain_outcome(self):
         from unittest.mock import patch

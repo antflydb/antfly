@@ -56,8 +56,22 @@ class SnapshotTests(unittest.TestCase):
     def test_corruption(self):
         expected = fingerprint(self.src)
         self.file.write_bytes(b"changed")
-        with self.assertRaisesRegex(ValueError, "mismatch"):
+        with self.assertRaisesRegex(ValueError, "source drift"):
             clone(self.src, self.dst, expected)
+
+    def test_copy_corruption_does_not_implicate_seed(self):
+        expected = fingerprint(self.src)
+
+        def bad_copy(source, destination, **kwargs):
+            (destination / "db").mkdir()
+            (destination / "db" / "leaf").write_bytes(b"changed")
+
+        with (
+            patch("vdb_snapshot.shutil.copytree", side_effect=bad_copy),
+            self.assertRaisesRegex(ValueError, "copy mismatch"),
+        ):
+            clone(self.src, self.dst, expected)
+        self.assertEqual(fingerprint(self.src), expected)
 
     def test_space(self):
         with (
