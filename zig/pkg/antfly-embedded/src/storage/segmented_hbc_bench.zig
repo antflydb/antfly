@@ -1582,7 +1582,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             });
         }
     }
-    if (flatten_chain or lifecycle or cold_rows or cold_chain or transition or platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE")) {
+    {
         // All layouts already compare every ordered hit against this trace.
         // Hash only initialized query slots, outside the measured loops, so
         // independently executed load profiles can also verify their order.
