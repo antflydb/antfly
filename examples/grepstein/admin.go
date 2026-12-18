@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,10 +43,26 @@ var adminJS string
 
 const reviewerEmail = "ajroetker@antfly.io"
 
+var adminLog = slog.New(slog.NewJSONHandler(os.Stdout, nil))
+
 type iapIdentity struct{}
 type verifyAssertion func(context.Context, string, string) (*idtoken.Payload, error)
 
 var audiencePattern = regexp.MustCompile(`^/projects/[1-9][0-9]*/global/backendServices/[1-9][0-9]*$`)
+
+// Accept only the IAP signing algorithm and its fixed-width P-256 signature.
+func verifyIAP(ctx context.Context, jwt, audience string) (*idtoken.Payload, error) {
+	parts := strings.SplitN(jwt, ".", 3)
+	var header struct{ Alg string }
+	if len(parts) == 3 {
+		raw, e := base64.RawURLEncoding.DecodeString(parts[0])
+		sig, se := base64.RawURLEncoding.DecodeString(parts[2])
+		if e == nil && se == nil && len(sig) == 64 && json.Unmarshal(raw, &header) == nil && header.Alg == "ES256" {
+			return idtoken.Validate(ctx, jwt, audience)
+		}
+	}
+	return nil, errors.New("invalid IAP assertion")
+}
 
 func behindIAP(aud string, verify verifyAssertion, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -71,7 +88,7 @@ func behindIAP(aud string, verify verifyAssertion, next http.Handler) http.Handl
 				denied()
 				return
 			}
-			slog.Info("Grepstein administrative request", "actor", reviewerEmail, "subject", p.Subject, "path", r.URL.Path)
+			adminLog.Info("Grepstein administrative request", "actor", reviewerEmail, "subject", p.Subject, "path", r.URL.Path)
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), iapIdentity{}, reviewerEmail)))
 	})
@@ -82,7 +99,17 @@ func validAdminAction(r *http.Request) bool {
 }
 
 func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Handler) (http.Handler, error) {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+	seen := map[string]bool{}
+	for _, name := range []string{"ANTFLY_API_KEY", "GREPSTEIN_REVIEW_API_KEY", "GREPSTEIN_OPERATOR_KEY", "GREPSTEIN_CLOUD_TOKEN"} {
+		key := os.Getenv(name)
+		if name == "GREPSTEIN_CLOUD_TOKEN" && key == "" {
+			continue
+		}
+		if strings.TrimSpace(key) == "" || seen[key] {
+			return nil, errors.New("admin requires distinct read, review and operation credentials")
+		}
+		seen[key] = true
+	}
 	aud := os.Getenv("GREPSTEIN_IAP_AUDIENCE")
 	var c explorerCollection
 	for _, v := range cs {
@@ -93,7 +120,7 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 			c = v
 		}
 	}
-	if !audiencePattern.MatchString(aud) || c.ID == "" || reviewHandler(c.tableURL, client) == nil || os.Getenv("GREPSTEIN_REVIEW_API_KEY") == "" || os.Getenv("GREPSTEIN_REVIEW_API_KEY") == os.Getenv("ANTFLY_API_KEY") || os.Getenv("GREPSTEIN_REVIEWERS") != "" {
+	if !audiencePattern.MatchString(aud) || c.ID == "" || reviewHandler(c.tableURL, client) == nil || os.Getenv("GREPSTEIN_REVIEWERS") != "" {
 		return nil, errors.New("admin requires IAP, a dedicated reviewer key and a private journal")
 	}
 	ops := adminOps{collection: c, client: client, operator: os.Getenv("GREPSTEIN_OPERATOR_KEY"), jobs: os.Getenv("GREPSTEIN_RUN_JOBS")}
@@ -125,7 +152,7 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 	})
 	m.Handle("/api/operations", ops)
 	m.Handle("/", viewer)
-	return behindIAP(aud, idtoken.Validate, boundExplorerRequests(m, 4)), nil
+	return behindIAP(aud, verifyIAP, boundExplorerRequests(m, 4)), nil
 }
 
 type adminOps struct {
@@ -159,13 +186,17 @@ func (o adminOps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	start := time.Now()
 	result, err := o.execute(r.Context(), cmd, r.Method == "POST")
-	slog.Info("Grepstein operation", "actor", actor, "action", cmd.Action, "pipeline", cmd.Pipeline, "job", cmd.Job, "document_hash", reviewHash([]byte(cmd.ID)), "accepted", err == nil, "elapsed_ms", time.Since(start).Milliseconds())
+	adminLog.Info("Grepstein operation", "actor", actor, "action", cmd.Action, "pipeline", cmd.Pipeline, "job", cmd.Job, "document_hash", reviewHash([]byte(cmd.ID)), "accepted", err == nil, "elapsed_ms", time.Since(start).Milliseconds())
 	if err != nil {
 		if errors.Is(err, errOperation) {
 			http.Error(w, "Unsupported operation, scope or missing configuration", 400)
 			return
 		}
 		var upstream *corpusHTTPError
+		if cmd.Action == "retry" && errors.As(err, &upstream) && upstream.StatusCode == 400 {
+			http.Error(w, "Selective retry rejected. Check the producer and Antfly exact_key support. No full retry attempted.", 400)
+			return
+		}
 		if errors.As(err, &upstream) && upstream.StatusCode == 409 {
 			http.Error(w, "State changed. Refresh before retrying.", 409)
 			return
@@ -270,6 +301,9 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 		return nil, errOperation
 	}
 	if slices.Contains(publicationActions, cmd.Action) {
+		if cmd.Pipeline == "" || (cmd.Pipeline == "v1") != (cmd.Action == "restore") {
+			return nil, errOperation
+		}
 		return o.cloudJob(ctx, cmd.Action, true)
 	}
 	if o.operator == "" || cmd.Pipeline == "" {
@@ -282,7 +316,7 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 	jobs := "/artifacts/" + p.units + "/reprocess-jobs"
 	switch cmd.Action {
 	case "start":
-		if cmd.To == "" || cmd.From >= cmd.To || !validDocumentID(cmd.To) || cmd.From != "" && !validDocumentID(cmd.From) {
+		if cmd.Selection != "" && cmd.Selection != "incomplete" || !backfillRange(cmd.From, cmd.To) {
 			return nil, errOperation
 		}
 		return post(jobs, map[string]any{"selection": "incomplete", "advance": false, "from_key": cmd.From, "to_key": cmd.To, "limit": 20})
@@ -290,14 +324,66 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 		if !positiveJob(cmd.Job) {
 			return nil, errOperation
 		}
-		return post(jobs+"/"+cmd.Job+"/"+cmd.Action, map[string]any{})
+		path := jobs + "/" + cmd.Job
+		raw, err := get(path)
+		if err != nil {
+			return nil, err
+		}
+		if !boundedJob(raw, cmd.Job, c.Table, p.units) {
+			return nil, errOperation
+		}
+		return post(path+"/"+cmd.Action, map[string]any{})
 	case "retry":
 		if !validDocumentID(cmd.ID) || cmd.Selection != "incomplete" && cmd.Selection != "needs_review" {
 			return nil, errOperation
 		}
-		return post("/documents/"+url.PathEscape(cmd.ID)+"/artifacts/"+p.units+"/reprocess", map[string]string{"selection": cmd.Selection})
+		// The single-document route forces regeneration and ignores selection.
+		raw, err := post("/artifacts/"+p.units+"/reprocess", map[string]any{"selection": cmd.Selection, "exact_key": cmd.ID, "limit": 1})
+		if err != nil {
+			return nil, err
+		}
+		var result struct {
+			Status                       string `json:"reprocess_status"`
+			Artifact                     string `json:"artifact_name"`
+			Scanned                      *uint
+			Reprocessed, Skipped, Failed uint
+		}
+		if json.Unmarshal(raw, &result) != nil || result.Status != "complete" || result.Artifact != p.units || result.Scanned == nil || *result.Scanned > 1 || result.Reprocessed+result.Skipped+result.Failed != *result.Scanned {
+			return nil, errors.New("unexpected retry result")
+		}
+		return raw, nil
 	}
 	return nil, errOperation
+}
+func backfillRange(from, to string) bool {
+	return validDocumentID(to) && from < to && (from == "" || validDocumentID(from))
+}
+
+// Job bounds and selection are immutable. After a sharded pass the top-level
+// limit is the sum, and each continuation carries its own per-shard limit.
+func boundedJob(raw []byte, id, table, artifact string) bool {
+	var job struct {
+		ID        json.Number `json:"job_id"`
+		Table     string      `json:"table_name"`
+		Artifact  string      `json:"artifact_name"`
+		Selection string
+		From      string `json:"from_key"`
+		To        string `json:"to_key"`
+		Limit     uint
+		Cursors   []struct{ Limit uint } `json:"shard_cursors"`
+	}
+	if json.Unmarshal(raw, &job) != nil || job.ID.String() != id || job.Table != table || job.Artifact != artifact || job.Selection != "incomplete" || !backfillRange(job.From, job.To) {
+		return false
+	}
+	if len(job.Cursors) == 0 {
+		return job.Limit > 0 && job.Limit <= 20
+	}
+	for _, cursor := range job.Cursors {
+		if cursor.Limit == 0 || cursor.Limit > 20 {
+			return false
+		}
+	}
+	return true
 }
 func positiveJob(v string) bool { n, e := strconv.ParseUint(v, 10, 64); return e == nil && n > 0 }
 func (o adminOps) cloudJob(ctx context.Context, action string, start bool) (any, error) {
@@ -362,8 +448,17 @@ func (o adminOps) metrics(ctx context.Context, action string) (any, error) {
 	}
 	rows := []any{}
 	for _, row := range data.Data {
-		if row["target_table"] == o.collection.Table || row["table_name"] == o.collection.Table {
-			rows = append(rows, pick(row, "name", "status", "last_run_at", "records_processed", "last_error_code", "next_run_at"))
+		if row["cloud_instance_id"] == instance && row["table_name"] == o.collection.Table {
+			view := pick(row, "name", "status", "next_run_at")
+			if run := object(row["last_run"]); run != nil {
+				last := pick(run, "status", "started_at", "completed_at")
+				d := object(run["diagnostics"])
+				progress := pick(d, "phase", "error_count", "failed_source_count", "last_observed_progress_at")
+				progress["summary"] = pick(object(d["summary"]), "loaded_records", "mapped_records", "source_rows_loaded", "skipped_records")
+				last["diagnostics"] = progress
+				view["last_run"] = last
+			}
+			rows = append(rows, view)
 		}
 	}
 	return rows, nil
@@ -456,7 +551,7 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 	counts := map[string]int{}
 	for _, doc := range docs {
 		id, _ := doc["_id"].(string)
-		if !validDocumentID(id) || id <= after {
+		if !validDocumentID(id) || id <= after || id <= cursor {
 			return nil, errOperation
 		}
 		cursor = id
@@ -468,6 +563,7 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		}
 		if len(units) == 0 {
 			counts["missing"]++
+			items = append(items, map[string]any{"id": id, "status": "missing"})
 		}
 		for _, u := range units {
 			prov := object(object(u["_source"])["provenance"])

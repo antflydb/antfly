@@ -257,3 +257,24 @@ test("admin loads full page transcript and uses IAP without a reviewer token", a
   assert.equal(f.calls.at(-1).options.headers["X-Grepstein-Action"],"review");
   assert.equal(f.calls.at(-1).options.headers["X-Grepstein-Reviewer"],undefined);
 });
+
+test("admin reports native readiness and confirms the actual job scope", async () => {
+  const root = new Element();
+  const calls = [];
+  const context = vm.createContext({
+    document: {querySelector: () => root, createElement: tag => new Element(tag)},
+    URLSearchParams, confirm: () => true,
+    fetch: async (url, options) => {
+      if (options.body) calls.push(JSON.parse(options.body));
+      return reply({alias:"unavailable", document_text:{readiness_state:"ready", milestones:{queryable:{reached:true}},doc_count:8},document_text_v2:null});
+    }
+  });
+  vm.runInContext(readFileSync(new URL("./admin.js",import.meta.url),"utf8"),context);
+  const find = title => descendants(root).find(el => el.textContent === title);
+  await find("Index coverage").onclick();
+  assert.ok(find("Serving generation unavailable"));
+  assert.ok(find("document_text · queryable · 8 records"));
+  find("Retry ").children[0].value="needs_review";
+  await find("Create paused job").onclick();
+  assert.equal(calls[0].selection,"incomplete");
+});

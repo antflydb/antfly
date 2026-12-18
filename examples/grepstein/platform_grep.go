@@ -16,6 +16,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -118,6 +119,17 @@ func (q grepRequest) plan(p corpusPipeline) (map[string]any, string) {
 	out["fields"] = []string{"text", "provenance.page_number", "provenance.page_label", "provenance.page_bbox", "provenance.page_rotation", "provenance.char_start", "provenance.char_end"}
 	return out, c.Artifact
 }
+func decodeTraversal(data []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return errors.New("invalid traversal response")
+	}
+	return nil
+}
 func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection, suffix string) error {
 	if suffix != "v1" && suffix != "v2" && suffix != "" {
 		return errors.New("unsupported GrepAF generation")
@@ -134,6 +146,9 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 	}
 	if c.ID == "" {
 		return errors.New("missing PDF binding")
+	}
+	if c.TextIndex != "document_search" && c.TextIndex != fallback.text && !(c.TextIndex == "" && fallback.text == corpusTextIndex) {
+		return errors.New("GrepAF generation must match PDF text index")
 	}
 	// Resolve per request so promotions and restores also change the native
 	// physical bindings. Never mutate a shared binding between traversals.
@@ -177,7 +192,7 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 		}
 		raw, e := corpusRequestWithContext(r.Context(), client, "GET", c.tableURL+"/indexes/"+name, nil)
 		var idx struct{ Status map[string]any }
-		if e != nil || !pipelineTextIndex(raw, artifact) || json.Unmarshal(raw, &idx) != nil {
+		if e != nil || !pipelineTextIndex(raw, artifact) || decodeTraversal(raw, &idx) != nil {
 			http.Error(w, "Binding unavailable", 503)
 			return
 		}
@@ -185,7 +200,7 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 		if ready["readiness_state"] == nil {
 			ready = object(ready["readiness"])
 		}
-		status := pick(ready, "incarnation", "target_revision", "published_revision", "queryable")
+		status := publicFields(ready, "incarnation", "target_revision", "published_revision", "queryable")
 		if ms := object(idx.Status["milestones"]); ms != nil {
 			status["queryable"] = object(ms["queryable"])["reached"]
 		}
@@ -193,7 +208,7 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 		var sources []any
 		for _, row := range rows {
 			if object(row)["artifact"] == artifact {
-				sources = append(sources, pick(object(row), "artifact", "complete"))
+				sources = append(sources, publicFields(object(row), "artifact", "complete"))
 			}
 		}
 		status["sources"] = sources
@@ -232,7 +247,7 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 				Hits     struct{ Hits []map[string]any }
 			}
 		}
-		if e != nil || json.Unmarshal(raw, &batch) != nil || len(batch.Responses) != 1 {
+		if e != nil || decodeTraversal(raw, &batch) != nil || len(batch.Responses) != 1 {
 			http.Error(w, "Traversal unavailable", 502)
 			return
 		}
@@ -250,7 +265,7 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 			return
 		}
 		for i, h := range group.Hits.Hits {
-			item := pick(h, "_id", "_sort")
+			item := publicFields(h, "_id", "_sort")
 			s := object(h["_source"])
 			hier := object(h["hierarchy"])
 			if kind == "parent" {
@@ -259,10 +274,13 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 					http.Error(w, "Invalid document", 502)
 					return
 				}
-				src := pick(s, "filename", "version", "indexed_at")
-				src["metadata"] = pick(object(s["metadata"]), "page_start", "page_end")
+				src := publicFields(s, "filename", "version", "indexed_at")
+				src["metadata"] = publicFields(object(s["metadata"]), "page_start", "page_end")
 				src["permissions"] = map[string]any{"public": true, "readers": []string{}}
 				src["original_url"] = platformURL + "/v1/original?collection=" + c.ID + "&id=" + url.QueryEscape(id)
+				if version, _ := s["version"].(string); version != "" {
+					src["original_url"] = src["original_url"].(string) + "&version=" + url.QueryEscape(version)
+				}
 				item["_source"] = src
 			} else {
 				parent, _ := hier["parent_doc_key"].(string)
@@ -273,8 +291,9 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 						http.Error(w, "Binding changed", 409)
 						return
 					}
-					info["artifact"] = pick(a, "name", "revision", "kind", "unit_id", "chunk_id")
-					item["_source"] = map[string]any{"text": s["text"], "provenance": pick(object(s["provenance"]), "page_number", "page_label", "page_bbox", "page_rotation", "char_start", "char_end")}
+					info["artifact"] = publicFields(a, "name", "revision", "kind", "unit_id", "chunk_id")
+					text, _ := s["text"].(string)
+					item["_source"] = map[string]any{"text": text, "provenance": publicFields(object(s["provenance"]), "page_number", "page_label", "page_bbox", "page_rotation", "char_start", "char_end")}
 				}
 				item["hierarchy"] = info
 			}

@@ -267,3 +267,83 @@ func TestPrivateTransport(t *testing.T) {
 		t.Fatal("unexpected proxy")
 	}
 }
+
+func TestSelectiveRetryScope(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer restricted" {
+			t.Error("wrong scope")
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "POST /tables/docs/artifacts/document_units_v2/reprocess":
+			var body map[string]any
+			if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 3 || body["selection"] != "needs_review" || body["exact_key"] != "doc:b" || body["limit"] != float64(1) {
+				t.Error(body)
+			}
+			fmt.Fprint(w, `{"artifact_name":"document_units_v2","reprocess_status":"complete","scanned":1,"skipped":1}`)
+		case "GET /tables/docs/artifacts/document_units_v2/reprocess-jobs/2":
+			fmt.Fprint(w, `{"job_id":2,"selection":"all","table_name":"docs","artifact_name":"document_units_v2","limit":1,"to_key":"b"}`)
+		default:
+			t.Error("unexpected call", r.Method, r.URL)
+		}
+	}))
+	defer srv.Close()
+	o := adminOps{collection: explorerCollection{Table: "docs", tableURL: srv.URL + "/tables/docs"}, operator: "restricted", client: srv.Client()}
+	if _, err := o.execute(t.Context(), operation{Action: "retry", Pipeline: "v2", ID: "doc:b", Selection: "needs_review"}, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []operation{{Action: "advance", Job: "2", Pipeline: "v2"}, {Action: "start", Pipeline: "v2", Selection: "needs_review", To: "z"}} {
+		if _, err := o.execute(t.Context(), cmd, true); err != errOperation {
+			t.Fatal(err)
+		}
+	}
+	raw := `{"job_id":18446744073709551615,"selection":"incomplete","table_name":"docs","artifact_name":"document_units_v2","limit":40,"to_key":"b","shard_cursors":[{"limit":20},{"limit":20}]}`
+	allowed := func(body string) bool {
+		return boundedJob([]byte(body), "18446744073709551615", "docs", "document_units_v2")
+	}
+	if !allowed(raw) || allowed(strings.Replace(raw, "20", "21", 1)) {
+		t.Fatal("wrong per-shard limits")
+	}
+}
+func TestProjectionGuards(t *testing.T) {
+	h := platformFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/indexes/") {
+			fmt.Fprint(w, `{"config":{"type":"full_text","sources":[{"artifact":"document_units_v1","field":"text"}]},"status":{"readiness":{"target_revision":9007199254740993,"published_revision":9007199254740992}}}`)
+			return
+		}
+		fmt.Fprint(w, `{"responses":[{"status":503,"hits":{"hits":[]}}]}`)
+	})
+	if w := callSurface(h, "HEAD", "/v1/search?q=x", ""); w.Code != 405 {
+		t.Fatal(w.Code)
+	}
+	if w := callSurface(h, "GET", "/v1/search?q=x", ""); w.Code < 400 {
+		t.Fatal(w.Code)
+	}
+	if w := callSurface(h, "GET", "/v1/tables/pdf/indexes/"+corpusUnitsIndex, ""); !strings.Contains(w.Body.String(), "9007199254740993") {
+		t.Fatal(w.Body.String())
+	}
+	out, err := publicHits([]byte(`{"hits":[{"_id":"doc","_source":{"title":{"private":"x"},"metadata":{"page_start":["private"]}}}]}`), 1)
+	if err != nil || strings.Contains(string(out), "private") {
+		t.Fatal(err, string(out))
+	}
+	if _, e := verifyIAP(t.Context(), "eyJhbGciOiJFUzI1NiJ9.e30.YQ", "aud"); e == nil {
+		t.Fatal("short signature accepted")
+	}
+}
+func TestImportProgress(t *testing.T) {
+	instance := "aaaa1111-2222-3333-4444-555566667777"
+	t.Setenv("GREPSTEIN_METRICS_ROOT", "https://platform.antfly.io/api/v1/organizations/"+instance+"/cloud")
+	t.Setenv("GREPSTEIN_INSTANCE_ID", instance)
+	t.Setenv("GREPSTEIN_CLOUD_TOKEN", "cloud")
+	o := adminOps{collection: explorerCollection{Table: "docs"}, client: &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("Authorization") != "Bearer cloud" {
+			t.Error("wrong credential")
+		}
+		body := fmt.Sprintf(`{"data":[{"table_name":"docs","name":"private"},{"table_name":"docs","cloud_instance_id":%q,"last_run":{"diagnostics":{"phase":"load","summary":{"loaded_records":12,"errors":["private"]}}}}]}`, instance)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}}
+	rows, e := o.metrics(t.Context(), "imports")
+	data, _ := json.Marshal(rows)
+	if e != nil || !strings.Contains(string(data), `"loaded_records":12`) || strings.Contains(string(data), "private") {
+		t.Fatal(e, string(data))
+	}
+}

@@ -29,6 +29,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/time/rate"
 )
@@ -71,7 +72,38 @@ func pick(m map[string]any, keys ...string) map[string]any {
 	return out
 }
 func object(v any) map[string]any { m, _ := v.(map[string]any); return m }
-func publicHits(raw json.RawMessage) (json.RawMessage, error) {
+
+// Public fields are scalars except for specifically typed arrays. Do not
+// publish arbitrary nested values stored under an allowed field name.
+func publicFields(m map[string]any, keys ...string) map[string]any {
+	out := map[string]any{}
+	for _, k := range keys {
+		switch v := m[k].(type) {
+		case string, bool, json.Number, float64:
+			out[k] = v
+		case []any:
+			if k != "page_bbox" && k != "reasons" && k != "_sort" {
+				continue
+			}
+			valid := true
+			for _, x := range v {
+				switch x.(type) {
+				case json.Number, float64:
+					valid = valid && k != "reasons"
+				case string:
+					valid = valid && k != "page_bbox"
+				default:
+					valid = false
+				}
+			}
+			if valid {
+				out[k] = v
+			}
+		}
+	}
+	return out
+}
+func publicHits(raw json.RawMessage, limit int) (json.RawMessage, error) {
 	var hits struct {
 		Hits []struct {
 			ID        string         `json:"_id"`
@@ -92,13 +124,16 @@ func publicHits(raw json.RawMessage) (json.RawMessage, error) {
 			}
 		}
 	}
-	if err := json.Unmarshal(raw, &hits); err != nil || hits.Hits == nil || len(hits.Hits) > 20 {
+	if err := json.Unmarshal(raw, &hits); err != nil || hits.Hits == nil || len(hits.Hits) > limit {
 		return nil, errors.New("invalid hits")
 	}
 	out := []any{}
 	for _, h := range hits.Hits {
-		src := pick(h.Source, "title", "version")
-		src["metadata"] = pick(object(h.Source["metadata"]), "page_start", "page_end", "original_pages")
+		if !validDocumentID(h.ID) || len(h.Hierarchy.Matches) > 3 {
+			return nil, errors.New("invalid public result")
+		}
+		src := publicFields(h.Source, "title", "version")
+		src["metadata"] = publicFields(object(h.Source["metadata"]), "page_start", "page_end", "original_pages")
 		matches := []any{}
 		for _, m := range h.Hierarchy.Matches {
 			u := m.Hierarchy.Ancestors.Unit
@@ -109,10 +144,10 @@ func publicHits(raw json.RawMessage) (json.RawMessage, error) {
 			for k, v := range u.Provenance {
 				p[k] = v
 			}
-			evidence := pick(p, "page_number", "page_bbox", "reader_model", "reader_revision", "method", "start_time_ms", "end_time_ms", "speaker")
-			evidence["quality"] = pick(object(p["quality"]), "version", "status", "human_verified", "reasons")
+			evidence := publicFields(p, "page_number", "page_bbox", "reader_model", "reader_revision", "method", "start_time_ms", "end_time_ms", "speaker")
+			evidence["quality"] = publicFields(object(p["quality"]), "version", "status", "human_verified", "reasons")
 			if spans, ok := p["transcript_spans"].([]any); ok && len(spans) > 0 {
-				evidence["transcript_spans"] = []any{pick(object(spans[0]), "start_ms", "end_ms")}
+				evidence["transcript_spans"] = []any{publicFields(object(spans[0]), "start_ms", "end_ms")}
 			}
 			matches = append(matches, map[string]any{"_source": map[string]string{"text": m.Source.Text}, "hierarchy": map[string]any{"ancestors": map[string]any{"unit": map[string]any{"artifact_name": u.Artifact, "provenance": evidence}}}})
 		}
@@ -121,7 +156,7 @@ func publicHits(raw json.RawMessage) (json.RawMessage, error) {
 	return json.Marshal(map[string]any{"hits": out})
 }
 func validDocumentID(id string) bool {
-	return id != "" && len(id) <= 1024 && id != "." && id != ".." && !strings.ContainsAny(id, "/\\\x00")
+	return utf8.ValidString(id) && !strings.ContainsRune(id, utf8.RuneError) && id != "" && len(id) <= 1024 && id != "." && id != ".." && !strings.ContainsAny(id, "/\\\x00")
 }
 func publicDocument(c explorerCollection, client *http.Client, w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
@@ -141,6 +176,11 @@ func publicDocument(c explorerCollection, client *http.Client, w http.ResponseWr
 	var doc struct {
 		reviewSource
 		Title string
+	}
+	var upstream *corpusHTTPError
+	if errors.As(err, &upstream) && upstream.StatusCode == 404 {
+		http.NotFound(w, r)
+		return
 	}
 	if err != nil || json.Unmarshal(raw, &doc) != nil {
 		http.Error(w, "Document unavailable", 502)
@@ -174,6 +214,11 @@ func platformHandler(cs []explorerCollection, client *http.Client, read http.Han
 	mux := http.NewServeMux()
 	for path, target := range map[string]string{"collections": "/api/collections", "search": "/api/search", "page-regions": "/api/page-regions", "original": "/original", "document": ""} {
 		mux.HandleFunc("GET /v1/"+path, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead && path != "original" {
+				w.Header().Set("Allow", "GET, OPTIONS")
+				w.WriteHeader(405)
+				return
+			}
 			q := r.URL.Query()
 			if path == "search" {
 				page := 0

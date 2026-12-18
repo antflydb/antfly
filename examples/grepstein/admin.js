@@ -49,7 +49,7 @@
     b.onclick = async () => {
       if (busy) return;
       const key = action+pipeline.value;
-      const cmd = {action, pipeline:pipeline.value, id:id.value, selection:selection.value, from:cursor[key]||"", ...extra()};
+      const cmd = {action, pipeline:pipeline.value, ...(action==="retry" ? {id:id.value,selection:selection.value} : action==="compare" ? {id:id.value} : {}), from:cursor[key]||"", ...extra()};
       if (write && !confirm("Confirm " + text + "? This can incur charges or change serving results.\n"+JSON.stringify(cmd,null,2))) return;
       busy = true;
       b.disabled = true;
@@ -78,10 +78,12 @@
             node(card,"strong",entry.id);
             const open = node(card,"button","Select for comparison");
             open.onclick=()=>{id.value=entry.id;pipeline.value=cmd.pipeline;};
+            if (!entry.page) { node(card,"p","No units available"); continue; }
             const original = "/original?"+new URLSearchParams({id:entry.id,collection:data.collection});
             pageReview(card,{...entry,pipeline:cmd.pipeline,reasons:entry.reasons||[],reviewsEnabled:true},original,0,"Inspect the source before publishing",entry.version);
           }
         } else {
+          if (action==="retry") node(result,"p",data.failed?"Retry failed. Inspect the failure below.":data.skipped?"Document did not qualify for this selection.":data.reprocessed?"Retry queued. Compare the generation after processing.":"Document not found.");
           if (data.job_id) job.value=data.job_id;
           if (data.daily_costs) for (const d of data.daily_costs) node(result,"p",d.date+" · "+d.total_requests+" requests · $"+d.total_cost_usd);
           if(data.models) for(const model of data.models) node(result,"p",model.model+" · "+model.request_count+" requests · $"+model.estimated_cost_usd);
@@ -95,11 +97,12 @@
             }
           }
           if (action==="overview") {
-            node(result,"p","Serving "+(data.alias?.index||data.text_index||"default index"));
+            node(result,"p",data.alias==="unavailable"?"Serving generation unavailable":"Serving "+(data.alias?.index||data.text_index||"document_text"));
             for (const [name,status] of Object.entries(data)) {
               if(!name.startsWith("document_")) continue;
-              const state = status.readiness_state || status.readiness || status;
-              node(result,"p",name+" · "+(state.queryable===true?"queryable":state.queryable===false?"building":"unknown")+" · "+(status.doc_count??"unknown")+" records");
+              const queryable = status?.milestones?.queryable?.reached ?? status?.readiness?.queryable ?? status?.queryable;
+              const state = queryable===true?"queryable":status?.readiness_state==="failed"?"failed":queryable===false?"building":"unknown";
+              node(result,"p",name+" · "+state+" · "+(status?.doc_count??"unknown")+" records");
             }
           }
           if (data.events) for(const event of data.events) node(result,"p",[event.at,event.reviewer,event.action,event.id,"page "+event.page].join(" · "));
@@ -121,8 +124,9 @@
   button(corpus,"Retry selected document","retry",true);
   button(corpus,"Import progress","imports");
   const backfill=group("Bounded backfill");
+  node(backfill,"p","Incomplete documents only. Each advance scans up to 20 documents per shard.");
   const from=input(backfill,"After key"), to=input(backfill,"Through key"), job=input(backfill,"Job ID");
-  button(backfill,"Create paused job","start",true,()=>({from:from.value,to:to.value}));
+  button(backfill,"Create paused job","start",true,()=>({from:from.value,to:to.value,selection:"incomplete"}));
   for(const action of ["status","advance","cancel"]) button(backfill,action,action,action!=="status",()=>({job:job.value}));
   const jobs=group("Publication and rollback");
   node(jobs,"p","These jobs always target the sealed v2 publication. Restore returns the alias to v1.");

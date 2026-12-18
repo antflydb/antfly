@@ -108,6 +108,8 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 		if suffix := q.Get("pipeline"); admin && (suffix == "v1" || suffix == "v2") {
 			p, _ := selectPipeline(suffix)
 			children["artifact"] = p.units
+		} else if v2, _ := selectPipeline("v2"); c.TextIndex == v2.text {
+			children["artifact"] = v2.units
 		} else if c.TextIndex == "" || c.TextIndex == corpusTextIndex {
 			children["artifact"] = corpusUnits
 		} else {

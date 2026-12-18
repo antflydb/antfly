@@ -724,7 +724,11 @@ func corpusRequestHeaders(ctx context.Context, client *http.Client, method, endp
 	if headers != nil {
 		*headers = resp.Header.Clone()
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, (16<<20)+1))
+	maxBytes := int64(16 << 20)
+	if ctx.Value(publicPage{}) != nil {
+		maxBytes = 2 << 20
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
@@ -737,8 +741,8 @@ func corpusRequestHeaders(ctx context.Context, client *http.Client, method, endp
 		}
 		return nil, &corpusHTTPError{Method: method, Path: req.URL.Path, StatusCode: resp.StatusCode, Body: data, RetryAfter: retryAfter}
 	}
-	if len(data) > 16<<20 {
-		return nil, fmt.Errorf("response from %s exceeds 16 MiB", req.URL.Path)
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("response from %s exceeds %d MiB", req.URL.Path, maxBytes>>20)
 	}
 	return data, nil
 }

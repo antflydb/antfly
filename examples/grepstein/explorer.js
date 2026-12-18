@@ -244,11 +244,12 @@ document.querySelector("#search").onsubmit = async (e) => {
         card.append(kind, document.createElement("br"));
         let link = document.createElement("a");
         link.textContent = audioProfile ? "Open original audio" : collection.profile === "images" ? "Open original image" : "Open original PDF";
-        link.href = mediaURL;
+        const source = hit._source || hit.source || {};
+        const pinnedURL = mediaURL + (source.version ? "&version=" + encodeURIComponent(source.version) : "");
+        link.href = pinnedURL;
         link.target = "_blank";
         link.rel = "noopener";
         card.append(link);
-        let source = hit._source || hit.source || {};
         let matches = hit.hierarchy?.matches || [];
         let first = matches[0] ? unitEvidence(matches[0]) : {};
         let page =
@@ -267,7 +268,7 @@ document.querySelector("#search").onsubmit = async (e) => {
           player = document.createElement("audio");
           player.controls = true;
           player.preload = "none";
-          player.src = mediaURL;
+          player.src = pinnedURL;
           player.setAttribute("aria-label", "Original audio for " + title.textContent);
           card.append(player);
           const firstTime = timestamp(first, "start_ms");

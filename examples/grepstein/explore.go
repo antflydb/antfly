@@ -187,7 +187,7 @@ func (c explorerCollection) handler(client *http.Client, bucket string, storageC
 			http.Error(w, "Invalid document", 400)
 			return
 		}
-		raw, err := corpusRequestWithContext(r.Context(), client, "GET", tableURL+"/documents/"+url.PathEscape(id), nil)
+		raw, err := corpusRequestWithContext(r.Context(), client, "GET", tableURL+"/documents/"+url.PathEscape(id)+"?fields=version,original_url", nil)
 		if err != nil {
 			http.NotFound(w, r)
 			return
@@ -254,7 +254,7 @@ func (c explorerCollection) handler(client *http.Client, bucket string, storageC
 		}
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Cache-Control", "private, max-age=300")
+		w.Header().Set("Cache-Control", "private, no-store")
 		if r.Context().Value(cacheOriginal{}) == true && u.Scheme == "gs" && reviewVersion.MatchString(r.URL.Query().Get("version")) && response.StatusCode != 416 {
 			w.Header().Set("Cache-Control", "public, max-age=300, s-maxage=3600, immutable")
 		}

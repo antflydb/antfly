@@ -216,7 +216,10 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 							return fmt.Errorf("missing query hits")
 						}
 						if _, public := r.Context().Value(publicPage{}).(int); public {
-							clean, err := publicHits(g["hits"])
+							if len(groups) != 1 || g["status"] != nil && string(g["status"]) != "200" || hasQueryErrors(g["errors"]) {
+								return fmt.Errorf("incomplete public response")
+							}
+							clean, err := publicHits(g["hits"], payloads[i]["limit"].(int))
 							if err != nil {
 								return err
 							}
