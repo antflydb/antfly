@@ -490,7 +490,28 @@ fn hasTextConsumer(a: Allocator, config: catalog.EnrichmentConfig, catalogs: inv
 // A replacement leaves physical children to the generation-bound unit
 // census. It can retire removed units only under the same producer catalog
 // and only for ranges still owned by this document's shard.
+/// Bind only local chunk producers to the accepted root. Adding a consumer
+/// (for example a vector index) changes the catalog epoch without changing
+/// the set of child scopes that the unit census can reconcile.
+pub fn localChunkDigest(a: Allocator, producer: []const u8, catalogs: inventory.Catalogs) !?[64]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const configs = try catalog.deserializeCatalog(owned, catalogs.enrichments);
+    var children: std.ArrayList(catalog.EnrichmentConfig) = .empty;
+    for (configs) |config| {
+        if (config.kind != .chunk or !std.mem.eql(u8, config.source_artifact_name, producer)) continue;
+        if (config.neighbor_context_json.len != 0 or config.context_sources_json.len != 0) return null;
+        try children.append(owned, config);
+    }
+    if (children.items.len == 0) return null;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(try catalog.serializeCatalog(owned, children.items), &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
 const PriorManifest = struct {
+    local_chunk_digest: ?[]const u8 = null,
     generation: u64,
     unit_count: u32,
     chunk_count: u32,
@@ -505,7 +526,13 @@ const PriorManifest = struct {
 
     fn requireLocalChildren(self: PriorManifest, a: Allocator, producer: []const u8, catalogs: inventory.Catalogs, previous: publication.Authority, next: publication.Authority) !void {
         if (self.chunk_count == 0) return;
-        if (!std.meta.eql(previous, next)) return error.ArtifactCoverageBaselinePending;
+        if (!std.mem.eql(u8, &previous.namespace, &next.namespace)) return error.ArtifactCoverageBaselinePending;
+        const digest = (try localChunkDigest(a, producer, catalogs)) orelse return error.ArtifactCoverageBaselinePending;
+        if (!std.meta.eql(previous, next)) {
+            if (previous.epoch >= next.epoch or
+                !std.mem.eql(u8, self.local_chunk_digest orelse return error.ArtifactCoverageBaselinePending, &digest))
+                return error.ArtifactCoverageBaselinePending;
+        }
         var count: u64 = 0;
         for (self.child_ranges) |range| {
             if (!std.mem.eql(u8, range.placement, "parent") or (range.owner_group_id orelse 0) != 0 or
@@ -513,16 +540,6 @@ const PriorManifest = struct {
             if (std.mem.eql(u8, range.range_kind, "chunk")) count +|= range.child_count;
         }
         if (count != self.chunk_count) return error.ArtifactCoverageBaselinePending;
-        var arena = std.heap.ArenaAllocator.init(a);
-        defer arena.deinit();
-        const configs = try catalog.deserializeCatalog(arena.allocator(), catalogs.enrichments);
-        var found = false;
-        for (configs) |config| {
-            if (config.kind != .chunk or !std.mem.eql(u8, config.source_artifact_name, producer)) continue;
-            if (config.neighbor_context_json.len != 0 or config.context_sources_json.len != 0) return error.ArtifactCoverageBaselinePending;
-            found = true;
-        }
-        if (!found) return error.ArtifactCoverageBaselinePending;
     }
 };
 
@@ -542,12 +559,17 @@ pub fn bindSelection(a: Allocator, txn: anytype, command: publication.Command, c
         try plan.requireStagedRoot(a, txn, proposed_root);
         const header = std.json.parseFromSlice(struct {
             source_fingerprint: []const u8,
+            local_chunk_digest: ?[]const u8 = null,
             merge_plan: struct { status: []const u8 },
         }, a, proposed_root, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidBatchRequest,
         };
         defer header.deinit();
+        if (header.value.local_chunk_digest) |claimed| {
+            const actual = (try localChunkDigest(a, command.producer_name, catalogs)) orelse return error.InvalidBatchRequest;
+            if (!std.mem.eql(u8, claimed, &actual)) return error.InvalidBatchRequest;
+        }
         const failed = std.mem.eql(u8, header.value.merge_plan.status, "failed");
         var prior_units: u32 = 0;
         if (directory.generation == 1) {
@@ -1093,6 +1115,18 @@ test "ordered artifact inventory extraction replacement needs local ranges and t
     var stale = authority;
     stale.epoch += 1;
     try std.testing.expectError(error.ArtifactCoverageBaselinePending, prior.requireLocalChildren(a, "units", catalogs, stale, authority));
+    try std.testing.expectError(error.ArtifactCoverageBaselinePending, prior.requireLocalChildren(a, "units", catalogs, authority, stale));
+    const digest = (try localChunkDigest(a, "units", catalogs)).?;
+    var certified = prior;
+    certified.local_chunk_digest = &digest;
+    try certified.requireLocalChildren(a, "units", catalogs, authority, stale);
+    const changed = try catalog.serializeCatalog(a, &.{.{ .name = "chunks", .kind = .chunk, .source_field = "text", .source_artifact_name = "units", .chunk_size = 32 }});
+    defer a.free(changed);
+    var modified = catalogs;
+    modified.enrichments = changed;
+    try std.testing.expectError(error.ArtifactCoverageBaselinePending, certified.requireLocalChildren(a, "units", modified, authority, stale));
+    stale.namespace = @splat(3);
+    try std.testing.expectError(error.ArtifactCoverageBaselinePending, certified.requireLocalChildren(a, "units", catalogs, authority, stale));
     ranges[1].owner_group_id = 9;
     try std.testing.expectError(error.ArtifactCoverageBaselinePending, prior.requireLocalChildren(a, "units", catalogs, authority, authority));
     ranges[1].owner_group_id = 0;

@@ -23462,6 +23462,7 @@ fn processDocumentExtractionAsset(
 
     const manifest = try documentExtractionManifestPayloadAlloc(
         runtime.alloc,
+        if (ordered != null) try orderedLocalChunkDigest(runtime, artifact_name) else null,
         request.doc_key,
         artifact_name,
         source_url,
@@ -23652,6 +23653,7 @@ fn writeDocumentExtractionFailureManifest(
     const to_generation = from_generation + 1;
     const manifest = try documentExtractionManifestPayloadAlloc(
         runtime.alloc,
+        if (ordered != null) try orderedLocalChunkDigest(runtime, artifact_name) else null,
         doc_key,
         artifact_name,
         source_url,
@@ -43335,8 +43337,16 @@ const DocumentExtractionLastError = struct {
     stage: ?[]const u8 = null,
 };
 
+fn orderedLocalChunkDigest(runtime: *EnrichmentRuntime, producer: []const u8) !?[64]u8 {
+    var plan = try runtime.index_manager.acquireWritePlanSnapshot();
+    defer plan.release();
+    const catalogs = plan.plan().artifact_catalogs orelse return error.ArtifactCatalogDrift;
+    return @import("../artifact_chunk_staging.zig").localChunkDigest(runtime.alloc, producer, catalogs);
+}
+
 fn documentExtractionManifestPayloadAlloc(
     alloc: Allocator,
+    local_chunk_digest: ?[64]u8,
     doc_key: []const u8,
     artifact_name: []const u8,
     source_url: []const u8,
@@ -43365,6 +43375,7 @@ fn documentExtractionManifestPayloadAlloc(
     try appendJsonFieldString(alloc, &out, &first, "_artifact_name", artifact_name);
     try appendJsonFieldString(alloc, &out, &first, "artifact_type", "document_units");
     try appendJsonFieldU64(alloc, &out, &first, "manifest_version", 2);
+    if (local_chunk_digest) |digest| try appendJsonFieldString(alloc, &out, &first, "local_chunk_digest", &digest);
     try appendJsonFieldU64(alloc, &out, &first, "generation", manifest_generation);
     if (extraction.reprocess_sequence != 0) try appendJsonFieldU64(alloc, &out, &first, "reprocess_sequence", extraction.reprocess_sequence);
     try appendJsonFieldString(alloc, &out, &first, "source_url", source_url);
@@ -53697,6 +53708,7 @@ test "enrichment runtime document extraction manifest uses v2 range and merge sh
 
     const manifest = try documentExtractionManifestPayloadAlloc(
         alloc,
+        null,
         "doc:a",
         "document_units_v1",
         "data:text/plain,same",
@@ -53758,6 +53770,7 @@ test "enrichment runtime document extraction manifest uses v2 range and merge sh
 
     const in_progress = try documentExtractionManifestPayloadAlloc(
         alloc,
+        null,
         "doc:a",
         "document_units_v1",
         "data:text/plain,same",
@@ -53791,6 +53804,7 @@ test "enrichment runtime document extraction manifest uses v2 range and merge sh
     };
     const failed = try documentExtractionManifestPayloadAlloc(
         alloc,
+        null,
         "doc:a",
         "document_units_v1",
         "data:application/pdf;base64,bad",
