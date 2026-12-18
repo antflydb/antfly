@@ -410,7 +410,7 @@ func TestPageRegions(t *testing.T) {
 	c := explorerCollection{Profile: "pdf", tableURL: server.URL, TextIndex: "document_search"}
 	adminRequest := httptest.NewRequest("GET", "/api/page-regions?id=x&page=11&artifact=units&version="+version, nil)
 	adminResult := httptest.NewRecorder()
-	c.handler(server.Client(), "", nil).ServeHTTP(adminResult, adminRequest.WithContext(context.WithValue(adminRequest.Context(), iapIdentity{}, reviewerEmail)))
+	c.handler(server.Client(), "", nil).ServeHTTP(adminResult, adminRequest.WithContext(context.WithValue(adminRequest.Context(), iapIdentity{}, "engineer@antfly.io")))
 	if adminResult.Code != 200 || !strings.Contains(adminResult.Body.String(), "private transcript") {
 		t.Fatal(adminResult.Body.String())
 	}

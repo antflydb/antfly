@@ -104,7 +104,7 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 			return
 		}
 		children := map[string]any{"level": "unit", "parent": map[string]string{"level": "source", "id": id}}
-		admin := r.Context().Value(iapIdentity{}) == reviewerEmail
+		admin := iapActor(r.Context()) != ""
 		if suffix := q.Get("pipeline"); admin && (suffix == "v1" || suffix == "v2") {
 			p, _ := selectPipeline(suffix)
 			children["artifact"] = p.units
