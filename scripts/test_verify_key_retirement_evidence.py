@@ -1256,6 +1256,25 @@ def test_version_three_rejects_incomplete_reports_with_valid_digests(
     assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("region", ["us-west-2", "us-east-1"])
+def test_ebs_default_key_matches_audited_region(inventories, explicit, region):
+    _, reports, write, now = inventories
+    # A direct key may be shared by another account. An ARN from a different
+    # region cannot establish the scoped default even if both fields agree.
+    arn = f"arn:aws:kms:{region}:222222222222:key/current"
+    reports["ebs"]["ebs_default_kms_key_arn"] = arn
+    if explicit:
+        reports["ebs"]["ebs_default_key_reference"] = arn
+    result = evidence.reconcile(write(), lambda: now)
+    expected = evidence.CLEAR if region == "us-west-2" else evidence.UNVERIFIED
+    assert result["status"] == expected
+    assert result["fleet"]["unverified_scopes"] == (
+        [] if expected == evidence.CLEAR else ["ebs"]
+    )
+    assert all(row["status"] == expected for row in result["fleet"]["keys"])
+
+
 @pytest.mark.parametrize("resolved", [False, True])
 def test_fleet_recognizes_aws_managed_ebs_default(inventories, resolved):
     _, reports, write, now = inventories

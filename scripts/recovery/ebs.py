@@ -116,12 +116,15 @@ def validate_default_key(reference, arn, account, region):
         return
     if not isinstance(arn, str) or not KMS_KEY_ARN.fullmatch(arn):
         raise ValueError("invalid EBS default key ARN")
+    prefix, key_id = arn.split(":key/", 1)
+    _, _, _, key_region, key_account = prefix.split(":")
+    if key_region != region:
+        raise ValueError("EBS default key differs from audited region")
     if reference == arn:
         return
-    prefix, key_id = arn.split(":key/", 1)
     if (
         reference != prefix + ":alias/aws/ebs"
-        or prefix.split(":")[3:] != [region, account]
+        or key_account != account
         or not re.fullmatch(r"[0-9a-f-]+", key_id)
     ):
         raise ValueError("inconsistent EBS default key reference")
