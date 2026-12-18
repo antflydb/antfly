@@ -25,6 +25,7 @@ import tempfile
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import quote, urljoin
 
@@ -2787,54 +2788,94 @@ def test_catalog_rename_restart_and_placement(stateful_api):
 
 @pytest.mark.parametrize("long_names", [False, True])
 def test_catalog_restore_to_qualified_destination(backup_api, long_names):
-    api = backup_api
+    _assert_table_restore(backup_api, long_names=long_names)
+
+
+@both_replication_backends
+@pytest.mark.parametrize("scoped", [False, True])
+def test_distributed_table_restore_preserves_destination_identity(
+    three_by_three_backup_cluster, replicated_api, scoped
+):
+    _assert_table_restore(
+        replicated_api, cluster=three_by_three_backup_cluster, scoped=scoped
+    )
+
+
+def _assert_table_restore(api, *, cluster=None, scoped=True, long_names=False):
     database = "restore_" + uuid.uuid4().hex[:12]
     if long_names:
         database = database.ljust(128, "a")
     destination = "destination".ljust(255, "a") if long_names else "destination"
-    api.post(f"/databases/{database}", {})
-    path = f"/databases/{database}/namespaces/public/tables"
+    if scoped:
+        api.post(f"/databases/{database}", {})
+    path = f"/databases/{database}/namespaces/public/tables" if scoped else "/tables"
     api.post(
         path + "/source",
         {"num_shards": 1, "storage": {"dense_embeddings": "primary_lsm"}},
     )
+    if cluster is not None:
+        read_committed_document(api, path + "/source/documents/probe", 404)
     api.post(
         path + "/source/batch",
         {"inserts": {"doc1": {"title": "restored"}}, "sync_level": "full_index"},
     )
-    with tempfile.TemporaryDirectory(prefix="antfly-catalog-backup-") as directory:
+    # The distributed reclaimer can write a cursor until the cluster stops.
+    repository = (
+        nullcontext(tempfile.mkdtemp(prefix="catalog-backup-", dir=cluster.root))
+        if cluster is not None
+        else tempfile.TemporaryDirectory(prefix="antfly-catalog-backup-")
+    )
+    with repository as directory:
         body = {
             "backup_id": "catalog",
             "location": Path(directory).resolve().as_uri(),
             "connection": "e2e-backups",
         }
         api.post(path + "/source/backup", body)
+        control = api
+        if cluster is not None:
+            if cluster.backend == "raft":
+                url = cluster.metadata_leader_public_url()
+            else:
+                owner = wait_until(
+                    cluster.quepaxa_metadata_work_owner_once,
+                    timeout_s=30,
+                    ready_when=lambda value: value is not None,
+                )
+                assert owner is not None, cluster.debug_logs()
+                url = cluster.metadata_public_urls[owner]
+            control = type(api)(api.s, url, None)
         response = api.s.post(
-            api.url + path + f"/{destination}/restore",
+            control.url + path + f"/{destination}/restore",
             json=body,
             headers={"Idempotency-Key": "catalog-restore"},
             timeout=30,
         )
         assert response.status_code == 202, response.text
         accepted = response.json()
-        assert accepted["table_name"] == f"{database}.public.{destination}"
+        assert accepted["table_name"] == (
+            f"{database}.public.{destination}" if scoped else destination
+        )
 
         def terminal():
-            job = api.get("/restore/jobs/" + accepted["job_id"])
+            job = control.get("/restore/jobs/" + accepted["job_id"])
             return job if job["phase"] in {"succeeded", "failed", "cancelled"} else None
 
         completed = wait_until(terminal, timeout_s=60, interval_s=0.1)
+        assert completed is not None, (cluster or api).debug_logs()
         assert completed["phase"] == "succeeded", (
-            json.dumps(completed) + api.debug_logs()
+            json.dumps(completed) + (cluster or api).debug_logs()
         )
-        assert api.get(path + f"/{destination}/documents/doc1") == {"title": "restored"}
+        assert read_committed_document(
+            api, path + f"/{destination}/documents/doc1"
+        ) == {"title": "restored"}
         assert api.get(path + "/source/documents/doc1") == {"title": "restored"}
         assert (
             api.get(path + "/source")["table_id"]
             != api.get(path + f"/{destination}")["table_id"]
         )
         replay = api.s.post(
-            api.url + path + f"/{destination}/restore",
+            control.url + path + f"/{destination}/restore",
             json=body,
             headers={"Idempotency-Key": "catalog-restore"},
             timeout=30,
@@ -2850,6 +2891,8 @@ def test_catalog_restore_to_qualified_destination(backup_api, long_names):
             {"full_text_search": {"match_all": {}}, "limit": 10},
         )
         assert result["responses"][0]["hits"]["total"]["value"] == 2
+    if cluster is not None:
+        return
     api.delete(path + "/source")
     api.delete(path + f"/{destination}")
     api.delete(f"/databases/{database}")

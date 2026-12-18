@@ -1551,6 +1551,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "api_artifact_reprocess_jobs_test_root.",
             "api http client maps remote repair cancel unavailable",
             "api http client encodes table name for repair cancel callback",
+            "restore worker routes table restores",
+            "restore worker schema routing",
             "public api routes compile",
             "table repair job records bounded pass and continuation",
             "table repair job continues bounded passes across restart",
