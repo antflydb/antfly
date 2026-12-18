@@ -691,6 +691,16 @@ def test_distributed_inference_secret_recovery(
             )
             assert removed.status_code == 204, removed.text
             cluster.restart_cold_majority(metadata=True)
+            # Check the deletion through the recovered quorum before issuing
+            # the single provider request, as for the initial rotation.
+            recovered = wait_until(read_secrets, timeout_s=30)
+            assert recovered is not None, cluster.debug_logs()
+            assert ROTATED_API_KEY not in recovered.text
+            assert API_KEY not in recovered.text
+            assert not any(
+                row["key"] == SECRET_KEY and row.get("source") == "native"
+                for row in recovered.json()["secrets"]
+            )
         shared_inference.rotate(value)
         result = requests.post(
             cluster.data_api_urls[index]
