@@ -1236,6 +1236,32 @@ pub const LogScaledHeadNormRequest = struct {
     epsilon: f32,
 };
 
+/// `out[i] = rms_norm(table[ids[i]]) * gamma` over BF16 rows of `width`
+/// (`table_rows` rows), BF16 out: an embedding lookup with its norm.
+pub const IndexedRowRmsRequest = struct { table: CT, gamma: CT, ids: []const u32, table_rows: u32, width: u32, epsilon: f32 };
+
+/// A `[rows, cols]` view of `tensor`'s elements from element `first`, of the
+/// tensor's own element type, sharing (and retaining) its storage.
+pub const ElementViewRequest = struct { tensor: CT, first: usize, rows: u32, cols: u32 };
+
+/// Copy `count` elements of `src` from element `src_first` to `dst` from
+/// `dst_first`, in stream order. Both tensors have the same element type.
+pub const CopyElementsRequest = struct { dst: CT, dst_first: usize, src: CT, src_first: usize, count: usize };
+
+/// `out = input @ weight^T` for BF16 rows `[rows, in_width]` and a BF16
+/// weight `[out_width, in_width]` (rows past `out_width` are ignored), as
+/// BF16 or, with `f32_output`, F32. A positive `softcap` applies
+/// `softcap * tanh(x / softcap)` to F32 outputs.
+pub const Bf16LinearRequest = struct {
+    input: CT,
+    weight: CT,
+    rows: u32,
+    in_width: u32,
+    out_width: u32,
+    f32_output: bool = false,
+    softcap: f32 = 0,
+};
+
 /// Pages one paged-attention step reads and writes: rows
 /// `visible_start .. visible_end` live in pages `first_page ..` of the
 /// sequence's page table, and the step's own rows end the range.
@@ -3993,6 +4019,14 @@ pub const ComputeBackend = struct {
         gatedResidual: ?*const fn (ctx: *anyopaque, request: *const GatedResidualRequest) anyerror!?CT = null,
         /// Per-head RMS norm with length-aware scaling (`LogScaledHeadNormRequest`).
         logScaledHeadNorm: ?*const fn (ctx: *anyopaque, request: *const LogScaledHeadNormRequest) anyerror!?CT = null,
+        /// Normalized embedding rows (`IndexedRowRmsRequest`).
+        indexedRowRms: ?*const fn (ctx: *anyopaque, request: *const IndexedRowRmsRequest) anyerror!?CT = null,
+        /// Element view of a device tensor (`ElementViewRequest`).
+        elementView: ?*const fn (ctx: *anyopaque, request: *const ElementViewRequest) anyerror!?CT = null,
+        /// Device element copy (`CopyElementsRequest`); false when declined.
+        copyElements: ?*const fn (ctx: *anyopaque, request: *const CopyElementsRequest) anyerror!bool = null,
+        /// BF16-weight projection (`Bf16LinearRequest`).
+        bf16Linear: ?*const fn (ctx: *anyopaque, request: *const Bf16LinearRequest) anyerror!?CT = null,
         /// Causal paged relative attention step (`PagedRelativeAttentionRequest`).
         pagedRelativeAttention: ?*const fn (ctx: *anyopaque, request: *const PagedRelativeAttentionRequest) anyerror!?PagedRelativeAttentionResult = null,
         /// Three-way BF16 residual sum (`ResidualSum3Request`).
@@ -8174,6 +8208,26 @@ pub const ComputeBackend = struct {
 
     pub fn logScaledHeadNorm(self: *const ComputeBackend, request: *const LogScaledHeadNormRequest) !?CT {
         const op = self.vtable.logScaledHeadNorm orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn indexedRowRms(self: *const ComputeBackend, request: *const IndexedRowRmsRequest) !?CT {
+        const op = self.vtable.indexedRowRms orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn elementView(self: *const ComputeBackend, request: *const ElementViewRequest) !?CT {
+        const op = self.vtable.elementView orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn copyElements(self: *const ComputeBackend, request: *const CopyElementsRequest) !bool {
+        const op = self.vtable.copyElements orelse return false;
+        return op(self.ptr, request);
+    }
+
+    pub fn bf16Linear(self: *const ComputeBackend, request: *const Bf16LinearRequest) !?CT {
+        const op = self.vtable.bf16Linear orelse return null;
         return op(self.ptr, request);
     }
 

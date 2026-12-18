@@ -29897,6 +29897,70 @@ fn causalTapConvOp(ctx: *anyopaque, request: *const ops.CausalTapConvRequest) an
     return .{ .output = output_ct, .next_history = next_ct };
 }
 
+/// One norm per row, as the decoder's decode path does.
+fn indexedRowRmsOp(ctx: *anyopaque, request: *const ops.IndexedRowRmsRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const row_bytes = @as(usize, request.width) * 2;
+    var output = try bf16Output(self, request.ids.len, request.width, false);
+    defer output.deinit();
+    const table = tensorFromCt(request.table).buffer;
+    const gamma = tensorFromCt(request.gamma).buffer;
+    for (request.ids, 0..) |id, index| {
+        if (id >= request.table_rows) return error.InvalidShape;
+        try self.residual_mix.norm(&self.ctx, .{ .width = request.width }, try table.borrowRange(id * row_bytes, row_bytes), .bf16, gamma, request.epsilon, try output.buffer.borrowRange(index * row_bytes, row_bytes));
+    }
+    const result = output.intoTensor();
+    tensorFromCt(result).dtype = .bf16;
+    return result;
+}
+
+fn elementViewOp(ctx: *anyopaque, request: *const ops.ElementViewRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const source = tensorFromCt(request.tensor);
+    const size = source.dtype.byteSize();
+    const count = try checkedMul(request.rows, request.cols);
+    const offset = try checkedMul(request.first, size);
+    const bytes = try checkedMul(count, size);
+    if (offset > source.buffer.len or bytes > source.buffer.len - offset) return error.InvalidShape;
+    const shape = try allocShape2(self.allocator, request.rows, request.cols);
+    errdefer self.allocator.free(shape);
+    return try makeRetainedTensorView(self, source, .{ .ptr = source.buffer.ptr + @as(u64, @intCast(offset)), .len = bytes }, shape, count);
+}
+
+fn copyElementsOp(ctx: *anyopaque, request: *const ops.CopyElementsRequest) anyerror!bool {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const dst = tensorFromCt(request.dst);
+    const src = tensorFromCt(request.src);
+    if (dst.dtype.byteSize() != src.dtype.byteSize()) return error.UnsupportedTensorType;
+    if (request.count == 0) return true;
+    const size = dst.dtype.byteSize();
+    const bytes = try checkedMul(request.count, size);
+    const to = try dst.buffer.borrowRange(try checkedMul(request.dst_first, size), bytes);
+    const from = try src.buffer.borrowRange(try checkedMul(request.src_first, size), bytes);
+    try to.copyFromDevice(&self.ctx, from, bytes);
+    return true;
+}
+
+fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const blas = if (self.cublaslt) |*value| value else return null;
+    if (request.softcap > 0 and !request.f32_output) return null;
+    var output = try bf16Output(self, request.rows, request.out_width, request.f32_output);
+    defer output.deinit();
+    const workspace = cublasLtWorkspace(self);
+    const input = tensorFromCt(request.input).buffer;
+    const weight = tensorFromCt(request.weight).buffer;
+    if (request.f32_output) {
+        try blas.matmulBf16WeightF32Out(&self.ctx, output.buffer, input, weight, workspace, request.rows, request.in_width, request.out_width);
+        if (request.softcap > 0) try self.residual_mix.softcap(&self.ctx, output.buffer, request.rows * request.out_width, request.softcap);
+    } else {
+        try blas.matmulBf16WeightBf16Out(&self.ctx, output.buffer, input, weight, workspace, request.rows, request.in_width, request.out_width);
+    }
+    const result = output.intoTensor();
+    if (!request.f32_output) tensorFromCt(result).dtype = .bf16;
+    return result;
+}
+
 /// BF16 page planes only; the staged keys and values are appended to the
 /// pages on the stream before attention reads them.
 fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAttentionRequest) anyerror!?ops.PagedRelativeAttentionResult {
@@ -36913,6 +36977,10 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .gatedResidual = &gatedResidualOp,
     .logScaledHeadNorm = &logScaledHeadNormOp,
     .pagedRelativeAttention = &pagedRelativeAttentionOp,
+    .bf16Linear = &bf16LinearOp,
+    .elementView = &elementViewOp,
+    .indexedRowRms = &indexedRowRmsOp,
+    .copyElements = &copyElementsOp,
     .runAttentionOutputResidual = &runAttentionOutputResidualOp,
     .multiplyScalar = &multiplyScalar,
     .clampScalar = &clampScalar,

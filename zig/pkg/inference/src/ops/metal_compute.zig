@@ -8926,6 +8926,77 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return .{ .output = output_ct, .next_history = try self.takeTensor(next) };
     }
 
+    fn indexedRowRmsOp(ctx: *anyopaque, request: *const ops.IndexedRowRmsRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const table = metalTensorOf(request.table) orelse return null;
+        const gamma = metalTensorOf(request.gamma) orelse return null;
+        if (request.ids.len == 0 or request.ids.len > 512) return null;
+        var ids: [512]i32 = undefined;
+        for (request.ids, ids[0..request.ids.len]) |id, *slot| {
+            if (id >= request.table_rows) return error.InvalidTensorShape;
+            slot.* = @intCast(id);
+        }
+        var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{ @intCast(request.ids.len), @intCast(request.width) });
+        var live = true;
+        defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try metal_runtime.indexedRowRmsBf16(runtime, ids[0..request.ids.len], request.table_rows, request.width, request.epsilon, table, gamma, &output, false);
+        live = false;
+        return self.takeTensor(output);
+    }
+
+    fn elementViewOp(ctx: *anyopaque, request: *const ops.ElementViewRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const tensor = metalTensorOf(request.tensor) orelse return null;
+        const size = tensor.dtype.byteSize();
+        const offset = try std.math.mul(usize, request.first, size);
+        const bytes = try std.math.mul(usize, @as(usize, request.rows) * request.cols, size);
+        if (offset > tensor.deviceByteLen() or bytes > tensor.deviceByteLen() - offset) return error.InvalidTensorShape;
+        const view = try tensor.retainedView(offset, bytes, &.{ @intCast(request.rows), @intCast(request.cols) });
+        return try self.ctFromOwnedMetalTensor(view);
+    }
+
+    fn copyElementsOp(ctx: *anyopaque, request: *const ops.CopyElementsRequest) anyerror!bool {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const dst = metalTensorOf(request.dst) orelse return false;
+        const src = metalTensorOf(request.src) orelse return false;
+        if (dst.dtype != src.dtype) return error.UnsupportedTensorType;
+        if (request.count == 0) return true;
+        const size = dst.dtype.byteSize();
+        const bytes = try std.math.mul(usize, request.count, size);
+        const shape = [_]i32{@intCast(request.count)};
+        var src_view = try src.retainedView(try std.math.mul(usize, request.src_first, size), bytes, &shape);
+        defer self.retireTemporaryWorkspaceValue(&src_view);
+        var dst_view = try dst.retainedView(try std.math.mul(usize, request.dst_first, size), bytes, &shape);
+        defer self.retireTemporaryWorkspaceValue(&dst_view);
+        try src_view.copyInto(&dst_view);
+        return true;
+    }
+
+    fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (request.softcap > 0 and !request.f32_output) return null;
+        const input = metalTensorOf(request.input) orelse return null;
+        const weight = metalTensorOf(request.weight) orelse return null;
+        var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), if (request.f32_output) .f32 else .i16, .private, &.{ @intCast(request.rows), @intCast(request.out_width) });
+        var live = true;
+        defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        const projection: metal_runtime.DenseBf16Projection = .{
+            .rows = request.rows,
+            .input_width = request.in_width,
+            .output_width = request.out_width,
+            .softcap = request.softcap,
+        };
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try projection.encode(runtime, input, weight, &output);
+        live = false;
+        return self.takeTensor(output);
+    }
+
     fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAttentionRequest) anyerror!?ops.PagedRelativeAttentionResult {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
@@ -41963,6 +42034,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.gatedResidual = gatedResidualOp;
         vt.logScaledHeadNorm = logScaledHeadNormOp;
         vt.pagedRelativeAttention = pagedRelativeAttentionOp;
+        vt.bf16Linear = bf16LinearOp;
+        vt.elementView = elementViewOp;
+        vt.indexedRowRms = indexedRowRmsOp;
+        vt.copyElements = copyElementsOp;
         vt.prewarmA4bMappedLayer0 = prewarmA4bMappedLayer0Op;
         vt.splitLastDim3 = splitLastDim3Op;
         vt.linearPair = linearPairOp;

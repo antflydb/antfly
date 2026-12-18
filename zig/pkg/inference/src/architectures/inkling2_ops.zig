@@ -1,0 +1,780 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Inkling 2 single-token decode on `ComputeBackend` ops, following the
+//! resident CUDA decoder (`inkling2_decoder_cuda.zig`) visit for visit, so
+//! any backend with the ops runs the model those decoders run.
+//!
+//! - The residual is a stack of five BF16 blocks. Visits run the checkpoint
+//!   schedule: layers 0-5, three passes over the core layers 6-17, then
+//!   18-23. A block completes at every sixth layer; between, each visit adds
+//!   its attention and expert outputs into the open block. The core passes
+//!   save the stack top before the first pass and restore it before each
+//!   later one, banking the two blocks the previous pass completed.
+//! - Each sublayer reads a softmax mix over the stack (`residualDepthMix`)
+//!   against a per-layer query; on later passes a gated low-rank controller
+//!   (`gatedResidual`) blends that mix with the banked blocks.
+//! - Attention (`pagedRelativeAttention`) projects queries, relative-position
+//!   queries, a gate and a sink, normalizes queries with a length scale on
+//!   global layers (`logScaledHeadNorm`), and convolves keys and values over
+//!   their last three rows before paging them. Local layers attend over a
+//!   1024-token window.
+//! - Attention and expert outputs pass a four-tap convolution
+//!   (`causalTapConv`) before they join the stack. The feed-forward is 8 of
+//!   128 block-scaled experts (NVFP4, MXFP8 past layer 20) with a capped
+//!   SwiGLU, routed by biased sigmoids.
+//!
+//! The KV page table is the shared hybrid paged layout
+//! (`runtime/kv/hybrid_paged.zig`); its planes are backend tensors.
+
+const std = @import("std");
+const ops = @import("../ops/ops.zig");
+const checkpoint = @import("inkling2_checkpoint.zig");
+const weights = @import("inkling2_attention_weights.zig");
+const kv = @import("../runtime/kv/hybrid_paged.zig");
+const storage = @import("../runtime/kv/storage.zig");
+const ComputeBackend = ops.ComputeBackend;
+const CT = ops.CT;
+
+const layer_count = checkpoint.layer_count;
+const visit_count = checkpoint.visit_count;
+const block_slots = checkpoint.residual_slots;
+const page_tokens = 16;
+
+/// BF16 bytes as an `[rows, cols]` device tensor (`i16` elements).
+fn uploadBf16(cb: *const ComputeBackend, bytes: []const u8, rows: usize, cols: usize) !CT {
+    if (bytes.len != rows * cols * 2) return error.InvalidInkling2Weight;
+    return (try cb.fromConstantBytes(bytes, .i16, &.{ @intCast(rows), @intCast(cols) })) orelse error.UnsupportedTensorType;
+}
+
+fn uploadBytes(cb: *const ComputeBackend, bytes: []const u8) !CT {
+    return (try cb.fromConstantBytes(bytes, .u8, &.{@intCast(bytes.len)})) orelse error.UnsupportedTensorType;
+}
+
+/// F32 bytes (possibly unaligned in the mapping) as a device `[rows, cols]`.
+fn uploadF32(cb: *const ComputeBackend, allocator: std.mem.Allocator, bytes: []const u8, rows: usize, cols: usize) !CT {
+    if (bytes.len != rows * cols * 4) return error.InvalidInkling2Weight;
+    const values = try allocator.alloc(f32, rows * cols);
+    defer allocator.free(values);
+    @memcpy(std.mem.sliceAsBytes(values), bytes);
+    return cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(values, &.{ @intCast(rows), @intCast(cols) }));
+}
+
+fn zerosBf16(cb: *const ComputeBackend, allocator: std.mem.Allocator, rows: usize, cols: usize) !CT {
+    const bytes = try allocator.alloc(u8, rows * cols * 2);
+    defer allocator.free(bytes);
+    @memset(bytes, 0);
+    return uploadBf16(cb, bytes, rows, cols);
+}
+
+const Experts = struct {
+    values: CT,
+    scales: CT,
+    amax: ?CT = null,
+    denominator: ?CT = null,
+
+    fn load(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: checkpoint.ExpertWeights, experts: usize) !Experts {
+        var self: Experts = .{ .values = try uploadBytes(cb, source.weights), .scales = undefined };
+        errdefer cb.free(self.values);
+        self.scales = try uploadBytes(cb, source.block_scales);
+        errdefer cb.free(self.scales);
+        if (source.outer_amax) |bytes| self.amax = try uploadF32(cb, allocator, bytes, 1, experts);
+        errdefer if (self.amax) |t| cb.free(t);
+        if (source.outer_denominator) |bytes| self.denominator = try uploadF32(cb, allocator, bytes, 1, 1);
+        return self;
+    }
+
+    fn deinit(self: *Experts, cb: *const ComputeBackend) void {
+        for ([_]?CT{ self.values, self.scales, self.amax, self.denominator }) |tensor| if (tensor) |t| cb.free(t);
+    }
+};
+
+const Controller = struct {
+    down: CT,
+    /// Gain then forget, `[2, hidden, rank]`.
+    gates: CT,
+};
+
+const Layer = struct {
+    local: bool,
+    q: CT,
+    r: CT,
+    gate: CT,
+    sink: CT,
+    k: CT,
+    v: CT,
+    out: CT,
+    q_scale: CT,
+    r_scale: CT,
+    k_taps: CT,
+    v_taps: CT,
+    k_dynamic: ?CT = null,
+    v_dynamic: ?CT = null,
+    /// `[rel_extent, d_rel]`, output-major.
+    relative_basis: CT,
+    /// The query, key and value input norms (one, shared, on local layers).
+    norms: [3]?CT,
+    mlp_norm: CT,
+    attn_taps: CT,
+    mlp_taps: CT,
+    /// Per channel (query, key, value), `[hidden]` F32; local layers have one.
+    /// Layer 0 has none: its inputs are plain norms of the embedding.
+    attn_query: [3]?CT,
+    mlp_query: CT,
+    /// Attention, key, value and expert streams on core layers.
+    controllers: [4]?Controller,
+    router: CT,
+    router_bias: CT,
+    format: ops.BlockScaledFormat,
+    gate_up: Experts,
+    down: Experts,
+
+    /// Every tensor above and the controllers' (views included), freed together.
+    owned: []CT,
+
+    fn deinit(self: *Layer, cb: *const ComputeBackend, allocator: std.mem.Allocator) void {
+        for (self.owned) |t| cb.free(t);
+        allocator.free(self.owned);
+        self.gate_up.deinit(cb);
+        self.down.deinit(cb);
+    }
+};
+
+pub const Model = struct {
+    allocator: std.mem.Allocator,
+    text: checkpoint.TextConfig,
+    schedule: [visit_count]checkpoint.Visit,
+    embed: CT,
+    embed_norm: CT,
+    unembed: CT,
+    final_norm: CT,
+    output_query: CT,
+    /// `[2 * core layers, hidden]` F32 controller queries: attention and
+    /// expert streams, and key and value streams.
+    cross_queries: CT,
+    cross_kv_queries: CT,
+    layers: [layer_count]Layer,
+    loaded: usize = 0,
+
+    pub fn load(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint) !Model {
+        const text = source.config.value.text_config;
+        const hidden: usize = text.hidden_size;
+        const reader = &source.reader;
+        var self: Model = undefined;
+        self.allocator = allocator;
+        self.text = text;
+        self.schedule = source.schedule;
+        self.loaded = 0;
+        self.embed = try uploadBf16(cb, try reader.rawTensorBytes("model.llm.embed.weight"), text.vocab_size, hidden);
+        errdefer cb.free(self.embed);
+        self.unembed = try uploadBf16(cb, try reader.rawTensorBytes("model.llm.unembed.weight"), text.vocab_size, hidden);
+        errdefer cb.free(self.unembed);
+        self.embed_norm = try uploadBf16(cb, try reader.rawTensorBytes("model.llm.embed_norm.weight"), 1, hidden);
+        errdefer cb.free(self.embed_norm);
+        self.final_norm = try uploadBf16(cb, try reader.rawTensorBytes("model.llm.norm.weight"), 1, hidden);
+        errdefer cb.free(self.final_norm);
+        self.output_query = try uploadF32(cb, allocator, try reader.rawTensorBytes("model.llm.attn_res.output_query"), 1, hidden);
+        errdefer cb.free(self.output_query);
+        const core = text.loop_config.core_end - text.loop_config.core_start;
+        self.cross_queries = try uploadF32(cb, allocator, try reader.rawTensorBytes("model.llm.middle_cycle_cross_pass_queries"), 2 * core, hidden);
+        errdefer cb.free(self.cross_queries);
+        self.cross_kv_queries = try uploadF32(cb, allocator, try reader.rawTensorBytes("model.llm.middle_cycle_cross_pass_kv_queries"), 2 * core, hidden);
+        errdefer cb.free(self.cross_kv_queries);
+        errdefer for (self.layers[0..self.loaded]) |*layer| layer.deinit(cb, allocator);
+        while (self.loaded < layer_count) : (self.loaded += 1)
+            self.layers[self.loaded] = try loadLayer(cb, allocator, source, self.loaded);
+        return self;
+    }
+
+    pub fn deinit(self: *Model, cb: *const ComputeBackend) void {
+        for (self.layers[0..self.loaded]) |*layer| layer.deinit(cb, self.allocator);
+        for ([_]CT{ self.embed, self.embed_norm, self.unembed, self.final_norm, self.output_query, self.cross_queries, self.cross_kv_queries }) |t| cb.free(t);
+    }
+};
+
+fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint, index: usize) !Layer {
+    const text = source.config.value.text_config;
+    const hidden: usize = text.hidden_size;
+    const local = try weights.isLocal(text, index);
+    var owned: std.ArrayList(CT) = .empty;
+    defer owned.deinit(allocator);
+    errdefer for (owned.items) |t| cb.free(t);
+    const S = struct {
+        fn keep(list: *std.ArrayList(CT), a: std.mem.Allocator, tensor: CT) !CT {
+            try list.append(a, tensor);
+            return tensor;
+        }
+    };
+    const attn = struct {
+        fn bytes(src: *const checkpoint.Checkpoint, layer: usize, weight: weights.Weight, is_local: bool) ![]const u8 {
+            return src.layerTensor(layer, weights.tensorName(weight, is_local));
+        }
+    };
+    const width = struct {
+        fn of(t: checkpoint.TextConfig, weight: weights.Weight) usize {
+            return weights.projectionWidth(t, weight);
+        }
+    }.of;
+    var layer: Layer = undefined;
+    layer.local = local;
+    inline for (.{ "q", "r", "gate", "sink", "k", "v" }) |name| {
+        const key = @field(weights.Weight, name);
+        @field(layer, name) = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, key, local), width(text, key), hidden));
+    }
+    const q_width = width(text, .q);
+    const kv_width = width(text, .k);
+    layer.out = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .out, local), hidden, q_width));
+    layer.q_scale = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .q_scale, local), 1, q_width));
+    layer.r_scale = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .r_scale, local), 1, width(text, .r)));
+    // Local taps are channel-major `[channel][4]`, global static taps
+    // tap-major `[4][channel]`; both are the same element count.
+    layer.k_taps = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .k_taps, local), kv_width, 4));
+    layer.v_taps = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .v_taps, local), kv_width, 4));
+    layer.k_dynamic = null;
+    layer.v_dynamic = null;
+    if (!local) {
+        layer.k_dynamic = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .k_dynamic, local), width(text, .k_dynamic), hidden));
+        layer.v_dynamic = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .v_dynamic, local), width(text, .v_dynamic), hidden));
+    }
+    const basis = try weights.transposeRelative(allocator, try attn.bytes(source, index, .relative_basis, local), text.d_rel, text.rel_extent);
+    defer allocator.free(basis);
+    layer.relative_basis = try S.keep(&owned, allocator, try uploadBf16(cb, basis, text.rel_extent, text.d_rel));
+
+    const residual = struct {
+        fn bf16(c: *const ComputeBackend, a: std.mem.Allocator, list: *std.ArrayList(CT), src: *const checkpoint.Checkpoint, l: usize, is_local: bool, w: checkpoint.ResidualWeight, rows: usize, cols: usize) !?CT {
+            const bytes = (try src.residualWeight(l, is_local, w)) orelse return null;
+            return try S.keep(list, a, try uploadBf16(c, bytes, rows, cols));
+        }
+    };
+    const q_norm = (try residual.bf16(cb, allocator, &owned, source, index, local, .q_norm, 1, hidden)).?;
+    layer.norms = if (local) .{ q_norm, q_norm, q_norm } else .{
+        q_norm,
+        try residual.bf16(cb, allocator, &owned, source, index, local, .k_norm, 1, hidden),
+        try residual.bf16(cb, allocator, &owned, source, index, local, .v_norm, 1, hidden),
+    };
+    layer.mlp_norm = (try residual.bf16(cb, allocator, &owned, source, index, local, .mlp_norm, 1, hidden)).?;
+    layer.attn_taps = (try residual.bf16(cb, allocator, &owned, source, index, local, .attn_taps, hidden, 4)).?;
+    layer.mlp_taps = (try residual.bf16(cb, allocator, &owned, source, index, local, .mlp_taps, hidden, 4)).?;
+    layer.attn_query = .{ null, null, null };
+    if (try source.residualWeight(index, local, .attn_query)) |bytes| {
+        const channels = bytes.len / (hidden * 4);
+        const table = try S.keep(&owned, allocator, try uploadF32(cb, allocator, bytes, channels, hidden));
+        // One query per channel: rows of a `[3, hidden]` table on global
+        // layers (views retain the table), the whole table on local ones.
+        for (0..channels) |channel| layer.attn_query[channel] = if (channels == 1) table else try S.keep(&owned, allocator, (try cb.elementView(&.{ .tensor = table, .first = channel * hidden, .rows = 1, .cols = @intCast(hidden) })) orelse return error.UnsupportedOperation);
+    }
+    const mlp_query = (try source.residualWeight(index, local, .mlp_query)).?;
+    layer.mlp_query = try S.keep(&owned, allocator, try uploadF32(cb, allocator, mlp_query, 1, hidden));
+
+    const loop = text.loop_config;
+    layer.controllers = @splat(null);
+    if (index >= loop.core_start and index < loop.core_end) {
+        const rank: usize = loop.gate_rank;
+        for (std.enums.values(checkpoint.ControllerStream), &layer.controllers) |stream, *slot| {
+            const parts = try source.controller(index, stream);
+            const gates = try allocator.alloc(u8, parts.gain.len + parts.forget.len);
+            defer allocator.free(gates);
+            @memcpy(gates[0..parts.gain.len], parts.gain);
+            @memcpy(gates[parts.gain.len..], parts.forget);
+            slot.* = .{
+                .down = try S.keep(&owned, allocator, try uploadBf16(cb, parts.down, rank, 2 * hidden)),
+                .gates = try S.keep(&owned, allocator, try uploadBf16(cb, gates, 2 * hidden, rank)),
+            };
+        }
+    }
+    const router = try source.router(index);
+    layer.router = try S.keep(&owned, allocator, try uploadBf16(cb, router.weight, text.n_routed_experts, hidden));
+    layer.router_bias = try S.keep(&owned, allocator, try uploadF32(cb, allocator, router.bias, 1, text.n_routed_experts));
+    const gate_up = try source.experts(index, .w13);
+    layer.format = switch (gate_up.format) {
+        .nvfp4 => .nvfp4,
+        .mxfp8 => .mxfp8,
+        else => return error.UnsupportedInkling2Checkpoint,
+    };
+    layer.gate_up = try Experts.load(cb, allocator, gate_up, text.n_routed_experts);
+    errdefer layer.gate_up.deinit(cb);
+    layer.down = try Experts.load(cb, allocator, try source.experts(index, .w2), text.n_routed_experts);
+    errdefer layer.down.deinit(cb);
+    layer.owned = try owned.toOwnedSlice(allocator);
+    return layer;
+}
+
+const Group = kv.Group;
+
+/// One sequence's KV pages, histories and residual stack.
+pub const Sequence = struct {
+    allocator: std.mem.Allocator,
+    config: kv.BankConfig,
+    pools: *[2]storage.KvStorage,
+    pages: *kv.Sequence,
+    /// Key and value planes per group slot: full then sliding.
+    planes: [2][]([2]CT),
+    /// Per visit: key, value (`[3, kv_width]`), attention and expert
+    /// outputs (`[3, hidden]`); the last three inputs of each stencil.
+    histories: [visit_count][4]CT,
+    stack: CT,
+    prelude: CT,
+    bank: CT,
+
+    pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, max_tokens: u32) !Sequence {
+        const text = model.text;
+        const hidden: usize = text.hidden_size;
+        const kv_width: usize = @as(usize, text.num_key_value_heads) * text.head_dim;
+        const config: kv.BankConfig = .{
+            .layout = .{ .page_tokens = page_tokens, .window_tokens = text.sliding_window_size, .max_tokens = max_tokens, .max_append_tokens = 1 },
+            .full_slots = checkpoint.full_slot_count,
+            .sliding_slots = checkpoint.sliding_slot_count,
+            .kv_heads = text.num_key_value_heads,
+            .head_dim = text.head_dim,
+        };
+        var self: Sequence = undefined;
+        self.allocator = allocator;
+        self.config = config;
+        self.pools = try allocator.create([2]storage.KvStorage);
+        errdefer allocator.destroy(self.pools);
+        for (self.pools, [_]Group{ .full, .sliding }, 0..) |*pool, group, built| {
+            errdefer for (self.pools[0..built]) |*p| p.deinit(allocator);
+            pool.* = try storage.initHost(allocator, .{
+                .backend = .metal,
+                .dtype = .bf16,
+                .page_size_tokens = page_tokens,
+                .num_layers_packed = config.slots(group),
+                .num_kv_heads = config.kv_heads,
+                .head_dim = config.head_dim,
+                .store_cpu_bytes = false,
+            });
+            pool.hostPool().?.setTargetMaxBlocks(try config.layout.pageCapacity(group));
+        }
+        errdefer for (self.pools) |*p| p.deinit(allocator);
+        self.pages = try allocator.create(kv.Sequence);
+        errdefer allocator.destroy(self.pages);
+        self.pages.* = try kv.Sequence.init(allocator, config.layout, &self.pools[0], &self.pools[1]);
+        errdefer self.pages.deinit();
+
+        var made: std.ArrayList(CT) = .empty;
+        defer made.deinit(allocator);
+        errdefer for (made.items) |t| cb.free(t);
+        for (&self.planes, [_]Group{ .full, .sliding }) |*group_planes, group| {
+            const rows = try config.layout.pageCapacity(group) * page_tokens;
+            group_planes.* = try allocator.alloc([2]CT, config.slots(group));
+            for (group_planes.*) |*pair| for (pair) |*plane| {
+                plane.* = try zerosBf16(cb, allocator, rows, kv_width);
+                try made.append(allocator, plane.*);
+            };
+        }
+        for (&self.histories) |*kinds| for (kinds, [_]usize{ kv_width, kv_width, hidden, hidden }) |*history, cols| {
+            history.* = try zerosBf16(cb, allocator, 3, cols);
+            try made.append(allocator, history.*);
+        };
+        self.stack = try zerosBf16(cb, allocator, block_slots, hidden);
+        try made.append(allocator, self.stack);
+        self.prelude = try zerosBf16(cb, allocator, 1, hidden);
+        try made.append(allocator, self.prelude);
+        self.bank = try zerosBf16(cb, allocator, 2, hidden);
+        made.clearRetainingCapacity();
+        return self;
+    }
+
+    pub fn deinit(self: *Sequence, cb: *const ComputeBackend) void {
+        for (self.planes) |group_planes| {
+            for (group_planes) |pair| for (pair) |plane| cb.free(plane);
+            self.allocator.free(group_planes);
+        }
+        for (self.histories) |kinds| for (kinds) |history| cb.free(history);
+        for ([_]CT{ self.stack, self.prelude, self.bank }) |t| cb.free(t);
+        self.pages.deinit();
+        self.allocator.destroy(self.pages);
+        for (self.pools) |*pool| pool.deinit(self.allocator);
+        self.allocator.destroy(self.pools);
+    }
+
+    pub fn position(self: *const Sequence) usize {
+        return self.pages.committed_tokens;
+    }
+};
+
+/// Temporaries of one step, freed together.
+const Step = struct {
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    model: *const Model,
+    seq: *Sequence,
+    append: *kv.Append,
+    position: u32,
+    temps: std.ArrayList(CT) = .empty,
+    /// The step's next histories, adopted when it commits.
+    next: [visit_count][4]?CT = @splat(@splat(null)),
+    page_ids: [2]?CT = .{ null, null },
+    depth: usize = 0,
+    prelude_depth: usize = 0,
+
+    fn keep(self: *Step, tensor: CT) !CT {
+        errdefer self.cb.free(tensor);
+        try self.temps.append(self.allocator, tensor);
+        return tensor;
+    }
+
+    fn need(self: *Step, tensor: ?CT) !CT {
+        return self.keep(tensor orelse return error.UnsupportedOperation);
+    }
+
+    fn deinit(self: *Step) void {
+        for (self.temps.items) |t| self.cb.free(t);
+        self.temps.deinit(self.allocator);
+        for (self.next) |kinds| for (kinds) |maybe| if (maybe) |t| self.cb.free(t);
+    }
+
+    fn hidden(self: *const Step) u32 {
+        return self.model.text.hidden_size;
+    }
+
+    fn row(self: *Step, tensor: CT, index: usize, cols: u32) !CT {
+        return self.need(try self.cb.elementView(&.{ .tensor = tensor, .first = index * cols, .rows = 1, .cols = cols }));
+    }
+
+    fn block(self: *Step, index: usize) !CT {
+        return self.row(self.seq.stack, index, self.hidden());
+    }
+
+    fn copyRows(self: *Step, dst: CT, dst_row: usize, src: CT, src_row: usize, rows: usize) !void {
+        const width = self.hidden();
+        if (!try self.cb.copyElements(&.{ .dst = dst, .dst_first = dst_row * width, .src = src, .src_first = src_row * width, .count = rows * width }))
+            return error.UnsupportedOperation;
+    }
+
+    fn mix(self: *Step, last: CT, addend: ?CT, sources: usize, query: CT, gamma: ?CT) !CT {
+        const text = self.model.text;
+        return self.need(try self.cb.residualDepthMix(&.{
+            .blocks = if (sources > 1) self.seq.stack else null,
+            .last = last,
+            .addend = addend,
+            .query = query,
+            .sources = @intCast(sources),
+            .rows = 1,
+            .width = self.hidden(),
+            .epsilon = 1e-6,
+            .gamma = gamma,
+            .norm_epsilon = text.rms_norm_eps,
+        }));
+    }
+
+    fn controllerQuery(self: *Step, layer: usize, stream: checkpoint.ControllerStream) !CT {
+        const table = if (stream == .k or stream == .v) self.model.cross_kv_queries else self.model.cross_queries;
+        const lane: usize = @intFromBool(stream == .v or stream == .mlp);
+        return self.row(table, 2 * (layer - self.model.text.loop_config.core_start) + lane, self.hidden());
+    }
+
+    /// The controller blend of a later pass: `destination` (the F32 stack
+    /// mix) against the two banked blocks.
+    fn controller(self: *Step, layer_index: usize, stream: checkpoint.ControllerStream, destination: CT, gamma: CT) !CT {
+        const layer = &self.model.layers[layer_index];
+        const weights_for = layer.controllers[@backingInt(stream)] orelse return error.InvalidInkling2Layer;
+        return self.need(try self.cb.gatedResidual(&.{
+            .destination = destination,
+            .bank_first = try self.row(self.seq.bank, 0, self.hidden()),
+            .bank_second = try self.row(self.seq.bank, 1, self.hidden()),
+            .query = try self.controllerQuery(layer_index, stream),
+            .down = weights_for.down,
+            .gates = weights_for.gates,
+            .gamma = gamma,
+            .rows = 1,
+            .width = self.hidden(),
+            .rank = self.model.text.loop_config.gate_rank,
+            .epsilon = self.model.text.rms_norm_eps,
+        }));
+    }
+
+    fn linear(self: *Step, input: CT, weight: CT, in_width: u32, out_width: u32, f32_output: bool) !CT {
+        return self.need(try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = 1, .in_width = in_width, .out_width = out_width, .f32_output = f32_output }));
+    }
+
+    fn history(self: *Step, ordinal: usize, kind: usize) ?CT {
+        return if (self.position == 0) null else self.seq.histories[ordinal][kind];
+    }
+
+    fn adopt(self: *Step, ordinal: usize, kind: usize, tensor: CT) void {
+        if (self.next[ordinal][kind]) |old| self.cb.free(old);
+        self.next[ordinal][kind] = tensor;
+    }
+
+    fn tapConv(self: *Step, ordinal: usize, kind: usize, input: CT, weight: CT) !CT {
+        const result = (try self.cb.causalTapConv(&.{
+            .input = input,
+            .weight = weight,
+            .history = self.seq.histories[ordinal][kind],
+            .rows = 1,
+            .channels = self.hidden(),
+            .head_size = self.hidden(),
+            .valid_history = @min(3, self.position),
+            .output_scale = 1.0 / @sqrt(@as(f32, 5.0)),
+        })) orelse return error.UnsupportedOperation;
+        self.adopt(ordinal, kind, result.next_history);
+        return self.keep(result.output);
+    }
+
+    fn uploadPageIds(self: *Step) !void {
+        for ([_]Group{ .full, .sliding }, &self.page_ids) |group, *slot| {
+            const range = try self.append.stagedRange(group);
+            const ids = try self.allocator.alloc(i32, range.page_count);
+            defer self.allocator.free(ids);
+            for (ids, range.first_page..) |*id, logical|
+                id.* = @intCast(self.append.pageId(group, logical) orelse return error.InvalidKvRange);
+            slot.* = try self.need(try self.cb.fromConstantBytes(std.mem.sliceAsBytes(ids), .i32, &.{@intCast(ids.len)}));
+        }
+    }
+
+    fn advance(self: *Step, visit: checkpoint.Visit) !void {
+        switch (visit.preludeAction(self.model.text.loop_config.core_start)) {
+            .none => {},
+            .save => {
+                self.prelude_depth = self.depth;
+                try self.copyRows(self.seq.prelude, 0, self.seq.stack, self.depth, 1);
+            },
+            .restore => {
+                if (self.depth != self.prelude_depth + 2) return error.InvalidResidualSchedule;
+                try self.copyRows(self.seq.bank, 0, self.seq.stack, self.prelude_depth + 1, 2);
+                self.depth = self.prelude_depth;
+                try self.copyRows(self.seq.stack, self.depth, self.seq.prelude, 0, 1);
+            },
+        }
+    }
+
+    fn attention(self: *Step, visit: checkpoint.Visit, ordinal: usize) !CT {
+        const text = self.model.text;
+        const index = visit.weight_layer;
+        const layer = &self.model.layers[index];
+        const looped = visit.pass > 0;
+        const hidden_width = self.hidden();
+        const partial = try self.block(self.depth);
+        const streams = [_]checkpoint.ControllerStream{ .attn, .k, .v };
+        var inputs: [3]CT = undefined;
+        var shared_mix: ?CT = null;
+        for (&inputs, 0..) |*input, channel| {
+            if (layer.local and channel > 0 and !looped) {
+                input.* = inputs[0];
+                continue;
+            }
+            const gamma = layer.norms[channel].?;
+            if (index == 0) {
+                input.* = try self.need(try self.cb.indexedRowRms(&.{ .table = self.seq.stack, .gamma = gamma, .ids = &.{@intCast(self.depth)}, .table_rows = block_slots, .width = hidden_width, .epsilon = text.rms_norm_eps }));
+                continue;
+            }
+            const query = layer.attn_query[if (layer.local) 0 else channel] orelse return error.InvalidInkling2Layer;
+            if (looped) {
+                // Local layers mix once and feed all three controllers.
+                const destination = if (layer.local and channel > 0) shared_mix.? else try self.mix(partial, null, self.depth + 1, query, null);
+                shared_mix = destination;
+                input.* = try self.controller(index, streams[channel], destination, gamma);
+            } else {
+                input.* = try self.mix(partial, null, self.depth + 1, query, gamma);
+            }
+        }
+
+        const heads: u32 = text.num_attention_heads;
+        const q_width = heads * @as(u32, text.head_dim);
+        const kv_width = @as(u32, text.num_key_value_heads) * text.head_dim;
+        const r_width = heads * @as(u32, text.d_rel);
+        const q = try self.linear(inputs[0], layer.q, hidden_width, q_width, false);
+        const r = try self.linear(inputs[0], layer.r, hidden_width, r_width, false);
+        const gate = try self.linear(inputs[0], layer.gate, hidden_width, q_width, false);
+        const sink = try self.linear(inputs[0], layer.sink, hidden_width, heads, false);
+        const k = try self.linear(inputs[1], layer.k, hidden_width, kv_width, false);
+        const v = try self.linear(inputs[2], layer.v, hidden_width, kv_width, false);
+        const log_floor: u32 = if (layer.local) 0 else text.log_scaling_n_floor;
+        const q_norm = try self.need(try self.cb.logScaledHeadNorm(&.{ .input = q, .gamma = layer.q_scale, .rows = 1, .heads = heads, .dim = text.head_dim, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
+        const r_norm = try self.need(try self.cb.logScaledHeadNorm(&.{ .input = r, .gamma = layer.r_scale, .rows = 1, .heads = heads, .dim = text.d_rel, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.rel_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
+        const r_heads = try self.need(try self.cb.elementView(&.{ .tensor = r_norm, .first = 0, .rows = heads, .cols = text.d_rel }));
+        const relative = try self.need(try self.cb.bf16Linear(&.{ .input = r_heads, .weight = layer.relative_basis, .rows = heads, .in_width = text.d_rel, .out_width = text.rel_extent }));
+        const k_dynamic = if (layer.k_dynamic) |w| try self.linear(inputs[1], w, hidden_width, kv_width / text.head_dim * text.sconv_kernel_size, false) else null;
+        const v_dynamic = if (layer.v_dynamic) |w| try self.linear(inputs[2], w, hidden_width, kv_width / text.head_dim * text.sconv_kernel_size, false) else null;
+
+        const group_index: usize = @intFromBool(visit.group == .sliding);
+        const pair = self.seq.planes[group_index][visit.slot];
+        const result = (try self.cb.pagedRelativeAttention(&.{
+            .query = q_norm,
+            .relative = relative,
+            .sinks = sink,
+            .gates = gate,
+            .key = k,
+            .value = v,
+            .key_taps = layer.k_taps,
+            .value_taps = layer.v_taps,
+            .key_dynamic_taps = k_dynamic,
+            .value_dynamic_taps = v_dynamic,
+            .key_history = self.history(ordinal, 0),
+            .value_history = self.history(ordinal, 1),
+            .key_pages = pair[0],
+            .value_pages = pair[1],
+            .page_ids = self.page_ids[group_index].?,
+            .range = try self.append.stagedRange(visit.group),
+            .attention = .{
+                .rows = 1,
+                .start = self.position,
+                .q_heads = heads,
+                .kv_heads = text.num_key_value_heads,
+                .window = if (layer.local) text.sliding_window_size else 0,
+                .relative_extent = text.rel_extent,
+                .score_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(text.head_dim))),
+            },
+            .conv_output_scale = if (layer.local) 1.0 / @sqrt(@as(f32, 5.0)) else 1.0 / 3.0,
+            .key_clip = text.qk_l2_clip_threshold,
+            .epsilon = text.rms_norm_eps,
+        })) orelse return error.UnsupportedOperation;
+        const heads_out = try self.keep(result.output);
+        self.adopt(ordinal, 0, result.next_key_history);
+        self.adopt(ordinal, 1, result.next_value_history);
+        return self.linear(heads_out, layer.out, q_width, hidden_width, false);
+    }
+
+    fn experts(self: *Step, index: usize, input: CT) !CT {
+        const text = self.model.text;
+        const layer = &self.model.layers[index];
+        const logits = try self.linear(input, layer.router, self.hidden(), text.n_routed_experts, true);
+        const routes = (try self.cb.moeSelectRoutesTensor(&.{
+            .layer_index = index,
+            .router_logits = logits,
+            .total = 1,
+            .num_experts = text.n_routed_experts,
+            .top_k = text.num_experts_per_tok,
+            .scoring = .biased_sigmoid,
+            .route_bias = layer.router_bias,
+            .route_scale = text.route_scale,
+        })) orelse return error.UnsupportedOperation;
+        _ = try self.keep(routes.ids);
+        _ = try self.keep(routes.weights);
+        return self.need(try self.cb.moeRoutedExperts(&.{
+            .layer_index = index,
+            .input = input,
+            .route_ids = routes.ids,
+            .route_weights = routes.weights,
+            .w1 = layer.gate_up.values,
+            .w3 = layer.gate_up.values,
+            .w2 = layer.down.values,
+            .expert_scale = null,
+            .total = 1,
+            .hidden_size = text.hidden_size,
+            .inter_size = text.intermediate_size,
+            .num_experts = text.n_routed_experts,
+            .top_k = text.num_experts_per_tok,
+            .activation = .silu,
+            .block_scaled_format = layer.format,
+            .gate_up_scales = layer.gate_up.scales,
+            .gate_up_amax = layer.gate_up.amax,
+            .gate_up_denominator = layer.gate_up.denominator,
+            .down_scales = layer.down.scales,
+            .down_amax = layer.down.amax,
+            .down_denominator = layer.down.denominator,
+            .gate_cap = text.mlp_gate_softcap,
+            .up_cap = text.mlp_up_softcap,
+        }));
+    }
+
+    fn visitLayer(self: *Step, visit: checkpoint.Visit, ordinal: usize) !void {
+        const text = self.model.text;
+        const index = visit.weight_layer;
+        const layer = &self.model.layers[index];
+        const projected = try self.attention(visit, ordinal);
+        const attn = try self.tapConv(ordinal, 2, projected, layer.attn_taps);
+        const boundary = index % text.n_layers_per_attn_res_block == 0;
+        const completed = self.depth + @intFromBool(boundary);
+        const previous = if (boundary) null else try self.block(self.depth);
+        const expert_input = if (visit.pass > 0)
+            try self.controller(index, .mlp, try self.mix(attn, previous, completed + 1, layer.mlp_query, null), layer.mlp_norm)
+        else
+            try self.mix(attn, previous, completed + 1, layer.mlp_query, layer.mlp_norm);
+        const expert_output = try self.experts(index, expert_input);
+        const mlp = try self.tapConv(ordinal, 3, expert_output, layer.mlp_taps);
+        const sum = try self.need(try self.cb.residualSum3(&.{
+            .previous = if (boundary) null else try self.block(completed),
+            .a = attn,
+            .b = mlp,
+            .values = self.hidden(),
+        }));
+        try self.copyRows(self.seq.stack, completed, sum, 0, 1);
+        self.depth = completed;
+    }
+};
+
+/// Run one token and return its F32 logits `[1, unpadded_vocab_size]`
+/// (soft-capped). The caller frees them.
+pub fn step(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, token: u32) !CT {
+    const text = model.text;
+    if (token >= text.unpadded_vocab_size) return error.InvalidInkling2Token;
+    var append = try seq.pages.prepareAppend(1);
+    var committed = false;
+    defer if (!committed) append.abort();
+    var state: Step = .{ .cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &append, .position = @intCast(seq.position()) };
+    defer state.deinit();
+    try state.uploadPageIds();
+    const embedded = try state.need(try cb.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = &.{token}, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
+    try state.copyRows(seq.stack, 0, embedded, 0, 1);
+    for (model.schedule, 0..) |visit, ordinal| {
+        try state.advance(visit);
+        try state.visitLayer(visit, ordinal);
+    }
+    if (state.depth + 1 != block_slots) return error.InvalidResidualSchedule;
+    const normalized = try state.mix(try state.block(state.depth), null, state.depth + 1, model.output_query, model.final_norm);
+    const logits = (try cb.bf16Linear(&.{
+        .input = normalized,
+        .weight = model.unembed,
+        .rows = 1,
+        .in_width = text.hidden_size,
+        .out_width = text.unpadded_vocab_size,
+        .f32_output = true,
+        .softcap = text.final_logit_softcapping,
+    })) orelse return error.UnsupportedOperation;
+    errdefer cb.free(logits);
+    append.commit();
+    committed = true;
+    // The step's histories become the committed ones.
+    for (&seq.histories, &state.next) |*kinds, *next| for (kinds, next) |*history, *candidate| if (candidate.*) |tensor| {
+        cb.free(history.*);
+        history.* = tensor;
+        candidate.* = null;
+    };
+    return logits;
+}
+
+/// The highest logit's token.
+pub fn greedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, logits: CT) !u32 {
+    const values = try cb.toFloat32(logits, allocator);
+    defer allocator.free(values);
+    if (values.len < model.text.unpadded_vocab_size) return error.InvalidShape;
+    var best: usize = 0;
+    for (values[0..model.text.unpadded_vocab_size], 0..) |value, index| {
+        if (value > values[best]) best = index;
+    }
+    return @intCast(best);
+}
+
+test "Inkling ops schedule leaves the stack full" {
+    // The schedule's block boundaries: layers 0, 6, 12 and 18 open blocks;
+    // core passes rewind by two. Starting from the embedding at depth 0, the
+    // final depth must be the last of the five slots.
+    var depth: usize = 0;
+    var prelude: usize = 0;
+    for (0..layer_count) |layer| {
+        if (layer == 6) {
+            for (0..3) |pass| {
+                if (pass == 0) prelude = depth else depth = prelude;
+                for (6..18) |core| depth += @intFromBool(core % 6 == 0);
+            }
+            continue;
+        }
+        if (layer >= 6 and layer < 18) continue;
+        depth += @intFromBool(layer % 6 == 0);
+    }
+    try std.testing.expectEqual(@as(usize, block_slots - 1), depth);
+}
