@@ -46527,6 +46527,28 @@ test "lite encrypted backing pages preserve page alignment and authenticate coal
     try cipher.openPages(size, offset, bytes);
     for (0..2) |i| try std.testing.expectEqualStrings(marker, try decodePagePayload(bytes[i * size ..][0..size], .data));
 
+    // The third page contains valid ciphertext at the wrong address.
+    // Prefetching it must not poison the second page. A later cache hit
+    // must still authenticate the third page at its requested offset.
+    try readExactAt(file.file, io, bytes[0..size], offset);
+    try file.file.writePositionalAll(io, bytes[0..size], offset + 2 * size);
+    {
+        var window: NativeFile.AllocatorProofWindow = undefined;
+        window.initInto(&file);
+        defer window.deinit();
+        const page = bytes[0..size];
+        for (0..2) |i| {
+            try std.testing.expect(try window.read(page, offset + i * size));
+            try std.testing.expectEqualStrings(marker, try decodePagePayload(page, .data));
+        }
+        const calls = file.test_backing_read_calls.load(.monotonic);
+        try std.testing.expect(try window.read(page, offset + size));
+        try std.testing.expectEqualStrings(marker, try decodePagePayload(page, .data));
+        try std.testing.expectError(error.AuthenticationFailed, window.read(page, offset + 2 * size));
+        try std.testing.expect(std.mem.allEqual(u8, page, 0));
+        try std.testing.expectEqual(calls, file.test_backing_read_calls.load(.monotonic));
+    }
+    try file.readBackingPagesUncached(bytes, offset);
     const tail = size - redo_log.FileCipher.overhead;
     bytes[tail] = 1;
     try std.testing.expectError(error.LitePageExceedsEncryptedCapacity, file.writeBackingPages(io, bytes, offset));
