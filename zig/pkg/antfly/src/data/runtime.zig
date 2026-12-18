@@ -88,7 +88,6 @@ const kernel_owner_client = @import("../storage/kernel_owner_client.zig");
 const kernel_owner_descriptor = @import("../storage/kernel_owner_descriptor.zig");
 const data_apply_client = @import("../storage/data_raft_apply_client.zig");
 const index_manager_mod = @import("antfly_local_sources").storage_db_catalog_index_manager;
-const change_journal_mod = @import("antfly_local_sources").storage_db_derived_change_journal;
 const doc_identity = @import("antfly_local_sources").storage_db_doc_identity;
 const range_state_mod = @import("antfly_local_sources").storage_db_range_state;
 const data_raft_batch = @import("raft_batch.zig");
@@ -54595,16 +54594,10 @@ fn implementationTests() type {
             try std.testing.expect(saw_78);
         }
 
-        test "data runtime provisioned startup catch-up clears replay debt for local groups" {
-            const alloc = std.testing.allocator;
-
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-
-            const replica_root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/data-runtime-startup-catch-up", .{tmp.sub_path});
-            defer alloc.free(replica_root_dir);
-            const db_path = try std.fmt.allocPrint(alloc, "{s}/group-77/table-db", .{replica_root_dir});
-            defer alloc.free(db_path);
+        // Seed a real index generation and use its exact public definition
+        // during reconciliation. A hand-written journal record without the
+        // catalog incarnation can get replaced on open, bypassing replay.
+        fn seedStartupReplay(alloc: std.mem.Allocator, db_path: []const u8) !struct { applied: u64, sequence: u64, indexes_json: []u8 } {
             const public_index_json = "{\"type\":\"embeddings\",\"external\":true,\"dimension\":2}";
             var parsed_public_index = try std.json.parseFromSlice(std.json.Value, alloc, public_index_json, .{});
             defer parsed_public_index.deinit();
@@ -54615,6 +54608,7 @@ fn implementationTests() type {
             );
             defer alloc.free(stored_index_json);
 
+            var applied: u64 = 0;
             var appended_sequence: u64 = 0;
             var coverage_incarnation: u64 = 0;
             {
@@ -54636,18 +54630,27 @@ fn implementationTests() type {
                 coverage_incarnation = configs[0].coverage_generation;
                 try std.testing.expect(coverage_incarnation != 0);
 
+                const doc = "{\"title\":\"alpha\",\"_embeddings\":{\"dv_v1\":[1,0]}}";
                 try db.batch(.{
-                    .writes = &.{.{
-                        .key = "doc:a",
-                        .value = "{\"title\":\"alpha\",\"embedding\":[1,0]}",
-                    }},
-                    .sync_level = .write,
+                    .writes = &.{.{ .key = "doc:a", .value = doc }},
+                    .sync_level = .full_index,
                 });
+                // A normal write can settle synchronously. Append one durable
+                // change without starting a worker so there is real replay
+                // outstanding when the leadership check runs.
+                appended_sequence = try antfly.public_api.table_writes.implementation_tests.appendDenseReplayForTest(
+                    alloc,
+                    &db,
+                    "dv_v1",
+                    "doc:a",
+                    doc,
+                    &.{ 1, 0 },
+                );
                 const seeded_stats = try db.stats(alloc);
                 defer antfly.db.types.freeDBStats(alloc, seeded_stats);
-                appended_sequence = seeded_stats.indexes[0].replay_target_sequence;
-                try std.testing.expect(appended_sequence != 0);
-                try std.testing.expectEqual(@as(u64, 0), seeded_stats.indexes[0].replay_applied_sequence);
+                applied = seeded_stats.indexes[0].replay_applied_sequence;
+                try std.testing.expect(applied < appended_sequence);
+                try std.testing.expectEqual(appended_sequence, seeded_stats.indexes[0].replay_target_sequence);
             }
 
             const indexes_json = try std.fmt.allocPrint(
@@ -54655,6 +54658,22 @@ fn implementationTests() type {
                 "{{\"dv_v1\":{{\"type\":\"embeddings\",\"external\":true,\"dimension\":2,\"_coverage_incarnation\":{d}}}}}",
                 .{coverage_incarnation},
             );
+            return .{ .applied = applied, .sequence = appended_sequence, .indexes_json = indexes_json };
+        }
+
+        test "data runtime provisioned startup catch-up clears replay debt for local groups" {
+            const alloc = std.testing.allocator;
+
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+
+            const replica_root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/data-runtime-startup-catch-up", .{tmp.sub_path});
+            defer alloc.free(replica_root_dir);
+            const db_path = try std.fmt.allocPrint(alloc, "{s}/group-77/table-db", .{replica_root_dir});
+            defer alloc.free(db_path);
+            const seed = try seedStartupReplay(alloc, db_path);
+            const appended_sequence = seed.sequence;
+            const indexes_json = seed.indexes_json;
             defer alloc.free(indexes_json);
 
             const FakeStatus = struct {
@@ -54743,7 +54762,7 @@ fn implementationTests() type {
                 const stats = try before.stats(alloc);
                 defer antfly.db.types.freeDBStats(alloc, stats);
                 try std.testing.expectEqual(@as(usize, 1), stats.indexes.len);
-                try std.testing.expectEqual(@as(u64, 0), stats.indexes[0].replay_applied_sequence);
+                try std.testing.expectEqual(seed.applied, stats.indexes[0].replay_applied_sequence);
                 try std.testing.expectEqual(appended_sequence, stats.indexes[0].replay_target_sequence);
                 try std.testing.expect(stats.indexes[0].replay_catch_up_required);
             }
@@ -55190,58 +55209,17 @@ fn implementationTests() type {
             defer alloc.free(replica_root_dir);
             const db_path = try std.fmt.allocPrint(alloc, "{s}/group-77/table-db", .{replica_root_dir});
             defer alloc.free(db_path);
-            const indexes_json = "{\"indexes\":[{\"name\":\"dv_v1\",\"type\":\"embeddings\",\"config\":{\"field\":\"embedding\",\"dims\":2}}]}";
-
-            var appended_sequence: u64 = 0;
-            {
-                var db = try antfly.db.DB.open(alloc, db_path, .{
-                    .start_index_workers = false,
-                    .ttl_cleanup = .{ .enabled = false },
-                });
-                defer db.close();
-
-                try db.addIndex(.{
-                    .name = "dv_v1",
-                    .kind = .dense_vector,
-                    .config_json = "{\"field\":\"embedding\",\"dims\":2}",
-                });
-
-                const stored_key = try antfly.db.internal_keys.documentKeyAlloc(alloc, "doc:a");
-                defer alloc.free(stored_key);
-                try db.core.store.putBatch(&.{
-                    .{ .key = stored_key, .value = "{\"title\":\"alpha\"}" },
-                }, &.{});
-
-                const artifact_key = try antfly.db.internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc:a", "dv_v1");
-                defer alloc.free(artifact_key);
-                const payload = try antfly.db.enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, null, &[_]f32{ 1, 0 });
-                defer alloc.free(payload);
-                try db.core.store.put(artifact_key, payload);
-
-                var dense_embeddings = try alloc.alloc(antfly.db.derived_types.DerivedDenseEmbeddingWrite, 1);
-                var batch = antfly.db.derived_types.DerivedBatch{
-                    .dense_embeddings = dense_embeddings,
-                };
-                defer antfly.db.derived_types.deinitDerivedBatch(alloc, &batch);
-                dense_embeddings[0] = .{
-                    .index_name = try alloc.dupe(u8, "dv_v1"),
-                    .doc_key = try alloc.dupe(u8, "doc:a"),
-                    .artifact_key = try alloc.dupe(u8, artifact_key),
-                    .vector = try alloc.dupe(f32, &[_]f32{ 1, 0 }),
-                };
-
-                appended_sequence = db.core.store.nextReplaySequence(1);
-                var record = try change_journal_mod.recordFromDerivedBatch(alloc, batch, appended_sequence);
-                defer change_journal_mod.deinitRecord(alloc, &record);
-                const encoded = try change_journal_mod.encodeRecord(alloc, record);
-                defer alloc.free(encoded);
-                try db.core.store.appendReplayOpaque(alloc, appended_sequence, encoded);
-            }
+            const seed = try seedStartupReplay(alloc, db_path);
+            const appended_sequence = seed.sequence;
+            const indexes_json = seed.indexes_json;
+            defer alloc.free(indexes_json);
 
             const FakeStatus = struct {
-                fn iface() antfly.public_api.http_server.StatusSource {
+                tables: [1]antfly.metadata.table_manager.TableRecord,
+
+                fn iface(self: *@This()) antfly.public_api.http_server.StatusSource {
                     return .{
-                        .ptr = undefined,
+                        .ptr = self,
                         .vtable = &.{
                             .status = status,
                             .admin_snapshot = adminSnapshot,
@@ -55257,15 +55235,11 @@ fn implementationTests() type {
                     return .{ .metadata_group_id = 1, .metrics = .{} };
                 }
 
-                fn adminSnapshot(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+                fn adminSnapshot(ptr: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
                     return .{
                         .status = .{ .metadata_group_id = 1, .metrics = .{} },
-                        .tables = @constCast((&[_]antfly.metadata.table_manager.TableRecord{.{
-                            .table_id = 7,
-                            .name = "docs",
-                            .placement_role = "data",
-                            .indexes_json = indexes_json,
-                        }})[0..]),
+                        .tables = self.tables[0..],
                         .ranges = @constCast((&[_]antfly.metadata.table_manager.RangeRecord{.{
                             .group_id = 77,
                             .table_id = 7,
@@ -55313,9 +55287,11 @@ fn implementationTests() type {
             };
 
             const FakeCatalog = struct {
-                fn iface() antfly.public_api.table_catalog.CatalogSource {
+                status_source: *FakeStatus,
+
+                fn iface(self: *@This()) antfly.public_api.table_catalog.CatalogSource {
                     return .{
-                        .ptr = undefined,
+                        .ptr = self,
                         .vtable = &.{
                             .admin_snapshot = adminSnapshot,
                             .free_admin_snapshot = freeAdminSnapshot,
@@ -55326,8 +55302,9 @@ fn implementationTests() type {
                     };
                 }
 
-                fn adminSnapshot(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
-                    return try FakeStatus.adminSnapshot(undefined);
+                fn adminSnapshot(ptr: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    return try FakeStatus.adminSnapshot(self.status_source);
                 }
 
                 fn freeAdminSnapshot(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
@@ -55361,12 +55338,20 @@ fn implementationTests() type {
                 const stats = try before.stats(alloc);
                 defer antfly.db.types.freeDBStats(alloc, stats);
                 try std.testing.expectEqual(@as(usize, 1), stats.indexes.len);
-                try std.testing.expectEqual(@as(u64, 0), stats.indexes[0].replay_applied_sequence);
+                try std.testing.expectEqual(seed.applied, stats.indexes[0].replay_applied_sequence);
                 try std.testing.expectEqual(appended_sequence, stats.indexes[0].replay_target_sequence);
                 try std.testing.expect(stats.indexes[0].replay_catch_up_required);
             }
 
             var leadership = LeadershipHarness{ .local_leader = false };
+
+            var fake_status = FakeStatus{ .tables = .{.{
+                .table_id = 7,
+                .name = "docs",
+                .placement_role = "data",
+                .indexes_json = indexes_json,
+            }} };
+            var fake_catalog = FakeCatalog{ .status_source = &fake_status };
 
             var server: DataServer = .{
                 .alloc = alloc,
@@ -55380,14 +55365,14 @@ fn implementationTests() type {
                 .provisioned_storage = antfly.public_api.ProvisionedGroupStorage.init(alloc),
                 .read_source = antfly.public_api.ProvisionedTableReadSource.init(
                     replica_root_dir,
-                    FakeCatalog.iface(),
+                    fake_catalog.iface(),
                     antfly.raft.read_gate.alreadyReadSafeBarrier(),
                 ),
                 .write_source = antfly.public_api.ProvisionedTableWriteSource.init(
                     replica_root_dir,
-                    FakeCatalog.iface(),
+                    fake_catalog.iface(),
                 ),
-                .status_source = FakeStatus.iface(),
+                .status_source = fake_status.iface(),
                 .api_server_cfg = .{},
                 .query_async_limit = .limited(8),
                 .listener_cfg = undefined,
@@ -55414,7 +55399,7 @@ fn implementationTests() type {
                 defer mid.close();
                 const stats = try mid.stats(alloc);
                 defer antfly.db.types.freeDBStats(alloc, stats);
-                try std.testing.expectEqual(@as(u64, 0), stats.indexes[0].replay_applied_sequence);
+                try std.testing.expectEqual(seed.applied, stats.indexes[0].replay_applied_sequence);
                 try std.testing.expectEqual(appended_sequence, stats.indexes[0].replay_target_sequence);
                 try std.testing.expect(stats.indexes[0].replay_catch_up_required);
             }
