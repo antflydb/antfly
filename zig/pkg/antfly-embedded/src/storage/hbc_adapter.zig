@@ -6621,6 +6621,7 @@ const CheckpointPagePlan = struct {
     calls: usize = 0,
     bytes: usize = 0,
     plan: PostingPagePlan,
+    direct_nodes: ?*const NodePatchBudget = null,
 
     fn advance(
         self: *@This(),
@@ -6638,6 +6639,10 @@ const CheckpointPagePlan = struct {
         defer PostingPagePlan.active.unlock();
         self.plan.ranges.clearRetainingCapacity();
         self.plan.charge = 0;
+        // Project only this window's direct writes. Serialization spends the
+        // actual budget, which can differ if a cached base changes residency.
+        // Skipping advice never skips authoritative patch resolution.
+        var projected = if (self.direct_nodes) |nodes| nodes.* else NodePatchBudget{};
         while (self.through < end and self.plan.charge < budget) {
             const key = keys[self.through];
             self.through += 1;
@@ -6650,6 +6655,10 @@ const CheckpointPagePlan = struct {
             if (posting_rows.isManifest(value)) continue;
             if (root.cachedCheckpointBase(id, kind)) |cached| {
                 cached.pin.?.release();
+                continue;
+            }
+            if (projected.allows(kind, value.len)) {
+                projected.charge(value.len);
                 continue;
             }
             self.plan.dependency(root, id, kind) catch {
@@ -15679,9 +15688,12 @@ pub const HBCIndex = struct {
         }
         defer if (window) |*w| w.deinit();
         const plan_pages = builtin.os.tag == .linux and !compact_deltas and !resident_only and
-            !direct_nodes and pacing != null and window == null and
+            pacing != null and window == null and
             @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN");
-        var pages: CheckpointPagePlan = .{ .plan = .{ .worker_alloc = alloc } };
+        var pages: CheckpointPagePlan = .{
+            .plan = .{ .worker_alloc = alloc },
+            .direct_nodes = if (direct_nodes) &node_budget else null,
+        };
         defer if (plan_pages) {
             pages.plan.ranges.deinit(alloc);
             std.log.info("dense_checkpoint_page_plan sequence={} calls={} hint_bytes={}", .{ covered_source_sequence, pages.calls, pages.bytes });
@@ -31364,6 +31376,20 @@ test "checkpoint patch window planner ignores deletes and repacked rows and yiel
     try pages.advance(state, &keys, &latest, &repacked, &scan);
     try std.testing.expectEqual(1, pages.plan.ranges.items.len);
     try std.testing.expectEqual(0, pages.calls); // heap-backed fixture
+
+    var nodes = NodePatchBudget.init(16, false);
+    pages.direct_nodes = &nodes;
+    pages.through = 0;
+    try pages.advance(state, &keys, &latest, &repacked, &scan);
+    try std.testing.expectEqual(0, pages.plan.ranges.items.len);
+    try std.testing.expectEqual(1, nodes.remaining);
+    try std.testing.expectEqual(0, nodes.spent);
+    // Once serialization spends the allowance, the same record requires
+    // the original base again. Lookahead must observe that change.
+    nodes.charge(1);
+    pages.through = 0;
+    try pages.advance(state, &keys, &latest, &repacked, &scan);
+    try std.testing.expectEqual(1, pages.plan.ranges.items.len);
 }
 
 test "checkpoint patch window refill probing is local to each search and pass" {
