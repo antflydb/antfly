@@ -268,6 +268,7 @@ def append_windows(result, folder, reference, *, comparison_build=False):
             True,
             small_delta=True,
             localized=result.get("localized", False),
+            refill=result.get("refill", False),
         )
         if ("reader drain ms" in metrics) != ("reader drain ms" in result["trials"][0]):
             raise ValueError("mixed publication readers")
@@ -291,7 +292,7 @@ def compare_windows(folder, reference, candidate=None, *, localized=False):
     return result
 
 
-def compare_refill(folder, reference, *, localized=False):
+def compare_refill(folder, reference, *, localized=False, windows=None):
     control = screen(
         reference, True, small_delta=True, layouts=True, localized=localized
     )
@@ -306,6 +307,10 @@ def compare_refill(folder, reference, *, localized=False):
             old, include_output=True
         ) != cycle_signature(new, include_output=True):
             raise ValueError("unmatched refill checkpoint boundaries")
+    if windows is not None:
+        baseline_window, combined = windows
+        append_windows(control, baseline_window, reference)
+        append_windows(candidate, combined, folder)
     return {"control": control, "candidate": candidate, "diagnostic_only": True}
 
 
@@ -313,10 +318,24 @@ if __name__ == "__main__":
     localized = "--localized" in sys.argv[1:]
     if localized:
         sys.argv.remove("--localized")
-        if sys.argv[1:2] not in (["layouts"], ["layouts-window"], ["layouts-refill"]):
-            sys.exit(
-                "expected layouts, layouts-refill or layouts-window with --localized"
+        if sys.argv[1:2] not in (
+            ["layouts"],
+            ["layouts-window"],
+            ["layouts-refill"],
+            ["layouts-combined"],
+        ):
+            sys.exit("expected a layout profile with --localized")
+    if len(sys.argv) == 6 and sys.argv[1] == "layouts-combined":
+        combined, baseline, refill, window = map(Path, sys.argv[2:])
+        print(
+            json.dumps(
+                compare_refill(
+                    refill, baseline, localized=localized, windows=(window, combined)
+                ),
+                indent=2,
             )
+        )
+        sys.exit(0)
     if len(sys.argv) == 4 and sys.argv[1] == "layouts-refill":
         print(
             json.dumps(
