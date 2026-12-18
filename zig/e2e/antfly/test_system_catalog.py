@@ -3632,10 +3632,25 @@ def _assert_graph_metric_identity(api, *, cluster=None):
 
     initial = wait_until(lambda: published(path), timeout_s=30)
     assert initial and not initial["maintenance_paused"], initial
+    # Give the short route a different table with the same leaf name and
+    # metric as the renamed table in the explicitly selected database.
+    leaf = "renamed_" + uuid.uuid4().hex[:12]
+    default_path = "/tables/" + leaf
+    api.post(default_path, {"num_shards": 1})
+    if cluster is not None:
+        read_committed_document(api, default_path + "/documents/probe", 404)
+    default_id = api.get(default_path)["table_id"]
+    assert default_id != original_id
+    api.post(
+        default_path + "/indexes/graph_idx",
+        {"type": "graph", "metrics": {"rank": {"kind": "pagerank"}}},
+    )
+    default_initial = wait_until(lambda: published(default_path), timeout_s=30)
+    assert default_initial and not default_initial["maintenance_paused"]
     paused = api.post(path + metric + ":pause", {})
     assert paused["status"]["maintenance_paused"] is True
-    api.post(path + "/rename", {"name": "renamed"})
-    renamed = tables + "/renamed"
+    api.post(path + "/rename", {"name": leaf})
+    renamed = tables + "/" + leaf
     if cluster is not None:
         cluster.restart_cold_majority(metadata=True)
         cluster.restart_cold_majority(metadata=False)
@@ -3647,6 +3662,10 @@ def _assert_graph_metric_identity(api, *, cluster=None):
     assert recovered and recovered["maintenance_paused"], recovered
     for resource in (renamed, renamed + "/indexes", renamed + "/indexes/graph_idx"):
         assert "_graph_metric_controls" not in json.dumps(api.get(resource))
+    other = wait_until(lambda: published(default_path), timeout_s=30)
+    assert other and not other["maintenance_paused"], other
+    other_paused = api.post(default_path + metric + ":pause", {})
+    assert other_paused["status"]["maintenance_paused"] is True, other_paused
     resumed = api.post(renamed + metric + ":resume", {})
     assert resumed["status"]["maintenance_paused"] is False
     if cluster is not None:
@@ -3658,6 +3677,12 @@ def _assert_graph_metric_identity(api, *, cluster=None):
         read_committed_document(api, renamed + "/documents/probe", 404)
         reopened = wait_until(lambda: published(renamed), timeout_s=30)
         assert reopened and not reopened["maintenance_paused"], reopened
+    assert api.get(default_path)["table_id"] == default_id
+    other = wait_until(lambda: published(default_path), timeout_s=30)
+    assert other and other["maintenance_paused"], other
+    other_resumed = api.post(default_path + metric + ":resume", {})
+    assert other_resumed["status"]["maintenance_paused"] is False, other_resumed
+    api.delete(default_path)
     api.delete(renamed)
     api.delete(f"/databases/{database}")
 
