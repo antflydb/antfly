@@ -53,6 +53,7 @@ const Worker = struct {
     // Accessed only by this worker's serial dispatch.
     dense_apply_budget: @import("replay_quantum.zig").DenseApplyBudget = .{},
     test_dense_apply_ns: if (builtin.is_test) ?u64 else void = if (builtin.is_test) null else {},
+    test_record_boundaries: if (builtin.is_test) ?bool else void = if (builtin.is_test) null else {},
     paused: bool = false,
     dispatch_active: bool = false,
     future: ?Scheduler.Handle = null,
@@ -1307,6 +1308,14 @@ fn workerMain(worker: *Worker) void {
             };
         }
 
+        // Count successful durable publications, distinct from collection
+        // attempts that can still be rolled back or retried.
+        if (window.separate_records and persisted and caught_up_sequence > window.applied and stats.applied_entries != 0) {
+            index_manager_mod.IndexManager.logDenseBenchmark("dense replay records persisted records={} items={} forced={} checkpoint_yield={}", .{
+                stats.applied_entries, stats.applied_items, window.forced, stats.checkpoint_yield,
+            });
+        }
+
         var truncate_sequence: u64 = 0;
         runtime.mutex.lockUncancelable(io);
         const applied_sequence_advanced = caught_up_sequence > worker.applied_sequence;
@@ -1659,6 +1668,11 @@ fn waitForReplayWindow(runtime: *DerivedRuntime, worker: *Worker, from_sequence:
 }
 
 const WorkerReplayWindow = struct {
+    // The number of windows and the per-window byte and time budgets form
+    // one dispatch decision. Capture may block or admit a foreground query.
+    // A second policy lookup could multiply the original byte envelope.
+    policy: catch_up_policy.Policy,
+    separate_records: bool,
     applied: u64,
     target: u64,
     max_windows: usize,
@@ -1677,6 +1691,9 @@ fn prepareWorkerReplayWindow(runtime: *DerivedRuntime, worker: *Worker) !WorkerR
         test_limit orelse @import("replay_quantum.zig").DenseApplyBudget.target
     else
         null;
+    const override = if (builtin.is_test) worker.test_record_boundaries else @as(?bool, null);
+    const separate_records = worker.kind.kind == .dense_vector and
+        (override orelse @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DENSE_RECORD_BOUNDARIES"));
     const window: WorkerReplayWindow = blk: {
         const io = runtime.ioContext();
         runtime.mutex.lockUncancelable(io);
@@ -1689,6 +1706,8 @@ fn prepareWorkerReplayWindow(runtime: *DerivedRuntime, worker: *Worker) !WorkerR
         const yield_on_completion = worker.kind.kind == .dense_vector and manager != null and manager.?.dense_checkpoint_yield;
         const forced_through = if (apply_budget_ns != null or yield_on_completion) runtime.force_catch_up_sequence else @max(runtime.force_catch_up_sequence, runtime.backlog_pressure_sequence);
         break :blk .{
+            .policy = policy,
+            .separate_records = separate_records,
             // Include completions during cursor opening and source capture.
             .apply_budget_ns = apply_budget_ns,
             .checkpoint_epoch = if (yield_on_completion and
@@ -1714,7 +1733,7 @@ fn interactiveReplay(runtime: *DerivedRuntime, worker: *Worker, window: WorkerRe
 }
 
 fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplayWindow) !derived_worker.CatchUpStats {
-    const policy = catch_up_policy.forIndex(worker.kind, runtime.backlog.resource_manager);
+    const policy = window.policy;
     const interactive = interactiveReplay(runtime, worker, window);
     const quantum = @import("replay_quantum.zig").quantum(policy.max_chunk_bytes, window.max_windows, interactive, window.forced);
     const deferred_capture = catch_up_policy.deferSourceCapture(worker.kind, runtime.backlog.resource_manager);
@@ -1781,6 +1800,7 @@ fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplay
             .dense_checkpoint_epoch = if (slices > 1) window.checkpoint_epoch else null,
             .dense_apply_ns = apply_limit_ns,
             .bounded_dense_slices = slices > 1,
+            .dense_record_boundaries = window.separate_records,
             .max_call_ns = policy.max_call_ns,
             .max_call_bytes = if (slices > 1 and policy.max_call_bytes == 0) quantum.bytes else policy.max_call_bytes,
             .max_items_per_window = item_limit / slices,
@@ -3479,6 +3499,53 @@ test "io threaded shutdown during dense capture leaves collected records replaya
             try runtime.failIfUnhealthy();
         }
     }
+}
+
+test "io threaded dense replay slices preserve record boundaries across a checkpoint handoff" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/record-slices", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var journal = try change_journal_mod.Journal.open(path, testThreadedRuntimeJournalOpenOptions());
+    defer journal.close();
+    for (1..10) |seq| try appendTestThreadedRuntimeRecord(&journal, alloc, .{
+        .sequence = seq,
+        .changed_doc_keys = &.{ "doc:a", "doc:b" },
+        .target_hints = &.{.dense_vector},
+    });
+    for ([_]bool{ false, true }) |share| for ([_]bool{ false, true }) |notify| {
+        var manager = resource_manager_mod.ResourceManager.init(.{});
+        defer manager.deinit(alloc);
+        manager.dense_replay_slices = share;
+        manager.dense_checkpoint_yield = share;
+        manager.dense_deferred_source_capture = true;
+        manager.dense_checkpoint_builders.store(1, .release);
+        defer manager.dense_checkpoint_builders.store(0, .release);
+        var capture: TestThreadedRuntimeCapture = .{ .notify_checkpoint = if (notify) &manager else null };
+        var runtime = try DerivedRuntime.init(alloc, replay_source_mod.Source.fromJournal(&journal), &capture, testThreadedRuntimeApply, testThreadedRuntimePersist, testThreadedRuntimeTruncate, testThreadedRuntimeBeginCatchUp, testThreadedRuntimeFinishCatchUp, null, null, &manager);
+        defer runtime.deinit();
+        var name = "dense".*;
+        var worker: Worker = .{ .runtime = &runtime, .name = &name, .kind = .{ .name = &name, .kind = .dense_vector }, .applied_sequence = 1, .persisted_sequence = 1, .target_sequence = 9, .test_record_boundaries = true };
+        defer _ = closeWorkerCatchUpState(&runtime, &worker, null, false) catch {};
+        capture.require_capture_worker = &worker;
+        _ = workerStep(&worker);
+        const first: u64 = if (share and !notify) 9 else 2;
+        try std.testing.expectEqual(first, worker.persisted_sequence);
+        try std.testing.expectEqual(first - 1, capture.apply_calls.load(.monotonic));
+        try std.testing.expectEqual(1, capture.finish_calls.load(.monotonic));
+        for (0..7) |_| {
+            if (worker.applied_sequence == 9) break;
+            _ = workerStep(&worker);
+        }
+        try std.testing.expectEqual(9, worker.applied_sequence);
+        try std.testing.expectEqual(9, worker.persisted_sequence);
+        try std.testing.expectEqual(8, capture.apply_calls.load(.monotonic));
+        const publications: u64 = if (!share) 8 else if (notify) 2 else 1;
+        try std.testing.expectEqual(publications, capture.begin_calls.load(.monotonic));
+        try std.testing.expectEqual(publications, capture.finish_calls.load(.monotonic));
+        try runtime.failIfUnhealthy();
+    };
 }
 
 test "io threaded dense replay slices share one capture and preserve bootstrap and forced drains" {
