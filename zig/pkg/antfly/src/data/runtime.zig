@@ -13083,8 +13083,9 @@ pub const DataServer = struct {
         var native_abandoned = false;
         if (comptime linked_storage) {
             if (self.kernel_owner_source) |owner_source|
-                native_abandoned = try owner_source.quiesceWithDeadline(self.dataRaftIo() orelse std.Io.Threaded.global_single_threaded.io(), deadline) == .abandoned;
+                native_abandoned = try owner_source.quiesceTracked(self.dataRaftIo() orelse std.Io.Threaded.global_single_threaded.io(), deadline, supervisor) == .abandoned;
         }
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_relation_finish);
         if (native_abandoned or self.sql_shutdown_incomplete) {
             // Destruction joined idle owners but did not discharge their
             // durable debt. Keep metadata Boot dirty/draining across restart.

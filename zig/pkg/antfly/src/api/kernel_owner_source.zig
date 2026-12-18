@@ -135,6 +135,37 @@ test "native index owner adapter rejects cancellation deadline and foreign group
     try std.testing.expectError(error.InvalidPrivateIndexInputs, source.admitNativeIndexOwner(std.testing.allocator, 7, "rows", undefined, "", .{}));
 }
 
+test "owner shutdown reports owner destruction separately from lease drain" {
+    const Source = ProvisionedKernelOwnerSource;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var source = Source.init(a, path, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    const Probe = struct {
+        supervisor: Source.ShutdownSupervisor = .init(30000),
+        observed: bool = false,
+        fn beforeClose(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.observed = self.supervisor.currentShutdownStage() == .provider_owner_close;
+        }
+    };
+    var probe = Probe{};
+    source.test_apply_control_hooks = .{ .ptr = &probe, .before_close = Probe.beforeClose };
+    var lease = try source.acquireDescriptor(1, "docs", path, .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+        .schema_json = "{\"version\":0}",
+    });
+    lease.deinit();
+    _ = try source.quiesceTracked(std.testing.io, null, &probe.supervisor);
+    try std.testing.expect(probe.observed);
+    try std.testing.expect(probe.supervisor.currentShutdownStage() == .provider_owner_close);
+    try std.testing.expectEqual(0, source.entries.items.len);
+}
+
 test "cold serving document lookups join recovery without enlisting maintenance" {
     const Controls = ProvisionedKernelOwnerSource.ReadControls;
     const foreground = Controls.forLookup(.{ .fields = &.{"title"}, .execution_deadline_ns = 123 });
@@ -2201,10 +2232,14 @@ pub const ProvisionedKernelOwnerSource = struct {
         self.mutex.unlock();
     }
 
-    fn stopApplyControl(self: *ProvisionedKernelOwnerSource) void {
+    const ShutdownSupervisor = @import("../common/runtime_lifecycle.zig").RuntimeSupervisor;
+
+    fn stopApplyControl(self: *ProvisionedKernelOwnerSource, supervisor: ?*ShutdownSupervisor) void {
         self.beginApplyControlShutdown();
         const io = self.apply_control_io;
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_point_opens);
         if (self.standalone_point_io orelse io) |executor| for (&self.point_opens) |*task| task.join(executor);
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_apply_join);
         if (self.apply_control_future) |*future| future.await(io.?);
         self.apply_control_future = null;
         self.schema_apply.deinit();
@@ -2478,7 +2513,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     /// closure is deliberately centralized here so one live DB serves both
     /// operation families for its full group lifecycle.
     pub fn deinit(self: *ProvisionedKernelOwnerSource) void {
-        self.stopApplyControl();
+        self.stopApplyControl(null);
         lock(&self.mutex);
         self.reconcileApplyReleasesLocked();
         for (self.entries.items) |entry| {
@@ -2509,7 +2544,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     pub const QuiesceOutcome = enum { drained, abandoned };
 
     pub fn quiesce(self: *ProvisionedKernelOwnerSource, io: std.Io) !void {
-        _ = try self.quiesceUntil(io, null);
+        _ = try self.quiesceTracked(io, null, null);
     }
 
     /// The deadline limits waiting for debt, never the lifetime of a borrowed
@@ -2517,11 +2552,12 @@ pub const ProvisionedKernelOwnerSource = struct {
     /// final-destruction path; native debt remains dirty in its context and
     /// durable journal. The caller must not publish a clean Boot afterward.
     pub fn quiesceWithDeadline(self: *ProvisionedKernelOwnerSource, io: std.Io, deadline: @import("../common/runtime_lifecycle.zig").ShutdownDeadline) !QuiesceOutcome {
-        return self.quiesceUntil(io, deadline);
+        return self.quiesceTracked(io, deadline, null);
     }
 
-    fn quiesceUntil(self: *ProvisionedKernelOwnerSource, io: std.Io, deadline: ?@import("../common/runtime_lifecycle.zig").ShutdownDeadline) !QuiesceOutcome {
-        self.stopApplyControl();
+    pub fn quiesceTracked(self: *ProvisionedKernelOwnerSource, io: std.Io, deadline: ?@import("../common/runtime_lifecycle.zig").ShutdownDeadline, supervisor: ?*ShutdownSupervisor) !QuiesceOutcome {
+        self.stopApplyControl(supervisor);
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_owner_registry);
         while (true) {
             const outcome: ?QuiesceOutcome = blk: {
                 lock(&self.mutex);
@@ -2529,9 +2565,14 @@ pub const ProvisionedKernelOwnerSource = struct {
                 self.reconcileApplyReleasesLocked();
                 self.quiescing = true;
                 for (self.entries.items) |entry| entry.retired = true;
-                self.drainRetiredLocked(null, null);
+                self.drainRetiredWithLock(null, null, .lifecycle, supervisor);
                 if (self.entries.items.len == 0 and self.native_initializers.count() == 0 and self.publications.items.len == 0)
                     break :blk if (self.shutdown_abandoned) .abandoned else .drained;
+                // Keep the first wait timestamp across one-millisecond retries.
+                if (supervisor) |owner| {
+                    if (owner.currentShutdownStage() != .provider_owner_wait)
+                        owner.enterShutdownStage(.provider_owner_wait);
+                }
                 if (deadline) |limit| if (limit.expired()) {
                     if (self.native_initializers.count() != 0 or self.publications.items.len != 0) return error.ShutdownTimeout;
                     for (self.entries.items) |entry| {
@@ -2540,6 +2581,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                     }
                     // Admission remains closed while destruction temporarily
                     // unlocks the registry to join the owner's own workers.
+                    if (supervisor) |owner| owner.enterShutdownStage(.provider_owner_abandon);
                     self.shutdown_abandoned = true;
                     while (self.entries.items.len != 0) _ = self.destroyEntryAtIndexLocked(0, true);
                     break :blk .abandoned;
@@ -3420,7 +3462,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (self.native_initializers.contains(publication.group_id)) return false;
         // The gate excludes new admissions for this root. Reacquire only
         // registry state after physical close, so unrelated opens can proceed.
-        self.drainRetiredWithLock(publication.group_id, publication.table_name, .state);
+        self.drainRetiredWithLock(publication.group_id, publication.table_name, .state, null);
         for (self.entries.items) |entry| {
             // Closing entries remain registered while owner workers drain.
             if (entry.group_id == publication.group_id and std.mem.eql(u8, entry.table_name, publication.table_name)) return false;
@@ -3477,10 +3519,10 @@ pub const ProvisionedKernelOwnerSource = struct {
     const ResumeLock = enum { lifecycle, state };
 
     fn drainRetiredLocked(self: *ProvisionedKernelOwnerSource, group_id: ?u64, table_name: ?[]const u8) void {
-        self.drainRetiredWithLock(group_id, table_name, .lifecycle);
+        self.drainRetiredWithLock(group_id, table_name, .lifecycle, null);
     }
 
-    fn drainRetiredWithLock(self: *ProvisionedKernelOwnerSource, group_id: ?u64, table_name: ?[]const u8, resume_lock: ResumeLock) void {
+    fn drainRetiredWithLock(self: *ProvisionedKernelOwnerSource, group_id: ?u64, table_name: ?[]const u8, resume_lock: ResumeLock, supervisor: ?*ShutdownSupervisor) void {
         self.reconcileApplyReleasesLocked();
         while (true) {
             const index = for (self.entries.items, 0..) |entry, i| {
@@ -3489,6 +3531,8 @@ pub const ProvisionedKernelOwnerSource = struct {
                 if (table_name) |name| if (!std.mem.eql(u8, entry.table_name, name)) continue;
                 break i;
             } else return;
+            if (supervisor != null and self.entries.items[index].close_retry_at_ns > platform_time.monotonicNs()) return;
+            if (supervisor) |owner| owner.enterShutdownStage(.provider_owner_close);
             if (!self.closeEntryAtIndexLocked(index, false, resume_lock)) return;
         }
     }
