@@ -37839,6 +37839,8 @@ static int antfly_metal_encode_paged_attention_slot_on_encoder(
             MTLSizeMake((q_len + 7u) / 8u, use_prefill_hd512_paired ? num_heads / 2 : num_heads, 1),
             MTLSizeMake(ANTFLY_METAL_GENERATED_FLASH_HD512_THREADS, 1, 1));
     } else if (prefill_sg8_pipeline != nil) {
+        // The prefill-attention description is generated too.
+        runtime->generated_attention_flash_prefill_calls += 1;
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
         [encoder setThreadgroupMemoryLength:antfly_metal_threadgroup_memory_16(antfly_metal_prefill_sg8_memory_bytes(head_dim)) atIndex:0];
         const size_t rows_per_group = antfly_metal_prefill_sg8_rows(head_dim);
@@ -77421,6 +77423,8 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
             MTLSizeMake((q_len + 7u) / 8u, use_prefill_hd512_paired ? num_heads / 2 : num_heads, 1),
             MTLSizeMake(ANTFLY_METAL_GENERATED_FLASH_HD512_THREADS, 1, 1));
     } else if (prefill_sg8_pipeline != nil) {
+        // The prefill-attention description is generated too.
+        runtime->generated_attention_flash_prefill_calls += 1;
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
         [encoder setThreadgroupMemoryLength:antfly_metal_threadgroup_memory_16(antfly_metal_prefill_sg8_memory_bytes(head_dim)) atIndex:0];
         const size_t rows_per_group = antfly_metal_prefill_sg8_rows(head_dim);

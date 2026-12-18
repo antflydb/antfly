@@ -29767,11 +29767,11 @@ fn routedRowFormat(tensor: *const CudaTensor) ?kernels_mod.KernelModule.RoutedRo
 /// per-expert scale.
 /// Block-scaled experts (NVFP4/MXFP8) with capped SwiGLU on routes from any
 /// selector: the routed block-scaled FFN's stages. BF16 rows in and out.
-fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExpertsRequest, experts: ops.BlockScaledExperts) !?CT {
+fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExpertsRequest, format: ops.BlockScaledFormat) !?CT {
     const block = @import("routed_block_scaled_projection.zig");
     // The CUDA stages weight the activation; route weights after the down
     // projection are the Metal adapter numerics only.
-    if (experts.weight_after_projection) return null;
+    if (request.weight_after_projection) return null;
     const routes = try checkedMul(request.total, request.top_k);
     const input = tensorFromCt(request.input);
     const ids = tensorFromCt(request.route_ids);
@@ -29779,25 +29779,25 @@ fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExp
     if (input.dtype != .bf16 or input.elem_count != try checkedMul(request.total, request.hidden_size) or
         ids.elem_count != routes or weights.elem_count != routes) return null;
     const packed_weights = struct {
-        fn run(w: ops.BlockScaledWeights) block.PackedWeights {
+        fn run(values: CT, scales: ?CT, amax: ?CT, denominator: ?CT) ?block.PackedWeights {
             return .{
-                .values = tensorFromCt(w.values).buffer,
-                .scales = tensorFromCt(w.scales).buffer,
-                .amax = if (w.amax) |t| tensorFromCt(t).buffer else .{},
-                .denominator = if (w.denominator) |t| tensorFromCt(t).buffer else .{},
+                .values = tensorFromCt(values).buffer,
+                .scales = tensorFromCt(scales orelse return null).buffer,
+                .amax = if (amax) |t| tensorFromCt(t).buffer else .{},
+                .denominator = if (denominator) |t| tensorFromCt(t).buffer else .{},
             };
         }
     }.run;
     var ffn: block.FfnRequest = .{
-        .format = switch (experts.format) {
+        .format = switch (format) {
             .nvfp4 => .nvfp4,
             .mxfp8 => .mxfp8,
         },
         .input = input.buffer,
         .logits = .{},
         .router_bias = .{},
-        .gate_up = packed_weights(experts.gate_up),
-        .down = packed_weights(experts.down),
+        .gate_up = packed_weights(request.w1, request.gate_up_scales, request.gate_up_amax, request.gate_up_denominator) orelse return null,
+        .down = packed_weights(request.w2, request.down_scales, request.down_amax, request.down_denominator) orelse return null,
         .output = .{},
         .scratch = .{},
         .rows = std.math.cast(u32, request.total) orelse return null,
@@ -29806,8 +29806,8 @@ fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExp
         .experts = std.math.cast(u32, request.num_experts) orelse return null,
         .topk = std.math.cast(u32, request.top_k) orelse return null,
         .route_scale = 1,
-        .gate_cap = experts.gate_cap,
-        .up_cap = experts.up_cap,
+        .gate_cap = request.gate_cap,
+        .up_cap = request.up_cap,
         .selected = .{ .ids = ids.buffer, .weights = weights.buffer },
     };
     const scratch_bytes = block.ffnScratchBytes(ffn) catch return null;
@@ -29826,7 +29826,7 @@ fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExp
 }
 
 fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
-    if (request.block_scaled) |experts| return routedExpertsBlockScaled(@ptrCast(@alignCast(ctx)), request, experts);
+    if (request.block_scaled_format) |format| return routedExpertsBlockScaled(@ptrCast(@alignCast(ctx)), request, format);
     if (moeTunedSchedulesEnabled()) if (try gemma4_family.a4bScheduleRoutedExperts(ctx, request)) |output| return output;
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const k = request.top_k;

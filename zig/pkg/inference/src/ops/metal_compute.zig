@@ -8795,7 +8795,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// Block-scaled experts (NVFP4/MXFP8) with capped SwiGLU: the stages of
     /// `RoutedBlockScaledFfn` on routes from any selector. BF16 rows in and
     /// out.
-    fn routedExpertsBlockScaled(self: *MetalCompute, request: *const ops.MoeRoutedExpertsRequest, experts: ops.BlockScaledExperts) !?CT {
+    fn routedExpertsBlockScaled(self: *MetalCompute, request: *const ops.MoeRoutedExpertsRequest, format: ops.BlockScaledFormat) !?CT {
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         const route_count = request.total * request.top_k;
         const ptr = struct {
@@ -8813,16 +8813,16 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             return null;
         }
         const gate_up: metal_runtime.RoutedBlockScaledFfn.Weights = .{
-            .values = ptr(experts.gate_up.values) orelse return null,
-            .scales = ptr(experts.gate_up.scales) orelse return null,
-            .amax = if (experts.gate_up.amax) |t| ptr(t) orelse return null else null,
-            .denominator = if (experts.gate_up.denominator) |t| ptr(t) orelse return null else null,
+            .values = ptr(request.w1) orelse return null,
+            .scales = ptr(request.gate_up_scales orelse return null) orelse return null,
+            .amax = if (request.gate_up_amax) |t| ptr(t) orelse return null else null,
+            .denominator = if (request.gate_up_denominator) |t| ptr(t) orelse return null else null,
         };
         const down: metal_runtime.RoutedBlockScaledFfn.Weights = .{
-            .values = ptr(experts.down.values) orelse return null,
-            .scales = ptr(experts.down.scales) orelse return null,
-            .amax = if (experts.down.amax) |t| ptr(t) orelse return null else null,
-            .denominator = if (experts.down.denominator) |t| ptr(t) orelse return null else null,
+            .values = ptr(request.w2) orelse return null,
+            .scales = ptr(request.down_scales orelse return null) orelse return null,
+            .amax = if (request.down_amax) |t| ptr(t) orelse return null else null,
+            .denominator = if (request.down_denominator) |t| ptr(t) orelse return null else null,
         };
         const ffn: metal_runtime.RoutedBlockScaledFfn = .{
             .rows = std.math.cast(u32, request.total) orelse return null,
@@ -8830,14 +8830,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .intermediate = std.math.cast(u32, request.inter_size) orelse return null,
             .experts = std.math.cast(u32, request.num_experts) orelse return null,
             .top_k = std.math.cast(u32, request.top_k) orelse return null,
-            .format = switch (experts.format) {
+            .format = switch (format) {
                 .nvfp4 => .nvfp4,
                 .mxfp8 => .mxfp8,
             },
             .route_scale = 1,
-            .gate_cap = experts.gate_cap,
-            .up_cap = experts.up_cap,
-            .weight_after_projection = experts.weight_after_projection,
+            .gate_cap = request.gate_cap,
+            .up_cap = request.up_cap,
+            .weight_after_projection = request.weight_after_projection,
         };
         const shape = ffn.scratchShape() catch {
             deviceRouteDecline("experts", "block-scaled-geometry");
@@ -8875,7 +8875,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (request.block_scaled) |experts| return self.routedExpertsBlockScaled(request, experts);
+        if (request.block_scaled_format) |format| return self.routedExpertsBlockScaled(request, format);
         // Schedules: the tuned A4B mapped decode (one token, resident
         // contract), the tuned A4B grouped prefill (its geometry), otherwise
         // the generic routed experts.
@@ -63557,13 +63557,6 @@ test "metal_compute: block-scaled routed experts match the routed FFN stages" {
         cts[i] = try compute.takeTensor(t);
         made += 1;
     }
-    const experts: ops.BlockScaledExperts = .{
-        .format = .nvfp4,
-        .gate_up = .{ .values = cts[1], .scales = cts[2], .amax = cts[5], .denominator = cts[6] },
-        .down = .{ .values = cts[3], .scales = cts[4], .amax = cts[5], .denominator = cts[6] },
-        .gate_cap = 3,
-        .up_cap = 2,
-    };
     const out = (try cb.moeRoutedExperts(&.{
         .layer_index = 0,
         .input = cts[0],
@@ -63579,7 +63572,15 @@ test "metal_compute: block-scaled routed experts match the routed FFN stages" {
         .num_experts = 2,
         .top_k = 2,
         .activation = .silu,
-        .block_scaled = experts,
+        .block_scaled_format = .nvfp4,
+        .gate_up_scales = cts[2],
+        .gate_up_amax = cts[5],
+        .gate_up_denominator = cts[6],
+        .down_scales = cts[4],
+        .down_amax = cts[5],
+        .down_denominator = cts[6],
+        .gate_cap = 3,
+        .up_cap = 2,
     })) orelse return error.TestUnexpectedResult;
     defer cb.free(out);
     var actual: [64]u16 = undefined;
