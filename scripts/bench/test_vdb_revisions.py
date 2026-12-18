@@ -24,6 +24,27 @@ from vdb_scale import MATCHED_LIMITS
 
 
 class Revisions(unittest.TestCase):
+    def test_release_limits_are_strict_and_independent(self):
+        trial = {
+            "warm_after": {k: {"ms": {"p95": 49.99}} for k in ("1", "8")},
+            "writes_ms": {"p95": 499.99},
+            "document_s": 1.999,
+        }
+        self.assertFalse(any(rev.absolute_latency_limits(trial).values()))
+        for record, key, limit, expected in (
+            (trial["warm_after"]["1"]["ms"], "p95", 50, "warm_latency"),
+            (trial["warm_after"]["8"]["ms"], "p95", 50, "warm_latency_8"),
+            (trial["writes_ms"], "p95", 500, "write_latency"),
+            (trial, "document_s", 2, "restart_latency"),
+        ):
+            old = record[key]
+            record[key] = limit
+            self.assertEqual(
+                [expected],
+                [k for k, v in rev.absolute_latency_limits(trial).items() if v],
+            )
+            record[key] = old
+
     def setUp(self):
         self.base = {
             "rows": 1250000,
@@ -128,6 +149,9 @@ class Revisions(unittest.TestCase):
                 "skips": 0,
                 "checkpoint_bytes_per_row": 3,
                 "recovery_audit": {"documents": 1250000},
+                "latency_failures": [],
+                "replacement_p95_ms": 49.99,
+                "reopened_p95_ms": 49.99,
             },
         }
         for changes, expected in (
@@ -147,6 +171,12 @@ class Revisions(unittest.TestCase):
                 "inconclusive",
             ),
             ({"pr": {**success["pr"], "recovery_audit": None}}, "inconclusive"),
+            (
+                {"pr": {**success["pr"], "latency_failures": ["restart_latency"]}},
+                "fail",
+            ),
+            ({"pr": {**success["pr"], "replacement_p95_ms": 50}}, "fail"),
+            ({"pr": {**success["pr"], "reopened_p95_ms": 50}}, "fail"),
             ({"both_valid": False, "pr": {**success["pr"], "skips": 1}}, "fail"),
         ):
             with (

@@ -182,6 +182,31 @@ def parse(text, arm, *, small_delta=False, full=False):
         total["reopen bytes"] = size
         total["reopen writes"] = writes
         total["reopen written"] = written
+    if "quick_io stage=insert_through_reopen" in text:
+        if "reopen reads" not in total:
+            raise ValueError("missing reopen scope")
+        pattern = r"quick_io stage={} elapsed_ns=([1-9]\d*) loads=(\d+) reads=(\d+) read_bytes=(\d+) writes=(\d+) written_bytes=(\d+)"
+        whole = one(text.splitlines(), pattern.format("insert_through_reopen"))
+        windows = [restart]
+        for part in parts[1:]:
+            for stage in (
+                "capture",
+                "fragmented_first",
+                "fragmented_repeat",
+                "checkpoint",
+                "published_first",
+                "published_repeat",
+            ):
+                windows.append(one(part.splitlines(), pattern.format(stage)))
+        for i, name in enumerate(
+            ("ns", "loads", "reads", "bytes", "writes", "written"), 1
+        ):
+            value = int(whole[i])
+            outside = value - sum(int(w[i]) for w in windows)
+            if outside < 0:
+                raise ValueError(f"lifecycle undercounts {name}")
+            total["lifecycle " + name] = value
+            total["between stages " + name] = outside
     total["peak MiB"] = int(one(lines, r"peak_bytes=(\d+)")[1]) / 2**20
     for i, m in enumerate(metrics, 1):
         for key in (
@@ -233,6 +258,8 @@ def summarize(folder):
     if len({"delta_policy=" in text for text in receipts}) != 1:
         raise ValueError("mixed driver and engine policy")
     series = [parse(text, arm) for text, arm in zip(receipts, order)]
+    if len({"lifecycle reads" in row for _, row in series}) != 1:
+        raise ValueError("mixed lifecycle counters")
     if len({"reopen reads" in row for _, row in series}) != 1:
         raise ValueError("mixed reopen counters")
     if len({"reader drain ms" in row for _, row in series}) != 1:
