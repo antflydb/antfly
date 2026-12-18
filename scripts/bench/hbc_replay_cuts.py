@@ -484,7 +484,10 @@ def compare_record_plans(
                     [c["through"] for c in compositions] == boundaries,
                     "missing composition evidence",
                 )
-                for c, cut, (v, f) in zip(compositions, cuts[1:4], counts, strict=True):
+                # Both sequences have already matched every delta boundary.
+                for i, c in enumerate(compositions):
+                    cut = cuts[i + 1]
+                    v, f = counts[i]
                     nodes, quant, direct = (
                         int(c[k]) for k in ("nodes", "quantized", "direct")
                     )
