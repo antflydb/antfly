@@ -15,8 +15,8 @@
 
 """Exercise the sustained driver against an actual server with synthetic vectors.
 
-This is a scheduling regression only. The fixture intentionally delays a
-witness response until the next write commits. No qualification inputs.
+The fixture holds an independent witness through the final drain sample
+and audits every synthetic document and vector after restart.
 """
 
 import argparse
@@ -29,7 +29,7 @@ from unittest.mock import patch
 import httpx
 import numpy as np
 import vdb_scale as scale
-from vdb_compare import driver_timing
+from vdb_compare import driver_timing, post_drain_evidence, recovery_evidence
 
 
 def smoke(binary, output, *, control=False):
@@ -46,6 +46,13 @@ def smoke(binary, output, *, control=False):
     waiting = threading.Event()
     committed = threading.Event()
     busy = threading.Event()
+    drain = threading.Event()
+    original_finish = scale.WitnessLane.finish
+
+    def finish(lane, path):
+        drain.set()
+        return original_finish(lane, path)
+
     writer = threading.current_thread()
     active_client = []
     original = httpx.Client.post
@@ -64,6 +71,8 @@ def smoke(binary, output, *, control=False):
             waiting.set()
             if not committed.wait(15) or not busy.wait(15):
                 raise AssertionError("background witness blocked insertion")
+            if not drain.wait(120):
+                raise AssertionError("drain waited on the witness")
         if (
             path == "replacement/batch"
             and waiting.is_set()
@@ -103,6 +112,8 @@ def smoke(binary, output, *, control=False):
             "--arm",
             "shipping",
             "--async-witness",
+            "--recovery-audit",
+            "vectors",
             "--preload",
             "512",
             "--rows",
@@ -115,6 +126,7 @@ def smoke(binary, output, *, control=False):
     with (
         patch.object(scale, "queries", return_value=queries),
         patch.object(scale, "training", training),
+        patch.object(scale.WitnessLane, "finish", finish),
         patch.object(scale, "sample_load", sample),
         patch.object(httpx.Client, "post", post),
     ):
@@ -152,6 +164,15 @@ def smoke(binary, output, *, control=False):
         or any(s["code"] != "0" for s in meta["shutdown"])
     ):
         raise AssertionError("incomplete lifecycle")
+    if not records[-1].get("witness_busy") or records[-1]["phase"] != "drain":
+        raise AssertionError("missing busy final sample")
+    last_end = max(end for r in loading for _, end in r.get("witness_s", {}).values())
+    post_drain_evidence(meta, last_end)
+    if (
+        meta["post_drain_witness"]["rank"] != 1
+        or recovery_evidence(meta)["vectors"] != 4096
+    ):
+        raise AssertionError("missing final rank or vector recovery")
     if not any(r.get("probe", {}).get("rank") == 1 for r in loading):
         raise AssertionError("missing searchable witness")
     print("PASS: later batch committed during witness, serving and recovery verified")

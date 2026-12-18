@@ -1813,6 +1813,60 @@ class CompareTests(unittest.TestCase):
             records[2]["system"] = {}
             self.assertIsNone(summarize())
 
+    def test_busy_final_lane_requires_ordered_post_drain_proof(self):
+        from vdb_compare import post_drain_evidence
+        from vdb_scale import final_replacement_check
+
+        def run():
+            return compare(self.inputs)["arms"]["incremental"]["review"]
+
+        for r, m in self.inputs.values():
+            r["async_witness"] = True
+            r["scheduled_seconds"] = 5
+        r, m = self.inputs["incremental"]
+        progress = m["source_progress"]
+        progress.update(
+            final_probe_busy=True,
+            final_probe_row=None,
+            final_probe_rank=None,
+            final_probe_lexical=False,
+        )
+        self.assertIn("missing_final_rank_one_or_text", run())
+        times = iter([17.0, 18.0])
+        proof = final_replacement_check(
+            0,
+            "vec",
+            r["rows"],
+            10,
+            lambda table, key: True,
+            lambda table, vec: list(range(100)),
+            times.__next__,
+        )
+        r["post_drain_witness"] = m["post_drain_witness"] = proof
+        post_drain_evidence(r, 7.0)
+        self.assertNotIn("missing_final_rank_one_or_text", run())
+        with self.assertRaisesRegex(ValueError, "invalid post-drain"):
+            post_drain_evidence(r, 7.1)
+        proof["rank"] = 2
+        self.assertIn("missing_final_rank_one_or_text", run())
+        proof["rank"] = 1
+        progress.update(
+            final_probe_busy=False,
+            final_probe_row=r["rows"],
+            final_probe_rank=2,
+            final_probe_lexical=True,
+        )
+        self.assertIn("missing_final_rank_one_or_text", run())
+        with self.assertRaisesRegex(ValueError, "dense witness"):
+            final_replacement_check(
+                100,
+                "vec",
+                r["rows"],
+                0,
+                lambda *args: True,
+                lambda *args: list(range(100)),
+            )
+
     def test_paired_warm_gate_preserves_query_clusters(self):
         def measure(x):
             return {"ordered_ms": x, "ms": summary(x), "qps": 250}

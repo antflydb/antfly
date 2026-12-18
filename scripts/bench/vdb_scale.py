@@ -166,6 +166,24 @@ def row(key, packed):
     }
 
 
+def final_replacement_check(key, packed, rows, origin, lexical, search, timer=clock):
+    """Capture the existing post-drain validation separately from in-flight probes."""
+    start = timer() - origin
+    if not lexical("replacement", key):
+        raise ValueError("replacement lexical witness")
+    hits = search("replacement", packed)
+    if key not in hits:
+        raise ValueError("replacement dense witness")
+    return {
+        "row": rows,
+        "term": True,
+        "rank": hits.index(key) + 1,
+        "limit": len(hits),
+        "begin_s": start,
+        "end_s": timer() - origin,
+    }
+
+
 def recovered_documents(client, expected, count, *, vectors=None, limit=2048):
     """Audit complete primary contents after all timed reads, one bounded page at a time."""
     if count <= 0 or expected.count(1) != count or limit < 1:
@@ -1783,10 +1801,9 @@ def run(a):
                 search_ms=summary([s["ms"] for s in samples if "ms" in s]),
             )
             save()
-        if not lexical("replacement", last) or last not in search(
-            "replacement", packed
-        ):
-            raise ValueError("replacement witness")
+        receipt["post_drain_witness"] = final_replacement_check(
+            last, packed, a.rows, t, lexical, search
+        )
         receipt["before_restart"] = sample()
         receipt["load_and_drain_io"] = device_difference(
             receipt["baseline"], receipt["before_restart"]
