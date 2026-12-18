@@ -56,7 +56,9 @@ for a physical v1 or v2 deployment and optional `GREPSTEIN_CACHE_ORIGINALS=true`
 for version-checked, generation-pinned originals only.
 
 Admin verifies the signed IAP assertion against `GREPSTEIN_IAP_AUDIENCE` and
-allows only ajroetker@antfly.io. The value `disabled` serves only 404 during
+requires a signed Antfly workspace email. IAP grants the backend accessor role
+to `group:engineering@antfly.io`. Check for broader inherited grants before
+activation. Each correction and operation uses the signed individual email. The value `disabled` serves only 404 during
 bootstrap. Provide a private journal in `GREPSTEIN_REVIEW_TABLE`, a transaction
 key in `GREPSTEIN_REVIEW_API_KEY` and a separate reprocessing key in
 `GREPSTEIN_OPERATOR_KEY`. Never configure `GREPSTEIN_REVIEWERS` here.
