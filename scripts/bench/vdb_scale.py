@@ -854,6 +854,12 @@ POLICY_FLAGS = {
     "slices": ("DENSE_REPLAY_SLICES",),
     "record_replay": ("DENSE_RECORD_BOUNDARIES",),
     "record_plan": ("DENSE_RECORD_BOUNDARIES", "CHECKPOINT_PAGE_PLAN"),
+    "record_prefix": ("DENSE_RECORD_BOUNDARIES", "CAPTURE_SPLIT_PREFIX"),
+    "record_prefix_plan": (
+        "DENSE_RECORD_BOUNDARIES",
+        "CAPTURE_SPLIT_PREFIX",
+        "CHECKPOINT_PAGE_PLAN",
+    ),
     "metadata_pages": ("DELTA_METADATA_PAGES",),
     "classic_inherit": ("INHERIT_DELTA_SCANS",),
     "scan_edges": ("SCAN_EDGES",),

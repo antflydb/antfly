@@ -8929,6 +8929,10 @@ pub const HBCIndex = struct {
     // owns for the checkpoint step.
     experimental_posting_maintenance_capture_active: bool = false,
     experimental_posting_captured_values: ExperimentalPostingCapturedValues = .empty,
+    // Borrowed from a single append batch. The source writer exclusively owns
+    // the overlay. Readers continue to use their pinned immutable generation.
+    split_before: ?*ExperimentalPostingCapturedValues = null,
+    split_prefix_reported: bool = false,
     // First private allocation in this capture. No earlier published
     // manifest can refer to a serial allocated at or after this boundary.
     first_captured_row: ?posting_rows.Allocation = null,
@@ -18159,6 +18163,19 @@ pub const HBCIndex = struct {
         }
         const blob = if (value) |bytes| try ExperimentalPostingValueBlob.createCopy(self.alloc, bytes) else null;
         errdefer if (blob) |owned| owned.release();
+        // Keep the pre-batch membership and state only for changed keys.
+        // Never reuse a code plane replaced or deleted inside this batch.
+        if (self.split_before) |before| switch (posting_value.kind) {
+            .base, .posting_state, .quantized_checkpoint => {
+                const k = experimentalPostingValueKey(posting_value.posting_id, posting_value.kind);
+                const entry = try before.getOrPut(self.alloc, k);
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = if (posting_value.kind == .quantized_checkpoint) null else self.experimental_posting_captured_values.get(k) orelse null;
+                    if (entry.value_ptr.*) |old| old.retain();
+                }
+            },
+            else => {},
+        };
         const result = try self.experimental_posting_captured_values.getOrPut(
             self.alloc,
             experimentalPostingValueKey(posting_value.posting_id, posting_value.kind),
@@ -22668,7 +22685,8 @@ pub const HBCIndex = struct {
         // partitioning. Accept only that exact overlay, never a rewritten code
         // plane. The pinned revision and the one-append proof are checked below.
         const overlay = &self.experimental_posting_captured_values;
-        if (overlay.contains(experimentalPostingValueKey(leaf.id, .quantized_checkpoint)) or
+        const code_key = experimentalPostingValueKey(leaf.id, .quantized_checkpoint);
+        if ((self.split_before == null and overlay.contains(code_key)) or
             self.experimental_posting_captured_rows.contains(leaf.id)) return splitFallback("payload_overlay");
         if (overlay.get(experimentalPostingValueKey(leaf.id, .base))) |stored| {
             const value = stored orelse return splitFallback("deleted");
@@ -22682,13 +22700,51 @@ pub const HBCIndex = struct {
             const staged = try vectorindex_posting.decodeState(value.bytes());
             if (!std.meta.eql(staged, leaf.posting_state)) return splitFallback("state_overlay");
         }
+        if (overlay.get(code_key)) |stored| {
+            const before = self.split_before orelse return splitFallback("payload_overlay");
+            if (before.contains(code_key)) return splitFallback("replaced");
+            const bytes = (stored orelse return splitFallback("deleted")).bytes();
+            if (posting_rows.isManifest(bytes)) return splitFallback("row_overlay");
+            const base_key = experimentalPostingValueKey(leaf.id, .base);
+            const state_key = experimentalPostingValueKey(leaf.id, .posting_state);
+            const base = (before.get(base_key) orelse overlay.get(base_key) orelse null) orelse return splitFallback("missing_base");
+            const state = (before.get(state_key) orelse overlay.get(state_key) orelse null) orelse return splitFallback("missing_state");
+            const prior = try vectorindex_hbc.decodePackedNodeValue(base.bytes());
+            const clean = try vectorindex_posting.decodeState(state.bytes());
+            const current = leaf.posting_state;
+            if (!prior.header.is_leaf or prior.header.parent != leaf.parent or clean.payload_dirty or
+                clean.payload_version != clean.mutation_version or !current.payload_dirty or
+                clean.mutation_version == std.math.maxInt(u64) or current.mutation_version != clean.mutation_version + 1 or
+                current.payload_version != clean.payload_version) return splitFallback("revision");
+            const view = try decodeSplitPrefix(arena, prior.ids_bytes, bytes) orelse return splitFallback("shape");
+            // Evidence of a resolved prefix only. The caller still checks the
+            // ordered IDs, exact suffix and duplicate-heavy fallback.
+            if (builtin.is_test) {
+                std.debug.print("dense split capture prefix rows={}\n", .{view.member_ids.len});
+            } else if (!self.split_prefix_reported) {
+                self.split_prefix_reported = true;
+                std.log.info("dense split capture prefix rows={}", .{view.member_ids.len});
+            }
+            return view;
+        }
         const allow_rows = if (self.resource_manager) |manager| manager.dense_row_split_reuse else false;
-        return try resolvedSplitView(arena, generation, leaf.id, leaf, allow_rows) orelse splitFallback("checkpoint");
+        // An internal split can reparent a leaf without rewriting its
+        // quantized plane. Compare against the parent at batch entry, just
+        // as a capture ending immediately before this batch would do.
+        const prior_base = if (self.split_before) |before| blk: {
+            const k = experimentalPostingValueKey(leaf.id, .base);
+            break :blk before.get(k) orelse overlay.get(k) orelse null;
+        } else null;
+        return try resolvedSplitViewWithBase(arena, generation, leaf.id, leaf, allow_rows, prior_base) orelse splitFallback("checkpoint");
     }
 
     // Resolve both planes from the same pinned generation. The exact-matrix
     // audit may inspect a checkpoint without treating it as reusable.
     fn resolvedSplitView(alloc: Allocator, generation: *ExperimentalPostingReadGeneration, id: u64, appended: ?*const Node, allow_rows: bool) !?vectorindex_hbc_runtime.NativeLeafScanView {
+        return resolvedSplitViewWithBase(alloc, generation, id, appended, allow_rows, null);
+    }
+
+    fn resolvedSplitViewWithBase(alloc: Allocator, generation: *ExperimentalPostingReadGeneration, id: u64, appended: ?*const Node, allow_rows: bool, prior_base: ?*ExperimentalPostingValueBlob) !?vectorindex_hbc_runtime.NativeLeafScanView {
         var base = try generation.resolveValueAlloc(alloc, id, .base) orelse return null;
         defer base.deinit(alloc);
         const packed_node = try vectorindex_hbc.decodePackedNodeValue(base.bytes);
@@ -22699,7 +22755,16 @@ pub const HBCIndex = struct {
         if (state.payload_dirty or state.payload_version != state.mutation_version) return null;
         if (appended) |leaf| {
             const current = leaf.posting_state;
-            if (packed_node.header.parent != leaf.parent or !current.payload_dirty or
+            var parent = packed_node.header.parent;
+            if (prior_base) |blob| {
+                const prior = try vectorindex_hbc.decodePackedNodeValue(blob.bytes());
+                if (!prior.header.is_leaf or !std.mem.eql(u8, prior.ids_bytes, packed_node.ids_bytes) or
+                    !std.mem.eql(u8, prior.centroid_bytes, packed_node.centroid_bytes)) return splitFallback("changed_base");
+                parent = prior.header.parent;
+                if (builtin.is_test and parent != packed_node.header.parent)
+                    std.debug.print("split_capture reparented=true\n", .{});
+            }
+            if (parent != leaf.parent or !current.payload_dirty or
                 state.mutation_version == std.math.maxInt(u64) or
                 current.mutation_version != state.mutation_version + 1 or
                 current.payload_version != state.payload_version) return splitFallback("revision");
@@ -22724,10 +22789,14 @@ pub const HBCIndex = struct {
                 .quantized = .{ .rabit = try rows.snapshot.materialize(alloc) },
             };
         }
-        const codes = try proto.RaBitQuantizedVectorSet.decode(alloc, value.bytes);
-        if (packed_node.ids_bytes.len != codes.getCount() * 8 or codes.centroid_distances.len != codes.getCount()) return null;
+        return decodeSplitPrefix(alloc, packed_node.ids_bytes, value.bytes);
+    }
+
+    fn decodeSplitPrefix(alloc: Allocator, ids_bytes: []const u8, bytes: []const u8) !?vectorindex_hbc_runtime.NativeLeafScanView {
+        const codes = try proto.RaBitQuantizedVectorSet.decode(alloc, bytes);
+        if (ids_bytes.len != codes.getCount() * 8 or codes.centroid_distances.len != codes.getCount()) return null;
         const ids = try alloc.alloc(u64, codes.getCount());
-        for (ids, 0..) |*member, i| member.* = std.mem.readInt(u64, packed_node.ids_bytes[i * 8 ..][0..8], .little);
+        for (ids, 0..) |*member, i| member.* = std.mem.readInt(u64, ids_bytes[i * 8 ..][0..8], .little);
         return .{ .member_ids = ids, .quantized = .{ .rabit = codes } };
     }
 
@@ -23214,6 +23283,21 @@ pub const HBCIndex = struct {
         // deltas applied a second time. This also coalesces payload/node writes.
         if (self.hasExternalVectorLoader() and options.skip_vector_store and !options.assume_absent_ids)
             options.coalesce_leaf_writes = true;
+        var before: ExperimentalPostingCapturedValues = .empty;
+        const pin_split_prefix = deletes.len == 0 and writes.len != 0 and options.assume_absent_ids and options.skip_vector_store and
+            self.experimental_posting_capture_enabled and self.experimental_posting_capture_owner == .source and
+            self.experimental_posting_captured_values.count() != 0 and self.config.quantization_bits == 4 and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CAPTURE_SPLIT_PREFIX");
+        if (pin_split_prefix) {
+            std.debug.assert(self.split_before == null);
+            self.split_before = &before;
+        }
+        defer if (pin_split_prefix) {
+            self.split_before = null;
+            var it = before.valueIterator();
+            while (it.next()) |old| if (old.*) |blob| blob.release();
+            before.deinit(self.alloc);
+        };
         try self.captureExactVectorBatch(writes, deletes);
         self.admitBatchVectorsToBulkSplitWorkspace(writes, options.assume_absent_ids);
         if (writes.len == 0 or options.batch_vectors != null) {
