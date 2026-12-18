@@ -1569,7 +1569,10 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 };
                 recipient.artifact_work = .{ .ptr = &recipient, .enqueue_fn = Lost.enqueue, .acquire_work_fn = Lost.acquire };
                 defer recipient.artifact_work = null;
-                try std.testing.expectError(error.ArtifactPublicationPending, recipient.source().reprocessDocumentArtifactGroupLocal(a, second_cfg.group, "docs", "zulu", "resolved"));
+                // Only a single-document refusal before submission allows
+                // the gateway to rediscover ownership and retry. A range may
+                // span multiple attempts and retains its pending outcome.
+                try std.testing.expectError(error.ArtifactReplayNotSubmitted, recipient.source().reprocessDocumentArtifactGroupLocal(a, second_cfg.group, "docs", "zulu", "resolved"));
                 try std.testing.expectError(error.ArtifactPublicationPending, recipient.source().reprocessDocumentArtifactRangeGroupLocal(a, second_cfg.group, "docs", "resolved", .{}));
             }
             const publish: app.db.types.BatchRequest = .{
@@ -5001,7 +5004,20 @@ const QuePaxaWorkHandoff = struct {
         var accepted: @import("storage/artifact_publication_dispatch.zig").Receipt = .{};
         defer accepted.release();
         try successor_port.enqueue_owned_fn.?(successor_port.ptr, group, namespace, payload, producer_after, &accepted);
-        try successor_dispatch.run();
+        // Deliver a delayed copy to the same server while the current job is
+        // still queued. It must not borrow the current worker's receipt.
+        {
+            const current_job = successor_dispatch.takeJob() orelse return error.MissingPublicationJob;
+            defer current_job.deinit(current_job.ptr);
+            var delayed: @import("storage/artifact_publication_dispatch.zig").Receipt = .{};
+            defer delayed.release();
+            try successor_port.enqueue_owned_fn.?(successor_port.ptr, group, namespace, payload, producer_before, &delayed);
+            try std.testing.expect(delayed.ctx != accepted.ctx);
+            try std.testing.expectError(error.ShardWorkChanged, successor_dispatch.run());
+            try std.testing.expect(delayed.abandoned());
+            try std.testing.expectEqual(.active, accepted.observe().?.state);
+            try current_job.run(current_job.ptr);
+        }
         const scoped = accepted.observe() orelse return error.MissingPublicationReceipt;
         try std.testing.expectEqual(.ordered, scoped.state);
         try std.testing.expectEqual(before_artifact + 4, scoped.index);

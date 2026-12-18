@@ -542,6 +542,15 @@ reopens only a cold majority of metadata and data voters, leaving the original
 gateway offline. Updating the source alone rebuilds the dependent artifact
 on both engines. [Data runtime](../../pkg/antfly/src/data/runtime.zig)
 
+The [artifact queue](../../pkg/antfly/src/storage/artifact_publication_dispatch.zig)
+shares a live attempt receipt only for the same group, namespace, command
+and work token. Identical output from a replacement worker gets its own
+attempt. The server rechecks the original authority at proposal. The Raft
+test replaces a replica at the same term. The QuePaxa test delivers a
+delayed copy to the successor while its own matching command is queued.
+[Raft incarnation test](../../pkg/antfly/src/data/runtime.zig) ·
+[QuePaxa voter handoff test](../../pkg/antfly/src/data_runtime_test_root.zig)
+
 The [hosted enrichment handoff test](../../e2e/antfly/test_context_sources.py)
 holds the first generator response and pauses the shard worker. After another
 voter takes ownership and requests the same input, the test resumes the old

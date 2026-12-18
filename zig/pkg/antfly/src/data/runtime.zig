@@ -11134,7 +11134,8 @@ pub const DataServer = struct {
                 break :work true;
             },
         };
-        const proposal = (try self.artifact_publication_queue.reserveTracked(io, self.alloc, group_id, namespace, command, class, receipt)) orelse return;
+        const attempt_work = if (raft_work) |work| encodeArtifactRaftWork(group_id, work) else authored_work;
+        const proposal = (try self.artifact_publication_queue.reserveForWork(io, self.alloc, group_id, namespace, command, class, attempt_work, receipt)) orelse return;
         errdefer self.artifact_publication_queue.release(io, proposal);
         errdefer if (receipt) |out| {
             out.release();
@@ -69946,7 +69947,10 @@ fn implementationTests() type {
                 try std.testing.expect(lane.pending == null);
                 try std.testing.expectError(error.NotLeader, queued_output.run(queued_output.ptr));
 
-                try port.enqueue_owned_fn.?(port.ptr, group, recovery.namespace, "fresh producer", after, &fresh_receipt);
+                // The old job still owns its queue slot. Matching bytes must
+                // dispatch again for the replacement incarnation at this term.
+                try port.enqueue_owned_fn.?(port.ptr, group, recovery.namespace, "authored output", after, &fresh_receipt);
+                try std.testing.expect(queued_receipt.ctx != fresh_receipt.ctx);
                 const admitted = lane.pending.?;
                 lane.pending = null;
                 admitted.deinit(admitted.ptr);
