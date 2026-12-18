@@ -36357,9 +36357,7 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
                     .member => |key| key,
                     .end => {
                         if (!publishing) {
-                            var upstream = try @import("../artifact_chunk_publication.zig").readAcceptedRoot(alloc, &read, request.doc_key, request.artifact_name);
-                            defer upstream.deinit();
-                            try observation.?.observeProof(request.doc_key, upstream.proof);
+                            try @import("../artifact_stream_census.zig").observeUpstream(alloc, &read, runtime.config.root_incarnation, request, plan.plan(), &observation.?);
                         }
                         exhausted = true;
                         if (scan_after) |old| alloc.free(old);

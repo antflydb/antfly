@@ -1486,6 +1486,21 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
         try std.testing.expectEqual(null, try @import("artifact_completion_progress.zig").discoverUnitControl(alloc, &txn, db.root_incarnation, "doc", requirement, plan.plan(), .{}));
     }
     try std.testing.expectError(error.ArtifactPublicationPending, progress.prepareClosure(alloc, db.root_incarnation, generation_session));
+    const vector_consumer: @import("enrichment/enrichment_types.zig").GeneratedEnrichmentRequest = .{
+        .kind = .dense_embedding,
+        .input_kind = .materialized_chunks,
+        .index_name = "vectors",
+        .artifact_name = "chunks",
+        .doc_key = "doc",
+        .source_field = "body",
+    };
+    const vector_census = @import("artifact_stream_census.zig");
+    {
+        var plan = try db.core.index_manager.acquireWritePlanSnapshot();
+        defer plan.release();
+        var cut = try @import("artifact_stream_observation.zig").Observation.capture(&txn, "doc");
+        try std.testing.expectError(error.ArtifactPublicationPending, vector_census.observeUpstream(alloc, &txn, db.root_incarnation, vector_consumer, plan.plan(), &cut));
+    }
     var empty_generation = try extraction.Plan.init(alloc, scope, try generations.Spec.init(authority, scope, parent.inputDigest(), chunks.Builder.init().finish(), 2));
     defer empty_generation.deinit();
     _ = try empty_generation.begin(&txn);
@@ -1638,6 +1653,12 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
         try std.testing.expectError(error.DurableRootIncarnationUnavailable, restarted.requireCurrent(&reopened, db.root_incarnation + 1));
         var plan = try db.core.index_manager.acquireWritePlanSnapshot();
         defer plan.release();
+        // Even an empty replacement can close only after the retired
+        // scopes have been verified on this physical root.
+        var vector_cut = try @import("artifact_stream_observation.zig").Observation.capture(&reopened, "doc");
+        try std.testing.expectError(error.ArtifactPublicationPending, vector_census.observeUpstream(alloc, &reopened, db.root_incarnation + 1, vector_consumer, plan.plan(), &vector_cut));
+        try vector_census.observeUpstream(alloc, &reopened, db.root_incarnation, vector_consumer, plan.plan(), &vector_cut);
+        try vector_cut.requireCurrent(&reopened, "doc");
         const child_requirement = try plan.plan().completion_plan.?.unitChild("chunks");
         var verifier: @import("artifact_completion_progress.zig").StreamVerifier = .{ .plan = plan.plan() };
         const primary_key = try keys.documentKeyAlloc(alloc, "doc");

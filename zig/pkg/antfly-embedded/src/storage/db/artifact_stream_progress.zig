@@ -15,7 +15,7 @@
 
 //! Durable receiver-verified census progress. Preparation owns its bytes and
 //! runs outside the writer; commit repeats causal fences and predecessor CAS.
-//! Root-only scope closure is receiver-derived, not a sender claim. Neither
+//! The receiver checks root or unit scope closure locally. Neither
 //! enumeration nor one closed stream is document discharge or replay ACK.
 const std = @import("std");
 const census = @import("artifact_stream_census.zig");
@@ -128,20 +128,20 @@ pub const Closure = struct {
 };
 
 /// Prepare from the receiver's durable registry, never a sender's cursor or
-/// an uncommitted Page. The root-only producer contract establishes a closed
-/// scope set. Unit/extraction producers need their own upstream scope census;
-/// until it is certified they cannot reuse this root boundary as closure.
+/// an uncommitted Page. Recheck unit closure against this receiver's root.
 pub fn prepareClosure(alloc: std.mem.Allocator, txn: anytype, root: u128, request: Request, plan: *const Plan) !Closure {
     if (root == 0) return error.DurableRootIncarnationUnavailable;
     const authority = (try publication.authority(txn)) orelse return error.ArtifactCatalogDrift;
     try census.requireStreamPlan(alloc, txn, request, plan, authority);
     const completion = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
     const requirement = try completion.providerFor(request);
-    if (!try completion.rootChunkScopeClosed(request.artifact_name)) return error.ArtifactPublicationPending;
+    if (!completion.unit_children.contains(request.artifact_name) and !try completion.rootChunkScopeClosed(request.artifact_name)) return error.ArtifactPublicationPending;
     const record = (try load(txn, root, request, plan)) orelse return error.ArtifactPublicationPending;
     if (!record.closed) return error.ArtifactPublicationPending;
-    const observation = record.progress.observation;
+    var observation = record.progress.observation;
     try observation.requireCurrent(txn, request.doc_key);
+    if (completion.unit_children.contains(request.artifact_name))
+        try census.observeUpstream(alloc, txn, root, request, plan, &observation);
     const selected = try key(authority, root, request, plan);
     const raw = try txn.get(&selected);
     return .{
@@ -771,15 +771,15 @@ pub fn prepare(alloc: std.mem.Allocator, txn: anytype, root: u128, request: Requ
         start = record.progress;
     } else start = .{ .observation = try Observation.capture(txn, request.doc_key) };
     var page = if (claimed) |claim|
-        try census.verify(alloc, txn, request, plan, start, limits, claim)
+        try census.verifyAtRoot(alloc, txn, root, request, plan, start, limits, claim)
     else
-        try census.scan(alloc, txn, request, plan, start, limits);
+        try census.scanAtRoot(alloc, txn, root, request, plan, start, limits);
     defer page.deinit();
     // The receiver has just checked every member, the selected producer
-    // boundary and their complete causal inputs. Only a root-only catalog
-    // shape closes here; an upstream unit scope census must close separately.
+    // boundary and their complete causal inputs. Unit streams also required
+    // a complete receiver-local unit census at EOF.
     const completion = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
-    const closed = page.progress.enumerated and try completion.rootChunkScopeClosed(request.artifact_name);
+    const closed = page.progress.enumerated and (completion.unit_children.contains(request.artifact_name) or try completion.rootChunkScopeClosed(request.artifact_name));
     return try own(alloc, try encodeAlloc(alloc, root, page.progress, page.claim, closed), selected, if (old) |record| record.digest else null, root, request.doc_key);
 }
 
