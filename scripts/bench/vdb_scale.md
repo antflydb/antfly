@@ -7741,6 +7741,26 @@ rewrites. Investigate the latter separately with `defer_obsolete`.
 A matched diagnostic cannot authorize a default change. Retain the
 cross-branch, consolidation, latency and exhaustive recovery gates.
 
+### Screen isolated checkpoint changes before combining them
+
+Run `--policy checkpoint_plan`, `--policy broad` and `--policy defer_wide`
+against the same asynchronous shipping receipt. A saving in lookup time
+alone cannot qualify a configuration. Each comparison flags unchanged or
+slower searchable convergence and unchanged or greater published bytes
+per inserted row. Where available, compare all completed segment bytes
+as well, including discarded work. A legacy shipping receipt supplies
+only a lower bound on this cost. Keep the same checks on `broad_defer`
+in addition to its comparisons with both isolated policies.
+
+On the matched 1M + 250K runs at `37e6297d2a`, successful delta workers
+accumulated 4,375 s under PR defaults and 1,524 s with planned reads.
+Full workers accumulated 680 s and 3,728 s respectively. These are sums
+of worker intervals across the trial, including consolidation. They can
+overlap foreground work. Compare elapsed time through searchable catch-up
+separately. The two configurations produced 11 and 16 checkpoints with
+different trigger mixes. These observations do not isolate a causal
+effect of planning on full rewrites.
+
 ### Attribute full rewrite time by trigger
 
 For each group in `checkpoint_work.publication_costs.groups`, compare
@@ -7826,6 +7846,23 @@ logical WAL attempt. Require evidence of reuse before crediting it.
 The ordinary shipping policy remains unchanged.
 
 ### Separating checkpoint pauses
+
+In each publication group, compare `paced_build_count` with `count`.
+`slowest_build` pairs the wall time with the same worker’s recorded
+foreground yields when available. In the planned-read run at `37e6297d2a`,
+generation 54 spent 44.37 s of 2,124.22 s yielding after admission.
+That leaves about 2,080 s outside those yields. The worker used 23.61 s
+of thread CPU. The remaining wall time can include disk waits, scheduling
+and synchronization. No single cause follows from these counters.
+
+New full builds also snapshot the worker’s yield counter at each phase
+boundary. Compare `paced_staging_count` with `staged_count` before using
+`paced_staging_totals`. Each phase reports paired `*_pause_ns` and
+`*_unpaced_ns` for the same subset. Missing or inconsistent samples
+contribute only to the ordinary wall times. A phase pause cannot exceed
+its duration, and the sum cannot exceed the worker’s build pauses.
+Reader preparation is already included in build wall time. Its pauses
+can overlap the build pause counter.
 
 On the shipping PR control at `37e6297d2a`, one broad WAL delta took
 1,489 s. Its worker recorded 598 s of query-related pause and 738 s
