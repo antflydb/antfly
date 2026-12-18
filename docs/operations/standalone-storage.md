@@ -18,11 +18,10 @@ a VM or a stateful workload with exclusive volume access. Fence the old
 writer before replacement, including during rolling deployments and slot
 swaps. For high availability, use replication with independent storage per node.
 
-Pin a tested release such as `ghcr.io/antflydb/antfly:v0.3.11` or its
-immutable `ghcr.io/antflydb/antfly@sha256:…` digest. Record the digest
-actually pulled. The moving `latest` tag can change on restart and may lag
-maintenance releases. Check feature availability with the selected binary's
-`--help` before relying on a newer command.
+Use `ghcr.io/antflydb/antfly:latest` to follow the global release channel.
+Record the image digest at each deployment so you can identify the exact
+build during recovery. A new pull can resolve to a different image.
+Check `antfly --help` in the running container for available commands.
 
 ## Back up data and access
 
