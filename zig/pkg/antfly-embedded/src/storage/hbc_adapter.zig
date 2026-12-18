@@ -4003,7 +4003,8 @@ const ExperimentalPostingReadState = struct {
 
     fn materializePartitionedWal(self: *ExperimentalPostingReadState, records: []const vectorindex_posting_wal.Record) !void {
         const plan = builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_WAL_PAGE_PLAN");
-        try self.materializeWalWaves(records, if (plan) 65536 else null);
+        const limit = postingWalWaveLimit();
+        try self.materializeWalWaves(records, if (plan) limit else null);
     }
 
     fn materializeWalWaves(self: *ExperimentalPostingReadState, records: []const vectorindex_posting_wal.Record, wave_limit: ?usize) !void {
@@ -4046,16 +4047,17 @@ const ExperimentalPostingReadState = struct {
         defer for (&work.states) |*state| state.deinitMaterialized();
         var remaining = records;
         while (remaining.len != 0) {
-            var count = remaining.len;
+            // Reassess a busy planner at the next wave. One busy open
+            // must not suppress planning for an entire large WAL.
+            var count = @min(remaining.len, wave_limit orelse remaining.len);
             // One optional read-ahead wave across concurrent opens. Contention,
             // allocation failure and queued foreground work all fall back to
             // ordinary replay without blocking or discarding completed work.
             const plan = wave_limit != null and PostingPagePlan.tryBegin(self);
             defer if (plan) PostingPagePlan.active.unlock();
             if (plan) {
-                const prefix = remaining[0..@min(remaining.len, wave_limit.?)];
-                count = PostingPagePlan.prime(self, prefix, &work.states);
-            } else if (builtin.is_test and wave_limit != null) count = @min(count, wave_limit.?);
+                count = PostingPagePlan.prime(self, remaining[0..count], &work.states);
+            }
             std.debug.assert(count != 0 and count <= remaining.len);
             work.records = remaining[0..count];
             recovery.run(&work);
@@ -6369,9 +6371,15 @@ pub const PostingCheckpointStats = struct {
     flattened_generation: bool,
 };
 
-// Plan only immutable dependencies of the first WAL operation on each
-// logical value. The plan never supplies bytes to replay. It is discarded
-// before workers start and is optional even under allocation pressure.
+const postingWalWaveLimit = if (@hasDecl(@This(), "quickWalWaveLimit")) @This().quickWalWaveLimit else struct {
+    fn limit() usize {
+        return 65536;
+    }
+}.limit;
+
+// Plan immutable patch dependencies for WAL recovery and checkpoint
+// preparation. The planner never supplies bytes to either path. Allocation
+// pressure and concurrent planning leave normal demand resolution intact.
 const PostingPagePlan = struct {
     const Kind = vectorindex_posting_wal.RecordKind;
     const max_ranges = 32768;
