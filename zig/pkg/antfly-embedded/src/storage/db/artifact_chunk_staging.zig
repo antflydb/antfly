@@ -820,7 +820,17 @@ test "ordered artifact inventory staged extraction binds page order, producer an
     defer pending_head.deinit();
     try bindSelection(a, &txn, publish, catalogs, &pending_head);
     try pending_head.chunk_fence.?.requireCurrent(&txn);
-    const unconditional = try requests.unconditionalRequest(&newer);
+    const request_bytes = try codec.encodeAlloc(a, try requests.unconditionalRequest(&newer));
+    defer a.free(request_bytes);
+    try std.testing.expect(codec.controlAdmissionHint(request_bytes));
+    var unpacked = try codec.decodeBorrowed(a, request_bytes);
+    defer unpacked.deinit();
+    const request_json = try std.json.Stringify.valueAlloc(a, unpacked.command, .{});
+    defer a.free(request_json);
+    const routed = try std.json.parseFromSlice(publication.Command, a, request_json, .{});
+    defer routed.deinit();
+    const unconditional = routed.value;
+    try std.testing.expectEqualDeep(unpacked.command, unconditional);
     try txn.put(root, failed);
     try std.testing.expectError(error.EnrichmentSourceChanged, requests.Prepared.init(a, &txn, try requests.request(&newer), catalogs));
     var raced = try requests.Prepared.init(a, &txn, unconditional, catalogs);

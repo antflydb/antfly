@@ -10043,6 +10043,17 @@ pub fn storageOwnerArtifactOperationJson(
                 .{},
             ) catch return .invalid_argument;
             defer parsed.deinit();
+            if (parsed.value.observe_extraction) |digest| {
+                const sequence = handle.db.observeExtractionReplay(handle.alloc, parsed.value.doc_key, parsed.value.artifact_name, digest) catch |err| return storageOwnerStatusFromError(err);
+                return storageOwnerArtifactJsonResponse(handle.alloc, out_response, .{ .handled = sequence != null, .accepted_sequence = sequence });
+            }
+            if (handle.db.submitExtractionReplay(handle.alloc, parsed.value.doc_key, parsed.value.artifact_name, parsed.value.only_incomplete) catch |err| switch (err) {
+                error.ArtifactReplayAlreadyComplete => return storageOwnerArtifactJsonResponse(handle.alloc, out_response, .{ .handled = false }),
+                error.ArtifactReplayNotSubmitted => return storageOwnerArtifactJsonResponse(handle.alloc, out_response, .{ .handled = false, .retry_admission = true }),
+                else => return storageOwnerStatusFromError(err),
+            }) |digest| {
+                return storageOwnerArtifactJsonResponse(handle.alloc, out_response, .{ .handled = false, .observe_extraction = digest });
+            }
             const accepted = handle.db.reprocessDocumentArtifactAcceptance(
                 handle.alloc,
                 parsed.value.doc_key,
@@ -10058,12 +10069,20 @@ pub fn storageOwnerArtifactOperationJson(
                 .{},
             ) catch return .invalid_argument;
             defer parsed.deinit();
-            var result = handle.db.reprocessDocumentArtifactRange(
+            var deferred: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer {
+                for (deferred.items) |key| handle.alloc.free(key);
+                deferred.deinit(handle.alloc);
+            }
+            var result = handle.db.reprocessArtifactPage(
                 handle.alloc,
                 parsed.value.artifact_name,
                 parsed.value.request,
+                &deferred,
             ) catch |err| return storageOwnerStatusFromError(err);
             defer result.deinit(handle.alloc);
+            if (deferred.items.len != 0)
+                return storageOwnerArtifactJsonResponse(handle.alloc, out_response, .{ .extraction_keys = deferred.items, .page = result });
             return storageOwnerArtifactJsonResponse(handle.alloc, out_response, result);
         },
         .list_repair_issues => {

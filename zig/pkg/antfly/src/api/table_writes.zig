@@ -25902,7 +25902,19 @@ pub const ProvisionedTableWriteSource = struct {
         artifact_name: []const u8,
     ) !?db_mod.types.DocumentArtifactReprocessAcceptance {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        try self.admitArtifactReplay(group_id);
+        // Admission uses a nonblocking authority lookup. Allow brief
+        // contention before handing the request to the storage owner.
+        const deadline = platform_time.monotonicNs() +| std.time.ns_per_s;
+        var delay: u64 = std.time.ns_per_ms;
+        while (true) {
+            self.admitArtifactReplay(group_id) catch |err| {
+                if (err != error.ArtifactPublicationPending or platform_time.monotonicNs() >= deadline) return err;
+                platform_time.sleepNs(delay);
+                delay = @min(delay * 2, 50 * std.time.ns_per_ms);
+                continue;
+            };
+            break;
+        }
         if (comptime !control_only_storage_sources) {
             if (self.localWriteOwnerSource()) |owner| return try owner.reprocessDocumentArtifactGroupLocal(alloc, group_id, table_name, doc_key, artifact_name);
         }

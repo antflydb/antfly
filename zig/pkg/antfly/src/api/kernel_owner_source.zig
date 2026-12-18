@@ -13824,25 +13824,54 @@ pub const ProvisionedKernelOwnerSource = struct {
         artifact_name: []const u8,
     ) !?db_types.DocumentArtifactReprocessAcceptance {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
-        const request_json = try table_writes.encodeStorageKernelArtifactDocumentRequest(
-            alloc,
-            doc_key,
-            artifact_name,
-        );
+        return try self.replayArtifactDocument(alloc, group_id, table_name, doc_key, artifact_name, false);
+    }
+
+    fn replayArtifactDocument(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        doc_key: []const u8,
+        artifact_name: []const u8,
+        only_incomplete: bool,
+    ) !db_types.DocumentArtifactReprocessAcceptance {
+        const request_json = try std.json.Stringify.valueAlloc(alloc, table_writes.StorageKernelArtifactDocumentRequest{
+            .doc_key = doc_key,
+            .artifact_name = artifact_name,
+            .only_incomplete = only_incomplete,
+        }, .{});
         defer alloc.free(request_json);
-        var response = try self.executeArtifactOperation(
-            group_id,
-            table_name,
-            .reprocess_document,
-            request_json,
-            null,
-            null,
-            false,
-        );
-        defer response.deinit();
-        const parsed = try std.json.parseFromSlice(db_types.DocumentArtifactReprocessAcceptance, alloc, response.bytes(), .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        return parsed.value;
+        const Result = struct {
+            handled: bool,
+            accepted_sequence: ?u64 = null,
+            observe_extraction: ?[32]u8 = null,
+            retry_admission: bool = false,
+        };
+        // Each probe releases its lease before waiting. Only a definite
+        // pre-submission deferral permits a fresh admission attempt.
+        var probe: ?[]u8 = null;
+        defer if (probe) |bytes| alloc.free(bytes);
+        const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+        var delay: u64 = std.time.ns_per_ms;
+        while (platform_time.monotonicNs() < deadline) {
+            var response = try self.executeArtifactOperation(group_id, table_name, .reprocess_document, probe orelse request_json, null, null, false);
+            defer response.deinit();
+            const result = try std.json.parseFromSlice(Result, alloc, response.bytes(), .{ .ignore_unknown_fields = true });
+            defer result.deinit();
+            if (probe == null and result.value.observe_extraction != null) {
+                probe = try std.json.Stringify.valueAlloc(alloc, table_writes.StorageKernelArtifactDocumentRequest{
+                    .doc_key = doc_key,
+                    .artifact_name = artifact_name,
+                    .observe_extraction = result.value.observe_extraction,
+                }, .{});
+            } else if (result.value.handled or (probe == null and !result.value.retry_admission)) {
+                return .{ .handled = result.value.handled, .accepted_sequence = result.value.accepted_sequence };
+            }
+            platform_time.sleepNs(delay);
+            delay = @min(delay * 2, 50 * std.time.ns_per_ms);
+        }
+        return error.ArtifactPublicationPending;
     }
 
     fn reprocessDocumentArtifactRangeGroupLocal(
@@ -13870,10 +13899,47 @@ pub const ProvisionedKernelOwnerSource = struct {
             false,
         );
         defer response.deinit();
-        return try table_writes.parseStorageKernelDocumentArtifactTableReprocessResult(
-            alloc,
-            response.bytes(),
-        );
+        const Envelope = struct {
+            extraction_keys: []const []const u8 = &.{},
+            page: ?db_types.DocumentArtifactTableReprocessResult = null,
+        };
+        const envelope = try std.json.parseFromSlice(Envelope, alloc, response.bytes(), .{ .ignore_unknown_fields = true });
+        defer envelope.deinit();
+        const page = envelope.value.page orelse return try table_writes.parseStorageKernelDocumentArtifactTableReprocessResult(alloc, response.bytes());
+        if (page.scanned != page.skipped + page.failed + envelope.value.extraction_keys.len or page.failed != page.failures.len)
+            return error.InvalidBatchRequest;
+        var result: db_types.DocumentArtifactTableReprocessResult = .{
+            .limit = page.limit,
+            .scanned = page.scanned,
+            .skipped = page.skipped,
+            .next_key = if (page.next_key) |key| try alloc.dupe(u8, key) else null,
+        };
+        errdefer result.deinit(alloc);
+        var failures: std.ArrayListUnmanaged(db_types.DocumentArtifactReprocessFailure) = .empty;
+        errdefer {
+            for (failures.items) |*failure| failure.deinit(alloc);
+            failures.deinit(alloc);
+        }
+        for (page.failures) |failure| try appendReplayFailure(alloc, &failures, failure.key, failure.error_code);
+        for (envelope.value.extraction_keys) |key| {
+            const accepted = self.replayArtifactDocument(alloc, group_id, table_name, key, artifact_name, request.selection == .incomplete) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                try appendReplayFailure(alloc, &failures, key, @errorName(err));
+                continue;
+            };
+            if (accepted.handled) result.reprocessed += 1 else result.skipped += 1;
+        }
+        result.failures = try failures.toOwnedSlice(alloc);
+        result.failed = result.failures.len;
+        return result;
+    }
+
+    fn appendReplayFailure(alloc: std.mem.Allocator, failures: *std.ArrayListUnmanaged(db_types.DocumentArtifactReprocessFailure), key: []const u8, code: []const u8) !void {
+        const document = try alloc.dupe(u8, key);
+        errdefer alloc.free(document);
+        const reason = try alloc.dupe(u8, code);
+        errdefer alloc.free(reason);
+        try failures.append(alloc, .{ .key = document, .error_code = reason });
     }
 
     fn listArtifactRepairIssuesGroupLocal(
