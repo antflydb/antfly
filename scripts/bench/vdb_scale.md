@@ -8813,3 +8813,26 @@ activation, insufficient checkpoint overlap and unchanged activation outside
 the measured interval cannot establish effectiveness. The archive command
 can preserve failed probes. Only completed probes with a successful restart
 enter the diagnostic comparison. Release controls reject these archives.
+
+### Separate routing from replay publication frequency
+
+Use the same short replay protocol, oracle and async writer for all four arms.
+Reuse the shipping receipt only when the driver, binary, snapshot, workload
+and resource limits match.
+
+```sh
+python vdb_compare.py --device "$DEVICE" --replay-probe \
+  saved-shipping saved-record_replay saved-record_shared saved-record_shared_prefix
+```
+
+The direct comparison in `record_contrast` holds source record boundaries
+fixed. It compares individual publications with shared publications that
+retain the split prefix. Require matching persisted item and callback totals,
+fewer publications and identical ordered results before and after restart.
+The unprefixed shared arm tests sensitivity to placement drift. A run with
+no drift there provides weaker diagnostic evidence. Forced drains contribute
+to totals but cannot establish that background sharing ran. Differences
+from shipping remain visible even if this direct comparison passes.
+
+These short runs use sampled recovery and 32 queries. They cannot qualify
+a default or replace sustained checkpoint and full recovery measurements.
