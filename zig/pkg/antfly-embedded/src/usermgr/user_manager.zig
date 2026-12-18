@@ -1233,6 +1233,17 @@ pub const UserManager = struct {
         return self.signRowPolicyRolesImpl(alloc, authenticated_username, credential_principal, logical_table, permission_type, secret, issuer, scope, now_seconds, null, expected_roles);
     }
 
+    fn checkAdmittedIdentity(self: *UserManager, username: []const u8, scope: @import("row_policy_authority.zig").Scope) !void {
+        // Under mutation_mutex, compare the original credential with the
+        // current account before issuing any principal or delegated proof.
+        if (scope.admitted_instance) |instance| {
+            if (!std.meta.eql(instance, self.user_instances.get(username) orelse return error.Forbidden)) return error.Forbidden;
+        }
+        if (scope.admitted_metadata) |metadata| {
+            if (!std.mem.eql(u8, metadata, self.user_metadata.get(username) orelse "{}")) return error.Forbidden;
+        }
+    }
+
     fn signRowPolicyRolesImpl(
         self: *UserManager,
         alloc: Allocator,
@@ -1253,6 +1264,7 @@ pub const UserManager = struct {
         self.mutation_mutex.lockUncancelable(io);
         defer self.mutation_mutex.unlock(io);
         if (!self.users.contains(authenticated_username)) return error.Forbidden;
+        try self.checkAdmittedIdentity(authenticated_username, scope);
         if (delegation) |value| {
             if (value.intermediate.len > 63 or scope.access != .read or permission_type != .read or
                 !std.mem.eql(u8, &(self.user_instances.get(authenticated_username) orelse return error.Forbidden), &value.caller_instance) or
@@ -1784,6 +1796,7 @@ pub const UserManager = struct {
             self.mutation_mutex.lockUncancelable(io);
             defer self.mutation_mutex.unlock(io);
             if (!self.sqlCredentialPermitsUnlocked(io, username, delegation.principal_instance, credential, logical_table, delegation.required)) return error.Forbidden;
+            try self.checkAdmittedIdentity(username, scope);
             const tenant = try authority.tenantFromMetadata(a, self.user_metadata.get(username) orelse "");
             break :blk .{ .roles = try self.getRolesForUser(username), .revision = self.role_revision, .tenant = tenant };
         };
@@ -2673,7 +2686,15 @@ test "usermgr roles inherit permissions and row filters" {
     const scope: row_authority.Scope = .{ .table_id = 7, .table = "docs", .database = "main", .policy_generation = 2, .catalog_epoch = 9 };
     try std.testing.expectError(error.Forbidden, manager.signRowPolicyRolesAuthorized(alloc, "alice", "basic:bob", "docs", .read, role_key, "cluster-a", scope, 100));
     try std.testing.expectError(error.Forbidden, manager.signRowPolicyRolesAuthorized(alloc, "alice", "basic:alice", "other", .read, role_key, "cluster-a", scope, 100));
-    const before_revocation = try manager.signRowPolicyRolesAuthorized(alloc, "alice", "basic:alice", "docs", .read, role_key, "cluster-a", scope, 100);
+    var admitted = scope;
+    admitted.admitted_instance = user.instance_id;
+    admitted.admitted_metadata = "{\"tenant_id\":\"previous\"}";
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicyRolesAuthorized(alloc, "alice", "basic:alice", "docs", .read, role_key, "cluster-a", admitted, 100));
+    admitted.admitted_metadata = user.metadata_json;
+    admitted.admitted_instance.?[0] ^= 1;
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicyRolesAuthorized(alloc, "alice", "basic:alice", "docs", .read, role_key, "cluster-a", admitted, 100));
+    admitted.admitted_instance = user.instance_id;
+    const before_revocation = try manager.signRowPolicyRolesAuthorized(alloc, "alice", "basic:alice", "docs", .read, role_key, "cluster-a", admitted, 100);
     defer alloc.free(before_revocation);
     var pinned = try row_authority.verify(alloc, role_key, "cluster-a", scope, 100, before_revocation);
     const first_revision = pinned.value.auth_revision;

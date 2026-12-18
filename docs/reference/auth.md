@@ -227,9 +227,14 @@ record exists in another tenant.
    off the target table during setup. Classify shared reference tables
    separately. Restrict policy administration and metadata changes to
    trusted operators.
-2. Store a single nonempty string in the account's admin-controlled
-   `metadata.tenant_id`. API keys inherit their owner's tenant on proof
-   issuance. Do not put tenant identity in a writable session setting.
+2. Set one active tenant in the account's admin-controlled
+   `metadata.tenant_id`. IDs are nonempty UTF-8 strings of at most 256 bytes
+   without NULs. An optional `metadata.tenant_ids` array can list up to
+   1,024 distinct memberships and must contain the active ID. For example,
+   `{"tenant_id":"a","tenant_ids":["a","b"]}` selects only `a`. API keys
+   inherit the owner's selection. A trusted gateway can select another
+   membership by issuing a new signed token. Request headers, SQL settings
+   and query parameters cannot switch tenants.
 3. Use a declared, top-level string field on each document table. Validate
    ownership against a trusted source before backfilling existing rows.
    Quarantine conflicting, missing or malformed values. Choose tenant-local
@@ -278,6 +283,94 @@ It does not grant access or enable RLS.
 }
 ```
 
+An administrator can also send the policy directly to `POST /db/v1/sql`
+as a one-shot request. The parameterized command below accepts up to 16 KiB.
+Both names must be simple lowercase identifiers. The server validates the
+entire policy before compiling it as restrictive SQL. Use the ordinary
+policy DDL above for the grant and activation.
+
+```json
+{
+  "statement": "CREATE TENANT POLICY $1 ON $2",
+  "parameters": [
+    {
+      "name": "tenant_boundary",
+      "mode": "restrictive",
+      "operations": ["select", "insert", "update", "delete"],
+      "using": {"term": {"tenant_id": {"$auth": "metadata.tenant_id"}}},
+      "with_check": {"term": {"tenant_id": {"$auth": "metadata.tenant_id"}}}
+    },
+    "documents"
+  ]
+}
+```
+
+### Restricted HTTP deployment
+
+The optional `tenant_isolation` setting in the native server configuration
+limits tenant traffic to one-shot HTTP SQL reads. Authentication defaults
+remain unchanged when the setting is absent. Configure every public node
+before exposing it. Configure `antfly.trusted_principal.secret` with at
+least 32 bytes and set `antfly.trusted_principal.issuer`. Distributed
+deployments also need a separate `antfly.internal_service.secret` and
+`antfly.internal_service.issuer` in enforce mode. Disable pgwire. Keep
+administrative listeners private and restrict signing material to trusted
+processes. The server cannot enforce the profile
+on an older node or a listener that lacks this configuration.
+
+```json
+{
+  "enable_auth": true,
+  "tenant_isolation": {
+    "max_concurrent_requests": 8,
+    "tables": [
+      {"table_id": 17, "policy_generation": 2, "catalog_epoch": 9, "tenant_keys": true},
+      {"table_id": 18, "shared_reference": true}
+    ]
+  }
+}
+```
+
+Replace the example values with the table IDs and active publication
+generation and epoch from the serving catalog. Tenant tables require the
+canonical restrictive `PUBLIC` equality policy on the string `tenant_id`
+column for all four operations. A reference table permits every tenant
+with the appropriate read grant to read its contents. Only classify
+deliberately public data as a reference. Unknown tables, stale approvals
+and mismatched policy state deny access. Withdraw traffic before publishing
+a replacement policy, then update the pinned values on all nodes. An empty
+table list allows no table access.
+
+The limit counts concurrent SQL requests per active tenant on each API
+server. A saturated tenant receives HTTP 429. This setting provides no
+cluster-wide CPU, memory or storage guarantee. The profile denies tenant
+access to document endpoints, transaction handles, prepared resources,
+write statements and other public APIs. Health and readiness remain
+available. Use a separate local account with global admin permission and
+no tenant for operator routes. Operators remain subject to ordinary
+authorization and installed row policies.
+
+### Exact ranking over visible rows
+
+For small authorized result sets, SQL can score text and vectors after
+owner filtering. For example, a document can store its embedding as a
+string containing a JSON array.
+
+```sql
+SELECT tenant_id, label FROM documents
+ORDER BY cosine_similarity(embedding::jsonb, '[1,0]')
+       + term_coverage(label, 'release notes') DESC
+LIMIT 10;
+```
+
+Cosine similarity accepts equal-length, nonzero vectors of up to 16,384
+finite components in the supported float32 range. Text coverage measures
+the fraction of up to 32 distinct query terms present, with ASCII case
+folding. Scores use only the row and query. This scans the authorized
+input and can be expensive. Use SQL grouping for counts over visible rows.
+Indexed ANN recall, shared index statistics and timing isolation remain
+unqualified.
+
 ### Coverage and limits
 
 | Path | Scope and current qualification |
@@ -285,7 +378,7 @@ It does not grant access or enable RLS.
 | Native SQL over HTTP | Local Basic and API-key proofs use the owner evaluator. Each base relation needs its own grant. The join regression covers independent credential filters, outer join NULLs and restart. |
 | Document owners | Primary lookup, bounded scan and SQL document sessions check the complete stored document before projecting fields. The document evaluator supports top-level string columns. Missing or non-string required values deny the row. Batch and transaction gates check existing and proposed images. Distributed mutation recovery still needs qualification. |
 | Verified gateway | Ordinary read proofs require the configured issuer and secret, `aud=antfly:tenant`, `principal_kind=user`, positive integer `auth_revision`, `iat`, `exp`, a lifetime of at most 300 seconds and `metadata.tenant_id`. An optional `tenant` must agree. The proof expires with the token or earlier. The policy principal is `trusted:<issuer>:<subject>` with no local roles. Gateway writes and delegated view proofs remain denied. Strip untrusted principal and internal headers at ingress. |
-| Search and graph | Document policy publication rejects unsupported indexes, graph artifacts and external sources. Text, vector and hybrid retrieval require pre-ranking enforcement before use. Do not rely on filtering a shared top-k response. |
+| Search and graph | Document policy publication rejects unsupported indexes, graph artifacts and external sources. Use SQL exact scoring for authorized rows. Indexed retrieval and graph traversal remain unavailable for protected documents. |
 | Remote and forwarded requests | Participating owners need the signed proof and current generation. Rolling upgrades, remote fallbacks, restore and failover are unqualified. Upgrade every participant before creating these policies. Older readers can reject the new proof, policy program or protected document catalog. |
 | pgwire, MCP, agents and serverless | No end-to-end tenant qualification. Keep these paths inaccessible to untrusted tenants until the applicable credential, query and mutation cases are tested. |
 | Embedded and Lite | The host owns the files, configuration and signing material. Only trusted application code may access that boundary. |
@@ -297,17 +390,37 @@ For document locality, use `sdk.NewTenantPartition(tenantID)`, then
 `Key(localID)` on every mutation and `Scan(request)` to restrict a
 `ScanKeys` request to the same range. Tenant and local IDs use separate
 base64url components. Existing pagination bounds must stay within the
-range. This layout is optional. The owner still evaluates RLS. Changing
-layouts requires rekeying existing documents and dependent references.
+range. Set `tenant_keys: true` only after every existing key follows that
+layout. The server narrows SQL document scans to the authenticated prefix
+and rejects foreign point keys and continuations. Rows with older keys may
+become unreachable. The owner still evaluates RLS. Changing layouts
+requires rekeying existing documents and dependent references.
 On relational tables, consider a composite primary key starting with
 `tenant_id`. No automatic shard placement or capacity figure is implied.
 
 Set `KnowledgePreset.ScopeByAudience` for new single-audience deployments
 to qualify canonical keys, candidate prefixes, recipe identities and edge
-provenance with the deployment audience. Rebuild derived data before
+provenance with the deployment audience. Native resolver validation
+checks audience prefixes on candidates, redirects, aliases, curation
+targets and rewrites. Rebuild derived data before
 switching discovery. Quarantine older mixed evidence. Keep a separate
 instance per audience. The `instance_one_audience` requirement remains in
 force pending [mixed-audience enforcement](https://github.com/antflydb/antfly/issues/1710).
+
+### Reproducing the isolation checks
+
+From `zig/`, run `zig build antfly-api-sql-join-read-test` to exercise
+HTTP SQL, owner enforcement and cold restart. Add
+`ANTFLY_TENANT_HTTP_BENCHMARK=1` to seed 10,000 synthetic tenants alongside
+the two control tenants. The optional run issues 100 signed queries per
+sample, using uniform and skewed access patterns over four tenant ID
+ranges. Each query must return exactly one row for its selected tenant.
+The test fails on a different identity, missing row or extra result.
+
+The benchmark uses a single client, one metadata server and one data
+server on the same host. It reports latency including verification and
+read retries. It does not measure concurrent saturation, distributed
+recovery, ANN recall or a supported tenant count.
 
 ## Goals
 

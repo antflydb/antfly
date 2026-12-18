@@ -1621,8 +1621,40 @@ pub const AntflyApiHandler = struct {
         return next.call(ctx);
     }
 
+    /// Both linked and direct routes pass this gate before dispatch. Public
+    /// tenant access is limited to one-shot SQL. Other routes require a
+    /// distinct, unscoped local administrator and still run their own RBAC.
+    fn tenantIngressRejection(self: *AntflyApiHandler, ctx: *httpx.Context) !?httpx.Response {
+        const server = self.api_server;
+        if (server.tenantProfile() == null) return null;
+        const path = ctx.request.uri.path;
+        if (std.mem.eql(u8, path, routes.healthz) or std.mem.eql(u8, path, routes.readyz)) return null;
+        if (!server.cfg.auth_enabled or server.cfg.trusted_principal_secret == null or server.cfg.trusted_principal_secret.?.len < 32 or server.cfg.trusted_principal_issuer == null or server.cfg.trusted_principal_issuer.?.len == 0)
+            return try jsonErrorResponse(ctx, 503, "tenant isolation requires authentication and owner signing");
+        // SQL has a dedicated credential and statement admission path, also
+        // covering the private, authenticated SQL settlement protocol.
+        if (ctx.request.method == .POST and std.mem.eql(u8, http_server_mod.stripApiPrefix(path), "/sql")) return null;
+        var identity = server.authenticateRequest(.{
+            .authorization = ctx.header("authorization"),
+            .trusted_principal = ctx.header(http_server_mod.trusted_principal_header),
+        }) catch return try unauthorizedResponse(ctx);
+        defer identity.deinit(server.alloc);
+        if (!ApiHttpServer.tenantOperator(identity)) return try jsonErrorResponse(ctx, 403, "operator access required");
+        std.log.info("tenant operator admission instance={x} method={s}", .{ identity.user_instance_id orelse return error.Forbidden, @tagName(ctx.request.method) });
+        return null;
+    }
+
     fn internalServiceAuthRejection(self: *AntflyApiHandler, ctx: *httpx.Context) !?httpx.Response {
-        if (!requiresInternalServicePrincipal(ctx.request.uri.path)) return null;
+        // The metadata head, routing snapshots and v2 catalog handoff
+        // also carry a node credential. Match the exact outbound signing
+        // allowlist so a profile never treats these RPCs as user requests.
+        const path = ctx.request.uri.path;
+        const metadata_rpc = self.api_server.tenantProfile() != null and
+            (std.mem.startsWith(u8, path, "/metadata/v1/") or std.mem.startsWith(u8, path, "/internal/v2/catalog/")) and
+            internal_service_auth.requestTargetsInternalApi(path);
+        if (!metadata_rpc and !requiresInternalServicePrincipal(path)) return self.tenantIngressRejection(ctx);
+        if (self.api_server.tenantProfile() != null and self.api_server.cfg.internal_service_accept_legacy_unauthenticated)
+            return try jsonErrorResponse(ctx, 503, "tenant isolation requires authenticated internal RPC");
         const secret = self.api_server.cfg.internal_service_secret orelse
             return @as(?httpx.Response, try jsonErrorResponse(ctx, 503, "internal service authentication is not configured"));
         if (secret.len == 0)
@@ -9107,6 +9139,7 @@ pub const AntflyApiHandler = struct {
                     else => null,
                 } else null;
                 if (setting) |command| {
+                    if (self.adapter.server.tenantTraffic(self.adapter.identity.*)) return error.Forbidden;
                     self.is_write = switch (command) {
                         .catalog => |catalog_setting| catalog_setting != .show,
                         .search_path => |path| path != .show,
@@ -9168,6 +9201,8 @@ pub const AntflyApiHandler = struct {
             };
             defer lease.release(self.cache_io);
             const compiled = lease.compiled();
+            if (self.adapter.server.tenantTraffic(self.adapter.identity.*) and (compiled.statement != .select or compiled.requiresWriteAdmission()))
+                return error.Forbidden;
             // COPY owns a wire streaming contract. Neither JSON execution nor
             // JSON prepared resources may silently expose its SELECT body.
             if ((compiled.statement == .copy_to or compiled.statement == .copy_from) and @import("sql/copy/server.zig").target(compiled.statement) == null) return error.UnsupportedSqlExecution;
@@ -9833,6 +9868,20 @@ pub const AntflyApiHandler = struct {
             identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
             if (!identity.?.is_internal_service) return ctx.status(403).text("internal service authority required");
         } else if (try self.authorizeRequest(ctx, &identity)) |response| return response;
+        var tenant_lease: ?ApiHttpServer.TenantLease = null;
+        defer if (tenant_lease) |lease| lease.release();
+        if (!owner_mode and self.api_server.tenantTraffic(identity)) {
+            const caller = identity orelse return unauthorizedResponse(ctx);
+            const tenant = try usermgr.row_policy_authority.tenantFromMetadata(ctx.allocator, caller.metadata_json) orelse return jsonErrorResponse(ctx, 403, "tenant claim required");
+            defer ctx.allocator.free(tenant);
+            if ((caller.live_user_manager == null and caller.gateway_policy == null) or caller.tenant_session.len == 0 or
+                mode != .statement or ctx.header("X-Antfly-SQL-Settlement") != null or ctx.header("X-Antfly-SQL-Probe") != null)
+                return jsonErrorResponse(ctx, 403, "tenant operation unavailable");
+            tenant_lease = self.api_server.tenant_admission.acquire(self.api_server.owner_alloc, tenant, self.api_server.tenantProfile().?.max_concurrent_requests) catch |err| switch (err) {
+                error.TenantOverloaded => return jsonErrorResponse(ctx, 429, "tenant concurrency limit reached"),
+                else => return err,
+            };
+        }
         // Connection qualification is read-only and never parses or executes
         // a client statement. The gateway probes the exact socket it will use.
         if (ctx.header("X-Antfly-SQL-Probe")) |version| {
@@ -9951,7 +10000,21 @@ pub const AntflyApiHandler = struct {
             return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "22023", .message = "invalid SQL request" });
         };
         defer parsed.deinit();
-        const request = parsed.value;
+        var request = parsed.value;
+        if (tenant_lease != null and (request.connection_id != null or request.session_id != null))
+            return jsonErrorResponse(ctx, 403, "tenant profile requires one-shot statements");
+        const tenant_policy = @import("sql/catalog/tenant_policy.zig");
+        // Canonicalize before routing or plan lookup. Every receiving node
+        // repeats the same strict validation on the original request body.
+        if (std.mem.eql(u8, request.statement orelse "", tenant_policy.statement)) {
+            if (mode != .statement or request.session_id != null or request.connection_id != null or body.len > 16384)
+                return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "22023", .message = "tenant policy requires a one-shot request up to 16 KiB" });
+            request.statement = tenant_policy.compile(parsed.arena.allocator(), request.parameters orelse &.{}) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "22023", .message = "invalid restrictive tenant policy" });
+            };
+            request.parameters = null;
+        }
         const budget_headers = @import("antfly_public_limits").Execution;
         const has_execution_budget = ctx.header(budget_headers.timeout_header) != null or ctx.header(budget_headers.scan_rows_header) != null or
             ctx.header(budget_headers.memory_header) != null or ctx.header(budget_headers.spill_header) != null;
@@ -10078,7 +10141,7 @@ pub const AntflyApiHandler = struct {
             .statement = statement,
             .prepared_mode = mode,
             .prepared_id = prepared_id,
-            .principal = if (identity) |value| value.credential_principal else "anonymous",
+            .principal = if (identity) |value| if (value.tenant_session.len != 0) value.tenant_session else value.credential_principal else "anonymous",
             .database = request.database orelse "default",
             .namespace = request.namespace orelse "public",
             .parameters = request.parameters orelse &.{},

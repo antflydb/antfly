@@ -1879,6 +1879,7 @@ pub const Adapter = struct {
         defer Credential.release(next, alloc);
         // Renewal never changes the owner of prepared statements or transactions.
         if (!std.mem.eql(u8, current.principal, next.principal) or !std.mem.eql(u8, current.username, next.username) or
+            !std.meta.eql(current.tenant_session, next.tenant_session) or
             !std.meta.eql(current.user_instance_id, next.user_instance_id) or
             !std.meta.eql(current.trusted_identity.?.trusted_changefeed_owner, next.trusted_identity.?.trusted_changefeed_owner))
             return error.Unauthorized;
@@ -1893,6 +1894,7 @@ pub const Adapter = struct {
         const self: *Adapter = @ptrCast(@alignCast(raw));
         // A password callback is mandatory even if HTTP auth is disabled.
         // Neither a startup username nor database name creates authority.
+        if (self.server.tenantProfile() != null) return error.Unauthorized;
         const manager = self.server.cfg.user_manager;
         if (username.len == 0 or username.len > 256 or password.len > 4096) return error.Unauthorized;
         const credential = if (std.mem.eql(u8, username, trusted_principal_username)) blk: {
@@ -3350,6 +3352,7 @@ const Credential = struct {
     trusted_issuer: ?[]u8 = null,
     trusted_expires: i64 = 0,
     trusted_revision: u64 = 1,
+    tenant_session: ?usermgr.row_policy_authority.tenant_scope.Session = null,
     session_cleanup_complete: bool = true,
     imported_snapshot: ?ImportedSnapshot = null,
     transaction_guard: ?@import("../../transactions.zig").Mutation = null,
@@ -3397,7 +3400,9 @@ const Credential = struct {
     fn sessionPrincipal(self: *const Credential) []const u8 {
         // Durable Basic SQL sessions use the username across mixed-version
         // rollouts. Credential-scoped caches and grants still use `principal`.
-        return if (self.trusted_identity != null) self.principal else self.username;
+        if (self.tenant_session) |*session| return session;
+        if (self.trusted_identity != null) return self.principal;
+        return self.username;
     }
 
     fn authenticate(alloc: std.mem.Allocator, manager: *usermgr.UserManager, username: []const u8, password: []const u8) !*Credential {
@@ -3416,6 +3421,11 @@ const Credential = struct {
         var verifier_mac: [Mac.mac_length]u8 = undefined;
         Mac.create(&verifier_mac, credential_domain, user.password_hash);
         self.* = .{ .manager = manager, .username = name, .principal = principal, .verifier_mac = verifier_mac, .user_instance_id = user.instance_id };
+        const module = usermgr.row_policy_authority.tenant_scope;
+        const tenant = module.selected(alloc, user.metadata_json) catch return error.Unauthorized;
+        defer if (tenant) |id| alloc.free(id);
+        if (tenant != null or std.mem.startsWith(u8, username, module.prefix))
+            self.tenant_session = module.session(principal, user.instance_id, tenant orelse "", 0);
         // Detect rotation/deletion between snapshot, expensive verification,
         // and session publication without retaining either password or hash.
         try self.validate();
@@ -3450,6 +3460,8 @@ const Credential = struct {
         var fingerprint: [Mac.mac_length]u8 = undefined;
         Mac.create(&fingerprint, credential_domain, server.cfg.trusted_principal_secret orelse return error.Unauthorized);
         self.* = .{ .manager = manager, .username = username, .principal = principal, .verifier_mac = fingerprint, .trusted_server = server, .trusted_identity = owned_identity, .trusted_issuer = issuer, .trusted_expires = exp.integer, .user_instance_id = admitted.user_instance_id };
+        // Keep the session key at a stable address across token renewals.
+        if (admitted.tenant_session.len != 0) self.tenant_session = admitted.tenant_session[0..@sizeOf(usermgr.row_policy_authority.tenant_scope.Session)].*;
         return self;
     }
 
@@ -3538,6 +3550,8 @@ const Credential = struct {
         };
         var owned = result;
         errdefer owned.deinit(alloc);
+        try owned.bindTenantSession(alloc);
+        if (!std.mem.eql(u8, http.transactionPrincipal(owned) orelse return error.Unauthorized, self.sessionPrincipal())) return error.Unauthorized;
         try self.validate();
         return owned;
     }

@@ -1751,6 +1751,7 @@ pub const Adapter = struct {
     fn resolveGraph(ptr: *anyopaque, alloc: std.mem.Allocator, definition: ast.GraphTable) !catalog.Table {
         const self: *Adapter = @ptrCast(@alignCast(ptr));
         try self.context.ensureActive();
+        if (self.server.tenantTraffic(self.identity.*)) return error.Forbidden;
         const database = definition.name.database orelse self.database;
         const namespace = definition.name.namespace orelse self.namespace;
         // Graph catalog resources currently belong to default.public. A
@@ -2047,12 +2048,42 @@ pub const Adapter = struct {
         parent.partition_family = family;
     }
 
+    fn requireTenantBoundary(self: *Adapter, alloc: std.mem.Allocator, database: []const u8, table: catalog.Table) !void {
+        const classification = try self.server.tenantProfile().?.lookup(table.id);
+        if (classification.shared_reference) return;
+        const ordinal = for (table.columns, 0..) |column, i| {
+            if (column.type == .string and std.mem.eql(u8, column.name, "tenant_id")) break i;
+        } else return error.Forbidden;
+        const caller = (self.identity.* orelse return error.Forbidden).username;
+        var context = self.context;
+        context.setting_read_principal = caller;
+        const bytes = try self.server.source.systemCatalog(alloc, context, .{ .policy_snapshot = .{ .table_id = table.id, .principal = caller, .database = database } });
+        defer alloc.free(bytes);
+        const policies = @import("antfly_local_sources").system_catalog_policies;
+        var parsed = try std.json.parseFromSlice(policies.Snapshot, alloc, bytes, .{});
+        defer parsed.deinit();
+        const snapshot = parsed.value;
+        if (snapshot.table_id != table.id or snapshot.schema_version != table.schema_version or
+            !std.mem.eql(u8, snapshot.principal, caller) or !std.mem.eql(u8, database, snapshot.database)) return error.Forbidden;
+        try classification.requireServing(snapshot.policy_generation, snapshot.catalog_epoch);
+        for (snapshot.records) |record| {
+            if (record.table_id == table.id and record.isTenantBoundary(ordinal, table.storage_mode == .document)) return;
+        }
+        return error.Forbidden;
+    }
+
     fn bindResolvedTableImpl(self: *Adapter, alloc: std.mem.Allocator, target: system_catalog.Target, table: system_catalog.ResolvedTable, revision: u64, action: catalog.Action, capture_prepared: bool) !catalog.Table {
         try table.requireRequestAccess(self.context.native_service, self.context.sql_relation_owner);
         const logical = try target.resourceNameAlloc(alloc);
         const definition = table.query_definition orelse return error.InvalidSqlBackendResponse;
         if (table.table_id == 0 or definition.table_id != table.table_id) return error.InvalidSqlBackendResponse;
         var binding = try self.server.sql_schema_cache.resolve(self.server.sqlPlanCacheIo(), alloc, definition.schema_json, table.table_id, table.name);
+        if (self.server.tenantTraffic(self.identity.*)) {
+            const classification = try self.server.tenantProfile().?.lookup(table.table_id);
+            if (action != .read or self.copy_input or binding.is_partition_parent or binding.external_base_source != null or
+                (classification.tenant_keys and binding.storage_mode != .document)) return error.Forbidden;
+            try self.requireTenantBoundary(alloc, target.database, binding);
+        }
         if (binding.is_partition_parent and (action == .admin or self.copy_input)) return error.SqlPartitionRoutingRequired;
         binding.schema_json = definition.schema_json;
         binding.logical_relation_id = table.logical_relation_id;
@@ -2111,6 +2142,12 @@ pub const Adapter = struct {
 
     pub fn verify(self: *Adapter, alloc: std.mem.Allocator, table: catalog.Table) !void {
         try self.context.ensureActive();
+        if (self.server.tenantTraffic(self.identity.*)) {
+            if (table.partition_route != null or table.partition_family != null or table.materialized_view_id != null or
+                table.graph != null or table.external_base_source != null or table.private_generation != null)
+                return error.Forbidden;
+            _ = try self.server.tenantProfile().?.lookup(table.id);
+        }
         if (table.private_generation != null) return @import("private_relation.zig").verifyRead(self, alloc, table);
         if (table.partition_route != null)
             return self.authorizePartitionRead(alloc, (table.partition_parent orelse return error.PartitionCatalogChanged).*);
@@ -2427,6 +2464,21 @@ pub const Adapter = struct {
         if (request.primary_key) |key| {
             scan_request.from = key;
             scan_request.to = try pointUpperBound(alloc, key);
+        }
+        if (self.server.tenantTraffic(self.identity.*) and (try self.server.tenantProfile().?.lookup(table.id)).tenant_keys) {
+            // A range only prunes work. The owner must still verify every
+            // image against the original signed proof on every page.
+            if (table.storage_mode != .document or scan_request.opts.row_policy_principal_proof.len == 0)
+                return error.Forbidden;
+            const module = @import("../../../usermgr/mod.zig").row_policy_authority.tenant_scope;
+            const tenant = try module.selected(alloc, (self.identity.* orelse return error.Forbidden).metadata_json) orelse return error.Forbidden;
+            defer alloc.free(tenant);
+            const bounds = try module.Range.init(alloc, tenant, request.primary_key orelse request.after);
+            if (request.primary_key == null) {
+                scan_request.from = bounds.from;
+                scan_request.opts.inclusive_from = bounds.inclusive;
+                scan_request.to = bounds.to;
+            } else alloc.free(bounds.to);
         }
         return scan_request;
     }

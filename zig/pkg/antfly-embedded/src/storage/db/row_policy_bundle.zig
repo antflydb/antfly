@@ -707,6 +707,18 @@ test "installed view policy selects owner roles with signed tenant on document i
     boundary.roles = &.{"PUBLIC"};
     boundary.using = guard;
     boundary.with_check = guard;
+    try std.testing.expect(boundary.isTenantBoundary(1, true));
+    try std.testing.expect(!boundary.isTenantBoundary(0, true));
+    try std.testing.expect(!boundary.isTenantBoundary(1, false));
+    var invalid = boundary;
+    invalid.permissive = true;
+    try std.testing.expect(!invalid.isTenantBoundary(1, true));
+    invalid = boundary;
+    invalid.roles = &.{"app"};
+    try std.testing.expect(!invalid.isTenantBoundary(1, true));
+    invalid = boundary;
+    invalid.with_check = allow;
+    try std.testing.expect(!invalid.isTenantBoundary(1, true));
     const bytes = try std.json.Stringify.valueAlloc(a, policies.InstallSnapshot{
         .table_id = 7,
         .schema_version = 2,

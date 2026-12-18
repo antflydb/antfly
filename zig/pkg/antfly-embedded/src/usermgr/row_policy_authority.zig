@@ -115,6 +115,9 @@ pub const Purpose = enum {
 };
 
 pub const Scope = struct {
+    // Admission-only fences. Never serialized as authority by the signer.
+    admitted_instance: ?[16]u8 = null,
+    admitted_metadata: ?[]const u8 = null,
     partition: ?@import("../system_catalog/table_partitions.zig").Route = null,
     table_id: u64,
     table: []const u8,
@@ -129,17 +132,13 @@ pub const Scope = struct {
 /// secrets and is never copied into a storage proof. Invalid values yield
 /// no claim, so policies requiring the attribute deny admission.
 pub fn tenantFromMetadata(a: std.mem.Allocator, metadata: []const u8) !?[]const u8 {
-    if (metadata.len == 0 or std.mem.eql(u8, metadata, "{}")) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, a, metadata, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return null,
+    return tenant_scope.selected(a, metadata) catch |err| switch (err) {
+        error.InvalidTenantClaim => null,
+        else => return err,
     };
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const tenant = parsed.value.object.get("tenant_id") orelse return null;
-    if (tenant != .string or !validName(tenant.string)) return null;
-    return try a.dupe(u8, tenant.string);
 }
+
+pub const tenant_scope = @import("tenant_scope.zig");
 
 pub const PinnedRoles = struct {
     principal: []const u8,

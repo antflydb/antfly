@@ -1285,6 +1285,10 @@ pub fn runFromIterator(
         if (secret_store_initialized) &secret_store else null,
     );
     defer if (trusted_principal_issuer) |value| alloc.free(value);
+    if (loaded_config) |cfg| {
+        if (cfg.tenant_isolation != null and (!auth_enabled or trusted_principal_secret == null or trusted_principal_secret.?.len < 32 or
+            trusted_principal_issuer == null or trusted_principal_issuer.?.len == 0 or internal_service_rollout_mode == .migration)) return error.InvalidConfig;
+    }
     var sql_preparation_authority = try antfly.common.sql_preparation_authority_config.loadRuntime(alloc, setup_io.io(), if (secret_store_initialized) &secret_store else null, false);
     defer if (sql_preparation_authority) |*authority| authority.deinit(alloc);
 

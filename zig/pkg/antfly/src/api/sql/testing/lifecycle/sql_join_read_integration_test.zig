@@ -45,12 +45,18 @@ const Campaign = struct {
     credentials: client.ApiKeyHeaders = .{},
     tenant_key: [192]u8 = undefined,
     tenant_authorization: []const u8 = "",
+    approved: ?local.common_config.TenantProfile.Table = null,
+    tenant_keys: bool = false,
 
     pub fn configureAuth(manager: *@import("../../../../usermgr/mod.zig").UserManager) !void {
         const users = @import("../../../../usermgr/mod.zig");
         var read = try users.Permission.initOwned(manager.alloc, .table, "*", .read);
         defer read.deinit(manager.alloc);
-        var tenant = try manager.createUserWithMetadata("tenant-reader", "test-only-password", &.{read}, "{\"tenant_id\":\"alpha\"}");
+        var write = try users.Permission.initOwned(manager.alloc, .table, "tenant_docs", .write);
+        defer write.deinit(manager.alloc);
+        var writer = try manager.createUserWithMetadata("tenant-writer", "test-only-password", &.{ read, write }, "{\"tenant_id\":\"alpha\"}");
+        defer writer.deinit(manager.alloc);
+        var tenant = try manager.createUserWithMetadata("tenant-reader", "test-only-password", &.{read}, "{\"tenant_id\":\"alpha\",\"tenant_ids\":[\"alpha\",\"beta\"]}");
         defer tenant.deinit(manager.alloc);
         for ([_][]const u8{ "pk-rewriter", "pk-reader" }) |username| {
             inline for (.{ users.ResourceType.database, users.ResourceType.namespace }) |kind| {
@@ -201,29 +207,50 @@ const Campaign = struct {
         defer region.deinit();
         const a = region.allocator();
         const schema = try std.json.parseFromSliceLeaky(Json, a,
-            \\{"storage_mode":"document","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"tenant_id":{"type":"string"},"label":{"type":"string"}}}}}}
+            \\{"storage_mode":"document","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"tenant_id":{"type":"string"},"label":{"type":"string"},"embedding":{"type":"string"}}}}}}
         , .{});
-        const rows = try std.json.parseFromSliceLeaky([]const Row, a,
-            \\[{"key":"a","value":{"tenant_id":"alpha","label":"visible"}},{"key":"b","value":{"tenant_id":"beta","label":"hidden"}}]
+        const rows = try std.json.parseFromSliceLeaky([]Row, a,
+            \\[{"key":"a","value":{"tenant_id":"alpha","label":"visible","embedding":"[0,1]"}},{"key":"b","value":{"tenant_id":"beta","label":"hidden","embedding":"[1,0]"}}]
         , .{});
+        if (self.tenant_keys) {
+            rows[0].key = "t/YWxwaGE/YQ";
+            rows[1].key = "t/YmV0YQ/Yg";
+        }
         try seed(ctx, "tenant_docs", schema, rows);
+        if (self.tenant_keys and runBenchmark()) try seedBenchmark(ctx);
         const owner = try fixture.waitServingSchema(ctx, "tenant_docs", 0);
         try fixture.waitForDonorRoute(ctx.alloc, ctx.io, ctx.metadata, ctx.data, owner.table_id);
         const lifecycle = @import("sql_policy_lifecycle_integration_test.zig");
-        for ([_][]const u8{
-            "CREATE POLICY app_access ON tenant_docs AS PERMISSIVE FOR ALL TO PUBLIC USING (true) WITH CHECK (true)",
-            "CREATE POLICY tenant_boundary ON tenant_docs AS RESTRICTIVE FOR ALL TO PUBLIC USING (tenant_id = auth_attribute('tenant_id')) WITH CHECK (tenant_id = auth_attribute('tenant_id'))",
-            "ALTER TABLE tenant_docs ENABLE ROW LEVEL SECURITY",
-        }) |ddl| {
-            try lifecycle.command(ctx, ctx.admin_headers, ddl, null);
-        }
+        try lifecycle.command(ctx, ctx.admin_headers, "CREATE POLICY app_access ON tenant_docs AS PERMISSIVE FOR ALL TO PUBLIC USING (true) WITH CHECK (true)", null);
+        const policy = try std.json.parseFromSliceLeaky(Json, a,
+            \\{"name":"tenant_boundary","mode":"restrictive","operations":["select","insert","update","delete"],
+            \\"using":{"term":{"tenant_id":{"$auth":"metadata.tenant_id"}}},
+            \\"with_check":{"term":{"tenant_id":{"$auth":"metadata.tenant_id"}}}}
+        , .{});
+        var admin = ctx.*;
+        admin.headers = ctx.admin_headers;
+        admin.base = ctx.metadata_uri;
+        var created = try client.executeParameters(&admin, "CREATE TENANT POLICY $1 ON $2", &.{ policy, .{ .string = "tenant_docs" } }, .write_admission);
+        defer created.deinit(ctx.alloc);
+        errdefer std.debug.print("tenant policy registration {d} {s}\n", .{ created.status, created.body });
+        try std.testing.expect(created.status == 200 or created.status == 202);
+        try lifecycle.command(ctx, ctx.admin_headers, "ALTER TABLE tenant_docs ENABLE ROW LEVEL SECURITY", null);
         _ = try lifecycle.waitPublication(ctx, owner.table_id, .active, 0);
+        const source = @import("../../../http_server.zig").StatusSource.fromMetadataHttpService(ctx.metadata.server.svc);
+        const bytes = try source.systemCatalog(a, .{ .setting_admin = true, .row_policy_install_authority = true }, .{ .policy_publication_status = owner.table_id });
+        const stamp = try std.json.parseFromSliceLeaky(local.system_catalog_policies.PublicationStamp, a, bytes, .{});
+        const active = (try stamp.servingAuthority()) orelse return error.RowPolicyCatalogChanged;
+        self.approved = .{ .table_id = owner.table_id, .policy_generation = active.generation, .catalog_epoch = active.catalog_epoch, .tenant_keys = self.tenant_keys };
     }
 
     fn checkTenantPolicy(self: *@This(), ctx: *fixture.Context) !void {
         var tenant = ctx.*;
         tenant.reader_headers = &.{.{ .name = "authorization", .value = self.tenant_authorization }};
         try expectPair(&tenant, "SELECT tenant_id, label FROM tenant_docs ORDER BY label", "alpha", "visible");
+        try expectPair(&tenant, "SELECT tenant_id, label FROM tenant_docs GROUP BY tenant_id, label HAVING count(*) = 1", "alpha", "visible");
+        // The hidden row would win both retrievers if LIMIT or ranking
+        // ran on the shared relation before the owner applied the policy.
+        try expectPair(&tenant, "SELECT tenant_id, label FROM tenant_docs ORDER BY cosine_similarity(embedding::jsonb, '[1,0]') + term_coverage(label, 'hidden') DESC LIMIT 1", "alpha", "visible");
         var visible = try fixture.document(ctx.alloc, ctx.transport, tenant.reader_headers, ctx.base, "tenant_docs", "a");
         defer visible.deinit(ctx.alloc);
         errdefer std.debug.print("authorized document status={d} body={s}\n", .{ visible.status, visible.body });
@@ -231,6 +258,50 @@ const Campaign = struct {
         var hidden = try fixture.document(ctx.alloc, ctx.transport, tenant.reader_headers, ctx.base, "tenant_docs", "b");
         defer hidden.deinit(ctx.alloc);
         try std.testing.expectEqual(@as(u16, 404), hidden.status);
+        const header = @import("../../../http_server.zig").trusted_principal_header;
+        const members = [_][]const u8{ "alpha", "beta" };
+        for (members, [_][]const u8{ "visible", "hidden" }) |id, label| {
+            const token = try fixture.tenantToken(ctx.alloc, id, &members);
+            defer ctx.alloc.free(token);
+            tenant.reader_headers = &.{.{ .name = header, .value = token }};
+            try expectPair(&tenant, "SELECT tenant_id, label FROM tenant_docs", id, label);
+        }
+        const invalid = try fixture.tenantToken(ctx.alloc, "beta", &.{"alpha"});
+        defer ctx.alloc.free(invalid);
+        tenant.reader_headers = &.{.{ .name = header, .value = invalid }};
+        var refused = try fixture.document(ctx.alloc, ctx.transport, tenant.reader_headers, ctx.base, "tenant_docs", "b");
+        defer refused.deinit(ctx.alloc);
+        try std.testing.expectEqual(@as(u16, 401), refused.status);
+    }
+
+    fn checkTenantWrites(ctx: *fixture.Context) !void {
+        const users = @import("../../../../usermgr/mod.zig");
+        const manager = ctx.metadata.server.owned_public_http_server.?.cfg.user_manager.?;
+        var write = try users.Permission.initOwned(ctx.alloc, .table, "tenant_docs", .write);
+        defer write.deinit(ctx.alloc);
+        var key = try manager.createApiKey("tenant-writer", "tenant-writes", &.{write}, &.{}, null);
+        defer key.deinit(manager.alloc);
+        const auth = try std.fmt.allocPrint(ctx.alloc, "ApiKey {s}", .{key.encoded});
+        defer ctx.alloc.free(auth);
+        for ([_][]const u8{
+            \\{"inserts":{"a":{"tenant_id":"alpha","label":"visible","embedding":"[0,1]"}},"sync_level":"write"}
+            ,
+            \\{"inserts":{"b":{"tenant_id":"alpha","label":"stolen"}},"sync_level":"write"}
+            ,
+            \\{"inserts":{"a":{"tenant_id":"beta","label":"moved"}},"sync_level":"write"}
+            ,
+            \\{"inserts":{"c":{"tenant_id":"alpha","label":"partial"},"d":{"tenant_id":"beta","label":"forbidden"}},"sync_level":"write"}
+            ,
+            \\{"deletes":["b"],"sync_level":"write"}
+            ,
+        }, 0..) |body, i| {
+            var response = try fixture.batch(ctx.alloc, ctx.transport, &.{.{ .name = "authorization", .value = auth }}, ctx.base, "tenant_docs", body);
+            defer response.deinit(ctx.alloc);
+            errdefer std.debug.print("tenant write {d} returned {d} {s}\n", .{ i, response.status, response.body });
+            if (i == 0) {
+                try std.testing.expectEqual(@as(u16, 201), response.status);
+            } else try std.testing.expect(response.status == 403 or response.status == 404);
+        }
     }
 
     pub fn beforeRestart(self: *@This(), ctx: *fixture.Context) !void {
@@ -241,6 +312,7 @@ const Campaign = struct {
         for (golden.value.profile.additional_tables) |table| try seed(ctx, table.name, table.schema, table.rows);
         try qualify(ctx);
         try self.publishTenantPolicy(ctx);
+        try checkTenantWrites(ctx);
         try self.checkTenantPolicy(ctx);
     }
     pub fn afterRestart(self: *@This(), ctx: *fixture.Context) !void {
@@ -253,4 +325,154 @@ const Campaign = struct {
 
 test "mounted SQL original joins preserve catalog cuts policies null padding and peer pagination across restart" {
     try fixture.run(Campaign);
+}
+
+const ProfileCampaign = struct {
+    pub const native_auth = true;
+    pub const cold_catalog = true;
+    pub const configureAuth = Campaign.configureAuth;
+    config: *local.common_config.Config,
+    base: Campaign = .{ .tenant_keys = true },
+
+    pub fn nodeConfig(self: *@This()) *const local.common_config.Config {
+        return self.config;
+    }
+
+    pub fn beforeRestart(self: *@This(), ctx: *fixture.Context) !void {
+        try self.base.publishTenantPolicy(ctx);
+        var region = std.heap.ArenaAllocator.init(ctx.alloc);
+        defer region.deinit();
+        const a = region.allocator();
+        const schema = try std.json.parseFromSliceLeaky(Json, a,
+            \\{"storage_mode":"document","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"label":{"type":"string"}}}}}}
+        , .{});
+        const rows = try std.json.parseFromSliceLeaky([]const Row, a,
+            \\[{"key":"b","value":{"label":"classified"}}]
+        , .{});
+        try Campaign.seed(ctx, "unclassified", schema, rows);
+    }
+
+    pub fn afterCatalogDrain(self: *@This()) !void {
+        const approval = self.base.approved.?;
+        const input = try std.json.Stringify.valueAlloc(std.testing.allocator, .{
+            .enable_auth = true,
+            .tenant_isolation = .{ .tables = .{approval} },
+        }, .{});
+        defer std.testing.allocator.free(input);
+        const config = try local.common_config.Config.parseFromSlice(std.testing.allocator, input);
+        self.config.deinit();
+        self.config.* = config;
+    }
+
+    pub fn afterRestart(self: *@This(), ctx: *fixture.Context) !void {
+        _ = try fixture.waitServingSchema(ctx, "tenant_docs", 0);
+        _ = try fixture.waitServingSchema(ctx, "unclassified", 0);
+        var tenant = ctx.*;
+        tenant.reader_headers = &.{.{ .name = "authorization", .value = self.base.tenant_authorization }};
+        try Campaign.expectPair(&tenant, "SELECT tenant_id, label FROM tenant_docs", "alpha", "visible");
+        for ([_][]const u8{
+            "SELECT label FROM unclassified",
+            "SELECT u.label FROM tenant_docs t JOIN unclassified u ON t.label = u.label",
+            "SELECT label FROM tenant_docs FOR UPDATE",
+            "DELETE FROM tenant_docs",
+        }) |sql| {
+            var result = try query(&tenant, sql, false, &.{});
+            defer result.deinit(ctx.alloc);
+            errdefer std.debug.print("profile permitted {s}: {d} {s}\n", .{ sql, result.status, result.body });
+            try std.testing.expect(result.status >= 400 and result.status < 500);
+        }
+        var raw = try fixture.document(ctx.alloc, ctx.transport, tenant.reader_headers, ctx.base, "tenant_docs", "a");
+        defer raw.deinit(ctx.alloc);
+        try std.testing.expectEqual(@as(u16, 403), raw.status);
+        var missing = try query(ctx, "SELECT label FROM tenant_docs", false, &.{});
+        defer missing.deinit(ctx.alloc);
+        try std.testing.expectEqual(@as(u16, 403), missing.status);
+        // Reuse the exact statement and API credential after revocation.
+        // Cached plans cannot act as retained read authority.
+        const manager = ctx.metadata.server.owned_public_http_server.?.cfg.user_manager.?;
+        try manager.removePermissionFromUser("tenant-reader", "*", .table);
+        var revoked = try query(&tenant, "SELECT tenant_id, label FROM tenant_docs", false, &.{});
+        defer revoked.deinit(ctx.alloc);
+        try std.testing.expect(revoked.status >= 400 and revoked.status < 500);
+        if (runBenchmark()) try measureHttp(ctx);
+    }
+};
+
+test "mounted SQL original joins tenant profile pins publication after cold activation" {
+    const Config = local.common_config.Config;
+    for ([_][]const u8{
+        \\{"tenant_isolation":{"tables":[]}}
+        ,
+        \\{"enable_auth":true,"tenant_isolation":{"tables":[{"table_id":1}]}}
+        ,
+        \\{"enable_auth":true,"tenant_isolation":{"tables":[],"unknown":true}}
+        ,
+        \\{"enable_auth":true,"pgwire":{"enabled":true},"tenant_isolation":{"tables":[]}}
+        ,
+    }) |input| try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator, input));
+    var config = try Config.parseFromSlice(std.testing.allocator, "{\"enable_auth\":true}");
+    defer config.deinit();
+    try fixture.runWithState(ProfileCampaign, .{ .config = &config });
+}
+
+fn runBenchmark() bool {
+    const flag = @import("antfly_platform").env.getenv("ANTFLY_TENANT_HTTP_BENCHMARK") orelse return false;
+    return std.mem.eql(u8, flag, "1");
+}
+
+// Populate through the normal write path before publishing the policy.
+// Keep the data volume fixed while varying the active identity range.
+fn seedBenchmark(ctx: *fixture.Context) !void {
+    const Range = @import("../../../../usermgr/mod.zig").row_policy_authority.tenant_scope.Range;
+    var arena = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (0..40) |page| {
+        _ = arena.reset(.retain_capacity);
+        var inserts: std.json.ObjectMap = .empty;
+        for (0..250) |offset| {
+            const tenant = try std.fmt.allocPrint(a, "t{d}", .{page * 250 + offset});
+            const span = try Range.init(a, tenant, null);
+            const key = try std.mem.concat(a, u8, &.{ span.from, "YQ" });
+            var doc: std.json.ObjectMap = .empty;
+            try doc.put(a, "tenant_id", .{ .string = tenant });
+            try doc.put(a, "label", .{ .string = tenant });
+            try doc.put(a, "embedding", .{ .string = "[1,0]" });
+            try inserts.put(a, key, .{ .object = doc });
+        }
+        const batch = try std.json.Stringify.valueAlloc(a, .{ .inserts = Json{ .object = inserts }, .sync_level = "write" }, .{});
+        var result = try fixture.batch(ctx.alloc, ctx.transport, ctx.admin_headers, ctx.base, "tenant_docs", batch);
+        defer result.deinit(ctx.alloc);
+        try std.testing.expectEqual(@as(u16, 201), result.status);
+    }
+}
+
+// One client through the mounted HTTP coordinator and durable data owner.
+// Include credential verification, SQL, routing, authorization, ranking,
+// transport and response verification. Report retries as part of latency.
+fn measureHttp(ctx: *fixture.Context) !void {
+    const time = @import("antfly_platform").time;
+    const header = @import("../../../http_server.zig").trusted_principal_header;
+    var tenant = ctx.*;
+    var samples: [100]u64 = undefined;
+    for ([_]usize{ 10, 100, 1000, 10000 }) |count| {
+        for ([_]bool{ false, true }) |hot| {
+            const start = time.monotonicNs();
+            for (&samples, 0..) |*elapsed, i| {
+                const sample = if (hot) i / 10 else i;
+                const index = if (hot and i % 10 != 0) 0 else (sample * 7919 + 17) % count;
+                const id = try std.fmt.allocPrint(ctx.alloc, "t{d}", .{index});
+                defer ctx.alloc.free(id);
+                const token = try fixture.tenantToken(ctx.alloc, id, &.{id});
+                defer ctx.alloc.free(token);
+                tenant.reader_headers = &.{.{ .name = header, .value = token }};
+                const before = time.monotonicNs();
+                try Campaign.expectPair(&tenant, "SELECT tenant_id, label FROM tenant_docs ORDER BY cosine_similarity(embedding::jsonb, '[1,0]') DESC LIMIT 2", id, id);
+                elapsed.* = time.monotonicNs() - before;
+            }
+            const total = time.monotonicNs() - start;
+            std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+            std.debug.print("tenant_http range={d} hot90={} samples={d} ops_s={d} p50_ns={d} p95_ns={d} p99_ns={d}\n", .{ count, hot, samples.len, samples.len * std.time.ns_per_s / @max(total, 1), samples[49], samples[94], samples[98] });
+        }
+    }
 }

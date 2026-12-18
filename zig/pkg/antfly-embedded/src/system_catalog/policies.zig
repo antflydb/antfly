@@ -207,6 +207,33 @@ pub const Record = struct {
         return fields;
     }
 
+    /// The tenant profile accepts only the canonical policy shape. An
+    /// occurrence inside OR, a role-specific policy, or a grant cannot
+    /// establish a mandatory boundary for every principal and operation.
+    pub fn isTenantBoundary(self: Record, ordinal: usize, document: bool) bool {
+        if (self.permissive or !self.commands.select or !self.commands.insert or
+            !self.commands.update or !self.commands.delete) return false;
+        if (self.roles.len != 1 or !std.mem.eql(u8, self.roles[0], "PUBLIC")) return false;
+        if (document != (self.document_fields != null)) return false;
+        if (self.document_fields) |fields| {
+            if (ordinal >= fields.len or !std.mem.eql(u8, fields[ordinal], "tenant_id")) return false;
+        }
+        for ([_]?Predicate{ self.using, self.with_check }) |maybe| {
+            const predicate = maybe orelse return false;
+            const ops = predicate.instructions;
+            if (ops.len != 3 or predicate.root != 2) return false;
+            const root = ops[2].operation;
+            if (root != .binary or root.binary.op != .eq or root.binary.left >= 2 or root.binary.right >= 2) return false;
+            const left = ops[root.binary.left].operation;
+            const right = ops[root.binary.right].operation;
+            const column = if (left == .column) left else right;
+            const claim = if (left == .column) right else left;
+            if (column != .column or column.column != ordinal or claim != .call or
+                claim.call.function != .auth_attribute or claim.call.args.len != 0) return false;
+        }
+        return true;
+    }
+
     fn checkDocumentColumns(self: @This(), fields: []const []const u8) !void {
         if (fields.len > 4096) return error.InvalidRowPolicyRecord;
         for ([_]?Predicate{ self.using, self.with_check }) |maybe| if (maybe) |program| {

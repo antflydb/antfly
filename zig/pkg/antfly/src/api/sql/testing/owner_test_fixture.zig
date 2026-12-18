@@ -33,6 +33,24 @@ const internal_secret = "pk-rewrite-e2e-internal-service-secret-v1";
 const trusted_secret = "pk-rewrite-e2e-trusted-principal-secret-v1";
 const issuer = "pk-rewrite-e2e";
 
+pub fn tenantToken(a: std.mem.Allocator, selected: []const u8, members: []const []const u8) ![]u8 {
+    const now: i64 = @intCast(@divFloor(platform.time.realtimeNs(), std.time.ns_per_s));
+    const claims = try std.json.Stringify.valueAlloc(a, .{
+        .iss = issuer,
+        .sub = "customer",
+        .principal_kind = "user",
+        .aud = "antfly:tenant",
+        .metadata = .{ .tenant_id = selected, .tenant_ids = members },
+        .auth_revision = 1,
+        .iat = now,
+        .exp = now + 300,
+        .operations = [_][]const u8{"read"},
+        .tables = [_][]const u8{"tenant_docs"},
+    }, .{});
+    defer a.free(claims);
+    return test_helpers.encodeTrustedPrincipalToken(a, trusted_secret, claims);
+}
+
 /// The fixture is the cluster administrator for this disposable deployment.
 /// Registration only advertises a key; it must not silently approve a root.
 /// Use the real signed enrollment and Raft apply path before campaigns need it.
@@ -607,6 +625,9 @@ pub fn runWithState(comptime Campaign: type, initial: Campaign) !void {
             session_store = try session_backend.?.backend.runtimeStore(alloc, .{ .name = "system/api-transaction-sessions" });
             sessions = @import("../../transactions.zig").DurableSessionStore.initRuntime(alloc, &session_store.?);
         }
+        // A campaign may change deployment config only after all borrowers
+        // have drained and before either HTTP server reopens the catalog.
+        if (@hasDecl(Campaign, "afterCatalogDrain")) try campaign.afterCatalogDrain();
         metadata = try metadata_runtime.Server.init(process_alloc, metadata_cfg);
         metadata_live = true;
         holdScopeRetirement(Campaign, metadata.server.owned_public_http_server);
