@@ -84,6 +84,8 @@ test "privacy scoped readiness requires primary and artifact replay markers" {
 }
 
 pub const PendingDocumentGroup = struct {
+    // A newer targeted retry cannot suppress an earlier source write.
+    coalesced: bool = false,
     sequence: u64,
     doc_key: []const u8,
 };
@@ -766,6 +768,7 @@ fn appendPendingDocumentGroup(
     const load_limit = @as(u64, pending.capacity()) * std.hash_map.default_max_load_percentage / 100;
     if (pending.count() >= load_limit) {
         if (pending.getPtr(doc_key)) |existing| {
+            existing.coalesced = existing.coalesced or existing.sequence != sequence;
             existing.sequence = sequence;
             return;
         }
@@ -777,6 +780,7 @@ fn appendPendingDocumentGroup(
         gop.key_ptr.* = try alloc.dupe(u8, doc_key);
     }
     gop.value_ptr.* = .{
+        .coalesced = gop.found_existing and (gop.value_ptr.coalesced or gop.value_ptr.sequence != sequence),
         .sequence = sequence,
         .doc_key = gop.key_ptr.*,
     };
@@ -856,6 +860,8 @@ test "replay source collects changed documents from thin change journal" {
 
     try std.testing.expectEqual(@as(usize, 2), groups.len);
     try std.testing.expectEqual(@as(u64, 1), groups[0].sequence);
+    try std.testing.expect(!groups[0].coalesced);
+    try std.testing.expect(groups[1].coalesced);
     try std.testing.expectEqualStrings("doc:b", groups[0].doc_key);
     try std.testing.expectEqual(@as(u64, 2), groups[1].sequence);
     try std.testing.expectEqualStrings("doc:a", groups[1].doc_key);
