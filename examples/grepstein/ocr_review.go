@@ -17,6 +17,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -146,6 +147,8 @@ func (event reviewEvent) projection(first int) (map[string]any, bool) {
 	return map[string]any{"text": strings.Join(lines, "\n"), "location": map[string]any{"page_number": event.Page - first + 1, "original_page": event.Page, "coverage": "partial", "reviewer": event.Reviewer, "source_version": event.Version, "coordinate_space": "normalized_display_top_left", "regions": regions, "decision": event.Event}}, true
 }
 
+type reviewCredential struct{}
+
 func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 	endpoint, encoded, ok := strings.Cut(tableURL, "/tables/")
 	table, _ := url.PathUnescape(encoded)
@@ -153,6 +156,13 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 	if !ok || os.Getenv("GREPSTEIN_REVIEWERS") == "" || !reviewTableName.MatchString(journal) || journal == table || table == "" {
 		return nil
 	}
+	// Neither the reviewer key nor correction bodies may follow redirects.
+	if client == nil {
+		client = http.DefaultClient
+	}
+	reviewerClient := *client
+	reviewerClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client = &reviewerClient
 	ledger := endpoint + "/tables/" + journal
 	scope := "ocr:" + reviewHash([]byte(table)) + ":"
 	queue := scope + "queue:"
@@ -162,10 +172,17 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		reviewer := reviewPrincipal(r.Header.Get("Authorization"))
+		auth := r.Header.Get("Authorization")
+		if token := r.Header.Get("X-Grepstein-Reviewer"); token != "" {
+			auth = "Bearer " + token
+		}
+		reviewer := reviewPrincipal(auth)
 		if reviewer == "" {
 			http.Error(w, "Review access required", 401)
 			return
+		}
+		if writer := os.Getenv("GREPSTEIN_REVIEW_API_KEY"); writer != "" {
+			r = r.WithContext(context.WithValue(r.Context(), reviewCredential{}, writer))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		fail := func() { http.Error(w, "Cannot verify review state. Reload before retrying.", 502) }

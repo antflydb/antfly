@@ -709,7 +709,11 @@ func corpusRequestHeaders(ctx context.Context, client *http.Client, method, endp
 		}
 	}
 	req.Header.Set("User-Agent", "antfly-grepstein/1")
-	if token := os.Getenv("ANTFLY_API_KEY"); token != "" {
+	token, _ := ctx.Value(reviewCredential{}).(string)
+	if token == "" {
+		token = os.Getenv("ANTFLY_API_KEY")
+	}
+	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := client.Do(req)
