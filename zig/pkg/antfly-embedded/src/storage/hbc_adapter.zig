@@ -7196,6 +7196,66 @@ const CheckpointPagePlan = struct {
     }
 };
 
+// Full rewrites copy unchanged compact rows from a private descriptor.
+// Group only physically contiguous, unshadowed entries. The caller still
+// resolves each node normally and authenticates every consumed private row.
+const FlattenColdRows = struct {
+    latest: *const ExperimentalPostingLatestValues,
+    origin: u64,
+    root_id: u64,
+    last: u64,
+    manager: ?*resource_manager_mod.ResourceManager = null,
+    enabled: bool = false,
+    elapsed_ns: u64 = 0,
+    scratch: []u8 = &.{},
+    offset: u64 = 0,
+    len: usize = 0,
+    calls: usize = 0,
+    hits: usize = 0,
+    bytes: usize = 0,
+    scalar: usize = 0,
+
+    fn read(self: *@This(), alloc: Allocator, reader: anytype, dir: *const PatchReadWindow.Directory, id: u64, location: PatchReadWindow.Directory.EntryLocation) !ExperimentalPostingResolvedValue {
+        const started = nowNs();
+        defer self.elapsed_ns +|= elapsedSince(started);
+        const offset = std.math.add(u64, self.origin, location.offset) catch return error.Corrupted;
+        const cap = PatchReadWindow.limit;
+        if (self.enabled and location.len < cap) batch: {
+            const skip = offset -% self.offset;
+            if (skip <= self.len and location.len <= self.len - skip) {
+                self.hits += 1;
+                return .{ .bytes = self.scratch[@intCast(skip)..][0..location.len] };
+            }
+            if (self.manager) |rm| if (rm.storage_io.readPressure()) break :batch;
+            var size = location.len;
+            var next = id;
+            while (next < self.last and next - id < 128) {
+                next += 1;
+                // latest includes overlays, recovered values, deltas, null
+                // tombstones and deferred patch placeholders. Leave any
+                // changed membership to the normal demand path as well.
+                if (next == self.root_id or self.latest.contains(experimentalPostingValueKey(next, .base)) or
+                    self.latest.contains(experimentalPostingValueKey(next, .quantized_checkpoint))) break;
+                const loc = dir.entryLocation(next) orelse break;
+                if (loc.offset != location.offset + size or loc.len > cap - size) break;
+                size += loc.len;
+            }
+            if (size == location.len) break :batch;
+            if (self.scratch.len == 0) self.scratch = alloc.alloc(u8, cap) catch break :batch;
+            self.len = 0;
+            try reader.readRangeInto(offset, self.scratch[0..size]);
+            self.offset = offset;
+            self.len = size;
+            self.calls += 1;
+            self.bytes += size;
+            return .{ .bytes = self.scratch[0..location.len] };
+        }
+        const bytes = try reader.readRangeAlloc(alloc, offset, location.len);
+        self.scalar += 1;
+        return .{ .bytes = bytes, .owned = bytes };
+    }
+};
+
 // A single checkpoint worker borrows a single immutable root. Resolve
 // override chains normally, substituting only the terminal directory read.
 // Never populate a shared cache or publish a borrowed window slice.
@@ -15618,6 +15678,19 @@ pub const HBCIndex = struct {
             if (source.end) |end| end(source.ctx);
         };
 
+        var cold_rows = FlattenColdRows{
+            .latest = &latest,
+            .origin = quantized_file_offset orelse 0,
+            .root_id = metadata.root_node,
+            .last = metadata.node_count,
+            .manager = foreground_manager,
+            .enabled = builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_FLATTEN_COLD_ROWS"),
+        };
+        defer alloc.free(cold_rows.scratch);
+        var node_ns: u64 = 0;
+        var projection_ns: u64 = 0;
+        var logical_ns: u64 = 0;
+
         // Use a private positional window only for base entries that feed
         // verified patch replay. Keep the same patch/tombstone precedence
         // and never publish the scratch bytes into a serving reader.
@@ -15654,7 +15727,10 @@ pub const HBCIndex = struct {
             if (pacing != null or node_id % 256 == 0) try yieldExperimentalCheckpointForForeground(foreground_manager, pacing);
             if (node_id == metadata.root_node) continue;
             if (plan_scans) scan_pages.prime(root, &latest, &deferred_patches, node_id, metadata.node_count, &scan);
-            var packed_node_value = (try nodes.resolve(alloc, root, node_id, true)) orelse continue;
+            const node_start = nowNs();
+            const resolved_node = try nodes.resolve(alloc, root, node_id, true);
+            node_ns +|= elapsedSince(node_start);
+            var packed_node_value = resolved_node orelse continue;
             defer packed_node_value.deinit(alloc);
             const packed_node = packed_node_value.bytes;
             const decoded_node = try vectorindex_hbc.decodePackedNodeValue(packed_node);
@@ -15677,10 +15753,9 @@ pub const HBCIndex = struct {
                 const directory = if (root.quantized_directory) |*value| value else break :reuse;
                 if (handle.directory != @as(*anyopaque, @ptrCast(directory))) break :reuse;
                 const location = directory.entryLocation(node_id) orelse break :reuse;
-                const offset = try std.math.add(u64, quantized_file_offset.?, location.offset);
-                const bytes = try cold_base_reader.?.readRangeAlloc(alloc, offset, location.len);
-                defer alloc.free(bytes);
-                var owned = try directory.decodeOwnedEntry(alloc, node_id, bytes);
+                var entry = try cold_rows.read(alloc, &cold_base_reader.?, directory, node_id, location);
+                defer entry.deinit(alloc);
+                var owned = try directory.decodeOwnedEntry(alloc, node_id, entry.bytes);
                 defer owned.deinit();
                 if (owned.view.projections != null or owned.view.member_ids.len == 0) break :reuse;
                 const requested_groups = effective_projection_source.?.subgroup_count;
@@ -15695,6 +15770,7 @@ pub const HBCIndex = struct {
                 base_reclaimer.observe(packed_node);
                 continue;
             }
+            const projection_start = nowNs();
             const leaf_projections = if (decoded_node.header.is_leaf)
                 try loadExperimentalLeafProjectionPlane(
                     alloc,
@@ -15710,7 +15786,9 @@ pub const HBCIndex = struct {
                 )
             else
                 &.{};
+            projection_ns +|= elapsedSince(projection_start);
             var quantized_directory_entry_written = false;
+            const logical_start = nowNs();
             const copy = if (test_replica and needs_patch and decoded_node.header.is_leaf)
                 try replica.resolve(alloc, generation, node_id, decoded_node.ids_bytes)
             else
@@ -15719,6 +15797,7 @@ pub const HBCIndex = struct {
                 (try root.resolveSegmentWindow(alloc, root.segments.len, node_id, .quantized_checkpoint, &scan_window.?)) orelse return error.PostingPatchBaseMismatch
             else
                 try experimentalPostingStreamingCheckpointValue(alloc, &latest, &deferred_patches, root, node_id, .quantized_checkpoint);
+            logical_ns +|= elapsedSince(logical_start);
             if (scan_value) |resolved_quantized| {
                 var quantized_value = resolved_quantized;
                 defer quantized_value.deinit(alloc);
@@ -15748,11 +15827,9 @@ pub const HBCIndex = struct {
             {
                 const directory = if (root.quantized_directory) |*value| value else return error.Corrupted;
                 const location = directory.entryLocation(node_id) orelse continue;
-                const absolute_offset = std.math.add(u64, quantized_file_offset.?, location.offset) catch
-                    return error.Corrupted;
-                const entry = try cold_base_reader.?.readRangeAlloc(alloc, absolute_offset, location.len);
-                defer alloc.free(entry);
-                var owned_view = try directory.decodeOwnedEntry(alloc, node_id, entry);
+                var entry = try cold_rows.read(alloc, &cold_base_reader.?, directory, node_id, location);
+                defer entry.deinit(alloc);
+                var owned_view = try directory.decodeOwnedEntry(alloc, node_id, entry.bytes);
                 defer owned_view.deinit();
                 var canonical = try owned_view.view.canonical(alloc);
                 defer canonical.deinit(alloc);
@@ -15808,6 +15885,8 @@ pub const HBCIndex = struct {
             quantized_finish.outer_checksum,
         );
         nodes.release(alloc);
+        if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN") and root.retained_segments.len == 4)
+            std.debug.print("checkpoint_cold_rows through={} enabled={} scalar={} batches={} hits={} bytes={}\n", .{ covered_source_sequence, @intFromBool(cold_rows.enabled), cold_rows.scalar, cold_rows.calls, cold_rows.hits, cold_rows.bytes });
         const scans_finished_ns = nowNs();
         if (builtin.is_test) if (pacing) |worker| worker.sampleFlattenPhase(2);
 
@@ -15907,7 +15986,7 @@ pub const HBCIndex = struct {
             });
         }
         if (plan_topology) std.log.info("dense_flatten_plan sequence={} calls={} hint_bytes={}", .{ covered_source_sequence, pages.hints.calls, pages.hints.bytes });
-        std.log.info("dense posting checkpoint staging sequence={} bytes={} overlay_ns={} topology_ns={} scans_ns={} directory_ns={} sync_ns={} total_ns={} deferred_patches={} node_reuse_hits={} node_reuse_peak_bytes={} centroid_ns={} centroid_ranges={} centroid_calls={} centroid_hint_bytes={}", .{
+        std.log.info("dense posting checkpoint staging sequence={} bytes={} overlay_ns={} topology_ns={} scans_ns={} directory_ns={} sync_ns={} total_ns={} deferred_patches={} node_reuse_hits={} node_reuse_peak_bytes={} centroid_ns={} centroid_ranges={} centroid_calls={} centroid_hint_bytes={} scan_node_ns={} scan_projection_ns={} scan_logical_ns={} scan_private_ns={} scan_scalar_reads={}", .{
             covered_source_sequence,                   staged.bytes,
             overlay_finished_ns -| stage_started_ns,   topology_finished_ns -| overlay_finished_ns,
             scans_finished_ns -| topology_finished_ns, directory_finished_ns -| scans_finished_ns,
@@ -15915,7 +15994,9 @@ pub const HBCIndex = struct {
             deferred_count,                            nodes.hits,
             nodes.peak,                                centroid_ns,
             centroid_pages.input_ranges,               centroid_pages.hints.calls,
-            centroid_pages.hints.bytes,
+            centroid_pages.hints.bytes,                node_ns,
+            projection_ns,                             logical_ns,
+            cold_rows.elapsed_ns,                      cold_rows.scalar,
         });
         return .{
             .result = .{
@@ -31841,6 +31922,54 @@ test "checkpoint patch window coalesces adjacent bases and authenticates every p
     }
     state.quantized_directory = try PatchReadWindow.Directory.init(alloc, file[64..]);
     const dir = &state.quantized_directory.?;
+    {
+        const Reader = struct {
+            data: []const u8,
+            calls: usize = 0,
+            fail: bool = false,
+            fn readRangeInto(self: *@This(), offset: u64, out: []u8) !void {
+                self.calls += 1;
+                if (self.fail) return error.ReadFailed;
+                @memcpy(out, self.data[@intCast(offset)..][0..out.len]);
+            }
+            fn readRangeAlloc(self: *@This(), a: Allocator, offset: u64, len: usize) ![]u8 {
+                const buf = try a.alloc(u8, len);
+                errdefer a.free(buf);
+                try self.readRangeInto(offset, buf);
+                return buf;
+            }
+        };
+        var reader = Reader{ .data = file };
+        var changes = ExperimentalPostingLatestValues.empty;
+        defer changes.deinit(alloc);
+        try changes.put(alloc, keys[3], "override");
+        var batch = FlattenColdRows{ .enabled = true, .latest = &changes, .origin = 64, .root_id = 5, .last = 5 };
+        defer alloc.free(batch.scratch);
+        for (1..4) |id| {
+            var row = try batch.read(alloc, &reader, dir, id, dir.entryLocation(id).?);
+            defer row.deinit(alloc);
+            var owned = try dir.decodeOwnedEntry(alloc, id, row.bytes);
+            defer owned.deinit();
+        }
+        try std.testing.expectEqual(1, reader.calls);
+        try std.testing.expectEqual(2, batch.hits);
+        try std.testing.expectEqual(dir.entryLocation(4).?.offset - dir.entryLocation(1).?.offset, batch.bytes);
+        batch.scratch[@intCast(dir.entryLocation(2).?.offset - dir.entryLocation(1).?.offset)] ^= 1;
+        var corrupt = try batch.read(alloc, &reader, dir, 2, dir.entryLocation(2).?);
+        defer corrupt.deinit(alloc);
+        var isolated = try PatchReadWindow.Directory.init(alloc, file[64..]);
+        defer isolated.deinit();
+        try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, isolated.decodeOwnedEntry(alloc, 2, corrupt.bytes));
+        batch.len = 0;
+        try changes.put(alloc, experimentalPostingValueKey(2, .base), null);
+        var one = try batch.read(alloc, &reader, dir, 1, dir.entryLocation(1).?);
+        defer one.deinit(alloc);
+        try std.testing.expect(one.owned != null);
+        changes.clearRetainingCapacity();
+        reader.fail = true;
+        try std.testing.expectError(error.ReadFailed, batch.read(alloc, &reader, dir, 1, dir.entryLocation(1).?));
+        try std.testing.expectEqual(0, batch.len);
+    }
     var repacked = std.AutoHashMapUnmanaged(u64, void).empty;
     defer repacked.deinit(alloc);
     var window = PatchReadWindow{

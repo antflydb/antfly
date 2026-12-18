@@ -307,6 +307,25 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaises(ValueError):
                 suffix_costs(invalid, True)
 
+    def test_private_row_receipt_counts_scalar_and_buffered_reads(self):
+        from hbc_flatten import private_reads
+
+        row = dict(through=4096, enabled=1, batches=2, hits=6, bytes=65536, scalar=3)
+        self.assertEqual(private_reads(row, 4096, True)["entries"], 11)
+        for change in (
+            dict(enabled=0),
+            dict(through=3840),
+            dict(batches=0),
+            dict(hits=1),
+            dict(hits=257),
+            dict(bytes=2097153),
+            dict(scalar=-1),
+        ):
+            with self.assertRaises(ValueError):
+                private_reads(row | change, 4096, True)
+        with self.assertRaises(ValueError):
+            private_reads(row | dict(enabled=0), 4096, False)
+
     def test_topology_screen_requires_exposure_and_equivalent_rewrites(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
@@ -372,6 +391,37 @@ class Lifecycle(unittest.TestCase):
                 path.write_text(bad)
                 with self.assertRaises(ValueError):
                     screen(root)
+
+            (root / "profile").write_text("private")
+            (root / "prefix").write_text("3840")
+            for n in (1, 2):
+                for label in ("scalar", "batched"):
+                    line = (
+                        "enabled=0 scalar=4 hits=0 batches=0 bytes=0"
+                        if label == "scalar"
+                        else "enabled=1 scalar=1 hits=2 batches=1 bytes=65536"
+                    )
+                    (root / f"{n}-{label}.log").write_text(
+                        receipt(False, 0)
+                        + f"checkpoint_cold_rows through=4096 {line}\n"
+                    )
+            self.assertEqual(screen(root)["inactive"], [])
+            path = root / "2-batched.log"
+            data = path.read_text()
+            for bad in (
+                data.replace("scalar=1", "scalar=2"),
+                data.replace("deferred_patches=1", "deferred_patches=2"),
+            ):
+                path.write_text(bad)
+                with self.assertRaises(ValueError):
+                    screen(root)
+            path.write_text(
+                data.replace(
+                    "scalar=1 hits=2 batches=1 bytes=65536",
+                    "scalar=4 hits=0 batches=0 bytes=0",
+                )
+            )
+            self.assertEqual(screen(root)["inactive"], ["2-batched.log:private_hits"])
 
     def test_refault_proof_requires_all_pages_and_output_digest(self):
         from hbc_flatten import refault_proof

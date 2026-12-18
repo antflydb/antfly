@@ -3878,6 +3878,58 @@ reads were unchanged. Forced eviction saved two topology reads at equal
 bytes. The short runs are sensitive to device throttling bursts and cannot
 establish a sustained latency gain. Keep this experiment test-only.
 
+### Private reads of unchanged quantized rows
+
+Use the isolated Linux runner above with `ANTFLY_BENCH_SYNTHETIC_DIMS=1536`
+and `ANTFLY_BENCH_PRIVATE_PREFIX=4092` or `3968`. Both arms keep deferred
+patches and the topology, scan input and directory plans active. The prefix
+sets the initial row count before four equal batches ending at 4,096 rows.
+The last batch forces a full rewrite. The treatment groups adjacent unchanged
+directory entries in at most 1 MiB per private read. A root, changed node,
+changed quantization record or physical gap stops lookahead. Each consumed
+entry still passes independent verification. Batching is test-only.
+
+The harness runs scalar then batched, followed by the opposite order. It
+checks the segment SHA-256, ordered results at five boundaries, recall,
+WAL size, number of deferred patches and total private entries. A hit
+means an entry came from an earlier private read. Exit 2 with
+`private_hits` in the inactive list means that batching had no opportunity.
+
+Local Docker, 4 vCPUs, 8 GiB, 300 read IOPS, two rounds per prefix.
+These are whole-rewrite device counters from the initial screening build
+`4369629403a0cf0cdb2de763e31e641fe986b8b8f35bc71ac5cba2403c9e4b2d`.
+
+| Inserts | Policy | Private calls | Device reads | Read bytes | Wall ms |
+|---:|---|---:|---:|---:|---:|
+| 4 | Scalar | 41 | 69 | 5,206,016 | 94–119 |
+| 4 | Batched | 6 | 34 | 5,062,656 | 42–43 |
+| 128 | Scalar | 2 | 84 | 2,326,528 | 110–145 |
+| 128 | Batched, inactive | 2 | 84 | 2,326,528 | 162–270 |
+
+At four inserts, five batches served 40 entries and one entry stayed
+scalar. At 128 inserts both remaining private entries were isolated.
+All runs emitted 5,305,622 bytes and matched 635 of 800 exhaustive hits.
+Paired rankings matched within each prefix. This forced rewrite leaves
+write amplification unchanged. The short runs can fit within device
+throttling bursts. Use physical read counts alongside wall time.
+
+The instrumented build
+`4621b189a8f28d123f871c23776a72db9a203098330e42d6c3a753bd329faa1d`
+repeated the four-insert comparison in both orders. Both controls again
+issued 69 reads and both treatments issued 34. Wall times overlapped
+(50–116 ms scalar and 48–108 ms batched).
+
+For sustained trials, inspect `checkpoint_work.stages_ms` for the
+inclusive `staging.scans` interval. Instrumented binaries break it down
+into node resolution (`scan_node`), projection loading (`scan_projection`),
+logical quantization lookup including patch replay (`scan_logical`),
+private descriptor reads (`scan_private`) and the remainder (`scan_other`).
+The remainder includes encoding, checksum work, staging writes and pacing.
+These are elapsed times. The scalar private call count appears under
+`checkpoint_work.work.staging.scan_scalar_reads`. Historical receipts
+retain the inclusive interval only. Check that private reads account for
+material time before considering this change for sustained ingestion.
+
 ### Delta membership discovery
 
 Compare `--policy delta_members` to shipping on fresh copies of the same

@@ -965,6 +965,7 @@ def checkpoint_work(path):
             "centroid_ranges",
             "centroid_calls",
             "centroid_hint_bytes",
+            "scan_scalar_reads",
         ),
         "completion blockers": (
             "lock_deferrals",
@@ -1382,6 +1383,32 @@ def checkpoint_work(path):
                 stages.setdefault(name_key + ".topology_excluding_centroid", []).append(
                     (int(total) - int(part)) / 1e6
                 )
+            if name == "staging" and any(
+                key in fields
+                for key in (
+                    "scan_node_ns",
+                    "scan_projection_ns",
+                    "scan_private_ns",
+                    "scan_logical_ns",
+                    "scan_scalar_reads",
+                )
+            ):
+                # Only subtract disjoint wall intervals from this same event.
+                # Old binaries report the inclusive scan time alone.
+                parts = ("scan_node", "scan_projection", "scan_logical", "scan_private")
+                check(
+                    fields.get("scans_ns", "").isdecimal()
+                    and fields.get("scan_scalar_reads", "").isdecimal()
+                    and all(fields.get(key + "_ns", "").isdecimal() for key in parts),
+                    "incomplete scan timing",
+                )
+                remainder = int(fields["scans_ns"])
+                for key in parts:
+                    value = int(fields[key + "_ns"])
+                    remainder -= value
+                    stages.setdefault(name_key + "." + key, []).append(value / 1e6)
+                check(remainder >= 0, "overlapping scan timing")
+                stages.setdefault(name_key + ".scan_other", []).append(remainder / 1e6)
             for stage in events.get(name, ()):
                 value = fields.get(stage + "_ns", "")
                 if value.isdecimal():
