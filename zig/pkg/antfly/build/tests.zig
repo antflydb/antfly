@@ -3363,6 +3363,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "inference connection invocation requires inference write permission",
         "graph metric operational actions require table admin permission",
         "httpx inference connection preserves upstream retry guidance",
+        "api http client retries windowed key issuance",
         "api http client preserves exact-group join unavailability and absence",
         "api http client distinguishes invalid restore sources from retryable owners",
         "distributed join rejects a delayed",

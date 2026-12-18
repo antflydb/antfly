@@ -4388,7 +4388,9 @@ pub const ApiHttpClient = struct {
             200 => {},
             401 => return error.Unauthorized,
             403 => return error.Forbidden,
-            404, 408, 503, 504 => return error.ReadUnavailable,
+            // Issuance only samples a quorum prefix and creates a nonce.
+            // An unavailable voter may be skipped without replaying a write.
+            404, 408, 429, 500, 502, 503, 504 => return error.ReadUnavailable,
             409 => return error.TopologyChanged,
             else => return error.InvalidRemoteResponse,
         }
@@ -7527,6 +7529,24 @@ fn consumerTests() type {
             try std.testing.expectError(error.Timeout, client.fetchGroupGraphHydrateWithControl(base_uri, 7, "docs", "{}", 37, &cancellation));
             try std.testing.expectError(error.Timeout, client.fetchGroupGraphEdgesWithControl(base_uri, 7, "docs", "{}", 37, &cancellation));
             try std.testing.expectEqual(@as(usize, 14), executor.calls);
+        }
+
+        test "api http client retries windowed key issuance only for unavailable voters" {
+            const Voter = struct {
+                status: u16,
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    return .{ .status = self.status, .body = try alloc.dupe(u8, "{}") };
+                }
+            };
+            var voter = Voter{ .status = 500 };
+            var client = ApiHttpClient.init(std.testing.allocator, .{ .ptr = &voter, .vtable = &.{ .execute = Voter.execute } });
+            _ = client.withInternalServiceAuth("0123456789abcdef0123456789abcdef", "test");
+            const cancellation: http_common.RequestCancellation = .{};
+            inline for (.{ .{ 404, error.ReadUnavailable }, .{ 429, error.ReadUnavailable }, .{ 500, error.ReadUnavailable }, .{ 502, error.ReadUnavailable }, .{ 503, error.ReadUnavailable }, .{ 504, error.ReadUnavailable }, .{ 401, error.Unauthorized }, .{ 403, error.Forbidden }, .{ 409, error.TopologyChanged }, .{ 400, error.InvalidRemoteResponse } }) |case| {
+                voter.status = case[0];
+                try std.testing.expectError(case[1], client.fetchGroupWindowedBatchKey("http://127.0.0.1:1", 7, "docs", 500, &cancellation));
+            }
         }
 
         test "api http client preserves exact-group join unavailability and absence" {
