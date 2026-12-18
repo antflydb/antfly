@@ -343,13 +343,15 @@ def test_lite_restore_profile_is_opt_in_and_reports_only_completed_phases(requir
         before = (tmp_path / "target.aflite").read_bytes()
         with pytest.raises(af.errors.AntflyError):
             db.import_encrypted_file(damaged, keyring=transfer)
-        assert not any("phase=publish_generation " in event for event in events())
+        assert not any("phase=publish_generation " in event or "phase=adopt_file " in event for event in events())
         assert (tmp_path / "target.aflite").read_bytes() == before
         db.import_encrypted_file(archive, keyring=transfer)
         assert db.lookup("row") == {"note": marker}
         report = events()
         assert "phase=prepare_generation " in report[0]
         assert "phase=stage_primary " in report[1]
+        assert "phase=close_generation " in report[-3]
+        assert "phase=adopt_file " in report[-2]
         assert "phase=publish_generation " in report[-1]
         assert any("phase=runUntilIdle " in line for line in report)
         for line in report:

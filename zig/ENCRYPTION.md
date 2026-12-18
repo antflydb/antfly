@@ -1328,6 +1328,51 @@ the row checks succeeded. Peak RSS through verification was 1,649 MiB.
 The trial establishes search correctness for that fixture, without
 establishing that every deferred compaction finished.
 
+### Native catalog memory during publication
+
+After the private database closes, the live owner reopens the catalog.
+In a separate 131,072-row diagnostic run with library `623f1e0d07c1`,
+RSS rose from 298 MiB after closing the private generation to 1,482 MiB
+after publication. macOS `heap` counted 879 MiB of live allocations
+while the published database was open and 5 MiB after close. These
+allocation samples exclude memory held outside the malloc zones.
+
+The [Lite catalog sink](pkg/antfly-embedded/src/storage/lite/native_catalog_sink.zig)
+now reads one record at a time from the same checkpoint, including its
+redo overlay. It loads each value directly into a new immutable tree
+payload. The tree becomes visible only after the complete scan succeeds.
+A failed value read releases the partial tree. Filtered external values
+still traverse the authenticated page chain. Existing snapshot and segment
+leases retain the original payload until their final reader releases it.
+The active catalog still holds inline text segments in memory.
+
+With `ANTFLY_LITE_RESTORE_PROFILE=1`, `adopt_file` samples memory at
+the file handoff, before the live catalog loads. The next
+`publish_generation` measurement includes runtime activation. The
+[benchmark](../scripts/bench/embedded_archive_restore.py) sums both
+durations for comparison with the earlier single phase. It reports the
+change in current RSS and any increase over the previous process peak
+separately. A zero increase in the peak can still accompany substantial
+growth in current RSS.
+
+One paired macOS arm64 trial used fresh processes and the same encrypted
+409,863,420-byte archive (SHA-256 prefix `62f33679a1f5`). Both stripped
+ReleaseFast baseline-CPU builds verified 131,072 rows after reopen and ran
+two batches of 1,024 searches against 17 text segments. Neither reported
+native errors or worker retries.
+
+| Library | RSS added at publication | Restore peak | Peak through verification | CPU seconds | Elapsed seconds |
+|---|---:|---:|---:|---:|---:|
+| Previous `623f1e0d07c1` | 1,182 MiB | 1,543 MiB | 1,725 MiB | 67.83 | 193.62 |
+| Direct catalog load `b7e1270cb636` | 803 MiB | 1,445 MiB | 1,445 MiB | 65.17 | 345.05 |
+
+The candidate used 429 MiB at file adoption and 1,233 MiB after runtime
+activation. Its peak came earlier, during index work. Publication added
+32% less RSS on this fixture. This single pair ran under variable load.
+Repeat under controlled load to assess the longer elapsed time. The
+2 GiB check applies only to this trial. The build predates the resolver
+projection scratch change.
+
 ### Index queries after an encrypted volume remount
 
 The [two-volume trial](../scripts/bench/test_embedded_volume_recovery.py)
@@ -3793,7 +3838,7 @@ by access pattern. None of these interfaces accepts a plaintext switch.
 |---|---|---|
 | Sequential vector partitions | `Files` | Caller buffers include the 16-byte tag. Only a finished file can be opened. |
 | Rewritable index blocks | `BlockSpool` | Reserve `wireLength` bytes on disk. Rewriting a block allocates generation counters through that block. |
-| Append-only schema history | `RecordFile` | Each record adds one 16-byte tag. Keep offsets and lengths in memory. |
+| Append-only schema history and resolver projections | `RecordFile` | Each record adds one 16-byte tag. Keep offsets and lengths in memory. |
 | Private index runs, portable exports and data sync | `TemporaryFile` | Use `diskLength` for complete frames and `residentBytes` for buffers, counters and retained paths. |
 | Buffered artifacts with externally managed files | `BufferedFile` | Budget a partial tail in addition to the block buffer. Truncation preserves generation counters. |
 | SQL spills with fixed offsets | `ProtectedPages` | Keep counters and tags in memory. Charge `residentBytes` separately from file bytes. |
@@ -3802,7 +3847,12 @@ by access pattern. None of these interfaces accepts a plaintext switch.
 uses a fresh scratch key for each host file. Each record consumes its
 offset before I/O so a failed write cannot reuse the same nonce on retry.
 A read authenticates the expected offset and length and decrypts in place.
-The freestanding build keeps schema history in memory.
+Portable restore also spools resolver projection keys and values until
+the complete catalog is available. Validation checks each original row,
+including earlier writes to the same key, and releases decoded data after
+each row. Two offset and length pairs per projection remain resident, so
+memory still grows with the row count. Freestanding builds keep both
+schema history and resolver projections in memory.
 
 [Single-pass portable export](pkg/antfly-embedded/src/storage/portable_backup.zig)
 takes a directory and a byte limit. The storage owner seals complete

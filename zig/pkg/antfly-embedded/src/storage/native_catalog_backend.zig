@@ -59,6 +59,21 @@ pub const Entry = struct {
     value: []const u8,
 };
 
+/// Builds an unpublished mirror one record at a time. A failed scan
+/// releases the entire partial tree; existing readers keep their snapshot.
+pub const MirrorBuilder = struct {
+    allocator: Allocator,
+    tree: ordered.Tree = .empty,
+    tip_reads: bool,
+
+    pub fn add(self: *MirrorBuilder, namespace: ?[]const u8, key: []const u8, source: anytype) !void {
+        if ((self.tip_reads and isTipNamespace(namespace)) or isStagedOnly(namespace)) return;
+        const next = try self.tree.putFrom(self.allocator, namespace, key, source);
+        self.tree.release(self.allocator);
+        self.tree = next;
+    }
+};
+
 /// One mutation applied during a transaction, replayed into the sink at
 /// commit time, in the order `put`/`delete` were called.
 pub const Mutation = struct {
@@ -127,6 +142,9 @@ pub const Sink = struct {
     /// allocated with the given allocator and freed by the caller
     /// immediately after use.
     loadAllAlloc: *const fn (ptr: *anyopaque, allocator: Allocator, scope: []const u8) anyerror![]Entry,
+    /// Optional single-checkpoint scan. Each value is read directly into
+    /// the immutable mirror, without retaining a second catalog-sized list.
+    loadMirror: ?*const fn (*anyopaque, []const u8, *MirrorBuilder) anyerror!void = null,
     /// Optional: one committed entry read straight from the file, never from
     /// this backend's mirror. With it, the `tip_namespace` records stay out of
     /// the mirror and are always read this way (see `tip_namespace`).
@@ -583,13 +601,14 @@ pub const Backend = struct {
     }
 
     fn loadTree(allocator: Allocator, sink: Sink, scope: []const u8) !ordered.Tree {
-        var tree: ordered.Tree = .empty;
-        errdefer tree.release(allocator);
+        var builder = MirrorBuilder{ .allocator = allocator, .tip_reads = sink.loadOneAlloc != null };
+        errdefer builder.tree.release(allocator);
+        if (sink.loadMirror) |load| {
+            try load(sink.ptr, scope, &builder);
+            return builder.tree;
+        }
 
-        // `loadAllAlloc` hands back allocator-owned entries (namespace, key
-        // and value each separately allocated); `tree.put` dupes its own
-        // copies, so every entry's bytes must be freed here once copied in,
-        // on every path (including an error partway through the loop).
+        // Compatibility for sinks that only return allocator-owned records.
         const loaded = try sink.loadAllAlloc(sink.ptr, allocator, scope);
         defer allocator.free(loaded);
         var freed: usize = 0;
@@ -598,19 +617,14 @@ pub const Backend = struct {
             allocator.free(entry.key);
             allocator.free(entry.value);
         };
-        const tip_reads = sink.loadOneAlloc != null;
         for (loaded) |entry| {
-            if (!(tip_reads and isTipNamespace(entry.namespace)) and !isStagedOnly(entry.namespace)) {
-                const next = try tree.put(allocator, entry.namespace, entry.key, entry.value);
-                tree.release(allocator);
-                tree = next;
-            }
+            try builder.add(entry.namespace, entry.key, entry.value);
             if (entry.namespace) |n| allocator.free(n);
             allocator.free(entry.key);
             allocator.free(entry.value);
             freed += 1;
         }
-        return tree;
+        return builder.tree;
     }
 
     /// Replaces the mirror with the scope as the sink now reads it, for a
@@ -2559,4 +2573,38 @@ test "native catalog writer view isolates queued mutations from the serving root
     defer query.abort();
     try std.testing.expectError(error.NotFound, query.get(.{}, "key"));
     try std.testing.expectEqual(@as(usize, 0), backing.entries.items.len);
+}
+
+test "native catalog mirror keeps original snapshot after a partial reload fails" {
+    const FailingScan = struct {
+        const Broken = struct {
+            len: usize = 8192,
+            pub fn readInto(_: @This(), dest: []u8) !void {
+                @memset(dest[0..64], 0xa5);
+                return error.InvalidNativeValueChain;
+            }
+        };
+
+        fn load(_: *anyopaque, _: []const u8, builder: *MirrorBuilder) !void {
+            try builder.add(null, "key", @as([]const u8, "unpublished"));
+            try builder.add("segments", "broken", Broken{});
+        }
+    };
+    const a = std.testing.allocator;
+    var sink = TestSink{ .allocator = a };
+    defer sink.deinit();
+    try TestSink.submit(&sink, "idx", &.{.{ .namespace = null, .key = "key", .value = "original" }}, true);
+    var backend = try Backend.init(a, .{ .sink = sink.sink(), .scope = "idx" });
+    defer backend.close();
+    var runtime = try backend.runtimeNamespaceStore(a);
+    defer runtime.deinit();
+    var prior = try runtime.beginRead();
+    defer prior.abort();
+    backend.sink.loadMirror = FailingScan.load;
+    try std.testing.expectError(error.InvalidNativeValueChain, backend.reloadMirror());
+    var current = try runtime.beginRead();
+    defer current.abort();
+    try std.testing.expectEqualStrings("original", try prior.get(.{}, "key"));
+    try std.testing.expectEqualStrings("original", try current.get(.{}, "key"));
+    try std.testing.expectError(error.NotFound, current.get(.{ .name = "segments" }, "broken"));
 }

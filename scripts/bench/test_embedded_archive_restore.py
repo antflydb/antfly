@@ -71,6 +71,38 @@ def test_profile_rejects_missing_or_invalid_evidence(stderr):
         parse_profile(stderr)
 
 
+def test_publication_profile_splits_file_handoff_and_activation(monkeypatch, tmp_path):
+    import subprocess
+    import embedded_archive_restore as bench
+
+    handoff = "antfly_lite_restore phase=adopt_file ns=3 rss_bytes=5 peak_rss_bytes=9 file_bytes=null"
+    before, last = profile().rsplit("\n", 1)
+    published = last.replace("rss_bytes=4", "rss_bytes=13").replace(
+        "peak_rss_bytes=9", "peak_rss_bytes=14"
+    )
+    for phases, elapsed in [
+        ([before, published], 10),
+        ([before, handoff, published], 13),
+    ]:
+        trace = "\n".join(phases)
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *args, **kw: subprocess.CompletedProcess([], 0, "{}", trace),
+        )
+        result = bench.profiled_restore(tmp_path)
+        assert result["publication_ns"] == elapsed
+        assert result["publication_rss_change_bytes"] == 9
+        assert result["publication_new_peak_bytes"] == 5
+    for invalid in [
+        [handoff, before, published],
+        [before, handoff, handoff, published],
+        [before, handoff],
+    ]:
+        with pytest.raises(ValueError):
+            parse_profile("\n".join(invalid))
+
+
 def test_merge_samples_are_complete_and_scoped_to_each_idle_drain():
     sample = (
         "completed_merges=3 failed_merges=0 merge_input_bytes=4500 "
@@ -117,6 +149,7 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
                         "restore_seconds",
                         "restore_cpu_seconds",
                         "peak_through_import_bytes",
+                        "peak_through_verification_bytes",
                         "peak_rss_bytes",
                         "archive_restore_bytes_per_second",
                         "restored_file_bytes",

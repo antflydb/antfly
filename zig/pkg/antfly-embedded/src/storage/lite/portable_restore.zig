@@ -62,9 +62,14 @@ const PreparedGenerationAdoption = struct {
     live: *@import("backend.zig").Handle,
     prepared: *@import("backend.zig").Handle,
     target_path: []const u8,
+    profile: *RestoreWorkProfile,
 
     fn adopt(context: PreparedGenerationAdoption) !db_mod.DB.PortableGenerationPublication {
-        return switch (try context.live.native_docstore.?.replaceWithPreparedGenerationAt(context.prepared.native_docstore.?, context.target_path)) {
+        const outcome = try context.live.native_docstore.?.replaceWithPreparedGenerationAt(context.prepared.native_docstore.?, context.target_path);
+        // Observe the file handoff separately from live index activation.
+        // Defer diagnostic output until the publication fence has been released.
+        if (context.profile.phases) context.profile.captureAdoption();
+        return switch (outcome) {
             .complete => .complete,
             .durability_unknown => .durability_unknown,
         };
@@ -328,9 +333,13 @@ pub fn importStagedIntoLiteDb(
             .live = lite_backend,
             .prepared = &prepared_backend,
             .target_path = target_path,
+            .profile = &profile,
         },
         PreparedGenerationAdoption.adopt,
     );
+    if (profile.adoption) |event| {
+        std.debug.print("antfly_lite_restore phase=adopt_file ns={d} rss_bytes={d} peak_rss_bytes={d} file_bytes=null\n", .{ event.ns, event.rss, event.peak });
+    }
     profile.markTime("publish_generation");
 }
 
@@ -452,6 +461,14 @@ pub fn scavengePortableRestoreGenerations(
 pub const RestoreWorkProfile = struct {
     started: u64,
     phases: bool,
+    adoption: ?struct { ns: u64, rss: u64, peak: u64 } = null,
+
+    fn captureAdoption(self: *RestoreWorkProfile) void {
+        const now = platform_time.monotonicNs();
+        const memory = @import("antfly_platform").process_memory.pressureSnapshot();
+        self.adoption = .{ .ns = now -| self.started, .rss = memory.resident_bytes, .peak = memory.peak_resident_bytes };
+        self.started = platform_time.monotonicNs();
+    }
 
     pub fn init() RestoreWorkProfile {
         const env = @import("antfly_platform").env;

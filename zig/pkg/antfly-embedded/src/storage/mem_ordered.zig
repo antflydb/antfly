@@ -150,7 +150,7 @@ fn makeNode(
     alloc: Allocator,
     name: ?[]const u8,
     key: []const u8,
-    value: []const u8,
+    value: anytype,
     priority: u64,
     left: ?*Node,
     right: ?*Node,
@@ -164,12 +164,18 @@ fn makeNode(
     const name_len = if (name) |ns| ns.len else 0;
     const total = @sizeOf(Payload) +| name_len +| key.len +| value.len;
     const storage = try alloc.alignedAlloc(u8, .of(Payload), total);
+    errdefer alloc.free(storage);
     const payload: *Payload = @ptrCast(storage.ptr);
     payload.* = .{ .allocation_len = storage.len };
     const data = storage[@sizeOf(Payload)..];
     if (name) |ns| @memcpy(data[0..name_len], ns);
     @memcpy(data[name_len..][0..key.len], key);
-    @memcpy(data[name_len + key.len ..], value);
+    const dest = data[name_len + key.len ..];
+    if (comptime @TypeOf(value) == []const u8) {
+        @memcpy(dest, value);
+    } else {
+        try value.readInto(dest);
+    }
     node.* = .{
         .refs = 1,
         .payload = payload,
@@ -227,7 +233,7 @@ const InsertResult = struct { root: *Node, added: bool };
 
 // Borrows `node` (never consumes it); returns a new owned root sharing untouched
 // subtrees, or an error after cleaning up any partial work.
-fn insert(alloc: Allocator, node: ?*Node, name: ?[]const u8, key: []const u8, value: []const u8, priority: u64) !InsertResult {
+fn insert(alloc: Allocator, node: ?*Node, name: ?[]const u8, key: []const u8, value: anytype, priority: u64) !InsertResult {
     const current = node orelse {
         const leaf = try makeNode(alloc, name, key, value, priority, null, null);
         return .{ .root = leaf, .added = true };
@@ -378,6 +384,13 @@ pub const Tree = struct {
     /// Returns a new tree with `key` set to `value`, sharing untouched subtrees
     /// with `self`. `self` remains valid (and must still be released).
     pub fn put(self: Tree, alloc: Allocator, name: ?[]const u8, key: []const u8, value: []const u8) !Tree {
+        return self.putFrom(alloc, name, key, value);
+    }
+
+    /// Read directly into a fresh immutable payload. The synchronous reader
+    /// supplies len, fills the entire slice and must not retain it. An error
+    /// discards the incomplete node without changing any existing snapshot.
+    pub fn putFrom(self: Tree, alloc: Allocator, name: ?[]const u8, key: []const u8, value: anytype) !Tree {
         const result = try insert(alloc, self.root, name, key, value, priorityFor(name, key));
         return .{ .root = result.root, .len = self.len + @intFromBool(result.added) };
     }
@@ -873,4 +886,35 @@ test "concurrent snapshot retain/release does not corrupt the refcount" {
     // out from under `base` (caught by the allocator on the final release).
     try expectGet(base, null, "128", "v");
     try testing.expectEqual(@as(usize, 256), base.count());
+}
+
+test "native catalog reader fills the pinned payload and rolls back partial reads" {
+    const a = std.testing.allocator;
+    const Reader = struct {
+        len: usize = min_lease_bytes,
+        address: ?[*]const u8 = null,
+        fail: bool = false,
+
+        pub fn readInto(self: *@This(), dest: []u8) !void {
+            self.address = dest.ptr;
+            @memset(dest[0 .. dest.len / 2], 'a');
+            if (self.fail) return error.InvalidNativeValueChain;
+            @memset(dest[dest.len / 2 ..], 'b');
+        }
+    };
+    var reader = Reader{};
+    var original = try Tree.empty.putFrom(a, "segments", "key", &reader);
+    defer original.release(a);
+    const lease = original.retainValue("segments", "key").?;
+    defer lease.release(a);
+    try std.testing.expect(lease.bytes().ptr == reader.address.?);
+    reader.fail = true;
+    try std.testing.expectError(error.InvalidNativeValueChain, original.putFrom(a, "segments", "key", &reader));
+    try std.testing.expectError(error.InvalidNativeValueChain, original.putFrom(a, "segments", "new", &reader));
+    try std.testing.expectEqual(@as(usize, 1), original.count());
+    var replacement = try original.put(a, "segments", "key", "replacement");
+    defer replacement.release(a);
+    original.release(a);
+    try std.testing.expectEqual(@as(u8, 'a'), lease.bytes()[0]);
+    try std.testing.expectEqual(@as(u8, 'b'), lease.bytes()[reader.len - 1]);
 }

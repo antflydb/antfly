@@ -4387,7 +4387,10 @@ const PortableArchiveValidation = struct {
     saw_resolver_projection_format: bool = false,
     saw_resolver_projection_work: bool = false,
     saw_resolver_projection_deltas: bool = false,
-    resolver_projection_rows: std.ArrayListUnmanaged(struct { key: []u8, value: []u8 }) = .empty,
+    // Catalog and projection blocks can arrive in either order. Retain the
+    // original rows in authenticated scratch until the complete catalog is
+    // available; a later write to the same key must not hide an earlier row.
+    resolver_projection_rows: std.ArrayListUnmanaged(struct { key: SchemaSpool.Ref, value: SchemaSpool.Ref }) = .empty,
     saw_native_resolver_marker: bool = false,
     mounted_constraints_require_cohort: bool = false,
     resolver_configs: ?[]resolver_catalog.ResolverConfig = null,
@@ -4554,10 +4557,6 @@ const PortableArchiveValidation = struct {
     }
 
     pub fn deinit(self: *PortableArchiveValidation, alloc: Allocator) void {
-        for (self.resolver_projection_rows.items) |row| {
-            alloc.free(row.key);
-            alloc.free(row.value);
-        }
         self.resolver_projection_rows.deinit(alloc);
         if (self.resolver_configs) |configs| {
             for (configs) |*cfg| cfg.deinit(alloc);
@@ -4698,14 +4697,18 @@ const PortableArchiveValidation = struct {
             else => return error.InvalidMetadataBatch,
         };
         {
-            var arena = std.heap.ArenaAllocator.init(alloc);
-            defer arena.deinit();
-            const a = arena.allocator();
             const durable = @import("db/resolver_projection.zig");
             var definitions: std.StringHashMapUnmanaged(resolver_catalog.ResolverConfig) = .empty;
-            for (configs) |cfg| try definitions.put(a, cfg.name, cfg);
+            defer definitions.deinit(alloc);
+            for (configs) |cfg| try definitions.put(alloc, cfg.name, cfg);
             for (self.resolver_projection_rows.items) |row| {
-                const record = try durable.parse(a, row.key, row.value);
+                var arena = std.heap.ArenaAllocator.init(alloc);
+                defer arena.deinit();
+                const a = arena.allocator();
+                const spool = if (self.spool) |*backing| backing else return error.InvalidMetadataBatch;
+                const key = try spool.read(a, row.key);
+                const value = try spool.read(a, row.value);
+                const record = try durable.parse(a, key, value);
                 const shared = try resolver_catalog.SharedProjection.create(a, record.namespace.merges, try std.json.Stringify.valueAlloc(a, record.namespace.state, .{}));
                 var profiles: std.StringHashMapUnmanaged(void) = .empty;
                 for (record.bindings) |binding| {
@@ -5909,11 +5912,10 @@ fn validateMetadataEntries(
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             _ = try @import("db/resolver_projection.zig").parse(arena.allocator(), entry.key, entry.value);
-            const key_copy = try alloc.dupe(u8, entry.key);
-            errdefer alloc.free(key_copy);
-            const value_copy = try alloc.dupe(u8, entry.value);
-            errdefer alloc.free(value_copy);
-            try archive.resolver_projection_rows.append(alloc, .{ .key = key_copy, .value = value_copy });
+            if (archive.spool == null) archive.spool = .{ .alloc = alloc };
+            const key_ref = try archive.spool.?.append(entry.key);
+            const value_ref = try archive.spool.?.append(entry.value);
+            try archive.resolver_projection_rows.append(alloc, .{ .key = key_ref, .value = value_ref });
             archive.saw_resolver_projection_deltas = true;
         } else if (std.mem.eql(u8, entry.key, @import("db/resolver_projection.zig").epoch_key)) {
             _ = std.fmt.parseInt(u64, entry.value, 10) catch return error.InvalidMetadataBatch;
@@ -8851,6 +8853,61 @@ test "portable backup curation proposal metadata validates identity and reader f
     unscoped.receipt_scope = null;
     const unscoped_bytes = try std.json.Stringify.valueAlloc(a, pure.ProposalManifest{ .queue = unscoped }, .{});
     try std.testing.expectError(error.InvalidResolverCurationRequest, pure.parseProposalManifest(a, unscoped_bytes));
+}
+
+test "portable backup resolver projections validate every spooled row against the late catalog" {
+    const alloc = std.testing.allocator;
+    const durable = @import("db/resolver_projection.zig");
+    var archive: PortableArchiveValidation = .{ .format_version = 2 };
+    defer archive.deinit(alloc);
+    for ([_][]const u8{ "first", "second" }) |table| {
+        // The decoded block is gone before the catalog arrives.
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const record: durable.Record = .{
+            .table = table,
+            .table_id = 7,
+            .namespace = .{ .record_store = true, .key_template = "concept/{{_key}}", .revision = 1 },
+            .bindings = if (std.mem.eql(u8, table, "first")) &.{.{
+                .name = "concepts",
+                .retired = false,
+                .resolution_generation = 2,
+                .merge_generation = 2,
+                .merge_state_version = 1,
+            }} else &.{},
+        };
+        try validateMetadataEntries(alloc, &.{.{
+            .key = try durable.key(a, table, record.namespace.key_template),
+            .value = try std.json.Stringify.valueAlloc(a, record, .{}),
+        }}, &archive);
+    }
+    const catalog = try resolver_catalog.serializeCatalog(alloc, &.{.{ .name = "concepts", .table = "first", .source_artifact = "kg", .resolution_artifact = "resolved", .key_template = "concept/{{_key}}", .promote = false }});
+    defer alloc.free(catalog);
+    try validateMetadataEntries(alloc, &.{ .{ .key = "\x00\x00__metadata__:resolvers", .value = catalog }, .{
+        .key = resolver_catalog.minimum_reader_key,
+        .value = try resolver_catalog.readerVersionBytes(resolver_catalog.resolver_projection_delta_reader_version),
+    } }, &archive);
+    try std.testing.expectEqual(@as(usize, 2), archive.resolver_projection_rows.items.len);
+    try archive.finish(alloc);
+    // Even a valid, authenticated value cannot be substituted for another key.
+    const tail = archive.resolver_projection_rows.items[1].value;
+    archive.resolver_projection_rows.items[1].value = archive.resolver_projection_rows.items[0].value;
+    try std.testing.expectError(error.InvalidMetadataBatch, archive.finish(alloc));
+    archive.resolver_projection_rows.items[1].value = tail;
+
+    if (comptime @import("builtin").os.tag != .freestanding) {
+        const backing = &archive.spool.?;
+        const file = backing.records.?.fileForTest();
+        const io = backing.io_impl.?.io();
+        const bytes = try alloc.alloc(u8, tail.len);
+        defer alloc.free(bytes);
+        try std.testing.expectEqual(tail.len, try file.readPositionalAll(io, bytes, tail.offset));
+        try std.testing.expect(std.mem.indexOf(u8, bytes, "concept/{{_key}}") == null);
+        bytes[0] ^= 1;
+        try file.writePositionalAll(io, bytes[0..1], tail.offset);
+        try std.testing.expectError(error.InvalidMetadataBatch, archive.finish(alloc));
+    }
 }
 
 test "portable backup native resolver authority retains heads policy and queue indexes" {

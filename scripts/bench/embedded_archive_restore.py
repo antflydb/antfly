@@ -277,16 +277,23 @@ def parse_profile(stderr):
         events.append(event)
 
     labels = [event["phase"] for event in events]
+    # The current library splits file adoption from live runtime activation.
+    # Compare their sum with the single publication phase on older builds.
+    tail = ["populate_generation", "close_generation", "publish_generation"]
+    if "adopt_file" in labels:
+        tail.insert(2, "adopt_file")
     if (
         labels[:2] != ["prepare_generation", "stage_primary"]
-        or labels[-3:]
-        != ["populate_generation", "close_generation", "publish_generation"]
+        or labels[-len(tail) :] != tail
+        or any(labels.count(label) != 1 for label in tail)
         or "open_generation" not in labels
         or "activate_image" not in labels
         or "runUntilIdle" not in labels
     ):
         raise ValueError("incomplete native restore profile, check ANTFLY_LIBRARY")
-    if any("file_bytes" not in events[i] for i in (1, -2)):
+    if any(
+        "file_bytes" not in events[i] for i in (1, labels.index("close_generation"))
+    ):
         raise ValueError("missing staged generation file size")
     return events
 
@@ -330,7 +337,17 @@ def profiled_restore(root, destination=None, file_keyring=None, *, library=None)
         print(result.stderr, file=sys.stderr, end="")
         result.check_returncode()
     report = json.loads(result.stdout)
-    report["restore_phases"] = parse_profile(result.stderr)
+    phases = parse_profile(result.stderr)
+    report["restore_phases"] = phases
+    publication = phases[-2:] if phases[-2]["phase"] == "adopt_file" else phases[-1:]
+    closed = phases[-1 - len(publication)]
+    report["publication_ns"] = sum(event["ns"] for event in publication)
+    report["publication_rss_change_bytes"] = (
+        phases[-1]["rss_bytes"] - closed["rss_bytes"]
+    )
+    report["publication_new_peak_bytes"] = max(
+        0, phases[-1]["peak_rss_bytes"] - closed["peak_rss_bytes"]
+    )
     report["native_errors"] = native_errors(result.stderr)
     report["worker_retry_warnings"] = result.stderr.count(
         "derived worker retrying recoverable failure"
@@ -386,7 +403,11 @@ def compare(root, baseline, candidate, trials):
                     "restore_seconds",
                     "restore_cpu_seconds",
                     "peak_through_import_bytes",
+                    "publication_ns",
+                    "publication_rss_change_bytes",
+                    "publication_new_peak_bytes",
                     "peak_rss_bytes",
+                    "peak_through_verification_bytes",
                     "archive_restore_bytes_per_second",
                     "restored_file_bytes",
                 )

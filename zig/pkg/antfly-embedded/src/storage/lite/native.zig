@@ -3546,30 +3546,68 @@ pub const CatalogCursor = struct {
         self.* = undefined;
     }
 
-    pub fn nextRecordAlloc(self: *CatalogCursor, allocator: Allocator) !?OwnedCatalogRecord {
+    /// Borrowed only for the duration of visitNext. Both the catalog page
+    /// and any external value chain are read at the cursor's checkpoint.
+    pub const Value = struct {
+        chunks: ?*NativeFile.ValueChunkCursor,
+        inline_value: []const u8,
+        len: usize,
+
+        pub fn readInto(self: Value, out: []u8) !void {
+            if (out.len != self.len) return error.InvalidNativeValueChain;
+            if (self.chunks) |cursor| {
+                try cursor.readAllInto(out);
+            } else {
+                @memcpy(out, self.inline_value);
+            }
+        }
+    };
+
+    pub fn visitNext(self: *CatalogCursor, context: anytype, comptime visit: anytype) !bool {
         const file = self.index.file;
-        const key = (try self.next()) orelse return null;
+        const key = (try self.next()) orelse return false;
         defer file.allocator.free(key.key);
-        const value = if (key.page_id == 0) blk: {
-            // `next()` only ever returns a `page_id == 0` key once its own
-            // resolve of this exact key, at this exact checkpoint,
-            // already succeeded (§9.7c: a phantom resolve there is
-            // treated as absent and never surfaced as a key at all) --
-            // this second resolve, moments later with nothing able to
-            // have changed in between, is expected to agree. A `null`
-            // here would mean that invariant broke, not a legitimately
-            // absent key, so this stays a hard error rather than quietly
-            // skipping (which `nextRecordAlloc`'s own one-key-at-a-time
-            // contract has no loop to do safely).
-            const entry = (try file.redoOverlayEntryAt(self.overlay_root.?, self.overlay_mark, self.index.checkpoint.redo_folded_through, key.key)) orelse return error.InvalidNativeRedoRecord;
-            defer file.allocator.free(entry.value);
-            break :blk try file.catalogEntryValueAtCheckpointAlloc(allocator, entry, self.index.checkpoint);
-        } else blk: {
-            const entry = try decodeCatalogEntry(try self.records.read(file, file.allocator, self.index.checkpoint, key.page_id, .catalog));
-            break :blk try file.catalogEntryValueAtCheckpointAlloc(allocator, entry, self.index.checkpoint);
+        const checkpoint = self.index.checkpoint;
+        const overlay = key.page_id == 0;
+        // next already resolved this key at this mark. A missing overlay
+        // record here is inconsistent, never the end of a scan.
+        const entry = if (overlay)
+            (try file.redoOverlayEntryAt(self.overlay_root.?, self.overlay_mark, checkpoint.redo_folded_through, key.key)) orelse return error.InvalidNativeRedoRecord
+        else
+            try decodeCatalogEntry(try self.records.read(file, file.allocator, checkpoint, key.page_id, .catalog));
+        defer if (overlay) file.allocator.free(entry.value);
+        // Validate the root and length before allowing an allocation.
+        const external = entry.external_value_root_page != 0;
+        var chunks: NativeFile.ValueChunkCursor = undefined;
+        if (external) try chunks.initInto(file, entry.external_value_root_page, entry.external_value_len, checkpoint, true);
+        defer if (external) chunks.deinit();
+        try visit(context, key.key, Value{
+            .chunks = if (external) &chunks else null,
+            .inline_value = entry.value,
+            .len = if (external) entry.external_value_len else entry.value.len,
+        });
+        // Filtered namespaces used to be fully read before filtering, too.
+        if (external and chunks.remaining != 0) {
+            while (try chunks.next(null)) |_| {}
+        }
+        return true;
+    }
+
+    pub fn nextRecordAlloc(self: *CatalogCursor, allocator: Allocator) !?OwnedCatalogRecord {
+        const Copy = struct {
+            allocator: Allocator,
+            record: OwnedCatalogRecord = undefined,
+
+            fn visit(ctx: *@This(), key: []const u8, source: Value) !void {
+                const value = try ctx.allocator.alloc(u8, source.len);
+                errdefer ctx.allocator.free(value);
+                try source.readInto(value);
+                ctx.record = .{ .key = try ctx.allocator.dupe(u8, key), .value = value };
+            }
         };
-        errdefer allocator.free(value);
-        return .{ .key = try allocator.dupe(u8, key.key), .value = value };
+        var copy = Copy{ .allocator = allocator };
+        if (!try self.visitNext(&copy, Copy.visit)) return null;
+        return copy.record;
     }
 
     /// The caller owns the returned key, allocated with the native file
@@ -19718,6 +19756,16 @@ pub const NativeFile = struct {
             }
         }
 
+        fn readAllInto(self: *ValueChunkCursor, out: []u8) !void {
+            var offset: usize = 0;
+            while (try self.next(null)) |chunk| {
+                if (chunk.len > out.len - offset) return error.InvalidNativeValueChain;
+                @memcpy(out[offset..][0..chunk.len], chunk);
+                offset += chunk.len;
+            }
+            if (offset != out.len) return error.InvalidNativeValueChain;
+        }
+
         fn readAheadRemaining(self: *const ValueChunkCursor) usize {
             const position = self.value_length - self.remaining;
             return @min(self.remaining, (self.read_end orelse self.value_length) -| position);
@@ -22165,12 +22213,7 @@ pub const NativeFile = struct {
         defer cursor.deinit();
         const out = try allocator.alloc(u8, value_len);
         errdefer allocator.free(out);
-        var offset: usize = 0;
-        while (try cursor.next(null)) |chunk| {
-            @memcpy(out[offset..][0..chunk.len], chunk);
-            offset += chunk.len;
-        }
-        if (offset != value_len) return error.InvalidNativeValueChain;
+        try cursor.readAllInto(out);
         return out;
     }
 
