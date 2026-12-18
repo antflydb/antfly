@@ -136,6 +136,42 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_schedule(bad)
 
+        from hbc_replay_cuts import compare_record_deltas
+
+        def chain(logical):
+            extra = []
+            for i, depth in enumerate((1, 2, 3, 4, 1)):
+                rows = 2048 + 512 * i
+                if i:
+                    layout = "full" if i == 4 else "delta"
+                    scan = not logical or i == 4
+                    tag = f"checkpoint_component layout={layout} through={rows}"
+                    extra.append(f"{tag} kind=framing bytes={512 if scan else 1024}")
+                    if scan:
+                        extra.append(f"{tag} kind=quantized_directory bytes=512")
+                extra.append(
+                    f"checkpoint_record_view cut={i} through={rows} segments={depth} query_ns=20 placement_hash={'a' * 64} order_hash={'b' * 64}"
+                )
+            return measured.replace(
+                "rows=4096", "rows=4096 dims=64 query_hash=ff"
+            ).replace("1 passed", "\n".join(extra) + "\n1 passed")
+
+        control, logical = chain(False), chain(True)
+        self.assertEqual(
+            compare_record_deltas(control, logical)["control"]["delta_scan_bytes"], 1536
+        )
+        for bad in (
+            logical.replace("order_hash=b", "order_hash=c", 1),
+            logical.replace("placement_hash=a", "placement_hash=c", 1),
+            logical.replace("query_hash=ff", "query_hash=fe"),
+            logical.replace("wal=512", "wal=513"),
+            logical.replace("segments=3", "segments=2"),
+            logical.replace("framing bytes=1024", "framing bytes=1023", 1),
+            control,
+        ):
+            with self.assertRaises(ValueError):
+                compare_record_deltas(control, bad)
+
     def test_membership_compaction_keeps_centroid_pass_and_budget_fixed(self):
         from hbc_flatten import check_membership_pair
 
