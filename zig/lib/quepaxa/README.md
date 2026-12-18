@@ -530,7 +530,15 @@ Both engines deliver ordered commands to Antfly's existing state machine. The da
 
 Research and retrieval jobs capture a `GroupWorkAuthority` token when claiming an attempt. Every result chunk and the final job row carry that original token to the publication destination. The token binds the consensus engine, group ID, metadata incarnation, node and assignment. Raft compares the term and identity under its proposal lock. QuePaxa compares the committed owner and identity at the prefix on which it conditions the next slot. Restoring a rolled-back history requires provisioning a fresh incarnation before workers resume. [Worker claims and publication](../../pkg/antfly/src/api/research_jobs.zig)
 
-The data runtime's context maintenance asks whether the local node leads a group before planning work. Its proposal path treats an absent Raft runtime as local operation. A distributed QuePaxa host needs an explicit group-owner source at both points. The metadata service also admits some commands against an expected Raft term. An equivalent QuePaxa fence must be checked in log order at the mutation destination so a delayed proposal loses authority after handoff. External effect destinations need the same protection or an idempotent operation identity. [Data runtime](../../pkg/antfly/src/data/runtime.zig) and [metadata service](../../pkg/antfly/src/metadata/service.zig).
+Context maintenance captures shard authority before planning. The worker
+uses the same token for source proposals and outbox acknowledgments. Raft
+checks the local incarnation and term at proposal. QuePaxa validates the
+committed assignment through `batchOwned`. A dependent shard deduplicates
+inbox notices by digest, so a new source worker can retry delivery after
+a lost acknowledgment. The [shared context test](../../e2e/antfly/test_context_sources.py)
+reopens only a cold majority of metadata and data voters, leaving the original
+gateway offline. Updating the source alone rebuilds the dependent artifact
+on both engines. [Data runtime](../../pkg/antfly/src/data/runtime.zig)
 
 Antfly's QuePaxa metadata job adapter supplies the existing replicated job persistence interface. All four job application versions store the current worker node and generation in the metadata projection. Groups provisioned for `AFMJOBS2`, `AFMJOBS3`, or `AFMJOBS4` require a committed metadata incarnation to issue tokens and require a token to mutate agent job rows. The earlier `AFMJOBS1` retains its generation-only contract. A successful handoff assigns its committed slot index as the new generation. The adapter reserves the ownership key and admits document and agent job keys. The host owns the local apply cursor and chooses when a member should claim a new generation. [Metadata job adapter](../../pkg/antfly/src/metadata/quepaxa_jobs.zig).
 

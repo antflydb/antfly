@@ -16,9 +16,9 @@
 """Cross-table context sources on multi-shard tables over the public API.
 
 The producer echoes its rendered input, so each artifact shows exactly which
-context it was built from. Both tables span several Raft groups, so source
-notices cross groups and tables, resolution uses the routed read path, and
-rebuilds come from the leader-only maintenance job.
+context it was built from. Source notices cross replication groups
+and tables. Resolution uses routed reads and the shard worker rebuilds
+the dependent artifact.
 """
 
 from __future__ import annotations
@@ -188,8 +188,9 @@ def _status(response) -> int:
 
 
 @both_replication_backends
+@pytest.mark.parametrize("cold", [False, True], ids=["live", "cold-majority"])
 def test_hosted_context_maintenance_rebuilds_from_another_shard(
-    three_by_three_backup_cluster, echo_generator
+    three_by_three_backup_cluster, echo_generator, cold
 ):
     cluster = three_by_three_backup_cluster
     source = "context_source"
@@ -227,12 +228,14 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
         )
         registered.raise_for_status()
 
-        def write_title(title):
+        def write_title(title, *, recovered=False):
             _batch_cluster_docs_when_writable(
                 cluster,
                 session,
                 source,
                 inserts={"org": {"org": "acme", "title": title}},
+                offline_data=(0,) if recovered else (),
+                offline_metadata=0 if recovered else None,
             )
 
         def output_contains(title, *, excludes=""):
@@ -262,7 +265,13 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
             echo_generator.errors,
             cluster.debug_logs(),
         )
-        write_title("Acme Beta")
+        if cold:
+            # The new source mutation must discover the original dependency
+            # without another write to the dependent or the original gateway.
+            cluster.restart_cold_majority(metadata=True)
+            cluster.restart_cold_majority(metadata=False)
+            base = cluster.data_api_urls[1]
+        write_title("Acme Beta", recovered=cold)
         assert wait_until(
             lambda: output_contains("Acme Beta", excludes="Acme Alpha"), timeout_s=90
         ), (echo_generator.inputs, echo_generator.errors, cluster.debug_logs())
