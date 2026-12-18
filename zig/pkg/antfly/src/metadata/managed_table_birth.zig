@@ -151,6 +151,7 @@ pub const PointRoute = struct {
     /// The persisted compare-and-swap counter when the routed revision also
     /// includes SQL catalog changes. Never use this value to sign a grant.
     administrative_grant_revision: ?u64 = null,
+    confirm_document_grant: bool = false,
     range: keys.SnapshotBinding,
     cohort_digest: [32]u8,
     primary_policy: [16]u8,
@@ -195,6 +196,8 @@ pub const PointRoute = struct {
                 self.grant_authority != null
             else if (comptime std.mem.eql(u8, field, "administrative_grant_revision"))
                 self.administrative_grant_revision != null
+            else if (comptime std.mem.eql(u8, field, "confirm_document_grant"))
+                self.confirm_document_grant
             else if (comptime std.mem.eql(u8, field, "sql_authority"))
                 self.sql_authority != null
             else

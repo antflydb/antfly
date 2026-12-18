@@ -6535,8 +6535,47 @@ Managed document and SQL point reads recheck the local authorization
 revision, user instance and credential after the data response. SQL
 range reads retain the admitting credential and repeat the check before
 accepting each page. A local policy change during a read invalidates the
-result. A document grant already sent to a different process can remain
-valid there until expiry or an administrative revision change.
+result.
+
+Metadata protocol 353 requires live confirmation for managed document
+point reads, writes and batches. Upgrade the coordinators and voters
+before activating it. Earlier protocols allow a grant already sent to
+another process to remain valid until expiry or an administrative
+revision change.
+
+The issuing data process registers the signed grant digest and caller
+for the lifetime of one RPC, including its permitted retries. A voter
+resolves the issuer's node and store through the cluster directory.
+It challenges the issuer before admitting a write or read and again
+before returning a row or absence. The issuer checks the credential,
+user instance and authorization revision under its mutation lock.
+Receipts bind a fresh nonce, the issuer, the registration and the
+grant digest. Local issuers perform the same check directly. Expired
+registrations, issuer restart, missing confirmation or an unavailable
+issuer prevent admission. A regrant requires a new request. Each
+coordinator still owns its own users and roles. A revocation on one
+coordinator does not edit another coordinator's independent accounts.
+Writes already admitted to Raft continue through deterministic replay.
+
+The query coordinator also carries its release check through derived
+search requests. It checks source and graph permissions before rendering
+custom reranker templates and again before handing candidates to the
+model. A denial prevents fallback delivery on that admission.
+For locally authenticated requests, agent generation checks the
+credential and admission revision before and after each model chain.
+Retrieval and research repeat this check before returning buffered
+answers or writing events to the client. A stream already in progress
+ends with a fixed `Forbidden` error event on revocation. The checks cover future
+handoffs. They cannot retract results already sent to a client or
+provider.
+
+The six-process [managed enrollment test](e2e/antfly/test_managed_enrollment.py)
+revokes read and write roles at the issuing node while another voter
+requests confirmation. It checks that the rejected batch leaves the
+original row intact and that regranting access cannot revive an old
+request. The [encrypted Raft retrieval test](e2e/antfly/test_context_sources_auth.py)
+removes the reader's table permission while a local model fixture is
+answering. The client receives HTTP 403 without the source or answer.
 
 From metadata protocol 352, relational routes add the current SQL
 catalog revision to the table's persisted grant counter. Both point and

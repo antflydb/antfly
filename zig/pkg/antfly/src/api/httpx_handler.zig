@@ -857,9 +857,26 @@ const CachedAuthenticatedIdentity = struct {
 /// event. Synchronous writes provide bounded transport backpressure while
 /// the handler retains its request, identity, and query-admission lifetimes.
 const RetrievalSseSink = struct {
+    admission: ?ApiHttpServer.ManagedReadFence = null,
     context: *httpx.Context,
     writer: ?httpx.Context.StreamWriter = null,
     failed: bool = false,
+    revoked: bool = false,
+
+    fn revalidate(self: *@This()) !void {
+        if (self.revoked) return error.Forbidden;
+        const admission = self.admission orelse return;
+        admission.checkAgent() catch {
+            // Headers may already be committed. Never forward an upstream
+            // diagnostic or leave a client waiting for the final chunk.
+            if (self.writer) |*writer| {
+                try writer.writeEvent("error", "{\"error\":\"Forbidden\"}");
+                try self.close();
+                self.revoked = true;
+            }
+            return error.Forbidden;
+        };
+    }
 
     fn iface(self: *@This()) retrieval_agent.EventSink {
         return .{ .sse_only = true, .ptr = self, .emit_json_fn = emitJson };
@@ -869,7 +886,11 @@ const RetrievalSseSink = struct {
         const self: *@This() = @ptrCast(@alignCast(raw));
         errdefer self.failed = true;
         if (self.context.isCancellationRequested()) return error.Canceled;
-        if (self.writer == null) self.writer = try self.context.streamResponse(200);
+        try self.revalidate();
+        if (self.writer == null) {
+            self.writer = try self.context.streamResponse(200);
+            try self.revalidate();
+        }
         try self.writer.?.writeEvent(name, json);
     }
 
@@ -883,7 +904,7 @@ const RetrievalSseSink = struct {
     }
 
     fn close(self: *@This()) !void {
-        if (self.writer) |*writer| try writer.close();
+        if (!self.revoked) if (self.writer) |*writer| try writer.close();
     }
 };
 
@@ -1156,6 +1177,7 @@ const AgentQueryRunner = struct {
 /// Request-scoped generation for native agents. Every model round is a
 /// cancellation and deadline boundary.
 const AgentGenerationRunner = struct {
+    admission: ?ApiHttpServer.ManagedReadFence = null,
     chatgpt: ?*@import("antfly_local_sources").chatgpt_manager.Manager = null,
     personal_owner: ?[]const u8 = null,
     chatgpt_pin: ?@import("antfly_local_sources").chatgpt_manager.Pin = null,
@@ -1178,6 +1200,7 @@ const AgentGenerationRunner = struct {
     fn check(raw: *anyopaque) !void {
         const runner: *@This() = @ptrCast(@alignCast(raw));
         try runner.request_context.check();
+        if (runner.admission) |admission| try admission.checkAgent();
     }
 
     fn executeChain(
@@ -1194,8 +1217,8 @@ const AgentGenerationRunner = struct {
             if (runner.chatgpt_pin == null) runner.chatgpt_pin = try manager.pinWithContext(owner, id, runner.request_context);
             try runner.chatgpt_pin.?.check(id);
         };
-        // Each model round is a cancellation and deadline boundary.
-        try runner.request_context.check();
+        // Pinning a provider can block after the outer admission check.
+        try check(ptr);
         var client = httpx.Client.initWithConfig(a, runner.io, .{ .keep_alive = false });
         defer client.deinit();
         return try generating_runtime.executeChainWithOptions(a, &client, chain, .{
@@ -2090,6 +2113,10 @@ pub const AntflyApiHandler = struct {
         else
             try server.post(internal_routes.managed_cohort_attest, httpx.Handler.bind(self, internalManagedCohortAttest));
         const point_read = @import("managed_point_operations.zig");
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(point_read.confirm_path, 2048, httpx.Handler.bind(self, internalManagedConfirmation))
+        else
+            try server.post(point_read.confirm_path, httpx.Handler.bind(self, internalManagedConfirmation));
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(point_read.read_path, point_read.max_request_bytes, httpx.Handler.bind(self, internalManagedPointRead))
         else
@@ -5658,6 +5685,25 @@ pub const AntflyApiHandler = struct {
         errdefer reply.deinit();
         try reply.headers.set(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_committed);
         return reply;
+    }
+
+    fn internalManagedConfirmation(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const ops = @import("managed_point_operations.zig");
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return unauthorizedResponse(ctx);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "challenge required");
+        if (body.len > 2048) return textResponse(ctx, 413, "challenge too large");
+        const challenge = std.json.parseFromSliceLeaky(ops.Challenge, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid challenge");
+        const cfg = &self.api_server.cfg;
+        const coordinator = cfg.managed_coordinator orelse return textResponse(ctx, 403, "unavailable");
+        const manager = cfg.user_manager orelse return textResponse(ctx, 403, "unavailable");
+        const secret = cfg.managed_grant_secret orelse return textResponse(ctx, 403, "unavailable");
+        if (!std.meta.eql(challenge.confirmation.coordinator, coordinator)) return textResponse(ctx, 403, "wrong issuer");
+        manager.confirmDocumentGrant(challenge.confirmation.id, challenge.digest) catch return textResponse(ctx, 403, "grant expired");
+        return textResponse(ctx, 200, try ctx.allocator.dupe(u8, &challenge.receipt(secret)));
     }
 
     fn internalManagedPointRead(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -11160,6 +11206,7 @@ pub const AntflyApiHandler = struct {
         const personal_owner = self.personalOwner(ctx, authenticated_identity) catch null;
         defer if (personal_owner) |owner| ctx.allocator.free(owner);
         var generation_runner = RetrievalGenerationRunner{
+            .admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity),
             .chatgpt = if (self.api_server.connectorCapabilities().chatgpt.enabled) self.api_server.cfg.chatgpt else null,
             .personal_owner = personal_owner,
             .antfly_provider = self.api_server.antfly_provider,
@@ -11178,13 +11225,18 @@ pub const AntflyApiHandler = struct {
             .authenticated_identity = authenticated_identity,
             .request_context = generation_runner.request_context,
         };
-        var sink = RetrievalSseSink{ .context = ctx };
+        var sink = RetrievalSseSink{ .context = ctx, .admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity) };
         const retrieval_resp = retrieval_agent.executeWithEventSink(alloc, query_runner.iface(), generation_runner.iface(), body_data, sink.iface()) catch |err| {
             if (sink.writer != null) {
                 // Headers are committed. Report application errors in-band;
                 // transport/cancellation failures must close the connection,
                 // never attempt to send a second HTTP response.
+                if (sink.revoked) return ctx.response.build();
                 if (sink.failed or ctx.isCancellationRequested()) return err;
+                sink.revalidate() catch |failure| {
+                    if (sink.revoked) return ctx.response.build();
+                    return failure;
+                };
                 if (std.mem.startsWith(u8, @errorName(err), "ChatGPT")) {
                     const json = try std.json.Stringify.valueAlloc(ctx.allocator, .{ .@"error" = @errorName(err), .manage_usage_url = "https://chatgpt.com/settings/usage", .upstream = generation_runner.chatgpt_failure.summary() }, .{});
                     defer ctx.allocator.free(json);
@@ -11256,6 +11308,9 @@ pub const AntflyApiHandler = struct {
             };
         };
         defer alloc.free(retrieval_resp.body);
+        if (sink.writer == null) {
+            if (sink.admission) |admission| admission.checkAgent() catch return jsonErrorResponse(ctx, 403, "forbidden");
+        }
         if (sink.writer != null) {
             try sink.close();
             return ctx.response.build();
@@ -11294,6 +11349,7 @@ pub const AntflyApiHandler = struct {
                 .request_context = request_context,
             },
             .generation = .{
+                .admission = ApiHttpServer.ManagedReadFence.agent(identity),
                 .antfly_provider = self.api_server.antfly_provider,
                 .secret_store = self.api_server.cfg.secret_store,
                 .io = self.api_server.inferenceIo(),
@@ -11384,13 +11440,18 @@ pub const AntflyApiHandler = struct {
         defer self.releasePublicOperation("researchAgent");
 
         var runners = self.agentRunners(ctx, source, authenticated_identity, research_agent.deadlineMs(alloc, body_data));
-        var sink = RetrievalSseSink{ .context = ctx };
+        var sink = RetrievalSseSink{ .context = ctx, .admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity) };
         const response = research_agent.execute(alloc, runners.query.iface(), runners.generation.iface(), body_data, sink.iface(), .{
             .deadline_ns = runners.generation.request_context.deadline_ns,
             .state_key = try self.api_server.researchStateKey(ctx.io),
         }) catch |err| {
             if (sink.writer != null) {
+                if (sink.revoked) return ctx.response.build();
                 if (sink.failed or ctx.isCancellationRequested()) return err;
+                sink.revalidate() catch |failure| {
+                    if (sink.revoked) return ctx.response.build();
+                    return failure;
+                };
                 if (std.mem.startsWith(u8, @errorName(err), "ChatGPT")) {
                     const json = try std.json.Stringify.valueAlloc(ctx.allocator, .{ .@"error" = @errorName(err), .manage_usage_url = "https://chatgpt.com/settings/usage", .upstream = runners.generation.chatgpt_failure.summary() }, .{});
                     defer ctx.allocator.free(json);
@@ -11402,6 +11463,9 @@ pub const AntflyApiHandler = struct {
             return researchErrorResponse(ctx, err);
         };
         defer alloc.free(response.body);
+        if (sink.writer == null) {
+            if (sink.admission) |admission| admission.checkAgent() catch return jsonErrorResponse(ctx, 403, "forbidden");
+        }
         if (sink.writer != null) {
             try sink.close();
             return ctx.response.build();

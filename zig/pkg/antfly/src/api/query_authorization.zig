@@ -34,6 +34,7 @@ pub const Membership = enum {
 const controls = .{
     "authorization_filter_query_json",
     "graph_table_read_authorizer",
+    "derived_release",
     "recorded_context_audience",
     "privacy_policy_version",
     "index_alias_fences",
@@ -371,6 +372,18 @@ pub fn Release(comptime Grant: type) type {
 
         const Self = @This();
 
+        pub fn checkpoint(self: *Self) ?Request.DerivedRelease {
+            if (self.grant == null) return null;
+            return .{ .ptr = self, .check = beforeHandoff };
+        }
+
+        fn beforeHandoff(ptr: *anyopaque) !void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            if (self.stream != .idle) return error.Forbidden;
+            errdefer self.stream = .failed;
+            try self.grant.?.revalidate();
+        }
+
         pub fn wrap(self: *Self, requested: ?response.Delivery) ?response.Delivery {
             if (self.grant == null) return requested;
             const original = requested orelse return null;
@@ -489,6 +502,14 @@ test "artifact graph expansion checks release before every owned or synchronous 
     const a = std.testing.allocator;
     var allowed = true;
     var gate = Release(Access){ .grant = .{ .allowed = &allowed } };
+    var model = Release(Access){ .grant = gate.grant };
+    const child = derive(.{ .derived_release = model.checkpoint() }, .retrieval, .{});
+    try child.derived_release.?.revalidate();
+    allowed = false;
+    try std.testing.expectError(error.Forbidden, child.derived_release.?.revalidate());
+    allowed = true;
+    // A reranker fallback cannot revive the denied admission.
+    try std.testing.expectError(error.Forbidden, model.finish(a, .{ .json = &.{} }));
     var wire = Sink{};
     var typed = Sink{};
     var graph = Sink{};

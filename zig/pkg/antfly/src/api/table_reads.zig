@@ -24041,11 +24041,27 @@ fn consumerTests() type {
             };
             var result = db_mod.types.SearchResult{ .alloc = alloc, .hits = &hits, .total_hits = 2 };
             var meta = query_api.QueryResponseMeta{};
-            _ = try applyReranker(alloc, .{
+            const Gate = struct {
+                remaining: usize,
+                fn check(ptr: *anyopaque) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.remaining == 0) return error.Forbidden;
+                    self.remaining -= 1;
+                }
+            };
+            var gate = Gate{ .remaining = hits.len };
+            const request = db_mod.types.SearchRequest{
                 .reranker = .{ .provider = .antfly, .model = "colqwen", .template = "{{body}}{{#if page}}{{media url=page}}{{/if}}" },
                 .reranker_query_text = "invoice total",
                 .limit = 2,
-            }, &result, &meta, .{ .antfly_provider = local });
+                .derived_release = .{ .ptr = &gate, .check = Gate.check },
+            };
+            // Both templates were authorized. Revoke before the model call.
+            try std.testing.expectError(error.Forbidden, applyReranker(alloc, request, &result, &meta, .{ .antfly_provider = local }));
+            try std.testing.expectEqual(@as(usize, 0), state.document_calls);
+            try std.testing.expectEqual(@as(usize, 0), state.text_calls);
+            gate.remaining = hits.len + 1;
+            _ = try applyReranker(alloc, request, &result, &meta, .{ .antfly_provider = local });
             try std.testing.expectEqual(@as(usize, 1), state.document_calls);
             try std.testing.expectEqual(@as(usize, 0), state.text_calls);
             try std.testing.expectEqualStrings("doc:2", result.hits[0].id);

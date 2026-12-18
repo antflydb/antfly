@@ -1761,6 +1761,7 @@ pub const ApiHttpServerConfig = struct {
     sql_preparation_issuer: ?[]const u8 = null,
     /// Dedicated credential for coordinator-to-owner managed row grants.
     managed_grant_secret: ?[]const u8 = null,
+    managed_coordinator: ?@import("managed_point_operations.zig").Coordinator = null,
     trusted_principal_secret: ?[]const u8 = null,
     trusted_principal_issuer: ?[]const u8 = null,
     setting_authority_secret: ?[]const u8 = null,
@@ -2359,6 +2360,7 @@ pub const AuthenticatedIdentity = struct {
     /// intersect the request's admitted permission snapshot with this live
     /// policy source so revocation can take effect within a long request.
     live_user_manager: ?*usermgr.UserManager = null,
+    admitted_revision: ?u64 = null,
     bound_policy_roles: ?[32]u8 = null,
     catalog_aliases: []CatalogAlias = &.{},
     /// Stable identity of the credential that authenticated this request.
@@ -10416,6 +10418,7 @@ pub const ApiHttpServer = struct {
 
         const value = request.authorization orelse return error.Unauthorized;
         const manager = self.cfg.user_manager orelse return error.Unauthorized;
+        const admission_revision = manager.authorization_revision.load(.acquire);
 
         if (std.mem.startsWith(u8, value, "Basic ")) {
             const encoded = value["Basic ".len..];
@@ -10436,6 +10439,7 @@ pub const ApiHttpServer = struct {
             defer self.alloc.free(credential_principal);
             var identity = try cloneAuthenticatedIdentity(self.alloc, user.username, credential_principal, manager_permissions, manager_row_filters, user.metadata_json, manager_roles);
             identity.live_user_manager = manager;
+            identity.admitted_revision = admission_revision;
             identity.user_instance_id = user.instance_id;
             return identity;
         }
@@ -10453,6 +10457,7 @@ pub const ApiHttpServer = struct {
             defer self.alloc.free(credential_principal);
             var identity = try cloneAuthenticatedIdentity(self.alloc, validated.username, credential_principal, validated.permissions, validated.row_filter, validated.metadata_json, validated.roles);
             identity.live_user_manager = manager;
+            identity.admitted_revision = admission_revision;
             identity.user_instance_id = validated.user_instance_id;
             return identity;
         }
@@ -10792,7 +10797,25 @@ pub const ApiHttpServer = struct {
     // Capture before grant issuance. Check after network I/O, before the
     // caller accepts a result (including a missing row or an empty page).
     // No user-manager lock may be held while a shard is executing.
-    const ManagedReadFence = struct {
+    pub const ManagedReadFence = struct {
+        /// Agent runs borrow the identity for their lifetime. Upstream identities
+        /// without a local credential retain their existing issuer policy.
+        pub fn agent(identity: ?AuthenticatedIdentity) ?ManagedReadFence {
+            const user = identity orelse return null;
+            const manager = user.live_user_manager orelse return null;
+            return .{
+                .manager = manager,
+                .revision = user.admitted_revision orelse manager.authorization_revision.load(.acquire),
+                .username = user.username,
+                .instance = user.user_instance_id orelse @splat(0),
+                .credential = user.credential_principal,
+            };
+        }
+
+        pub fn checkAgent(self: ManagedReadFence) !void {
+            try self.manager.confirmReadRevision(self.revision, self.username, self.instance, self.credential);
+        }
+
         manager: *usermgr.UserManager,
         revision: u64,
         username: []const u8,
@@ -10800,14 +10823,14 @@ pub const ApiHttpServer = struct {
         credential: []const u8,
 
         fn capture(identity: *const AuthenticatedIdentity) !ManagedReadFence {
-            const manager = identity.live_user_manager orelse return error.RowPolicyAuthenticationRequired;
-            return .{
-                .manager = manager,
-                .revision = manager.authorization_revision.load(.acquire),
-                .username = identity.username,
-                .instance = identity.user_instance_id orelse return error.RowPolicyAuthenticationRequired,
-                .credential = identity.credential_principal,
-            };
+            if (identity.user_instance_id == null) return error.RowPolicyAuthenticationRequired;
+            return agent(identity.*) orelse error.RowPolicyAuthenticationRequired;
+        }
+
+        fn register(self: ManagedReadFence, server: *ApiHttpServer, route: managed_birth.PointRoute, grant: []const u8) !?managed_points.Confirmation {
+            if (!route.confirm_document_grant) return null;
+            const coordinator = server.cfg.managed_coordinator orelse return error.ReadUnavailable;
+            return .{ .coordinator = coordinator, .id = try self.manager.registerDocumentGrant(self.revision, self.username, self.instance, self.credential, managed_points.grantDigest(grant)) };
         }
 
         fn retain(self: ManagedReadFence, arena: std.mem.Allocator) !ManagedReadFence {
@@ -10819,7 +10842,7 @@ pub const ApiHttpServer = struct {
 
         fn confirm(self: ManagedReadFence, context: api_operation.RequestContext) !void {
             try context.ensureActive();
-            try self.manager.confirmReadRevision(self.revision, self.username, self.instance, self.credential);
+            try self.checkAgent();
         }
     };
 
@@ -10840,11 +10863,14 @@ pub const ApiHttpServer = struct {
             std.crypto.secureZero(u8, grant);
             self.alloc.free(grant);
         }
+        const confirmation = try fence.register(self, route, grant);
+        defer if (confirmation) |live| fence.manager.releaseDocumentGrant(live.id);
         const client = try self.managedPointClient();
         var result = try client.read(alloc, route, .{
             .lookup = lookup,
             .expected = route.range,
             .grant = grant,
+            .confirmation = confirmation,
             .minimum_index = minimum_index,
             .decrypt = decrypt,
         }, context);
@@ -11336,16 +11362,20 @@ pub const ApiHttpServer = struct {
         var parsed = try self.resolveManagedPointRoute(alloc, serving_lookup, context);
         defer parsed.deinit();
         const route = parsed.value orelse return error.ReadUnavailable;
+        const fence = try ManagedReadFence.capture(identity);
         const grant = try self.signManagedDocumentPointGrant(identity, lookup.target, route, .write, false);
         defer {
             std.crypto.secureZero(u8, grant);
             self.alloc.free(grant);
         }
+        const confirmation = try fence.register(self, route, grant);
+        defer if (confirmation) |live| fence.manager.releaseDocumentGrant(live.id);
         const client = try self.managedPointClient();
         return client.write(alloc, route, .{
             .lookup = serving_lookup,
             .expected = route.range,
             .grant = grant,
+            .confirmation = confirmation,
             .row = row,
         }, context);
     }
@@ -11371,6 +11401,7 @@ pub const ApiHttpServer = struct {
         const route = selected.value orelse return false;
         const authority = route.grant_authority orelse return error.ReadUnavailable;
         if (authority.kind != .document) return false;
+        const fence = try ManagedReadFence.capture(identity);
         const grant = try self.signManagedDocumentPointGrant(identity, target, route, .write, false);
         defer {
             std.crypto.secureZero(u8, grant);
@@ -11392,11 +11423,14 @@ pub const ApiHttpServer = struct {
             };
             filled += 1;
         }
+        const confirmation = try fence.register(self, route, grant);
+        defer if (confirmation) |live| fence.manager.releaseDocumentGrant(live.id);
         const client = try self.managedPointClient();
         _ = try client.write(alloc, route, .{
             .lookup = lookup,
             .expected = route.range,
             .grant = grant,
+            .confirmation = confirmation,
             .row = null,
             .rows = mutations,
         }, context);
@@ -12354,6 +12388,7 @@ pub const ApiHttpServer = struct {
         if (delegation.instance.len != 32) return revoked;
         var instance: [16]u8 = undefined;
         _ = std.fmt.hexToBytes(&instance, delegation.instance) catch return revoked;
+        const admission_revision = manager.authorization_revision.load(.acquire);
         var authority = manager.delegatedCredentialSnapshot(delegation.username, instance, delegation.principal) catch |err| switch (err) {
             error.ApiKeyExpired, error.ApiKeyNotFound, error.UserNotFound => return revoked,
             else => return err,
@@ -12361,6 +12396,7 @@ pub const ApiHttpServer = struct {
         defer authority.deinit(manager.alloc);
         var identity = try cloneAuthenticatedIdentity(self.alloc, authority.username, delegation.principal, authority.permissions, authority.row_filter, authority.metadata_json, authority.roles);
         identity.live_user_manager = manager;
+        identity.admitted_revision = admission_revision;
         identity.user_instance_id = instance;
         return identity;
     }
@@ -12667,6 +12703,7 @@ pub const ApiHttpServer = struct {
             .retrieval => 5 * std.time.ms_per_min,
         };
         var generation_runner = ServerAgentGenerationRunner{
+            .admission = ManagedReadFence.agent(identity),
             .antfly_provider = self.antfly_provider,
             .secret_store = self.cfg.secret_store,
             .inference_api_key = self.cfg.inference_api_key,
@@ -12882,6 +12919,7 @@ pub const ApiHttpServer = struct {
     /// Generation runner for server-executed agents. `closing` lets durable
     /// job passes stop at the next generation boundary during shutdown.
     pub const ServerAgentGenerationRunner = struct {
+        admission: ?ManagedReadFence = null,
         antfly_provider: ?managed_embedder.AntflyProvider,
         secret_store: ?*common_secrets.FileStore,
         inference_api_key: ?[]const u8,
@@ -12901,6 +12939,7 @@ pub const ApiHttpServer = struct {
             const runner: *@This() = @ptrCast(@alignCast(raw));
             try runner.io.checkCancel();
             if (runner.closing) |closing| if (closing.load(.acquire)) return error.Cancelled;
+            if (runner.admission) |admission| try admission.checkAgent();
             if (platform_time.monotonicNs() >= runner.deadline_ns) return error.RequestDeadlineExceeded;
         }
 
@@ -12948,6 +12987,7 @@ pub const ApiHttpServer = struct {
         const RetrievalGenerationRunner = ServerAgentGenerationRunner;
 
         var generation_runner = RetrievalGenerationRunner{
+            .admission = ManagedReadFence.agent(authenticated_identity),
             .antfly_provider = self.antfly_provider,
             .secret_store = self.cfg.secret_store,
             .inference_api_key = self.cfg.inference_api_key,
@@ -12968,6 +13008,7 @@ pub const ApiHttpServer = struct {
         };
 
         const RetrievalA2aSink = struct {
+            admission: ?ManagedReadFence,
             queue: *a2a.EventQueue,
             task_id: []const u8,
             context_id: []const u8,
@@ -12978,6 +13019,7 @@ pub const ApiHttpServer = struct {
 
             fn emitJson(ptr_inner: *anyopaque, event_alloc: std.mem.Allocator, event_name: []const u8, json: []const u8) !void {
                 const sink: *@This() = @ptrCast(@alignCast(ptr_inner));
+                if (sink.admission) |admission| try admission.checkAgent();
                 const parsed: std.json.Value = std.json.parseFromSliceLeaky(std.json.Value, event_alloc, json, .{}) catch .{ .string = try event_alloc.dupe(u8, json) };
 
                 if (std.mem.eql(u8, event_name, "error")) {
@@ -13003,6 +13045,7 @@ pub const ApiHttpServer = struct {
         };
 
         var sink = RetrievalA2aSink{
+            .admission = generation_runner.admission,
             .queue = queue,
             .task_id = task_id,
             .context_id = context_id,
@@ -20286,7 +20329,8 @@ pub const ApiHttpServer = struct {
             var release = ReadRelease{ .identity = identity };
             const admitted = identity orelse return release;
             const manager = admitted.live_user_manager orelse return release;
-            release.revision = manager.authorization_revision.load(.acquire);
+            release.revision = admitted.admitted_revision orelse manager.authorization_revision.load(.acquire);
+            if (release.revision != manager.authorization_revision.load(.acquire)) return error.Forbidden;
             if (admitted.user_instance_id) |instance| {
                 release.snapshot = manager.delegatedCredentialSnapshot(admitted.username, instance, admitted.credential_principal) catch |err| switch (err) {
                     error.StoredDestinationAuthorizationRevoked, error.ApiKeyExpired, error.ApiKeyNotFound, error.UserNotFound => return error.Forbidden,
@@ -20653,6 +20697,7 @@ pub const ApiHttpServer = struct {
                 .catalog = if (catalog_graph) &graph_binding else null,
             } else null,
         };
+        query_req.req.derived_release = release.checkpoint();
         const guarded_delivery = release.wrap(delivery);
         const lake_request: api_operation.RequestContext = .{ .deadline_ns = request_deadline_ns, .cancellation = cancellation orelse .none };
         if (try self.queryTableDefinition(resolver.arena, resolver, table_name, lake_request)) |table| {
@@ -46461,7 +46506,12 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 if (parsed.value.decrypt) self.decrypted += 1;
                 if (self.revoke_on_read) |manager| {
                     self.revoke_on_read = null;
+                    const live = parsed.value.confirmation orelse return error.TestUnexpectedResult;
+                    const digest = points.grantDigest(parsed.value.grant);
+                    try manager.confirmDocumentGrant(live.id, digest);
+                    try std.testing.expectError(error.Forbidden, manager.confirmDocumentGrant(live.id, @splat(0)));
                     try manager.removeRoleFromUser("clinician", "clinical");
+                    try std.testing.expectError(error.Forbidden, manager.confirmDocumentGrant(live.id, digest));
                 }
                 if (!self.managed_row_exists) return .{ .status = 404, .body = try alloc.dupe(u8, "row not found") };
                 return .{ .status = 200, .body = try (points.Row{
@@ -46565,6 +46615,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         .auth_enabled = true,
         .user_manager = &auth.manager,
         .managed_grant_secret = Fixture.secret,
+        .managed_coordinator = .{ .node_id = 3, .store_id = 4 },
         .internal_service_secret = "different-internal-service-secret",
         .internal_service_issuer = "node",
         .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute, .execute_stream = Fixture.stream } },
@@ -46579,9 +46630,14 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     try auth.manager.addRoleToUser("clinician", "clinical");
     // The remote owner already verified this grant. A local revocation
     // during its response must still prevent delivery of the private bytes.
+    fixture.route.confirm_document_grant = true;
+    const agent_fence = ApiHttpServer.ManagedReadFence.agent(identity).?;
+    try agent_fence.checkAgent();
     fixture.revoke_on_read = &auth.manager;
     try std.testing.expectError(error.Forbidden, server.readManagedDocumentPoint(a, &identity, lookup, 8, true, .{}));
     try std.testing.expect(fixture.revoke_on_read == null);
+    try std.testing.expectError(error.Forbidden, agent_fence.checkAgent());
+    try std.testing.expectEqual(@as(usize, 0), auth.manager.document_reads.count());
     try auth.manager.addRoleToUser("clinician", "clinical");
     fixture.route.publication.grant_revision += 1;
     {
@@ -46592,6 +46648,8 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     const producer: api_operation.RequestContext = .{ .forbid_managed_field_decryption = true };
     try std.testing.expectError(error.Forbidden, server.readManagedDocumentPoint(a, &identity, lookup, 8, true, producer));
     const receipt = try server.writeManagedDocumentPoint(a, &identity, lookup, null, .{});
+    try std.testing.expectEqual(@as(usize, 0), auth.manager.document_reads.count());
+    fixture.route.confirm_document_grant = false;
     try std.testing.expectEqual(@as(u64, 9), receipt.index);
     fixture.route.grant_authority.?.kind = .relational;
     try std.testing.expectError(error.Forbidden, server.writeManagedDocumentPoint(a, &identity, lookup, null, .{}));
@@ -69536,6 +69594,7 @@ pub fn cloneCatalogIdentity(alloc: std.mem.Allocator, identity: ?AuthenticatedId
     owned.trusted_changefeed_owner = value.trusted_changefeed_owner;
     owned.mcp_creation_discovery = value.mcp_creation_discovery;
     owned.live_user_manager = value.live_user_manager;
+    owned.admitted_revision = value.admitted_revision;
     owned.user_instance_id = value.user_instance_id;
     owned.bound_policy_roles = value.bound_policy_roles;
     for (value.catalog_aliases) |alias| try appendCatalogAlias(alloc, &owned, alias.logical, alias.physical);

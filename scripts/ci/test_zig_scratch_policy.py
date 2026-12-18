@@ -818,6 +818,80 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             )
             self.assertIn("checkManagedRangeRoute(", flow[delivery:])
 
+    def test_model_handoffs_recheck_the_original_admission(self):
+        api = ROOT / "antfly/src/api"
+        server = (api / "http_server.zig").read_text()
+        handlers = (api / "httpx_handler.zig").read_text()
+        for source, runner in (
+            (server, "ServerAgentGenerationRunner"),
+            (handlers, "AgentGenerationRunner"),
+        ):
+            start = source.index(f"const {runner} = struct")
+            self.assertIn(
+                "admission.checkAgent()", function_flow(source[start:], "check")
+            )
+        retrieval = (api / "retrieval_agent.zig").read_text()
+        call = function_flow(
+            retrieval[retrieval.index("pub const GenerationRunner = struct") :],
+            "executeChain",
+        )
+        before, after = call.split("self.vtable.execute_chain(")
+        self.assertIn("tryself.check()", before)
+        self.assertIn("tryself.check()", after)
+        for sink, source, output in (
+            ("RetrievalSseSink", handlers, "writeEvent("),
+            ("RetrievalA2aSink", server, "queue.artifact("),
+        ):
+            emit = function_flow(
+                source[source.index(f"const {sink} = struct") :], "emitJson"
+            )
+            if sink == "RetrievalSseSink":
+                gate = function_flow(
+                    source[source.index(f"const {sink} = struct") :], "revalidate"
+                )
+                self.assertIn("admission.checkAgent()", gate)
+                self.assertIn("tryself.close()", gate)
+                self.assertIn("self.revalidate()", emit[: emit.index(output)])
+            else:
+                self.assertIn("admission.checkAgent()", emit[: emit.index(output)])
+        model = function_flow(
+            (api / "query_post_processing.zig").read_text(), "applyReranker"
+        )
+        before, after = model.split("documents.appendHit(")
+        self.assertIn("release.revalidate()", before)
+        self.assertIn(
+            "release.revalidate()", after[: after.index("rerankContentWithOptions(")]
+        )
+
+    def test_document_confirmation_covers_remote_reads_and_writes(self):
+        src = ROOT / "antfly/src"
+        server = (src / "api/http_server.zig").read_text()
+        for name in (
+            "readResolvedManagedDocumentPoint",
+            "writeManagedDocumentPoint",
+            "writeManagedDocumentBatch",
+        ):
+            flow = function_flow(server, name)
+            self.assertLess(
+                flow.index("ManagedReadFence.capture("),
+                flow.index("signManagedDocumentPointGrant("),
+            )
+            self.assertIn("fence.register(", flow)
+            self.assertIn("releaseDocumentGrant(", flow)
+            self.assertIn(".confirmation=confirmation", flow)
+        runtime = (src / "data/runtime.zig").read_text()
+        read = function_flow(runtime, "readManagedPointWithIssuer")
+        before, after = read.split("ranges.readPointRow(")
+        self.assertIn("confirmManagedDocument(", before)
+        self.assertIn(
+            "confirmManagedDocument(", after[: after.index("resultorelsereturnnull")]
+        )
+        write = function_flow(runtime, "writeManagedRowsWithIssuer")
+        self.assertLess(
+            write.index("confirmManagedDocument("),
+            write.index("ranges.writePointRowsWithOperation("),
+        )
+
     def test_consensus_owners_share_image_classification(self):
         src = ROOT / "antfly/src"
         for path in (

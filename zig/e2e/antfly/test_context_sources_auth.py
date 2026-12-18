@@ -101,7 +101,9 @@ def _verify_raft_table_keys(server, rings, markers):
             )
             assert report["store_id"] not in observed
             observed.add(report["store_id"])
-    assert len(observed) == 4 * len(groups) + 1
+    # Apply root and transaction sessions each own a key, plus the
+    # per-group apply, WAL, table and change-journal keys.
+    assert len(observed) == 4 * len(groups) + 2
     assert markers, "expected at least one source value to check on disk"
     _assert_markers_absent(root, markers)
 
@@ -3567,3 +3569,98 @@ def test_graph_target_rechecks_its_own_artifact_sources(
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     assert api.request_raw("DELETE", policy).status_code == 204
     check(True)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("derived_artifact_auth_api", ["encrypted-raft"], indirect=True)
+def test_retrieval_rechecks_grant_after_model_call(
+    derived_artifact_auth_api,
+    echo_generator,  # noqa: F811 - imported pytest fixture
+):
+    api = derived_artifact_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.create_table("answers", {"num_shards": 1})
+    marker = "restricted nebula"
+    api.batch_write(
+        "answers",
+        {
+            "inserts": {"doc:a": {"title": marker, "body": marker}},
+            "sync_level": "full_index",
+        },
+    )
+    reader = "answer_reader"
+    _create_user(api, reader, [("answers", "read")])
+    permissions = f"/auth/v1/users/{reader}/permissions"
+    answer = "classified generated answer"
+    revoke = threading.Event()
+    removed = threading.Event()
+
+    def reply(payload):
+        assert marker in json.dumps(payload)
+        if revoke.is_set():
+            result = api.request_raw(
+                "DELETE", permissions + "?resource=answers&resourceType=table"
+            )
+            assert result.status_code == 204, result.text
+            removed.set()
+        return json.dumps(
+            {
+                "choices": [{"message": {"role": "assistant", "content": answer}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+            }
+        ).encode()
+
+    echo_generator.reply = reply
+
+    def run(stream=False):
+        return requests.post(
+            api.url + "/agents/retrieval",
+            auth=(reader, reader),
+            json={
+                "query": "find nebula",
+                "stream": stream,
+                "generator": {
+                    "provider": "openai",
+                    "model": "gpt-4.1",
+                    "url": echo_generator.url,
+                    "api_key": "fixture-key",
+                },
+                "steps": {"generation": {}},
+                "queries": [
+                    {
+                        "table": "answers",
+                        "full_text_search": {"query": "body:nebula"},
+                        "limit": 5,
+                    }
+                ],
+            },
+            stream=stream,
+            timeout=30,
+        )
+
+    accepted = run()
+    assert accepted.status_code == 200, (accepted.text, echo_generator.errors)
+    assert accepted.json()["generation"] == answer
+    revoke.set()
+    denied = run()
+    assert removed.is_set(), (denied.text, echo_generator.errors)
+    assert denied.status_code == 403, denied.text
+    assert answer not in denied.text and marker not in denied.text
+
+    # A stream may already have delivered an authorized hit. Revocation
+    # during generation must stop the next handoff even after HTTP 200.
+    api.post(
+        permissions,
+        {"resource": "answers", "resource_type": "table", "type": "read"},
+    )
+    removed.clear()
+    with run(stream=True) as events:
+        assert events.status_code == 200
+        assert events.headers["Content-Type"].startswith("text/event-stream")
+        content = events.content.decode()
+        assert "event: error" in content and '"Forbidden"' in content
+        assert removed.is_set(), (content, echo_generator.errors)
+        assert "event: hit" in content
+        assert answer not in content
+        assert "event: generation" not in content
+        assert "event: done" not in content

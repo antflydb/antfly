@@ -107,6 +107,119 @@ def _reserve_enrollment_through_pgwire(conn, statement, enrollment_id):
     return receipt
 
 
+def _document_confirmation_cluster(resources):
+    class ConfirmationCluster(ManagedEnrollmentCluster):
+        def __init__(self, *args, **kwargs):
+            self.point_proxies = {}
+            self.before_confirmation = None
+            super().__init__(*args, **kwargs)
+
+        def _data_command(self, index):
+            if index not in self.point_proxies:
+                self.point_proxies[index] = record_traffic(
+                    resources,
+                    self.data_ports[index],
+                    "/internal/v1/managed/point-read-v1",
+                    deny=self._observe_confirmation,
+                )
+            return [
+                *super()._data_command(index),
+                "--api-advertise-url",
+                self.point_proxies[index][0],
+            ]
+
+        def _observe_confirmation(self, path, _body):
+            if (
+                path == "/internal/v1/managed/grant-confirm-v1"
+                and self.before_confirmation
+            ):
+                hook, self.before_confirmation = self.before_confirmation, None
+                hook()
+            return False
+
+        def check_remote_revocation(
+            self, session, document, memberships, admin, role, writer, expected
+        ):
+            # Issue through a process other than the voter that returned the row.
+            owner = next(
+                index
+                for index, (_, traffic) in self.point_proxies.items()
+                if any(
+                    status == 200 and body and body.get("decrypt")
+                    for _, _, status, body in traffic
+                )
+            )
+            issuer = (owner + 1) % len(memberships)
+            endpoint = document.replace(
+                self.data_api_urls[0], self.data_api_urls[issuer], 1
+            )
+            membership = memberships[issuer]
+
+            def authorize():
+                requests.post(
+                    membership, auth=admin, json={"role": role}, timeout=5
+                ).raise_for_status()
+
+            def revoke():
+                requests.delete(
+                    membership, auth=admin, params={"role": role}, timeout=5
+                ).raise_for_status()
+
+            def read():
+                return session.get(endpoint, params={"decrypt": "true"}, timeout=5)
+
+            if issuer != 0:
+                authorize()
+            assert read().json() == expected
+            _, traffic = self.point_proxies[owner]
+            prior = next(
+                body
+                for _, _, status, body in reversed(traffic)
+                if status == 200 and body and body["decrypt"]
+            )
+            assert "confirmation" in prior
+            self.before_confirmation = revoke
+            denied = read()
+            assert self.before_confirmation is None
+            assert denied.status_code == 403, denied.text
+            assert expected["notes"] not in denied.text
+            authorize()
+            assert read().json() == expected
+            for request in (
+                prior,
+                {k: v for k, v in prior.items() if k != "confirmation"},
+            ):
+                replay = requests.post(
+                    self.point_proxies[owner][0] + "/internal/v1/managed/point-read-v1",
+                    headers=internal_service_headers(),
+                    json=request,
+                    timeout=5,
+                )
+                assert replay.status_code == 403, replay.text
+
+            def revoke_write():
+                requests.delete(
+                    membership, auth=admin, params={"role": writer}, timeout=5
+                ).raise_for_status()
+
+            self.before_confirmation = revoke_write
+            rejected = session.post(
+                endpoint.removesuffix("/documents/visit-a") + "/batch",
+                json={"inserts": {"visit-a": {**expected, "visits": 98}}},
+                timeout=5,
+            )
+            assert self.before_confirmation is None
+            assert rejected.status_code == 403, rejected.text
+            requests.post(
+                membership, auth=admin, json={"role": writer}, timeout=5
+            ).raise_for_status()
+            assert read().json() == expected
+            if issuer != 0:
+                revoke()
+
+    return ConfirmationCluster
+
+
 def _enrollment_cluster_with_restore_gate(resources):
     class RestoreGateCluster(ManagedEnrollmentCluster):
         def __init__(self, *args, **kwargs):
@@ -1127,7 +1240,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         }
         tables = api + "/databases/default/namespaces/public/tables/enrolled_records"
         user_endpoints = [api]
-        if checkpoint_table_id is not None:
+        if checkpoint_table_id is not None or hasattr(self, "point_proxies"):
             # Checkpoint workloads send writes directly to the current leader.
             # Each data process has its own HTTP user and role store.
             user_endpoints = self.data_api_urls
@@ -1213,6 +1326,16 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 )
             else:
                 assert private.json() == private_row
+            if hasattr(self, "point_proxies"):
+                self.check_remote_revocation(
+                    session,
+                    document,
+                    memberships,
+                    admin,
+                    decrypt_role,
+                    writer_role,
+                    private_row,
+                )
             assert private.headers["Cache-Control"] == "private, no-store"
             assert (
                 private.headers["X-Antfly-Version"]
@@ -1518,6 +1641,8 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
             if signed_manifest
             else _enrollment_cluster_with_rotation_gate(resources)
             if request.node.name == "test_live_replica_rotation_waits_for_quorum"
+            else _document_confirmation_cluster(resources)
+            if callspec is not None and callspec.id == "document"
             else ManagedEnrollmentCluster
         )
         cluster = cluster_type(

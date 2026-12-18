@@ -29,10 +29,41 @@ pub const read_path = @import("../internal/routes.zig").managed_point_read;
 pub const max_request_bytes = 32 * 1024;
 pub const max_response_bytes = 512 * 1024;
 
+pub const confirm_path = @import("../internal/routes.zig").managed_grant_confirm;
+pub const Coordinator = struct { node_id: u64, store_id: u64 };
+pub const Confirmation = struct { coordinator: Coordinator, id: [32]u8 };
+pub fn grantDigest(grant: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(grant, &digest, .{});
+    return digest;
+}
+
+pub const Challenge = struct {
+    confirmation: Confirmation,
+    digest: [32]u8,
+    nonce: [32]u8,
+
+    pub fn receipt(self: Challenge, secret: []const u8) [64]u8 {
+        var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(secret);
+        mac.update("antfly/managed/document-grant/confirmation/v1");
+        var ids: [16]u8 = undefined;
+        std.mem.writeInt(u64, ids[0..8], self.confirmation.coordinator.node_id, .little);
+        std.mem.writeInt(u64, ids[8..16], self.confirmation.coordinator.store_id, .little);
+        mac.update(&ids);
+        mac.update(&self.confirmation.id);
+        mac.update(&self.digest);
+        mac.update(&self.nonce);
+        var result: [32]u8 = undefined;
+        mac.final(&result);
+        return std.fmt.bytesToHex(result, .lower);
+    }
+};
+
 pub const Request = struct {
     lookup: birth.PointRouteRequest,
     expected: Binding,
     grant: []u8,
+    confirmation: ?Confirmation = null,
     minimum_index: u64 = 0,
     decrypt: bool = false,
     operation: ?row_log.Operation = null,
@@ -45,6 +76,10 @@ pub const Request = struct {
         try writer.write(self.expected);
         try writer.objectField("grant");
         try writer.write(self.grant);
+        if (self.confirmation) |confirmation| {
+            try writer.objectField("confirmation");
+            try writer.write(confirmation);
+        }
         try writer.objectField("minimum_index");
         try writer.write(self.minimum_index);
         try writer.objectField("decrypt");
@@ -100,6 +135,7 @@ pub const WriteRequest = struct {
     lookup: birth.PointRouteRequest,
     expected: Binding,
     grant: []u8,
+    confirmation: ?Confirmation = null,
     /// A null value deletes the exact row key.
     row: ?struct {
         json: []u8,
@@ -118,6 +154,10 @@ pub const WriteRequest = struct {
         try writer.write(self.expected);
         try writer.objectField("grant");
         try writer.write(self.grant);
+        if (self.confirmation) |confirmation| {
+            try writer.objectField("confirmation");
+            try writer.write(confirmation);
+        }
         try writer.objectField("row");
         try writer.write(self.row);
         if (self.rows) |rows| {

@@ -27395,6 +27395,7 @@ pub const ApplyStore = struct {
         return .{
             .publication = cut.publication,
             .administrative_grant_revision = cut.administrative_grant_revision,
+            .confirm_document_grant = cut.protocol_version >= topology_protocol.managed_document_confirmation_version and cut.pending.definition.relational_schema == null,
             .range = shard.authority.binding(),
             .cohort_digest = shard.digest,
             .primary_policy = cut.pending.primary_policy,

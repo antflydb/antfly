@@ -532,6 +532,48 @@ pub const UserManager = struct {
     authorization_revision: std.atomic.Value(u64) = .init(1),
     lifecycle_hook: ?AuthLifecycleHook = null,
 
+    /// Entries borrow the issuing request only until its synchronous RPC ends.
+    /// The same mutex orders credential changes, confirmation and removal.
+    document_reads: std.AutoHashMapUnmanaged([32]u8, DocumentGrant) = .empty,
+    const DocumentGrant = struct {
+        revision: u64,
+        username: []const u8,
+        instance: [16]u8,
+        credential: []const u8,
+        digest: [32]u8,
+    };
+
+    pub fn registerDocumentGrant(self: *UserManager, revision: u64, username: []const u8, instance: [16]u8, credential: []const u8, digest: [32]u8) ![32]u8 {
+        var receiver = try self.io_borrow.receive();
+        const io = receiver.io();
+        var id: [32]u8 = undefined;
+        try io.randomSecure(&id);
+        self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        try self.confirmReadRevisionUnlocked(io, revision, username, instance, credential);
+        if (self.document_reads.contains(id)) return error.Forbidden;
+        try self.document_reads.put(self.alloc, id, .{ .revision = revision, .username = username, .instance = instance, .credential = credential, .digest = digest });
+        return id;
+    }
+
+    pub fn confirmDocumentGrant(self: *UserManager, id: [32]u8, digest: [32]u8) !void {
+        var receiver = try self.io_borrow.receive();
+        const io = receiver.io();
+        self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        const grant = self.document_reads.get(id) orelse return error.Forbidden;
+        if (!std.mem.eql(u8, &grant.digest, &digest)) return error.Forbidden;
+        try self.confirmReadRevisionUnlocked(io, grant.revision, grant.username, grant.instance, grant.credential);
+    }
+
+    pub fn releaseDocumentGrant(self: *UserManager, id: [32]u8) void {
+        var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
+        const io = receiver.io();
+        self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        _ = self.document_reads.remove(id);
+    }
+
     fn finishAuthorizationWrite(self: *UserManager, io: std.Io) void {
         _ = self.authorization_revision.fetchAdd(1, .release);
         self.mutation_mutex.unlock(io);
@@ -627,6 +669,7 @@ pub const UserManager = struct {
     }
 
     pub fn deinit(self: *UserManager) void {
+        self.document_reads.deinit(self.alloc);
         self.enforcer.deinit();
         var it = self.users.iterator();
         while (it.next()) |entry| {
@@ -1738,6 +1781,10 @@ pub const UserManager = struct {
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
         defer self.mutation_mutex.unlock(io);
+        try self.confirmReadRevisionUnlocked(io, revision, username, instance, principal);
+    }
+
+    fn confirmReadRevisionUnlocked(self: *UserManager, io: std.Io, revision: u64, username: []const u8, instance: ?[16]u8, principal: []const u8) !void {
         if (self.authorization_revision.load(.acquire) != revision) return error.Forbidden;
         if (instance) |id| {
             if (!self.sqlCredentialPermitsUnlocked(io, username, id, principal, "", 0)) return error.Forbidden;

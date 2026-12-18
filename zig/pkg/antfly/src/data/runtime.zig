@@ -13318,13 +13318,50 @@ pub const DataServer = struct {
     fn managedPointReadOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").Request, context: antfly.public_api.operation.RequestContext) !?[]u8 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
-        return readManagedPoint(ranges, self.status_source, a, request, context);
+        return readManagedPointWithIssuer(self, ranges, self.status_source, a, request, context);
     }
 
     pub fn readManagedPoint(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").Request, context: antfly.public_api.operation.RequestContext) !?[]u8 {
+        return readManagedPointWithIssuer(null, ranges, source, a, request, context);
+    }
+
+    /// Resolve only registered endpoints. Never accept a callback URL from the caller.
+    /// A signed grant is necessary but cannot outlive its issuer's active request.
+    fn confirmManagedDocument(server: ?*DataServer, a: std.mem.Allocator, route: point_catalog.PointRoute, request: anytype, context: antfly.public_api.operation.RequestContext) !void {
+        const ops = @import("../api/managed_point_operations.zig");
+        if (!route.confirm_document_grant) {
+            if (request.confirmation != null) return error.CatalogGenerationChanged;
+            return;
+        }
+        try context.ensureActive();
+        const confirmation = request.confirmation orelse return error.Forbidden;
+        const issuer = confirmation.coordinator;
+        const self = server orelse return error.ReadUnavailable;
+        const registration = self.store_registration orelse return error.ReadUnavailable;
+        const cfg = &self.api_server_cfg;
+        const digest = ops.grantDigest(request.grant);
+        if (issuer.node_id == registration.node_id and issuer.store_id == registration.store_id) {
+            const manager = cfg.user_manager orelse return error.Forbidden;
+            return manager.confirmDocumentGrant(confirmation.id, digest);
+        }
+        const base = (try self.status_source.nativeOwnerDataUri(a, issuer.node_id, issuer.store_id, context)) orelse return error.ReadUnavailable;
+        defer a.free(base);
+        const raft = self.data_raft orelse return error.ReadUnavailable;
+        const client: @import("../api/managed_point_client.zig").Client = .{
+            .executor = cfg.session_executor orelse raft.host.http_host.request_executor,
+            .secret = cfg.internal_service_secret orelse return error.ReadUnavailable,
+            .issuer = cfg.internal_service_issuer orelse return error.ReadUnavailable,
+        };
+        var nonce: [32]u8 = undefined;
+        try (self.dataRaftIo() orelse return error.ReadUnavailable).randomSecure(&nonce);
+        try client.confirm(a, base, .{ .confirmation = confirmation, .digest = digest, .nonce = nonce }, cfg.managed_grant_secret orelse return error.ReadUnavailable, context);
+    }
+
+    fn readManagedPointWithIssuer(server: ?*DataServer, ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").Request, context: antfly.public_api.operation.RequestContext) !?[]u8 {
         var selected = try resolveManagedPoint(source, a, request.lookup, request.expected, context);
         defer selected.deinit();
         const route = selected.value.?;
+        try confirmManagedDocument(server, a, route, request, context);
         var key_buf: [@import("../metadata/managed_table_birth.zig").PointRouteRequest.max_key_bytes]u8 = undefined;
         const key = try request.lookup.key(&key_buf);
         try context.ensureActive();
@@ -13336,12 +13373,15 @@ pub const DataServer = struct {
         if (request.operation) |operation| {
             const Observation = @import("antfly_local_sources").storage_managed_operation.QualifiedObservation;
             const observation = try ranges.readPointOperation(route, request.minimum_index, request.grant, key, operation, controls);
+            try confirmManagedDocument(server, a, route, request, context);
             const bytes = try a.alloc(u8, Observation.wire_len);
             observation.encode(bytes[0..Observation.wire_len]);
             return bytes;
         }
-        var row = (try ranges.readPointRow(a, route, request.minimum_index, request.grant, key, request.decrypt, request.lookup.require_serving, controls)) orelse return null;
-        defer row.deinit(a);
+        var result = try ranges.readPointRow(a, route, request.minimum_index, request.grant, key, request.decrypt, request.lookup.require_serving, controls);
+        defer if (result) |*value| value.deinit(a);
+        try confirmManagedDocument(server, a, route, request, context);
+        const row = result orelse return null;
         const reply: @import("../api/managed_point_operations.zig").Row = .{
             .json = row.json.bytes,
             .private_value = if (row.private_value) |private| private.bytes else null,
@@ -13569,7 +13609,7 @@ pub const DataServer = struct {
     fn managedPointWriteOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, rows: []const @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
-        return writeManagedRows(ranges, self.status_source, a, request, rows, context);
+        return writeManagedRowsWithIssuer(self, ranges, self.status_source, a, request, rows, context);
     }
 
     pub fn writeManagedPoint(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, row: @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
@@ -13577,6 +13617,10 @@ pub const DataServer = struct {
     }
 
     pub fn writeManagedRows(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, rows: []const @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
+        return writeManagedRowsWithIssuer(null, ranges, source, a, request, rows, context);
+    }
+
+    fn writeManagedRowsWithIssuer(server: ?*DataServer, ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, rows: []const @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
         var key_buf: [point_catalog.PointRouteRequest.max_key_bytes]u8 = undefined;
         const document_batch = request.rows != null;
         if (rows.len == 0 or !std.mem.eql(u8, rows[0].key, try request.lookup.key(&key_buf)) or
@@ -13584,6 +13628,7 @@ pub const DataServer = struct {
             return error.InvalidCatalogMutation;
         var selected = try resolveManagedPoint(source, a, request.lookup, request.expected, context);
         defer selected.deinit();
+        try confirmManagedDocument(server, a, selected.value.?, request, context);
         return ranges.writePointRowsWithOperation(selected.value.?, request.grant, rows, document_batch, context, request.operation);
     }
 
@@ -14559,6 +14604,7 @@ pub const DataServer = struct {
             if (api_server_cfg.backup_staging_root == null)
                 api_server_cfg.backup_staging_root = self.write_source.replica_root_dir;
         }
+        if (self.store_registration) |registration| api_server_cfg.managed_coordinator = .{ .node_id = registration.node_id, .store_id = registration.store_id };
         api_server_cfg.managed_point_read = if (self.data_raft != null) .{ .ptr = self, .read_fn = managedPointReadOperation } else null;
         api_server_cfg.managed_range_read = if (self.data_raft != null) .{ .ptr = self, .read_fn = managedRangeReadOperation } else null;
         api_server_cfg.managed_point_write = if (self.data_raft != null) .{ .ptr = self, .write_fn = managedPointWriteOperation } else null;

@@ -39,6 +39,37 @@ pub const Client = struct {
     secret: []const u8,
     issuer: []const u8,
 
+    pub fn confirm(self: Client, a: std.mem.Allocator, base: []const u8, challenge: ops.Challenge, grant_secret: []const u8, context: Context) !void {
+        if (!validDataUrl(base) or self.secret.len == 0 or self.issuer.len == 0 or grant_secret.len == 0) return error.ReadUnavailable;
+        try context.ensureActive();
+        const uri = try std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, base, "/"), ops.confirm_path });
+        defer a.free(uri);
+        const body = try std.json.Stringify.valueAlloc(a, challenge, .{});
+        defer a.free(body);
+        const real_ns = self.executor.realtimeNs() orelse @import("antfly_platform").time.realtimeNs();
+        const token = try auth.tokenAlloc(a, .{ .secret = self.secret, .issuer = self.issuer }, @intCast(@divFloor(real_ns, std.time.ns_per_s)));
+        defer {
+            std.crypto.secureZero(u8, token);
+            a.free(token);
+        }
+        const cancellation = http.RequestCancellation.fromToken(context.cancellation);
+        var response = self.executor.execute(a, .{
+            .method = .POST,
+            .uri = uri,
+            .content_type = "application/json",
+            .headers = &.{.{ .name = auth.header_name, .value = token }},
+            .body = body,
+            .timeout_ms = @min(try context.remainingTimeoutMs() orelse 1000, 1000),
+            .max_response_bytes = 256,
+            .cancellation = &cancellation,
+        }) catch return error.ReadUnavailable;
+        defer response.deinit(a);
+        try context.ensureActive();
+        if (response.status == 403) return error.Forbidden;
+        if (response.status != 200 or response.body.len != 64) return error.ReadUnavailable;
+        if (!std.crypto.timing_safe.eql([64]u8, response.body[0..64].*, challenge.receipt(grant_secret))) return error.Forbidden;
+    }
+
     pub fn read(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: ops.Request, context: Context) !?OwnedRow {
         if (request.operation != null) return error.InvalidCatalogMutation;
         var response = try self.exchange(a, route, request, context, false);

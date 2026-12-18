@@ -2670,6 +2670,9 @@ pub const SearchRequest = struct {
     privacy_policy_version: ?[64]u8 = null,
     // Borrowed from the trusted query coordinator. Never serialized.
     inference_binding: ?QueryInferenceBinding = null,
+    /// Borrowed by synchronous coordinator stages only. Never serialize or
+    /// retain this callback beyond the public query that owns the grant.
+    derived_release: ?DerivedRelease = null,
     /// Trusted graph admission workspace; never part of the public wire DSL.
     graph_work_budget: ?*@import("../../graph/work_budget.zig").WorkBudget = null,
     /// Trusted request-local preparation, never decoded from public input.
@@ -2913,6 +2916,15 @@ pub const SearchRequest = struct {
         self.graph_queries = &.{};
         self.graph_query_transport = null;
     }
+
+    pub const DerivedRelease = struct {
+        ptr: *anyopaque,
+        check: *const fn (*anyopaque) anyerror!void,
+
+        pub fn revalidate(self: DerivedRelease) !void {
+            try self.check(self.ptr);
+        }
+    };
 };
 
 pub const max_canonical_hierarchy_groups: u32 = 100;
@@ -2979,6 +2991,7 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "resolved_doc_filter_owned",
     "resolved_doc_filter_wire_context",
     "identity_read_generation",
+    "derived_release",
     "execution_deadline_ns",
     "public_query_started_ns",
     "cancellation",
