@@ -353,6 +353,32 @@ class TestCycles(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     verify(**kw)
 
+    def test_checkpoint_dispatch_separates_nested_durability_costs(self):
+        from summarize_hbc_nodes import checkpoint_start
+
+        lines = [
+            "info: dense_checkpoint_start sequence=26624 attempt=101_2 rotated=true lock_ns=100 select_ns=110 metadata_ns=50 seal_ns=700 sync_ns=250 next_ns=240 current_ns=200 setup_ns=30",
+            "quick_boundaries full=false prequeue_ns=1000 queued_to_done_ns=2300 postcompletion_ns=50 start_call_ns=1100",
+            "quick_checkpoint full=false build_us=3 publish_us=1",
+        ]
+        stats = checkpoint_start(lines, 26624, "101_2")
+        self.assertEqual(stats.pop("prequeue"), 1000)
+        self.assertEqual(sum(stats.values()), 1000)
+        self.assertEqual(stats["outside"], 10)
+        self.assertEqual(stats["seal_other"], 10)
+        for old, new in (
+            ("101_2", "101_3"),
+            ("rotated=true", "rotated=false"),
+            ("sync_ns=250", "sync_ns=280"),
+            ("metadata_ns=50", "metadata_ns=70"),
+            ("build_us=3", "build_us=4"),
+            ("start_call_ns=1100", "start_call_ns=10"),
+        ):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                checkpoint_start(
+                    [line.replace(old, new) for line in lines], 26624, "101_2"
+                )
+
     def test_checkpoint_plans_require_bounded_activity_per_cycle(self):
         from summarize_hbc_nodes import node_trial
 

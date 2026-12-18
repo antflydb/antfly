@@ -25,6 +25,45 @@ from summarize_hbc_cycles import one, parse, verified_reader
 ORDER = ["control", "budget", "cache", "cache", "budget", "control"]
 
 
+def checkpoint_start(rows, sequence, attempt):
+    """Seal subtimers are nested. Dispatch can overlap worker execution."""
+    trace = one(
+        rows,
+        rf"info: dense_checkpoint_start sequence={sequence} attempt={attempt} rotated=true "
+        r"lock_ns=(\d+) select_ns=(\d+) metadata_ns=(\d+) seal_ns=(\d+) "
+        r"sync_ns=(\d+) next_ns=(\d+) current_ns=(\d+) setup_ns=(\d+)",
+    )
+    bounds = one(
+        rows,
+        r"quick_boundaries full=false prequeue_ns=(\d+) queued_to_done_ns=(\d+) "
+        r"postcompletion_ns=(\d+) start_call_ns=(\d+)",
+    )
+    total = one(rows, r"quick_checkpoint full=false build_us=(\d+) publish_us=\d+")
+    lock, select, metadata, seal, sync, new, current, setup = map(int, trace.groups())
+    pre, worker, post, call = map(int, bounds.groups())
+    rest = seal - sync - new - current
+    outside = pre - lock - select - metadata - seal - setup
+    if (
+        min(rest, outside) < 0
+        or call < pre
+        or call > pre + worker + post
+        or (pre + worker + post) // 1000 != int(total[1])
+    ):
+        raise ValueError("invalid checkpoint dispatch timing")
+    return {
+        "prequeue": pre,
+        "lock": lock,
+        "select": select,
+        "metadata": metadata,
+        "sync": sync,
+        "next_wal": new,
+        "current": current,
+        "seal_other": rest,
+        "setup": setup,
+        "outside": outside,
+    }
+
+
 def node_trial(
     text,
     policy,
@@ -35,6 +74,7 @@ def node_trial(
     refill=False,
     sampled=False,
     prefetch=False,
+    start_profile=False,
     direct=False,
 ):
     # Early standalone builds escaped the line ending on this marker.
@@ -118,6 +158,8 @@ def node_trial(
                 "output_per_wal_byte": int(publication[1]) / int(publication[2]),
             }
         )
+        if start_profile:
+            cycles[-1]["start_ns"] = checkpoint_start(rows, end, start[4])
         if prefetch:
             plan = one(
                 rows,
@@ -368,7 +410,13 @@ def publication_io(text):
 
 
 def compare_sampling(
-    folder, *, localized=False, prefetch=False, coupled=None, direct=False
+    folder,
+    *,
+    localized=False,
+    prefetch=False,
+    coupled=None,
+    direct=False,
+    start_profile=False,
 ):
     read = verified_reader(folder)
     order = (
@@ -380,6 +428,10 @@ def compare_sampling(
         if prefetch or coupled is not None:
             raise ValueError("direct comparison uses its own matched control")
         order = ["coupled", "direct", "direct", "coupled"]
+    if start_profile:
+        if direct or prefetch or coupled is not None:
+            raise ValueError("dispatch profiling requires isolated trials")
+        order = ["coupled", "coupled"]
     if read("order").split() != order:
         raise ValueError("unexpected sampling order")
     trials = []
@@ -407,6 +459,7 @@ def compare_sampling(
             refill=arm in ("refill", "sampled", "coupled", "direct"),
             sampled=arm in ("sampled", "coupled", "direct"),
             direct=arm == "direct",
+            start_profile=start_profile,
         )
         if "reader drain ms" not in metrics:
             raise ValueError("missing pinned publication reader")
@@ -602,6 +655,7 @@ if __name__ == "__main__":
             ["layouts-plan"],
             ["layouts-plan-refill"],
             ["layouts-direct"],
+            ["layouts-start"],
         ):
             sys.exit("expected a layout profile with --localized")
     if len(sys.argv) == 4 and sys.argv[1] == "layouts-plan-refill":
@@ -621,6 +675,7 @@ if __name__ == "__main__":
         "layouts-sampling",
         "layouts-plan",
         "layouts-direct",
+        "layouts-start",
     ):
         print(
             json.dumps(
@@ -629,6 +684,7 @@ if __name__ == "__main__":
                     localized=localized,
                     prefetch=sys.argv[1] == "layouts-plan",
                     direct=sys.argv[1] == "layouts-direct",
+                    start_profile=sys.argv[1] == "layouts-start",
                 ),
                 indent=2,
             )
