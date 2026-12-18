@@ -7025,6 +7025,21 @@ Asynchronous probes can skip a dispatch when busy. They also share the
 device with writes. Subtracting synchronous probe duration cannot predict
 the speedup. A faster writer may simply move time into the final drain.
 
+In `driver_timing.vector_probe_writes`, compare `probe_intervals` with
+`writes_fully_inside` and `writes_started_during_finished_after`. The
+latter counts each write once against the probe containing its start.
+`median_s_after_probe` measures time from that probe's end to acknowledgement
+for this subset. Probe windows are clipped to the ingestion interval.
+
+On the 1M + 250K asynchronous trials at `37e6297d2a`, every vector
+probe during ingestion overlapped a single write that started during
+the probe and finished later. For PR defaults, 54 probes overlapped
+900.73 s of writes with a median 267 ms remaining after the probe.
+For planned reads, 47 probes overlapped 495.81 s with 283 ms remaining.
+Concurrent client dispatch alone cannot establish independent server
+progress. Correlate the request intervals with server admission traces
+before attributing the wait to serialization or storage contention.
+
 Use `--report-drift` to retain the timings if replacement rankings differ.
 Exit 3 with `ranking_match=false` means the ranking check failed. The report
 separates queries that changed across restart from queries stable on both
