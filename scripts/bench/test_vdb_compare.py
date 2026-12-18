@@ -3983,6 +3983,34 @@ class CompareTests(unittest.TestCase):
         probes[0]["lexical_start_ms"] = 4400
         self.assertEqual(run()["counts"]["unresolved"], 2)
 
+    def test_saturation_distinguishes_carried_and_replaced_occupants(self):
+        probes = [dict(i=i, dispatch_ms=0, ms=10000 - i * 500) for i in range(8)]
+        probes[0]["ms"] = 5000
+        missed = [
+            dict(i=i, skip=True, reason="client_limit", pending=8, lag_ms=0)
+            for i in (8, 9, 11)
+        ]
+        rows = probes + missed[:2] + [dict(i=10, dispatch_ms=0, ms=5000), missed[-1]]
+        report = saturated_slots(
+            rows,
+            lambda a, b: ("transition", 0, 1),
+            dispatch_label=lambda a, b: "outside" if a < 1 else "building",
+        )
+        self.assertEqual(
+            report["oldest_to_newest_dispatch"],
+            {
+                "outside": {
+                    "building": dict(
+                        sets=2,
+                        skips=3,
+                        finish_within_one_slot=1,
+                        dispatch_span_over_four_s=1,
+                        dense_only=1,
+                    )
+                }
+            },
+        )
+
     def test_repeated_skips_count_each_occupied_request_once(self):
         probes = [{"i": i, "dispatch_ms": 1, "ms": 10000} for i in range(8)]
         missed = [
@@ -4154,6 +4182,16 @@ class CompareTests(unittest.TestCase):
                 grouped["no_skips"]["pressure"]["full"], {"delta": 3, "covered_ns": 10}
             )
             self.assertNotIn("pgmajfault", grouped["no_skips"]["pressure"])
+            details = building["by_trigger"]["unknown"]
+            self.assertEqual(
+                sum(d["pressure"]["full"]["delta"] for d in details.values()), 6
+            )
+            measured = [d for d in details.values() if "pgmajfault" in d["pressure"]]
+            self.assertEqual(len(measured), 1)
+            self.assertEqual(
+                measured[0]["pressure"]["pgmajfault"], {"delta": 1, "covered_ns": 10}
+            )
+            self.assertEqual(measured[0]["skips"], 1)
             pressure = building["pressure"]
             self.assertEqual(pressure["full"], {"delta": 6, "covered_ns": 20})
             self.assertEqual(pressure["pgmajfault"], {"delta": 1, "covered_ns": 10})

@@ -2509,7 +2509,9 @@ def witness_exposure(records, ordered, ingestion_s):
     return exposure, occupied, prior
 
 
-def saturated_slots(ordered, classify, occupied=None, worker_label=None):
+def saturated_slots(
+    ordered, classify, occupied=None, worker_label=None, *, dispatch_label=None
+):
     """Classify the full occupied interval up to each client-limit decision.
 
     Interpret occupancy only when all eight successful intervals are known.
@@ -2523,6 +2525,8 @@ def saturated_slots(ordered, classify, occupied=None, worker_label=None):
     # or crosses checkpoint boundaries. Never weight profiles by duration.
     requests = {}
     simultaneous = {}
+    cohorts = {}
+    prior_members = None
     previous_skip = None
     streak = 0
     for item in ordered:
@@ -2564,6 +2568,24 @@ def saturated_slots(ordered, classify, occupied=None, worker_label=None):
             counts["unresolved"] += 1
             continue
         starts = [row[0] for row in busy]
+        if dispatch_label is not None:
+            # Eight known occupants cannot reappear as a set after any of
+            # them finishes. Separate repeated misses from new cohorts.
+            members = tuple(row[4]["i"] for row in busy)
+            first, last = min(starts), max(starts)
+            onset = dispatch_label(first, first)
+            filled = dispatch_label(last, last)
+            bucket = cohorts.setdefault(onset, {}).setdefault(filled, Counter())
+            bucket["skips"] += 1
+            if members != prior_members:
+                prior_members = members
+                finishes = [row[1] for row in busy]
+                bucket["sets"] += 1
+                bucket["finish_within_one_slot"] += int(
+                    max(finishes) - min(finishes) <= 0.5
+                )
+                bucket["dispatch_span_over_four_s"] += int(last - first > 4)
+                bucket["dense_only"] += int(all(not row[3] for row in busy))
         # Distinguish the full history of the oldest outstanding request
         # from the interval when all eight lanes were actually occupied.
         # A single straggler may predate a worker that brackets saturation.
@@ -2599,6 +2621,8 @@ def saturated_slots(ordered, classify, occupied=None, worker_label=None):
             else:
                 bucket["dense_slot_observations"] += 1
     result = {"counts": counts, "intervals": windows}
+    if cohorts:
+        result["oldest_to_newest_dispatch"] = cohorts
     if simultaneous:
         result["simultaneous_by_worker"] = simultaneous
     if requests:
@@ -2765,7 +2789,22 @@ def worker_windows(
         )
         subset["arrivals"] += stop - pos
         subset["skips"] += missed
-        for target in (bucket, subset):
+        targets = [bucket, subset]
+        if state == "building":
+            label = trigger_label(left, right)
+            phase = "unknown"
+            if ingestion_s is not None:
+                phase = (
+                    "ingest"
+                    if finish <= ingestion_s
+                    else ("drain" if begin >= ingestion_s else "boundary")
+                )
+            detail = by_trigger.setdefault(phase, {}).setdefault(
+                label, {"samples": [], "io": Counter(), "guest_ns": 0, "windows": 0}
+            )
+            detail["samples"].extend(ordered[pos:stop])
+            targets.append(detail)
+        for target in targets:
             target["windows"] += 1
             target["guest_ns"] += right - left
         # Count only complete windows. A missing counter is unknown, not zero.
@@ -2781,7 +2820,7 @@ def worker_windows(
                     type(old) is int and type(new) is int and 0 <= old <= new,
                     "invalid worker pressure counter",
                 )
-                for target in (bucket, subset):
+                for target in targets:
                     counter = target.setdefault("pressure", {}).setdefault(
                         key, {"delta": 0, "covered_ns": 0}
                     )
@@ -2790,30 +2829,11 @@ def worker_windows(
         delta = device_difference(a["system"], b["system"]).get(device)
         if delta is None:
             bucket["missing_io"] = True
-            subset["io"] = None
-        else:
-            bucket["io"].update(delta)
-            if subset["io"] is not None:
-                subset["io"].update(delta)
-        if state == "building":
-            label = trigger_label(left, right)
-            phase = "unknown"
-            if ingestion_s is not None:
-                phase = (
-                    "ingest"
-                    if finish <= ingestion_s
-                    else ("drain" if begin >= ingestion_s else "boundary")
-                )
-            detail = by_trigger.setdefault(phase, {}).setdefault(
-                label, {"samples": [], "io": Counter(), "guest_ns": 0, "windows": 0}
-            )
-            detail["windows"] += 1
-            detail["samples"].extend(ordered[pos:stop])
-            detail["guest_ns"] += right - left
-            if delta is None:
-                detail["io"] = None
-            elif detail["io"] is not None:
-                detail["io"].update(delta)
+        for target in targets:
+            if delta is None and target is not bucket:
+                target["io"] = None
+            elif delta is not None and target["io"] is not None:
+                target["io"].update(delta)
         if inside_repack(left, right):
             repack_ns += right - left
             if delta is None:
@@ -2981,7 +3001,11 @@ def worker_windows(
         return state
 
     saturation = saturated_slots(
-        ordered, classify, exposure[1] if exposure else None, worker_label
+        ordered,
+        classify,
+        exposure[1] if exposure else None,
+        worker_label,
+        dispatch_label=worker_label,
     )
     if exposure:
         saturation["vector_probe"] = exposure[0]
