@@ -23,6 +23,7 @@ import argparse
 import base64
 import json
 import threading
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -32,7 +33,7 @@ import vdb_scale as scale
 from vdb_compare import driver_timing, post_drain_evidence, recovery_evidence
 
 
-def smoke(binary, output, *, control=False):
+def smoke(binary, output, *, control=False, delayed=False):
     def training(root, count, *, offset=0):
         rng = np.random.default_rng(2026)
         for i in range(count):
@@ -45,6 +46,8 @@ def smoke(binary, output, *, control=False):
     ]
     waiting = threading.Event()
     committed = threading.Event()
+    delay_over = threading.Event()
+    overlapping_commits = []
     busy = threading.Event()
     drain = threading.Event()
     original_finish = scale.WitnessLane.finish
@@ -66,6 +69,13 @@ def smoke(binary, output, *, control=False):
             and "embeddings" in kw["json"]
             and not waiting.is_set()
         ):
+            if delayed:
+                if (threading.current_thread() is writer) != control:
+                    raise AssertionError("wrong probe thread")
+                waiting.set()
+                time.sleep(2)
+                delay_over.set()
+                return response
             if threading.current_thread() is writer:
                 raise RuntimeError("witness on writer thread")
             waiting.set()
@@ -78,6 +88,8 @@ def smoke(binary, output, *, control=False):
             and waiting.is_set()
             and response.json().get("status") == "committed"
         ):
+            if delayed and not delay_over.is_set():
+                overlapping_commits.append(1)
             committed.set()
         return response
 
@@ -133,11 +145,11 @@ def smoke(binary, output, *, control=False):
         try:
             scale.run(args)
         except RuntimeError as exc:
-            if control and str(exc) == "witness on writer thread":
+            if control and not delayed and str(exc) == "witness on writer thread":
                 print("CONTROL: detected synchronous probe on writer thread")
                 return
             raise
-    if control:
+    if control and not delayed:
         raise AssertionError("failed to reproduce synchronous probe")
     meta = json.loads((output / "summary.json").read_text())
     records = [
@@ -152,7 +164,7 @@ def smoke(binary, output, *, control=False):
         meta["ingestion_s"],
         json.loads((output / "writes_ms.json").read_text()),
     )
-    if (
+    if not delayed and (
         not meta.get("witness_busy_samples")
         or not committed.is_set()
         or not timing["independent_operations_s"].get("vector_probe")
@@ -164,9 +176,16 @@ def smoke(binary, output, *, control=False):
         or any(s["code"] != "0" for s in meta["shutdown"])
     ):
         raise AssertionError("incomplete lifecycle")
-    if not records[-1].get("witness_busy") or records[-1]["phase"] != "drain":
+    if not delayed and (
+        not records[-1].get("witness_busy") or records[-1]["phase"] != "drain"
+    ):
         raise AssertionError("missing busy final sample")
-    last_end = max(end for r in loading for _, end in r.get("witness_s", {}).values())
+    last_end = max(
+        end
+        for r in records
+        for _, end in r.get("witness_s", r["observation_s"]).values()
+        if r["table"] == "replacement"
+    )
     post_drain_evidence(meta, last_end)
     if (
         meta["post_drain_witness"]["rank"] != 1
@@ -175,6 +194,25 @@ def smoke(binary, output, *, control=False):
         raise AssertionError("missing final rank or vector recovery")
     if not any(r.get("probe", {}).get("rank") == 1 for r in loading):
         raise AssertionError("missing searchable witness")
+    if delayed:
+        if (
+            not delay_over.is_set()
+            or not committed.is_set()
+            or bool(overlapping_commits) == control
+        ):
+            raise AssertionError("first response delay did not isolate writer blocking")
+        if meta["errors"] or meta["skips"]:
+            raise AssertionError("serving failed during delayed probe")
+        return {
+            "diagnostic_only": True,
+            "delay_s": 2,
+            "committed_during_delay": len(overlapping_commits),
+            "ingestion_s": meta["ingestion_s"],
+            "converged_s": meta["ingestion_s"] + meta["catchup_s"],
+            "timing": timing,
+            "ordered_sha256": meta["ordered_sha256"],
+            "ids_sha256": meta["recovery_audit"]["ids_sha256"],
+        }
     print("PASS: later batch committed during witness, serving and recovery verified")
 
 
@@ -182,14 +220,30 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument(
+        "--delay-pair",
+        action="store_true",
+        help="Delay the same first vector response by two seconds in both arms",
+    )
     options = parser.parse_args()
+    comparison = {}
     options.output.mkdir(parents=True, exist_ok=False)
     for name in ("control", "independent"):
         child = options.output / name
-        smoke(options.binary, child, control=name == "control")
+        comparison[name] = smoke(
+            options.binary, child, control=name == "control", delayed=options.delay_pair
+        )
         receipt = json.loads((child / "summary.json").read_text())
         # Only retire this invocation’s own stopped disposable instance.
         container = receipt["container"]
         if scale.run_cmd("inspect", "-f", "{{.State.Status}}", container) != "exited":
             raise RuntimeError("expected a stopped fixture")
         scale.run_cmd("rm", "-v", container)
+
+    if options.delay_pair:
+        for field in ("ordered_sha256", "ids_sha256"):
+            if comparison["control"][field] != comparison["independent"][field]:
+                raise AssertionError("changed fixture results")
+        (options.output / "delay-pair.json").write_text(
+            json.dumps(comparison, allow_nan=False, indent=2)
+        )
