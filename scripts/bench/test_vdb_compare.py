@@ -3488,6 +3488,23 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(result["building"]["guest_ns"], 20)
             self.assertNotIn("reader_blocks", result["building"])
             original = log.read_text()
+            by_trigger = result["building"]["by_trigger"]["unknown"]
+            self.assertEqual(by_trigger["delta.unknown"]["skips"], 1)
+            self.assertEqual(by_trigger["mixed"]["errors"], 1)
+            # A shared boundary is not overlap. The failed worker still
+            # consumed resources, so keep its complete interval.
+            log.write_text(
+                start.replace("started ", "started trigger=wal ")
+                + f"dense checkpoint worker {key} queue_ns=2 admission_ns=3 build_wall_ns=15 success=false\n"
+                + "dense posting checkpoint build started generation=2 sequence=6 kind=full attempt=120_2 trigger=obsolete\n"
+                + "dense checkpoint worker generation=2 sequence=6 kind=full attempt=120_2 queue_ns=0 admission_ns=0 build_wall_ns=10 success=true\n"
+            )
+            split = worker_windows(root, "x", samples, ingestion_s=2.05)["building"][
+                "by_trigger"
+            ]
+            self.assertEqual(split["ingest"]["delta.wal"]["skips"], 1)
+            self.assertEqual(split["drain"]["full.obsolete"]["errors"], 1)
+            self.assertEqual(split["drain"]["full.obsolete"]["io"]["rios"], 1)
             log.write_text(
                 original.replace(
                     "build_wall_ns=16",
