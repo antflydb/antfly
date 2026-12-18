@@ -344,6 +344,7 @@ test {
     _ = @import("causal_conv.zig");
     _ = @import("decode_attention_online.zig");
     _ = @import("block_scaled.zig");
+    _ = @import("residual.zig");
     _ = @import("rms_q8_1.zig");
 }
 
