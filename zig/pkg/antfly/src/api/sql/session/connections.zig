@@ -306,11 +306,20 @@ fn mutateMode(store: *transactions.DurableSessionStore, action: Action, principa
             break :blk result;
         },
         .runtime => |backend| blk: {
-            var txn = try backend.beginWrite();
-            errdefer txn.abort();
-            const result = try mutateTxn(store, &txn, store.alloc, action, principal, owner_node_id, now_ms, fence, reconciliation);
-            try txn.commit();
-            break :blk result;
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                var txn = try backend.beginWrite();
+                errdefer txn.abort();
+                const result = try mutateTxn(store, &txn, store.alloc, action, principal, owner_node_id, now_ms, fence, reconciliation);
+                txn.commit() catch |err| {
+                    if ((action == .begin or action == .bind) and transactions.DurableSessionStore.retryBeginCompare(err, attempt)) {
+                        txn.abort();
+                        continue;
+                    }
+                    return err;
+                };
+                break :blk result;
+            }
         },
     };
 }
@@ -1179,4 +1188,80 @@ test "HTTP connection publishes terminal detachment once across lost replies and
         defer a.free(unchanged);
         try std.testing.expectEqualStrings(successor_bytes, unchanged);
     }
+}
+
+test "HTTP connection recovers BEGIN count contention without replaying lost replies" {
+    const local = @import("antfly_local_sources");
+    const records = @import("../../../metadata/transaction_session_record.zig");
+    const Host = struct {
+        physical: *local.storage_backend_erased.Store,
+        competitor: ?*local.storage_backend_erased.Store = null,
+        rejected: usize = 0,
+        proposals: usize = 0,
+        lose_reply: bool = false,
+        fn read(ptr: *anyopaque, _: std.mem.Allocator) !local.storage_backend_erased.ReadTxn {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.physical.beginRead();
+        }
+        fn term(_: *anyopaque, _: local.api_operation.RequestContext) !?u64 {
+            return 1;
+        }
+        fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool, _: local.api_operation.RequestContext) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.proposals += 1;
+            submitted.* = true;
+            if (self.competitor) |other| {
+                self.competitor = null;
+                var seed = try other.beginWrite();
+                errdefer seed.abort();
+                try seed.put(records.count_key, &(@as([8]u8, @splat(0))));
+                try seed.commit();
+            }
+            const applied = blk: {
+                var txn = try self.physical.beginWrite();
+                errdefer txn.abort();
+                const ok = try records.apply(&txn, std.testing.allocator, 7, bytes);
+                try txn.commit();
+                break :blk ok;
+            };
+            if (!applied) self.rejected += 1;
+            if (self.lose_reply) return error.TestLostReply;
+            return applied;
+        }
+    };
+    const a = std.testing.allocator;
+    var backend = local.storage_mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var physical = try backend.runtimeStore(a, .{ .name = "begin-contention" });
+    defer physical.deinit();
+    var host: Host = .{ .physical = &physical };
+    var replicated: @import("../../../metadata/transaction_session_store.zig").Store = .{
+        .host = .{ .ptr = &host, .read = Host.read, .term = Host.term, .propose = Host.propose },
+        .group = 7,
+    };
+    var logical = replicated.runtime(a);
+    defer logical.deinit();
+    var store = transactions.DurableSessionStore.initRuntime(a, &logical);
+    var registry = transactions.SessionRegistry.initWithOptions(&store, transactions.SessionLeaseStore.initFromDurable(&store), 30 * std.time.ns_per_s, null, 8, null);
+    defer registry.deinit(a);
+    const id: [32]u8 = @splat('d');
+    const txn_id = transactions.newSessionTxnId(7);
+    _ = try mutate(&store, .{ .create = .{ .id = id, .principal = "alice", .owner_node_id = 7, .expires_at_ms = 1000, .database = "main", .namespace = "public" } }, "alice", 7, 1);
+    _ = try mutate(&store, .{ .begin = .{ .id = id, .expected_revision = 1, .txn_id = txn_id } }, "alice", 7, 2);
+    // A second gateway serializes its own writes independently while
+    // proposing against the same physical metadata group.
+    var peer: @TypeOf(replicated) = .{ .host = replicated.host, .group = replicated.group };
+    var remote = peer.runtime(a);
+    defer remote.deinit();
+    host.competitor = &remote;
+    _ = try registry.beginForPrincipalWithSettingsAndId(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 7, "alice", &.{}, id, txn_id);
+    try std.testing.expectEqual(@as(usize, 1), host.rejected);
+    const before = host.proposals;
+    host.lose_reply = true;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, mutate(&store, .{ .bind = .{ .id = id, .txn_id = txn_id } }, "alice", 7, 3));
+    try std.testing.expectEqual(before + 1, host.proposals);
+    var current = try load(&store, a, id, "alice", 7, 4);
+    defer current.deinit();
+    try std.testing.expectEqual(record.State.active, current.value.state);
+    try std.testing.expectEqual(txn_id, current.value.active_txn.?);
 }

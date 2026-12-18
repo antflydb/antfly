@@ -2053,17 +2053,35 @@ pub const DurableSessionStore = struct {
                 break :blk changed;
             },
             .runtime => |store| blk: {
-                var txn = if (self.routing_access) |access| try access.write(store.allocator, context) else try store.beginWrite();
-                const result = saveSessionWithLeaseTxn(self, &txn, session, expected, now_ms, ttl_ms, require_expired, max_record_bytes, capacity, tenure);
-                context.ensureActive() catch |err| {
-                    txn.abort();
-                    return err;
-                };
-                const changed = try finishSessionWrite(&txn, result, session.graph_receipt and expected == null);
-                if (changed) self.publishVolatileSession(session);
-                break :blk changed;
+                const opening = session.connection_id != null and expected == null and require_expired and !session.graph_receipt;
+                var attempt: usize = 0;
+                while (true) : (attempt += 1) {
+                    try context.ensureActive();
+                    var txn = if (self.routing_access) |access| try access.write(store.allocator, context) else try store.beginWrite();
+                    const result = saveSessionWithLeaseTxn(self, &txn, session, expected, now_ms, ttl_ms, require_expired, max_record_bytes, capacity, tenure);
+                    context.ensureActive() catch |err| {
+                        txn.abort();
+                        return err;
+                    };
+                    const changed = finishSessionWrite(&txn, result, session.graph_receipt and expected == null) catch |err| {
+                        // Only a staged write can have failed its commit compare.
+                        // Never retry an ownership error from building the change set.
+                        if (opening and (result catch false) and retryBeginCompare(err, attempt)) continue;
+                        return err;
+                    };
+                    if (changed) self.publishVolatileSession(session);
+                    break :blk changed;
+                }
             },
         };
+    }
+
+    // At commit the replicated adapter uses SessionLeaseLost only for a
+    // definitive compare rejection. Concurrent session counts or command
+    // lease refreshes can invalidate a cut. Rebuild it with the same BEGIN
+    // identity and recheck every fence. A lost reply is never replayable.
+    pub fn retryBeginCompare(err: anyerror, attempt: usize) bool {
+        return err == error.SessionLeaseLost and attempt < 3;
     }
 
     // Capacity bootstrap is the only write a rejected BEGIN can publish.
