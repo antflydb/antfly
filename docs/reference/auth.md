@@ -488,6 +488,9 @@ a request even if execution later fails. A full quota returns HTTP 429.
 The server retries transient quota reads during leader changes within the
 request deadline. An unavailable or ambiguous quota operation fails closed
 with HTTP 503. The server does not replay a write with an unknown outcome.
+If a single-key commit is confirmed but its visibility acknowledgement
+was lost, the API uses ReadIndex to verify a newer ledger version and the
+reservation's expected state before allowing the request to proceed.
 
 When using both features, allow three document shapes in the private grants table. Grant keys
 start with `v1/`, quota rows with `q1/` and immutable index objects with
@@ -721,6 +724,33 @@ probes.
 cd zig
 ANTFLY_TENANT_SDK_PROBE="$PWD/.zig-cache/tenant-sdk-test" zig build antfly-api-sql-join-read-test -Dstrip=true -j2 -fno-incremental
 ```
+
+To check two deployed HTTPS origins, set `ANTFLY_TENANT_PROBE_TOKEN`
+to a test reader's bearer credential. Only supply trusted endpoints of
+the same cluster. Save a reference from an isolated dataset as
+`reference.json`. For the single-contribution example above, use
+
+```json
+{
+  "table":"members",
+  "search":{"vector":[1,0],"k":1,"exact":true},
+  "expected":{"eligible":1,"candidates":1,"exact":true,"hits":[
+    {"entity_id":"contract","label":"Contract","score":1,"depth":0,"evidence":["memo-1"]}
+  ]}
+}
+```
+
+Run from `go/pkg/sdk` using the absolute path to the reference file.
+
+```sh
+GOEXPERIMENT=simd GOWORK=off go test . -count=1 -run '^TestTenantDeployedFailover$' -args tenant-failover https://api-a.example.com https://api-b.example.com "$PWD/reference.json"
+```
+
+This makes three successful searches and consumes quota. It blocks one
+origin at a time in the client, verifies both failover directions, and
+compares each complete response with the reference. It leaves the
+servers running. Test loss of a storage host separately in a disposable
+cluster with independent failure domains.
 
 ## Goals
 

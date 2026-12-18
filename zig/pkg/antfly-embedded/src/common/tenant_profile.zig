@@ -43,6 +43,20 @@ pub const Profile = struct {
             // Only an absent row starts empty. Missing fields in a stored
             // ledger must never erase another ingress's reservations.
             pub const empty: Ledger = .{ .minute = 0, .requests = 0, .slots = &.{} };
+
+            /// Only for a *known committed* single-key change whose reply
+            /// missed the visibility barrier. Other slots can change in the
+            /// meantime, but this reservation must have the intended state.
+            pub fn confirm(self: Ledger, prior_version: u64, version: u64, nonce: Nonce, now: u64, acquiring: bool) !void {
+                if (version <= prior_version or self.slots.len > 256) return error.TenantQuotaUnavailable;
+                var found = false;
+                for (self.slots) |slot| {
+                    if (!std.mem.eql(u8, &slot.nonce, &nonce)) continue;
+                    if (found or slot.until_ms <= now) return error.TenantQuotaUnavailable;
+                    found = true;
+                }
+                if (found != acquiring) return error.TenantQuotaUnavailable;
+            }
         };
 
         /// Compute a new snapshot in the transaction attempt arena. Only a
@@ -238,6 +252,13 @@ test "cluster quota preserves charges through release and clock rollback, and ex
     try std.testing.expectError(error.TenantQuotaUnavailable, quota.advance(a, second, x, 61001, false));
     const released = try quota.advance(a, second, y, 61002, false);
     try std.testing.expectEqual(0, released.slots.len);
+    try second.confirm(1, 2, y, 61001, true);
+    try released.confirm(2, 3, y, 61002, false);
+    try std.testing.expectError(error.TenantQuotaUnavailable, second.confirm(2, 2, y, 61001, true));
+    try std.testing.expectError(error.TenantQuotaUnavailable, second.confirm(1, 2, y, 62000, true));
+    try std.testing.expectError(error.TenantQuotaUnavailable, second.confirm(1, 2, x, 61001, true));
+    try std.testing.expectError(error.TenantQuotaUnavailable, second.confirm(1, 2, y, 61001, false));
+    try std.testing.expectError(error.TenantQuotaUnavailable, released.confirm(2, 0, y, 61002, false));
     for ([_]u64{ 59999, 61003, 119999 }) |now| {
         try std.testing.expectError(error.TenantOverloaded, quota.advance(a, released, x, now, true));
     }

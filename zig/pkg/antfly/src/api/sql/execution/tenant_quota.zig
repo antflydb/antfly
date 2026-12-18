@@ -67,6 +67,7 @@ pub const Lease = struct {
         const writer = self.server.table_writes orelse return error.TenantQuotaUnavailable;
         var active = context;
         active.deadline_ns = @min(context.deadline_ns orelse self.deadline, self.deadline);
+        var confirm_after: ?u64 = null;
         for (0..8) |attempt| {
             try active.ensureActive();
             var arena = std.heap.ArenaAllocator.init(self.server.alloc);
@@ -101,6 +102,10 @@ pub const Lease = struct {
                 ledger = try std.json.parseFromSliceLeaky(Ledger, a, row.json, .{});
             }
             const now: u64 = @intCast(@divFloor(self.server.internalAuthRealtimeNs(), std.time.ns_per_ms));
+            if (confirm_after) |prior_version| {
+                try active.ensureActive();
+                return ledger.confirm(prior_version, version, self.nonce, now, acquiring);
+            }
             const next = try self.quota.advance(a, ledger, self.nonce, now, acquiring);
             const bytes = try std.json.Stringify.valueAlloc(a, next, .{});
             try active.ensureActive();
@@ -121,7 +126,16 @@ pub const Lease = struct {
             switch (result) {
                 .conflict => continue,
                 .committed => |commit| {
-                    if (commit.propagation_pending or commit.visibility_pending) return error.TenantQuotaUnavailable;
+                    if (commit.propagation_pending or commit.visibility_repair_required) return error.TenantQuotaUnavailable;
+                    if (commit.visibility_pending) {
+                        // A recovered decision can be durable even though
+                        // the original leader never acknowledged apply.
+                        // Verify our one primary row via ReadIndex. Never
+                        // retry the write or infer success from a missing row.
+                        if (commit.participant_count != 1 or !commit.visibility_retry_pending) return error.TenantQuotaUnavailable;
+                        confirm_after = version;
+                        continue;
+                    }
                     return;
                 },
             }
