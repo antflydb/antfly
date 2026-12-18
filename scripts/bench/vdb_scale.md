@@ -2677,6 +2677,15 @@ temporary pins on existing immutable values. Hit bytes measure reused
 logical data, not physical disk savings. Compare against device reads and
 published bytes separately. Older binaries omit these counters.
 
+Use `checkpoint_work.published_patch_costs` to compare the cost of
+retrieving old node and quantized values per MiB of patch savings.
+This groups deltas by trigger and requires a matching start, successful
+worker, patch accounting, handoff and publication for one attempt.
+Counts and byte savings must reconcile with the installed segment.
+Zero savings yield a null ratio. These are lookup costs under concurrent
+load. They exclude encoding and cannot predict the latency of direct
+writes, which also change the next checkpoint's input.
+
 For a separate reader preparation experiment, set
 `ANTFLY_EXPERIMENT_INHERIT_DELTA_SCANS=1` and enable
 `ANTFLY_DB_OPEN_PROFILE=1` on both the control and treatment for timing.
