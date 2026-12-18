@@ -276,7 +276,13 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 			}
 			out := map[string]any{}
 			for _, name := range []string{"v1", "v2"} {
-				raw, e := get("/documents/" + url.PathEscape(cmd.ID) + "/artifacts/document_units_" + name + "?detail=raw")
+				units := "document_units_" + name
+				endpoint := c.tableURL + "/documents/" + url.PathEscape(cmd.ID) + "/artifacts/" + units + "?detail=raw"
+				manifestCtx := ctx
+				if o.operator != "" {
+					manifestCtx = context.WithValue(ctx, reviewCredential{}, o.operator)
+				}
+				raw, e := corpusRequestWithContext(manifestCtx, o.client, "GET", endpoint, nil)
 				var manifest map[string]json.RawMessage
 				if e != nil || json.Unmarshal(raw, &manifest) != nil {
 					out[name] = "unavailable"
@@ -292,6 +298,28 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 					}
 				}
 				view := map[string]json.RawMessage{}
+				// Keep comparisons bounded. A converged manifest can describe
+				// a retained generation whose children are no longer readable.
+				state := "unverified"
+				type publication struct {
+					Source     string `json:"source_url"`
+					Generation uint64
+					Units      int `json:"unit_count"`
+				}
+				var initial publication
+				if json.Unmarshal(raw, &initial) == nil && initial.Generation > 0 && initial.Source != "" && initial.Units > 0 && initial.Units <= 100 {
+					_, probeErr := qualifyProducerUnits(ctx, o.client, c.tableURL, cmd.ID, initial.Source, initial.Units, corpusProfile{Evidence: pdfPageEvidence}, units)
+					if errors.Is(probeErr, errPublicationFailed) {
+						state = "failed"
+					} else if probeErr == nil {
+						latest, err := corpusRequestWithContext(manifestCtx, o.client, "GET", endpoint, nil)
+						var after publication
+						if err == nil && json.Unmarshal(latest, &after) == nil && after == initial {
+							state = "readable"
+						}
+					}
+				}
+				view["publication"], _ = json.Marshal(state)
 				for _, key := range []string{"generation", "quality_counts", "merge_status", "unit_count", "ocr_failed_page_numbers", "ocr_attempted_count", "ocr_failed_count", "last_error_code", "reprocess", "incomplete_unit_count"} {
 					if v, ok := manifest[key]; ok {
 						view[key] = v
@@ -579,7 +607,12 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		cursor = id
 		src := object(doc["_source"])
 		first, _ := object(src["metadata"])["page_start"].(float64)
-		units, e := query(map[string]any{"hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": p.units, "parent": map[string]string{"level": "source", "id": id}}}, "fields": []string{"provenance.page_number", "provenance.quality", "provenance.extraction_warning"}, "order_by": []any{map[string]string{"field": "_hierarchy.position"}}, "limit": 100})
+		units, e := query(map[string]any{"hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": p.units, "parent": map[string]string{"level": "source", "id": id}}}, "fields": []string{"provenance.page_number", "provenance.quality", "provenance.extraction_warning", "provenance.reader_model", "provenance.ocr_recovery"}, "order_by": []any{map[string]string{"field": "_hierarchy.position"}}, "limit": 100})
+		if publicationFailed(e) {
+			counts["publication_failed"]++
+			items = append(items, map[string]any{"id": id, "status": "publication_failed"})
+			continue
+		}
 		if e != nil {
 			return nil, e
 		}
@@ -602,7 +635,7 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 			if page < 1 {
 				continue
 			}
-			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"]})
+			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"], "reader_model": prov["reader_model"], "recovery": prov["ocr_recovery"]})
 		}
 	}
 	if len(docs) < 4 {

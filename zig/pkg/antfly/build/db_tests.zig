@@ -358,6 +358,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "document extraction generated OCR preserves short scan text and quality warnings transactionally",
         "document extraction generated OCR bypasses unsupported native batch",
         "document extraction generated OCR rejects malformed envelopes before apply",
+        "document extraction generated OCR batch fallback isolates malformed batch response",
         "document extraction generated OCR applies unit updates transactionally",
         "document extraction generated OCR retries only uniformly admission denied batches",
         "document extraction missing model and truncated OCR are actionable terminal unit failures",

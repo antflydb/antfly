@@ -18,10 +18,37 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 )
+
+var errPublicationFailed = errors.New("document_artifact_publication_failed")
+
+// Standalone returns a coded conflict. Hosted deployments may wrap it in
+// a problem detail and a serialized upstream error. Never echo provider text.
+func publicationFailed(err error) bool {
+	var e *corpusHTTPError
+	if !errors.As(err, &e) || e.StatusCode != http.StatusConflict {
+		return false
+	}
+	raw := e.Body
+	for range 3 {
+		var msg struct{ Code, Error, Detail string }
+		if json.Unmarshal(raw, &msg) != nil {
+			return false
+		}
+		if msg.Code == "document_artifact_publication_failed" || msg.Error == "document_artifact_publication_failed" {
+			return true
+		}
+		raw = []byte(msg.Detail)
+		if len(raw) == 0 {
+			raw = []byte(msg.Error)
+		}
+	}
+	return false
+}
 
 // Verify every native unit, including units without searchable chunks. Work is
 // bounded by the manifest count and 100-row pages, never a corpus-sized list.
@@ -35,6 +62,11 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 	snapshot := ""
 	for {
 		body := map[string]any{"fields": []string{"text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": unitsArtifact, "parent": map[string]any{"level": "source", "id": id}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position", "desc": false}}, "limit": pageSize}
+		if profile.Evidence == pdfPageEvidence {
+			// Blank and redacted pages can legitimately have no text. Only request
+			// the source and position needed to prove complete child traversal.
+			body["fields"] = []string{"provenance.source_url", "provenance.page_number"}
+		}
 		if cursor != nil {
 			body["search_after"] = cursor
 		}
@@ -43,10 +75,15 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 		}
 		raw, err := corpusRequestWithContext(ctx, client, "POST", tableURL+"/query", body)
 		if err != nil {
+			if publicationFailed(err) {
+				return 0, fmt.Errorf("%s: %w for %s. Inspect repair issues and retry the affected producer", id, errPublicationFailed, unitsArtifact)
+			}
 			return 0, err
 		}
 		var response struct {
+			Errors    json.RawMessage
 			Responses []struct {
+				Errors   json.RawMessage
 				Status   int             `json:"status"`
 				Error    json.RawMessage `json:"error"`
 				Snapshot string          `json:"remote_snapshot"`
@@ -57,6 +94,7 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 						Source struct {
 							Text       string `json:"text"`
 							Provenance struct {
+								Page            int    `json:"page_number"`
 								Source          string `json:"source_url"`
 								Used            bool   `json:"transcript_used"`
 								OCRUsed         bool   `json:"ocr_used"`
@@ -75,11 +113,11 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 		if err := json.Unmarshal(raw, &response); err != nil {
 			return 0, err
 		}
-		if len(response.Responses) != 1 {
+		if len(response.Responses) != 1 || hasQueryErrors(response.Errors) {
 			return 0, fmt.Errorf("%s: invalid native unit traversal response", id)
 		}
 		page := response.Responses[0]
-		if page.Status != 200 || page.Hits == nil || (len(page.Error) > 0 && string(page.Error) != "null") {
+		if page.Status != 200 || hasQueryErrors(page.Errors) || page.Hits == nil || (len(page.Error) > 0 && string(page.Error) != "null") {
 			return 0, fmt.Errorf("%s: native unit traversal is incomplete", id)
 		}
 		if snapshot != "" && page.Snapshot != snapshot {
@@ -89,8 +127,15 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 		hits := page.Hits.Hits
 		for _, hit := range hits {
 			unit := hit.Source
-			if units >= expected || hit.ID == "" || strings.TrimSpace(unit.Text) == "" || unit.Provenance.Source != source {
+			if units >= expected || hit.ID == "" || unit.Provenance.Source != source || (profile.Evidence != pdfPageEvidence && strings.TrimSpace(unit.Text) == "") {
 				return 0, fmt.Errorf("%s: missing native unit text/source evidence", id)
+			}
+			if profile.Evidence == pdfPageEvidence {
+				if unit.Provenance.Page != units+1 {
+					return 0, fmt.Errorf("%s: expected published PDF page %d, got %d", id, units+1, unit.Provenance.Page)
+				}
+				units++
+				continue
 			}
 			if profile.Evidence == groundedImageEvidence {
 				blocks, err := validateGroundedImage(unit.Text)

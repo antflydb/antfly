@@ -69,7 +69,7 @@
           node(result,"small",data.cursor?"Run again for the next batch.":"End of inventory. Run again to restart.");
         }
         if (action==="discover") {
-          const pages = Object.entries(data.counts).reduce((n,[key,count])=>key==="missing"?n:n+count,0);
+          const pages = Object.entries(data.counts).reduce((n,[key,count])=>["missing","publication_failed"].includes(key)?n:n+count,0);
           const recovered = pages ? ((data.counts.recovered||0)*100/pages).toFixed(1)+"% recovered" : "No page data";
           node(result,"p",data.records+" records in this batch · "+pages+" pages · "+recovered);
           node(result,"p",Object.entries(data.counts).map(([k,n])=>n+" "+k).join(" · "));
@@ -78,7 +78,12 @@
             node(card,"strong",entry.id);
             const open = node(card,"button","Select for comparison");
             open.onclick=()=>{id.value=entry.id;pipeline.value=cmd.pipeline;};
-            if (!entry.page) { node(card,"p","No units available"); continue; }
+            if (!entry.page) { node(card,"p",entry.status==="publication_failed"?"Publication failed. Check repair issues before retrying.":"No units available"); continue; }
+            if (entry.reader_model) node(card,"p","Retained reader · "+entry.reader_model);
+            if (entry.recovery) {
+              const r = entry.recovery;
+              node(card,"p",r.route+" · "+r.calls+" calls · "+r.outcome+" · configured model SHA-256 "+r.configured_model_sha256);
+            }
             const original = "/original?"+new URLSearchParams({id:entry.id,collection:data.collection});
             pageReview(card,{...entry,pipeline:cmd.pipeline,reasons:entry.reasons||[],reviewsEnabled:true},original,0,"Inspect the source before publishing",entry.version);
           }
@@ -92,6 +97,7 @@
               const value = data[generation];
               const card = node(result,"article");
               node(card,"strong",generation+" · "+(value.merge_status||"unavailable"));
+              if (value.publication) node(card,"p",value.publication==="failed"?"Publication failed. The manifest may describe an older generation.":"Published pages · "+value.publication);
               if (value.generation) node(card,"p","Generation "+value.generation+" · retry "+(value.reprocess?.status||"none"));
               if (value.unit_count!==undefined) node(card,"p",value.unit_count+" units · "+(value.ocr_failed_count??"unknown")+" OCR failures");
               if (value.quality_counts) node(card,"p",Object.entries(value.quality_counts).filter(([k])=>k!=="version").map(([k,n])=>n+" "+k).join(" · "));

@@ -80,6 +80,8 @@ func (f ocrFailure) guidance() string {
 	_, suffix, _ := strings.Cut(f.Message, "; region_recovery=")
 	outcome, _, _ := strings.Cut(suffix, ";")
 	switch code {
+	case "InvalidReadResultCount":
+		advice = "Invalid reader envelope. Verify one correctly identified result per image and retry the affected record"
 	case "DocumentUnresolved":
 		advice = "Inspect the source page and reader result before retrying. A larger token budget alone may leave this page unresolved"
 	case "ReadOutputTruncated":
@@ -462,59 +464,58 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 			return q, err
 		}
 	}
-	if profile.Evidence != pdfPageEvidence {
-		if profile.Evidence == groundedImageEvidence && (*artifact.Units != 1 || *coverage.Attempted != 1) {
-			return q, fmt.Errorf("%s: image requires exactly one completed native reader unit", record.ID)
-		}
-		segments, err := qualifyProducerUnits(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact)
-		if err != nil {
-			return q, err
-		}
-		// The unit cursor is retained, but it must also describe the current
-		// artifact generation rather than an accepted predecessor.
-		latest, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"/artifacts/"+unitsArtifact+"?detail=raw", nil)
-		if err != nil {
-			return q, err
-		}
-		var after struct {
-			Refresh    *extractionRefresh `json:"reprocess"`
-			Generation uint64             `json:"generation"`
-			Source     string             `json:"source_url"`
-			Merge      string             `json:"merge_status"`
-			LastError  string             `json:"last_error_code"`
-		}
-		if err := json.Unmarshal(latest, &after); err != nil {
-			return q, err
-		}
-		if err := after.Refresh.check(record.ID, after.Generation); err != nil {
-			return q, err
-		}
-		if after.Generation != artifact.Generation || after.Source != source || after.Merge != "converged" || after.LastError != "" {
-			return q, fmt.Errorf("%s: native extraction changed during qualification", record.ID)
-		}
-		current, err = corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"?fields=url,version", nil)
-		if err != nil {
-			return q, err
-		}
-		var finalDoc map[string]any
-		if err := json.Unmarshal(current, &finalDoc); err != nil {
-			return q, err
-		}
-		if nested, ok := finalDoc["_source"].(map[string]any); ok {
-			finalDoc = nested
-		}
-		if finalDoc["url"] != source || finalDoc["version"] != version {
-			return q, fmt.Errorf("%s: source changed during native unit qualification", record.ID)
-		}
-		if profile.Evidence == groundedImageEvidence {
-			q.ImageRecords = 1
-			q.GroundedBlocks = segments
-		} else {
-			q.AudioRecords = 1
-			q.TranscriptSegments = segments
-		}
-	} else {
+
+	if profile.Evidence == groundedImageEvidence && (*artifact.Units != 1 || *coverage.Attempted != 1) {
+		return q, fmt.Errorf("%s: image requires exactly one completed native reader unit", record.ID)
+	}
+	segments, err := qualifyProducerUnits(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact)
+	if err != nil {
+		return q, err
+	}
+	// The unit cursor is retained, but it must also describe the current
+	// artifact generation rather than an accepted predecessor.
+	latest, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"/artifacts/"+unitsArtifact+"?detail=raw", nil)
+	if err != nil {
+		return q, err
+	}
+	var after struct {
+		Refresh    *extractionRefresh `json:"reprocess"`
+		Generation uint64             `json:"generation"`
+		Source     string             `json:"source_url"`
+		Merge      string             `json:"merge_status"`
+		LastError  string             `json:"last_error_code"`
+	}
+	if err := json.Unmarshal(latest, &after); err != nil {
+		return q, err
+	}
+	if err := after.Refresh.check(record.ID, after.Generation); err != nil {
+		return q, err
+	}
+	if after.Generation != artifact.Generation || after.Source != source || after.Merge != "converged" || after.LastError != "" {
+		return q, fmt.Errorf("%s: native extraction changed during qualification", record.ID)
+	}
+	current, err = corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"?fields=url,version", nil)
+	if err != nil {
+		return q, err
+	}
+	var finalDoc map[string]any
+	if err := json.Unmarshal(current, &finalDoc); err != nil {
+		return q, err
+	}
+	if nested, ok := finalDoc["_source"].(map[string]any); ok {
+		finalDoc = nested
+	}
+	if finalDoc["url"] != source || finalDoc["version"] != version {
+		return q, fmt.Errorf("%s: source changed during native unit qualification", record.ID)
+	}
+	if profile.Evidence == pdfPageEvidence {
 		q.Pages = *artifact.Units
+	} else if profile.Evidence == groundedImageEvidence {
+		q.ImageRecords = 1
+		q.GroundedBlocks = segments
+	} else {
+		q.AudioRecords = 1
+		q.TranscriptSegments = segments
 	}
 	q.Records++
 	q.Units = *artifact.Units
