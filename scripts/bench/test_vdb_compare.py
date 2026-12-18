@@ -1474,6 +1474,14 @@ class CompareTests(unittest.TestCase):
                 log.write_text(start + worker + install)
                 metrics["checkpoint_work"] = checkpoint_work(log)
                 self.assertNotIn(flag, review())
+                for reason in ("acceleration", "idle_wal"):
+                    log.write_text(
+                        start.replace("trigger=wal", f"trigger={reason}")
+                        + worker
+                        + install
+                    )
+                    metrics["checkpoint_work"] = checkpoint_work(log)
+                    self.assertNotIn(flag, review())
                 cohort = metrics["checkpoint_work"]["broad_eligible_layouts"][kind]
                 self.assertEqual(cohort["min_changed_per_node"], 7 / 9)
                 self.assertEqual(cohort["max_changed_per_node"], 7 / 9)
