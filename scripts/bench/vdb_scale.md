@@ -5935,6 +5935,92 @@ Require hints on a published, eligible full rewrite and lower reads
 per row than `broad` through both catch-up and validation. A standalone
 staging message cannot establish publication.
 
+### Separating checkpoint work from concurrent serving
+
+Use the same mixed sample as the topology experiment. Both modes keep
+the previous snapshot pinned during the full rewrite and run queries
+during inserts. The parked mode holds the snapshot without issuing
+searches during publication. The active mode runs a closed-loop reader
+until installation. Both check the same eight ordered top tens after
+publication and reopen. The parked control isolates background work
+and supplies no concurrent latency or availability evidence.
+
+```sh
+bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/mix240-worker" /dev/vda 254:0 layouts-worker "$out/mix240.f32"
+python3 -B scripts/bench/summarize_hbc_nodes.py layouts-worker "$out/mix240-worker"
+```
+
+The standalone build samples cgroup I/O counters at five worker
+boundaries. Differences cover every task in that cgroup. The outside
+bucket includes time before staging, sync, publication and reader drain.
+Reject missing boundaries, decreasing counters or totals exceeding the
+outer checkpoint interval. Device accounting may lag the issuing call.
+
+With the topology planner enabled on revision `e549b270bb`, the two
+parked runs bracketed the two active runs. Totals cover three rewrites.
+
+| Measurement | Parked | Active |
+|---|---:|---:|
+| Time to install (s) | 3.38–3.41 | 11.44–11.56 |
+| Reads during topology | 373 | 690–720 |
+| Reads during scan construction | 242 | 1,995–2,002 |
+| Reads during vector directory merge | 392 | 610–633 |
+| Other checkpoint reads | 33 | 195–308 |
+| Checkpoint reads | 1,040 | 3,513–3,640 |
+| Lifecycle reads | 3,133–3,143 | 5,618–5,744 |
+
+The excess concentrated in the scan interval. Active searches also
+change the duration of that interval and can compete for the same
+pages. These measurements cannot attribute individual reads to a
+particular thread.
+
+### Planning the full rewrite's vector directory
+
+The next mirrored screen adds 256 KiB read-ahead windows as the base
+directory cursor advances. A separate arm also samples posting
+residency and refills evicted postings during search. Run on Linux
+with the same device, limit and input as the worker experiment.
+
+```sh
+bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/mix240-directory" /dev/vda 254:0 layouts-directory "$out/mix240.f32"
+python3 -B scripts/bench/summarize_hbc_nodes.py layouts-directory "$out/mix240-directory"
+```
+
+Each row covers two runs with active readers and three rewrites per
+run. All include topology planning. Times to install exclude reader
+drain. Lifecycle totals include ingestion, queries, drain and reopen.
+
+| Measurement | Topology only | Add directory | Add directory and sampled refill |
+|---|---:|---:|---:|
+| Time to install (s) | 11.44–11.54 | 9.62–9.74 | 3.97–3.98 |
+| Reads during scan construction | 1,982–2,010 | 1,980 | 474–500 |
+| Reads during directory merge | 622–675 | 125–128 | 75 |
+| Checkpoint reads | 3,513–3,541 | 2,961–3,031 | 1,208 |
+| Checkpoint read MB | 43.92–44.04 | 43.04–43.30 | 61.71 |
+| Lifecycle reads | 5,617–5,647 | 5,069–5,137 | 3,311–3,314 |
+| Lifecycle read MB | 139.93–140.04 | 139.05–139.30 | 157.72 |
+| Lifecycle elapsed (s) | 37.15–37.54 | 35.53–35.73 | 30.60–30.74 |
+| Worst search during consolidation (s) | 3.21 | 3.11 | 0.71 |
+| Final warm p95 (ms) | 1.58–1.60 | 1.58–1.61 | 1.64–1.66 |
+
+All ten runs matched on ordered probes, sealed work and output size
+(99,173,434 bytes). With a parked reader the directory planner cut
+directory reads from 392 to 14 at unchanged checkpoint read volume.
+Sampled refill traded about 13% more lifecycle read bytes for fewer
+operations on the IOPS-limited device. These changes address read
+cost. They leave checkpoint write amplification unchanged. Two runs
+per treatment cannot establish the warm latency bound.
+
+For a scale comparison, use `--policy broad_directory` with
+`shipping`, `broad`, `broad_flatten` and `broad_directory` in order.
+For `--policy broad_refill`, append a fifth run named `broad_refill`.
+The latter enables both posting residency sampling and refill. The
+checker requires topology and directory advice on the same installed
+broad rewrite, matching ordered results, and fewer reads per row
+through catch-up and validation than the preceding treatment. It flags
+increased read bytes for review. Keep these experiments opt-in until
+sustained runs establish the tradeoff.
+
 ### Competing for directory retention during checkpoint output
 
 The 1M trial at `e60fc83a19` spent 256.9 seconds preparing scan blocks

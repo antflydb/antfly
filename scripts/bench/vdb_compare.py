@@ -554,6 +554,18 @@ def checkpoint_layouts(
                     and int(size) <= nodes * 8 * 1024**2
                 ):
                     row["planned_full"] = row.get("planned_full", 0) + 1
+                    directory_calls = pub.get("directory_plan_calls", "")
+                    directory_size = pub.get("directory_plan_bytes", "")
+                    if (
+                        directory_calls.isdecimal()
+                        and directory_size.isdecimal()
+                        and 0
+                        < int(directory_calls) * 8192
+                        <= int(directory_size)
+                        <= int(directory_calls) * 256 * 1024
+                        and int(directory_size) % 4096 == 0
+                    ):
+                        row["planned_directory"] = row.get("planned_directory", 0) + 1
             ratio = keys / nodes
             row["min_changed_per_node"] = min(
                 row.get("min_changed_per_node", ratio), ratio
@@ -792,6 +804,8 @@ def checkpoint_work(path):
             "direct_node_bytes",
             "page_plan_calls",
             "page_plan_bytes",
+            "directory_plan_calls",
+            "directory_plan_bytes",
             "trimmed_row_bytes",
             "repacked_leaves",
             "deferred_append_repack",
@@ -947,6 +961,27 @@ def checkpoint_work(path):
                     )
                 ):
                     counts["invalid_page_plan"] = counts.get("invalid_page_plan", 0) + 1
+            if name == "published" and (
+                "directory_plan_calls" in fields or "directory_plan_bytes" in fields
+            ):
+                calls = fields.get("directory_plan_calls", "")
+                size = fields.get("directory_plan_bytes", "")
+                if not (
+                    calls.isdecimal()
+                    and size.isdecimal()
+                    and (
+                        int(calls) == int(size) == 0
+                        or fields.get("kind") == "full"
+                        and 0
+                        < int(calls) * 8192
+                        <= int(size)
+                        <= int(calls) * 256 * 1024
+                        and int(size) % 4096 == 0
+                    )
+                ):
+                    counts["invalid_directory_plan"] = (
+                        counts.get("invalid_directory_plan", 0) + 1
+                    )
             if name == "published" and fields.get("direct_node_bytes", "0") != "0":
                 direct = fields["direct_node_bytes"]
                 wal = fields.get("wal_prefix_bytes", "")
@@ -2448,6 +2483,8 @@ def grouped_reads(work):
 
 POLICY_PARENT = {
     "broad_flatten": "broad",
+    "broad_directory": "broad_flatten",
+    "broad_refill": "broad_directory",
     "reserve_scan_edges": "scan_edges",
     "delta_reserved": "delta_scan_edges",
     "planned_reserved": "checkpoint_plan",
@@ -2507,6 +2544,8 @@ def comparison_arms(checkpoint_policies, policy):
         )
         if policy == "group_delta_reads":
             return ("shipping", "patch_window", "delta_patch_reads", policy)
+        if policy in ("broad_directory", "broad_refill"):
+            return (*comparison_arms(False, POLICY_PARENT[policy]), policy)
         if policy in POLICY_PARENT:
             return ("shipping", POLICY_PARENT[policy], policy)
         if policy == "layouts":
@@ -2867,6 +2906,75 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     ):
                         if not 0 < m.get(metric, 0) < reference.get(metric, 0):
                             report["review"].append("no_flatten_saving_" + metric)
+            elif arm in ("broad_directory", "broad_refill"):
+                for error in ("invalid_page_plan", "invalid_directory_plan"):
+                    if counters.get("events", {}).get(error):
+                        report["review"].append(error)
+                triggered = (
+                    counters.get("broad_eligible_layouts", {})
+                    .get("full", {})
+                    .get("planned_directory", 0)
+                )
+                for label in ("shipping", "broad", "broad_flatten"):
+                    source, metrics = receipts[label]
+                    if not source.get("_ranking_proof") or source[
+                        "_ranking_proof"
+                    ] != r.get("_ranking_proof"):
+                        report["review"].append(
+                            "missing_or_different_order_vs_" + label
+                        )
+                    work = metrics.get("checkpoint_work", {}).get("work", {})
+                    if any(
+                        work.get("published.full.directory_plan_" + field, {}).get(
+                            "total", 0
+                        )
+                        for field in ("calls", "bytes")
+                    ):
+                        report["review"].append("contaminated_directory_" + label)
+                source, reference = receipts[POLICY_PARENT[arm]]
+                if arm == "broad_refill":
+                    if not source.get("_ranking_proof") or source[
+                        "_ranking_proof"
+                    ] != r.get("_ranking_proof"):
+                        report["review"].append(
+                            "missing_or_different_order_vs_broad_directory"
+                        )
+                    if (
+                        not reference.get("checkpoint_work", {})
+                        .get("broad_eligible_layouts", {})
+                        .get("full", {})
+                        .get("planned_directory")
+                    ):
+                        report["review"].append("missing_directory_plan_control")
+                    for metric in (
+                        "guest_read_bytes_per_row",
+                        "read_bytes_per_row_through_validation",
+                    ):
+                        baseline = reference.get(metric, 0)
+                        if not baseline or not m.get(metric, 0):
+                            report["review"].append("missing_refill_" + metric)
+                        elif m[metric] > baseline:
+                            report["review"].append("higher_refill_" + metric)
+                if (
+                    not reference.get("checkpoint_work", {})
+                    .get("broad_eligible_layouts", {})
+                    .get("full", {})
+                    .get("planned_full")
+                ):
+                    report["review"].append("missing_topology_plan_control")
+                for metric in (
+                    "guest_reads_per_row",
+                    "reads_per_row_through_validation",
+                ):
+                    if not 0 < m.get(metric, 0) < reference.get(metric, 0):
+                        report["review"].append(
+                            (
+                                "no_refill_saving_"
+                                if arm == "broad_refill"
+                                else "no_directory_saving_"
+                            )
+                            + metric
+                        )
             elif arm in ("row_lifecycle", "row_reserved", "row_paired"):
                 evidence = lifecycle_publications(counters)
                 report["lifecycle_publications"] = evidence

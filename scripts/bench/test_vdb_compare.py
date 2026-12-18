@@ -1640,6 +1640,49 @@ class CompareTests(unittest.TestCase):
             trials["broad"][1]["checkpoint_work"] = {}
             self.assertIn("missing_broad_full_control", issues())
             evidence("broad", "page_plan_calls=0 page_plan_bytes=0")
+            trials["broad_directory"] = fixture("broad_directory")
+            trials["broad_directory"][1].update(
+                guest_reads_per_row=0.75, reads_per_row_through_validation=0.75
+            )
+
+            def directory_review():
+                return compare(trials, policy="broad_directory")["arms"][
+                    "broad_directory"
+                ]["review"]
+
+            topo = "page_plan_calls=1 page_plan_bytes=8192"
+            both = topo + " directory_plan_calls=2 directory_plan_bytes=524288"
+            evidence("broad_directory", topo)
+            self.assertIn("checkpoint_policy_not_exercised", directory_review())
+            evidence("broad_directory", both.replace("524288", "528384"))
+            self.assertIn("checkpoint_policy_not_exercised", directory_review())
+            self.assertIn("invalid_directory_plan", directory_review())
+            evidence("broad_directory", both)
+            self.assertEqual([], directory_review())
+            trials["broad_refill"] = fixture("broad_refill")
+            evidence("broad_refill", both)
+
+            def refill_review():
+                return compare(trials, policy="broad_refill")["arms"]["broad_refill"][
+                    "review"
+                ]
+
+            for arm in ("broad_directory", "broad_refill"):
+                trials[arm][1].update(
+                    guest_read_bytes_per_row=75,
+                    read_bytes_per_row_through_validation=78,
+                )
+            trials["broad_refill"][1].update(
+                guest_reads_per_row=0.5, reads_per_row_through_validation=0.5
+            )
+            self.assertEqual([], refill_review())
+            trials["broad_refill"][1]["guest_read_bytes_per_row"] = 110
+            self.assertIn("higher_refill_guest_read_bytes_per_row", refill_review())
+            del trials["broad_refill"]
+            evidence("broad_flatten", both)
+            self.assertIn("contaminated_directory_broad_flatten", directory_review())
+            evidence("broad_flatten", topo)
+            del trials["broad_directory"]
             trials["broad_flatten"][1]["guest_reads_per_row"] = 2
             self.assertIn("no_flatten_saving_guest_reads_per_row", issues())
             evidence("broad", "page_plan_calls=1 page_plan_bytes=8192")
