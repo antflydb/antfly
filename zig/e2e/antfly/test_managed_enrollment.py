@@ -112,6 +112,7 @@ def _document_confirmation_cluster(resources):
         def __init__(self, *args, **kwargs):
             self.point_proxies = {}
             self.before_confirmation = None
+            self.observe_read = None
             super().__init__(*args, **kwargs)
 
         def _data_command(self, index):
@@ -120,7 +121,9 @@ def _document_confirmation_cluster(resources):
                     resources,
                     self.data_ports[index],
                     "/internal/v1/managed/point-read-v1",
-                    deny=self._observe_confirmation,
+                    deny=lambda path, body: self._observe_confirmation(
+                        index, path, body
+                    ),
                 )
             return [
                 *super()._data_command(index),
@@ -128,7 +131,9 @@ def _document_confirmation_cluster(resources):
                 self.point_proxies[index][0],
             ]
 
-        def _observe_confirmation(self, path, _body):
+        def _observe_confirmation(self, index, path, body):
+            if observe := self.observe_read:
+                observe(index, path, body)
             if (
                 path == "/internal/v1/managed/grant-confirm-v1"
                 and self.before_confirmation
@@ -196,6 +201,61 @@ def _document_confirmation_cluster(resources):
                     timeout=5,
                 )
                 assert replay.status_code == 403, replay.text
+
+            def check_release(url, allowed_status):
+                def fetch():
+                    return session.get(url, params={"decrypt": "true"}, timeout=5)
+
+                assert fetch().status_code == allowed_status
+                start = len(traffic)
+                registration = None
+                challenges = []
+
+                def observe(index, path, body):
+                    nonlocal registration
+                    if path == "/internal/v1/managed/point-read-v1":
+                        # A routing retry can reuse the same grant. Count only
+                        # challenges from one attempt at the serving voter.
+                        registration = (
+                            json.loads(body)["confirmation"] if index == owner else None
+                        )
+                        challenges.clear()
+                    elif (
+                        path == "/internal/v1/managed/grant-confirm-v1"
+                        and index == issuer
+                        and registration is not None
+                    ):
+                        challenge = json.loads(body)
+                        if challenge["confirmation"] == registration:
+                            challenges.append(challenge)
+                            if len(challenges) == 2:
+                                self.observe_read = None
+                                revoke()
+
+                self.observe_read = observe
+                try:
+                    denied = fetch()
+                finally:
+                    self.observe_read = None
+                assert len(challenges) == 2
+                first, second = challenges
+                assert first["digest"] == second["digest"]
+                assert first["nonce"] != second["nonce"]
+                # The coordinator also fences delivery. Check the voter's
+                # internal response so its own release check cannot regress.
+                statuses = [
+                    status
+                    for _, _, status, body in traffic[start:]
+                    if body and body.get("confirmation") == registration
+                ]
+                assert 403 in statuses and not {200, 404}.intersection(statuses)
+                assert denied.status_code == 403, denied.text
+                assert expected["notes"] not in denied.text
+                authorize()
+                assert fetch().status_code == allowed_status
+
+            check_release(endpoint, 200)
+            check_release(endpoint.removesuffix("visit-a") + "visit-missing", 404)
 
             def revoke_write():
                 requests.delete(

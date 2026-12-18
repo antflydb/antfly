@@ -6805,7 +6805,14 @@ The six-process [managed enrollment test](e2e/antfly/test_managed_enrollment.py)
 revokes read and write roles at the issuing node while another voter
 requests confirmation. It checks that the rejected batch leaves the
 original row intact and that regranting access cannot revive an old
-request. Stripped Debug package `5fbe0fb171ee` also rejected a stale
+request. On encrypted APFS, stripped Debug package `5fbe0fb171ee` passed
+revocation during the second challenge for both a present and a missing
+key. The test matched the registration and digest across challenges and
+checked that their nonces differed. Both the voter and coordinator
+returned HTTP 403. After regrant, the two reads returned 200 and 404
+respectively.
+
+The same package also rejected a stale
 conditional delete with HTTP 412 after a regrant on the last coordinator.
 The rejected plan left all three assignments intact. Applying a refreshed
 plan twice denied document reads on all three. Resuming a scoped table
