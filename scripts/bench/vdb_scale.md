@@ -1454,6 +1454,47 @@ matching ordered results, and lower device reads per row through both
 catch-up and validation compared with each control. Keep the existing
 throughput, recovery, serving and write amplification checks.
 
+### Isolating the second node traversal
+
+The centroid writer revisits nodes after topology serialization. To
+separate that work from candidate scan reads, run the isolated Linux
+fixture with the same synthetic inputs and cgroup as above.
+
+```sh
+ANTFLY_BENCH_REFAULT_CENTROIDS=1 ANTFLY_BENCH_SYNTHETIC_DIMS=1536 \
+  bash ../scripts/bench/run_hbc_flatten.sh "$binary" /dev/vda 254:0 "$new_output"
+```
+
+This profile keeps the scan input planner on in every arm. The
+`inputs` suffix toggles only `FLATTEN_CENTROID_PLAN`. Eviction runs
+release the four synced fixture mappings just before centroid construction.
+Retained runs leave them alone. The centroid interval is part of topology
+and must not be added to total device reads. The planner visits only the
+winning node and its patch dependencies. Hints yield to foreground pressure.
+The ordinary reader still resolves and validates the data.
+
+| Local Linux Debug, 4,096 rows, two orders | Centroid reads | Whole rewrite reads | Whole rewrite bytes read | Whole rewrite ms |
+|---|---:|---:|---:|---:|
+| Retained | 0 | 91–92 | 1,478,656 | 105–312 |
+| Retained with planner | 0 | 91–92 | 1,478,656 | 64–182 |
+| Evicted | 86 | 185–186 | 1,933,312 | 479–482 |
+| Evicted with planner | 37 | 137 | 1,933,312 | 314–472 |
+
+All eight runs matched on ordered results, recall counts and the SHA-256
+of the 5,305,622-byte output. The test binary SHA-256 was
+`41284fb33b89ddcbeaa707a6939be6ca9c97438dab4d8748389804876a8cbe22`.
+Both retained treatments issued zero centroid hints. The timing spread
+and forced eviction limit inference about sustained ingestion.
+
+For sustained comparison use `--policy flatten_centroids` with
+`shipping`, `flatten_stages`, `flatten_inputs` and `flatten_centroids`.
+Require valid centroid hints and scan inputs on the same full publication.
+A warm-only run cannot establish cold savings. Inspect
+`staging.centroid` and `staging.topology_excluding_centroid` in milliseconds
+alongside the inclusive topology cost. Require fewer device reads per row
+through catch-up and validation against all controls. Checkpoint output
+size and mutation throughput remain separate gates.
+
 ### Isolating delta and full checkpoint planning
 
 Use the same cold suffix, hash, eviction and restart settings as the

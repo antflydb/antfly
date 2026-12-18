@@ -891,6 +891,10 @@ POLICY_FLAGS["flatten_inputs"] = (
     *POLICY_FLAGS["flatten_stages"],
     "FLATTEN_SCAN_INPUTS",
 )
+POLICY_FLAGS["flatten_centroids"] = (
+    *POLICY_FLAGS["flatten_inputs"],
+    "FLATTEN_CENTROID_PLAN",
+)
 POLICY_FLAGS["checkpoint_stages"] = (
     *POLICY_FLAGS["checkpoint_plan"],
     *POLICY_FLAGS["flatten_stages"],

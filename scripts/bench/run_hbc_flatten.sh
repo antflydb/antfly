@@ -38,9 +38,19 @@ if [[ "$extra" == 1 ]]; then
 fi
 refault=${ANTFLY_BENCH_REFAULT_SCANS:-0}
 [[ "$refault" == 0 || "$refault" == 1 ]] || exit 2
+centroids=${ANTFLY_BENCH_REFAULT_CENTROIDS:-0}
+[[ "$centroids" == 0 || "$centroids" == 1 ]] || exit 2
+if [[ "$centroids" == 1 ]]; then
+    [[ "$refault" == 0 ]] || exit 2
+    refault=1
+fi
 if [[ "$refault" == 1 ]]; then
     [[ "$extra" == 0 ]] || exit 2
-    echo refault >"$out/profile"
+    if [[ "$centroids" == 1 ]]; then
+        echo centroids >"$out/profile"
+    else
+        echo refault >"$out/profile"
+    fi
     arms=(1-retained 1-retainedinputs 1-evicted 1-evictedinputs 2-evictedinputs 2-evicted 2-retainedinputs 2-retained)
 fi
 for spec in "${arms[@]}"; do
@@ -64,6 +74,14 @@ for spec in "${arms[@]}"; do
         window) window=1 ;;
         combined) plan=1; combined=1 ;;
     esac
+    centroid_plan=0
+    centroid_evict=0
+    if [[ "$centroids" == 1 ]]; then
+        centroid_plan=$inputs
+        centroid_evict=$evict
+        inputs=1
+        evict=0
+    fi
     docker run --rm -i --network=none --cpus=4 --memory=8g --memory-swap=8g \
         --device-read-iops "$device:300" -v /work -w /work \
         -e "FIXTURE_SHA256=$digest" -e "ANTFLY_BENCH_DENSE_IO_DEVICE=$number" \
@@ -74,6 +92,8 @@ for spec in "${arms[@]}"; do
         -e "ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN=$combined" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_DIRECTORY_PLAN=$combined" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_SCAN_PLAN=$plan" \
+        -e "ANTFLY_BENCH_REFAULT_CENTROIDS=$centroid_evict" \
+        -e "ANTFLY_EXPERIMENT_FLATTEN_CENTROID_PLAN=$centroid_plan" \
         -e "ANTFLY_BENCH_REFAULT_SCANS=$evict" \
         -e "ANTFLY_BENCH_FLATTEN_HASH=$refault" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_SCAN_INPUTS=$inputs" \
