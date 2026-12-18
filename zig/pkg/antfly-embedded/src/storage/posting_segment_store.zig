@@ -598,6 +598,18 @@ pub const Store = struct {
     /// checkpoint preparation can subsequently drop covered extents by name.
     /// The caller owns the writer lane. An ambiguous CURRENT write poisons it.
     pub fn sealWalForCheckpoint(self: *Store) !bool {
+        return self.sealWalForCheckpointMeasured(null);
+    }
+
+    pub const SealTimings = struct {
+        sync_ns: u64 = 0,
+        next_ns: u64 = 0,
+        current_ns: u64 = 0,
+    };
+
+    pub fn sealWalForCheckpointMeasured(self: *Store, timings: ?*SealTimings) !bool {
+        const clock = @import("antfly_platform").time;
+        if (timings) |t| t.* = .{};
         if (self.read_only) return error.ReadOnly;
         if (self.poisoned) return error.PostingStoreRequiresReopen;
         var checkpoint = self.checkpoint orelse return error.MissingPostingCheckpoint;
@@ -611,8 +623,12 @@ pub const Store = struct {
         defer self.alloc.free(next_path);
         const current_path = try self.currentPathAlloc();
         defer self.alloc.free(current_path);
+        const syncing = if (timings != null) clock.monotonicNs() else 0;
         try self.storage.syncFileContentsAbsolute(old_path);
+        const synced = if (timings != null) clock.monotonicNs() else 0;
+        if (timings) |t| t.sync_ns = synced -| syncing;
         try atomicReplace(self.alloc, self.storage, next_path, &.{});
+        if (timings) |t| t.next_ns = clock.monotonicNs() -| synced;
         checkpoint.sealed_wals[checkpoint.sealed_wal_count] = .{
             .generation = self.wal_generation,
             .committed_bytes = self.wal_committed_bytes - sealed_bytes,
@@ -623,10 +639,12 @@ pub const Store = struct {
         checkpoint.wal_generation = next_generation;
         checkpoint.wal_committed_bytes = self.wal_committed_bytes;
         const encoded = checkpoint.encode();
+        const publishing = if (timings != null) clock.monotonicNs() else 0;
         generation_publication.publishControlFile(self.alloc, self.storage, current_path, &encoded) catch |err| {
             self.poisoned = true;
             return err;
         };
+        if (timings) |t| t.current_ns = clock.monotonicNs() -| publishing;
         self.checkpoint = checkpoint;
         self.wal_generation = next_generation;
         return true;
@@ -2164,7 +2182,11 @@ test "storage.posting sealed WAL handoff reuses the active file and recovers sam
     try store.appendBatch(try store.nextBatchId(), &.{.{ .kind = .base, .posting_id = 3, .source_sequence = 11, .payload = "sealed" }}, 11);
     const prefix_bytes = store.wal_committed_bytes;
     const sealed_generation = store.wal_generation;
-    try std.testing.expect(try store.sealWalForCheckpoint());
+    var timings: Store.SealTimings = .{};
+    try std.testing.expect(try store.sealWalForCheckpointMeasured(&timings));
+    timings.sync_ns = 10;
+    try std.testing.expect(!try store.sealWalForCheckpointMeasured(&timings));
+    try std.testing.expectEqualDeep(Store.SealTimings{}, timings);
     const active_generation = store.wal_generation;
     try std.testing.expectEqual(@as(u8, 1), store.checkpoint.?.sealed_wal_count);
     // Crash/reopen before checkpoint publication must retain the old base and
