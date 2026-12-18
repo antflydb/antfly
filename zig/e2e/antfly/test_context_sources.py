@@ -427,6 +427,13 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
                 params={"freshness": "require_current", "wait_timeout_ms": 5000},
                 timeout=10,
             )
+            if (
+                response.status_code == 503
+                and response.text.strip()
+                == "dependency state temporarily unavailable; retry"
+            ):
+                last_pending[origin] = response.text
+                return None
             if response.status_code == 409:
                 last_pending[origin] = response.json()
                 assert last_pending[origin]["error"] == "artifact_not_current"
