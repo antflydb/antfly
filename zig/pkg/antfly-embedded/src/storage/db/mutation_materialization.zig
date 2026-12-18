@@ -6402,7 +6402,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 selected_artifacts: *std.StringHashMapUnmanaged(void),
 
                 fn visit(raw: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
-                    _ = value;
                     const ctx: *@This() = @ptrCast(@alignCast(raw orelse return error.InvalidArgument));
                     const is_artifact = std.mem.startsWith(u8, key, ctx.artifact_prefix);
                     // Fulfilled rerun targets remain document-owned metadata.
@@ -6410,7 +6409,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // a fresh generation and tombstone completion can settle.
                     const is_reprocess_intent = key.len > ctx.document_prefix_len and
                         (key[ctx.document_prefix_len] == internal_keys.asset_reprocess_intent_kind or
-                            key[ctx.document_prefix_len] == internal_keys.asset_reprocess_receipt_kind or
+                            @import("artifact_reprocess_intent.zig").isDocumentReceipt(key, value) or
                             key[ctx.document_prefix_len] == internal_keys.embedding_reprocess_intent_kind);
                     // Graph retirements share a historical kind byte with the
                     // reverse index of an extraction. Only the generation

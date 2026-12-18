@@ -52,6 +52,14 @@ fn isReceipt(raw: []const u8) bool {
         (raw.len == diagnostic_receipt_len and std.mem.eql(u8, raw[0..4], "ARR2"));
 }
 
+/// Grouped-source outboxes share the receipt kind byte. Their two binary
+/// digests can even end in a component terminator. Only in that ambiguous
+/// case do we need the value envelope to establish ownership.
+pub fn isDocumentReceipt(key: []const u8, value: []const u8) bool {
+    return keys.isAssetReprocessReceiptKey(key) and
+        (!@import("group_source_transfer.zig").isKey(key) or isReceipt(value));
+}
+
 pub const RetryReason = enum(u8) { provider_capacity = 1, provider_retry_after = 2, transient = 3 };
 pub const RetryStage = enum(u8) { source_fetch = 1, pdf_prepare, pdf_inspect, pdf_render, ocr, publication, enrichment };
 pub const RetryErrorCode = @import("types.zig").InlineStatusText(retry_code_capacity);

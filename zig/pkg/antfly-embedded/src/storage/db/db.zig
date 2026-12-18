@@ -186086,6 +186086,18 @@ test "ordered artifact inventory document delete preserves extraction ordinals b
     const marker = try internal_keys.graphRetirementKeyAlloc(scratch, edge);
     const receipt = try @import("artifact_reprocess_intent.zig").receiptKeyAlloc(scratch, "doc", "graph");
     try db.core.store.put(marker, "1");
+    // A deletion must leave outbox delivery and its visibility debt together.
+    // Even a 64-byte suffix that resembles an encoded producer name belongs
+    // to the grouped worker when the value is an invalidation.
+    const rerun = @import("artifact_reprocess_intent.zig");
+    const prefix = try internal_keys.documentExactPrefixAlloc(scratch, "doc");
+    const outbox = try std.mem.concat(scratch, u8, &.{ prefix, &.{internal_keys.group_source_outbox_kind}, &@as([64]u8, @splat('x')) });
+    const ambiguous = try rerun.receiptKeyAlloc(scratch, "doc", &@as([62]u8, @splat('y')));
+    const long_receipt = try rerun.receiptKeyAlloc(scratch, "doc", &@as([62]u8, @splat('z')));
+    for ([_][]const u8{ outbox, ambiguous, long_receipt }) |key| try std.testing.expect(@import("group_source_transfer.zig").isKey(key));
+    try db.core.store.put(outbox, "GSI1");
+    try db.core.store.put(ambiguous, "GSI1");
+    try db.core.store.put(long_receipt, &rerun.newReceipt(&rerun.encode("cfg", 1)));
     try db.core.store.put(receipt, "old");
     for ([_][]const u8{ "units", "graph" }) |name| {
         const scope = try @import("artifact_generation_scope.zig").extractionKeyAlloc(scratch, "doc", name);
@@ -186100,8 +186112,8 @@ test "ordered artifact inventory document delete preserves extraction ordinals b
     var artifacts: std.ArrayListUnmanaged([]u8) = .empty;
     var selected: std.StringHashMapUnmanaged(void) = .empty;
     try collectEnrichmentArtifactDeleteKeysForDocContext(scratch, db.core.store, "doc", &deletes, &owned, &artifacts, &selected);
-    try std.testing.expectEqual(@as(usize, 2), deletes.items.len);
-    for (deletes.items) |key| try std.testing.expect(std.mem.eql(u8, key, marker) or std.mem.eql(u8, key, receipt));
+    try std.testing.expectEqual(@as(usize, 3), deletes.items.len);
+    for (deletes.items) |key| try std.testing.expect(std.mem.eql(u8, key, marker) or std.mem.eql(u8, key, receipt) or std.mem.eql(u8, key, long_receipt));
 }
 
 test "db query capture per-index distances gate votes and grouped evidence before fusion" {
