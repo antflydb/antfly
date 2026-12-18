@@ -1154,6 +1154,11 @@ The membership suite covers a three-to-five-to-three voter change, preserving bo
 
 The [bounded membership model](../../specs/tla/QuePaxaMembership.tla) assumes single-slot agreement and durable vote/learn state. TLC checked all 7,621 distinct states for a potential cut, a following slot, three voters per configuration, two candidate successors and an old-group read after successor activation. Disabling the predecessor check or the successor-identity check permits two writing quorums. Disabling import completion permits a voter to activate with a partial prefix. Ignoring the terminal decision during quorum read repair allows a stale old-group read.
 
+The five-voter membership check extends the same invariants to three competing
+successors at a single cut. TLC explored 6,417,217 distinct states without
+an invariant violation. Run `make -C zig tla-check-quepaxa-membership-five`
+from the repository root. The model assumes durable single-slot agreement.
+
 ## Production qualification
 
 The production-process scenarios in the table run against the same Antfly
@@ -1162,6 +1167,9 @@ scenario establishes the behavior described in that row.
 
 | Area | Verified scenarios |
 | --- | --- |
+| Named inference connections | Both engines listed a configured connection without revealing its key. A second gateway served the same embedding request after cold data recovery. Both rejected all five personal connection operations with the connector disabled. [Connection scenarios](../../e2e/antfly/test_shared_inference_credentials.py) |
+| Secret rotation | Both engines preserved the credential revision across a cold metadata majority. A local provider verified that a gateway used the updated credential, then used the file fallback after deletion and another cold metadata recovery. [Credential scenarios](../../e2e/antfly/test_shared_inference_credentials.py) |
+| Destination authorization | Both engines returned the public table name on authorization and again from another gateway after cold data and metadata recovery. The resolver retained its revision and namespace corrections. [Curation scenarios](../../e2e/antfly/test_resolver_curation.py) |
 | Agent requests | Both engines served query planning, retrieval and evaluation through the public API. A local deterministic provider exercised research clarification. Cancelled jobs stayed terminal after cold metadata recovery. [Agent scenarios](../../e2e/antfly/test_replication_recovery.py) |
 | Store enrollment | After a cold metadata quorum restart a different gateway returned the enrolled store root identity. [Enrollment scenario](../../e2e/antfly/test_backup_restore.py) |
 | Index maintenance | Both engines replayed a repair proof and retried a failed backfill through short and database-qualified paths. The retry advanced the index epoch once. [Lifecycle scenarios](../../e2e/antfly/test_relational_lifecycle.py) |

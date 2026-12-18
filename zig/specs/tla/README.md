@@ -371,11 +371,8 @@ Implementation paths below are relative to `zig/`.
 ## QuePaxa membership and receipt retention
 
 Run both receipt models with `make -C zig tla-check-quepaxa-receipt-window`.
-Run the five-voter membership configuration from `zig/specs/tla`.
-
-```bash
-java -cp "$TLA2TOOLS" tlc2.TLC -config QuePaxaMembershipFive.cfg QuePaxaMembership.tla -workers 2 -deadlock
-```
+Run the five-voter membership configuration with
+`make -C zig tla-check-quepaxa-membership-five`.
 
 `QuePaxaMembershipFive.cfg` checks a five-voter quorum with three competing
 successors at one cut. TLC explored 6,417,217 distinct states. Disabling
