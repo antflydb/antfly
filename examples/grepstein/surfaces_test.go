@@ -462,3 +462,38 @@ func TestCompareRetainedManifestAndFailedPublication(t *testing.T) {
 		t.Fatal(err, string(b))
 	}
 }
+
+func TestDiscoveryMarksTruncatedInventoryAndRejectsPartialResponses(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(b), "match_all") {
+				fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"doc:1"}]}}]}`)
+				return
+			}
+			if partial {
+				fmt.Fprint(w, `{"responses":[{"status":200,"errors":["partial"],"hits":{"hits":[]}}]}`)
+				return
+			}
+			pages := make([]int, 101)
+			for i := range pages {
+				pages[i] = i + 1
+			}
+			servePDFUnits(w, "source", pages)
+		}))
+		o := adminOps{client: srv.Client(), collection: explorerCollection{tableURL: srv.URL}}
+		p, _ := selectPipeline("v1")
+		result, err := o.discover(t.Context(), p, "")
+		srv.Close()
+		if partial {
+			if err == nil {
+				t.Fatal("accepted partial response")
+			}
+			continue
+		}
+		b, _ := json.Marshal(result)
+		if err != nil || !strings.Contains(string(b), `"partial_inventory":1`) || !strings.Contains(string(b), `"unknown":100`) {
+			t.Fatal(err, string(b))
+		}
+	}
+}

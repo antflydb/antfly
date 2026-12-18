@@ -19228,6 +19228,8 @@ pub const DataServer = struct {
     pub fn requiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
+        if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.ocr_recovery_protocol))
+            required = @max(required, @import("../common/data_raft_protocol.zig").batch_ocr_recovery_protocol_version);
         if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.document_reader_provenance_protocol))
             required = @max(required, @import("../common/data_raft_protocol.zig").batch_document_reader_provenance_protocol_version);
         if (req.split_transition) |transition| if (transition.kind == .cancel) {

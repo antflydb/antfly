@@ -479,6 +479,8 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 		return q, err
 	}
 	var after struct {
+		Manifest   string             `json:"manifest_json"`
+		Units      *int               `json:"unit_count"`
 		Refresh    *extractionRefresh `json:"reprocess"`
 		Generation uint64             `json:"generation"`
 		Source     string             `json:"source_url"`
@@ -491,7 +493,7 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 	if err := after.Refresh.check(record.ID, after.Generation); err != nil {
 		return q, err
 	}
-	if after.Generation != artifact.Generation || after.Source != source || after.Merge != "converged" || after.LastError != "" {
+	if after.Units == nil || *after.Units != *artifact.Units || after.Manifest != artifact.Manifest || after.Generation != artifact.Generation || after.Source != source || after.Merge != "converged" || after.LastError != "" {
 		return q, fmt.Errorf("%s: native extraction changed during qualification", record.ID)
 	}
 	current, err = corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"?fields=url,version", nil)

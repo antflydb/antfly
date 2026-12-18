@@ -69,7 +69,7 @@
           node(result,"small",data.cursor?"Run again for the next batch.":"End of inventory. Run again to restart.");
         }
         if (action==="discover") {
-          const pages = Object.entries(data.counts).reduce((n,[key,count])=>["missing","publication_failed"].includes(key)?n:n+count,0);
+          const pages = Object.entries(data.counts).reduce((n,[key,count])=>["missing","publication_failed","partial_inventory"].includes(key)?n:n+count,0);
           const recovered = pages ? ((data.counts.recovered||0)*100/pages).toFixed(1)+"% recovered" : "No page data";
           node(result,"p",data.records+" records in this batch · "+pages+" pages · "+recovered);
           node(result,"p",Object.entries(data.counts).map(([k,n])=>n+" "+k).join(" · "));
@@ -78,7 +78,7 @@
             node(card,"strong",entry.id);
             const open = node(card,"button","Select for comparison");
             open.onclick=()=>{id.value=entry.id;pipeline.value=cmd.pipeline;};
-            if (!entry.page) { node(card,"p",entry.status==="publication_failed"?"Publication failed. Check repair issues before retrying.":"No units available"); continue; }
+            if (!entry.page) { node(card,"p",entry.status==="partial_inventory"?"Only the first 100 pages were checked. Run full qualification before promotion.":entry.status==="publication_failed"?"Publication failed. Check repair issues before retrying.":"No units available"); continue; }
             if (entry.reader_model) node(card,"p","Retained reader · "+entry.reader_model);
             if (entry.recovery) {
               const r = entry.recovery;

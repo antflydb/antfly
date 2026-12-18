@@ -14202,7 +14202,7 @@ const SharedPdfWindowScheduler = struct {
             };
             const alloc = job.invocation.allocator();
             var parts = std.ArrayListUnmanaged([]u8).empty;
-            recoverRuntimeGeneratedTextBatch(self.scheduler.runtime, alloc, alloc, text.producer, text.requests, text.rasters, text.indices, &parts, text.units, "ocr_text", .ocr, job.consumer.config.ocr_quality, document_extraction_mod.effectiveOcrPrompt(job.consumer.config), text.fingerprint, job.err.?) catch |err| {
+            recoverRuntimeGeneratedTextBatch(self.scheduler.runtime, alloc, alloc, text.producer, text.requests, text.rasters, text.indices, &parts, text.units, "ocr_text", .ocr, job.consumer.config.ocr_quality, document_extraction_mod.effectiveOcrPrompt(job.consumer.config), text.fingerprint, runtime.active_failure_fingerprint, job.err.?) catch |err| {
                 job.err = job.invocation.mapError(err);
                 return;
             };
@@ -15870,7 +15870,7 @@ fn verifySharedPdfWindowConsumers(alloc: Allocator, batch: document_extraction_m
     try scheduler.restoreTextUnits(alloc, &units);
     try std.testing.expectEqual(@as(usize, 0), scheduler.typed_replay_transactions);
     scheduler.current = 1;
-    try completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(&runtime, alloc, alloc, producer, config, .{ .max_items = 2, .max_bytes = 64 * 1024 * 1024 }, "https://example.test/source.pdf", &.{}, "content-identity", "pdf", "application/pdf", &units, .ocr, null);
+    try completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(.primary, &runtime, alloc, alloc, producer, config, .{ .max_items = 2, .max_bytes = 64 * 1024 * 1024 }, "https://example.test/source.pdf", &.{}, "content-identity", "pdf", "application/pdf", &units, .ocr, null);
     try std.testing.expect(std.mem.startsWith(u8, units[0].text, "Reader"));
     try std.testing.expect(std.mem.startsWith(u8, units[1].text, "Reader"));
     try std.testing.expectEqual(@as(usize, 1), scheduler.typed_replay_transactions);
@@ -16576,7 +16576,7 @@ fn verifySharedPdfWindowConsumers(alloc: Allocator, batch: document_extraction_m
             const first_page = batch.results[0].rendered.?;
             const second_page = batch.results[1].rendered.?;
             const pixels = @max(@as(u64, first_page.width) * first_page.height, @as(u64, second_page.width) * second_page.height);
-            try completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(&runtime, alloc, alloc, bounded_producer, config, .{ .max_items = 2, .render_items = 2, .max_bytes = 64 * 1024 * 1024, .max_pixels = pixels }, "source.pdf", &.{}, "pixel-owner", "pdf", "application/pdf", &pending, .ocr, coordinator);
+            try completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(.primary, &runtime, alloc, alloc, bounded_producer, config, .{ .max_items = 2, .render_items = 2, .max_bytes = 64 * 1024 * 1024, .max_pixels = pixels }, "source.pdf", &.{}, "pixel-owner", "pdf", "application/pdf", &pending, .ocr, coordinator);
             try std.testing.expectEqual(@as(usize, 2), owner.calls);
             try std.testing.expect(!owner.rejected_oversize);
             for (pending) |unit| try std.testing.expectEqualStrings("completed", unit.extraction_status.?);
@@ -16721,7 +16721,7 @@ pub fn runNativeDocumentPreparationIntegration(alloc: Allocator, io: Io, pdf_byt
         defer completed[0].deinit(alloc);
         var coordinator: ?*RuntimePdfOcrCoordinator = null;
         defer if (coordinator) |owner| owner.destroy();
-        try completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(&runtime, alloc, backing, producer, job.config, job.requested_policy, job.source_url, source.content.data, &source.content_fingerprint, "pdf", "application/pdf", &completed, .ocr, &coordinator, job.pdf.?.session());
+        try completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(.primary, &runtime, alloc, backing, producer, job.config, job.requested_policy, job.source_url, source.content.data, &source.content_fingerprint, "pdf", "application/pdf", &completed, .ocr, &coordinator, job.pdf.?.session());
         if (!job.consumed or job.window != null) return error.DocumentPreparationNotReused;
         if (!completed[0].ocr_attempted or completed[0].ocr_failure_stage != null or completed[0].ocr_render_dpi == null) return error.DocumentPreparationOcrIncomplete;
         const manifest_key = try internal_keys.artifactNamedPrefixAlloc(alloc, key, "asset", "units");
@@ -25559,6 +25559,7 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithMemory(
     var pdf_coordinator: ?*RuntimePdfOcrCoordinator = null;
     defer if (pdf_coordinator) |coordinator| coordinator.destroy();
     return completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
+        .primary,
         runtime,
         alloc,
         native_backing_alloc,
@@ -25580,7 +25581,10 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithMemory(
 /// General planning allocations use a normally tracked allocator. PDF media,
 /// renderer results, and provider buffers are separately owned by each
 /// composite window lease and never borrow document-wide pinned headroom.
+const TranscriptReuse = enum { primary, fresh };
+
 fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
+    reuse: TranscriptReuse,
     runtime: *EnrichmentRuntime,
     alloc: Allocator,
     backing_alloc: Allocator,
@@ -25599,7 +25603,7 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
 ) !void {
     const uses_pdf_decoder_reservation = kind == .ocr and std.mem.eql(u8, route_type, "pdf");
     var restored = false;
-    if (uses_pdf_decoder_reservation) if (runtime.document_prefetch) |pipeline| {
+    if (reuse == .primary and uses_pdf_decoder_reservation) if (runtime.document_prefetch) |pipeline| {
         // A prefetched single page still needs the same post-read checks.
         if (try pipeline.restoreComputed(alloc, producer, config, batch_policy, source_fingerprint, source_bytes, units)) {
             if (recoveryRoute(config, units[0]) == null) return;
@@ -25637,6 +25641,7 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
     else
         backing_alloc;
     if (!restored) completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
+        reuse,
         runtime,
         alloc,
         working_alloc,
@@ -25742,18 +25747,19 @@ fn recoveryRoute(config: document_extraction_mod.Config, unit: document_extracti
     if (@hasField(document_extraction_mod.Config, "ocr_recovery_generator_json") and config.ocr_recovery_generator_json.len != 0) return null;
     const quality = document_extraction_mod.pageQuality(unit);
     if (quality.status != .needs_review or quality.partial_review) return null;
-    if (quality.reasons.len > 1 and std.mem.eql(u8, quality.reasons[1], "missing_contact_labels") and unit.page_number != null and std.mem.eql(u8, unit.extraction_status orelse "", "completed") and unit.text_regions.len == 0 and unit.text_blocks.len == 0) return .contact_sheet;
+    if (quality.retryReason(unit) == .uncovered_text_regions and document_extraction_mod.hasMissingContactLabels(unit) and unit.page_number != null and std.mem.eql(u8, unit.extraction_status orelse "", "completed") and unit.text_regions.len == 0 and unit.text_blocks.len == 0) return .contact_sheet;
     if (document_extraction_mod.footerIdentifier(unit.text) or quality.retryReason(unit) == .identifier_unverified) return .photo;
     return null;
 }
 
 test "OCR resume contact sheets use one alternate pass and protect native grids" {
     var config = document_extraction_mod.Config{ .ocr_recovery_model = @constCast("acme/alternate"), .max_ocr_recovery_regions = 1 };
-    var unit = document_extraction_mod.Unit{ .unit_id = @constCast("page:1"), .unit_type = @constCast("page"), .page_number = 1, .text = @constCast("![image](image.png)" ++ "![image](image.png)" ++ "![image](image.png)" ++ "![image](image.png)" ++ "![image](image.png)" ++ "![image](image.png)"), .method = @constCast("ocr_text"), .ocr_output_quality = @constCast("{}"), .ocr_attempted = true, .ocr_used = true, .extraction_status = @constCast("completed") };
+    var unit = document_extraction_mod.Unit{ .unit_id = @constCast("page:1"), .unit_type = @constCast("page"), .page_number = 1, .text = @constCast("![image](image.png)" ++ "![image](image.png)" ++ "![image](image.png)" ++ "![image](image.png)" ++ "![image](image.png)" ++ "![image](image.png)"), .method = @constCast("ocr_text"), .ocr_output_quality = @constCast("{\"missing_contact_labels\":true}"), .ocr_attempted = true, .ocr_used = true, .extraction_status = @constCast("completed") };
     try std.testing.expect(recoveryRoute(config, unit) == .contact_sheet);
     const img = "![image](image.png)";
     var candidate = unit;
-    candidate.text = @constCast(img ++ " 01.jpg " ++ img ++ " 02.JPG " ++ img ++ " 03.PNG " ++ img ++ img ++ img);
+    candidate.ocr_output_quality = @constCast("{}");
+    candidate.text = @constCast(img ++ " 01.jpg " ++ img ++ " 02.JPG " ++ img ++ " 03.PNG " ++ img ++ " 04.jpg " ++ img ++ " 05.jpg " ++ img ++ " 06.jpg");
     try std.testing.expect(contactImproved(unit, candidate));
     candidate.text = @constCast(img ++ " 01.jpg " ++ img ++ " 02.JPG " ++ img ++ " 03.PNG " ++ img ++ img);
     try std.testing.expect(!contactImproved(unit, candidate));
@@ -26022,11 +26028,12 @@ fn recoverTruncatedPdfPage(
         defer invocation_alloc.free(value);
         // The completion envelope has already been checked. A generator may
         // transcribe literal JSON printed on the page, including a "text" key.
-        var reader_output = if (generator) null else parseStructuredReaderUnitTextOutputAlloc(work, value) catch |err| switch (err) {
+        const response_alloc = if (contact) alloc else work;
+        var reader_output = if (generator) null else parseStructuredReaderUnitTextOutputAlloc(response_alloc, value) catch |err| switch (err) {
             error.InvalidReaderResponseIdentity => return .{ .failed = err },
             else => return err,
         };
-        defer if (reader_output) |*output| output.deinit(work);
+        defer if (reader_output) |*output| output.deinit(response_alloc);
         if (reader_output) |output| if (output.warning != null) return .reader_warning;
         const crop_text = if (reader_output) |output| output.text else value;
         const line = std.mem.trim(u8, crop_text, &std.ascii.whitespace);
@@ -26054,6 +26061,25 @@ fn recoverTruncatedPdfPage(
         if (!whole) continue;
         if (line.len == 0) continue;
         if (text.items.len +| line.len +| @as(usize, @intFromBool(evidence_count != 0)) > (if (contact or inspect_photo) @as(usize, 32768) else 1024 +| (unit.text.len *| 2))) return .output_limit;
+        if (contact) {
+            if (reader_output == null) return .reference_mismatch;
+            var replacement = try cloneDocumentExtractionUnit(alloc, unit.*);
+            errdefer replacement.deinit(alloc);
+            if (replacement.extraction_warning) |msg| alloc.free(msg);
+            replacement.extraction_warning = null;
+            replacement.ocr_render_policy = document_extraction_mod.renderPolicy(recovery_config);
+            try recordRuntimePdfOcrPage(alloc, &replacement, page);
+            try applyParsedRuntimeGeneratedUnitText(alloc, &replacement, &reader_output.?, "ocr_quality_recovery", "completed", .ocr, output_mode, config.ocr_quality, prompt, .corroborated);
+            // Never replace retained text or geometry with an unverified rewrite.
+            if (!contactImproved(unit.*, replacement)) {
+                replacement.deinit(alloc);
+                return .reference_mismatch;
+            }
+            try RuntimeDocumentExtractionCollectContext.preserveGrounding(alloc, unit.*, &replacement);
+            unit.deinit(alloc);
+            unit.* = replacement;
+            return .recovered;
+        }
         if (evidence_count != 0) try text.append(work, '\n');
         const from = text.items.len;
         try text.appendSlice(work, line);
@@ -26088,17 +26114,7 @@ fn recoverTruncatedPdfPage(
     defer validated.deinit(alloc);
     try attribution.finish(alloc, &validated, text.items.len);
     try applyParsedRuntimeGeneratedUnitText(alloc, &replacement, &validated, if (inspect_photo) "ocr_photo_candidate" else "ocr_text_regions", "completed", .ocr, output_mode, config.ocr_quality, prompt, .corroborated);
-    if (contact) {
-        // Never replace retained text or geometry with an unverified rewrite.
-        if (!contactImproved(unit.*, replacement)) {
-            replacement.deinit(alloc);
-            return .reference_mismatch;
-        }
-        try RuntimeDocumentExtractionCollectContext.preserveGrounding(alloc, unit.*, &replacement);
-        unit.deinit(alloc);
-        unit.* = replacement;
-        return .recovered;
-    }
+
     if (inspect_photo) try RuntimeDocumentExtractionCollectContext.preserveGrounding(alloc, unit.*, &replacement);
     const regions = try alloc.alloc(document_extraction_mod.TextRegion, evidence_count + if (inspect_photo) replacement.text_regions.len else 0);
     @memcpy(regions[0..evidence_count], evidence[0..evidence_count]);
@@ -28275,6 +28291,7 @@ const RuntimePdfRenderWindowPrefetch = struct {
 };
 
 fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
+    reuse: TranscriptReuse,
     runtime: *EnrichmentRuntime,
     alloc: Allocator,
     working_alloc: Allocator,
@@ -28296,7 +28313,7 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
     };
     if (!enabled) return;
     if (kind == .ocr and std.mem.eql(u8, route_type, "pdf")) {
-        if (runtime.shared_pdf_windows) |shared| try shared.restoreTextUnits(alloc, units);
+        if (reuse == .primary) if (runtime.shared_pdf_windows) |shared| try shared.restoreTextUnits(alloc, units);
         const has_pending = for (units) |unit| {
             if (unit.extraction_status != null and std.mem.eql(u8, unit.extraction_status.?, "pending_ocr")) break true;
         } else false;
@@ -29047,7 +29064,7 @@ fn flushRuntimeGeneratedTextBatch(
             return flushRuntimeGeneratedTextBatch(runtime, alloc, working_alloc, producer, requests, borrowed_rasters, unit_indices, parts_values, units, method, kind, quality_config, ocr_prompt, source_fingerprint, retry_fingerprint);
         const failure_execution = if (generatedTextBatchFailureIsAttributable(kind, err, requests.len)) "batch_failure" else "serial_fallback";
         logRuntimeOcrBatchProfile(runtime, source_fingerprint, units, unit_indices, requests.len, request_bytes, failure_execution, @errorName(err), started_ns);
-        recoverRuntimeGeneratedTextBatch(runtime, alloc, working_alloc, producer, requests, borrowed_rasters, unit_indices, parts_values, units, method, kind, quality_config, ocr_prompt, source_fingerprint, err) catch |failure| {
+        recoverRuntimeGeneratedTextBatch(runtime, alloc, working_alloc, producer, requests, borrowed_rasters, unit_indices, parts_values, units, method, kind, quality_config, ocr_prompt, source_fingerprint, retry_fingerprint, err) catch |failure| {
             if (kind == .ocr and !isEnrichmentControlError(failure) and isRetryableEnrichmentError(failure))
                 noteExtractionRetry(runtime, retry_fingerprint, .ocr, failure, if (readerHasRetryAfter(failure)) retry_after_ms else null);
             return failure;
@@ -29104,6 +29121,7 @@ fn recoverRuntimeGeneratedTextBatch(
     quality_config: document_extraction_mod.TextQualityConfig,
     ocr_prompt: []const u8,
     source_fingerprint: []const u8,
+    retry_fingerprint: u64,
     err: anyerror,
 ) !void {
     if (requests.len != unit_indices.len) return error.InvalidAssetProducerResponse;
@@ -29119,15 +29137,21 @@ fn recoverRuntimeGeneratedTextBatch(
         // must instead stay within the owning render window and grant.
         if (err != error.InvalidReadResultCount or kind != .ocr or requests.len < 2 or rasters.len != requests.len) return err;
         const mode = try runtimeGeneratedTextBatchOutputMode(kind, requests);
-        for (requests, rasters, unit_indices) |*request, *raster, idx| {
+        const staged_updates = try working_alloc.alloc(?document_extraction_mod.Unit, unit_indices.len);
+        defer working_alloc.free(staged_updates);
+        @memset(staged_updates, null);
+        defer deinitRuntimeGeneratedUnitStages(alloc, staged_updates);
+
+        for (requests, rasters, unit_indices, 0..) |*request, *raster, idx, i| {
             var one = assetProducerProduceBorrowedRasterBatchReportedGuarded(runtime, producer, working_alloc, request[0..1], raster[0..1]) catch |cause| {
                 if (!generatedTextBatchFailureIsAttributable(kind, cause, 1)) return cause;
-                try markRuntimeGeneratedUnitFailureTransactional(alloc, &units[idx], method, kind, cause);
+                staged_updates[i] = try stageRuntimeGeneratedUnitFailure(alloc, units[idx], method, kind, cause);
                 continue;
             };
             defer one.deinit(working_alloc);
-            try applyRuntimeGeneratedTextBatch(runtime, alloc, working_alloc, units, &.{idx}, method, kind, mode, quality_config, ocr_prompt, &one, runtime.active_failure_fingerprint);
+            try stageRuntimeGeneratedTextBatch(runtime, alloc, working_alloc, units, &.{idx}, method, kind, mode, quality_config, ocr_prompt, &one, retry_fingerprint, staged_updates[i..][0..1]);
         }
+        commitRuntimeGeneratedUnitStages(alloc, units, unit_indices, staged_updates);
         clearRuntimeGeneratedTextBatchParts(working_alloc, parts_values);
         return;
     }
@@ -29150,6 +29174,30 @@ fn applyRuntimeGeneratedTextBatch(
     produced_batch: *asset_producer_mod.ProducedBatch,
     retry_fingerprint: u64,
 ) !void {
+    const staged_updates = try working_alloc.alloc(?document_extraction_mod.Unit, unit_indices.len);
+    defer working_alloc.free(staged_updates);
+    @memset(staged_updates, null);
+    defer deinitRuntimeGeneratedUnitStages(alloc, staged_updates);
+
+    try stageRuntimeGeneratedTextBatch(runtime, alloc, working_alloc, units, unit_indices, method, kind, output_mode, quality_config, ocr_prompt, produced_batch, retry_fingerprint, staged_updates);
+    commitRuntimeGeneratedUnitStages(alloc, units, unit_indices, staged_updates);
+}
+
+fn stageRuntimeGeneratedTextBatch(
+    runtime: *EnrichmentRuntime,
+    alloc: Allocator,
+    working_alloc: Allocator,
+    units: []document_extraction_mod.Unit,
+    unit_indices: []const usize,
+    method: []const u8,
+    kind: RuntimeGeneratedUnitTextKind,
+    output_mode: RuntimeGeneratedUnitTextOutputMode,
+    quality_config: document_extraction_mod.TextQualityConfig,
+    ocr_prompt: []const u8,
+    produced_batch: *asset_producer_mod.ProducedBatch,
+    retry_fingerprint: u64,
+    staged_updates: []?document_extraction_mod.Unit,
+) !void {
 
     // Retryable envelope failures must be observed before applying any valid
     // sibling. Otherwise an early success mutates the unit cache before a
@@ -29164,11 +29212,6 @@ fn applyRuntimeGeneratedTextBatch(
         }
         return failure.cause;
     }
-
-    const staged_updates = try working_alloc.alloc(?document_extraction_mod.Unit, unit_indices.len);
-    defer working_alloc.free(staged_updates);
-    @memset(staged_updates, null);
-    defer deinitRuntimeGeneratedUnitStages(alloc, staged_updates);
 
     for (produced_batch.items, unit_indices, 0..) |*item, unit_idx, i| {
         switch (item.result) {
@@ -29187,7 +29230,6 @@ fn applyRuntimeGeneratedTextBatch(
             },
         }
     }
-    commitRuntimeGeneratedUnitStages(alloc, units, unit_indices, staged_updates);
 }
 
 fn flushRuntimeGeneratedTextBatchSequential(
@@ -29207,24 +29249,36 @@ fn flushRuntimeGeneratedTextBatchSequential(
     fallback_reason: []const u8,
 ) !void {
     if (requests.len != unit_indices.len) return error.InvalidAssetProducerResponse;
-    for (requests, unit_indices) |request, unit_idx| {
+    const staged_updates = try working_alloc.alloc(?document_extraction_mod.Unit, unit_indices.len);
+    defer working_alloc.free(staged_updates);
+    @memset(staged_updates, null);
+    defer deinitRuntimeGeneratedUnitStages(alloc, staged_updates);
+
+    for (requests, unit_indices, 0..) |request, unit_idx, i| {
         const started_ns = runtime.clock.nowRealtimeNs();
         const produced = produceRuntimeGeneratedTextItem(runtime, producer, working_alloc, request) catch |err| {
             logRuntimeOcrBatchProfile(runtime, source_fingerprint, units, &.{unit_idx}, 1, runtimeGeneratedTextRequestBytes(request), "serial", @errorName(err), started_ns);
             if (isUnavailableOcrModelError(kind, err)) {
-                try markRuntimeGeneratedUnitFailureTransactional(alloc, &units[unit_idx], method, kind, err);
+                staged_updates[i] = try stageRuntimeGeneratedUnitFailure(alloc, units[unit_idx], method, kind, err);
                 continue;
             }
             if (shouldYieldRequestError(runtime, err)) return err;
-            try markRuntimeGeneratedUnitFailureTransactional(alloc, &units[unit_idx], method, kind, err);
+            staged_updates[i] = try stageRuntimeGeneratedUnitFailure(alloc, units[unit_idx], method, kind, err);
             continue;
         };
         logRuntimeOcrBatchProfile(runtime, source_fingerprint, units, &.{unit_idx}, 1, runtimeGeneratedTextRequestBytes(request), "serial", fallback_reason, started_ns);
-        applyRuntimeGeneratedUnitText(alloc, working_alloc, &units[unit_idx], produced, method, "completed", kind, runtimeGeneratedTextOutputModeForRequest(kind, request), quality_config, ocr_prompt) catch |err| {
+        staged_updates[i] = cloneDocumentExtractionUnit(alloc, units[unit_idx]) catch |err| {
+            working_alloc.free(produced);
+            return err;
+        };
+        applyRuntimeGeneratedUnitTextInPlace(alloc, working_alloc, &staged_updates[i].?, produced, method, "completed", kind, runtimeGeneratedTextOutputModeForRequest(kind, request), quality_config, ocr_prompt) catch |err| {
+            staged_updates[i].?.deinit(alloc);
+            staged_updates[i] = null;
             if (shouldYieldRequestError(runtime, err)) return err;
-            try markRuntimeGeneratedUnitFailureTransactional(alloc, &units[unit_idx], method, kind, err);
+            staged_updates[i] = try stageRuntimeGeneratedUnitFailure(alloc, units[unit_idx], method, kind, err);
         };
     }
+    commitRuntimeGeneratedUnitStages(alloc, units, unit_indices, staged_updates);
     clearRuntimeGeneratedTextBatchParts(working_alloc, parts_values);
 }
 
@@ -29472,7 +29526,7 @@ fn applyParsedRuntimeGeneratedUnitText(
         {
             const owned_embedded_quality = try document_extraction_mod.ocrQualityJsonAlloc(alloc, embedded_quality);
             errdefer alloc.free(owned_embedded_quality);
-            const owned_output_quality = try document_extraction_mod.ocrQualityJsonAlloc(alloc, output_quality);
+            const owned_output_quality = try document_extraction_mod.pdfOutputQualityAlloc(alloc, output_quality, parsed.text);
             errdefer alloc.free(owned_output_quality);
             if (unit.ocr_embedded_quality) |value| alloc.free(value);
             unit.ocr_embedded_quality = owned_embedded_quality;
@@ -30620,6 +30674,7 @@ test "OCR resume retains successful blank and embedded pages but rejects inconsi
 const RuntimeDocumentExtractionCollectContext = struct {
     overlays: std.AutoHashMapUnmanaged(u32, *const @import("../artifact_seeds.zig").ExtractionUnit) = .empty,
     quality_counts: document_extraction_mod.QualityCounts = .{},
+    recovery_ready: ?bool = null,
     remaining_review: u64 = 0,
     review_only: bool = false,
     review_mask: u8 = 0,
@@ -30794,7 +30849,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
         if (candidate.extraction_status) |v| a.free(v);
         candidate.extraction_status = pending;
         const producer = self.runtime.config.asset_producer orelse return error.MissingAssetProducer;
-        try completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(self.runtime, a, self.runtime.alloc, producer, config, self.batch_policy, self.source_url, self.source_bytes, self.source_fingerprint, self.info.route_type, self.info.content_type, (&candidate)[0..1], .ocr, &self.pdf_coordinator, self.prepared_pdf_session);
+        try completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(.fresh, self.runtime, a, self.runtime.alloc, producer, config, self.batch_policy, self.source_url, self.source_bytes, self.source_fingerprint, self.info.route_type, self.info.content_type, (&candidate)[0..1], .ocr, &self.pdf_coordinator, self.prepared_pdf_session);
         if (!qualityImproved(old.*, candidate)) {
             var retained = old.*;
             const reason = if (std.mem.eql(u8, candidate.extraction_status orelse "", "failed_ocr")) "reader_failed" else if (document_extraction_mod.identifiersConflict(old.text, candidate.text)) "identifier_disagreement" else "coverage_not_improved";
@@ -30805,7 +30860,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
             const warning = try std.fmt.allocPrint(a, "{s};quality_retry={s}", .{ prefix, outcome });
             defer a.free(warning);
             retained.extraction_warning = warning;
-            if (candidate.ocr_failure_stage == null or std.mem.eql(u8, candidate.ocr_failure_stage.?, "inference") or std.mem.eql(u8, candidate.ocr_failure_stage.?, "ocr_output_validation")) retained.ocr_recovery = document_extraction_mod.Recovery.init(config.ocr_model, 1, .quality_retry, if (std.mem.eql(u8, reason, "reader_failed")) .failed else .rejected);
+            if (candidate.ocr_attempted and (candidate.ocr_failure_stage == null or std.mem.eql(u8, candidate.ocr_failure_stage.?, "inference") or std.mem.eql(u8, candidate.ocr_failure_stage.?, "ocr_output_validation"))) retained.ocr_recovery = document_extraction_mod.Recovery.init(config.ocr_model, 1, .quality_retry, if (std.mem.eql(u8, reason, "reader_failed")) .failed else .rejected);
             return self.acceptUnit(&retained, null);
         }
         try preserveGrounding(a, old.*, &candidate);
@@ -30835,7 +30890,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
     }
 
     fn qualityImproved(old: document_extraction_mod.Unit, candidate: document_extraction_mod.Unit) bool {
-        if (document_extraction_mod.missingContactLabels(old.text)) return contactImproved(old, candidate);
+        if (document_extraction_mod.hasMissingContactLabels(old)) return contactImproved(old, candidate);
         if (!candidate.ocr_used or document_extraction_mod.pageQuality(candidate).status != .accepted or old.tables_json != null or document_extraction_mod.identifiersConflict(old.text, candidate.text)) return false;
         if (old.text_regions.len != 0 or old.text_blocks.len != 0) {
             if (candidate.text_regions.len != 0 or candidate.text_blocks.len != 0 or old.text.len == 0 or std.mem.count(u8, candidate.text, old.text) != 1) return false;
@@ -30979,6 +31034,24 @@ const RuntimeDocumentExtractionCollectContext = struct {
             return error.DocumentExtractionOffsetOverflow;
         unit.char_end = std.math.cast(u32, self.resolved_char_cursor) orelse return error.DocumentExtractionOffsetOverflow;
         var resolved = unit.*;
+        // Ordered graphs can carry opaque unit payloads. Never emit duf11
+        // before all members have acknowledged the decoder. Keep the
+        // transcript and legacy diagnostics available during rolling upgrades.
+        if (resolved.ocr_recovery != null and self.runtime.artifact_publication_dispatcher != null) {
+            if (self.recovery_ready == null) {
+                self.recovery_ready = ready: {
+                    var read = try self.runtime.store.beginProbe();
+                    defer read.abort();
+                    const active = (try ordered_publication.authority(&read)) orelse break :ready false;
+                    break :ready try @import("../artifact_catalog_activation.zig").recoveryFenced(&read, active);
+                };
+                if (!self.recovery_ready.?) try proposeReaderFloor(self.runtime, @import("../artifact_inventory.zig").ocr_recovery_protocol);
+            }
+            if (!self.recovery_ready.?) {
+                if (self.retain_published_units) return error.ArtifactPublicationPending;
+                resolved.ocr_recovery = null;
+            }
+        }
         if (resolved.reader_provenance_json != null and self.runtime.artifact_publication_dispatcher != null) {
             if (self.reader_provenance_ready == null) {
                 self.reader_provenance_ready = ready: {
@@ -30987,7 +31060,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
                     const authority = (try ordered_publication.authority(&read)) orelse break :ready false;
                     break :ready try @import("../artifact_catalog_activation.zig").readerProvenanceFenced(&read, authority);
                 };
-                if (!self.reader_provenance_ready.?) try proposeReaderProvenanceFloor(self.runtime);
+                if (!self.reader_provenance_ready.?) try proposeReaderFloor(self.runtime, @import("../artifact_inventory.zig").document_reader_provenance_protocol);
             }
             // This is a borrowed copy. Keep available legacy whole-page
             // attribution and publish on the installed floor during rollout.
@@ -31043,6 +31116,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
                 initialized += 1;
             }
             try completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
+                .primary,
                 self.runtime,
                 self.alloc,
                 self.runtime.alloc,
@@ -35552,7 +35626,7 @@ fn requestMediaWindowProtocol(runtime: *EnrichmentRuntime, receipt_pending: ?*bo
     }
 }
 
-fn proposeReaderProvenanceFloor(runtime: *EnrichmentRuntime) !void {
+fn proposeReaderFloor(runtime: *EnrichmentRuntime, floor: u16) !void {
     // The freestanding runtime has no replicas to carry through an upgrade.
     if (comptime builtin.os.tag == .freestanding) return;
     // Older replicas may hold the floor throughout a rolling upgrade. Keep
@@ -35560,7 +35634,7 @@ fn proposeReaderProvenanceFloor(runtime: *EnrichmentRuntime) !void {
     const now = runtime.deadline_clock.nowRealtimeMs();
     const next = runtime.next_reader_provenance_proposal_ms.load(.monotonic);
     if (now < next or runtime.next_reader_provenance_proposal_ms.cmpxchgStrong(next, now +| 1000, .monotonic, .monotonic) != null) return;
-    _ = requestArtifactEffectProtocol(runtime, @import("../artifact_inventory.zig").document_reader_provenance_protocol) catch |err| switch (err) {
+    _ = requestArtifactEffectProtocol(runtime, floor) catch |err| switch (err) {
         error.ArtifactPublicationPending => return,
         else => return err,
     };
@@ -53672,6 +53746,7 @@ test "document extraction generated OCR batch fallback isolates malformed batch 
     try checkMalformedReaderEnvelope(false, false);
     try checkMalformedReaderEnvelope(true, false);
     try checkMalformedReaderEnvelope(true, true);
+    try checkMalformedReaderEnvelope(false, true);
 }
 
 fn checkMalformedReaderEnvelope(invalid_envelope: bool, comptime borrowed: bool) !void {
@@ -53705,7 +53780,7 @@ fn checkMalformedReaderEnvelope(invalid_envelope: bool, comptime borrowed: bool)
             }
             self.single_count += 1;
             try std.testing.expectEqualStrings(requests[0].item_id, rasters[0].item_id);
-            if (self.single_count == 2) return error.InvalidReadResultCount;
+            if (self.single_count == 2) return if (self.invalid_envelope) error.InvalidReadResultCount else error.ProviderInvocationCanceled;
             const items = try a.alloc(asset_producer_mod.ProducedItem, 1);
             errdefer a.free(items);
             items[0] = .{ .identity = .{ .item_id = requests[0].item_id }, .result = .{ .value = try a.dupe(u8, "[{\"text\":\"ok:unit:1\"}]") } };
@@ -53782,7 +53857,13 @@ fn checkMalformedReaderEnvelope(invalid_envelope: bool, comptime borrowed: bool)
             rasters[i] = .{ .item_id = unit.unit_id, .bytes = "rgba", .width = 1, .height = 1, .stride_bytes = 4 };
         }
         var parts: std.ArrayListUnmanaged([]u8) = .empty;
-        try flushRuntimeGeneratedTextBatch(&runtime, alloc, alloc, producer, &requests, &rasters, &.{ 0, 1 }, &parts, &units, "ocr_text", .ocr, .{}, "", "test", 0);
+        const result = flushRuntimeGeneratedTextBatch(&runtime, alloc, alloc, producer, &requests, &rasters, &.{ 0, 1 }, &parts, &units, "ocr_text", .ocr, .{}, "", "test", 0);
+        if (!invalid_envelope) {
+            try std.testing.expectError(error.ProviderInvocationCanceled, result);
+            for (units) |unit| try std.testing.expectEqualStrings("pending_ocr", unit.extraction_status.?);
+            return;
+        }
+        try result;
     } else try completeRuntimeDocumentExtractionGeneratedTextBatch(
         &runtime,
         alloc,

@@ -576,6 +576,7 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 			Errors    json.RawMessage
 			Responses []struct {
 				Status int
+				Errors json.RawMessage
 				Error  json.RawMessage
 				Hits   struct{ Hits []map[string]any }
 			}
@@ -583,7 +584,7 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		if e != nil {
 			return nil, e
 		}
-		if json.Unmarshal(raw, &batch) != nil || hasQueryErrors(batch.Errors) || len(batch.Responses) != 1 || batch.Responses[0].Status != 200 || hasQueryErrors(batch.Responses[0].Error) || batch.Responses[0].Hits.Hits == nil {
+		if json.Unmarshal(raw, &batch) != nil || hasQueryErrors(batch.Errors) || len(batch.Responses) != 1 || batch.Responses[0].Status != 200 || hasQueryErrors(batch.Responses[0].Errors) || hasQueryErrors(batch.Responses[0].Error) || batch.Responses[0].Hits.Hits == nil {
 			return nil, errors.New("incomplete inventory")
 		}
 		return batch.Responses[0].Hits.Hits, nil
@@ -607,7 +608,7 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		cursor = id
 		src := object(doc["_source"])
 		first, _ := object(src["metadata"])["page_start"].(float64)
-		units, e := query(map[string]any{"hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": p.units, "parent": map[string]string{"level": "source", "id": id}}}, "fields": []string{"provenance.page_number", "provenance.quality", "provenance.extraction_warning", "provenance.reader_model", "provenance.ocr_recovery"}, "order_by": []any{map[string]string{"field": "_hierarchy.position"}}, "limit": 100})
+		units, e := query(map[string]any{"hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": p.units, "parent": map[string]string{"level": "source", "id": id}}}, "fields": []string{"provenance.page_number", "provenance.quality", "provenance.extraction_warning", "provenance.reader_model", "provenance.ocr_recovery"}, "order_by": []any{map[string]string{"field": "_hierarchy.position"}}, "limit": 101})
 		if publicationFailed(e) {
 			counts["publication_failed"]++
 			items = append(items, map[string]any{"id": id, "status": "publication_failed"})
@@ -615,6 +616,11 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		}
 		if e != nil {
 			return nil, e
+		}
+		if len(units) > 100 {
+			counts["partial_inventory"]++
+			items = append(items, map[string]any{"id": id, "status": "partial_inventory"})
+			units = units[:100]
 		}
 		if len(units) == 0 {
 			counts["missing"]++

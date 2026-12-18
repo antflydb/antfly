@@ -65,7 +65,7 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 		if profile.Evidence == pdfPageEvidence {
 			// Blank and redacted pages can legitimately have no text. Only request
 			// the source and position needed to prove complete child traversal.
-			body["fields"] = []string{"provenance.source_url", "provenance.page_number"}
+			body["fields"] = []string{"provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
 		}
 		if cursor != nil {
 			body["search_after"] = cursor
@@ -94,6 +94,7 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 						Source struct {
 							Text       string `json:"text"`
 							Provenance struct {
+								Status          string `json:"extraction_status"`
 								Page            int    `json:"page_number"`
 								Source          string `json:"source_url"`
 								Used            bool   `json:"transcript_used"`
@@ -117,10 +118,10 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 			return 0, fmt.Errorf("%s: invalid native unit traversal response", id)
 		}
 		page := response.Responses[0]
-		if page.Status != 200 || hasQueryErrors(page.Errors) || page.Hits == nil || (len(page.Error) > 0 && string(page.Error) != "null") {
+		if page.Status != 200 || hasQueryErrors(page.Errors) || page.Hits == nil || page.Hits.Hits == nil || len(page.Hits.Hits) > pageSize || (len(page.Error) > 0 && string(page.Error) != "null") {
 			return 0, fmt.Errorf("%s: native unit traversal is incomplete", id)
 		}
-		if snapshot != "" && page.Snapshot != snapshot {
+		if cursor != nil && page.Snapshot != snapshot {
 			return 0, fmt.Errorf("%s: native unit snapshot changed", id)
 		}
 		snapshot = page.Snapshot
@@ -131,6 +132,9 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 				return 0, fmt.Errorf("%s: missing native unit text/source evidence", id)
 			}
 			if profile.Evidence == pdfPageEvidence {
+				if state := unit.Provenance.Status; strings.HasPrefix(state, "pending_") || strings.HasPrefix(state, "failed_") {
+					return 0, fmt.Errorf("%s: incomplete extraction on PDF page %d", id, units+1)
+				}
 				if unit.Provenance.Page != units+1 {
 					return 0, fmt.Errorf("%s: expected published PDF page %d, got %d", id, units+1, unit.Provenance.Page)
 				}
