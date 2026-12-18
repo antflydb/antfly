@@ -186,7 +186,9 @@ def final_replacement_check(key, packed, rows, origin, lexical, search, timer=cl
     }
 
 
-def recovered_documents(client, expected, count, *, vectors=None, limit=2048):
+def recovered_documents(
+    client, expected, count, *, vectors=None, limit=2048, progress=None
+):
     """Audit complete primary contents after all timed reads, one bounded page at a time."""
     if count <= 0 or expected.count(1) != count or limit < 1:
         raise ValueError("invalid recovery bitmap")
@@ -196,6 +198,12 @@ def recovered_documents(client, expected, count, *, vectors=None, limit=2048):
 
         fields.append("_embeddings")
         limit = min(limit, 128)
+    advance = validation_reporter(
+        "vector_audit" if vectors is not None else "document_audit",
+        count,
+        progress,
+        clock,
+    )
     remaining = bytearray(expected)
     cursor = ""
     checked = pages = 0
@@ -241,8 +249,11 @@ def recovered_documents(client, expected, count, *, vectors=None, limit=2048):
         # Require an empty terminal page even when the last page is short.
         if not rows:
             break
+        if checked < count:
+            advance(checked)
     if checked != count or any(remaining):
         raise ValueError("missing recovered documents")
+    advance(checked)
     return {
         "documents": checked,
         "vectors": checked if vectors is not None else 0,
@@ -970,7 +981,9 @@ def replacement_boundary(s, rows):
     }
 
 
-def replacement_warm(questions, expected, search, status, rows, timer=clock):
+def replacement_warm(
+    questions, expected, search, status, rows, timer=clock, *, sample=None
+):
     """Repeat a fixed workload after the sweep, bracketing its WAL coverage."""
     if len(questions) < 32 or len(expected) != len(questions):
         raise ValueError("incomplete replacement oracle")
@@ -980,18 +993,35 @@ def replacement_warm(questions, expected, search, status, rows, timer=clock):
         return replacement_boundary(s, rows)
 
     samples = []
+    diagnostics = []
     for turn in range(5):
         if turn == 1:
             start = boundary()
+        if sample:
+            first = sample()
+            observations = []
         for i, (vec, _) in enumerate(questions[:32]):
+            if sample:
+                observation = {}
             began = timer()
-            ids = search("replacement", vec)
+            ids = (
+                search("replacement", vec, observation=observation)
+                if sample
+                else search("replacement", vec)
+            )
             elapsed = (timer() - began) * 1000
             if ranking_digest(ids) != expected[i]:
                 raise ValueError("replacement warm ranking changed")
+            if sample:
+                observations.append({"ms": elapsed, "scan": observation["scan"]})
             if turn:
                 samples.append(elapsed)
+        if sample:
+            diagnostics.append(
+                {"before": first, "after": sample(), "requests": observations}
+            )
     return {
+        **({"pass_diagnostics": diagnostics} if sample else {}),
         "start": start,
         "end": boundary(),
         "n": len(samples),
@@ -1020,35 +1050,41 @@ def restart_rankings(before, after, count):
     }
 
 
-def validation_pass(items, phase, output, timer=clock):
-    """Report only completed probes, outside the individual request timers."""
+def validation_reporter(phase, planned, output, timer):
     if output is None:
-        yield from items
-        return
+        return lambda count: None
     began = timer()
+    previous = 0
 
-    def report(count, elapsed):
+    def advance(count):
+        nonlocal previous
+        elapsed = timer() - began if count else 0
+        if count and count != planned and elapsed - previous < 30:
+            return
         with output.open("a") as stream:
-            stream.write(
+            print(
                 json.dumps(
                     {
                         "phase": phase,
                         "completed": count,
-                        "planned": len(items),
+                        "planned": planned,
                         "elapsed_s": elapsed,
                     }
-                )
-                + "\n"
+                ),
+                file=stream,
             )
+        previous = elapsed
 
-    report(0, 0)
-    previous = 0
+    advance(0)
+    return advance
+
+
+def validation_pass(items, phase, output, timer=clock):
+    """Report only completed probes, outside the individual request timers."""
+    advance = validation_reporter(phase, len(items), output, timer)
     for count, item in enumerate(items, 1):
         yield item
-        elapsed = timer() - began
-        if count == len(items) or elapsed - previous >= 30:
-            report(count, elapsed)
-            previous = elapsed
+        advance(count)
 
 
 def effort_sweep(
@@ -2064,7 +2100,12 @@ def run(a):
                 query_per_s=len(q) * 1000 / sum(lat),
             )
             receipt["replacement_warm"] = replacement_warm(
-                q, before, search, status, a.rows
+                q,
+                before,
+                search,
+                status,
+                a.rows,
+                sample=sample if profile_scans else None,
             )
         receipt["after_validation"] = sample()
         receipt["validation_s"] = clock() - validation_start
@@ -2139,7 +2180,12 @@ def run(a):
             # again after recovery without replacing the original evidence.
             restart["before_repeat_s"] = clock() - t
             receipt["reopened_warm"] = replacement_warm(
-                q, recovered, search, status, a.rows
+                q,
+                recovered,
+                search,
+                status,
+                a.rows,
+                sample=sample if profile_scans else None,
             )
             restart["after_repeat_s"] = clock() - t
         audit = getattr(a, "recovery_audit", "sample")
@@ -2153,7 +2199,11 @@ def run(a):
             initial = sample()
             began = clock()
             result = recovered_documents(
-                client, replacement_ids, a.rows, vectors=hashes
+                client,
+                replacement_ids,
+                a.rows,
+                vectors=hashes,
+                progress=root / "validation.jsonl",
             )
             result["elapsed_s"] = clock() - began
             result["io"] = device_difference(initial, sample())
@@ -2238,7 +2288,7 @@ def parse_args(argv=None):
     p.add_argument(
         "--profile-scans",
         action="store_true",
-        help="Diagnostic only. Profile scheduled serving queries and replacement vector witnesses.",
+        help="Diagnostic only. Profile serving, replacement witnesses and warm passes with guest I/O samples.",
     )
     p.add_argument(
         "--read-iops-device",

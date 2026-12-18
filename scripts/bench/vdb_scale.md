@@ -6186,12 +6186,30 @@ control uses another binary or driver, report its timing separately.
 
 The driver appends phase, completed count, planned count and elapsed seconds
 to `validation.jsonl` during replacement recall, the 32 serving checks on
-restart and each effort pass. Updates occur before the first request,
+restart, each effort pass and the post-restart recovery audit. The audit
+reports checked rows at page boundaries and records completion only after
+the empty terminal page and bitmap check. Updates occur before the first request,
 after a completed request when at least 30 seconds have elapsed since the
 previous update, and at the end of each pass. These writes happen outside
 individual latency timers. Overall validation wall time includes them.
 A long request can leave this file unchanged. Use the final receipt for
 the lifecycle verdict. The file contains no vectors or document IDs.
+
+The comparison reports the guest validation interval separately from
+ingestion and drain. `validation_windows.through_validation` includes
+the active-index warm probes, replacement recall and the replacement
+warm passes. The intersection with the union of recorded checkpoint
+builds is wall time. Device operations, bytes and memory counters include
+background work. Missing worker timestamps leave overlap unknown.
+
+For a separate diagnostic trial, `--profile-scans` samples guest counters
+around the priming pass and each of four measured 32-query passes before
+and after restart. Review scan queueing, leaf lookup, scoring, exact
+reranking, major faults, file refaults and physical reads together.
+The first pass is labeled priming. All four subsequent passes remain in
+the paired p95 interval even if early passes are slower. Profiles and
+guest samples can change resource contention. Use unprofiled receipts
+for release qualification.
 
 ### Restart audit
 
@@ -6444,9 +6462,13 @@ the blocking call.
 
 Test `--policy defer_obsolete` against the same binary's `shipping`
 control. This independent experiment applies only to optional dead
-scan reclamation after a delta publishes a tail in [64, 128) MiB.
+scan reclamation following delta publication. For a tail already in
+[64, 128) MiB, the delay starts at installation. For a smaller tail
+that later enters this range, the first eligible optional request uses
+the most recent source commit since installation as its starting time.
 The maximum wait is the preceding build and publication time excluding
-voluntary pauses, capped at 30 s from installation. Writes cannot
+voluntary pauses, capped at 30 s. A poll after the deadline consumes
+the opportunity without delaying the build. Further writes cannot
 extend it. A change of WAL generation, a 128 MiB prefix, or a required
 checkpoint bypasses it. Maintenance retains its ordinary opportunity
 to retry after the deadline. The timer does not guarantee dispatch.
