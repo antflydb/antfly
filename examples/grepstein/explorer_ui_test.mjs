@@ -52,7 +52,7 @@ function hit(title, provenance, metadata = {}) {
   };
 }
 function fixture(search, globals = {}) {
-  const ids = new Map(["status", "results", "collection", "search", "query", "mode", "page"].map(id => ["#" + id, new Element()]));
+  const ids = new Map(["status", "results", "collection", "search", "query", "mode", "page", "syntax"].map(id => ["#" + id, new Element()]));
   ids.get("#collection").value = "all";
   ids.get("#mode").value = "text";
   ids.get("#query").value = "records";
