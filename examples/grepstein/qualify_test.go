@@ -24,11 +24,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
 func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T) {
-	for _, problem := range []string{"", "embedded_only", "ocr_failed", "unknown_ocr", "stale_artifact", "stale_source", "missing_page", "unqualified_source", "pending", "unverified", "superseded", "published", "premature", "failed_reprocess", "in_progress", "last_error", "unknown_raw_ocr", "missing_manifest", "incomplete", "retryable_incomplete", "unknown_completion", "invalid_completion", "units_index_pending"} {
+	for _, problem := range []string{"", "publication_failed", "duplicate_page", "missing_published", "publication_changed", "embedded_only", "ocr_failed", "unknown_ocr", "stale_artifact", "stale_source", "missing_page", "unqualified_source", "pending", "unverified", "superseded", "published", "premature", "failed_reprocess", "in_progress", "last_error", "unknown_raw_ocr", "missing_manifest", "incomplete", "retryable_incomplete", "unknown_completion", "invalid_completion", "units_index_pending"} {
 		t.Run(problem, func(t *testing.T) {
 			state := t.TempDir()
 			hash := strings.Repeat("a", 64)
@@ -44,6 +45,7 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 			digest := fmt.Sprintf("%x", sha256.Sum256(raw))
 			atomicCorpusJSON(filepath.Join(state, "publication.json"), map[string]any{"sha256": digest, "records": 1})
 			atomicCorpusJSON(filepath.Join(state, "sources.json"), corpusConfig{Profile: "pdf"})
+			var manifests atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case strings.Contains(r.URL.Path, "/indexes/"):
@@ -52,8 +54,24 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 						return
 					}
 					fmt.Fprint(w, `{"status":{"readiness":{"complete":true,"queryable":true}},"shard_status":{"one":{"readiness":{"complete":true,"queryable":true}}}}`)
+				case strings.HasSuffix(r.URL.Path, "/query"):
+					if problem == "publication_failed" {
+						http.Error(w, `{"code":"document_artifact_publication_failed","message":"private"}`, 409)
+						return
+					}
+					pages := []int{1, 2}
+					if problem == "duplicate_page" {
+						pages[1] = 1
+					}
+					if problem == "missing_published" {
+						pages = pages[:1]
+					}
+					servePDFUnits(w, source, pages)
 				case strings.Contains(r.URL.Path, "/artifacts/"):
 					artifact := map[string]any{"source_url": source, "generation": 1, "unit_count": 2, "ocr_attempted_count": 2, "ocr_failed_count": 0, "route_type": "pdf", "merge_status": "converged"}
+					if manifests.Add(1) > 1 && problem == "publication_changed" {
+						artifact["generation"] = 2
+					}
 					switch problem {
 					case "pending", "unverified", "superseded", "published":
 						artifact["reprocess"] = map[string]any{"status": problem, "requested_generation": 1}
@@ -120,6 +138,9 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 			}))
 			defer server.Close()
 			q, err := qualifyCorpus(server.Client(), server.URL+"/tables/corpus", state)
+			if problem == "publication_failed" && (err == nil || !strings.Contains(err.Error(), "document_artifact_publication_failed") || strings.Contains(err.Error(), "private")) {
+				t.Fatal(err)
+			}
 			if problem == "ocr_failed" && (err == nil || !strings.Contains(err.Error(), "ReadOutputTruncated on page 2") || strings.Contains(err.Error(), "private")) {
 				t.Fatalf("missing or unsafe page diagnostic: %v", err)
 			}
@@ -151,7 +172,7 @@ func TestOCRFailureGuidance(t *testing.T) {
 	if got := (ocrFailure{Message: "pdf_ocr failed: PdfRenderTimeout; private"}).guidance(); !strings.Contains(got, "PdfRenderTimeout") || strings.Contains(got, "private") {
 		t.Fatalf("missing legacy PDF guidance %q", got)
 	}
-	for _, code := range []string{"DocumentUnresolved", "ReadOutputTruncated", "PdfRenderTimeout", "RenderWorkerMemoryLimitExceeded", "RenderedPageOutputTooLarge"} {
+	for _, code := range []string{"InvalidReadResultCount", "DocumentUnresolved", "ReadOutputTruncated", "PdfRenderTimeout", "RenderWorkerMemoryLimitExceeded", "RenderedPageOutputTooLarge"} {
 		f := ocrFailure{Code: code, Message: "ocr_text failed: Other; private"}
 		if got := f.guidance(); !strings.Contains(got, code) || strings.Contains(got, "private") {
 			t.Fatalf("unexpected guidance %q", got)
@@ -160,6 +181,28 @@ func TestOCRFailureGuidance(t *testing.T) {
 	for _, message := range []string{"ocr_text failed: ReadOutputTruncatedExtra", "unexpected: PdfRenderTimeout"} {
 		if got := (ocrFailure{Message: message}).guidance(); got != "" {
 			t.Fatalf("misclassified %q", message)
+		}
+	}
+}
+
+func servePDFUnits(w http.ResponseWriter, source string, pages []int) {
+	hits := []any{}
+	for _, n := range pages {
+		hits = append(hits, map[string]any{"_id": fmt.Sprint("page:", n), "_source": map[string]any{"provenance": map[string]any{"source_url": source, "page_number": n}}})
+	}
+	json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "hits": map[string]any{"hits": hits}}}})
+}
+func TestPublicationConflict(t *testing.T) {
+	inner := `{"code":"document_artifact_publication_failed"}`
+	wrapper, _ := json.Marshal(map[string]string{"error": inner})
+	hosted, _ := json.Marshal(map[string]string{"detail": string(wrapper)})
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   bool
+	}{{409, string(hosted), true}, {409, inner, true}, {500, inner, false}, {409, `{"message":"document_artifact_publication_failed"}`, false}} {
+		if publicationFailed(&corpusHTTPError{StatusCode: tc.status, Body: []byte(tc.body)}) != tc.want {
+			t.Error(tc)
 		}
 	}
 }

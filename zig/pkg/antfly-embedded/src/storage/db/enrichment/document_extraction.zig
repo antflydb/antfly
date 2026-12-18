@@ -1226,7 +1226,23 @@ fn isBlankRange(text: []const u8, from: u32, to: u32) bool {
 }
 pub const RenderPolicy = pdf.RenderPolicy;
 pub const ImageSamplingPolicy = pdf.ImageSamplingPolicy;
+/// Request provenance, separate from the attribution of the selected text.
+/// One recovery pass uses the same pinned recipe for all of its crops.
+pub const Recovery = struct {
+    configured_model_sha256: [64]u8,
+    calls: u8,
+    outcome: enum { recovered, partial, rejected, failed, review },
+    route: enum { regions, photo, contact_sheet, quality_retry },
+
+    pub fn init(model: []const u8, calls: u8, route: @FieldType(Recovery, "route"), outcome: @FieldType(Recovery, "outcome")) Recovery {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(model, &digest, .{});
+        return .{ .configured_model_sha256 = std.fmt.bytesToHex(digest, .lower), .calls = calls, .route = route, .outcome = outcome };
+    }
+};
+
 pub const Unit = struct {
+    ocr_recovery: ?Recovery = null,
     tables_json: ?[]u8 = null,
     unit_id: []u8,
     unit_type: []u8,
@@ -1418,6 +1434,82 @@ pub fn beforeRetry(warning: []const u8) []const u8 {
     return warning;
 }
 
+// OCR sometimes replaces every cell of a contact sheet with a Markdown
+// image. Never count the generated image filenames as visible labels.
+pub fn missingContactLabels(text: []const u8) bool {
+    if (std.mem.indexOf(u8, text, "![") == null) return false;
+    const counts = contactCounts(text);
+    return counts.images >= 4 and counts.labels < (counts.images + 1) / 2;
+}
+fn numberedLabel(word: []const u8) bool {
+    const dot = std.mem.lastIndexOfScalar(u8, word, '.') orelse return false;
+    if (dot == 0 or !std.ascii.isDigit(word[dot - 1])) return false;
+    for ([_][]const u8{ "jpg", "jpeg", "png", "tif", "tiff", "gif", "bmp", "heic", "webp" }) |ext| {
+        if (std.ascii.eqlIgnoreCase(word[dot + 1 ..], ext)) return true;
+    }
+    return false;
+}
+
+// Compare the grid in order. Only allow extra numbered labels between
+// existing markup tokens. Never drop an existing cell, caption or identifier.
+pub fn contactLabelsAdded(before: []const u8, after: []const u8) bool {
+    var i: usize = 0;
+    var j: usize = 0;
+    var added = false;
+    while (j < after.len) {
+        if (i < before.len and before[i] == after[j]) {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        if (j == 0 or std.ascii.isWhitespace(after[j - 1]) or after[j - 1] == '>' or after[j - 1] == ')' or std.ascii.isWhitespace(after[j])) {
+            while (j < after.len and std.ascii.isWhitespace(after[j])) j += 1;
+            const start = j;
+            while (j < after.len and !std.ascii.isWhitespace(after[j]) and after[j] != '<' and after[j] != '!') j += 1;
+            const word = after[start..j];
+            if (!numberedLabel(word)) return false;
+            for (word) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '-') return false;
+            added = true;
+            while (j < after.len and std.ascii.isWhitespace(after[j]) and (i >= before.len or before[i] != after[j])) j += 1;
+        } else return false;
+    }
+    return added and i == before.len;
+}
+
+fn contactCounts(text: []const u8) struct { images: usize, labels: usize } {
+    var rest = text;
+    var images: usize = 0;
+    var labels: usize = 0;
+    while (true) {
+        const start = std.mem.indexOf(u8, rest, "![") orelse rest.len;
+        var words = std.mem.tokenizeAny(u8, rest[0..start], " \t\r\n<>|,;()[]\"");
+        while (words.next()) |word| {
+            if (numberedLabel(word)) labels += 1;
+        }
+        if (start == rest.len) break;
+        rest = rest[start + 2 ..];
+        const bracket = std.mem.indexOfScalar(u8, rest, ']') orelse break;
+        rest = rest[bracket + 1 ..];
+        if (rest.len == 0 or rest[0] != '(') continue;
+        const close = std.mem.indexOfScalar(u8, rest, ')') orelse break;
+        rest = rest[close + 1 ..];
+        images += 1;
+    }
+    return .{ .images = images, .labels = labels };
+}
+
+test "OCR resume contact sheet placeholders are not labels" {
+    const image = "![image](image_1.png)";
+    const sheet = "<table>" ++ ("<td>" ++ image ++ "</td>") ++ ("<td>" ++ image ++ "</td>") ++ ("<td>" ++ image ++ "</td>") ++ ("<td>" ++ image ++ "</td>") ++ "</table> ID12345678";
+    var u = Unit{ .text = @constCast(sheet), .method = @constCast("ocr_text"), .unit_type = @constCast("page"), .unit_id = &.{}, .page_number = 1, .ocr_used = true, .ocr_attempted = true, .ocr_output_quality = @constCast("{}"), .extraction_status = @constCast("completed") };
+    try std.testing.expect(pageQuality(u).retryReason(u) == .uncovered_text_regions);
+    u.tables_json = @constCast("[]");
+    try std.testing.expect(pageQuality(u).retryReason(u) == null);
+    try std.testing.expect(!missingContactLabels(image ++ image ++ image));
+    try std.testing.expect(!missingContactLabels(sheet ++ " 01.JPG 02.jpg 03.TIF 04.png"));
+    try std.testing.expect(!missingContactLabels("ordinary table 001 002 003"));
+}
+
 pub fn pageQuality(u: Unit) PageQuality {
     const status = u.extraction_status orelse "";
     if (@hasField(Unit, "page_review")) {
@@ -1439,6 +1531,7 @@ pub fn pageQuality(u: Unit) PageQuality {
     const prior = beforeRetry(warning);
     if (std.mem.endsWith(u8, prior, ";barcode_disagreement")) return .{ .status = .needs_review, .reasons = &.{"identifier_disagreement"} };
     if (std.mem.eql(u8, u.method, "ocr_photo_candidate")) return .{ .status = .needs_review, .reasons = &.{"uncovered_text_regions"} };
+    if (u.ocr_used and missingContactLabels(u.text)) return .{ .status = .needs_review, .reasons = &.{ "uncovered_text_regions", "missing_contact_labels" } };
     const visual = if (u.native_text_diagnostics) |d| d.has_nontext_visual else std.mem.eql(u8, u.unit_type, "image");
     if (visual and u.tables_json == null and footerIdentifier(u.text)) return .{ .status = .needs_review, .reasons = &.{"footer_only"} };
     if (uncertainIdentifier(u.text)) return .{ .status = .needs_review, .reasons = &.{"identifier_unverified"} };

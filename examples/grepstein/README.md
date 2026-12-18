@@ -334,6 +334,37 @@ the failure page number is relative to the current document window.
 | `RenderedPageOutputTooLarge` | Check the encoded attachment cap. Test `model_input` and compare text quality before changing render bounds. |
 | `PdfRenderTimeout` | Isolate the slow PDF and measure rendering separately from inference. |
 
+#### Verify page publication and recovery
+
+A converged manifest can survive a failed publication. For PDFs, `qualify`
+also walks the selected producer's unit children in batches of 100, requesting
+only the source URL and page number. It checks consecutive window-relative
+pages, then checks the generation and source version again. Blank pages count.
+A `document_artifact_publication_failed` conflict blocks qualification. Inspect
+the producer's repair issues and compare the requested generation with the
+published generation before retrying. For `InvalidReadResultCount`, check that
+the reader returns one result per input image before resubmitting the record.
+
+When OCR returns at least four Markdown images with numbered filename labels
+for fewer than half, the page enters review under `uncovered_text_regions`
+with the additional reason `missing_contact_labels`. Generated image targets
+do not count as labels. This heuristic can flag unlabeled galleries. Compare
+the original before making a correction. Previously published pages retain
+their stored classifications until refreshed.
+
+With a pinned reader, alternate OCR model and positive region budget, eligible
+contact sheets get one full-page alternate read within that budget. Existing
+native tables and grounded spans are protected. Acceptance requires preserving
+the original transcript in order and adding visible numbered labels. If
+the alternate rewrites cells, keep the original for review.
+
+Inspect the unit's `provenance.ocr_recovery` for the latest pass. It records
+the route, call count, outcome and SHA-256 of the configured model reference.
+Compare the digest to the exact configured string without a trailing newline.
+It does not attest which weights served a request. An absent record gives no
+evidence of an alternate invocation. New units with this metadata use the
+`duf11` fingerprint. Upgrade readers before writing them.
+
 #### Qualify the OCR ladder
 
 For a small comparison table, pass
