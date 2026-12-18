@@ -2790,9 +2790,13 @@ const ExperimentalPostingReadState = struct {
     }
 
     fn resolveValueAlloc(self: *ExperimentalPostingReadState, alloc: Allocator, posting_id: u64, kind: vectorindex_posting_wal.RecordKind) !?ExperimentalPostingResolvedValue {
+        return self.resolveValueAllocWindow(alloc, posting_id, kind, null);
+    }
+
+    fn resolveValueAllocWindow(self: *ExperimentalPostingReadState, alloc: Allocator, posting_id: u64, kind: vectorindex_posting_wal.RecordKind, window: ?*PatchReadWindow) !?ExperimentalPostingResolvedValue {
         if (self.materialized.get(experimentalPostingValueKey(posting_id, kind))) |stored|
             return if (stored.bytes) |bytes| .{ .bytes = bytes } else null;
-        return self.resolveSegmentValueAlloc(alloc, self.segments.len, posting_id, kind) catch |err| switch (err) {
+        return self.resolveSegmentWindow(alloc, self.segments.len, posting_id, kind, window) catch |err| switch (err) {
             error.NotFound => null,
             else => return err,
         };
@@ -4043,13 +4047,39 @@ const ExperimentalPostingReadState = struct {
     }
 
     fn materializeWalLane(self: *ExperimentalPostingReadState, records: []const vectorindex_posting_wal.Record, lane: usize, lanes: usize) !void {
-        for (records) |record| {
-            if (lanes > 1 and record.posting_id % lanes != lane) continue;
-            try self.materializeWalRecord(record);
+        // WAL order is authoritative and need not follow physical offsets.
+        // Each lane borrows the base mapping for this replay only, without
+        // checkpoint lookahead. Scratch is lazy and bounded to 1 MiB per lane.
+        const experiments = @import("dense_perf_experiments.zig");
+        var window: ?PatchReadWindow = null;
+        if (self.retained_segments.len != 0 and experiments.enabled("ANTFLY_EXPERIMENT_WAL_PATCH_READS")) {
+            if (self.retained_segments[0].borrowMapping()) |mapping| {
+                if (mapping.try_read_into != null) window = .{
+                    .alloc = self.alloc,
+                    .mapping = mapping,
+                    .latest = &.empty,
+                    .repacked = &.empty,
+                    .prime_deltas = builtin.os.tag == .linux and self.segments.len > 1,
+                };
+            }
+        }
+        defer if (window) |*w| w.deinit();
+        try self.replayLane(records, lane, lanes, if (window) |*w| w else null);
+        if (window) |w| {
+            if (experiments.enabled("ANTFLY_DB_OPEN_PROFILE")) std.log.info("dense_wal_patch_reads lane={} calls={} bytes={} warm={} hints={} hint_bytes={}", .{
+                lane, w.calls, w.requested, w.warm_skips, w.delta_calls, w.delta_bytes,
+            });
         }
     }
 
-    fn materializeWalRecord(self: *ExperimentalPostingReadState, record: vectorindex_posting_wal.Record) !void {
+    fn replayLane(self: *ExperimentalPostingReadState, records: []const vectorindex_posting_wal.Record, lane: usize, lanes: usize, window: ?*PatchReadWindow) !void {
+        for (records) |record| {
+            if (lanes > 1 and record.posting_id % lanes != lane) continue;
+            try self.materializeWalRecord(record, window);
+        }
+    }
+
+    fn materializeWalRecord(self: *ExperimentalPostingReadState, record: vectorindex_posting_wal.Record, window: ?*PatchReadWindow) !void {
         switch (record.kind) {
             .base, .quantized_checkpoint, .posting_state, .node_range, .vector_leaf, .vector_metadata, .index_metadata, .row_chunk => try self.setBorrowed(record.posting_id, record.kind, record.payload),
             .mutation => {
@@ -4067,7 +4097,7 @@ const ExperimentalPostingReadState = struct {
                 // Recovery borrows or temporarily reconstructs one base; it
                 // must not permanently pin every historical patch in the
                 // query cache while materializing the committed WAL tail.
-                var resolved_base = (try self.resolveValueAlloc(self.alloc, record.posting_id, target)) orelse {
+                var resolved_base = (try self.resolveValueAllocWindow(self.alloc, record.posting_id, target, window)) orelse {
                     std.log.warn("dense posting WAL patch base absent posting_id={} target={s} source_sequence={}", .{
                         record.posting_id,
                         @tagName(target),
@@ -6326,6 +6356,7 @@ const PatchReadWindow = struct {
     calls: usize = 0,
     used: usize = 0,
     requested: usize = 0,
+    warm_start: usize = 0,
     warm_end: usize = 0,
     warm_skips: usize = 0,
     check_residency: bool = true,
@@ -6465,7 +6496,10 @@ const PatchReadWindow = struct {
         const start = std.math.cast(usize, location.offset) orelse return null;
         if (start < self.offset or start + location.len > self.offset + self.len) {
             if (self.check_residency) {
-                if (start + location.len > self.warm_end) self.warm_end = warmPrefix(dir.encodedBytes(), start);
+                if (start < self.warm_start or start + location.len > self.warm_end) {
+                    self.warm_start = start;
+                    self.warm_end = warmPrefix(dir.encodedBytes(), start);
+                }
                 if (start + location.len <= self.warm_end) {
                     self.warm_skips += 1;
                     return null;
@@ -29948,6 +29982,36 @@ test "checkpoint patch window batches cold pages of one isolated leaf and verifi
     window.len = 0;
     device.corrupt = true;
     try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, window.read(state, dir, 1));
+
+    // A corrupt private read must not publish anything. After reopen, the
+    // second mutation must consume the first result, even if the original
+    // immutable bytes are still present in the scratch buffer.
+    const changed = try alloc.dupe(u8, scalar.value.bytes);
+    defer alloc.free(changed);
+    changed[changed.len / 2] ^= 1;
+    const patch = try vectorindex_posting_wal.encodeReplacementPatchAlloc(alloc, .quantized_checkpoint, scalar.value.bytes, changed);
+    defer alloc.free(patch);
+    const undo = try vectorindex_posting_wal.encodeReplacementPatchAlloc(alloc, .quantized_checkpoint, changed, scalar.value.bytes);
+    defer alloc.free(undo);
+    const records = [_]vectorindex_posting_wal.Record{
+        .{ .kind = .mutation, .batch_id = 1, .posting_id = 1, .source_sequence = 2, .payload = patch },
+        .{ .kind = .mutation, .batch_id = 2, .posting_id = 1, .source_sequence = 3, .payload = undo },
+    };
+    window.len = 0;
+    try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, state.replayLane(&records, 0, 1, &window));
+    try std.testing.expectEqual(0, state.materialized.count());
+    device.corrupt = false;
+    window.len = 0;
+    // A corrupt generation stays quarantined even after the device recovers.
+    try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, state.replayLane(&records, 0, 1, &window));
+    const reopened = try PatchReadWindow.Directory.init(alloc, file);
+    dir.deinit();
+    dir.* = reopened;
+    window.len = 0;
+    const before = device.calls;
+    try state.replayLane(&records, 0, 1, &window);
+    try std.testing.expectEqual(before + 1, device.calls);
+    try std.testing.expectEqualSlices(u8, scalar.value.bytes, state.materialized.get(experimentalPostingValueKey(1, .quantized_checkpoint)).?.bytes.?);
 }
 
 test "checkpoint patch window coalesces adjacent bases and authenticates every private read" {

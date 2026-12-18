@@ -23,7 +23,7 @@ id=${4:?expected major:minor}
 profile=${5:-screen}
 [[ -x "$bin" && "$bin" = /* && "$dev" = /dev/* && "$id" =~ ^[0-9]+:[0-9]+$ ]] || exit 2
 case "$profile" in
-  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-window)
+  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-window|layouts-wal)
     sample=${6:?expected absolute public 1536-dimensional sample path}
     [[ "$sample" = /* && -f "$sample" ]] || exit 2
     [[ $(wc -c < "$sample") -eq 177733632 ]] || exit 2
@@ -36,7 +36,9 @@ mkdir "$out"
 shasum -a 256 "$bin" >"$out/binary.sha256"
 if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
   shasum -a 256 "$sample" >"$out/sample.sha256"
-  if [[ "$profile" == layouts-quality ]]; then
+  if [[ "$profile" == layouts-wal ]]; then
+    printf '%s\n' control batched batched control >"$out/order"
+  elif [[ "$profile" == layouts-quality ]]; then
     printf '%s\n' delta full >"$out/order"
   elif [[ "$profile" == layouts-window ]]; then
     printf '%s\n' window window >"$out/order"
@@ -64,6 +66,7 @@ for arm in $(cat "$out/order"); do
   if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
     case "$arm" in
       control|delta|full) ;;
+      batched) [[ "$profile" == layouts-wal ]] || exit 2 ;;
       window) [[ "$profile" == layouts-window ]] || exit 2 ;;
       budget) budget=1 ;;
       cache) cache=1 ;;
@@ -71,7 +74,12 @@ for arm in $(cat "$out/order"); do
     esac
     extra=(-v "$sample:/sample.f32:ro" -e ANTFLY_BENCH_HBC_F32=/sample.f32
       -e ANTFLY_EXPERIMENT_NODE_PATCH_BUDGET="$budget" -e ANTFLY_EXPERIMENT_CACHE_WAL_NODES="$cache")
-    if [[ "$profile" == layouts-quality ]]; then
+    if [[ "$profile" == layouts-wal ]]; then
+      reads=0
+      if [[ "$arm" == batched ]]; then reads=1; fi
+      extra+=(-e ANTFLY_BENCH_HBC_WAL_RECOVERY=1 -e ANTFLY_DB_OPEN_PROFILE=1
+        -e ANTFLY_EXPERIMENT_WAL_PATCH_READS="$reads")
+    elif [[ "$profile" == layouts-quality ]]; then
       extra+=(-e ANTFLY_BENCH_HBC_LIFECYCLE=1)
     elif [[ "$profile" != nodes ]]; then
       extra+=(-e ANTFLY_BENCH_HBC_EVICT_BASES=1)
@@ -125,7 +133,15 @@ for arm in $(cat "$out/order"); do
       cat memory.events
     ' bench "$mode" "$samples" >"$log" 2>&1 || { tail -16 "$log";exit 1; }
   grep -qx 'oom_kill 0' "$log"
-  if [[ "$profile" == layouts-quality ]]; then
+  if [[ "$profile" == layouts-wal ]]; then
+    grep -Eq '^quick_io stage=wal_reopen .* reads=[1-9]' "$log"
+    grep -q '^quick_recovery rows=28672 queries=256 ' "$log"
+    grep -Eq 'dense_posting_activation_profile segments=3 .*wal_ns=[1-9]' "$log"
+    if [[ "$arm" == batched ]]; then
+      grep -Eq 'dense_wal_patch_reads .* (calls|hints)=[1-9]' "$log"
+    elif grep -q 'dense_wal_patch_reads ' "$log"; then exit 1; fi
+    diff -u <(grep '^quick_recovery ' "$out/1-control.log") <(grep '^quick_recovery ' "$log")
+  elif [[ "$profile" == layouts-quality ]]; then
     test "$(grep -c '^quick_quality through=' "$log")" = 3
     grep -q '^life_recall phase=reopened ' "$log"
   else
@@ -136,7 +152,7 @@ for arm in $(cat "$out/order"); do
     shasum -a 256 -c "$out/sample.sha256" >/dev/null
   fi
   echo "trial=$i arm=$arm"
-  grep -E 'quick_cycle end=|stage=checkpoint |quick_reopen|^quick_quality |^life_recall ' "$log"
+  grep -E 'stage=wal_reopen |^quick_recovery |quick_cycle end=|stage=checkpoint |quick_reopen|^quick_quality |^life_recall ' "$log"
 done
 if [[ "$profile" == layouts-quality ]]; then
   diff -u <(grep -E '^(quick_input|quick_quality|life_recall|life_query) ' "$out/1-delta.log") \
