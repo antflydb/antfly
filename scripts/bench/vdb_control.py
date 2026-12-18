@@ -270,7 +270,7 @@ def verify(root, candidate=None):
     )
     return {
         "verified_archive": True,
-        "diagnostic_only": False,
+        "diagnostic_only": bool(r.get("profile_scans")),
         "serving_passed": r["complete"],
         "acknowledged": r["acknowledged"],
         "skips": r["skips"],

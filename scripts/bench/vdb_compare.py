@@ -44,6 +44,7 @@ from vdb_scale import (
     posting_layout,
     progress_summary,
     restart_rankings,
+    scan_memory,
     serving_counts,
     serving_phases,
     summary,
@@ -2327,6 +2328,78 @@ def diagnose(root, device):
     }
 
 
+def validation_window(first, last, device, intervals):
+    """Guest-wide counts include background work. Only intersect observed builds."""
+    a, b = first["monotonic_ns"], last["monotonic_ns"]
+    check(type(a) is int and type(b) is int and 0 < a < b, "invalid validation clocks")
+    io = device_difference(first, last).get(device)
+    check(io is not None, "missing validation device")
+    out = {"guest_ns": b - a, "io": io, "memory": scan_memory(first, last)}
+    if isinstance(intervals, dict):
+        out["checkpoint_overlap"] = intervals
+    else:
+        # checkpoint_intervals already unions concurrent workers and retries.
+        busy = sum(max(0, min(end, b) - max(start, a)) for start, end in intervals)
+        out["checkpoint_overlap"] = {"build_ns": busy, "fraction": busy / (b - a)}
+    if "rios" in io:
+        out["reads_per_s"] = io["rios"] * 1e9 / (b - a)
+    return out
+
+
+def validation_diagnostics(r, device, intervals):
+    out = {}
+    first, last = r["before_restart"], r.get("after_validation", {})
+    if "monotonic_ns" in first and "monotonic_ns" in last:
+        out["through_validation"] = validation_window(first, last, device, intervals)
+    for name in ("replacement_warm", "reopened_warm"):
+        wave = r.get(name) or {}
+        if "pass_diagnostics" not in wave:
+            continue
+        passes = wave["pass_diagnostics"]
+        check(
+            r.get("profile_scans") is True and len(passes) == 5,
+            "unexpected warm profiles",
+        )
+        prior = (
+            first["monotonic_ns"]
+            if name == "replacement_warm"
+            else last["monotonic_ns"]
+        )
+        observed = []
+        for i, item in enumerate(passes):
+            begin, end = item["before"], item["after"]
+            check(prior <= begin["monotonic_ns"], "overlapping warm profiles")
+            prior = end["monotonic_ns"]
+            if name == "replacement_warm":
+                check(prior <= last["monotonic_ns"], "pass after validation")
+            rows = item["requests"]
+            costs = scan_costs(rows)
+            check(
+                len(rows) == 32 and costs and costs["queries"] == 32,
+                "incomplete warm profiles",
+            )
+            times = [x["ms"] for x in rows]
+            check(
+                all(math.isfinite(t) and t > 0 for t in times),
+                "invalid warm profile latency",
+            )
+            if i:
+                check(
+                    times == wave["ordered_ms"][(i - 1) * 32 : i * 32],
+                    "warm profiles differ from timing",
+                )
+            observed.append(
+                {
+                    "priming": i == 0,
+                    "ms": summary(times),
+                    "scan": costs,
+                    **validation_window(begin, end, device, intervals),
+                }
+            )
+        out[name] = observed
+    return out
+
+
 def validation_metrics(r, device, rows):
     keys = (
         "after_validation",
@@ -2764,6 +2837,10 @@ def read(root, device):
         },
     }
     metrics.update(validation_metrics(r, device, rows))
+    if "after_validation" in r:
+        metrics["validation_windows"] = validation_diagnostics(
+            r, device, checkpoint_intervals(root)
+        )
     if "restart_observations" in r:
         metrics["restart_observations"] = r["restart_observations"]
     metrics["recovery_audit"] = recovery_evidence(r)

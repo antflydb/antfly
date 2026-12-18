@@ -160,6 +160,7 @@ def performance(r, m):
         "peak_cgroup_bytes": m["peak_cgroup_bytes"],
         "guest_io": m["guest_io"],
         "worker_windows": m["worker_windows"],
+        "validation_windows": m.get("validation_windows"),
         "slowest_acknowledged_write": m.get("slowest_acknowledged_write"),
         "publication_windows": m["publication_windows"],
         "publication_costs": m["checkpoint_work"].get("publication_costs"),
@@ -266,7 +267,7 @@ def compare(base_path, base_sha, pr_path, pr_sha):
     ratios = {k: b[k] / a[k] for k in fields}
     return {
         **result,
-        "diagnostic_only": False,
+        "diagnostic_only": bool(pr.get("profile_scans")),
         "base": a,
         "pr": b,
         "ordered_equal": same,
@@ -303,7 +304,9 @@ def compare_bases(
     failed, missing = [], []
     for name, report in reports.items():
         if report["diagnostic_only"]:
-            missing.append(f"{name}:incomplete")
+            missing.append(
+                f"{name}:profiled" if "pr_over_base" in report else f"{name}:incomplete"
+            )
             continue
         candidate = report["pr"]
         for issue in candidate["progress_review"]:

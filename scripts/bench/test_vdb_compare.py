@@ -36,6 +36,7 @@ from vdb_compare import (
     review_source_metadata,
     source_progress,
     tail_window,
+    validation_diagnostics,
     validation_metrics,
     worker_windows,
 )
@@ -2436,7 +2437,7 @@ class CompareTests(unittest.TestCase):
         def document(i):
             return {**row(i, None), "_id": f"key:{i}", "_embeddings": {"vec": vector}}
 
-        def audit(rows, vectors=None):
+        def audit(rows, vectors=None, progress=None):
             stream = iter(rows)
 
             def post(path, json):
@@ -2448,12 +2449,27 @@ class CompareTests(unittest.TestCase):
                 )
 
             return recovered_documents(
-                SimpleNamespace(post=post), ids, 2, limit=1, vectors=vectors
+                SimpleNamespace(post=post),
+                ids,
+                2,
+                limit=1,
+                vectors=vectors,
+                progress=progress,
             )
 
         one = [json.dumps(document(1))]
         two = [json.dumps(document(2))]
-        self.assertEqual(audit([one, two, []])["documents"], 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "validation.jsonl"
+            with self.assertRaises(ValueError):
+                audit([one, two, two], progress=log)
+            self.assertNotIn(
+                2, [json.loads(x)["completed"] for x in log.read_text().splitlines()]
+            )
+            self.assertEqual(audit([one, two, []], progress=log)["documents"], 2)
+            final = json.loads(log.read_text().splitlines()[-1])
+            self.assertEqual(final["completed"], 2)
+            self.assertEqual(final["phase"], "document_audit")
         self.assertEqual(audit([one, two, []], digest * 3)["vectors"], 2)
         self.assertEqual(ids, bytearray([0, 1, 1]))
         for pages in (
@@ -3205,6 +3221,78 @@ class CompareTests(unittest.TestCase):
             self.assertIn("checkpoint_policy_not_exercised", issues(kind="full"))
             self.assertIn("contaminated_membership_control", issues(existing=3))
             self.assertIn("no_saving_guest_reads_per_row", issues(reads=2))
+
+    def test_profiled_warm_passes_respect_checkpoint_and_restart_boundaries(self):
+        from vdb_scale import TIMED_SCAN_FIELDS, ranking_digest, replacement_warm
+
+        def observation(t):
+            return {
+                "monotonic_ns": (t + 1) * 1000000000,
+                "peak": 42,
+                "memory": 20,
+                "memory_stat": {"pgmajfault": t},
+                "devices": {"1:0": {"rios": t * 300, "rbytes": t * 300 * 4096}},
+            }
+
+        def search(table, vec, observation):
+            observation["scan"] = dict.fromkeys(TIMED_SCAN_FIELDS, 0)
+            return [vec]
+
+        def status(_):
+            return {
+                "total_indexed": 42,
+                "query_visible_doc_count": 42,
+                "publication": {"complete": True},
+                "backfill_state": "ready",
+                "dense_replay_target_sequence": 42,
+                "dense_replay_applied_sequence": 42,
+                "dense_posting_frontier": {"searchable": 42, "consolidated": 42},
+            }
+
+        clock = iter(range(1, 31))
+
+        def wave():
+            return replacement_warm(
+                [(i, None) for i in range(32)],
+                [ranking_digest([i]) for i in range(32)],
+                search,
+                status,
+                42,
+                timer=iter(range(320)).__next__,
+                sample=lambda: observation(next(clock)),
+            )
+
+        receipt = {
+            "profile_scans": True,
+            "before_restart": observation(0),
+            "replacement_warm": wave(),
+            "after_validation": observation(10),
+            "reopened_warm": wave(),
+        }
+
+        def result():
+            return validation_diagnostics(receipt, "1:0", [(2500000000, 5000000000)])
+
+        out = result()
+        self.assertEqual(
+            0.25, out["through_validation"]["checkpoint_overlap"]["fraction"]
+        )
+        passes = out["replacement_warm"]
+        self.assertEqual(
+            [0.5, 1, 0, 0, 0], [w["checkpoint_overlap"]["fraction"] for w in passes]
+        )
+        self.assertEqual(300, passes[0]["reads_per_s"])
+        self.assertEqual(1, passes[0]["memory"]["events"]["pgmajfault"])
+        self.assertTrue(passes[0]["priming"])
+        self.assertFalse(passes[1]["priming"])
+        self.assertEqual(32, out["reopened_warm"][0]["scan"]["queries"])
+        receipt["profile_scans"] = False
+        with self.assertRaises(ValueError):
+            result()
+        receipt["profile_scans"] = True
+        receipt["replacement_warm"]["ordered_ms"][0] += 1
+        with self.assertRaises(ValueError):
+            result()
 
     def test_slow_first_pass_stays_in_paired_gate(self):
         from vdb_scale import summary
