@@ -3759,7 +3759,7 @@ pub const ProvisionedTableReadSource = struct {
         var last_retry: ?anyerror = null;
         errdefer {
             if (platform_time.monotonicNs() >= deadline)
-                std.log.warn("statement admission expired err={s} local={} shards={d} attempts={d} busy_captures={d} projection_retries={d} elapsed_ms={d} queued_polls={d} shared={} offers={d}", .{ @errorName(last_retry orelse error.Timeout), local, prepared.group_ids.len, attempts, busy_captures, projection_retries, (platform_time.monotonicNs() -| start) / std.time.ns_per_ms, queued_polls, turn.queue != null, turn.offers });
+                std.log.warn("statement admission expired err={s} local={} shards={d} attempts={d} busy_captures={d} projection_retries={d} elapsed_ms={d} queued_polls={d} shared={} offers={d} phase={s} group={d} last_busy_group={d} busy_by_phase={any}", .{ @errorName(last_retry orelse error.Timeout), local, prepared.group_ids.len, attempts, busy_captures, projection_retries, (platform_time.monotonicNs() -| start) / std.time.ns_per_ms, queued_polls, turn.queue != null, turn.offers, @tagName(turn.phase), turn.group, turn.last_busy_group, turn.conflicts });
         }
         defer turn.leave();
         var jitter = std.Random.DefaultPrng.init(start ^ @intFromPtr(prepared));
@@ -3781,6 +3781,7 @@ pub const ProvisionedTableReadSource = struct {
                 continue;
             }
             const attempt_start = platform_time.monotonicNs();
+            turn.enter(.route, 0);
             attempts += 1;
             var candidate = (if (local) self.acquireLocalRankedCohort(a, table, prepared, req) else self.acquireOwnerRankedCohort(a, table, prepared, req, consistency)) catch |err| {
                 if (err == error.CatalogRoutingSnapshotTimeout) return error.Timeout;
@@ -3796,6 +3797,7 @@ pub const ProvisionedTableReadSource = struct {
                 const exhausted = if (err == error.IndexRebuilding) err else error.Timeout;
                 admission_error = exhausted;
                 if (err == error.Backpressured) {
+                    turn.conflict();
                     _ = turn.ready(true);
                 } else turn.leave();
                 last_retry = err;

@@ -356,6 +356,7 @@ pub const CaptureQueue = struct {
     }
 
     pub const Turn = struct {
+        pub const Phase = enum { route, admit, fence, pin, validate, visibility, replay };
         queue: ?*CaptureQueue = null,
         table: []const u8 = "",
         ticket: u64 = 0,
@@ -363,6 +364,22 @@ pub const CaptureQueue = struct {
         node: std.DoublyLinkedList.Node = .{},
         queued: bool = false,
 
+        // Owned by the requesting thread. A turn survives retries but
+        // retains neither an owner pointer nor any data from the query.
+        phase: Phase = .route,
+        group: u64 = 0,
+        conflicts: [@typeInfo(Phase).@"enum".field_names.len]usize = @splat(0),
+        last_busy_group: u64 = 0,
+
+        pub fn enter(self: *Turn, phase: Phase, group: u64) void {
+            self.phase = phase;
+            self.group = group;
+        }
+
+        pub fn conflict(self: *Turn) void {
+            self.conflicts[@backingInt(self.phase)] +|= 1;
+            self.last_busy_group = self.group;
+        }
         pub fn ready(self: *Turn, contended: bool) bool {
             const q = self.queue orelse return true;
             q.lock();
@@ -806,23 +823,27 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     defer releaseFences(fences, &held);
     for (participants) |part| {
         try opts.check();
+        if (opts.capture_turn) |turn| turn.enter(.admit, part.group_id);
         try part.admit(part.ctx);
     }
     for (participants, fences) |part, *fence| {
         try opts.check();
+        if (opts.capture_turn) |turn| turn.enter(.fence, part.group_id);
         fence.* = (try part.capture(part.ctx, alloc)) orelse return error.Backpressured;
         held += 1;
     }
     for (participants, fences, readers) |part, fence, *entry| {
         try opts.check();
+        if (opts.capture_turn) |turn| turn.enter(.pin, part.group_id);
         entry.* = try part.pin(part.ctx, alloc, fence);
         entry.remote = fence.remote;
         pinned += 1;
         try entry.proof.check(opts, part.group_id);
         if (entry.proof.schema_version != readers[0].proof.schema_version) return error.CatalogGenerationChanged;
     }
-    for (fences) |fence| {
+    for (participants, fences) |part, fence| {
         try opts.check();
+        if (opts.capture_turn) |turn| turn.enter(.validate, part.group_id);
         try fence.validate_fn(fence.ptr);
     }
     try opts.check();
@@ -834,7 +855,10 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     }
     releaseFences(fences, &held);
     // Replay, durable proof lookup and query execution are independent.
-    if (opts.capture_turn) |turn| turn.leave();
+    if (opts.capture_turn) |turn| {
+        turn.enter(.visibility, 0);
+        turn.leave();
+    }
     // Validate the complete logical proof before classifying freshness.
     // Even a caught-up owner may contain a partially resolved decision.
     const versioned = for (readers) |entry| {
@@ -925,6 +949,7 @@ fn alignAtFence(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
                 pending -= 1;
                 continue;
             }
+            if (opts.capture_turn) |turn| turn.enter(.replay, part.group_id);
             try part.admit(part.ctx);
             var replacement = try repin(Pin, alloc, part, opts);
             var transferred = false;
@@ -1268,6 +1293,22 @@ test "retained read client search cohort releases every fence before executing o
         try std.testing.expectEqual(0, state.held);
         try std.testing.expectEqual(0, state.pinned);
     }
+}
+
+test "retained read client search cohort attributes a blocked fence after releasing earlier owners" {
+    var state: Fixture = .{ .fault = .busy };
+    var left: Fixture.Owner = .{ .state = &state, .id = 10 };
+    var right: Fixture.Owner = .{ .state = &state, .id = 42 };
+    var turn: CaptureQueue.Turn = .{};
+    var opts = Fixture.options;
+    opts.capture_turn = &turn;
+    try std.testing.expectError(error.Backpressured, acquire(Fixture.Pin, std.testing.allocator, &.{ left.participant("", "m"), right.participant("m", null) }, opts));
+    turn.conflict();
+    turn.enter(.route, 0);
+    try std.testing.expectEqual(42, turn.last_busy_group);
+    try std.testing.expectEqual(1, turn.conflicts[@backingInt(CaptureQueue.Turn.Phase.fence)]);
+    try std.testing.expectEqual(0, state.held);
+    try std.testing.expectEqual(0, state.pinned);
 }
 
 test "retained read client search cohort only waits for a recoverable projection" {

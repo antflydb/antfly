@@ -312,7 +312,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             # from the local fixture, never query payloads or storage keys.
             admission = re.findall(
                 r"statement admission expired err=\w+ local=\w+ shards=\d+ "
-                r"attempts=\d+ busy_captures=\d+ projection_retries=\d+ elapsed_ms=\d+ queued_polls=\d+ shared=\w+ offers=\d+",
+                r"attempts=\d+ busy_captures=\d+ projection_retries=\d+ elapsed_ms=\d+ queued_polls=\d+ shared=\w+ offers=\d+(?: phase=\w+ group=\d+ last_busy_group=\d+ busy_by_phase=[{0-9, }]+)?",
                 api.debug_logs(),
             )
             if admission:
