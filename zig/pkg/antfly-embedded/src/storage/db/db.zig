@@ -31278,7 +31278,22 @@ pub const DB = struct {
             if (!std.mem.eql(u8, &attempt.scope, &actual_scope)) return error.InvalidSqlRelationPersistence;
         }
         const initial = try @import("relational/integrity/initial_child_publication.zig").load(&read);
-        return .{ .root_present = true, .primary_present = true, .initial_child = if (initial) |record| .{
+        // A signed initial binding can precede the atomic private stamp.
+        // Missing keys count as absence only after successful cold reads.
+        var pristine: ?[32]u8 = null;
+        if (initial == null and expected != null and catalog != null and catalog.?.row_count == 0 and
+            catalog.?.active_schema_version == 0 and !user_data and !transactions and scope == null and image_attempt == null)
+        {
+            for ([_][]const u8{ @import("../schema.zig").schema_key, public_schema_json_key, @import("relational/integrity/catalog.zig").key }) |key| {
+                if (read.get(key)) |_| break else |err| if (err != error.NotFound) return err;
+            } else {
+                const encoded = try catalog.?.encodeDurable();
+                var fingerprint: [32]u8 = undefined;
+                std.crypto.hash.Blake3.hash(encoded.slice(), &fingerprint, .{});
+                pristine = fingerprint;
+            }
+        }
+        return .{ .root_present = true, .primary_present = true, .pristine_catalog_fingerprint = pristine, .initial_child = if (initial) |record| .{
             .plan_id = record.plan_id,
             .plan_digest = record.plan_digest,
             .table_id = record.namespace.table_id,

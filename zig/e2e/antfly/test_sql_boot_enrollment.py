@@ -1115,7 +1115,21 @@ def test_encrypted_fk_distinct_owners(three_by_three_backup_cluster):
 
 
 @_encrypted_fk_clusters
-@pytest.mark.parametrize("scenario", ["local-parent", "remote-parent", "both-lost"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "local-parent",
+        "remote-parent",
+        "both-lost",
+        pytest.param(
+            "before-stamp",
+            marks=pytest.mark.skipif(
+                os.environ.get("ANTFLY_E2E_DEBUG_FK_CRASH") != "1",
+                reason="requires the Debug pre-stamp fault injection point",
+            ),
+        ),
+    ],
+)
 @pytest.mark.usefixtures("_preparation_authority")
 def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario):
     from test_backup_restore import _table_directory_stores, _verify_directory_key
@@ -1126,6 +1140,7 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
     cluster._enroll_store_roots(prepare_pq=True)
     remote = scenario != "local-parent"
     both_lost = scenario == "both-lost"
+    before_stamp = scenario == "before-stamp"
     parent_index = int(remote)
     if remote:
         # Keep the lowest numbered owner cleanly offline until parent placement.
@@ -1175,7 +1190,13 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
     assert parent_image["version"] == 2
     assert parent_image["identity"]["node_id"] == parent_node
     if remote:
-        cluster.restart_crashed_node(metadata=False, index=0)
+        # Only the first child process should stop at the signed binding.
+        if before_stamp:
+            cluster.process_env["ANTFLY_TEST_HOLD_FK_BEFORE_STAMP"] = "1"
+        try:
+            cluster.restart_crashed_node(metadata=False, index=0)
+        finally:
+            cluster.process_env.pop("ANTFLY_TEST_HOLD_FK_BEFORE_STAMP", None)
     before = wait_until(ready, timeout_s=60)
     assert before, cluster.debug_logs()
     statement = (
@@ -1186,6 +1207,16 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
 
     def private_child():
         work = _catalog_read(metadata, {"fk_initial_create_work": 0})
+        if before_stamp and work:
+            assert work["phase"] == "provisioning_child", work["phase"]
+            state = _catalog_read(
+                metadata, {"fk_initial_create_status": work["child_table_id"]}
+            )
+            return (
+                work["child_table_id"]
+                if state and state.get("native_initialized")
+                else None
+            )
         if work and work["phase"] in {
             "staging_parents",
             "activating_parents",
@@ -1206,6 +1237,10 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
     query = {"fk_initial_create_status": child}
     job = _catalog_read(metadata, query)
     image = job["native_initialized"]
+    if before_stamp:
+        assert job["phase"] == "provisioning_child"
+        assert not job["child_provisioned"] and not job["parent_staged"]
+        assert image["binding"]["schema_version"] == 0
     assert image["version"] == 2 and image["identity"]["node_id"] == node
     group = job["plan"]["child_ranges"][0]["group_id"]
     root = cluster.data_volumes[0] / f"data-{node}-replicas"
@@ -1278,6 +1313,9 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
     assert before["sql_binding_pq_key_id"] == after["sql_binding_pq_key_id"]
     terminal = _catalog_read(metadata, query)
     assert terminal["phase"] == "canceled"
+    if before_stamp:
+        assert terminal["lost_native_boot"]["phase"] == "provisioning_child"
+        assert not terminal["child_provisioned"]
     if remote:
         assert terminal["lost_native_boot"] == blocked["lost_native_boot"]
     if not both_lost:

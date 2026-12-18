@@ -242,6 +242,48 @@ test "SQL relation lifetime initial child requires exact hidden reservation thro
         .creation_scope = scope,
     }, root);
     try reserved.requireBinding(1, job.native_initialized.?);
+    {
+        const cold: records.RelationPersistence.UnpublishedImageInspection = .{
+            .root_present = true,
+            .primary_present = true,
+            .catalog_present = true,
+            .descriptor = descriptor,
+            .physical_root_incarnation = image.physical_root_incarnation,
+            .namespace = .{ .table_id = table, .shard_id = image.shard_id, .range_id = image.range_id },
+            .has_user_data = false,
+            .has_transaction_state = false,
+            .pristine_catalog_fingerprint = image.catalog_fingerprint,
+        };
+        try job.requireUnstampedChild(cold);
+        const missing = error.InitialChildRetirementProofUnavailable;
+        var changed = cold;
+        changed.pristine_catalog_fingerprint = @splat(9);
+        try std.testing.expectError(error.InitialChildPublicationChanged, job.requireUnstampedChild(changed));
+        changed.pristine_catalog_fingerprint = null;
+        try std.testing.expectError(missing, job.requireUnstampedChild(changed));
+        changed = cold;
+        changed.bootstrap_scope = @splat(4);
+        try std.testing.expectError(missing, job.requireUnstampedChild(changed));
+        for ([_]?bool{ null, true }) |fact| {
+            changed = cold;
+            changed.has_user_data = fact;
+            try std.testing.expectError(missing, job.requireUnstampedChild(changed));
+            changed = cold;
+            changed.has_transaction_state = fact;
+            try std.testing.expectError(missing, job.requireUnstampedChild(changed));
+        }
+        var replay = job;
+        replay.phase = .canceled;
+        replay.native_initialized = null;
+        try std.testing.expectError(missing, replay.requireUnstampedChild(cold));
+        replay.lost_native_boot = .{ .phase = .provisioning_child, .generation = 2, .physical_root_incarnation = image.physical_root_incarnation, .claim_digest = @splat(8), .child_digest = try job.native_initialized.?.digest() };
+        try replay.requireUnstampedChild(cold);
+        replay.lost_native_boot.?.phase = .staging_parents;
+        try std.testing.expectError(missing, replay.requireUnstampedChild(cold));
+        replay.lost_native_boot.?.phase = .provisioning_child;
+        replay.child_provisioned = &.{.{ .group_id = 12, .digest = @splat(1) }};
+        try std.testing.expectError(missing, replay.requireUnstampedChild(cold));
+    }
     try std.testing.expectEqual(@as(usize, 0), try directory.initialIndexRecords(a, &reader, 1, table));
     try reader.put(try fk.initialKey(&key, 1, table), try std.json.Stringify.valueAlloc(a, job, .{}));
     try std.testing.expectError(error.InvalidSqlRelationPersistence, directory.initialIndexRecords(a, &reader, 1, table));

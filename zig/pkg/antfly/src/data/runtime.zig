@@ -21915,6 +21915,12 @@ pub const DataServer = struct {
             };
             const path = try std.fmt.allocPrint(scratch, "{s}/group-{d}/table-db", .{ self.write_source.replica_root_dir, group_id });
             try self.initializeNativeDescriptorFromObservation(scratch, decision.metadata_group_id, boot, group_id, table_name, path, descriptor, scope, observed, context);
+            // Debug crash drill. Keep retries at the signed-binding boundary
+            // so the harness can kill the process before the first stamp.
+            if (comptime @import("builtin").mode == .debug) {
+                if (request.action == .provision and @import("antfly_platform").env.getenvBool("ANTFLY_TEST_HOLD_FK_BEFORE_STAMP"))
+                    return error.SqlRelationRecoveryIncomplete;
+            }
             try (try self.ensureKernelOwnerSource()).primeInitialChildOwner(group_id, table_name, descriptor);
         }
 
@@ -38932,7 +38938,10 @@ pub const DataServer = struct {
         if (!image.primary_present or image.physical_root_incarnation != root or
             image.descriptor == null or !image.descriptor.?.eql(descriptor) or ns.table_id != proof.child_table_id or
             ns.shard_id != group or ns.range_id != job.plan.child_ranges[0].range_id) return error.InitialChildPublicationChanged;
-        const record = image.initial_child orelse return error.InitialChildRetirementProofUnavailable;
+        const record = image.initial_child orelse {
+            try job.requireUnstampedChild(image);
+            return if (preparing) .retained else .retired;
+        };
         if (!std.mem.eql(u8, &record.plan_id, &proof.plan_id) or !std.mem.eql(u8, &record.plan_digest, &proof.plan_digest) or
             record.table_id != ns.table_id or record.shard_id != ns.shard_id or record.range_id != ns.range_id)
             return error.InitialChildPublicationChanged;

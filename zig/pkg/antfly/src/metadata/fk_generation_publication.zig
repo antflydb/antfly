@@ -1377,6 +1377,24 @@ pub const InitialPublication = struct {
         return false;
     }
 
+    /// The reservation and signed physical root are checked by the caller.
+    /// An absent stamp can only describe a never-provisioned private child.
+    /// Even a pristine image cannot replace a missing stamp after an ACK.
+    pub fn requireUnstampedChild(self: InitialPublication, image: records.RelationPersistence.UnpublishedImageInspection) !void {
+        const missing = error.InitialChildRetirementProofUnavailable;
+        const phase = if (self.lost_native_boot) |loss| loss.phase else self.phase;
+        if (phase != .provisioning_child or self.child_provisioned.len != 0 or self.parent_staged.len != 0 or
+            self.child_canceled.len != 0 or self.child_released.len != 0 or self.plan.partition_birth != null or
+            !image.primary_present or !image.catalog_present or image.initial_child != null or
+            image.has_user_data != false or image.has_transaction_state != false or image.bootstrap_scope != null or image.image_attempt != null)
+            return missing;
+        const fingerprint = image.pristine_catalog_fingerprint orelse return missing;
+        if (std.mem.allEqual(u8, &fingerprint, 0)) return missing;
+        if (self.native_initialized) |signed| {
+            if (!std.mem.eql(u8, &signed.binding.catalog_fingerprint, &fingerprint)) return error.InitialChildPublicationChanged;
+        } else if (self.phase != .canceled or self.lost_native_boot == null) return missing;
+    }
+
     pub fn parentLost(self: InitialPublication, table_id: u64) bool {
         for (self.lost_parent_boots) |loss| if (loss.table_id == table_id) return true;
         return false;

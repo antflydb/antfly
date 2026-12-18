@@ -11572,6 +11572,16 @@ storage descriptor, physical root and private plan stamp from a read-only
 inspection of the primary. A stale journal cannot authorize removal by
 table name. Raft replicas retain their separate acknowledgment protocol.
 
+There is a short interval between acceptance of the signed empty binding
+and the first atomic write of the private stamp. Only an interrupted
+`provisioning_child` with no provision receipt can retire an unstamped
+primary. Before journaling the intent the owner matches the cold catalog
+fingerprint to the signed binding. Both preparation and cleanup check the
+exact physical root, namespace and descriptor. The cold primary must
+have zero rows and no user data, transaction state, schema, integrity
+catalog or restore markers. Unknown facts leave cleanup pending. Once a
+child has been provisioned, loss of its stamp still blocks cleanup.
+
 Recovery resets public parents on the lost boot. A surviving parent
 keeps its rows. Check the creation status before issuing a fresh create
 for a canceled child. If publication already committed, use the public
@@ -11625,8 +11635,19 @@ One earlier QuePaxa run completed cancellation but exceeded 60 seconds
 waiting for the parent reset during constraint validation retries.
 The matrix allowed 120 seconds for each owner. These runs establish
 correctness for the tested schedules without establishing a recovery
-time bound. Crashes before the private stamp, more than two lost owners
-and rolling upgrades still need qualification.
+time bound.
+
+Stripped Debug CLI `96a858ccc104` passed the encrypted Raft and QuePaxa
+crash drills after binding acceptance and before the first stamp. Set
+`ANTFLY_E2E_DEBUG_FK_CRASH=1` for the Debug-only `before-stamp` cases
+in [the owner loss test](e2e/antfly/test_sql_boot_enrollment.py).
+The test holds only the first child process at this boundary. It kills
+that process, checks the signed empty binding, interrupts cancellation
+again with a remote parent paused, then replays cleanup after a cold
+metadata majority restart. The surviving parent retains its row and
+the recreated child rejects invalid references. Crashes before binding
+acceptance, more than two lost owners and rolling upgrades still need
+qualification.
 
 At topology version 341, an enrolled Raft or native physical root must countersign
 new [relational index publication acknowledgments](pkg/antfly/src/metadata/relational_index/publication.zig)
