@@ -5999,7 +5999,7 @@ const ExperimentalPostingReadGeneration = struct {
         const state = owner.generation.root orelse return error.Corrupted;
         var reason: vectorindex_search_types.NativeLeafMiss = undefined;
         const source = try state.resolveScanSource(posting_id, &reason) orelse return null;
-        const index = if (source.singleton != null) 0 else source.directory.resolveIndex(posting_id) orelse return null;
+        const index = if (source.singleton != null) 0 else source.directory.resolveSearchIndex(posting_id) orelse return null;
         // Only the directory and ordinal escape into the generation-bound
         // handle. Scoring still checks the requested ID and payload.
         return .{
