@@ -857,9 +857,15 @@ test "lite reclamation capacity reserve drains wide value graphs" {
 test "lite vacuum capture abandonment releases the pin and permits a fresh copy" {
     const Hook = struct {
         store: *Store,
+        cancel: ?*maintenance.CancelToken = null,
         fn notify(ptr: *anyopaque, phase: Store.MaintenancePhase) !void {
             if (phase != .copy) return;
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.cancel) |token| {
+                self.store.file.change_capture.?.abandon();
+                token.request();
+                return;
+            }
             // Model a full retirement queue while the copy holds the old roots.
             const state = self.store.file.ledger.?;
             const original_limit = state.pending_limit;
@@ -883,6 +889,10 @@ test "lite vacuum capture abandonment releases the pin and permits a fresh copy"
     var hook: Hook = .{ .store = &store };
     store.test_maintenance_hook = .{ .ptr = &hook, .notify = Hook.notify };
     try std.testing.expectError(error.FileBusy, store.vacuum());
+    try std.testing.expect(store.file.change_capture == null);
+    var parent = maintenance.CancelToken{};
+    hook.cancel = &parent;
+    try std.testing.expectError(error.MaintenanceCanceled, store.vacuumWithCancel(&parent));
     store.test_maintenance_hook = null;
     try std.testing.expect(store.file.change_capture == null);
     try store.maintenance_cancel.check();
@@ -2663,7 +2673,6 @@ pub const Store = struct {
 
     fn performVacuum(self: *Store, cancel: ?*const maintenance.CancelToken, automatic: bool) !native.VacuumReport {
         if (self.read_only) return error.ReadOnly;
-        const io = self.file.runtime();
         // Overflow makes publication impossible. Cancel only this copy,
         // without canceling the maintenance worker or any future rewrite.
         const Parent = struct {
@@ -2673,7 +2682,20 @@ pub const Store = struct {
             }
         };
         var copy_cancel = maintenance.CancelToken{ .parent = if (cancel) |token| .{ .ptr = token, .check_fn = Parent.check } else .none };
-        var capture = native.ChangeCapture{ .copy_cancel = &copy_cancel };
+        return self.copyAndPublishVacuum(&copy_cancel, cancel, automatic) catch |err| {
+            // A canceled caller takes precedence over local pressure. Preserve
+            // real I/O and publication errors, even if cancellation races them.
+            if (err == error.MaintenanceCanceled and copy_cancel.requested.load(.acquire)) {
+                if (cancel) |token| try token.check();
+                return error.FileBusy;
+            }
+            return err;
+        };
+    }
+
+    fn copyAndPublishVacuum(self: *Store, copy_cancel: *maintenance.CancelToken, cancel: ?*const maintenance.CancelToken, automatic: bool) !native.VacuumReport {
+        const io = self.file.runtime();
+        var capture = native.ChangeCapture{ .copy_cancel = copy_cancel };
         defer capture.deinit(self.allocator);
         var source = blk: {
             if (self.writer_admission) |admission| try admission.enter(admission.ptr, .reclamation);
@@ -2708,7 +2730,7 @@ pub const Store = struct {
             defer self.mutex.unlock();
             break :blk self.maintenance_policy.status.temporary_bytes;
         };
-        const compact = if (workspace_reservation == 0) (try source.liveStats(cancel)).compact_size else 0;
+        const compact = if (workspace_reservation == 0) (try source.liveStats(copy_cancel)).compact_size else 0;
         {
             lockStore(self);
             defer self.mutex.unlock();
@@ -2736,11 +2758,7 @@ pub const Store = struct {
             self.mutex.unlock();
         }
         if (@import("builtin").is_test) if (self.test_maintenance_hook) |hook| try hook.notify(hook.ptr, .copy);
-        var image = source.prepareVacuum(&copy_cancel) catch |err| {
-            if (cancel) |token| try token.check();
-            if (err == error.MaintenanceCanceled and copy_cancel.requested.load(.acquire)) return error.FileBusy;
-            return err;
-        };
+        var image = try source.prepareVacuum(copy_cancel);
         defer image.deinit();
         image.prepared.no_sync = true;
         image.prepared.allocator_cancel_token = cancel;
@@ -2750,6 +2768,7 @@ pub const Store = struct {
             break :blk self.file.activeCheckpoint().commit_sequence + 1;
         };
         image.prepared.private_retirement_epoch = 0;
+        try copy_cancel.check();
         try image.prepared.preparePublicationSequence(initial_sequence);
         // Catch-up, including the final fenced residual, only journals its
         // metadata. The adopted owner services any new checkpoint debt later.
@@ -2779,7 +2798,7 @@ pub const Store = struct {
         const max_rounds = 8;
         var backoff_ms: u64 = 1;
         for (0..max_rounds) |round| {
-            if (cancel) |token| try token.check();
+            try copy_cancel.check();
             const final_round = round + 1 == max_rounds;
             if (!self.file.no_sync) try image.prepared.file.sync(io);
             const reserved = blk: {
@@ -2830,9 +2849,9 @@ pub const Store = struct {
                 backoff_ms = @min(backoff_ms * 2, 64);
             }
             if (final_round) break;
-            try self.applyResidualVacuumChanges(&image, &capture, cancel);
+            try self.applyResidualVacuumChanges(&image, &capture, copy_cancel);
         }
-        std.log.warn("lite vacuum gave up: the writer slot stayed busy through every round captured={d} overflow={}", .{ capture.count, capture.overflow });
+        std.log.warn("lite vacuum gave up: the writer slot stayed busy through every round", .{});
         return error.FileBusy;
     }
 
@@ -2885,7 +2904,7 @@ pub const Store = struct {
         }
         var snapshot = try self.file.captureFullReadSnapshot();
         snapshot.page_cache_policy = .metadata_only;
-        std.mem.swap(native.ChangeCapture, changes, capture);
+        changes.* = capture.takeChanges();
         return snapshot;
     }
 
