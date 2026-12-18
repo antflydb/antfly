@@ -12,10 +12,10 @@
   A request may reach a recorder without the proposer counting its reply.
   A proposer counts a fresh reply to the same request on retransmission.
   Uncounted requests, including requests from before the restart, can arrive
-  in any order. Phase-zero draws use fixed per-recorder priorities.
-  LastStep bounds the
-  model. Retire a posted request only when every recorder is already past
-  it and its proposer is no longer counting replies for that step.
+  in any order. Spec and PairedSpec use fixed per-recorder priorities.
+  DrawSpec explores independent phase-zero draws with paired delivery.
+  LastStep bounds the model. Retire a posted request only when every recorder
+  is already past it and its proposer is no longer counting replies for it.
 *)
 EXTENDS Naturals, FiniteSets
 CONSTANTS CarryPrevious, LastStep
@@ -69,9 +69,11 @@ PostBeforeCrash(j,v) ==
     /\ issued' = RetainIssued(issued,rec',prop)
     /\ UNCHANGED <<prop,decisions>>
 
-Count(i,j,tie) ==
+CountWith(i,j,tie,draw) ==
     LET p == prop[i]
-        r == Record(rec[j],p.s,Request(i,j,p.s))
+        sent == IF draw = 0 THEN Request(i,j,p.s)
+                ELSE IF p.s % 4 = 0 THEN 8 * draw + (p.v % 8) ELSE p.v
+        r == Record(rec[j],p.s,sent)
         first == Max(p.reply.first,r.first)
         prior == Max(p.reply.prev,r.prev)
         newest == IF r.s > p.reply.s \/ (r.s = p.reply.s /\ tie) THEN Reply(r) ELSE p.reply
@@ -83,7 +85,7 @@ Count(i,j,tie) ==
        /\ rec' = [rec EXCEPT ![j] = r]
        /\ IF p.seen = {}
           THEN /\ prop' = [prop EXCEPT ![i].seen = {j}, ![i].reply = Reply(r)]
-               /\ issued' = RetainIssued(issued,rec',prop')
+               /\ issued' = IF draw = 0 THEN RetainIssued(issued,rec',prop') ELSE issued
                /\ UNCHANGED decisions
           ELSE /\ prop' = [prop EXCEPT ![i] =
                    IF decide THEN Clear(Done,0)
@@ -92,8 +94,10 @@ Count(i,j,tie) ==
                /\ LET messages == IF prop'[i].s \in Steps
                                    THEN [issued EXCEPT ![i][prop'[i].s] = prop'[i].v]
                                    ELSE issued
-                   IN issued' = RetainIssued(messages,rec',prop')
+                   IN issued' = IF draw = 0 THEN RetainIssued(messages,rec',prop') ELSE issued
                /\ decisions' = IF decide THEN decisions \cup {Value(p.v)} ELSE decisions
+
+Count(i,j,tie) == CountWith(i,j,tie,0)
 
 Next == (\E j \in Voters, v \in {Winner,Loser} : PostBeforeCrash(j,v))
      \/ (\E i \in Proposers, j \in Voters :
@@ -105,6 +109,16 @@ Spec == Init /\ [][Next]_vars
 PairedNext == (\E j \in Voters, v \in {Winner,Loser} : PostBeforeCrash(j,v))
            \/ (\E i \in Proposers, j \in Voters, tie \in BOOLEAN : Count(i,j,tie))
 PairedSpec == Init /\ [][PairedNext]_vars
+
+\* Paired delivery counts each recorder at most once per proposer step.
+\* No retransmission can observe an earlier draw, so sample at delivery.
+\* This spec never posts uncounted backup requests and needs no issued
+\* history. Delayed pre-crash votes can still change any step-six recorder.
+DrawNext == (\E j \in Voters, v \in {Winner,Loser} : PostBeforeCrash(j,v))
+         \/ (\E i \in Proposers, j \in Voters, tie \in BOOLEAN :
+                \E d \in (IF prop[i].s % 4 = 0 THEN 1..2 ELSE {1}) :
+                    CountWith(i,j,tie,d))
+DrawSpec == Init /\ [][DrawNext]_vars
 
 Agreement == decisions = {Value(Winner)}
 ReachedLastStep == \E i \in Proposers : prop[i].s = LastStep

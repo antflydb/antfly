@@ -71,6 +71,18 @@ that trace and decides the original value at step eighteen. TLC explored
 With `CarryPrevious = FALSE`, TLC found both values decided.
 Run `make tla-check-quepaxa-slow-recovery-paired` from `zig/`.
 
+The [independent draw check](../../specs/tla/QuePaxaSlowRecoveryDraws.cfg)
+explores both priority ranks for each phase-zero delivery through step
+fourteen. With paired delivery each proposer counts a recorder at most
+once per step. This lets the model choose at delivery while preserving
+the rule that a retransmission keeps its original draw. TLC checked
+1,515,164 distinct states to depth 35. Disabling the phase-three carry
+produced conflicting decisions. The [Zig replay](src/contracts.zig)
+uses the step-fourteen witness with a tied draw at step eight and a
+changed draw at step twelve. The bounds here cover two backup proposers,
+three recorders and two draw ranks.
+Run `make tla-check-quepaxa-slow-recovery-draws` from `zig/`.
+
 ## Ordered log
 
 The log supports windowed command IDs composed of an issuing prefix index and
