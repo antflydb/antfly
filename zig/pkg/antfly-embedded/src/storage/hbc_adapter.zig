@@ -2704,6 +2704,9 @@ const ExperimentalPostingReadState = struct {
     const CompactSubgroups = @import("antfly_vectorindex").compact_subgroups;
     const DeltaScanBlock = struct {
         segment_index: usize,
+        // Read once with the verified singleton index in physical order.
+        // Admission and later queries may run after its pages have cooled.
+        scan_bytes: vectorindex_quantized_directory.ScanBytes,
         directory: vectorindex_quantized_directory.VerifiedReader,
     };
     alloc: Allocator,
@@ -3062,7 +3065,7 @@ const ExperimentalPostingReadState = struct {
     }
 
     fn quantizedViewIfUnmodified(self: *ExperimentalPostingReadState, posting_id: u64) !?vectorindex_quantized_directory.View {
-        if (try self.deltaScanBlockIfCurrent(posting_id)) |directory| return try directory.get(posting_id);
+        if (try self.deltaScanBlockIfCurrent(posting_id)) |block| return try block.directory.get(posting_id);
         if (!try self.quantizedEntryUnmodified(posting_id)) return null;
         const directory = if (self.quantized_directory) |*stored_directory| stored_directory else return null;
         return try directory.get(posting_id);
@@ -3105,7 +3108,7 @@ const ExperimentalPostingReadState = struct {
         posting_id: u64,
         filtered: bool,
     ) !?u64 {
-        if (try self.deltaScanBlockIfCurrent(posting_id)) |directory| return directory.scanBytes(posting_id, filtered);
+        if (try self.deltaScanBlockIfCurrent(posting_id)) |block| return if (filtered) block.scan_bytes.filtered else block.scan_bytes.unfiltered;
         if (self.leaf_scan_bytes.get(posting_id)) |cost| {
             return if (filtered) cost.bytes.filtered else cost.bytes.unfiltered;
         }
@@ -3161,7 +3164,7 @@ const ExperimentalPostingReadState = struct {
                 return null;
             }
         } else {
-            if (try self.deltaScanBlockIfCurrent(posting_id)) |directory| return directory;
+            if (try self.deltaScanBlockIfCurrent(posting_id)) |block| return &block.directory;
             if (!try self.leafScanEntryUnmodified(posting_id)) {
                 reason.* = if (self.walShadowsLeafScan(posting_id)) .wal else if (self.quantized_directory == null) .no_directory else .delta;
                 return null;
@@ -3220,9 +3223,16 @@ const ExperimentalPostingReadState = struct {
             errdefer directory.deinit();
             self.posting_policy.configure(&directory, mapped);
             if (directory.reader.dims != dims or directory.reader.metric != metric or
-                directory.reader.posting_count != 1 or directory.scanBytes(item.id, false) == null)
+                directory.reader.posting_count != 1 or directory.resolveIndex(item.id) != 0)
                 return error.InvalidQuantizedDirectory;
-            try self.delta_scan_blocks.putNoClobber(self.alloc, item.id, .{ .segment_index = index, .directory = directory });
+            try self.delta_scan_blocks.putNoClobber(self.alloc, item.id, .{
+                .segment_index = index,
+                .directory = directory,
+                .scan_bytes = .{
+                    .unfiltered = directory.scanBytesAt(0, false),
+                    .filtered = directory.scanBytesAt(0, true),
+                },
+            });
         }
     }
 
@@ -3248,7 +3258,7 @@ const ExperimentalPostingReadState = struct {
             if (directory.mapped_checksum_reads) {
                 _ = directory.inheritHotLeaves(&old.directory);
             }
-            try self.delta_scan_blocks.putNoClobber(self.alloc, id, .{ .segment_index = old.segment_index, .directory = directory });
+            try self.delta_scan_blocks.putNoClobber(self.alloc, id, .{ .segment_index = old.segment_index, .directory = directory, .scan_bytes = old.scan_bytes });
             self.inherited_scans += 1;
         }
         var mutations = previous.latest_leaf_delta.iterator();
@@ -3430,11 +3440,11 @@ const ExperimentalPostingReadState = struct {
         return false;
     }
 
-    fn deltaScanBlockIfCurrent(self: *ExperimentalPostingReadState, id: u64) !?*vectorindex_quantized_directory.VerifiedReader {
+    fn deltaScanBlockIfCurrent(self: *ExperimentalPostingReadState, id: u64) !?*DeltaScanBlock {
         const block = self.delta_scan_blocks.getPtr(id) orelse return null;
         if (self.leaf_scan_shadows_ready) {
             if (self.walShadowsLeafScan(id)) return null;
-            return &block.directory;
+            return block;
         }
         inline for (.{ vectorindex_posting_wal.RecordKind.base, vectorindex_posting_wal.RecordKind.posting_state, vectorindex_posting_wal.RecordKind.quantized_checkpoint }) |kind| {
             if (self.materialized.contains(experimentalPostingValueKey(id, kind))) return null;
@@ -3448,7 +3458,7 @@ const ExperimentalPostingReadState = struct {
                 }
             }
         }
-        return &block.directory;
+        return block;
     }
 
     // A writer may have built the new delta over an arbitrarily long WAL
@@ -3698,26 +3708,10 @@ const ExperimentalPostingReadState = struct {
         var ids = changed.keyIterator();
         while (ids.next()) |posting_id| {
             try self.checkStage();
-            if (try self.deltaScanBlockIfCurrent(posting_id.*)) |directory| {
-                if (if (self.inherited_scans != 0) prefix else null) |previous| {
-                    if (previous.delta_scan_blocks.getPtr(posting_id.*)) |old| {
-                        const bytes = directory.encodedBytes();
-                        const prior = old.directory.encodedBytes();
-                        if (bytes.ptr == prior.ptr and bytes.len == prior.len) {
-                            if (previous.leaf_scan_bytes.get(posting_id.*)) |cached| {
-                                try self.leaf_scan_bytes.put(self.alloc, posting_id.*, cached);
-                                admission.observeLeaf(cached.vector_count, cached.bytes);
-                                continue;
-                            }
-                        }
-                    }
-                }
-                const bytes: vectorindex_quantized_directory.ScanBytes = .{
-                    .unfiltered = directory.scanBytes(posting_id.*, false).?,
-                    .filtered = directory.scanBytes(posting_id.*, true).?,
-                };
-                try self.leaf_scan_bytes.put(self.alloc, posting_id.*, .{ .vector_count = @intCast(directory.admissionStats().max_leaf_vectors), .bytes = bytes });
-                admission.observeLeaf(directory.admissionStats().max_leaf_vectors, bytes);
+            if (try self.deltaScanBlockIfCurrent(posting_id.*)) |block| {
+                const count = block.directory.admissionStats().max_leaf_vectors;
+                try self.leaf_scan_bytes.put(self.alloc, posting_id.*, .{ .vector_count = @intCast(count), .bytes = block.scan_bytes });
+                admission.observeLeaf(count, block.scan_bytes);
                 continue;
             }
             // Missing optional projections are acceleration debt, not a
@@ -15241,7 +15235,7 @@ pub const HBCIndex = struct {
                 if (!reuse_delta_rows) break :retained null;
                 const view = (try generation.leafScanViewIfUnmodified(id.*)) orelse break :retained null;
                 const root = experimentalPostingRootState(generation) orelse return error.Corrupted;
-                const directory = (try root.deltaScanBlockIfCurrent(id.*)) orelse break :retained null;
+                const directory = &((try root.deltaScanBlockIfCurrent(id.*)) orelse break :retained null).directory;
                 break :retained .{ .bytes = directory.reader.data, .has_projection = view.projections != null };
             };
             rebuild: {
@@ -31359,7 +31353,7 @@ test "checkpoint patch window coalesces only touched directory metadata pages" {
     try std.testing.expectEqual(3 * p + 32, span(&file, file[0 .. p + 8], file[3 * p - 32 ..], p).len);
 }
 
-test "immutable posting delta embeds exact centroid replacements" {
+test "immutable posting delta embeds exact centroid replacements and checkpoint patch window costs" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
     const alloc = allocator_state.allocator();
@@ -31442,6 +31436,22 @@ test "immutable posting delta embeds exact centroid replacements" {
     try std.testing.expectError(error.InvalidQuantizedDirectory, reopened.loadDeltaScanBlocks(3, metadata.metric));
     try reopened.loadDeltaScanBlocks(metadata.dims, metadata.metric);
     try std.testing.expect(!reopened.delta_scan_blocks.getPtr(id).?.directory.mapped_checksum_reads);
+    {
+        // Simulate inaccessible cold directory bytes after validation. The
+        // control reads both charges from the original compact on-disk index.
+        const singleton = &reopened.delta_scan_blocks.getPtr(id).?.directory;
+        const expected = vectorindex_quantized_directory.ScanBytes{
+            .filtered = singleton.scanBytes(id, true).?,
+            .unfiltered = singleton.scanBytes(id, false).?,
+        };
+        const saved = singleton.reader.data;
+        singleton.reader.data = saved[0..0];
+        defer singleton.reader.data = saved;
+        try reopened.rebuildScanAdmission(metadata.dims, scanQuantizationBits(metadata));
+        try std.testing.expectEqualDeep(expected, reopened.leaf_scan_bytes.get(id).?.bytes);
+        try std.testing.expectEqual(expected.filtered, (try reopened.leafScanBytes(id, true)).?);
+        try std.testing.expectEqual(expected.unfiltered, (try reopened.leafScanBytes(id, false)).?);
+    }
     const scan = (try reopened.leafScanViewIfUnmodified(id)).?;
     try std.testing.expectEqualSlices(u64, &members, scan.member_ids);
     try std.testing.expectEqualSlices(f32, &replacement_centroid, scan.centroid);
@@ -33843,6 +33853,7 @@ fn expectSameDeltaScansAsReopen(staged: *ExperimentalPostingReadState, metadata:
     while (rows.next()) |item| {
         const control = staged.delta_scan_blocks.getPtr(item.key_ptr.*) orelse return error.MissingDeltaScan;
         try std.testing.expectEqual(item.value_ptr.segment_index, control.segment_index);
+        try std.testing.expectEqualDeep(item.value_ptr.scan_bytes, control.scan_bytes);
         try std.testing.expectEqual(item.value_ptr.directory.encodedBytes().ptr, control.directory.encodedBytes().ptr);
         try std.testing.expectEqualSlices(usize, item.value_ptr.directory.projection_offsets, control.directory.projection_offsets);
     }
