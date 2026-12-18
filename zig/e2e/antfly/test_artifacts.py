@@ -27,8 +27,7 @@ from urllib.parse import quote
 
 import pytest
 import requests
-
-from helpers import assert_created_index, wait_until
+from helpers import assert_created_index, read_committed_document, wait_until
 
 DOCUMENT_UNITS_ARTIFACT = "document_units_v1"
 DEFAULT_FULL_TEXT_INDEX = "full_text_index_v0"
@@ -122,7 +121,7 @@ def _manifest_ready(api, table_name: str, doc_key: str) -> dict | None:
         manifest = api.get(
             f"{_document_artifact_path(table_name, doc_key, DOCUMENT_UNITS_ARTIFACT)}?detail=raw"
         )
-    except Exception:
+    except requests.RequestException:
         return None
     if manifest.get("artifact_name") != DOCUMENT_UNITS_ARTIFACT:
         return None
@@ -243,6 +242,21 @@ def _pdf_from_objects(objects):
 def test_malformed_pdf_reprocess_publishes_terminal_manifest(
     stateful_api, objects, error_code
 ):
+    _assert_terminal_pdf(stateful_api, objects, error_code)
+
+
+def _request_artifact_replay(api, path, cluster):
+    reply = api._request("POST", f"{path}/reprocess", {})
+    if not reply.ok:
+        logs = cluster.debug_logs() if cluster is not None else ""
+        pytest.fail(f"Replay admission failed {reply.status_code} {reply.text}\n{logs}")
+    response = reply.json()
+    assert response["reprocess"] == "triggered"
+    assert response["accepted_sequence"] > 0
+    return response
+
+
+def _assert_terminal_pdf(stateful_api, objects, error_code, cluster=None):
     table_name = f"malformed_pdf_{time.time_ns()}"
     stateful_api.post(
         f"/tables/{table_name}",
@@ -251,6 +265,10 @@ def test_malformed_pdf_reprocess_publishes_terminal_manifest(
             "indexes": {"document_units_graph": _document_units_index_config()},
         },
     )
+    if cluster is not None:
+        read_committed_document(
+            stateful_api, f"/tables/{table_name}/documents/doc", 404
+        )
     pdf = _pdf_from_objects(objects)
     stateful_api.batch_write(
         table_name,
@@ -266,18 +284,26 @@ def test_malformed_pdf_reprocess_publishes_terminal_manifest(
         sync_level="write",
     )
     path = _document_artifact_path(table_name, "doc", DOCUMENT_UNITS_ARTIFACT)
-    response = stateful_api.post(f"{path}/reprocess", {})
-    assert response["reprocess"] == "triggered"
+    response = _request_artifact_replay(stateful_api, path, cluster)
+    sequence = response["accepted_sequence"]
     # Reprocessing acknowledges durable submission. A fresh artifact can still
     # be absent while the worker publishes its terminal failure manifest.
     manifest = wait_until(
         lambda: stateful_api.get(f"{path}?detail=raw"),
         timeout_s=60,
         ready_when=lambda value: (
-            value is not None and value.get("merge_status") == "failed"
+            value is not None
+            and value.get("merge_status") == "failed"
+            and json.loads(value["manifest_json"]).get("reprocess_sequence") == sequence
         ),
         retry_not_found=True,
     )
+    if manifest is None:
+        detail = stateful_api._request("GET", f"{path}?detail=raw")
+        logs = cluster.debug_logs() if cluster is not None else ""
+        pytest.fail(
+            f"Replay {response} did not publish: {detail.status_code} {detail.text[:2000]}\n{logs}"
+        )
     assert manifest["merge_status"] == "failed"
     assert manifest["unit_count"] == 0
     failure = json.loads(manifest["manifest_json"])["last_error"]
@@ -307,6 +333,10 @@ def test_malformed_pdf_reprocess_publishes_terminal_manifest(
 
 
 def test_document_artifact_manifest_and_reprocess_job_e2e(stateful_api):
+    _assert_manifest_and_reprocess_job(stateful_api)
+
+
+def _assert_manifest_and_reprocess_job(stateful_api, cluster=None):
     table_name = f"document_artifacts_{time.time_ns()}"
     created = stateful_api.post(
         f"/tables/{table_name}",
@@ -319,6 +349,10 @@ def test_document_artifact_manifest_and_reprocess_job_e2e(stateful_api):
     )
     assert created.get("name") == table_name or created.get("table_name") == table_name
 
+    if cluster is not None:
+        read_committed_document(
+            stateful_api, f"/tables/{table_name}/documents/doc", 404
+        )
     first_doc = "doc:a/with/slash"
     second_doc = "doc:b"
     batch = stateful_api.batch_write(
@@ -346,6 +380,13 @@ def test_document_artifact_manifest_and_reprocess_job_e2e(stateful_api):
         timeout_s=60.0,
         interval_s=0.5,
     )
+    if first_manifest is None and cluster is not None:
+        path = _document_artifact_path(table_name, first_doc, DOCUMENT_UNITS_ARTIFACT)
+        detail = stateful_api._request("GET", f"{path}?detail=raw")
+        pytest.fail(
+            f"Initial manifest unavailable {detail.status_code} {detail.text[:2000]}\n"
+            f"{cluster.debug_logs()}"
+        )
     assert first_manifest is not None
     assert first_manifest["document_id"] == first_doc
     assert first_manifest["artifact_name"] == DOCUMENT_UNITS_ARTIFACT
@@ -372,11 +413,11 @@ def test_document_artifact_manifest_and_reprocess_job_e2e(stateful_api):
     assert lookup.get("filename") == "alpha.txt"
     assert lookup.get("version") == "1"
 
-    reprocess = stateful_api.post(
-        f"{_document_artifact_path(table_name, first_doc, DOCUMENT_UNITS_ARTIFACT)}/reprocess",
-        {},
+    reprocess = _request_artifact_replay(
+        stateful_api,
+        _document_artifact_path(table_name, first_doc, DOCUMENT_UNITS_ARTIFACT),
+        cluster,
     )
-    assert reprocess["reprocess"] == "triggered"
 
     reprocessed_manifest = wait_until(
         lambda: (
@@ -385,12 +426,21 @@ def test_document_artifact_manifest_and_reprocess_job_e2e(stateful_api):
                 (current := _manifest_ready(stateful_api, table_name, first_doc))
                 is not None
                 and current.get("generation", 0) > first_manifest["generation"]
+                and json.loads(current["manifest_json"]).get("reprocess_sequence")
+                == reprocess["accepted_sequence"]
             )
             else None
         ),
         timeout_s=60.0,
         interval_s=0.5,
     )
+    if reprocessed_manifest is None and cluster is not None:
+        path = _document_artifact_path(table_name, first_doc, DOCUMENT_UNITS_ARTIFACT)
+        detail = stateful_api._request("GET", f"{path}?detail=raw")
+        pytest.fail(
+            f"Replay {reprocess} unavailable {detail.status_code} {detail.text[:2000]}\n"
+            f"{cluster.debug_logs()}"
+        )
     assert reprocessed_manifest is not None
     assert reprocessed_manifest["generation"] > first_manifest["generation"]
 
