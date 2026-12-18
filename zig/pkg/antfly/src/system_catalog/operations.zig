@@ -1010,6 +1010,7 @@ test "store root enrollment activates the newest supported proof policy" {
         }
     };
     const versions = [_]u16{
+        protocol.native_reporter_pq_version,
         protocol.schema_validation_pq_version,
         protocol.logical_capture_pq_version,
         protocol.logical_collection_pq_version,
