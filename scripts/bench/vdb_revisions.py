@@ -35,7 +35,15 @@ from vdb_compare import (
     warm_samples,
     warm_passes,
 )
-from vdb_control import RECEIPTS, checked, key, load, prefix_metrics, seal
+from vdb_control import (
+    RECEIPTS,
+    checked,
+    key,
+    load,
+    matched_ingestion,
+    prefix_metrics,
+    seal,
+)
 from vdb_scale import arm_args
 from vdb_scale_inputs import digest
 
@@ -273,6 +281,10 @@ def compare(base_path, base_sha, pr_path, pr_sha):
             "candidate_drain_outcome": pr.get("drain_outcome"),
             **prefix_metrics(base_path, base, pr_path, pr, ("base", "pr")),
         }
+    if base.get("timed_write_intervals") and pr.get("timed_write_intervals"):
+        result["matched_ingestion"] = matched_ingestion(
+            base_path, base, pr_path, pr, ("base", "pr")
+        )
     device = key(base)["cap"]["device"]
     # A fully acknowledged run may never reach a searchable frontier.
     # Preserve the observed lower bound without admitting an incomplete

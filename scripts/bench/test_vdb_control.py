@@ -144,6 +144,33 @@ class ControlTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete read limit checks"):
             c.verify(self.root)
 
+    def test_matched_ingestion_includes_short_final_batch_and_excludes_drain(self):
+        a = dict(self.r, arrivals=5, skips=2)
+        b = dict(a, drain_outcome="deadline")
+        first = [[0, 0]] * 1952 + [[0, 0.5]]
+        writes = [0] * 1952 + [500]
+        reads = [{"i": i, "ms": 12} for i in range(3)] + [
+            {"i": 3, "skip": True},
+            {"i": 4, "skip": True},
+        ]
+        with patch.object(
+            c,
+            "_schedule",
+            side_effect=[
+                (reads, writes + [1000], {}, first + [[0.5, 1.5]]),
+                (reads, writes + [1500], {}, first + [[0.5, 2]]),
+            ],
+        ):
+            report = c.matched_ingestion("a", a, "b", b, ("base", "pr"))
+        self.assertEqual(report["common_seconds"], 1.5)
+        self.assertEqual(report["pr"]["writes_ms"]["max"], 1500)
+        self.assertEqual(report["pr"]["acknowledged_rows_s"], 125000)
+        self.assertEqual(report["pr"]["through_prefix"]["skips"], 1)
+        self.assertEqual(report["pr"]["common_schedule"]["skips"], 0)
+        self.assertEqual(report["pr"]["all_skips"], 2)
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            c.matched_ingestion("a", a, "b", dict(b, batch=256), ("base", "pr"))
+
     def test_prefix_truncates_batches_and_slots_independently(self):
         self.r.update(acknowledged=128, arrivals=5, skips=1, ordered_sha256="same")
         self.save()
