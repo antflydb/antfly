@@ -725,7 +725,7 @@ pub fn Group(comptime Peer: type) type {
                     if (!std.meta.eql(token, capture.donor.worker)) return error.RestoreStagingScopeChanged;
                     var job = (try self_group.store.loadRestoreStaging(capture.a, token.group, capture.input.plan_id)) orelse return error.RestoreStagingScopeChanged;
                     defer job.deinit();
-                    try capture.donor.requireJob(job.value, capture.input.plan_id);
+                    try capture.donor.requireJob(capture.a, job.value, capture.input.plan_id);
                     if (job.value.state == .importing) {
                         const key = try @import("../api/restore_jobs.zig").storageKeyAlloc(capture.a, (try capture.donor.fence()).transition_id);
                         defer capture.a.free(key);

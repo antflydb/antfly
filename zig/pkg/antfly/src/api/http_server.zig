@@ -24072,10 +24072,10 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn submitRewriteSource(self: *ApiHttpServer, table: []const u8, scope: RewriteScope, request: @import("antfly_local_sources").storage_db_types.BatchRequest, input_context: api_operation.RequestContext) !void {
-        return self.submitRestoreDonor(table, scope.fence, scope, request, input_context);
+        return self.submitRestoreDonor(table, scope.fence, scope, false, request, input_context);
     }
 
-    fn submitRestoreDonor(self: *ApiHttpServer, table: []const u8, fence: RestoreDonorFence, scope: ?RewriteScope, request: @import("antfly_local_sources").storage_db_types.BatchRequest, input_context: api_operation.RequestContext) !void {
+    fn submitRestoreDonor(self: *ApiHttpServer, table: []const u8, fence: RestoreDonorFence, scope: ?RewriteScope, generation: bool, request: @import("antfly_local_sources").storage_db_types.BatchRequest, input_context: api_operation.RequestContext) !void {
         const context = try input_context.platformDeadline();
         try context.ensureActive();
         if (try self.resolveRewriteShardWork(self.alloc, fence, context)) |route| {
@@ -24086,7 +24086,7 @@ pub const ApiHttpServer = struct {
             var client = try self.internalDataClient(self.alloc);
             return client.submitOnlineMergeWrite(route.uri, fence.owner_group_id, table, .{
                 .owner = route.work,
-                .rewrite = .{ .scope = scope, .replacement_fence = if (scope == null) fence else null, .worker = worker },
+                .rewrite = .{ .scope = scope, .replacement_fence = if (scope == null) fence else null, .generation = generation, .worker = worker },
                 .batch_json = body,
             }, context);
         }
@@ -24098,6 +24098,7 @@ pub const ApiHttpServer = struct {
         server: *ApiHttpServer,
         scope: ?RewriteScope,
         replacement_fence: ?RestoreDonorFence = null,
+        generation: bool = false,
         context: api_operation.RequestContext,
 
         fn source(self: *RewriteTopologyWrites) !table_writes.TableWriteSource {
@@ -24108,7 +24109,7 @@ pub const ApiHttpServer = struct {
         fn batch(ptr: *anyopaque, _: std.mem.Allocator, table: []const u8, req: @import("antfly_local_sources").storage_db_types.BatchRequest) !?void {
             const self: *RewriteTopologyWrites = @ptrCast(@alignCast(ptr));
             const fence = if (self.scope) |scope| scope.fence else self.replacement_fence.?;
-            try self.server.submitRestoreDonor(table, fence, self.scope, req, self.context);
+            try self.server.submitRestoreDonor(table, fence, self.scope, self.generation, req, self.context);
             return {};
         }
     };
@@ -24556,7 +24557,7 @@ pub const ApiHttpServer = struct {
                         zig017_return_error = zig017_err;
                         return zig017_err;
                     });
-                    var topology = RewriteTopologyWrites{ .server = self, .scope = selected.rewrite_source, .context = context };
+                    var topology = RewriteTopologyWrites{ .server = self, .scope = selected.rewrite_source, .replacement_fence = if (selected.rewrite_source == null) selected.fence else null, .generation = selected.rewrite_source == null, .context = context };
                     (waitForRestoreCutoverFence(self.alloc, self.table_reads orelse return zig017_failure: {
                         zig017_return_error = error.UnsupportedOperation;
                         break :zig017_failure error.UnsupportedOperation;
@@ -24635,9 +24636,10 @@ pub const ApiHttpServer = struct {
                             owner_cursor += 1;
                             continue;
                         }
-                        const writes = self.table_writes orelse return zig017_failure: {
-                            zig017_return_error = error.UnsupportedOperation;
-                            break :zig017_failure error.UnsupportedOperation;
+                        var topology = RewriteTopologyWrites{ .server = self, .scope = null, .replacement_fence = selected.fence, .generation = true, .context = context };
+                        const writes = topology.source() catch |err| {
+                            zig017_return_error = err;
+                            return err;
                         };
                         if (phase == .cutover) {
                             (requireGenerationHandoffReceiptAuthority(self.alloc, self.table_reads orelse return zig017_failure: {
@@ -24925,7 +24927,7 @@ pub const ApiHttpServer = struct {
                     }
                     var old_index = range_index - validation_owners.parents.items.len;
                     if (phase == .activating) old_index = std.math.maxInt(usize);
-                    const selected: ?struct { table: metadata_table_manager.TableRecord, range: metadata_table_manager.RangeRecord, fence: @import("antfly_local_sources").storage_db_relational_integrity_topology.Fence, rewrite_source: ?RewriteScope, replacement_fence: ?RestoreDonorFence, graph_scope: ?@import("antfly_local_sources").storage_db_graph_retirement_seal.Scope, handoff: ?stages.GenerationHandoffRange } = for (job.value.plan.targets) |target| {
+                    const selected: ?struct { table: metadata_table_manager.TableRecord, range: metadata_table_manager.RangeRecord, fence: @import("antfly_local_sources").storage_db_relational_integrity_topology.Fence, rewrite_source: ?RewriteScope, generation: bool, replacement_fence: ?RestoreDonorFence, graph_scope: ?@import("antfly_local_sources").storage_db_graph_retirement_seal.Scope, handoff: ?stages.GenerationHandoffRange } = for (job.value.plan.targets) |target| {
                         if (target.native_reset != null) continue;
                         if (target.replace) |old| {
                             if (old.fences.len != old.ranges.len) return zig017_failure: {
@@ -24943,7 +24945,7 @@ pub const ApiHttpServer = struct {
                                 const rewrite_source = for (target.rewrite_sources) |source_scope| {
                                     if (source_scope.fence.owner_group_id == range.group_id) break source_scope;
                                 } else null;
-                                break .{ .table = old.table, .range = range, .fence = fence, .rewrite_source = rewrite_source, .replacement_fence = if (target.materialized_view != null and target.materialized_view.?.refresh_identity != null) fence else null, .graph_scope = if (phase == .cutover) (restore_staging.graphSealScopeForOldRange(self.alloc, job.value.plan, job.value.plan_digest, target, range) catch |zig017_err| {
+                                break .{ .table = old.table, .range = range, .fence = fence, .rewrite_source = rewrite_source, .generation = target.empty_generation, .replacement_fence = if (target.empty_generation or (target.materialized_view != null and target.materialized_view.?.refresh_identity != null)) fence else null, .graph_scope = if (phase == .cutover) (restore_staging.graphSealScopeForOldRange(self.alloc, job.value.plan, job.value.plan_digest, target, range) catch |zig017_err| {
                                     zig017_return_error = zig017_err;
                                     return zig017_err;
                                 }) else null, .handoff = (stages.generationHandoffForOldRange(target, range) catch |zig017_err| {
@@ -24963,7 +24965,7 @@ pub const ApiHttpServer = struct {
                             owner_cursor += 1;
                             continue;
                         }
-                        var topology = RewriteTopologyWrites{ .server = self, .scope = old.rewrite_source, .replacement_fence = old.replacement_fence, .context = context };
+                        var topology = RewriteTopologyWrites{ .server = self, .scope = old.rewrite_source, .replacement_fence = old.replacement_fence, .generation = old.generation, .context = context };
                         const topology_writes = topology.source() catch |err| {
                             zig017_return_error = err;
                             return err;
@@ -25561,6 +25563,13 @@ pub const ApiHttpServer = struct {
         // native receipt authority in the configured receiver. They have no
         // replicated placement router to resolve before that validation.
         if (self.cfg.deployment_mode == .standalone) return (self.cfg.restore_parent_activation orelse return error.RestoreValidationPending).execute(alloc, table_name, group_id, request, context);
+        if (try self.resolveRewriteShardWork(alloc, request.fence, context)) |route| {
+            defer alloc.free(route.uri);
+            var client = try self.internalDataClient(alloc);
+            var routed = request;
+            routed.owner = route.work;
+            return client.fetchRestoreParentActivation(route.uri, group_id, table_name, routed, context);
+        }
         var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
         const router = self.cfg.session_router orelse fallback.router();
         var route = (try table_router.resolveGroupRoute(alloc, self.catalogSource(), router, group_id, .prefer_leader)) orelse return error.RestoreValidationPending;

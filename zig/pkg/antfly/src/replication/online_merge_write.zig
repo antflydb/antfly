@@ -46,9 +46,10 @@ const topology = local.storage_db_relational_integrity_topology_contract;
 pub const Rewrite = struct {
     scope: ?local.storage_db_online_source_contract.Scope = null,
     replacement_fence: ?topology.Fence = null,
+    generation: bool = false,
     worker: local.api_operation.GroupWorkToken,
 
-    pub fn authority(self: Rewrite, req: types.BatchRequest, placement: routing.Request, group: u64) !staging.AuthorityRequest {
+    pub fn authority(self: Rewrite, a: std.mem.Allocator, req: types.BatchRequest, placement: routing.Request, group: u64) !staging.AuthorityRequest {
         var donor: staging.RewriteDonorAuthority = .{
             .scope = self.scope,
             .replacement_fence = self.replacement_fence,
@@ -61,7 +62,21 @@ pub const Rewrite = struct {
             placement.retained_merge != null or self.worker.group != placement.metadata_group or
             !std.mem.eql(u8, &self.worker.incarnation, &placement.metadata_incarnation)) return error.InvalidOnlineMergeCommand;
         const plan_id = try staging.idForAttempt(fence.transition_id, fence.attempt);
-        if (req.online_source) |command| {
+        if (self.generation) {
+            if (self.scope != null) return error.InvalidOnlineMergeCommand;
+            try validateFields(req, &.{"relational_topology"});
+            const command = req.relational_topology orelse return error.InvalidOnlineMergeCommand;
+            if (!command.fence.eql(fence)) return error.InvalidOnlineMergeCommand;
+            donor.action = switch (command.action) {
+                .begin => if (fence.role == .truncate_parent) .begin_fence else .begin_generation,
+                .cancel => .cancel_fence,
+                .seal_generation_handoff => .seal_handoff,
+                .seal_graph_retirement => .seal_graph,
+                .stage_parent_retirement => .stage_parent,
+                else => return error.InvalidOnlineMergeCommand,
+            };
+            donor.replacement_command = try staging.RewriteDonorAuthority.controlDigest(a, command);
+        } else if (req.online_source) |command| {
             const scope = self.scope orelse return error.InvalidOnlineMergeCommand;
             try validateFields(req, &.{"online_source"});
             try local.storage_db_online_source_contract.validateRequest(req);

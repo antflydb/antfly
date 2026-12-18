@@ -10811,7 +10811,7 @@ pub const DataServer = struct {
         const control: wire.OrderedAdmission = if (request.rewrite) |rewrite| blk: {
             if (request.expected != null or request.cancel) return error.InvalidOnlineMergeCommand;
             break :blk .{ .rewrite = .{
-                .input = try rewrite.authority(parsed.req, request.owner.placement, group),
+                .input = try rewrite.authority(alloc, parsed.req, request.owner.placement, group),
                 .source = self.status_source,
             } };
         } else blk: {
@@ -16451,20 +16451,29 @@ pub const DataServer = struct {
         const retirement = @import("antfly_local_sources").storage_db_relational_integrity_generation_retirement;
         try context.ensureActive();
         try input.validate(group_id);
-        const raft_leader = blk: {
+        const table_host = @import("quepaxa_table.zig");
+        const hosted: ?struct { mount: *table_host.TableHost, token: table_host.WorkToken } = if (input.owner) |owner| blk: {
+            const shards = self.quepaxa_shards orelse return error.RestoreValidationPending;
+            const token = table_host.WorkToken.decode(owner.token);
+            if (owner.placement.retained_merge != null or owner.placement.table_id != input.fence.namespace.table_id) return error.RestoreStagingScopeChanged;
+            const mount = shards.workRoutingMount(group_id, owner.placement, token) orelse return error.RestoreValidationPending;
+            try mount.readSafetyBarrier().waitReadSafeControlled(group_id, "restore-parent-activation", .{ .timeout_ms = 5000, .cancellation = context.cancellation });
+            break :blk .{ .mount = mount, .token = token };
+        } else null;
+        const raft_leader: ?struct { node_id: u64, work: RaftLocalWork } = if (hosted != null) null else blk: {
+            if (self.quepaxa_shards) |shards| if (shards.route(group_id) != .raft) return error.RestoreValidationPending;
             lockAtomic(&self.data_raft_mutex);
             defer self.data_raft_mutex.unlock();
             const raft = self.data_raft orelse break :blk null;
-            if (!raft.host.http_host.host.isLocalLeader(group_id)) return error.GroupLeaderUnavailable;
-            const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
-            break :blk @as(?struct { node_id: u64, term: u64 }, .{ .node_id = raft.host.http_host.host.cfg.local_node_id, .term = status.hard.current_term });
+            const work = self.localRaftWorkLocked(group_id) orelse return error.GroupLeaderUnavailable;
+            break :blk .{ .node_id = raft.host.http_host.host.cfg.local_node_id, .work = work };
         };
         if (raft_leader != null) try self.waitDataReadSafeWithCancellation(group_id, "restore-parent-activation", 30_000, context.cancellation);
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const scratch = arena.allocator();
         const read_source = self.read_source.source();
-        const owner_node = if (raft_leader) |leader| leader.node_id else blk: {
+        const owner_node = if (hosted) |owner| owner.token.node else if (raft_leader) |leader| leader.node_id else blk: {
             _ = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
             var identity_response = (try read_source.lookupGroupLocal(scratch, group_id, table_name, "", .{ .relational_topology_json = "{\"mode\":\"identity\"}" }, .read_index)) orelse return error.GenerationRetirementPending;
             defer identity_response.deinit(scratch);
@@ -16503,8 +16512,18 @@ pub const DataServer = struct {
         // it atomically releases the fence and records an idempotent receipt.
         if (!activation.already_completed or input.acknowledge) {
             const batch: antfly.db.types.BatchRequest = .{ .relational_topology = .{ .action = if (input.acknowledge) .acknowledge_parent_retirement else .activate_parent_retirement, .fence = input.fence, .parent_activation = .{ .plan_id = input.plan_id, .plan_digest = activation.plan_digest, .publication_digest = publication_digest } } };
-            if (raft_leader) |leader| {
-                try self.proposeRaftBatchGroup(alloc, group_id, table_name, batch, .{ .discovery = .cached, .required_local_term = leader.term });
+            if (hosted) |owner| {
+                const catalog = self.write_source.catalog;
+                var budget = catalog.budget(null);
+                budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
+                budget.cancellation = context.cancellation;
+                var fence = try captureShardWriteFence(alloc, catalog, group_id, table_name, budget);
+                fence.admission_deadline_ns = budget.deadline_ns;
+                fence.admission_deadline_io = budget.io;
+                fence.admission_cancellation = context.cancellation;
+                try owner.mount.batchOwned(alloc, fence, table_name, batch, context.cancellation, owner.token);
+            } else if (raft_leader) |leader| {
+                try self.proposeRaftBatchGroup(alloc, group_id, table_name, batch, try self.raftMaintenanceRoute(leader.work, context));
             } else {
                 _ = (try self.kernel_owner_source.?.writeSource().batchGroupLocal(alloc, group_id, table_name, batch)) orelse return error.GenerationRetirementPending;
             }

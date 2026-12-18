@@ -912,6 +912,17 @@ The hosted catalog also supplies the existing table create and drop HTTP handler
 
 The hosted catalog serves the shared table-retirement workflow for manifest preparation, reservation, work discovery, and exact outcome lookup. Submissions use the existing binary route and administrative grant, with admission fenced by the QuePaxa catalog prefix. The metadata HTTP suite reserves and cancels a retirement on a surviving quorum. A repeated cancellation returns its original receipt. The data worker acquires ordered shard authority before committing a source fence. The catalog publishes the removal after validating the owner receipt against the reserved plan.
 
+SQL `TRUNCATE` uses the restore job's durable plan to replace the selected
+table generation. On QuePaxa, metadata reconstructs the expected source
+fence, handoff seal or external parent command from the admitted plan. It
+checks the command digest, phase, placement and current job worker. The data
+voter checks the shard assignment at ordered publication. An external parent
+keeps its fence until the owner verifies the activation decision and then
+the published receipt. The
+[distributed scenario](../../e2e/antfly/test_relational_integrity_recovery.py)
+truncates a referencing child, reuses the parent key and checks the new
+reference after a cold restart of both voter groups.
+
 The QuePaxa metadata process runs the same database and schema retirement
 coordinator as the Raft-backed API. Each background catalog transition uses
 the committed worker assignment, durable scope identity, and expected

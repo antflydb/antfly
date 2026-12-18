@@ -29,7 +29,12 @@ import requests
 import test_backup_restore as backups
 import test_online_merge_recovery as merge_faults
 from conftest import internal_service_headers, setting_authority_header
-from helpers import PhaseTimings, execute_distributed_sql, wait_until
+from helpers import (
+    PhaseTimings,
+    execute_distributed_sql,
+    wait_for_ddl_restore,
+    wait_until,
+)
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 owner_link_fault = merge_faults.owner_link_fault
@@ -2388,3 +2393,54 @@ def test_schema_rewrite_recovers_dependency_cohort(
 
         assert wait_until(cascade_visible, timeout_s=60), cluster.debug_logs()
         timings.mark("verify.cascade_all_frontends")
+
+
+@backups._replication_backends(auth_enabled=True, enroll_store_roots=True)
+@pytest.mark.usefixtures("policy_credentials")
+def test_truncate_child_retires_external_parent_references(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    base = cluster.data_api_urls[0]
+    parent, child = "truncate_parent", "truncate_child"
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+
+        def sql(statement, *, allowed=None):
+            return execute_distributed_sql(
+                cluster,
+                session,
+                base,
+                statement,
+                restart_read_snapshot=statement.startswith("SELECT "),
+                allowed_error_code=allowed,
+                timeout_s=60,
+            )
+
+        sql(f"CREATE TABLE {parent} (id bigint PRIMARY KEY)")
+        assert backups._wait_for_constraints_enforced(session, base, parent), (
+            cluster.debug_logs()
+        )
+        sql(
+            f"CREATE TABLE {child} (id bigint PRIMARY KEY, "
+            f"parent_id bigint REFERENCES {parent} (id))"
+        )
+        assert backups._wait_for_constraints_enforced(session, base, child), (
+            cluster.debug_logs()
+        )
+        sql(f"INSERT INTO {parent} VALUES (7)")
+        sql(f"INSERT INTO {child} VALUES (1, 7)")
+        delete = f"DELETE FROM {parent} WHERE id = 7"
+        assert sql(delete, allowed="23503")["code"] == "23503"
+        statement = f"TRUNCATE TABLE {child}"
+        wait_for_ddl_restore(cluster, session, statement, sql(statement)["ddl_receipt"])
+        assert sql(f"SELECT id FROM {child}")["rows"] == []
+        assert sql(f"SELECT id FROM {parent}")["rows"] == [["7"]]
+        sql(delete)
+        sql(f"INSERT INTO {parent} VALUES (7)")
+        sql(f"INSERT INTO {child} VALUES (2, 7)")
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        base = cluster.data_api_urls[1]
+        assert sql(f"SELECT id FROM {child}")["rows"] == [["2"]]
+        assert sql(delete, allowed="23503")["code"] == "23503"

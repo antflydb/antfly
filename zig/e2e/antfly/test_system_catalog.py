@@ -38,7 +38,7 @@ from conftest import (
     setting_authority_header,
 )
 from helpers import execute_distributed_sql as _execute_distributed_sql
-from helpers import read_committed_document, wait_until
+from helpers import read_committed_document, wait_for_ddl_restore, wait_until
 from test_backup_restore import (
     _create_cluster_table_when_admitted,
     _is_metadata_not_leader_response,
@@ -1534,37 +1534,7 @@ def test_distributed_materialized_view_lifecycle(three_by_three_backup_cluster):
             result = wait_until(submit, timeout_s=15)
             assert result, cluster.debug_logs()
             receipt = result["ddl_receipt"]
-            job_id = receipt["restore_job_id"]
-
-            last_job = None
-
-            def published():
-                nonlocal last_job
-                for origin in cluster.metadata_public_urls:
-                    try:
-                        response = session.get(
-                            f"{origin}/restore/jobs/{job_id}", timeout=5
-                        )
-                    except (requests.ConnectionError, requests.Timeout):
-                        continue
-                    if response.status_code in (404, 503, 504):
-                        continue
-                    response.raise_for_status()
-                    job = response.json()
-                    last_job = job
-                    assert job["idempotency_key"] == receipt["idempotency_key"], job
-                    assert job["phase"] not in ("failed", "cancelled"), (
-                        f"{json.dumps({'receipt': receipt, 'job': job})}\n"
-                        f"{cluster.debug_logs()}"
-                    )
-                    if job["phase"] == "succeeded":
-                        return job
-                return None
-
-            assert wait_until(published, timeout_s=45), (
-                f"{statement}: {json.dumps({'receipt': receipt, 'job': last_job})}\n"
-                f"{cluster.debug_logs()}"
-            )
+            wait_for_ddl_restore(cluster, session, statement, receipt)
             return receipt
 
         created = sql(

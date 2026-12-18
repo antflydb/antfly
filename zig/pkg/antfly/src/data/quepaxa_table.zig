@@ -2434,6 +2434,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     if (req.sync_level != .write or work_token != null or identity != null)
                         return error.UnsupportedTableCommand;
                     try local.storage_db_relational_integrity_topology_contract.validateBackupControlBatch(req);
+                } else if (control.fence.role == .truncate_parent) {
+                    // The private activation handler has independently checked
+                    // the recorded parent decision. Never accept a general
+                    // topology batch or let a stale assignment publish it.
+                    if (work_token == null or identity != null) return error.ShardWorkChanged;
+                    try validateParentActivation(req, control);
                 } else if (control.fence.role == .split_source) {
                     if (work_token == null or identity != null or fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.ShardWorkChanged;
                     if (!std.meta.eql(req, types.BatchRequest{ .sync_level = .write, .relational_topology = control }) or
@@ -4111,6 +4117,17 @@ fn validateOwnedControl(a: std.mem.Allocator, req: types.BatchRequest) !void {
     }
     if (req.artifact_publication != null) return local.storage_db_artifact_publication.validateRequest(a, req);
     return local.storage_db_artifact_publication_transport.validateBatchRequest(req);
+}
+
+fn validateParentActivation(req: types.BatchRequest, control: TopologyCommand) !void {
+    if (control.action != .activate_parent_retirement and control.action != .acknowledge_parent_retirement)
+        return error.UnsupportedTableCommand;
+    const activation = control.parent_activation orelse return error.InvalidBatchRequest;
+    const plan = try @import("../metadata/restore_staging.zig").idForAttempt(control.fence.transition_id, control.fence.attempt);
+    const expected = local.storage_db_relational_integrity_generation_retirement.publicationDigest(plan, activation.plan_digest);
+    if (!std.mem.eql(u8, &activation.plan_id, &plan) or !std.mem.eql(u8, &expected, &activation.publication_digest) or
+        !std.meta.eql(req, types.BatchRequest{ .sync_level = .write, .relational_topology = .{ .fence = control.fence, .action = control.action, .parent_activation = activation } }))
+        return error.InvalidBatchRequest;
 }
 
 fn validateGenerationControl(command: TopologyCommand) !void {

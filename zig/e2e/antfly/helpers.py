@@ -241,6 +241,39 @@ def run_readonly_psql_with_retry(command, *, input, timeout=45, **kwargs):
         delay = min(delay * 2, 0.5)
 
 
+def wait_for_ddl_restore(cluster, session, statement, receipt):
+    """Wait on the accepted job identity without resubmitting the statement."""
+    job_id = receipt["restore_job_id"]
+
+    last_job = None
+
+    def published():
+        nonlocal last_job
+        for origin in cluster.metadata_public_urls:
+            try:
+                response = session.get(f"{origin}/restore/jobs/{job_id}", timeout=5)
+            except (requests.ConnectionError, requests.Timeout):
+                continue
+            if response.status_code in (404, 503, 504):
+                continue
+            response.raise_for_status()
+            job = response.json()
+            last_job = job
+            assert job["idempotency_key"] == receipt["idempotency_key"], job
+            assert job["phase"] not in ("failed", "cancelled"), (
+                f"{json.dumps({'receipt': receipt, 'job': job})}\n"
+                f"{cluster.debug_logs()}"
+            )
+            if job["phase"] == "succeeded":
+                return job
+        return None
+
+    assert wait_until(published, timeout_s=45), (
+        f"{statement}: {json.dumps({'receipt': receipt, 'job': last_job})}\n"
+        f"{cluster.debug_logs()}"
+    )
+
+
 def execute_distributed_sql(
     cluster,
     session,
