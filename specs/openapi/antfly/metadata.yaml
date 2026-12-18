@@ -4654,6 +4654,7 @@ components:
         exact_key:
           type: string
           minLength: 1
+          x-go-type-skip-optional-pointer: false
           description: Restrict this pass to one nonempty source key. Cannot be combined with range bounds or shard cursors. A missing key scans zero rows.
         from_key:
           type: string
