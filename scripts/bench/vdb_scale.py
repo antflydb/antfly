@@ -844,6 +844,9 @@ POLICY_FLAGS = {
     "group_delta_reads": ("PATCH_WINDOW", "DELTA_PATCH_READS", "GROUP_DELTA_READS"),
     "node_budget": ("NODE_PATCH_BUDGET",),
     "checkpoint_plan": ("CHECKPOINT_PAGE_PLAN",),
+    "flatten_nodes": ("FLATTEN_NODES",),
+    "flatten_defer": ("DEFER_CHECKPOINT_PATCHES",),
+    "flatten_scans": ("DEFER_CHECKPOINT_PATCHES", "FLATTEN_SCAN_PLAN"),
     "planned_reserved": (
         "CHECKPOINT_PAGE_PLAN",
         "DELTA_SCAN_EDGES",

@@ -924,6 +924,9 @@ def checkpoint_work(path):
             "replay_install",
         ),
         "published": (
+            "node_reuse_hits",
+            "node_reuse_peak_bytes",
+            "deferred_patches",
             "bytes",
             "patches",
             "patched_value_bytes",
@@ -941,6 +944,8 @@ def checkpoint_work(path):
             "compact_hint_bytes",
             "directory_hint_bytes",
             "direct_node_bytes",
+            "scan_plan_calls",
+            "scan_plan_bytes",
             "page_plan_calls",
             "page_plan_bytes",
             "directory_plan_calls",
@@ -1120,6 +1125,22 @@ def checkpoint_work(path):
                     counts["invalid_delta_prime"] = (
                         counts.get("invalid_delta_prime", 0) + 1
                     )
+            if name == "published" and (
+                "scan_plan_calls" in fields or "scan_plan_bytes" in fields
+            ):
+                calls = fields.get("scan_plan_calls", "")
+                size = fields.get("scan_plan_bytes", "")
+                patches = fields.get("deferred_patches", "")
+                if not (
+                    fields.get("kind") == "full"
+                    and patches.isdecimal()
+                    and int(patches) > 0
+                    and calls.isdecimal()
+                    and size.isdecimal()
+                    and 0 < int(calls) * 8192 <= int(size) <= int(calls) * 1024**2
+                    and int(size) % 4096 == 0
+                ):
+                    counts["invalid_scan_plan"] = counts.get("invalid_scan_plan", 0) + 1
             if name == "published" and (
                 "page_plan_calls" in fields or "page_plan_bytes" in fields
             ):
@@ -2732,6 +2753,7 @@ def grouped_reads(work):
 
 
 POLICY_PARENT = {
+    "flatten_scans": "flatten_defer",
     "broad_flatten": "broad",
     "broad_directory": "broad_flatten",
     "broad_refill": "broad_directory",
@@ -3702,6 +3724,87 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         break
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
                     report["review"].append("missing_ordered_comparison")
+            elif arm in ("flatten_nodes", "flatten_defer", "flatten_scans"):
+                work = counters.get("work", {})
+                prefix = "published.full."
+                hits = work.get(prefix + "node_reuse_hits", {}).get("total", 0)
+                peak = work.get(prefix + "node_reuse_peak_bytes", {}).get("max", 0)
+                deferred = work.get(prefix + "deferred_patches", {}).get("total", 0)
+                plans = work.get(prefix + "scan_plan_calls", {}).get("total", 0)
+                triggered = hits if arm == "flatten_nodes" else deferred
+                if counters.get("events", {}).get("invalid_scan_plan"):
+                    report["review"].append("invalid_scan_plan")
+                if arm == "flatten_scans":
+                    triggered = deferred and plans
+                    if parent is None:
+                        report["review"].append("missing_defer_control")
+                    else:
+                        previous, metrics = receipts[parent]
+                        prior = metrics.get("checkpoint_work", {})
+                        published = prior.get("work", {})
+                        if (
+                            not published.get(prefix + "deferred_patches", {}).get(
+                                "total"
+                            )
+                            or any(
+                                published.get(prefix + key, {}).get("total")
+                                for key in (
+                                    "scan_plan_calls",
+                                    "node_reuse_hits",
+                                    "node_reuse_peak_bytes",
+                                )
+                            )
+                            or prior.get("events", {}).get("invalid_scan_plan")
+                        ):
+                            report["review"].append("invalid_defer_control")
+                        if "_ranking_proof" not in previous:
+                            report["review"].append("missing_ordered_comparison")
+                        elif previous["_ranking_proof"] != r.get("_ranking_proof"):
+                            report["review"].append("replacement_order_vs_defer")
+                        for field in (
+                            "guest_reads_per_row",
+                            "reads_per_row_through_validation",
+                        ):
+                            if not 0 < m.get(field, 0) < metrics.get(field, 0):
+                                report["review"].append("no_parent_saving_" + field)
+                if hits and not 0 < peak <= 32 * 1024**2:
+                    report["review"].append("invalid_node_reuse_budget")
+                if (
+                    deferred
+                    and arm == "flatten_nodes"
+                    or (hits or peak)
+                    and arm != "flatten_nodes"
+                    or plans
+                    and arm != "flatten_scans"
+                ):
+                    report["review"].append("mixed_flatten_policy")
+                reference = control.get("checkpoint_work", {}).get("work", {})
+                if not reference.get(prefix + "bytes", {}).get("total"):
+                    report["review"].append("missing_full_rewrite_control")
+                if any(
+                    reference.get(prefix + key, {}).get("total", 0)
+                    for key in (
+                        "node_reuse_hits",
+                        "node_reuse_peak_bytes",
+                        "scan_plan_calls",
+                        "deferred_patches",
+                    )
+                ):
+                    report["review"].append("contaminated_flatten_control")
+                if (
+                    control.get("checkpoint_work", {})
+                    .get("events", {})
+                    .get("invalid_scan_plan")
+                ):
+                    report["review"].append("invalid_scan_plan_control")
+                if "_ranking_proof" not in base or "_ranking_proof" not in r:
+                    report["review"].append("missing_ordered_comparison")
+                for field in (
+                    "guest_reads_per_row",
+                    "reads_per_row_through_validation",
+                ):
+                    if not 0 < m.get(field, 0) < control.get(field, 0):
+                        report["review"].append("no_saving_" + field)
             elif arm == "replay_handoff":
                 # Count only published builds. The completion worker can
                 # legitimately win installation after replay prepared the tail.

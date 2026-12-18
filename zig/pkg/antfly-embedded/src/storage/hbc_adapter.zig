@@ -6661,11 +6661,82 @@ const PostingPagePlan = struct {
     }
 };
 
+// During a full rewrite the same immutable base patch chain is decoded for
+// topology, centroids and scan membership. Borrow the topology result across
+// those passes. In this worker-private map a deferred key always starts with
+// a null placeholder. Only this owner can replace it with an owned buffer.
+// No new allocation, serving-cache entry or generation lease is required.
+const FlattenNodes = struct {
+    latest: *ExperimentalPostingLatestValues,
+    patches: *const ExperimentalPostingDeferredPatches,
+    manager: ?*resource_manager_mod.ResourceManager = null,
+    limit: usize = 0,
+    retained: usize = 0,
+    peak: usize = 0,
+    hits: usize = 0,
+
+    // Called only between nodes, after any borrowed view has expired.
+    fn checkPressure(self: *@This(), alloc: Allocator) void {
+        if (self.limit == 0 and self.retained == 0) return;
+        const rm = self.manager orelse return;
+        if (rm.admissionDecision(.lsm_compaction_work, 8 * 1024 * 1024).pressure != .normal) {
+            self.limit = 0;
+            self.release(alloc);
+        }
+    }
+
+    fn capture(self: *@This(), id: u64, value: *ExperimentalPostingResolvedValue) void {
+        const bytes = value.owned orelse return;
+        if (bytes.len == 0 or bytes.len > self.limit -| self.retained) return;
+        const key = experimentalPostingValueKey(id, .base);
+        if (!self.patches.contains(key)) return;
+        const slot = self.latest.getPtr(key) orelse return;
+        if (slot.* != null) return;
+        slot.* = bytes;
+        value.owned = null;
+        self.retained += bytes.len;
+        self.peak = self.retained;
+    }
+
+    fn resolve(self: *@This(), alloc: Allocator, root: *ExperimentalPostingReadState, id: u64, final: bool) !?ExperimentalPostingResolvedValue {
+        const key = experimentalPostingValueKey(id, .base);
+        if (self.retained != 0 and self.patches.contains(key)) {
+            const slot = self.latest.getPtr(key).?;
+            if (slot.*) |bytes| {
+                self.hits += 1;
+                if (!final) return .{ .bytes = bytes };
+                slot.* = null;
+                self.retained -= bytes.len;
+                return .{ .bytes = bytes, .owned = @constCast(bytes) };
+            }
+        }
+        return experimentalPostingStreamingCheckpointValue(alloc, self.latest, self.patches, root, id, .base);
+    }
+
+    // Also handles cancellation, errors and the root skipped by the scan.
+    fn release(self: *@This(), alloc: Allocator) void {
+        if (self.retained == 0) return;
+        var keys = self.patches.keyIterator();
+        while (keys.next()) |key| {
+            if ((experimentalPostingValueKeyKind(key.*) catch unreachable) != .base) continue;
+            const slot = self.latest.getPtr(key.*).?;
+            const bytes = slot.* orelse continue;
+            self.retained -= bytes.len;
+            slot.* = null;
+            alloc.free(bytes);
+            if (self.retained == 0) break;
+        }
+        std.debug.assert(self.retained == 0);
+    }
+};
+
 // Full rewrites visit node IDs in order. The streaming overlay already
 // contains every delta key, including tombstones. Walk base extents only
 // for unshadowed records and follow the chain only for outstanding patches.
 // Advice never supplies data to the writer or substitutes for verification.
 const FlattenPagePlan = struct {
+    // Non-null selects the scan pass. The root has no scan entry.
+    scan_root: ?u64 = null,
     plan: PostingPagePlan,
     through: u64 = 0,
     calls: usize = 0,
@@ -6680,6 +6751,15 @@ const FlattenPagePlan = struct {
             if (scan.pacing) |worker| if (worker.stopping(scan.manager)) break;
             if (root.patch_cache_manager) |manager| if (manager.storage_io.readPressure()) break;
             self.through = id;
+            if (self.scan_root) |root_id| {
+                // Only deferred logical values need the immutable chain.
+                // Full replacements and tombstones shadow all older codes.
+                if (id == root_id or !patches.contains(experimentalPostingValueKey(id, .quantized_checkpoint))) continue;
+                const node = experimentalPostingValueKey(id, .base);
+                if (!patches.contains(node) and latest.contains(node) and latest.get(node).? == null) continue;
+                try self.plan.dependency(root, id, .quantized_checkpoint);
+                continue;
+            }
             const key = experimentalPostingValueKey(id, .base);
             if (patches.contains(key)) {
                 try self.plan.dependency(root, id, .base);
@@ -7096,6 +7176,11 @@ const CheckpointPatchStats = struct {
     delta_prime_calls: usize = 0,
     delta_prime_bytes: usize = 0,
     delta_group_calls: usize = 0,
+    scan_plan_calls: usize = 0,
+    scan_plan_bytes: usize = 0,
+    node_reuse_hits: usize = 0,
+    node_reuse_peak_bytes: usize = 0,
+    deferred_patches: usize = 0,
     page_plan_calls: usize = 0,
     page_plan_bytes: usize = 0,
     directory_plan_calls: usize = 0,
@@ -7127,6 +7212,10 @@ const CheckpointPatchStats = struct {
         try w.print("page_plan_calls={} page_plan_bytes={} directory_plan_calls={} directory_plan_bytes={}", .{
             self.page_plan_calls, self.page_plan_bytes, self.directory_plan_calls, self.directory_plan_bytes,
         });
+        if (self.scan_plan_calls != 0) try w.print(" scan_plan_calls={} scan_plan_bytes={}", .{ self.scan_plan_calls, self.scan_plan_bytes });
+        if (self.node_reuse_peak_bytes != 0 or self.deferred_patches != 0) {
+            try w.print(" node_reuse_hits={} node_reuse_peak_bytes={} deferred_patches={}", .{ self.node_reuse_hits, self.node_reuse_peak_bytes, self.deferred_patches });
+        }
     }
 };
 
@@ -14919,6 +15008,14 @@ pub const HBCIndex = struct {
             @backingInt(vec.DistanceMetric.cosine) => .cosine,
             else => return error.DistanceMetricMismatch,
         };
+        var nodes = FlattenNodes{
+            .latest = &latest,
+            .patches = &deferred_patches,
+            .manager = foreground_manager,
+            .limit = if (pacing != null and (foreground_manager != null or builtin.is_test) and
+                @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_NODES")) 32 * 1024 * 1024 else 0,
+        };
+        defer nodes.release(alloc);
         var pages: FlattenPagePlan = .{ .plan = .{ .worker_alloc = alloc } };
         defer pages.plan.ranges.deinit(alloc);
         const plan_topology = builtin.os.tag == .linux and root.retained_segments.len == root.segments.len and
@@ -14927,6 +15024,7 @@ pub const HBCIndex = struct {
         var node_id: u64 = 1;
         while (node_id <= metadata.node_count) : (node_id = std.math.add(u64, node_id, 1) catch break) {
             if (plan_topology) pages.prime(root, &latest, &deferred_patches, node_id, metadata.node_count, &scan);
+            if (node_id % 64 == 1) nodes.checkPressure(alloc);
             if (node_id % 256 == 0) {
                 base_reclaimer.reclaimObserved();
                 if (check) |active| try active(context.?);
@@ -14943,6 +15041,7 @@ pub const HBCIndex = struct {
             defer packed_node_value.deinit(alloc);
             const packed_node = packed_node_value.bytes;
             try output.appendValueAt(node_id, .base, covered_source_sequence, packed_node);
+            nodes.capture(node_id, &packed_node_value);
             base_reclaimer.observe(packed_node);
             posting_count += 1;
             if (try experimentalPostingStreamingCheckpointValue(
@@ -15011,12 +15110,13 @@ pub const HBCIndex = struct {
             defer alloc.free(centroid);
             node_id = 1;
             while (node_id <= metadata.node_count) : (node_id += 1) {
+                if (node_id % 64 == 1) nodes.checkPressure(alloc);
                 if (node_id % 256 == 0) {
                     base_reclaimer.reclaimObserved();
                     if (check) |active| try active(context.?);
                 }
                 if (pacing != null or node_id % 256 == 0) try yieldExperimentalCheckpointForForeground(foreground_manager, pacing);
-                var resolved = (try experimentalPostingStreamingCheckpointValue(alloc, &latest, &deferred_patches, root, node_id, .base)) orelse continue;
+                var resolved = (try nodes.resolve(alloc, root, node_id, false)) orelse continue;
                 defer resolved.deinit(alloc);
                 const node = try vectorindex_hbc.decodePackedNodeValue(resolved.bytes);
                 if (!node.header.is_leaf or node.ids_bytes.len == 0) continue;
@@ -15077,22 +15177,22 @@ pub const HBCIndex = struct {
             if (source.end) |end| end(source.ctx);
         };
 
+        var scan_pages = FlattenPagePlan{ .plan = .{ .worker_alloc = alloc }, .scan_root = metadata.root_node };
+        defer scan_pages.plan.ranges.deinit(alloc);
+        const plan_scans = builtin.os.tag == .linux and pacing != null and deferred_count != 0 and
+            root.retained_segments.len == root.segments.len and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_SCAN_PLAN");
         node_id = 1;
         while (node_id <= metadata.node_count) : (node_id = std.math.add(u64, node_id, 1) catch break) {
+            if (node_id % 64 == 1) nodes.checkPressure(alloc);
             if (node_id % 256 == 0) {
                 base_reclaimer.reclaimObserved();
                 if (check) |active| try active(context.?);
             }
             if (pacing != null or node_id % 256 == 0) try yieldExperimentalCheckpointForForeground(foreground_manager, pacing);
             if (node_id == metadata.root_node) continue;
-            var packed_node_value = (try experimentalPostingStreamingCheckpointValue(
-                alloc,
-                &latest,
-                &deferred_patches,
-                root,
-                node_id,
-                .base,
-            )) orelse continue;
+            if (plan_scans) scan_pages.prime(root, &latest, &deferred_patches, node_id, metadata.node_count, &scan);
+            var packed_node_value = (try nodes.resolve(alloc, root, node_id, true)) orelse continue;
             defer packed_node_value.deinit(alloc);
             const packed_node = packed_node_value.bytes;
             const decoded_node = try vectorindex_hbc.decodePackedNodeValue(packed_node);
@@ -15243,6 +15343,7 @@ pub const HBCIndex = struct {
             quantized_finish.len,
             quantized_finish.outer_checksum,
         );
+        nodes.release(alloc);
         const scans_finished_ns = nowNs();
 
         var vector_overrides = std.ArrayListUnmanaged(ExperimentalVectorOverride).empty;
@@ -15332,12 +15433,13 @@ pub const HBCIndex = struct {
         const staged = try staged_writer.finish(finish.admission_checksum);
         if (staged.bytes != finish.bytes) return error.InvalidStagedPostingSegment;
         if (plan_topology) std.log.info("dense_flatten_plan sequence={} calls={} hint_bytes={}", .{ covered_source_sequence, pages.calls, pages.bytes });
-        std.log.info("dense posting checkpoint staging sequence={} bytes={} overlay_ns={} topology_ns={} scans_ns={} directory_ns={} sync_ns={} total_ns={} deferred_patches={}", .{
+        std.log.info("dense posting checkpoint staging sequence={} bytes={} overlay_ns={} topology_ns={} scans_ns={} directory_ns={} sync_ns={} total_ns={} deferred_patches={} node_reuse_hits={} node_reuse_peak_bytes={}", .{
             covered_source_sequence,                   staged.bytes,
             overlay_finished_ns -| stage_started_ns,   topology_finished_ns -| overlay_finished_ns,
             scans_finished_ns -| topology_finished_ns, directory_finished_ns -| scans_finished_ns,
             nowNs() -| directory_finished_ns,          elapsedSince(stage_started_ns),
-            deferred_count,
+            deferred_count,                            nodes.hits,
+            nodes.peak,
         });
         return .{
             .result = .{
@@ -15348,6 +15450,11 @@ pub const HBCIndex = struct {
                     .edge_hint_bytes = hint_bytes,
                     .compact_hint_bytes = output.compact_hints,
                     .directory_hint_bytes = directory_sink.advised,
+                    .scan_plan_calls = scan_pages.calls,
+                    .scan_plan_bytes = scan_pages.bytes,
+                    .node_reuse_hits = nodes.hits,
+                    .node_reuse_peak_bytes = nodes.peak,
+                    .deferred_patches = deferred_count,
                     .page_plan_calls = pages.calls,
                     .page_plan_bytes = pages.bytes,
                     .directory_plan_calls = if (directory_plan) |p| p.calls else 0,
@@ -30726,15 +30833,18 @@ test "checkpoint patch window retains only unissued hints on read pressure" {
 }
 
 test "checkpoint patch window publication distinguishes topology and directory advice" {
-    var buf: [160]u8 = undefined;
+    var buf: [256]u8 = undefined;
     const stats: CheckpointPatchStats = .{
         .page_plan_calls = 3,
         .page_plan_bytes = 12288,
         .directory_plan_calls = 2,
         .directory_plan_bytes = 524288,
+        .node_reuse_hits = 2,
+        .node_reuse_peak_bytes = 4096,
+        .deferred_patches = 3,
     };
     try std.testing.expectEqualStrings(
-        "page_plan_calls=3 page_plan_bytes=12288 directory_plan_calls=2 directory_plan_bytes=524288",
+        "page_plan_calls=3 page_plan_bytes=12288 directory_plan_calls=2 directory_plan_bytes=524288 node_reuse_hits=2 node_reuse_peak_bytes=4096 deferred_patches=3",
         try std.fmt.bufPrint(&buf, "{f}", .{stats}),
     );
 }
@@ -31321,7 +31431,7 @@ test "posting patch cache eviction retains request values and physical accountin
     try std.testing.expectEqualSlices(u8, &replacement, pinned);
 }
 
-test "immutable posting replacement patches resolve bounded chains and compact logically" {
+test "checkpoint patch window immutable posting replacement patches resolve bounded chains and compact logically" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
     const alloc = allocator_state.allocator();
@@ -31407,6 +31517,43 @@ test "immutable posting replacement patches resolve bounded chains and compact l
     defer streamed.deinit(alloc);
     try std.testing.expect(streamed.owned != null);
     try std.testing.expectEqualSlices(u8, &replacement_two, streamed.bytes);
+    var reuse = FlattenNodes{ .latest = &streaming_latest, .patches = &deferred_patches, .limit = replacement_two.len - 1 };
+    defer reuse.release(alloc);
+    reuse.capture(id, &streamed);
+    try std.testing.expect(streamed.owned != null);
+    var control = (try reuse.resolve(alloc, state, id, false)).?;
+    defer control.deinit(alloc);
+    try std.testing.expect(control.owned != null and control.bytes.ptr != streamed.bytes.ptr);
+    reuse.limit = replacement_two.len;
+    reuse.capture(id, &streamed);
+    try std.testing.expect(streamed.owned == null);
+    var centroid = (try reuse.resolve(alloc, state, id, false)).?;
+    defer centroid.deinit(alloc);
+    try std.testing.expect(centroid.owned == null and centroid.bytes.ptr == streamed.bytes.ptr);
+    var members = (try reuse.resolve(alloc, state, id, true)).?;
+    defer members.deinit(alloc);
+    try std.testing.expect(members.owned != null and members.bytes.ptr == streamed.bytes.ptr);
+    try std.testing.expectEqualSlices(u8, control.bytes, members.bytes);
+    try std.testing.expectEqual(@as(usize, 2), reuse.hits);
+    try std.testing.expectEqual(@as(usize, 0), reuse.retained);
+    try std.testing.expect(streaming_latest.get(key).? == null);
+    // A pressure-triggered release frees every allocation and restores
+    // the deferred placeholder for subsequent uncached reads.
+    reuse.capture(id, &control);
+    try std.testing.expect(control.owned == null);
+    reuse.manager = &manager;
+    var pressure: u64 = 0;
+    manager.observeUsage(.lsm_compaction_work, &pressure, manager.sliceStats(.lsm_compaction_work).soft_limit_bytes + 1);
+    defer manager.observeUsage(.lsm_compaction_work, &pressure, 0);
+    reuse.checkPressure(alloc);
+    manager.observeUsage(.lsm_compaction_work, &pressure, 0);
+    try std.testing.expectEqual(@as(usize, 0), reuse.limit);
+    try std.testing.expectEqual(@as(usize, 0), reuse.retained);
+    try std.testing.expect(streaming_latest.get(key).? == null);
+    var fallback_node = (try reuse.resolve(alloc, state, id, true)).?;
+    defer fallback_node.deinit(alloc);
+    try std.testing.expect(fallback_node.owned != null);
+    try std.testing.expectEqualSlices(u8, members.bytes, fallback_node.bytes);
     // Publication reconstruction is one-shot and must not populate the
     // query-lifetime patch cache with an entire flattening generation.
     for (&state.patch_cache) |*shard| try std.testing.expectEqual(@as(usize, 0), shard.values.count());
@@ -31462,7 +31609,7 @@ test "immutable posting replacement patches resolve bounded chains and compact l
     }
 }
 
-test "quantized patches resolve their logical base from a native full checkpoint" {
+test "checkpoint patch window quantized patches resolve their logical base from a native full checkpoint" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
     const alloc = allocator_state.allocator();
@@ -31529,6 +31676,24 @@ test "quantized patches resolve their logical base from a native full checkpoint
         try deferred.put(alloc, experimentalPostingValueKey(id, .quantized_checkpoint), {});
         const latest: ExperimentalPostingLatestValues = .empty;
         var skipped: usize = 0;
+        var plan = FlattenPagePlan{ .plan = .{ .worker_alloc = alloc }, .scan_root = 1 };
+        defer plan.plan.ranges.deinit(alloc);
+        var progress: PostingCheckpointScan = .{};
+        try plan.collect(state, &latest, &deferred, id, id, &progress);
+        try std.testing.expectEqual(@as(usize, 2), plan.plan.ranges.items.len);
+        try std.testing.expectEqual(@as(u32, 1), plan.plan.ranges.items[0].segment);
+        try std.testing.expectEqual(@as(u32, 0), plan.plan.ranges.items[1].segment);
+        plan.scan_root = id;
+        try plan.collect(state, &latest, &deferred, id, id, &progress);
+        try std.testing.expectEqual(@as(usize, 0), plan.plan.ranges.items.len);
+        plan.scan_root = 1;
+        var deleted: ExperimentalPostingLatestValues = .empty;
+        defer deleted.deinit(alloc);
+        try deleted.put(alloc, experimentalPostingValueKey(id, .base), null);
+        try plan.collect(state, &deleted, &deferred, id, id, &progress);
+        try std.testing.expectEqual(@as(usize, 0), plan.plan.ranges.items.len);
+        try plan.collect(state, &latest, &.empty, id, id, &progress);
+        try std.testing.expectEqual(@as(usize, 0), plan.plan.ranges.items.len);
         // An allocation failure on the very first decode proves the control
         // actually touches the chain. The optimized topology pass must not.
         var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
@@ -44371,11 +44536,12 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             return try device_io.Device.baseline() orelse error.MissingBenchmarkDevice;
         }
 
-        pub fn publish(idx: *HBCIndex, layout: Layout, through: usize) !fixture.CheckpointCost {
+        pub fn publish(idx: *HBCIndex, layout: Layout, through: usize, collapse: bool) !fixture.CheckpointCost {
+            if (collapse and idx.experimental_posting_write_store.?.deltaSegmentCount() != 3) return error.MissingDeltaChain;
             const kind: ExperimentalPostingCheckpointKind = if (layout == .full) .full else .delta;
             const cold_chain = layout == .delta and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN");
             const transition = layout == .rows and platform.env.getenvBool("ANTFLY_BENCH_ROW_TRANSITION") and idx.experimental_posting_write_store.?.deltaSegmentCount() == 3;
-            const initial = if (cold_chain or transition)
+            const initial = if (cold_chain or transition or (collapse and platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN")))
                 try coldBase(idx, through, true)
             else if ((layout == .delta or (layout == .rows and idx.test_row_promotion_limit != null)) and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE"))
                 try coldBase(idx, through, false)
@@ -44455,6 +44621,12 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             }
             std.debug.print("checkpoint_component layout={s} through={} kind=framing entries=1 bytes={} deferred_append_repack={} repacked_leaves={}\n", .{ @tagName(layout), through, overhead, @intFromBool(result.deferred_append_repack), result.repacked_leaves });
             const patches = result.patch_stats;
+            if (collapse) {
+                if (segments.len != 1) return error.IncompleteFlatten;
+                std.debug.print("checkpoint_flatten through={} wal={} written={} build_ns={} publish_ns={} node_reuse_hits={} node_reuse_peak_bytes={} deferred_patches={} scan_plan_calls={} scan_plan_bytes={}\n", .{ through, wal, result.segment_len, prepared - started, installed - prepared, patches.node_reuse_hits, patches.node_reuse_peak_bytes, patches.deferred_patches, patches.scan_plan_calls, patches.scan_plan_bytes });
+                if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_NODES") and patches.node_reuse_hits == 0) return error.MissingNodeReuse;
+                if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES") and patches.deferred_patches == 0) return error.MissingPatchDeferral;
+            }
             std.debug.print("checkpoint_layout layout={s} through={} broad={} wal={} written={} build_ns={} publish_ns={} readers_ns={} append_ns={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} scan_ns={} manifests={} patch_attempts={} patch_hits={} patches={} patch_savings={} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} direct_node_bytes={} scan_edge_bytes={}\n", .{
                 @tagName(layout),       through,                     broad,                wal,                          result.segment_len,               prepared - started,        installed - prepared,    readers,            append,
                 patches.node_lookup_ns, patches.quantized_lookup_ns, patches.encode_ns,    result.scan_build.rebuild_ns, gen.root.?.row_manifests.count(), patches.attempts,          patches.hits,            result.patch_count, result.patched_value_bytes - result.encoded_patch_bytes,

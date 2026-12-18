@@ -3015,6 +3015,82 @@ class CompareTests(unittest.TestCase):
             self.assertFalse(exercised(text.replace("135000000", "127623146")))
             self.assertFalse(exercised(text.replace("success=true", "success=false")))
 
+    def test_scan_planner_requires_deferred_parent_and_incremental_saving(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            hints = "scan_plan_calls=2 scan_plan_bytes=16384"
+            patches = "deferred_patches=12"
+
+            def issues(plan=hints, parent=patches, reads=1, reorder=False):
+                trials = {}
+                for arm, marker, count in (
+                    ("shipping", "", 3),
+                    ("flatten_defer", parent, 2),
+                    ("flatten_scans", patches + " " + plan, reads),
+                ):
+                    trials[arm] = fixture(arm)
+                    if arm == "flatten_defer" and reorder:
+                        trials[arm][0]["_ranking_proof"]["before"].reverse()
+                    m = trials[arm][1]
+                    path.write_text(
+                        "dense posting checkpoint published kind=full bytes=42 "
+                        + marker
+                    )
+                    m["checkpoint_work"] = checkpoint_work(path)
+                    m["guest_reads_per_row"] = m["reads_per_row_through_validation"] = (
+                        count
+                    )
+                return compare(trials, policy="flatten_scans")["arms"]["flatten_scans"][
+                    "review"
+                ]
+
+            self.assertEqual([], issues())
+            self.assertIn("checkpoint_policy_not_exercised", issues(""))
+            self.assertIn("invalid_defer_control", issues(parent=""))
+            self.assertIn("replacement_order_vs_defer", issues(reorder=True))
+            self.assertIn("invalid_defer_control", issues(parent=patches + " " + hints))
+            self.assertIn("invalid_scan_plan", issues(hints.replace("16384", "8192")))
+            self.assertIn("no_parent_saving_guest_reads_per_row", issues(reads=2))
+
+    def test_full_rewrite_requires_isolated_published_reuse_and_real_savings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+
+            def issues(arm, marker, reads=1, other=""):
+                trials = {a: fixture(a) for a in ("shipping", arm)}
+                for name, (_, m) in trials.items():
+                    path.write_text(
+                        "dense posting checkpoint published kind=full bytes=42 "
+                        + (marker if name == arm else other)
+                    )
+                    m["checkpoint_work"] = checkpoint_work(path)
+                    m["guest_reads_per_row"] = m["reads_per_row_through_validation"] = (
+                        2 if name == "shipping" else reads
+                    )
+                return compare(trials, policy=arm)["arms"][arm]["review"]
+
+            nodes = "node_reuse_hits=2 node_reuse_peak_bytes=4000"
+            deferred = "deferred_patches=15"
+            self.assertEqual([], issues("flatten_nodes", nodes))
+            self.assertEqual([], issues("flatten_defer", deferred))
+            self.assertIn(
+                "checkpoint_policy_not_exercised", issues("flatten_nodes", "")
+            )
+            self.assertIn(
+                "invalid_node_reuse_budget",
+                issues("flatten_nodes", nodes.replace("4000", "33554433")),
+            )
+            self.assertIn(
+                "mixed_flatten_policy", issues("flatten_defer", nodes + " " + deferred)
+            )
+            self.assertIn(
+                "contaminated_flatten_control",
+                issues("flatten_nodes", nodes, other=deferred),
+            )
+            self.assertIn(
+                "no_saving_guest_reads_per_row", issues("flatten_nodes", nodes, reads=2)
+            )
+
     def test_checkpoint_plan_requires_published_savings(self):
         self.assertEqual(
             arm_args("checkpoint_plan"),
