@@ -530,6 +530,9 @@ pub const UserManager = struct {
     // Local to this manager. Publish under the same lock as every credential
     // or policy write, including a multi-step write that fails partway through.
     authorization_revision: std.atomic.Value(u64) = .init(1),
+    // A process restart resets the local counter. Never accept a pre-restart
+    // conditional edit, even if the user instance survives the restart.
+    authorization_boot: [16]u8 = @splat(0),
     lifecycle_hook: ?AuthLifecycleHook = null,
 
     /// Entries borrow the issuing request only until its synchronous RPC ends.
@@ -629,6 +632,7 @@ pub const UserManager = struct {
             .enforcer = enforcer,
         };
         errdefer manager.deinit();
+        try io.randomSecure(&manager.authorization_boot);
 
         const loaded = try store.loadUsers(alloc);
         defer {
@@ -977,15 +981,44 @@ pub const UserManager = struct {
         try self.addPermissionToSubjectUnlocked(username, permission);
     }
 
+    pub fn policyStamp(self: *UserManager, username: []const u8) ![80]u8 {
+        var receiver = try self.io_borrow.receive();
+        const io = receiver.io();
+        self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        return self.policyStampUnlocked(username);
+    }
+
+    fn policyStampUnlocked(self: *UserManager, username: []const u8) ![80]u8 {
+        var stamp: [40]u8 = undefined;
+        stamp[0..16].* = self.user_instances.get(username) orelse return error.UserNotFound;
+        stamp[16..32].* = self.authorization_boot;
+        std.mem.writeInt(u64, stamp[32..40], self.authorization_revision.load(.acquire), .big);
+        return std.fmt.bytesToHex(stamp, .lower);
+    }
+
+    fn lockPolicyEdit(self: *UserManager, io: std.Io, username: []const u8, expected: ?[]const u8) !void {
+        self.mutation_mutex.lockUncancelable(io);
+        errdefer self.mutation_mutex.unlock(io);
+        if (expected) |pin| {
+            const current = try self.policyStampUnlocked(username);
+            if (!std.mem.eql(u8, pin, &current)) return error.AuthorizationChanged;
+        }
+    }
+
     pub fn removePermissionFromUser(
         self: *UserManager,
         username: []const u8,
         resource_name: []const u8,
         resource_type: ResourceType,
     ) !void {
+        return self.removePermissionIfCurrent(username, resource_name, resource_type, null);
+    }
+
+    pub fn removePermissionIfCurrent(self: *UserManager, username: []const u8, resource_name: []const u8, resource_type: ResourceType, expected: ?[]const u8) !void {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
-        self.mutation_mutex.lockUncancelable(io);
+        try self.lockPolicyEdit(io, username, expected);
         defer self.finishAuthorizationWrite(io);
         if (!self.users.contains(username)) return error.UserNotFound;
         const removed = if (std.mem.eql(u8, resource_name, "*"))
@@ -1135,9 +1168,13 @@ pub const UserManager = struct {
     }
 
     pub fn removeRoleFromUser(self: *UserManager, username: []const u8, role: []const u8) !void {
+        return self.removeRoleIfCurrent(username, role, null);
+    }
+
+    pub fn removeRoleIfCurrent(self: *UserManager, username: []const u8, role: []const u8, expected: ?[]const u8) !void {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
-        self.mutation_mutex.lockUncancelable(io);
+        try self.lockPolicyEdit(io, username, expected);
         defer self.finishAuthorizationWrite(io);
         if (!self.users.contains(username)) return error.UserNotFound;
         try self.removeRoleFromSubjectUnlocked(username, role);

@@ -1577,6 +1577,108 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                         assert decrypted.status_code == 200, decrypted.text
                         assert decrypted.json() == private_row
 
+            if hasattr(self, "point_proxies"):
+                peers = [url.removesuffix("/db/v1") for url in user_endpoints]
+                script = (
+                    Path(__file__).resolve().parents[3]
+                    / "scripts/revoke_cluster_access.py"
+                )
+
+                def run_policy(*args, fail=False):
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            script,
+                            "--admin",
+                            admin[0],
+                            "--user",
+                            reader,
+                            *(arg for url in peers for arg in ("--coordinator", url)),
+                            *args,
+                        ],
+                        env={**os.environ, "ANTFLY_POLICY_ADMIN_PASSWORD": admin[1]},
+                        capture_output=True,
+                        text=True,
+                        timeout=45,
+                    )
+                    assert result.returncode == (2 if fail else 0), result.stderr
+                    if not fail:
+                        return json.loads(result.stdout)
+
+                plan = self.root / "reviewed-role.json"
+                scope = ("--role", reader_role)
+                initial = run_policy(*scope)
+                assert len(initial["coordinators"]) == 3
+                assert all(item["present"] for item in initial["coordinators"].values())
+                plan.write_text(json.dumps(initial))
+                # A later regrant on the last issuer invalidates the entire
+                # preflight, before a conditional edit on even the first one.
+                old = initial["coordinators"][peers[-1]]["stamp"]
+                requests.delete(
+                    memberships[-1], auth=admin, params={"role": reader_role}, timeout=5
+                ).raise_for_status()
+                requests.post(
+                    memberships[-1], auth=admin, json={"role": reader_role}, timeout=5
+                ).raise_for_status()
+                stale = requests.delete(
+                    memberships[-1],
+                    auth=admin,
+                    params={"role": reader_role},
+                    headers={"X-Antfly-If-Policy-Stamp": old},
+                    timeout=5,
+                )
+                assert stale.status_code == 412
+                run_policy(*scope, "--apply", plan, fail=True)
+                refreshed = run_policy(*scope)
+                assert all(
+                    item["present"] for item in refreshed["coordinators"].values()
+                )
+                plan.write_text(json.dumps(refreshed))
+                for _ in range(2):
+                    assert run_policy(*scope, "--apply", plan)["verified"]
+                for endpoint in user_endpoints:
+                    assert (
+                        session.get(
+                            document.replace(api, endpoint, 1), timeout=5
+                        ).status_code
+                        == 403
+                    )
+                # Exercise a partially completed table revocation. The first
+                # coordinator has already durably removed the grant on retry.
+                target_args = (
+                    "--table",
+                    target["table"],
+                    "--database",
+                    target["database"],
+                    "--namespace",
+                    target["namespace"],
+                )
+                table_plan = run_policy(*target_args)
+                assert all(
+                    item["present"] for item in table_plan["coordinators"].values()
+                )
+                plan.write_text(json.dumps(table_plan))
+                removed = requests.delete(
+                    memberships[0].removesuffix("/roles") + "/permissions",
+                    auth=admin,
+                    params=table_plan["selector"],
+                    headers={
+                        "X-Antfly-If-Policy-Stamp": table_plan["coordinators"][
+                            peers[0]
+                        ]["stamp"]
+                    },
+                    timeout=5,
+                )
+                assert removed.status_code == 204, removed.text
+                assert run_policy(*target_args, "--apply", plan)["verified"]
+                for endpoint in user_endpoints:
+                    assert (
+                        session.post(
+                            batch.replace(api, endpoint, 1), json=rows, timeout=5
+                        ).status_code
+                        == 403
+                    )
+
 
 @pytest.fixture
 @e2e_resource("antfly_process")

@@ -15683,6 +15683,11 @@ pub const AntflyApiHandler = struct {
         defer user.deinit(alloc);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
+        const stamp = try manager.policyStamp(user_name);
+        const instance = std.fmt.bytesToHex(user.instance_id, .lower);
+        if (!std.mem.eql(u8, stamp[0..32], &instance)) return ctx.status(409).text("user changed");
+        try ctx.setHeader("Cache-Control", "no-store");
+        try ctx.setHeader("X-Antfly-Policy-Stamp", try alloc.dupe(u8, &stamp));
         const generated = try http_server_mod.userToOpenApi(arena_impl.allocator(), user);
         return ctx.openApiJson(generated);
     }
@@ -15837,14 +15842,16 @@ pub const AntflyApiHandler = struct {
         if (!std.mem.eql(u8, params.resource_type, "table") and (params.database != null or params.namespace != null or params.all_tables != null)) return ctx.status(400).text("scoped targets require table resourceType");
         const resource = http_server_mod.scopedPolicyKeyAlloc(ctx.allocator, params.resource, params) catch return ctx.status(400).text("invalid permission target");
         defer ctx.allocator.free(resource);
-        manager.removePermissionFromUser(
+        manager.removePermissionIfCurrent(
             user_name,
             resource,
             usermgr.ResourceType.fromSlice(params.resource_type) catch {
                 _ = ctx.status(400);
                 return ctx.text("invalid resourceType");
             },
+            ctx.header("X-Antfly-If-Policy-Stamp"),
         ) catch |err| switch (err) {
+            error.AuthorizationChanged => return ctx.status(412).text("authorization changed"),
             error.UserNotFound, error.RoleNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
@@ -15916,7 +15923,8 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        manager.removeRoleFromUser(user_name, params.role) catch |err| switch (err) {
+        manager.removeRoleIfCurrent(user_name, params.role, ctx.header("X-Antfly-If-Policy-Stamp")) catch |err| switch (err) {
+            error.AuthorizationChanged => return ctx.status(412).text("authorization changed"),
             error.UserNotFound, error.RoleNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
