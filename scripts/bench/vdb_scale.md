@@ -7008,8 +7008,18 @@ builds is wall time. Device operations, bytes and memory counters include
 background work. Missing worker timestamps leave overlap unknown.
 
 For a separate diagnostic trial, `--profile-scans` samples guest counters
-around the priming pass and each of four measured 32-query passes before
-and after restart. Review scan queueing, leaf lookup, scoring, exact
+around each 32-query window of the replacement recall sweep, including
+the final eight queries of the 1,000-query schedule. Inspect
+`validation_windows.replacement_recall` in order. The
+`recall_by_checkpoint` summary groups requests by whether a recorded build
+covered the entire window, part of it, or none of it. Missing timing
+evidence yields an unknown group. Each group pools individual latencies
+and divides total device counters by the number of queries. Windows
+cover different queries, so compare matching offsets across trials before
+attributing latency to checkpoint activity.
+
+The same flag samples the priming pass and each of four measured
+32-query passes before and after restart. Review scan queueing, leaf lookup, scoring, exact
 reranking, major faults, file refaults and physical reads together.
 The first pass is labeled priming. All four subsequent passes remain in
 the paired p95 interval even if early passes are slower. Profiles and

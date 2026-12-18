@@ -4367,6 +4367,90 @@ class CompareTests(unittest.TestCase):
             self.assertIn("contaminated_membership_control", issues(existing=3))
             self.assertIn("no_saving_guest_reads_per_row", issues(reads=2))
 
+    def test_recall_windows_preserve_ranking_and_account_for_partial_tail(self):
+        from vdb_scale import TIMED_SCAN_FIELDS, replacement_recall
+
+        def search(table, vec, *, observation=None):
+            if observation is not None:
+                observation["scan"] = dict.fromkeys(TIMED_SCAN_FIELDS, 0)
+            return list(range(vec, vec + 100))
+
+        def sample():
+            i = next(clock)
+            return {
+                "monotonic_ns": i * 1000000000,
+                "peak": 42,
+                "memory": 20,
+                "memory_stat": {"pgmajfault": i * 10},
+                "devices": {"1:0": {"rios": i * 300, "rbytes": i * 300 * 4096}},
+            }
+
+        clock = iter(range(1, 8))
+        q = [(i, search("replacement", i)) for i in range(35)]
+
+        def run(profile):
+            ticks = iter(range(200))
+            with tempfile.TemporaryDirectory() as tmp:
+                return replacement_recall(
+                    q,
+                    search,
+                    Path(tmp) / "progress",
+                    timer=lambda: next(ticks) / 1024,
+                    sample=profile,
+                )
+
+        receipt = {
+            "profile_scans": True,
+            "before_restart": sample(),
+            "replacement_rankings": {"checked": len(q)},
+        }
+        baseline, ordinary = run(None)
+        actual, measured = run(sample)
+        self.assertEqual(actual, baseline)
+        self.assertEqual(ordinary["recall_at_100"], 1)
+        self.assertNotIn("recall_windows", ordinary)
+        self.assertEqual(ordinary, {k: measured[k] for k in ordinary})
+        receipt.update(measured, after_validation=sample())
+
+        def report():
+            return validation_diagnostics(receipt, "1:0", [(1500000000, 2500000000)])[
+                "replacement_recall"
+            ]
+
+        windows = report()
+        self.assertEqual([x["queries"] for x in windows], [32, 3])
+        self.assertEqual(
+            [x["checkpoint_overlap"]["fraction"] for x in windows], [0.5, 0]
+        )
+        self.assertEqual(windows[0]["memory"]["events"]["pgmajfault"], 10)
+        self.assertEqual(windows[1]["io"]["rios"], 300)
+        groups = validation_diagnostics(receipt, "1:0", [(1500000000, 2500000000)])[
+            "recall_by_checkpoint"
+        ]
+        self.assertEqual(set(groups), {"mixed", "no_build"})
+        self.assertEqual(groups["no_build"]["io_per_query"]["rios"], 100)
+        self.assertEqual(groups["mixed"]["scan"]["queries"], 32)
+        for intervals, group in [
+            ({"unavailable": "untimed"}, "unknown"),
+            ([(0, 6000000000)], "during_build"),
+        ]:
+            whole = validation_diagnostics(receipt, "1:0", intervals)[
+                "recall_by_checkpoint"
+            ][group]
+            self.assertEqual(whole["ms"], ordinary["query_ms"])
+            self.assertEqual(whole["io"]["rios"], 600)
+            self.assertEqual(whole["queries"], 35)
+        tail = measured["recall_windows"][-1]
+        tail["requests"][0]["ms"] += 1
+        with self.assertRaisesRegex(ValueError, "differ from timing"):
+            report()
+        tail["requests"].pop()
+        with self.assertRaisesRegex(ValueError, "incomplete recall profile"):
+            report()
+        tail["before"] = measured["recall_windows"][0]["before"]
+        with self.assertRaisesRegex(ValueError, "out-of-order"):
+            report()
+
     def test_profiled_warm_passes_respect_checkpoint_and_restart_boundaries(self):
         from vdb_scale import TIMED_SCAN_FIELDS, ranking_digest, replacement_warm
 

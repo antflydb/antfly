@@ -3322,6 +3322,85 @@ def validation_diagnostics(r, device, intervals):
     first, last = r["before_restart"], r.get("after_validation", {})
     if "monotonic_ns" in first and "monotonic_ns" in last:
         out["through_validation"] = validation_window(first, last, device, intervals)
+    prior_end = first.get("monotonic_ns")
+    if "recall_windows" in r:
+        check(r.get("profile_scans") is True, "unprofiled recall windows")
+        count = r["replacement_rankings"]["checked"]
+        windows = r["recall_windows"]
+        check(
+            count > 0 and len(windows) == (count + 31) // 32, "missing recall windows"
+        )
+        timings = []
+        observed = []
+        groups = {}
+        for item in windows:
+            begin, end = item["before"], item["after"]
+            check(
+                prior_end
+                <= begin["monotonic_ns"]
+                < end["monotonic_ns"]
+                <= last["monotonic_ns"],
+                "out-of-order recall window",
+            )
+            prior_end = end["monotonic_ns"]
+            rows = item["requests"]
+            n = min(32, count - len(timings))
+            costs = scan_costs(rows)
+            check(
+                len(rows) == n and costs and costs["queries"] == n,
+                "incomplete recall profile",
+            )
+            times = [x["ms"] for x in rows]
+            check(
+                all(math.isfinite(t) and t > 0 for t in times), "invalid recall latency"
+            )
+            window = validation_window(begin, end, device, intervals)
+            # Don't apportion mixed windows to either side. The counter
+            # deltas include every process in the measured cgroup.
+            build = window["checkpoint_overlap"].get("build_ns")
+            group = (
+                "unknown"
+                if build is None
+                else "no_build"
+                if build == 0
+                else "during_build"
+                if build == window["guest_ns"]
+                else "mixed"
+            )
+            bucket = groups.setdefault(
+                group, {"requests": [], "windows": 0, "guest_ns": 0, "io": Counter()}
+            )
+            bucket["requests"].extend(rows)
+            bucket["windows"] += 1
+            bucket["guest_ns"] += window["guest_ns"]
+            bucket["io"].update(window["io"])
+            observed.append(
+                {
+                    "offset": len(timings),
+                    "queries": n,
+                    "ms": summary(times),
+                    "scan": costs,
+                    **window,
+                }
+            )
+            timings.extend(times)
+        check(
+            summary(timings) == r["query_ms"]
+            and math.isclose(
+                count * 1000 / sum(timings), r["query_per_s"], rel_tol=1e-12
+            ),
+            "recall windows differ from timing",
+        )
+        out["replacement_recall"] = observed
+        for bucket in groups.values():
+            requests = bucket.pop("requests")
+            bucket["queries"] = len(requests)
+            bucket["ms"] = summary([x["ms"] for x in requests])
+            bucket["scan"] = scan_costs(requests)
+            bucket["io_per_query"] = {
+                k: v / len(requests) for k, v in bucket["io"].items()
+            }
+        out["recall_by_checkpoint"] = groups
     for name in ("replacement_warm", "reopened_warm"):
         wave = r.get(name) or {}
         if "pass_diagnostics" not in wave:
@@ -3331,11 +3410,7 @@ def validation_diagnostics(r, device, intervals):
             r.get("profile_scans") is True and len(passes) == 5,
             "unexpected warm profiles",
         )
-        prior = (
-            first["monotonic_ns"]
-            if name == "replacement_warm"
-            else last["monotonic_ns"]
-        )
+        prior = prior_end if name == "replacement_warm" else last["monotonic_ns"]
         observed = []
         for i, item in enumerate(passes):
             begin, end = item["before"], item["after"]
