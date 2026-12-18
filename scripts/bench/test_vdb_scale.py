@@ -21,6 +21,244 @@ from pathlib import Path
 from vdb_scale import checkpoint_summary, dense_ready, progress_summary, row
 
 
+class NativeTests(unittest.TestCase):
+    def test_native_matrix(self):
+        from vdb_native_compare import validate_matrix
+        from unittest.mock import patch
+
+        def trial(binary, start, flags=False, rows=2000000):
+            return dict(
+                binary_sha256=binary,
+                rows=rows,
+                arm="candidate" if flags else "shipping",
+                flags=["test"] if flags else [],
+                native_macos=dict(
+                    runs=[dict(launched_ns=start), dict(stopped_ns=start + 10)]
+                ),
+            )
+
+        with patch("vdb_native_compare.match_native"):
+            a, b, c = trial("base", 1), trial("pr", 11), trial("pr", 21, True)
+            validate_matrix(a, b, c)
+            for invalid in (
+                None,
+                trial("pr", 12),
+                trial("other", 11),
+                trial("pr", 11, True),
+            ):
+                with self.assertRaises(ValueError):
+                    validate_matrix(a, invalid, c)
+            with self.assertRaises(ValueError):
+                validate_matrix(dict(a, binary_sha256="pr"), b, c)
+            validate_matrix(
+                dict(a, rows=5000000), None, trial("winner", 11, rows=5000000)
+            )
+
+    def test_native_lifecycle(self):
+        import base64
+        import math
+        import os
+        import struct
+        import sys
+        from unittest.mock import patch
+        import vdb_scale as driver
+        import vdb_scale_inputs as inputs
+        import vdb_native_compare as compare
+
+        if sys.platform != "darwin" or not os.environ.get("ANTFLY_NATIVE_SMOKE_BINARY"):
+            self.skipTest("requires macOS and ANTFLY_NATIVE_SMOKE_BINARY")
+        binary = Path(os.environ["ANTFLY_NATIVE_SMOKE_BINARY"]).resolve(strict=True)
+
+        def vec(i):
+            return [math.cos(i * 0.01), math.sin(i * 0.01)] + [0.0] * 1534
+
+        def rows(path, count, *, offset=0):
+            for i in range(offset, count):
+                yield i, base64.b64encode(struct.pack("<1536f", *vec(i))).decode()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "synthetic"
+            manifest.write_text("512 synthetic unit vectors on a circular arc")
+            oracle = root / "oracle.json"
+            oracle.write_text(
+                json.dumps(
+                    {
+                        "manifest": inputs.digest(manifest),
+                        "rows": 512,
+                        "neighbors": [
+                            sorted(range(512), key=lambda j: abs(i * 0.51 - j))[:100]
+                            for i in range(1000)
+                        ],
+                    }
+                )
+            )
+            trial = root / "trial"
+            args = driver.parse_args(
+                [
+                    "--native-macos",
+                    "--prefix-oracle",
+                    str(oracle),
+                    "--binary",
+                    str(binary),
+                    "--output",
+                    str(trial),
+                    "--dataset",
+                    str(root),
+                    "--arm",
+                    "shipping",
+                    "--preload",
+                    "256",
+                    "--rows",
+                    "512",
+                    "--async-witness",
+                    "--recovery-audit",
+                    "vectors",
+                ]
+            )
+            with (
+                patch.object(driver, "training", rows),
+                patch.object(
+                    driver,
+                    "queries",
+                    return_value=[(vec(i * 0.51), []) for i in range(1000)],
+                ),
+                patch.object(inputs, "stage"),
+                patch.object(inputs, "MANIFEST", manifest),
+            ):
+                driver.run(args)
+            receipt = json.loads((trial / "summary.json").read_text())
+            self.assertEqual(receipt["input_manifest_sha256"], inputs.digest(manifest))
+            self.assertTrue(receipt["verified"])
+            self.assertEqual(compare.recovery_evidence(receipt)["vectors"], 512)
+            self.assertEqual(receipt["replacement_rankings"]["changed"], 0)
+            compare.native_costs(receipt)
+            compare._schedule(trial, receipt)
+            compare.read_effort(trial, receipt)
+            with self.assertRaisesRegex(ValueError, "unexpected native workload"):
+                compare.read_native(trial)
+
+    def test_native_options_are_independent_of_linux_limits(self):
+        import contextlib
+        import io
+        from vdb_scale import parse_args
+
+        args = [
+            "--dataset",
+            "inputs",
+            "--output",
+            "out",
+            "--binary",
+            "antfly",
+            "--native-macos",
+            "--arm",
+            "shipping",
+        ]
+        self.assertTrue(parse_args(args).native_macos)
+        for extra in (
+            ["--snapshot", "seed"],
+            ["--read-iops-device", "/dev/vdb"],
+            ["--seed-only"],
+            ["--replay-probe"],
+        ):
+            with (
+                self.assertRaises(SystemExit),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                parse_args(args + extra)
+
+    def test_native_metrics_reject_wrong_process_or_reset(self):
+        from vdb_native_compare import process_delta
+
+        def sample(t, **overrides):
+            return {
+                "monotonic_ns": t,
+                "process": dict(
+                    {
+                        "pid": 3,
+                        "start": 7,
+                        "user_time": t,
+                        "system_time": t,
+                        "read_bytes": 5 * t,
+                        "write_bytes": t,
+                        "pageins": t,
+                    },
+                    **overrides,
+                ),
+            }
+
+        self.assertEqual(process_delta(sample(2), sample(4))["read_bytes"], 10)
+        for change in (dict(start=8), dict(pid=4), dict(read_bytes=0)):
+            with self.assertRaises(ValueError):
+                process_delta(sample(2), sample(4, **change))
+
+    def test_native_start_is_loopback_and_drops_ambient_flags(self):
+        from unittest.mock import patch
+        from vdb_macos import NativeServer
+
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch("vdb_macos.usage"),
+            patch("vdb_macos.sysctl", return_value="1"),
+            patch.dict("os.environ", {"ANTFLY_EXPERIMENT_UNKNOWN": "1"}),
+        ):
+            server = NativeServer(
+                Path(d), "/bin/antfly", 2468, ["-e", "ANTFLY_EXPERIMENT_ONE=1"]
+            )
+            self.assertEqual(server.args[server.args.index("--host") + 1], "127.0.0.1")
+            self.assertEqual(server.env["ANTFLY_EXPERIMENT_ONE"], "1")
+            self.assertNotIn("ANTFLY_EXPERIMENT_UNKNOWN", server.env)
+            with patch("vdb_macos.subprocess.Popen") as spawn:
+                server.start()
+                proc = spawn.return_value
+                proc.poll.return_value = None
+                with (
+                    patch.object(server, "sample", side_effect=OSError),
+                    self.assertRaises(OSError),
+                ):
+                    server.stop()
+                proc.terminate.assert_called_once()
+                proc.wait.assert_called_once_with(timeout=120)
+
+    def test_native_mismatch_is_not_comparable(self):
+        from copy import deepcopy
+        from vdb_native_compare import match_native
+
+        host = {
+            k: "value"
+            for k in (
+                "boot_sha256",
+                "os",
+                "arch",
+                "model",
+                "cpu",
+                "memory_bytes",
+                "cpus",
+                "volume",
+                "adapter_sha256",
+            )
+        }
+        trial = dict(
+            native_macos=host,
+            rows=2000000,
+            preload=65536,
+            batch=128,
+            driver_sha256="a",
+            input_manifest_sha256="b",
+            oracle_sha256="c",
+            audit_mode="documents",
+            recovery_audit={"ids_sha256": "d"},
+        )
+        match_native(trial, deepcopy(trial))
+        for key in host:
+            other = deepcopy(trial)
+            other["native_macos"][key] = "wrong"
+            with self.assertRaises(ValueError):
+                match_native(trial, other)
+        with self.assertRaises(ValueError):
+            match_native(trial, dict(trial, oracle_sha256="wrong"))
+
+
 class ScaleTests(unittest.TestCase):
     def test_validation_reports_only_completed_calls(self):
         from vdb_scale import validation_pass

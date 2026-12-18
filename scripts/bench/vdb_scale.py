@@ -1695,9 +1695,12 @@ def run(a):
 
     def start():
         nonlocal client
-        run_cmd("start", name)
-        if run_cmd("port", name, "8080/tcp") != f"127.0.0.1:{port}":
-            raise RuntimeError("unexpected benchmark port binding")
+        if native:
+            native.start()
+        else:
+            run_cmd("start", name)
+            if run_cmd("port", name, "8080/tcp") != f"127.0.0.1:{port}":
+                raise RuntimeError("unexpected benchmark port binding")
         client = httpx.Client(
             base_url=f"http://127.0.0.1:{port}/db/v1/tables/",
             timeout=180,
@@ -1778,8 +1781,11 @@ def run(a):
     def stop():
         t = clock()
         client.close()
-        run_cmd("stop", "-t", "120", name)
-        code = run_cmd("inspect", "-f", "{{.State.ExitCode}}", name)
+        if native:
+            code = native.stop()
+        else:
+            run_cmd("stop", "-t", "120", name)
+            code = run_cmd("inspect", "-f", "{{.State.ExitCode}}", name)
         receipt.setdefault("shutdown", []).append(
             {"seconds": clock() - t, "code": code}
         )
@@ -1787,6 +1793,8 @@ def run(a):
             raise RuntimeError("unclean shutdown")
 
     def sample(*, timeout=180):
+        if native:
+            return native.sample()
         raw = run_cmd(
             "exec",
             name,
@@ -2081,39 +2089,49 @@ def run(a):
         return key, v
 
     port = available_loopback_port()
-    run_cmd(
-        "create",
-        "--name",
-        name,
-        "--cpus=4",
-        "--memory=8g",
-        "--memory-swap=8g",
-        *cap_args,
-        "-e",
-        "ANTFLY_DB_OPEN_PROFILE=1",
-        "--publish",
-        f"127.0.0.1:{port}:8080",
-        "-v",
-        "/data",
-        *args,
-        "python:3.12-alpine",
-        "/antfly",
-        "standalone",
-        "--host",
-        "0.0.0.0",
-        "--port",
-        "8080",
-        "--auth",
-        "false",
-        "--health",
-        "false",
-        "--data-dir",
-        "/data/db",
-    )
+    native = None
+    if getattr(a, "native_macos", False):
+        from vdb_macos import NativeServer
+
+        native = NativeServer(root, binary, port, args)
+        receipt.pop("container")
+        receipt["native_macos"] = native.identity
+        save()
+    else:
+        run_cmd(
+            "create",
+            "--name",
+            name,
+            "--cpus=4",
+            "--memory=8g",
+            "--memory-swap=8g",
+            *cap_args,
+            "-e",
+            "ANTFLY_DB_OPEN_PROFILE=1",
+            "--publish",
+            f"127.0.0.1:{port}:8080",
+            "-v",
+            "/data",
+            *args,
+            "python:3.12-alpine",
+            "/antfly",
+            "standalone",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8080",
+            "--auth",
+            "false",
+            "--health",
+            "false",
+            "--data-dir",
+            "/data/db",
+        )
     try:
         if seed:
             replacement_ids = restore_seed(a.snapshot, seed, name, N)
-        run_cmd("cp", str(binary), name + ":/antfly")
+        if not native:
+            run_cmd("cp", str(binary), name + ":/antfly")
         start()
         if disk:
             receipt["read_cap"] = {"initial": read_cap(name, disk)}
@@ -2374,7 +2392,10 @@ def run(a):
         receipt["recovered_query_s"] = clock() - t
         # A fresh cgroup starts at zero. Sample after timing the first
         # witness and before any follow-up reads or recovery audits.
-        restart["through_query_devices"] = sample()["devices"]
+        through_query = sample()
+        restart["through_query_devices"] = through_query["devices"]
+        if native:
+            restart["native_through_query"] = through_query
         restart["device_sample_s"] = clock() - t
         restart["after_witness"] = replacement_boundary(status("replacement"), a.rows)
         restart["after_witness_s"] = clock() - t
@@ -2433,7 +2454,10 @@ def run(a):
             )
             restart["after_repeat_s"] = clock() - t
         # Capture deferred reads before the exhaustive audit can dominate I/O.
-        restart["through_search_devices"] = sample()["devices"]
+        through_search = sample()
+        restart["through_search_devices"] = through_search["devices"]
+        if native:
+            restart["native_through_search"] = through_search
         restart["search_sample_s"] = clock() - t
         audit = getattr(a, "recovery_audit", "sample")
         if audit != "sample":
@@ -2453,15 +2477,19 @@ def run(a):
                 progress=root / "validation.jsonl",
             )
             result["elapsed_s"] = clock() - began
-            result["io"] = device_difference(initial, sample())
+            audit_end = sample()
+            result["io"] = device_difference(initial, audit_end)
+            if native:
+                result["native_samples"] = [initial, audit_end]
             receipt["recovery_audit"] = result
             save()
         if disk:
             receipt["read_cap"]["reopened"] = read_cap(name, disk)
         stop()
-        restart["database_opens"] = collect_restart_profiles(
-            name, restart["node_plans"], restart["source_opens"]
-        )
+        if not native:
+            restart["database_opens"] = collect_restart_profiles(
+                name, restart["node_plans"], restart["source_opens"]
+            )
         if replay_probe:
             receipt["probe_finished"] = True
         receipt["verified"] = (
@@ -2474,13 +2502,22 @@ def run(a):
     finally:
         if client:
             client.close()
-        if run_cmd("inspect", "-f", "{{.State.Running}}", name) == "true":
-            run_cmd("stop", "-t", "120", name)
-        save()
-        with (root / "server.log").open("w") as f:
-            subprocess.run(
-                ["docker", "logs", name], stdout=f, stderr=subprocess.STDOUT, check=True
-            )
+        if native:
+            try:
+                native.close()
+            finally:
+                save()
+        else:
+            if run_cmd("inspect", "-f", "{{.State.Running}}", name) == "true":
+                run_cmd("stop", "-t", "120", name)
+            save()
+            with (root / "server.log").open("w") as f:
+                subprocess.run(
+                    ["docker", "logs", name],
+                    stdout=f,
+                    stderr=subprocess.STDOUT,
+                    check=True,
+                )
         receipt["checkpoints"] = checkpoint_summary(root / "server.log")
         if (root / "progress.jsonl").exists():
             receipt["progress"] = progress_summary(root / "progress.jsonl")
@@ -2523,6 +2560,11 @@ def parse_args(argv=None):
             *EXACT_ARMS,
         ],
         required=True,
+    )
+    p.add_argument(
+        "--native-macos",
+        action="store_true",
+        help="Run an uncapped native standalone process on loopback using fresh local storage.",
     )
     p.add_argument("--rows", type=int, default=N)
     p.add_argument("--preload", type=int, default=65536)
@@ -2573,6 +2615,17 @@ def parse_args(argv=None):
         help="Short replay only. Suppress intermediate replacement witnesses during catch-up.",
     )
     a = p.parse_args(argv)
+    if a.native_macos and (
+        a.snapshot
+        or a.seed_only
+        or a.read_iops_device
+        or a.scan_interference
+        or a.replay_probe
+        or a.trace_inserts is not None
+    ):
+        p.error(
+            "native macOS requires fresh storage without VM limits or snapshot diagnostics"
+        )
     if a.quiet_drain and not a.replay_probe:
         p.error("quiet drain requires --replay-probe")
     if a.recovery_audit != "sample" and (a.seed_only or a.scan_interference):
