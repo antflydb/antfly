@@ -25,7 +25,12 @@ later for three voters and step 18 or later for five. For each resulting
 history, every surviving majority gets an independent copy of its voters'
 WAL records and must recover a submitted value. If any proposer already
 decided, every recovery must return that value. This exercises all ten
-five-voter majorities, for 10,240 cold recovery branches.
+five-voter majorities, for 10,240 cold recovery branches. Each branch then
+loses the recovery proposer before announcement. A second majority reopens
+the WALs with just one recorder from the first majority and proposes a new
+value. Every possible surviving non-proposer is tried independently. These
+288 three-voter and 20,480 five-voter restarts must preserve the first
+recovery decision, even if the original schedule ended without a decision.
 Disabling the previous-value carry after phase three produced conflicting
 decisions in the five-voter schedule at seed 8.
 [Single-slot recovery tests](src/contracts.zig)

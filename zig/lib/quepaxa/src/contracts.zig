@@ -849,6 +849,35 @@ fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: us
         reply: struct { from: u8, to: u8, value: Core.Reply },
     };
     const Transport = struct {
+        fn recover(members: [quorum]usize, history: *const [voters]TestWal, branch: *[voters]TestWal, candidate: u64, random: std.Random) !u64 {
+            for (history, branch) |source, *dest| {
+                for (source.rows.items) |frame| _ = try dest.append(frame);
+            }
+            var replicas: [quorum]Replica = undefined;
+            var opened: usize = 0;
+            defer for (replicas[0..opened]) |*replica| replica.deinit();
+            for (members) |voter| {
+                replicas[opened] = try Replica.open(std.testing.allocator, &branch[voter], voter + 1);
+                opened += 1;
+            }
+            var proposer = try Core.Proposer.init(id, @intCast(members[0]), candidate, &replicas[0]);
+            for (0..64) |_| {
+                var action: Core.Action = .wait;
+                for (members, &replicas) |voter, *replica| {
+                    try std.testing.expectEqual(.wait, action);
+                    const request = try proposer.request(voter, random);
+                    const reply = try Core.Recorder.record(id, request, replica);
+                    action = try proposer.receive(voter, reply);
+                }
+                switch (action) {
+                    .decide => |value| return value,
+                    .broadcast => {},
+                    .wait => return error.MajorityDidNotRespond,
+                }
+            }
+            return error.MajorityDidNotDecide;
+        }
+
         fn broadcast(pending: *std.ArrayListUnmanaged(Delivery), proposer: *Core.Proposer, node: u8, random: std.Random) !void {
             for (0..voters) |index| {
                 const to: u8 = @intCast(index);
@@ -939,41 +968,36 @@ fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: us
         for (1..@as(usize, 1) << voters) |mask| {
             if (@popCount(mask) != quorum) continue;
             errdefer std.debug.print("Cold majority mask={b}\n", .{mask});
-            var cold_wals: [quorum]TestWal = @splat(.{ .allocator = a });
-            defer for (&cold_wals) |*wal| wal.deinit();
-            var cold: [quorum]Replica = undefined;
-            var cold_opened: usize = 0;
-            defer for (cold[0..cold_opened]) |*replica| replica.deinit();
             var members: [quorum]usize = undefined;
+            var next_members: [quorum]usize = undefined;
+            var count: usize = 0;
             for (0..voters) |offset| {
                 const voter = (offset + seed) % voters;
-                if (mask & (@as(usize, 1) << @intCast(voter)) == 0) continue;
-                const branch = &cold_wals[cold_opened];
-                for (wals[voter].rows.items) |frame| _ = try branch.append(frame);
-                cold[cold_opened] = try Replica.open(a, branch, voter + 1);
-                members[cold_opened] = voter;
-                cold_opened += 1;
+                if (mask & (@as(usize, 1) << @intCast(voter)) == 0) {
+                    next_members[offset - count] = voter;
+                } else {
+                    members[count] = voter;
+                    count += 1;
+                }
             }
-            var recovery = try Core.Proposer.init(id, @intCast(members[0]), recovery_value, &cold[0]);
-            for (0..64) |_| {
-                var action: Core.Action = .wait;
-                for (members, &cold) |voter, *replica| {
-                    try std.testing.expectEqual(.wait, action);
-                    const request = try recovery.request(voter, random);
-                    const reply = try Core.Recorder.record(id, request, replica);
-                    action = try recovery.receive(voter, reply);
-                }
-                switch (action) {
-                    .decide => |value| {
-                        try std.testing.expect(value == recovery_value or
-                            (value < recovery_value and submitted.isSet(@intCast(value))));
-                        if (chosen) |selected| try std.testing.expectEqual(selected, value);
-                        break;
-                    },
-                    .broadcast => {},
-                    .wait => return error.MajorityDidNotRespond,
-                }
-            } else return error.MajorityDidNotDecide;
+            var cold_wals: [voters]TestWal = @splat(.{ .allocator = a });
+            defer for (&cold_wals) |*wal| wal.deinit();
+            const value = try Transport.recover(members, &wals, &cold_wals, recovery_value, random);
+            try std.testing.expect(value == recovery_value or
+                (value < recovery_value and submitted.isSet(@intCast(value))));
+            if (chosen) |selected| try std.testing.expectEqual(selected, value);
+
+            // Lose the decision announcement and the recovering proposer.
+            // Only one recorder from this majority survives. The other
+            // voters reopen their original histories with no repair traffic.
+            for (members[1..]) |survivor| {
+                errdefer std.debug.print("Sole surviving recorder={d}\n", .{survivor});
+                next_members[quorum - 1] = survivor;
+                var next_wals: [voters]TestWal = @splat(.{ .allocator = a });
+                defer for (&next_wals) |*wal| wal.deinit();
+                var retry_draws = std.Random.DefaultPrng.init(seed ^ mask);
+                try std.testing.expectEqual(value, try Transport.recover(next_members, &cold_wals, &next_wals, recovery_value + 1, retry_draws.random()));
+            }
         }
     }
     // Require decisions deep enough in the protocol for the cold quorum
