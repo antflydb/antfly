@@ -96,7 +96,7 @@ function regionMap(info) {
     mark.title = "Region " + (i + 1) + " · " + region.bbox.join(", ") + " pt";
     mark.setAttribute("aria-label", mark.title);
     Object.assign(mark.style, { position: "absolute", padding: "0", minWidth: "0", minHeight: "0",
-      background: "#4194ed44", border: "1px solid #1d65ba",
+      background: "#8884", border: "1px solid #777",
       left: (l - x) / width * 100 + "%", top: (top - t) / height * 100 + "%",
       width: (r - l) / width * 100 + "%", height: (t - b) / height * 100 + "%" });
     mark.onclick = () => { label.textContent = mark.title; };

@@ -13,9 +13,7 @@
       --quiet: #586166;
       --rule: #d3d8d6;
       --tint: #e9ecea;
-      --accent: #1a4b8c;
       --mark: #ffe169;
-      --flag: #9a3412;
       --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
       --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
       --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -30,9 +28,7 @@
         --quiet: #9aa3a6;
         --rule: #2e3336;
         --tint: #24282b;
-        --accent: #8ab4f8;
         --mark: #5c4d00;
-        --flag: #fdba74;
       }
     }
     * { box-sizing: border-box; }
@@ -54,7 +50,7 @@
     a:hover { text-decoration-color: currentColor; }
     small, .quiet { color: var(--quiet); font-size: .8125rem; }
     mark { background: var(--mark); color: inherit; border-radius: 2px; padding: 0 .1em; margin: 0 -.1em; }
-    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
     .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
     /* Controls share one height, one inset and one chevron. */
@@ -79,6 +75,12 @@
       background-size: 5px 5px;
       background-repeat: no-repeat;
       cursor: pointer;
+    }
+    /* A value filled from the browser's suggestions keeps the field's own colours. */
+    input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:focus, input:autofill {
+      -webkit-text-fill-color: var(--ink);
+      caret-color: var(--ink);
+      box-shadow: 0 0 0 100vmax var(--surface) inset;
     }
     button { cursor: pointer; }
     button:hover { background-color: var(--tint); }
@@ -170,11 +172,11 @@
     .hit:hover { background: var(--tint); }
     .hit.current { background: var(--surface); }
     .where { padding-top: .2rem; color: var(--quiet); font-size: .8125rem; font-variant-numeric: tabular-nums; }
-    .hit.current .where { color: var(--accent); font-weight: 600; }
+    .hit.current .where { color: var(--ink); font-weight: 600; }
     .quote { font: 1.0625rem/1.55 var(--serif); overflow-wrap: anywhere; }
     .clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }
     .lines { white-space: pre-line; }
-    .flag { display: block; margin-top: .25rem; color: var(--flag); font: 600 .8125rem/1.4 var(--sans); }
+    .flag { display: block; margin-top: .25rem; font: 600 .8125rem/1.4 var(--sans); }
 
     #viewer {
       grid-column: 2;
