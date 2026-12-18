@@ -170,12 +170,17 @@ pub fn importPreparedIntoLiteDb(
     return importStagedIntoLiteDb(allocator, db, lite_backend, root_identity, context, null, populate);
 }
 
-/// The staged primary already contains every row. Activation resets the
-/// catalog and builds the projections. Building them on open would force
-/// activation to reopen and materialize the newly populated indexes.
-pub fn deferStagedBackfill(opts: *db_mod.OpenOptions) void {
-    opts.defer_index_backfill_on_open = true;
-    opts.defer_derived_replay_on_open = true;
+/// A private generation has a single producer. Let runUntilIdle drain
+/// text merges synchronously, so a background task cannot hold a source
+/// across the drain and race publication against closing the generation.
+/// Live owners and unrelated worker policies are unchanged.
+pub fn configureUnpublishedIndexes(opts: *db_mod.OpenOptions, staged: bool) void {
+    opts.text_merge.enabled = false;
+    if (staged) {
+        // Activation builds the projections once from authenticated rows.
+        opts.defer_index_backfill_on_open = true;
+        opts.defer_derived_replay_on_open = true;
+    }
 }
 
 /// A supplied stage consumes and authenticates the input. Populate then reads
@@ -251,9 +256,9 @@ pub fn importStagedIntoLiteDb(
     if (comptime @TypeOf(stage) != @TypeOf(null)) {
         try stage(context, allocator, &staged_backend, tmp_path, staged_opts);
         profile.markFile("stage_primary", &staged_backend);
-        deferStagedBackfill(&staged_opts);
     }
     const can_reactivate = @TypeOf(stage) != @TypeOf(null);
+    configureUnpublishedIndexes(&staged_opts, can_reactivate);
     var prepared = activated: while (true) {
         const store = staged_backend.native_docstore.?;
         store.file.page_payload_overflow.store(false, .release);

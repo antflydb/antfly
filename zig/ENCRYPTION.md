@@ -1128,6 +1128,29 @@ and medians. The benchmark checks the archive, metadata and keyrings for
 changes, then reports process high-water marks through import and close.
 Reopen, row checks and repeated searches follow those measurements.
 
+Use `--max-peak-rss-bytes` on `restore` or `compare` to check a workload
+against a measured ceiling. The report includes `memory_check` even on a
+limit failure. One excessive candidate trial fails the comparison,
+regardless of the median. The limit covers the entire process through
+close. `peak_through_verification_bytes` separately includes the subsequent
+row and search checks. This is a benchmark assertion after execution.
+Enforce deployment memory limits separately.
+
+In `--profile` and `compare` modes, native error logs during restore or
+verification also fail the run, even with matching rows. Inspect
+`native_errors` for the most recent completed phase and whether an
+outcome was uncertain. Each record represents a log line. One worker
+failure can produce multiple lines. A passing `memory_check` only covers
+RSS. Check the process exit status before accepting a run.
+
+The staged Lite generation borrows the destination resource manager.
+Primary staging, named tables and merge workers therefore contend with live
+reservations before publication. The [budget regression](pkg/antfly-embedded/src/storage/lite/restore_staging.zig)
+holds merge capacity on the live handle, checks that a competing reservation
+on the unpublished generation fails, verifies that the target stays empty
+and retries after releasing the capacity. Run it from `zig/` with
+`zig build lite-native-test -Dtest-filter="lite portable restore" -Dstrip=true -j1`.
+
 ### Post-merge qualification on macOS arm64
 
 Stripped ReleaseFast library `c29ead3bb207` and stripped Debug CLI
@@ -1198,6 +1221,67 @@ The candidate also passed 45 released-plaintext upgrade and encrypted
 file tests. Run `zig build native-catalog-payload-test -Dstrip=true -j1`
 from `zig/` for the focused transaction, allocation failure and snapshot
 checks.
+
+### Multi-gigabyte primary restore
+
+On encrypted APFS, stripped ReleaseFast library `fcfedf4a2fd5` with
+shared destination budgets exported a 2,223,192,733-byte AES-256-GCM
+archive from two encrypted tables in 67.72 seconds. Restore took
+202.13 seconds including close (29.66 process CPU seconds), peaked at
+357 MiB RSS through close and reached 360 MiB through verification.
+Every document matched after reopening. This workload excludes text
+indexes. A separate run with the earlier library `1a63d42074f0` peaked
+at 292 MiB and took 200.51 seconds. The builds used different CPU settings
+on a shared machine. The 1 GiB check is a fixture threshold.
+
+To reproduce the shared-budget run, use the ReleaseFast build command
+above with `-Dcpu=baseline` and a fresh directory on an encrypted
+volume with room for both the archive and the new generation. The
+local run used a 16 GiB sparse image.
+
+```sh
+export ANTFLY_BACKUP_WRITE_CIPHER=aes256-gcm ANTFLY_LITE_WRITE_CIPHER=aes256-gcm
+python3 scripts/bench/embedded_archive_restore.py prepare "$FIXTURE" \
+  --encrypted-source --rows 34816 --value-bytes 31744 --without-text
+python3 scripts/bench/embedded_archive_restore.py restore "$FIXTURE" \
+  --profile --max-peak-rss-bytes 1073741824
+```
+
+### Indexed restore ownership
+
+For inline text segments at least 4 KiB long, native read and write
+transactions can pin a single immutable value. The catalog, pending
+mutation and reader share it. A reader remains valid if a later merge
+deletes its segment or if the transaction closes. The writer prepares
+the snapshot against these pinned bytes before committing. A backend
+that cannot pin a record retains the copy path. File-backed segment
+sources keep their existing lease mechanism.
+
+While testing 65,536 searchable documents, a background text merge
+reported `OutcomeUnknown` between population and closure of the private
+generation. Both passes of 1,024 searches still matched. During Lite
+import the unpublished root and named tables now let the explicit idle
+drain perform text merges. Other maintenance workers retain their own
+policies. Normal background compaction applies on the published owner.
+The native tests check payload identity across publication, merge and
+reopen, including snapshots still held across replacement.
+
+Three fresh processes restored the same 204,826,678-byte encrypted
+archive on encrypted APFS with stripped ReleaseFast library `c5a11ffe9e1b`
+and baseline CPU settings. Each restored 65,536 rows with 2,048-byte
+values, retained six text segments and passed two batches of 1,024
+searches. No native errors or worker retry warnings appeared.
+
+| Trial | Restore seconds | Peak through activation (MiB) | Peak through idle drain (MiB) | 2 GiB RSS check |
+|---|---:|---:|---:|---|
+| 1 | 99.11 | 782 | 2,214 | Failed |
+| 2 | 141.91 | 743 | 1,886 | Passed |
+| 3 | 114.67 | 838 | 1,972 | Passed |
+
+All three reached their process peak by the end of `runUntilIdle`.
+The benchmark checks process RSS after execution. The first trial
+exceeded the target by 166 MiB. A consistent 2 GiB limit for indexed
+restore remains unverified.
 
 ### Index queries after an encrypted volume remount
 
@@ -11542,15 +11626,39 @@ the store ID, index enrollment and required WAL cipher.
 
 The [data drill](../scripts/kind_encrypted_data.py) places one shard on
 three QuePaxa data voters alongside three catalog voters. Each data voter
-stops in turn while the surviving pair accepts a write. An init container
-rewraps the WAL, root and group apply stores, table primary and change
-journal on the original PVC. The replacement starts with the new keys.
+stops in turn while the surviving pair accepts a write. Two init containers
+rewrap the WAL, root and group apply stores, session store, table primary
+and change journal on the original PVC. The replacement starts with the
+new keys.
 Public reads can route to a different replica. Before the first rotation,
 after each of the three data and three catalog rotations, and after cold
 recovery, the drill also reads every expected row locally on each data
 voter. It checks the shard group and placement, all six original PVC
 UIDs and the catalog table identities before proceeding. Both drills
 reject duplicate store IDs before advancing to another voter.
+
+For both catalog and data voters, `prepare-rotation` authenticates all
+predecessor envelopes before changing the first one. The separate `rotate`
+process resumes at that durable boundary. For each remaining store it
+checks the predecessor key before deciding whether to rewrap. Every store
+must reject its predecessor and authenticate with the successor. Reconcile
+both container logs in inventory order before advancing. Missing original
+receipts make the drill inconclusive even if the successor opens every
+store. [Offline tests](../scripts/test_kind_recovery.py) simulate process
+exit after each write and retry the resume script. A failed Pod still
+requires orchestration to retain the original receipts and restart the
+correct step.
+
+With the two-stage scripts, the previously qualified Linux arm64 package
+`9dfb7c70c826` passed the Lite recovery, catalog rotation, data rotation
+and replacement-volume drills on three local kind v1.37.0 nodes. The
+catalog drill completed three outage writes. The data drill verified six
+rejoins, 18 data and six catalog rewraps, three isolated data reopens and
+eight writes. The volume drill then exercised the same workflow from
+scratch, verified 24 envelopes across six replacement volumes and read
+all nine rows locally on each data voter. These runs qualify the scripts
+with that binary. They do not exercise a Kubernetes restart during an init
+container or the new Lite memory accounting.
 
 The `rolling_checks` array records each completed rejoin in order with
 the voter, PVC UIDs and table count. The data drill also records the

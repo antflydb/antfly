@@ -274,6 +274,23 @@ def parse_profile(stderr):
     return events
 
 
+def native_errors(stderr):
+    """Keep only the phase and error class, never raw log lines in JSON."""
+    previous = None
+    failures = []
+    for line in stderr.splitlines():
+        if line.startswith("antfly_lite_restore phase="):
+            previous = line.split()[1].removeprefix("phase=")
+        elif line.lstrip().startswith(("error:", "error(")):
+            failures.append(
+                {
+                    "after_phase": previous,
+                    "outcome_unknown": "OutcomeUnknown" in line,
+                }
+            )
+    return failures
+
+
 def profiled_restore(root, destination=None, file_keyring=None, *, library=None):
     # Use a separate process so native diagnostics and RSS belong to one
     # restore. Its internal timer still excludes startup and verification.
@@ -297,6 +314,7 @@ def profiled_restore(root, destination=None, file_keyring=None, *, library=None)
         result.check_returncode()
     report = json.loads(result.stdout)
     report["restore_phases"] = parse_profile(result.stderr)
+    report["native_errors"] = native_errors(result.stderr)
     report["worker_retry_warnings"] = result.stderr.count(
         "derived worker retrying recoverable failure"
     )
@@ -375,6 +393,13 @@ def emit_report(report, limit, *, paired=False):
             "passed": max(peaks) <= limit,
         }
     print(json.dumps(report))
+    measured = (
+        (row for rows in report["trials"].values() for row in rows)
+        if paired
+        else (report,)
+    )
+    if any(row.get("native_errors") for row in measured):
+        raise SystemExit("native errors during profiled restore or verification")
     if limit is not None and not report["memory_check"]["passed"]:
         raise SystemExit("restore exceeded --max-peak-rss-bytes")
 

@@ -1982,6 +1982,17 @@ test "lite portable generation scavenging reaps stale data and lease-only crashe
     try std.Io.Dir.cwd().access(io, active_resize, .{});
 }
 
+test "lite portable restore gives text merge ownership to the explicit drain" {
+    for ([_]bool{ false, true }) |staged| {
+        var opts = db_mod.OpenOptions{ .text_merge = .{ .enabled = true }, .start_optional_runtime_workers = true };
+        @import("portable_restore.zig").configureUnpublishedIndexes(&opts, staged);
+        try std.testing.expect(!opts.text_merge.enabled);
+        try std.testing.expect(opts.start_optional_runtime_workers);
+        try std.testing.expectEqual(staged, opts.defer_index_backfill_on_open);
+        try std.testing.expectEqual(staged, opts.defer_derived_replay_on_open);
+    }
+}
+
 test "lite portable restore shares destination budgets across rejection and retry" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

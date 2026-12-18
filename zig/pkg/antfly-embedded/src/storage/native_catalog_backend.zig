@@ -1558,6 +1558,26 @@ pub const Backend = struct {
             self.pending = resolved;
         }
 
+        pub fn pinValue(self: *NamespaceTxn, namespace: backend_types.Namespace, key: []const u8) !?backend_erased.PinnedValue {
+            if ((self.backend.tipReads() and isTipNamespace(namespace.name)) or isStagedOnly(namespace.name)) return null;
+            const rc = self.rc orelse return error.TransactionClosed;
+            const lease = rc.state.tree.retainValue(namespace.name, key) orelse return null;
+            errdefer lease.release(self.allocator);
+            const Pin = struct {
+                allocator: Allocator,
+                lease: ordered.ValueLease,
+
+                fn release(ptr: *anyopaque) void {
+                    const owner: *@This() = @ptrCast(@alignCast(ptr));
+                    owner.lease.release(owner.allocator);
+                    owner.allocator.destroy(owner);
+                }
+            };
+            const owner = try self.allocator.create(Pin);
+            owner.* = .{ .allocator = self.allocator, .lease = lease };
+            return .{ .owner = owner, .bytes = lease.bytes(), .release = Pin.release };
+        }
+
         pub fn get(self: *NamespaceTxn, namespace: backend_types.Namespace, key: []const u8) ![]const u8 {
             if (self.backend.tipReads() and isTipNamespace(namespace.name)) return self.getAtTip(namespace, key);
             const value = try self.rc.?.state.get(namespace, key);
@@ -2026,6 +2046,36 @@ test "native catalog backend supports prefix cursors over a namespace" {
         found = try cursor.next();
     }
     try std.testing.expectEqual(@as(usize, 2), count);
+}
+
+test "native catalog erased pins outlive rollback and removal without holding a transaction" {
+    const a = std.testing.allocator;
+    var sink = TestSink{ .allocator = a };
+    defer sink.deinit();
+    var backend = try Backend.init(a, .{ .sink = sink.sink(), .scope = "segments" });
+    defer backend.close();
+    var runtime = try backend.runtimeNamespaceStore(a);
+    defer runtime.deinit();
+    const ns: backend_types.Namespace = .{ .name = "segments" };
+    const value: [ordered.min_lease_bytes]u8 = @splat(41);
+    var seed = try runtime.beginWrite();
+    try seed.put(ns, "k", &value);
+    try seed.commit();
+    var read = try runtime.beginRead();
+    const committed = (try read.pinValue(ns, "k")).?;
+    defer committed.release(committed.owner);
+    read.abort();
+    var txn = try runtime.beginWrite();
+    const updated: [value.len]u8 = @splat(99);
+    try txn.put(ns, "k", &updated);
+    const uncommitted = (try txn.pinValue(ns, "k")).?;
+    defer uncommitted.release(uncommitted.owner);
+    txn.abort();
+    var remove = try runtime.beginWrite();
+    try remove.delete(ns, "k");
+    try remove.commit();
+    try std.testing.expectEqualSlices(u8, &value, committed.bytes);
+    try std.testing.expectEqualSlices(u8, &updated, uncommitted.bytes);
 }
 
 test "native catalog backend pins pending segment values independently through replacement and deletion" {

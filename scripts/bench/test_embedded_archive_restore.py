@@ -223,3 +223,23 @@ def test_missing_measurement_never_passes_limit(peak):
 
     with pytest.raises(ValueError, match="RSS measurement"):
         emit_report({"peak_rss_bytes": peak}, 1024)
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_completed_restore_with_worker_error_is_not_qualified(capsys, paired):
+    import json
+    from embedded_archive_restore import emit_report, native_errors
+
+    log = profile() + "\nerror: text merge worker failed: OutcomeUnknown\n"
+    failures = native_errors(log)
+    assert failures == [{"after_phase": "publish_generation", "outcome_unknown": True}]
+    assert not native_errors("warning: recoverable worker retry")
+    trial = {"native_errors": failures, "peak_rss_bytes": 10}
+    report = (
+        {"trials": {"candidate": [trial], "baseline": [{"native_errors": []}]}}
+        if paired
+        else trial
+    )
+    with pytest.raises(SystemExit, match="native errors"):
+        emit_report(report, 20, paired=paired)
+    assert json.loads(capsys.readouterr().out)["memory_check"]["passed"]

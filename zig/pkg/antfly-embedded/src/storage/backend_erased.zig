@@ -822,6 +822,14 @@ pub const CurrentScanTxn = struct {
     }
 };
 
+/// Immutable bytes independent of transaction lifetime. Release the owner
+/// exactly once. A backend may decline a pin and leave copying to the caller.
+pub const PinnedValue = struct {
+    bytes: []const u8,
+    owner: *anyopaque,
+    release: *const fn (*anyopaque) void,
+};
+
 pub const NamespaceReadTxn = struct {
     allocator: Allocator,
     ptr: *anyopaque,
@@ -833,8 +841,14 @@ pub const NamespaceReadTxn = struct {
         get: *const fn (*anyopaque, backend_types.Namespace, []const u8) anyerror![]const u8,
         get_many_sorted: ?*const fn (*anyopaque, backend_types.Namespace, []const []const u8, []?[]const u8) anyerror!void = null,
         open_cursor: ?*const fn (Allocator, *anyopaque, backend_types.Namespace) anyerror!Cursor = null,
+        pin_value: ?*const fn (*anyopaque, backend_types.Namespace, []const u8) anyerror!?PinnedValue = null,
     };
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
+
+    pub fn pinValue(self: *NamespaceReadTxn, namespace: backend_types.Namespace, key: []const u8) !?PinnedValue {
+        const pin = self.vtable.pin_value orelse return null;
+        return try BoundaryAbi.call("pin_value", self.boundary_dispatch, pin, .{ self.ptr, namespace, key });
+    }
 
     pub fn abort(self: *NamespaceReadTxn) void {
         self.vtable.abort(self.allocator, self.ptr);
@@ -1019,8 +1033,14 @@ pub const NamespaceWriteTxn = struct {
         /// pending-mutation list (today, `.native_catalog`). See
         /// `NamespaceWriteTxn.pendingMutations`.
         pending_mutations: ?*const fn (Allocator, *anyopaque) anyerror![]const PendingMutation = null,
+        pin_value: ?*const fn (*anyopaque, backend_types.Namespace, []const u8) anyerror!?PinnedValue = null,
     };
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
+
+    pub fn pinValue(self: *NamespaceWriteTxn, namespace: backend_types.Namespace, key: []const u8) !?PinnedValue {
+        const pin = self.vtable.pin_value orelse return null;
+        return try BoundaryAbi.call("pin_value", self.boundary_dispatch, pin, .{ self.ptr, namespace, key });
+    }
 
     pub fn abort(self: *NamespaceWriteTxn) void {
         self.vtable.abort(self.allocator, self.ptr);
@@ -2201,6 +2221,10 @@ pub fn namespaceReadTxnFrom(
             unbox(ptr).requestAbort();
         }
 
+        fn pinValue(ptr: *anyopaque, namespace: backend_types.Namespace, key: []const u8) anyerror!?PinnedValue {
+            return try unbox(ptr).handle.pinValue(try mapNamespace(namespace), key);
+        }
+
         fn get(ptr: *anyopaque, namespace: backend_types.Namespace, key: []const u8) anyerror![]const u8 {
             return try unbox(ptr).handle.get(try mapNamespace(namespace), key);
         }
@@ -2233,6 +2257,7 @@ pub fn namespaceReadTxnFrom(
         .ptr = box_ptr,
         .vtable = &.{
             .abort = vt.abort,
+            .pin_value = if (@hasDecl(Handle, "pinValue")) vt.pinValue else null,
             .get = vt.get,
             .get_many_sorted = vt.getManySorted,
             .open_cursor = if (@hasDecl(Handle, "openCursor")) vt.openCursor else null,
@@ -2366,6 +2391,10 @@ pub fn namespaceWriteTxnFrom(
             try unbox(ptr).commit();
         }
 
+        fn pinValue(ptr: *anyopaque, namespace: backend_types.Namespace, key: []const u8) anyerror!?PinnedValue {
+            return try unbox(ptr).handle.pinValue(try mapNamespace(namespace), key);
+        }
+
         fn get(ptr: *anyopaque, namespace: backend_types.Namespace, key: []const u8) anyerror![]const u8 {
             return try unbox(ptr).handle.get(try mapNamespace(namespace), key);
         }
@@ -2413,6 +2442,7 @@ pub fn namespaceWriteTxnFrom(
         .vtable = &.{
             .abort = vt.abort,
             .commit = vt.commit,
+            .pin_value = if (@hasDecl(Handle, "pinValue")) vt.pinValue else null,
             .get = vt.get,
             .get_many_sorted = if (@hasDecl(Handle, "getManySorted")) vt.getManySorted else null,
             .put = vt.put,
