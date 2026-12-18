@@ -3607,7 +3607,27 @@ def main(argv=None):
         }
         for c in copies
     ]
-    # A later scan may take long enough for an earlier staged copy to change.
+    report = {"inventory_sha256": hashlib.sha256(raw).hexdigest(), "copies": results}
+
+    def reconcile_coverage():
+        if args.require_complete_native_repositories:
+            report["repository_coverage"] = reconcile_native_repositories(
+                repositories,
+                repository_snapshots,
+                copies,
+                results,
+                args.inventory.parent,
+            )
+        if directory_snapshots:
+            report["directory_envelope_coverage"] = reconcile_directory_envelopes(
+                directory_snapshots, copies, results, args.inventory.parent
+            )
+
+    # Exhaustive root walks can outlive an input keyring, signature or
+    # recovery policy. Check all sources after those walks, including
+    # inputs outside the roots. Recompute affected verdicts on failure.
+    reconcile_coverage()
+    changed = False
     for result in results:
         source = verified_sources.get(result["ref"])
         if source is None:
@@ -3618,24 +3638,14 @@ def main(argv=None):
         except OSError:
             pass
         mark_unverified(result, "source_changed")
+        changed = True
+    if changed:
+        reconcile_coverage()
     reconcile_index_control_members(copies, results)
 
     statuses = {r["status"] for r in results}
-    report = {"inventory_sha256": hashlib.sha256(raw).hexdigest(), "copies": results}
-    if args.require_complete_native_repositories:
-        coverage = reconcile_native_repositories(
-            repositories, repository_snapshots, copies, results, args.inventory.parent
-        )
-        report["repository_coverage"] = coverage
-        if any(root["status"] == "unverified" for root in coverage):
-            statuses.add("unverified")
-    if directory_snapshots:
-        coverage = reconcile_directory_envelopes(
-            directory_snapshots, copies, results, args.inventory.parent
-        )
-        report["directory_envelope_coverage"] = coverage
-        if any(root["status"] == "unverified" for root in coverage):
-            statuses.add("unverified")
+    for field in ("repository_coverage", "directory_envelope_coverage"):
+        statuses.update(root["status"] for root in report.get(field, ()))
     if records_path is not None:
         report["destruction_records_sha256"] = records_digest
     if len(retiring_keys) == 1:

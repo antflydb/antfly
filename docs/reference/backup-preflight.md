@@ -229,6 +229,12 @@ and its digests independently of the files being checked. For a retained
 `directory.key`, also supply the directory's enrolled `owner` from the
 catalog. Record each independently wrapped directory, including shard owners.
 
+Keep recovery keyrings, signature sets and policies fixed until the audit
+finishes, including those outside the staged roots. After the repository
+and directory scans, the verifier rechecks each copy's inputs. A changed
+input produces `source_changed` and blocks retirement. Repeat the audit
+with a consistent set of inputs before acting on its results.
+
 For AFE, AFLite, artifact roots, replication spools, lake caches or directory envelope copies that need different keyrings,
 set `recovery_profile` on each inventory entry and supply a trusted
 `--keyring-profiles` JSON file. Each named profile contains `keyring` with an

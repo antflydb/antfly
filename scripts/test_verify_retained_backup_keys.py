@@ -145,6 +145,32 @@ def native_audit_args(inventory, retiring):
     return args if retiring is None else [*args, "--retiring-key", retiring]
 
 
+@pytest.mark.parametrize(
+    "name", ["catalog", "shards", "active-policy", "manifest.sigset"]
+)
+def test_native_rechecks_trust_inputs_after_coverage(
+    native_inventory, monkeypatch, capsys, name
+):
+    inventory, _, _, _ = native_inventory
+    original = retention.reconcile_native_repositories
+
+    def change_after_scan(*args):
+        coverage = original(*args)
+        (inventory.parent / name).write_bytes(b"changed")
+        return coverage
+
+    monkeypatch.setattr(retention, "reconcile_native_repositories", change_after_scan)
+    args = [
+        *native_audit_args(inventory, "retiring"),
+        "--require-complete-native-repositories",
+    ]
+    assert retention.main(args) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "unverified"
+    assert report["copies"][0]["reason"] == "source_changed"
+    assert report["repository_coverage"][0]["status"] == "unverified"
+
+
 def test_pinned_native_repository_reconciles_independently_verified_streams(
     native_inventory, capsys
 ):
@@ -329,6 +355,7 @@ PROTECTED_STORES = (
         ("duplicate", 2, "incomplete_directory_envelopes"),
         ("changed", 2, "directory_envelope_contents_changed"),
         ("new_envelope", 2, "directory_envelope_contents_changed"),
+        ("late_rotation", 2, "unverified_directory_envelope"),
         ("bad_digest", 2, "unverified_directory_envelope"),
         ("symlink", 2, "invalid_directory_envelope_layout"),
         ("empty", 2, "empty_directory_envelope_root"),
@@ -428,6 +455,15 @@ def test_directory_envelope_coverage(
     inventory = tmp_path / "inventory.json"
     inventory.write_text(json.dumps(dict(version=1, copies=entries)))
     monkeypatch.setattr(retention.subprocess, "run", verify_envelope)
+    if scenario == "late_rotation":
+        original = retention.reconcile_directory_envelopes
+
+        def rotate(*args):
+            coverage = original(*args)
+            ring.write_bytes(b"new keyring")
+            return coverage
+
+        monkeypatch.setattr(retention, "reconcile_directory_envelopes", rotate)
     assert (
         retention.main(
             [
