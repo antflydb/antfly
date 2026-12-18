@@ -700,7 +700,12 @@ writes per second while the other profiles measure mixed operations per
 second. The runner retains individual logs and writes `comparison.json`
 only after every trial passes cold verification. The report includes the
 commands, throughput, latency percentiles, voter resources and interruption
-timings. These trials use three live voters per group.
+timings. These trials start with three live voters per group. After each
+cold verification and process shutdown, `retained_storage` records logical
+file sizes under each voter's data or metadata directory, including the
+offline voter. The totals exclude process logs and symlinks. They measure
+retained files at that cut. Write traffic, filesystem allocation and time
+spent in fsync need separate measurements.
 
 #### Voter CPU and memory during live traffic
 

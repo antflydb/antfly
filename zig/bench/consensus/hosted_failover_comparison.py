@@ -116,6 +116,30 @@ def verify(rows, engine, profile):
         raise ValueError("Incomplete cold data or catalog verification")
 
 
+def retained_storage(root):
+    """Measure logical bytes after shutdown, outside the timed workload."""
+    result = {}
+    for role, names in (
+        ("metadata", ("1", "2", "3")),
+        ("data", ("data-100", "data-101", "data-102")),
+    ):
+        sizes = {}
+        for name in names:
+            home = root / name / role
+            if not home.is_dir() or home.is_symlink():
+                raise ValueError(f"Missing voter directory: {home}")
+            size = sum(
+                path.stat().st_size
+                for path in home.rglob("*")
+                if not path.is_symlink() and path.is_file()
+            )
+            if size == 0:
+                raise ValueError(f"Empty voter directory: {home}")
+            sizes[home.parent.name] = size
+        result[role] = {"voters": sizes, "total_bytes": sum(sizes.values())}
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -151,6 +175,7 @@ def main():
                         stdout=stream,
                         stderr=subprocess.STDOUT,
                     )
+                    storage = retained_storage(Path(root))
                 if digest(binary) != expected:
                     raise ValueError("Server executable changed during trial")
                 rows = [
@@ -160,7 +185,12 @@ def main():
                 ]
                 verify(rows, engine, profile)
                 trials.append(
-                    {"label": label, "command": command, "observations": rows}
+                    {
+                        "label": label,
+                        "command": command,
+                        "observations": rows,
+                        "retained_storage": storage,
+                    }
                 )
     # Publish a comparison only when every pair passed cold verification.
     (output / "comparison.json").write_text(
