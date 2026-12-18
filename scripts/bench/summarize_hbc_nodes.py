@@ -63,9 +63,23 @@ def node_trial(text, policy, cold, *, small_delta=False):
             rows,
             rf"info: dense posting checkpoint published .*sequence={end} bytes=([1-9]\d*) .*wal_prefix_bytes=([1-9]\d*) .*",
         )
+        if policy in ("full", "delta", "window"):
+            kind = "full" if full else "delta"
+            start = one(
+                rows,
+                rf"info: dense posting checkpoint build started generation=(\d+) sequence={end} wal_prefix_bytes={publication[2]} kind={kind} chain_deltas={0 if full else i - 1} .*trigger=explicit .*changed_scan_keys=(\d+) node_count=([1-9]\d*) attempt=(\d+_\d+)",
+            )
+            one([publication[0]], rf".*generation={start[1]} .*attempt={start[4]} .*")
+            changed, nodes = int(start[2]), int(start[3])
+            if changed < nodes - nodes // 4:
+                raise ValueError("not a broad checkpoint")
+        else:
+            changed = nodes = None
         cycles.append(
             {
                 "through": end,
+                "changed_scan_keys": changed,
+                "node_count": nodes,
                 "checkpoint_ms": int(io[1]) / 1e6,
                 "checkpoint_read_bytes": int(io[2]),
                 "output_bytes": int(publication[1]),
@@ -155,6 +169,13 @@ def node_trial(text, policy, cold, *, small_delta=False):
     return sample, stamps, metrics
 
 
+def cycle_signature(metrics, *, include_output=False):
+    fields = ("wal_bytes", "changed_scan_keys", "node_count")
+    if include_output:
+        fields += ("output_bytes",)
+    return tuple(tuple(c[field] for field in fields) for c in metrics["cycles"])
+
+
 def screen(folder, cold, *, small_delta=False, layouts=False):
     read = verified_reader(folder)
     order = ["delta", "full", "full", "delta"] if layouts else ORDER
@@ -170,14 +191,17 @@ def screen(folder, cold, *, small_delta=False, layouts=False):
     if len({(h, tuple(ids)) for h, ids, _ in trials}) != 1:
         raise ValueError("input or ordered results changed")
     rows = [m for _, _, m in trials]
+    if layouts and len({cycle_signature(m) for m in rows}) != 1:
+        raise ValueError("different sealed WAL sizes or mutation breadth")
     if layouts and any(
-        [c["wal_bytes"] for c in m["cycles"]]
-        != [c["wal_bytes"] for c in rows[0]["cycles"]]
-        for m in rows[1:]
-    ):
-        raise ValueError("different sealed WAL sizes")
-    if layouts and any(
-        len({m["output bytes"] for m in rows if m["policy"] == kind}) != 1
+        len(
+            {
+                cycle_signature(m, include_output=True)
+                for m in rows
+                if m["policy"] == kind
+            }
+        )
+        != 1
         for kind in ("delta", "full")
     ):
         raise ValueError("inconsistent layout output")
@@ -201,14 +225,15 @@ def screen(folder, cold, *, small_delta=False, layouts=False):
     }
 
 
-def compare_windows(folder, reference):
-    result = screen(reference, True, small_delta=True, layouts=True)
+def append_windows(result, folder, reference, *, comparison_build=False):
     read = verified_reader(folder)
     if read("order").split() != ["window", "window"]:
         raise ValueError("expected two window runs")
-    for kind in ("binary", "sample"):
-        if read(kind + ".sha256")[:64] != result[kind + "_sha256"]:
-            raise ValueError("unmatched " + kind)
+    binary = read("binary.sha256")[:64]
+    if (binary != result["binary_sha256"]) != comparison_build:
+        raise ValueError("unexpected window binary identity")
+    if read("sample.sha256")[:64] != result["sample_sha256"]:
+        raise ValueError("unmatched sample")
     ref = verified_reader(reference)
     source = one(ref("1-delta.log").splitlines(), r"quick_input .*")[0]
     for i in (1, 2):
@@ -216,20 +241,27 @@ def compare_windows(folder, reference):
         if one(log.splitlines(), r"quick_input .*")[0] != source:
             raise ValueError("changed input")
         _, stamps, metrics = node_trial(log, "window", True, small_delta=True)
-        if (
-            stamps != result["ordered"]
-            or metrics["output bytes"] != result["trials"][0]["output bytes"]
-        ):
+        if stamps != result["ordered"] or cycle_signature(
+            metrics, include_output=True
+        ) != cycle_signature(result["trials"][0], include_output=True):
             raise ValueError("patch batching changed results or output size")
+        metrics["binary_sha256"] = binary
+        if comparison_build:
+            metrics["policy"] = "window_candidate"
         result["trials"].append(metrics)
+
+
+def compare_windows(folder, reference, candidate=None):
+    result = screen(reference, True, small_delta=True, layouts=True)
+    append_windows(result, folder, reference)
+    if candidate is not None:
+        append_windows(result, candidate, reference, comparison_build=True)
     return result
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "layouts-window":
-        print(
-            json.dumps(compare_windows(Path(sys.argv[2]), Path(sys.argv[3])), indent=2)
-        )
+    if len(sys.argv) in (4, 5) and sys.argv[1] == "layouts-window":
+        print(json.dumps(compare_windows(*map(Path, sys.argv[2:])), indent=2))
         sys.exit(0)
     profiles = ("nodes", "cold-nodes", "small-delta-nodes", "layouts")
     if len(sys.argv) != 3 or sys.argv[1] not in profiles:

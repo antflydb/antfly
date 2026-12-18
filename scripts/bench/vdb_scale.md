@@ -4947,3 +4947,73 @@ over three checkpoints. Neither result establishes a sustained throughput
 win. The without-eviction checksum list was recreated from the six retained
 logs after the original runner failed at finalization. Treat those results
 as diagnostic.
+
+### Broad mutations in small batches
+
+The small-increment node screen on the same engine reproduced the cliff.
+The two control trials spent 66.53–68.12 of 75.02–75.46 checkpoint seconds
+in quantized base lookup. The six trials sustained 36.94–37.40 inserts/s
+including checkpoints. Neither node optimization addressed the main cost.
+
+The layout screen used engine ac9c323bcb and the same benchmark driver
+for both arms. The public sample SHA-256 was
+`3840495efad2296b1aba3729b6f4d979198a89898a3e8f93a68bfcf12304d248`.
+The increments changed 231/236, 238/249 and 254/259 scan keys relative
+to the node count. Even though each batch added only about 4% more rows,
+the checkpoint touched almost the entire tree. Each run sealed the same
+8,705,946, 9,684,044 and 9,086,680 WAL bytes. The harness explicitly
+requested each layout. The automatic WAL trigger has a separate size gate.
+
+| Across three increments unless specified | Delta | Full |
+|---|---:|---:|
+| Device reads during checkpoints | 22,521 | 1,297 |
+| Checkpoint seconds | 75.27–75.56 | 4.29–4.30 |
+| Segment output bytes | 104,320,649 | 99,193,641 |
+| Inserts/s including checkpoints | 36.94–37.12 | 351.77–355.12 |
+| Final ingestion search p95 (ms) | 2.03–5.61 | 1.64–1.65 |
+| Final pre-checkpoint search p95 (ms) | 1.73–1.89 | 1.66–1.75 |
+| Final checkpoint search p95 (ms) | 1.74–1.90 | 1.72–1.93 |
+| Final published search p95 (ms) | 1.59–1.88 | 1.53–1.56 |
+| Reopen and search (s) | 3.01–3.02 | 0.90–0.91 |
+| Peak cgroup memory (MiB) | 911–913 | 901–933 |
+
+All four trials preserved the ordered probes at each boundary and after
+reopen. In the separate quality run, the two layouts produced identical
+ordered IDs for all 256 held-out queries at each boundary. Both had
+2,557 of 2,560 hits against the exhaustive cosine cutoff (99.88%
+recall@10) after the last publication, after maintenance and after reopen.
+The repeated physical counts support testing broad rewrites at
+scale. Search times are descriptive. The trials shared a host with other
+builds and have too few independent repetitions for a 5% regression test.
+
+To compare another engine build against the same window runs, use the
+same sample and driver, rerun only the `layouts-window` profile into a
+new directory and pass that directory as the last argument below.
+
+```bash
+python3 -B scripts/bench/summarize_hbc_nodes.py layouts-window \
+  "$out/layouts-window" "$out/layouts" "$out/candidate-window"
+```
+
+This mode requires a distinct candidate binary. Both candidate runs must
+use the same public sample, match the ordered hashes and preserve sealed
+WAL and output sizes in each cycle. Keep both binary hashes with the
+results and review the engine diff before attributing any difference.
+
+On the same build as the layout screen, grouping quantized patch reads
+reduced the ordinary delta's 22,521 reads to 2,681–2,687. Checkpoint
+time fell to 8.86–8.87 s, with 194–196 inserts/s including checkpoints.
+The reduction in operations came at the cost of more data transferred
+(97,845,248 versus 92,700,672 bytes). Full rewrites read 6,963,200 bytes
+and still finished sooner. These are cgroup reads during checkpoints.
+They include searches and exclude eviction, initial loading and the
+separate post-publication probes. They do not measure total storage
+traffic over a production migration.
+
+The isolated-leaf extension at d8f986736d produced 2,691–2,698 reads,
+8.85–8.89 s and 191–195 inserts/s with identical ordered probes and
+output sizes. Both versions issued 30 positional windows and grouped
+11 delta reads per run. The broad fixture shows no additional benefit
+from handling isolated leaves. A focused test checks that a single cold
+leaf uses one bounded read, rejects a corrupt payload and falls back to
+mapped access on a warm prefix. Sparse device performance remains open.

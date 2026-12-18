@@ -92,9 +92,7 @@ class TestCycles(unittest.TestCase):
             )
         return source
 
-    def test_grouped_reads_must_execute_and_match_the_chain(self):
-        from summarize_hbc_nodes import node_trial
-
+    def window_receipt(self, *, invalid_first=False):
         source = (
             self.budget_receipt()
             .replace("node_budget=1", "quick_layout full=false\nnode_budget=0")
@@ -107,13 +105,27 @@ class TestCycles(unittest.TestCase):
                 "window_calls=1 edge_hint_bytes=0 direct_node",
             )
         )
-        with self.assertRaises(ValueError):
-            node_trial(source, "window", True)
-        source = source.replace(
+        for i, end in enumerate((12288, 20480, 28672), 1):
+            trigger = f"info: dense checkpoint patch costs sequence={end}"
+            source = source.replace(
+                trigger,
+                f"info: dense posting checkpoint build started generation=3 sequence={end} wal_prefix_bytes=1600 kind=delta chain_deltas={i - 1} trigger=explicit changed_scan_keys=3 node_count=4 attempt=10_{i}\n"
+                + trigger,
+            )
+        if invalid_first:
+            return source
+        return source.replace(
             "delta_prime_calls=2 delta_prime_bytes=8192 delta_group_calls=1",
             "delta_prime_calls=0 delta_prime_bytes=0 delta_group_calls=0",
             1,
         )
+
+    def test_grouped_reads_must_execute_and_match_the_chain(self):
+        from summarize_hbc_nodes import node_trial
+
+        with self.assertRaises(ValueError):
+            node_trial(self.window_receipt(invalid_first=True), "window", True)
+        source = self.window_receipt()
         self.assertEqual(node_trial(source, "window", True)[2]["delta_group_calls"], 2)
         with self.assertRaises(ValueError):
             node_trial(source, "delta", True)
@@ -123,6 +135,44 @@ class TestCycles(unittest.TestCase):
                 "window",
                 True,
             )
+
+    def test_window_candidate_requires_distinct_build_and_equal_cycle_sizes(self):
+        from summarize_hbc_nodes import append_windows, node_trial
+
+        text = self.small_receipt(self.window_receipt())
+        _, stamps, metrics = node_trial(text, "window", True, small_delta=True)
+        result = {
+            "trials": [metrics],
+            "binary_sha256": "a" * 64,
+            "sample_sha256": "b" * 64,
+            "ordered": stamps,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            files = {
+                "binary.sha256": "c" * 64 + "  binary",
+                "sample.sha256": "b" * 64 + "  sample",
+                "order": "window window",
+                "1-window.log": text,
+                "2-window.log": text,
+                "1-delta.log": text,
+            }
+            for name, data in files.items():
+                (folder / name).write_text(data)
+            (folder / "SHA256SUMS").write_text(
+                "".join(
+                    f"{hashlib.sha256(data.encode()).hexdigest()}  {name}\n"
+                    for name, data in files.items()
+                )
+            )
+            with self.assertRaisesRegex(ValueError, "binary identity"):
+                append_windows(result, folder, folder)
+            append_windows(result, folder, folder, comparison_build=True)
+            self.assertEqual(result["trials"][-1]["binary_sha256"], "c" * 64)
+            metrics["cycles"][0]["output_bytes"] += 1
+            metrics["cycles"][1]["output_bytes"] -= 1
+            with self.assertRaisesRegex(ValueError, "output size"):
+                append_windows(result, folder, folder, comparison_build=True)
 
     def test_node_screen_requires_residency_and_matching_attempt(self):
         from summarize_hbc_nodes import node_trial
@@ -153,8 +203,8 @@ class TestCycles(unittest.TestCase):
             with self.subTest(old=old), self.assertRaises(ValueError):
                 node_trial(source.replace(old, new, 1), "budget", True)
 
-    def small_receipt(self):
-        text = receipt().replace(
+    def small_receipt(self, source=None):
+        text = (source or receipt()).replace(
             "quick_allocator process=true",
             "quick_allocator process=true\nquick_tree prefix=25600 leaf=168 branch=168 rerank=boundary width=1008 epsilon=7",
         )
@@ -181,13 +231,22 @@ class TestCycles(unittest.TestCase):
             )
             .replace(
                 "kind=delta wal=0 edge_hint_bytes=512 end",
-                "kind=full wal_prefix_bytes=1600 edge_hint_bytes=0 direct_node_bytes=0 end",
+                "kind=full wal_prefix_bytes=1600 attempt=10_1 edge_hint_bytes=0 direct_node_bytes=0 end",
             )
             .replace(
                 "quick_ingest rows=",
                 "quick_evicted segment=0 pages=10 bytes=40960\nquick_ingest rows=",
             )
         )
+        for end in (26624, 27648, 28672):
+            trigger = (
+                f"info: dense posting checkpoint published generation=3 sequence={end}"
+            )
+            source = source.replace(
+                trigger,
+                f"info: dense posting checkpoint build started generation=3 sequence={end} wal_prefix_bytes=1600 kind=full chain_deltas=0 trigger=explicit changed_scan_keys=3 node_count=4 attempt=10_1\n"
+                + trigger,
+            )
         sample, _, metrics = node_trial(source, "full", True, small_delta=True)
         self.assertEqual(sample, "abc")
         self.assertEqual(metrics["wal_bytes"], 4800)
@@ -197,6 +256,8 @@ class TestCycles(unittest.TestCase):
             [c["through"] for c in metrics["cycles"]], [26624, 27648, 28672]
         )
         for old, new in (
+            ("changed_scan_keys=3", "changed_scan_keys=2"),
+            ("attempt=10_1", "attempt=20_1"),
             ("quick_layout full=true", "quick_layout full=false"),
             ("kind=full wal_prefix", "kind=delta wal_prefix"),
             ("quick_evicted segment=0", "quick_evicted segment=1"),
