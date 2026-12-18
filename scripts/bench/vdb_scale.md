@@ -5543,3 +5543,28 @@ that evidence. Neither proves a checkpoint disappeared. Use all
 checkpoint bytes per inserted row through shutdown, guest writes,
 convergence and recovery to assess net savings. A failed, mismatched
 or incomplete resumption requires review.
+
+Warm latency comparisons retain submission-order timings for 32 fixed
+queries. Each of 10,000 paired bootstrap draws resamples query positions
+and keeps all repetitions together across arms. Compare the ratio of the
+two nearest-rank p95s. A 95% interval entirely above +5% flags a
+regression, entirely below passes, and touching or crossing +5% is
+inconclusive. These intervals capture variation across the sampled
+queries within a trial. They cannot establish repeatability across runs
+or isolate shared device stalls. Keep absolute latency, throughput and
+correctness gates separate. Historical receipts without raw samples
+retain point-estimate review flags only.
+
+### Restart audit
+
+Use `--recovery-audit documents` on every arm to scan the replacement
+table after the timed restart and search measurements. The audit checks
+each expected key exactly once, including the restored seed, and compares
+all synthetic fields. Use `--recovery-audit vectors` on final qualification
+to compare each supplied embedding with the source as little-endian
+float32 bytes using SHA-256. The latter adds up to 160 MB of host-side
+hashes and scans the embedding payloads after timing. Record audit time
+and guest I/O separately. Both scans precede the second shutdown, so
+compare shutdown only between like audit modes. Sample mode retains the
+historical witness checks and cannot prove complete recovery. These are
+clean-restart checks. Crash recovery requires separate fault injection.

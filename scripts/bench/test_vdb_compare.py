@@ -1813,6 +1813,100 @@ class CompareTests(unittest.TestCase):
             records[2]["system"] = {}
             self.assertIsNone(summarize())
 
+    def test_paired_warm_gate_preserves_query_clusters(self):
+        def measure(x):
+            return {"ordered_ms": x, "ms": summary(x), "qps": 250}
+
+        for _, m in self.inputs.values():
+            m["warm_after"]["1"] = measure([20] * 256)
+        wave = self.inputs["incremental"][1]["warm_after"]
+        for lat, decision in (
+            ([20] * 32, "pass"),
+            ([21] * 32, "inconclusive"),
+            ([22] * 32, "regression"),
+            ([25, 25] + [20] * 30, "inconclusive"),
+        ):
+            wave["1"] = measure(lat * 8)
+            result = compare(self.inputs)["arms"]["incremental"]
+            self.assertEqual(
+                result["paired_warm_p95"]["warm_p95_1"]["decision"], decision
+            )
+            self.assertEqual("warm_p95_1" in result["review"], decision == "regression")
+        for bad in (None, [20] * 255, [20] * 256, [0] * 256, [float("nan")] * 256):
+            wave["1"]["ordered_ms"] = bad
+            with self.assertRaisesRegex(ValueError, "invalid paired warm"):
+                compare(self.inputs)
+
+    def test_recovery_audit_walks_pages_and_rejects_missing_or_modified_rows(self):
+        import hashlib
+        import struct
+        from types import SimpleNamespace
+
+        from vdb_scale import D, recovered_documents, row
+
+        vector = [0.25] * D
+        digest = hashlib.sha256(struct.pack(f"<{D}f", *vector)).digest()
+        ids = bytearray([0, 1, 1])
+
+        def document(i):
+            return {**row(i, None), "_id": f"key:{i}", "_embeddings": {"vec": vector}}
+
+        def audit(rows, vectors=None):
+            stream = iter(rows)
+
+            def post(path, json):
+                self.assertEqual(path, "replacement/documents")
+                self.assertEqual(json["limit"], 1)
+                self.assertFalse(json["inclusive_from"])
+                return SimpleNamespace(
+                    raise_for_status=lambda: None, iter_lines=lambda: next(stream)
+                )
+
+            return recovered_documents(
+                SimpleNamespace(post=post), ids, 2, limit=1, vectors=vectors
+            )
+
+        one = [json.dumps(document(1))]
+        two = [json.dumps(document(2))]
+        self.assertEqual(audit([one, two, []])["documents"], 2)
+        self.assertEqual(audit([one, two, []], digest * 3)["vectors"], 2)
+        self.assertEqual(ids, bytearray([0, 1, 1]))
+        for pages in (
+            [one, []],
+            [two, one, []],
+            [one, one, []],
+            [one + two, []],
+            [[json.dumps(document(0))], []],
+            [one, [json.dumps({**document(2), "body": "changed"})], []],
+        ):
+            with self.assertRaises(ValueError):
+                audit(pages)
+        with self.assertRaisesRegex(ValueError, "vector mismatch"):
+            audit([one, two, []], digest * 2 + bytes(32))
+
+    def test_matching_complete_recovery_required(self):
+        for r, _ in self.inputs.values():
+            r["audit_mode"] = "documents"
+            r["recovery_audit"] = {
+                "documents": r["rows"],
+                "vectors": 0,
+                "pages": r["rows"] + 1,
+                "elapsed_s": 1.5,
+                "ids_sha256": "a" * 64,
+            }
+        compare(self.inputs)
+        r = self.inputs["incremental"][0]
+        r["recovery_audit"]["ids_sha256"] = "b" * 64
+        with self.assertRaisesRegex(ValueError, "different recovered ID sets"):
+            compare(self.inputs)
+        r["audit_mode"] = "vectors"
+        with self.assertRaisesRegex(ValueError, "unmatched recovery audits"):
+            compare(self.inputs)
+        r["audit_mode"] = "documents"
+        r["recovery_audit"]["documents"] -= 1
+        with self.assertRaisesRegex(ValueError, "incomplete recovery audit"):
+            compare(self.inputs)
+
     def test_replacement_warm_gate(self):
         for _, m in self.inputs.values():
             cut = {"target": 129, "searchable": 129, "consolidated": 129}

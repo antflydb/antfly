@@ -166,6 +166,87 @@ def row(key, packed):
     }
 
 
+def recovered_documents(client, expected, count, *, vectors=None, limit=2048):
+    """Audit complete primary contents after all timed reads, one bounded page at a time."""
+    if count <= 0 or expected.count(1) != count or limit < 1:
+        raise ValueError("invalid recovery bitmap")
+    fields = ["id", "body", "metadata", "cohort"]
+    if vectors is not None:
+        import numpy as np
+
+        fields.append("_embeddings")
+        limit = min(limit, 128)
+    remaining = bytearray(expected)
+    cursor = ""
+    checked = pages = 0
+    while True:
+        request = {"fields": fields, "limit": limit, "inclusive_from": False}
+        if cursor:
+            request["from"] = cursor
+        response = client.post("replacement/documents", json=request)
+        response.raise_for_status()
+        pages += 1
+        rows = 0
+        for line in response.iter_lines():
+            if not line.strip():
+                continue
+            doc = json.loads(line)
+            key = doc.get("id")
+            rows += 1
+            if (
+                rows > limit
+                or type(key) is not int
+                or not 0 <= key < len(expected)
+                or remaining[key] != 1
+                or doc.get("_id") != f"key:{key}"
+                or doc["_id"] <= cursor
+            ):
+                raise ValueError("unexpected recovered key or scan order")
+            canonical = row(key, None)
+            if type(doc.get("metadata")) is not int or any(
+                doc.get(f) != canonical[f] for f in ("metadata", "cohort", "body")
+            ):
+                raise ValueError("recovered document mismatch")
+            if vectors is not None:
+                arr = np.asarray(doc["_embeddings"]["vec"], dtype="<f4")
+                if (
+                    arr.shape != (D,)
+                    or hashlib.sha256(arr.tobytes()).digest()
+                    != vectors[32 * key : 32 * (key + 1)]
+                ):
+                    raise ValueError("recovered vector mismatch")
+            cursor = doc["_id"]
+            remaining[key] = 0
+            checked += 1
+        # Require an empty terminal page even when the last page is short.
+        if not rows:
+            break
+    if checked != count or any(remaining):
+        raise ValueError("missing recovered documents")
+    return {
+        "documents": checked,
+        "vectors": checked if vectors is not None else 0,
+        "pages": pages,
+        "ids_sha256": hashlib.sha256(expected).hexdigest(),
+    }
+
+
+def vector_hashes(dataset, count, expected):
+    # Build after timing. A full 5M digest table needs 160 MB on the host.
+    hashes = bytearray(32 * len(expected))
+    left = bytearray(expected)
+    for key, packed in training(dataset, count):
+        if not 0 <= key < len(expected) or not left[key]:
+            raise ValueError("vector audit input mismatch")
+        left[key] = 0
+        hashes[32 * key : 32 * (key + 1)] = hashlib.sha256(
+            base64.b64decode(packed, validate=True)
+        ).digest()
+    if any(left):
+        raise ValueError("incomplete vector audit input")
+    return hashes
+
+
 def queries(root):
     import pyarrow.parquet as pq
 
@@ -831,6 +912,7 @@ def replacement_warm(questions, expected, search, status, rows, timer=clock):
         "start": start,
         "end": boundary(),
         "n": len(samples),
+        "ordered_ms": samples,
         "ms": summary(samples),
     }
 
@@ -1103,6 +1185,7 @@ def run(a):
         else None,
         "oracle_sha256": digest(oracle) if oracle else None,
         "driver_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "audit_mode": getattr(a, "recovery_audit", "sample"),
         "acknowledged": 0,
         "initial_rows": offset,
         "seed_sha256": digest(a.snapshot / "seed.json") if seed else None,
@@ -1192,6 +1275,7 @@ def run(a):
                 lat = list(pool.map(probe, range(256)))
                 results[str(width)] = {
                     "qps": len(lat) / (clock() - start),
+                    "ordered_ms": lat,
                     "ms": summary(lat),
                 }
         return results
@@ -1409,9 +1493,11 @@ def run(a):
         if min(rec["host_free"], rec["system"]["disk_free"]) < 18 * 2**30:
             raise OSError("disk reserve")
 
+    replacement_ids = bytearray(N)
+
     def load(table, count, start_time=None):
         prefix = offset if table == "replacement" else 0
-        seen = seed_ids if prefix else bytearray(N)
+        seen = replacement_ids if table == "replacement" else bytearray(N)
         rows = prefix
         batch = {}
         started = clock() if start_time is None else start_time
@@ -1512,7 +1598,7 @@ def run(a):
     )
     try:
         if seed:
-            seed_ids = restore_seed(a.snapshot, seed, name, N)
+            replacement_ids = restore_seed(a.snapshot, seed, name, N)
         run_cmd("cp", str(binary), name + ":/antfly")
         start()
         if disk:
@@ -1787,6 +1873,23 @@ def run(a):
                 q, recovered, search, status, a.rows
             )
             restart["after_repeat_s"] = clock() - t
+        audit = getattr(a, "recovery_audit", "sample")
+        if audit != "sample":
+            save()
+            hashes = (
+                vector_hashes(a.dataset, a.rows, replacement_ids)
+                if audit == "vectors"
+                else None
+            )
+            initial = sample()
+            began = clock()
+            result = recovered_documents(
+                client, replacement_ids, a.rows, vectors=hashes
+            )
+            result["elapsed_s"] = clock() - began
+            result["io"] = device_difference(initial, sample())
+            receipt["recovery_audit"] = result
+            save()
         if disk:
             receipt["read_cap"]["reopened"] = read_cap(name, disk)
         stop()
@@ -1836,6 +1939,12 @@ def parse_args(argv=None):
     p.add_argument("--batch", type=int, default=128)
     p.add_argument("--skip-effort-sweep", action="store_true")
     p.add_argument(
+        "--recovery-audit",
+        choices=("sample", "documents", "vectors"),
+        default="sample",
+        help="Verify every replacement document and optionally each float32 embedding after the timed lifecycle.",
+    )
+    p.add_argument(
         "--async-witness",
         action="store_true",
         help="Probe the replacement independently with at most one outstanding witness",
@@ -1858,6 +1967,8 @@ def parse_args(argv=None):
     snapshots.add_argument("--seed-only", action="store_true")
     snapshots.add_argument("--snapshot", type=Path)
     a = p.parse_args(argv)
+    if a.recovery_audit != "sample" and (a.seed_only or a.scan_interference):
+        p.error("recovery audits require a restart trial")
     if a.seed_only and (a.rows != 1_000_000 or a.arm != "shipping" or a.prefix_oracle):
         p.error("build a shipping seed with --rows 1000000 and no oracle")
     if a.scan_interference:
