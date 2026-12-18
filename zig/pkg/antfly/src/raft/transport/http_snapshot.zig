@@ -1107,7 +1107,7 @@ pub const HttpSnapshotTransport = struct {
         };
         const headers: []const common.RequestHeader = if (req.from == 0) &.{} else live_headers[0..];
 
-        const managed = managed_peer.protected(req.snapshot.data);
+        const managed = try managed_peer.requiresGrant(req.snapshot.data);
         if (self.cfg.managed_peer_authority) |authority| {
             if (try authority.requires_protection(authority.ptr, req.group_id) != managed) return error.ManagedSnapshotPeerRejected;
         }
@@ -1344,7 +1344,7 @@ pub const HttpSnapshotTransport = struct {
         const encoded_generation = snapshot_transfer.encodeGeneration(generation);
 
         var grant: ?[128]u8 = null;
-        if (managed_peer.protected(req.snapshot.data)) {
+        if (try managed_peer.requiresGrant(req.snapshot.data)) {
             const authority = self.cfg.managed_peer_authority orelse return error.SnapshotTransferProtocolUpgradeRequired;
             const base = try baseUriFromLegacySnapshotUri(self.alloc, uri, routes.Routes.snapshot_upload_v2, snapshot_id) orelse return error.InvalidSnapshotTransferOperation;
             defer self.alloc.free(base);
@@ -1825,7 +1825,7 @@ pub const HttpSnapshotTransport = struct {
         var snapshot_owned = true;
         defer if (snapshot_owned) snapshot.deinit(self.alloc);
         const cohort_body = cohort_snapshot.isCohortTransfer(snapshot.data);
-        if (cohort_body != (cohort != null) or (!cohort_body and managed_peer.protected(snapshot.data) != (grant != null)))
+        if (cohort_body != (cohort != null) or (!cohort_body and !managed_peer.Image.matchesProtection(snapshot.data, grant != null)))
             return error.ManagedSnapshotPeerRejected;
         if (grant) |*g| try self.cfg.managed_peer_authority.?.verifyGrantAndCheckpoint(self.alloc, g.transfer, g.proof(), .recipient, .{ .metadata = manifest.metadata, .leader_term = req.term });
         const metadata = manifest.metadata;

@@ -566,7 +566,9 @@ pub const fenced_schema_validation_version: u16 = 351;
 /// Managed SQL routes bind signed grants to the same catalog cut as role closure.
 pub const managed_sql_grant_cut_version: u16 = 352;
 pub const managed_document_confirmation_version: u16 = 353;
-pub const current_version: u16 = managed_document_confirmation_version;
+/// Native reporter admission requires the enrolled ML-DSA verifier.
+pub const native_reporter_pq_version: u16 = 354;
+pub const current_version: u16 = native_reporter_pq_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 

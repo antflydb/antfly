@@ -241,6 +241,14 @@ fn testTerminalReopen(hybrid: bool, adopted: bool) !void {
         var cut: ReadOnly = .{ .txn = &txn };
         const proof = (try read(working, &cut, 1, incarnation, query)).?;
         try proof.require(query, descriptor);
+        // A valid successor key cannot be substituted at the old root's
+        // address, including for images created before PQ enrollment.
+        const original_key = try enrollment.key(&buffer, 1, enrolled.store_id, enrolled.root_incarnation);
+        try txn.put(original_key, try std.json.Stringify.valueAlloc(working, next_enrolled, .{}));
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, read(working, &cut, 1, incarnation, query));
+        try txn.put(original_key, try std.json.Stringify.valueAlloc(working, enrolled, .{}));
+        _ = (try read(working, &cut, 1, incarnation, query)).?;
+        try std.testing.expectError(error.InvalidSqlRelationPersistence, initialized.verifyRetainedPq(&cut, 2));
         if (signature) |*sig| {
             try txn.delete(try initialized.proofKey(&buffer));
             try std.testing.expectError(error.InvalidSqlRelationPersistence, read(working, &cut, 1, incarnation, query));

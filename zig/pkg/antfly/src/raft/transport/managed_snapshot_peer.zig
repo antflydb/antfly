@@ -105,7 +105,7 @@ pub fn describeCheckpoint(a: A, checkpoint: *const @import("../storage/snapshot_
     if (!local.common_group_ids.isDataGroupId(group) or donor == 0) return error.ManagedSnapshotPeerRejected;
     const size = checkpoint.receipt.payload_len;
     if (size == 0 or size > max_bytes) return error.SnapshotTooLarge;
-    if (scratch.len < local.storage_encrypted_backup.magic.len) return error.InvalidSnapshotChunkSize;
+    if (scratch.len < local.storage_encrypted_backup.cipher_prefix_bytes) return error.InvalidSnapshotChunkSize;
     try context.ensureActive();
     const reader = try checkpoint.reader(a, context);
     defer reader.deinit();
@@ -721,8 +721,15 @@ fn verify(key: [32]u8, domain: []const u8, scope: [32]u8, bytes: []const u8, sig
     ed.Signature.fromBytes(sig).verify(&digest(domain, scope, bytes), public) catch return error.ManagedSnapshotPeerRejected;
 }
 
+pub const Image = @import("../../replication/native_snapshot_delegate.zig").Image;
+
 pub fn protected(bytes: []const u8) bool {
-    return std.mem.startsWith(u8, bytes, local.storage_encrypted_backup.magic);
+    return Image.matchesProtection(bytes, true);
+}
+
+pub fn requiresGrant(bytes: []const u8) !bool {
+    const image = Image.classify(bytes) catch return error.ManagedSnapshotPeerRejected;
+    return image == .protected_native;
 }
 
 test "managed checkpoint snapshot routes negotiate a hybrid read without placing the receipt in chunk headers" {

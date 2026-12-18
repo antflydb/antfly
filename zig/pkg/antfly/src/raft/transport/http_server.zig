@@ -423,7 +423,7 @@ pub const HttpServer = struct {
                 .raft_peer_batch => |batch| {
                     for (batch.groups) |group| for (group.messages) |msg| {
                         if (msg.msg_type == .snapshot and (try self.managedGroup(group.group_id) or
-                            (if (msg.snapshot) |image| managed_peer.protected(image.data) else false))) return error.ManagedSnapshotPeerRejected;
+                            (if (msg.snapshot) |image| !managed_peer.Image.matchesProtection(image.data, false) else false))) return error.ManagedSnapshotPeerRejected;
                     };
                     try self.batch_handler.handlePeerBatch(batch);
                 },
@@ -449,7 +449,7 @@ pub const HttpServer = struct {
                     if (header_state == .complete) {
                         var live_upload = (try parseSnapshotUpload(self.alloc, req)) orelse unreachable;
                         errdefer live_upload.snapshot.deinit(self.alloc);
-                        if (try self.managedGroup(live_upload.group_id) or managed_peer.protected(live_upload.snapshot.data)) return error.ManagedSnapshotPeerRejected;
+                        if (try self.managedGroup(live_upload.group_id) or !managed_peer.Image.matchesProtection(live_upload.snapshot.data, false)) return error.ManagedSnapshotPeerRejected;
                         const upload = live_upload;
                         live_upload.snapshot = .{};
                         try handler.handleSnapshotUpload(upload);
@@ -584,7 +584,7 @@ pub const HttpServer = struct {
                 errdefer if (snapshot) |*owned| owned.deinit(self.alloc);
                 if (handler) |live_handler| {
                     const materialized = snapshot orelse return error.SnapshotMaterializationMissing;
-                    if (managed_peer.protected(materialized.data) != (managed_grant != null)) {
+                    if (!managed_peer.Image.matchesProtection(materialized.data, managed_grant != null)) {
                         try store.vtable.release_chunked_snapshot.?(store.ptr, snapshot_id, generation);
                         return error.ManagedSnapshotPeerRejected;
                     }

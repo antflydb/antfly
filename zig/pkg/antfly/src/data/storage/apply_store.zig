@@ -1182,7 +1182,7 @@ pub const ApplyStore = struct {
             const opened = try authority.open(alloc, group_id, index, encoded);
             return .{ .owner = self, .group_id = group_id, .index = index, .bytes = opened.bytes, .protected = opened };
         }
-        if (std.mem.startsWith(u8, encoded, @import("antfly_local_sources").storage_encrypted_backup.magic)) return error.ManagedApplySnapshotProtectionRequired;
+        if (!@import("../../replication/native_snapshot_delegate.zig").Image.matchesProtection(encoded, false)) return error.ManagedApplySnapshotProtectionRequired;
         return .{ .owner = self, .group_id = group_id, .index = index, .bytes = encoded };
     }
 

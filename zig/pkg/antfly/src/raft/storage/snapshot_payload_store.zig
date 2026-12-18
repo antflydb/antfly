@@ -658,10 +658,36 @@ pub const ManagedPayloadDigest = struct {
     is_portable: bool = false,
 
     pub fn update(self: *@This(), offset: usize, bytes: []const u8) void {
-        if (offset == 0) self.is_portable = std.mem.startsWith(u8, bytes, @import("antfly_local_sources").storage_encrypted_backup.magic);
+        if (offset == 0) self.is_portable = @import("../../replication/native_snapshot_delegate.zig").Image.matchesProtection(bytes, true);
         if (self.is_portable) self.hasher.update(bytes);
     }
 };
+
+test "managed checkpoint snapshot retention rejects inconsistent protection on live and cold paths" {
+    const peer = @import("../transport/managed_snapshot_peer.zig");
+    const encrypted = @import("antfly_local_sources").storage_encrypted_backup;
+    for ([_][]const u8{ encrypted.magic, encrypted.magic ++ "\x01", encrypted.magic ++ "\xff\xff" }) |broken| {
+        var cold: ManagedPayloadDigest = .{};
+        cold.update(0, broken);
+        try std.testing.expect(!cold.is_portable);
+        try std.testing.expect(!peer.protected(broken));
+        try std.testing.expect(!peer.Image.matchesProtection(broken, false));
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, peer.requiresGrant(broken));
+    }
+    for ([_][]const u8{ encrypted.magic ++ "\x01\x00", encrypted.magic ++ "\x02\x00" }) |header| {
+        var cold: ManagedPayloadDigest = .{};
+        cold.update(0, header);
+        cold.update(header.len, "body");
+        try std.testing.expect(cold.is_portable);
+        try std.testing.expect(try peer.requiresGrant(header));
+        try std.testing.expect(!peer.Image.matchesProtection(header, false));
+        var hash = Sha256.init(.{});
+        hash.update(header);
+        hash.update("body");
+        try std.testing.expectEqual(hash.finalResult(), cold.hasher.finalResult());
+    }
+    try std.testing.expect(!try peer.requiresGrant("AFDS\x04"));
+}
 
 pub fn validateReceiptWithManagedDigest(alloc: std.mem.Allocator, io: std.Io, snapshot_dir: []const u8, index: u64, term: u64, config: ?Keyring, digest: ?*ManagedPayloadDigest) !PayloadReceipt {
     const path = try pathAlloc(alloc, snapshot_dir, index, term);

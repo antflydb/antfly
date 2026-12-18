@@ -21999,6 +21999,22 @@ pub const ApplyStore = struct {
 
     /// Constant-size preimage check shared by read-only restart observation and
     /// apply. Returned headers never include report membership or components.
+    fn nativeReporterVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, version: u16, identity: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
+        if (!ProofPolicy.native_reporter.active(version)) return null;
+        const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return null;
+        return self.storeRootPqKeyTxn(txn, group, enrolled);
+    }
+
+    /// A hint for startup signing only. Admission checks the activated pin
+    /// again inside the transaction that installs or resumes the reporter.
+    pub fn nativeReporterPqKeyId(self: *ApplyStore, group: u64, identity: store_root_enrollment.Identity) !?[32]u8 {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        const activation = try self.requireTopologyActivationTxn(&txn, group, topology_protocol.store_root_enrollment_version);
+        const public = (try self.nativeReporterVerifierTxn(&txn, group, activation.version, identity)) orelse return null;
+        return StoreRootSigning.pqKeyId(public);
+    }
+
     fn checkStandaloneNativeOwnerTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, request: standalone_native_owner.Registration) !?metadata.StoreRecord {
         try request.validate();
         const activation = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.store_root_enrollment_version);
@@ -22008,6 +22024,7 @@ pub const ApplyStore = struct {
         const binding = standalone_native_owner.decode(raw_binding) catch return error.InvalidCatalogRecord;
         if (!binding.eql(request.binding()) or !std.mem.eql(u8, &activation.incarnation, &request.identity.metadata_incarnation))
             return error.StoreRootEnrollmentChanged;
+        try request.verifyPq(try self.nativeReporterVerifierTxn(txn, group_id, activation.version, request.identity));
         const current = try self.loadStoreHeaderTxn(txn, group_id, request.identity.store_id);
         errdefer if (current) |record| metadata_table_manager.freeStore(self.alloc, record);
         if (current) |record| {
@@ -22091,7 +22108,7 @@ pub const ApplyStore = struct {
     }
 
     fn decodeNativeRestart(a: std.mem.Allocator, bytes: []const u8) !NativeRestartRecord {
-        if (bytes.len > 16384) return error.InvalidCatalogRecord;
+        if (bytes.len > 16384 + 4 * @sizeOf(@import("../detached_proof.zig").EncodedSignature)) return error.InvalidCatalogRecord;
         var parsed = try std.json.parseFromSlice(NativeRestartRecord, a, bytes, .{});
         defer parsed.deinit();
         const value = parsed.value;
@@ -22188,7 +22205,7 @@ pub const ApplyStore = struct {
             return;
         }
         var record = try decodeNativeRestart(a, previous.?);
-        if (!std.mem.eql(u8, &try record.request.message(), &try command.request.message())) return error.GenerationPublicationChanged;
+        if (!std.meta.eql(record.request, command.request)) return error.GenerationPublicationChanged;
         try self.requireNativeRestartHeader(a, txn, group_id, record);
         if (command.expected != null) return; // Repeated BEGIN cannot rewind work.
         if (!std.mem.eql(u8, &command.progress.?, &nativeRestartDigest(previous.?))) return error.GenerationPublicationChanged;
@@ -72166,6 +72183,26 @@ fn validateNativeRestartSnapshot(alloc: std.mem.Allocator, group_id: u64, values
     var buf: [256]u8 = undefined;
     const owner = try standalone_native_owner.decode(values.get(try standalone_native_owner.key(&buf, group_id)) orelse return error.InvalidMetadataSnapshot);
     if (!owner.eql(request.binding())) return error.InvalidMetadataSnapshot;
+    const activation_raw = values.get(try ApplyStore.topologyActivationKeyForGroup(&buf, group_id)) orelse return error.InvalidMetadataSnapshot;
+    var activation = try std.json.parseFromSlice(topology_protocol.Activation, alloc, activation_raw, .{});
+    defer activation.deinit();
+    const verifier = if (ProofPolicy.native_reporter.active(activation.value.version)) blk: {
+        const Reader = struct {
+            rows: *const std.StringHashMapUnmanaged([]const u8),
+            pub fn get(self: @This(), key: []const u8) anyerror![]const u8 {
+                return self.rows.get(key) orelse error.NotFound;
+            }
+        };
+        const reader = Reader{ .rows = values };
+        const hybrid = @import("../hybrid_proof.zig");
+        const confirmed = hybrid.lookupEnrollment(alloc, reader, group_id, request.identity, 4096) catch |err| switch (err) {
+            error.NotFound => break :blk null,
+            else => return error.InvalidMetadataSnapshot,
+        };
+        if (confirmed.pq_key_id == null) break :blk null;
+        break :blk hybrid.lookupVerifier(reader, group_id, confirmed) catch return error.InvalidMetadataSnapshot;
+    } else null;
+    request.verifyPq(verifier) catch return error.InvalidMetadataSnapshot;
     const incarnation = try decodeMetadataIncarnationRecord(values.get(try metadataIncarnationKeyForGroup(&buf, group_id)) orelse return error.InvalidMetadataSnapshot);
     if (!std.mem.eql(u8, &incarnation.incarnation, &request.identity.metadata_incarnation)) return error.InvalidMetadataSnapshot;
     try metadata_table_manager.requireSchemaReaderAtFloor(incarnation.schema_reader_floor, .{ .store_id = request.identity.store_id, .node_id = request.identity.node_id, .reporter_incarnation = request.reporter_incarnation, .schema_reader = request.schema_reader });
@@ -72616,7 +72653,7 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
             const request = try validateNativeRestartSnapshot(alloc, group_id, values, row.value);
             var restart_key_buf: [256]u8 = undefined;
             if (!std.mem.eql(u8, row.key, try standalone_native_owner.restartKey(&restart_key_buf, group_id, request.identity.store_id))) return error.InvalidMetadataSnapshot;
-            required_version = @max(required_version, topology_protocol.native_reporter_restart_version);
+            required_version = @max(required_version, if (request.reporter_mldsa87 != null) ProofPolicy.native_reporter.version() else topology_protocol.native_reporter_restart_version);
         } else if (std.mem.eql(u8, row.key, native_key)) {
             _ = try standalone_native_owner.decode(row.value);
             required_version = @max(required_version, topology_protocol.native_owner_binding_version);

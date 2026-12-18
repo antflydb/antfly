@@ -2884,7 +2884,11 @@ const LocalStandaloneMetadata = struct {
             };
         };
         defer if (cut.previous) |record| antfly.metadata.table_manager.freeStore(self.alloc, record);
-        const request = try cut.server.prepareNativeReporterRegistration(cut.binding, cut.previous);
+        var request = try cut.server.prepareNativeReporterRegistration(cut.binding, cut.previous);
+        if (try cut.store.nativeReporterPqKeyId(group_ids.main_metadata_group_id, request.identity)) |expected| {
+            try self.requireNativeIndexLease();
+            request = try cut.server.countersignNativeReporter(request, expected);
+        }
         try self.requireNativeIndexLease();
         return .{ .request = request, .observation = try cut.store.observeStandaloneNativeReporter(group_ids.main_metadata_group_id, request) };
     }

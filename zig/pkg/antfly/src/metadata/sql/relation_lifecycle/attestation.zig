@@ -199,19 +199,25 @@ pub const SignedBinding = struct {
     // The physical enrollment is immutable. A successor reporter's key
     // must never be used to authenticate an earlier boot's image.
     pub fn verifyRetainedPq(self: *const SignedBinding, reader: anytype, group: u64) !void {
-        if (self.version == 1) return;
-        if (self.version != 2 or self.metadata_group_id != group) return error.InvalidSqlRelationPersistence;
+        if (self.metadata_group_id != group or (self.version != 1 and self.version != 2)) return error.InvalidSqlRelationPersistence;
+        const hybrid = @import("../../hybrid_proof.zig");
         var buf: [256]u8 = undefined;
-        const identity = self.identity;
-        const floor = try requiredBytes(reader, try floorKey(&buf, group, identity.store_id));
-        if (!std.mem.eql(u8, floor, &.{2})) return error.InvalidSqlRelationPersistence;
-        const raw = try requiredBytes(reader, try enrollment.key(&buf, group, identity.store_id, identity.root_incarnation));
-        if (raw.len > 4096) return error.InvalidSqlRelationPersistence;
+        if (self.version == 2) {
+            const floor = try requiredBytes(reader, try floorKey(&buf, group, self.identity.store_id));
+            if (!std.mem.eql(u8, floor, &.{2})) return error.InvalidSqlRelationPersistence;
+        }
         var scratch: [8192]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-        const enrolled = try identity.confirmedIdentity(fixed.allocator(), raw);
+        // A v1 image can predate enrollment. A retained pin for its exact
+        // root is authoritative even after a different root takes over.
+        const enrolled = hybrid.lookupEnrollment(fixed.allocator(), reader, group, self.identity, 4096) catch |err| {
+            if (err != error.NotFound) return err;
+            if (self.version == 1 and self.identity.pq_key_id == null) return;
+            return error.InvalidSqlRelationPersistence;
+        };
+        if (self.version == 1) return;
         // Copy before fetching the detached signature from the same reader.
-        const public = (@import("../../hybrid_proof.zig").lookupVerifier(reader, group, enrolled) catch |err| switch (err) {
+        const public = (hybrid.lookupVerifier(reader, group, enrolled) catch |err| switch (err) {
             error.NotFound => return error.InvalidSqlRelationPersistence,
             else => return err,
         }).*;

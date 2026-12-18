@@ -1892,7 +1892,7 @@ pub const RaftTableApplyStateMachine = struct {
         }
         lockAtomic(&self.applied_mutex);
         self.retry_apply_checkpoints.getPtr(group_id).?.native_snapshot_installed = applied_index;
-        if (!allow_missing_bounds and std.mem.startsWith(u8, encoded, @import("antfly_local_sources").storage_encrypted_backup.magic))
+        if (!allow_missing_bounds and @import("../replication/native_snapshot_delegate.zig").Image.matchesProtection(encoded, true))
             _ = self.directory_checkpoint_installs.fetchAdd(1, .monotonic);
         self.applied_mutex.unlock();
     }
@@ -34260,6 +34260,30 @@ pub const DataServer = struct {
             return request;
         }
         self.native_reporter_registration = try candidate.sign(root);
+        return self.native_reporter_registration.?;
+    }
+
+    /// Countersign only the exact startup candidate pinned under the lease.
+    /// A missing or replaced enrolled seed must never cause a classical retry.
+    pub fn countersignNativeReporter(
+        self: *DataServer,
+        request: @import("../metadata/standalone_native_owner.zig").Registration,
+        expected: [32]u8,
+    ) !@import("../metadata/standalone_native_owner.zig").Registration {
+        const runtime = try self.ensureBackendRuntime();
+        const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
+        const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+        var pq = (try signing.loadPqIdentity(self.alloc, io, self.write_source.replica_root_dir, request.identity.root_incarnation)) orelse
+            return error.StoreRootEnrollmentChanged;
+        defer std.crypto.secureZero(u8, &pq.seed);
+        if (!std.crypto.timing_safe.eql([32]u8, expected, pq.key_id)) return error.StoreRootEnrollmentChanged;
+        const root = try signing.load(self.alloc, io, self.write_source.replica_root_dir);
+        lockAtomic(&self.reporter_incarnation_mutex);
+        defer self.reporter_incarnation_mutex.unlock();
+        const pinned = self.native_reporter_registration orelse return error.StoreRegistrationRequired;
+        if (!std.meta.eql(pinned, request)) return error.StoreRootEnrollmentChanged;
+        if (pinned.reporter_mldsa87 != null) return pinned;
+        self.native_reporter_registration = try pinned.signHybrid(root, &pq);
         return self.native_reporter_registration.?;
     }
 

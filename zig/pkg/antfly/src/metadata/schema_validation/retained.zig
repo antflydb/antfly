@@ -18,7 +18,6 @@
 const std = @import("std");
 const ledger = @import("ledger.zig");
 const roots = @import("root_epoch.zig");
-const enrollment = @import("../store_root_enrollment.zig");
 const protocol = @import("../topology_protocol.zig");
 const wire = @import("../schema_reader_wire.zig");
 const hybrid = @import("../hybrid_proof.zig");
@@ -81,16 +80,7 @@ fn verifyReceipt(a: std.mem.Allocator, reader: anytype, group: u64, receipt: any
     // Every schema proof was admitted under an administrative enrollment.
     // An old Ed25519 receipt can predate PQ promotion, but the embedded
     // public key alone is never evidence of that enrollment.
-    const identity = receipt.proof.identity;
-    var buf: [256]u8 = undefined;
-    const raw = reader.get(try enrollment.key(&buf, group, identity.store_id, identity.root_incarnation)) catch |err| switch (err) {
-        error.NotFound => return error.InvalidCatalogRecord,
-        else => return err,
-    };
-    const enrolled = identity.confirmedIdentity(a, raw) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidCatalogRecord,
-    };
+    const enrolled = try hybrid.retainedEnrollment(a, reader, group, receipt.proof.identity, 4096);
     if (receipt.schema_validation_mldsa87 == null) {
         if (@hasField(@TypeOf(receipt), "preparation")) {
             if (receipt.preparation.schema_validation_mldsa87 != null) return error.InvalidCatalogRecord;

@@ -35,6 +35,7 @@ pub const Policy = enum {
     logical_collection,
     schema_validation,
     logical_capture,
+    native_reporter,
 
     pub fn version(comptime self: Policy) u16 {
         const protocol = @import("topology_protocol.zig");
@@ -49,6 +50,7 @@ pub const Policy = enum {
             .logical_collection => protocol.logical_collection_pq_version,
             .schema_validation => protocol.schema_validation_pq_version,
             .logical_capture => protocol.logical_capture_pq_version,
+            .native_reporter => protocol.native_reporter_pq_version,
         };
     }
 
@@ -333,6 +335,23 @@ pub fn requireVerifier(encoded: ?[]const u8, trusted: ?*const keys.PqPublicKey) 
 pub fn requireBinding(binding: ?Binding, trusted: ?*const keys.PqPublicKey) !void {
     if ((binding == null) != (trusted == null)) return error.InvalidHybridProof;
     if (binding) |present| if (!std.mem.eql(u8, &present.key_id, &keys.pqKeyId(trusted.?))) return error.InvalidHybridProof;
+}
+
+/// Resolve only the original root, even when the store has a newer reporter.
+/// Return a value copy before another lookup can invalidate the borrowed row.
+/// Only formats explicitly predating enrollment may handle NotFound as legacy.
+pub fn lookupEnrollment(a: std.mem.Allocator, reader: anytype, group: u64, claim: enrollment.Identity, comptime max_bytes: usize) !enrollment.Identity {
+    var buf: [256]u8 = undefined;
+    const raw = try reader.get(try enrollment.key(&buf, group, claim.store_id, claim.root_incarnation));
+    if (raw.len > max_bytes) return error.StoreRootEnrollmentChanged;
+    return claim.confirmedIdentity(a, raw);
+}
+
+pub fn retainedEnrollment(a: std.mem.Allocator, reader: anytype, group: u64, claim: enrollment.Identity, comptime max_bytes: usize) !enrollment.Identity {
+    return lookupEnrollment(a, reader, group, claim, max_bytes) catch |err| switch (err) {
+        error.NotFound, error.StoreRootEnrollmentChanged => return error.InvalidCatalogRecord,
+        else => return err,
+    };
 }
 
 /// Historical classical records remain readable after enrollment. Once a

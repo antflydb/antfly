@@ -37,6 +37,14 @@ pub const Image = enum {
     native,
     protected_native,
 
+    /// Compare the storage header against an independent witness, peer grant
+    /// or bootstrap policy. Malformed protected headers match neither mode.
+    /// This only dispatches the image. Its storage owner must authenticate it.
+    pub fn matchesProtection(prefix: []const u8, required: bool) bool {
+        const image = classify(prefix) catch return false;
+        return (image == .protected_native) == required;
+    }
+
     pub fn classify(prefix: []const u8) !Image {
         const encrypted = @import("antfly_local_sources").storage_encrypted_backup;
         if (isNative(prefix)) return .native;

@@ -24245,7 +24245,7 @@ pub const ProvisionedTableWriteSource = struct {
         const snapshot_source = self.storage_snapshot_source orelse return error.StorageKernelSnapshotUnavailable;
         // Only the recipient kernel can authenticate and inspect protected
         // snapshots. Pass the independently captured catalog range with it.
-        const raft_transfer = quepaxa_witness == null and std.mem.startsWith(u8, encoded, @import("antfly_local_sources").storage_encrypted_backup.magic);
+        const raft_transfer = quepaxa_witness == null and try @import("../replication/native_snapshot_delegate.zig").Image.classify(encoded) == .protected_native;
         const plaintext = if (quepaxa_witness == null and !raft_transfer) try shard_state_store.GroupStateSnapshotStream.init(encoded) else null;
         if (plaintext) |state| {
             if ((state.native_primary != null) != (projection_store != null)) return error.NativeSnapshotRequired;
