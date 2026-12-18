@@ -163,6 +163,7 @@ def performance(r, m):
     return {
         "segment_output": output,
         "wal_rejections": m["checkpoint_work"].get("wal_rejections"),
+        "derived_worker_failures": m["checkpoint_work"].get("derived_worker_failures"),
         "completed_segment_bytes_per_row": m.get("completed_segment_bytes_per_row"),
         "observed_search_write_bytes_per_row": m.get(
             "observed_search_write_bytes_per_row"
@@ -291,9 +292,8 @@ def compare(base_path, base_sha, pr_path, pr_sha):
                 report[name]["dense_stalls"] = observation.get(
                     "source_progress", {}
                 ).get("dense_stalls")
-                report[name]["wal_rejections"] = observation["checkpoint_work"][
-                    "wal_rejections"
-                ]
+                for field in ("wal_rejections", "derived_worker_failures"):
+                    report[name][field] = observation["checkpoint_work"].get(field)
             else:
                 completed, metrics = read(path, device)
                 report[name] = performance(completed, metrics)

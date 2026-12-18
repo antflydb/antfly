@@ -3980,20 +3980,42 @@ test "io threaded dense replay slices wait for a live builder beyond the fault b
             return testThreadedRuntimeBeginCatchUp(ctx, index);
         }
     }.call;
+    const finish = struct {
+        fn call(ctx: *anyopaque, index: index_manager_mod.ManagedIndexRef, token: CatchUpSessionToken, sequence: u64, success: bool) !CatchUpFinishResult {
+            const capture: *TestThreadedRuntimeCapture = @ptrCast(@alignCast(ctx));
+            const result = try testThreadedRuntimeFinishCatchUp(ctx, index, token, sequence, success);
+            try std.testing.expect(success);
+            try std.testing.expectEqual(1, sequence);
+            if (capture.finish_calls.load(.monotonic) == 1) {
+                // Publication exhausted WAL space after applying the window.
+                // Later admission sees the live builder until it hands off.
+                capture.fail_next_begin = true;
+                return error.PostingWalTooLarge;
+            }
+            return result;
+        }
+    }.call;
     const Outcome = enum { resume_replay, shutdown, persistent_fault };
     for ([_]bool{ false, true }) |deferred| for ([_]Outcome{ .resume_replay, .shutdown, .persistent_fault }) |outcome| {
         var manager = resource_manager_mod.ResourceManager.init(.{});
         defer manager.deinit(alloc);
         manager.dense_deferred_source_capture = deferred;
-        var capture: TestThreadedRuntimeCapture = .{ .fail_next_begin = true };
-        var runtime = try DerivedRuntime.init(alloc, replay_source_mod.Source.fromJournal(&journal), &capture, testThreadedRuntimeApply, testThreadedRuntimePersist, testThreadedRuntimeTruncate, begin, testThreadedRuntimeFinishCatchUp, null, null, &manager, null);
+        var capture: TestThreadedRuntimeCapture = .{};
+        var runtime = try DerivedRuntime.init(alloc, replay_source_mod.Source.fromJournal(&journal), &capture, testThreadedRuntimeApply, testThreadedRuntimePersist, testThreadedRuntimeTruncate, begin, finish, null, null, &manager, null);
         defer runtime.deinit();
         var name = "dense".*;
         var worker: Worker = .{ .runtime = &runtime, .name = &name, .kind = .{ .name = &name, .kind = .dense_vector }, .applied_sequence = 0, .persisted_sequence = 0, .target_sequence = 1 };
         defer _ = closeWorkerCatchUpState(&runtime, &worker, null, false) catch {};
         capture.require_capture_worker = &worker;
-        // Seed a real rejection and advance only the dispatch deadline.
-        _ = scheduleRecoverableCatchUpRetry(&worker, error.PostingWalTooLarge);
+        // Dispatch the actual publish failure. It must leave the journal
+        // prefix available and neither advance nor persist the failed cut.
+        try std.testing.expect(workerStep(&worker) != null);
+        try std.testing.expectEqual(1, capture.finish_calls.load(.monotonic));
+        try std.testing.expect(worker.catch_up_close_failed);
+        try std.testing.expectEqual(0, worker.persisted_sequence);
+        try std.testing.expectEqual(0, capture.persisted_sequence.load(.monotonic));
+        try std.testing.expectEqual(0, capture.truncate_calls.load(.monotonic));
+        capture.checkpoint_cursor_opens = 0;
         for (0..40) |_| {
             worker.retry_not_before_ns = 0;
             const delay = workerStep(&worker) orelse return error.CheckpointWaitStoppedWorker;
@@ -4003,14 +4025,14 @@ test "io threaded dense replay slices wait for a live builder beyond the fault b
             try std.testing.expectEqual(0, worker.applied_sequence);
             try runtime.failIfUnhealthy();
         }
-        try std.testing.expectEqual(0, capture.apply_calls.load(.monotonic));
+        try std.testing.expectEqual(1, capture.apply_calls.load(.monotonic));
         try std.testing.expectEqual(@as(usize, @intFromBool(deferred)), capture.checkpoint_cursor_opens);
         if (outcome == .shutdown) {
             // Stop must bypass the outstanding timer without opening a session.
             runtime.beginShutdown();
             try std.testing.expect(workerStep(&worker) == null);
             try std.testing.expect(!worker.dispatch_active and !worker.catch_up_active);
-            try std.testing.expectEqual(0, capture.begin_calls.load(.monotonic));
+            try std.testing.expectEqual(1, capture.begin_calls.load(.monotonic));
             try std.testing.expectEqual(0, worker.persisted_sequence);
             continue;
         }
@@ -4028,7 +4050,7 @@ test "io threaded dense replay slices wait for a live builder beyond the fault b
             try std.testing.expectEqualStrings("PostingRowBackpressure", worker.last_error_name.?);
             try std.testing.expect(worker.recoverable_retry_backoff.exhausted());
             try std.testing.expectEqual(0, worker.checkpoint_wait_backoff.failures);
-            try std.testing.expectEqual(0, capture.apply_calls.load(.monotonic));
+            try std.testing.expectEqual(1, capture.apply_calls.load(.monotonic));
             try std.testing.expectEqual(0, worker.persisted_sequence);
             continue;
         }
@@ -4036,7 +4058,10 @@ test "io threaded dense replay slices wait for a live builder beyond the fault b
         _ = workerStep(&worker);
         try runtime.failIfUnhealthy();
         try std.testing.expectEqual(1, worker.persisted_sequence);
-        try std.testing.expectEqual(1, capture.apply_calls.load(.monotonic));
+        try std.testing.expectEqual(2, capture.apply_calls.load(.monotonic));
+        try std.testing.expectEqual(2, capture.finish_calls.load(.monotonic));
+        try std.testing.expectEqual(1, capture.persisted_sequence.load(.monotonic));
+        try std.testing.expect(!worker.catch_up_close_failed);
         try std.testing.expectEqual(0, worker.checkpoint_wait_backoff.failures);
         try std.testing.expectEqual(0, worker.recoverable_retry_backoff.failures);
     };

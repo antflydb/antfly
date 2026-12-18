@@ -2247,6 +2247,37 @@ class CompareTests(unittest.TestCase):
                 },
             )
 
+    def test_terminal_publish_failure_is_distinct_from_retried_capacity(self):
+        from vdb_compare import serving_progress_review
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            path.write_text(
+                "error: dense posting WAL publication failed before applied watermark index=private sequence=8411 err=PostingWalTooLarge\n"
+                "warn: derived worker retrying recoverable failure worker=private error=PostingWalTooLarge failures=1\n"
+            )
+            r, m = fixture("shipping")
+            m["checkpoint_work"] = checkpoint_work(path)
+            self.assertEqual(serving_progress_review(r, m), [])
+            with path.open("a") as out:
+                out.write(
+                    "error: derived worker failed worker=private stage=publish_catch_up_exhausted: PostingWalTooLarge\n"
+                    * 2
+                )
+                out.write(
+                    "error: derived worker failed worker=other stage=begin_catch_up_session_exhausted: PostingRowBackpressure\n"
+                )
+            m["checkpoint_work"] = checkpoint_work(path)
+            self.assertEqual(m["checkpoint_work"]["wal_rejections"]["total"], 1)
+            self.assertEqual(
+                m["checkpoint_work"]["derived_worker_failures"],
+                {
+                    "publish_catch_up_exhausted.PostingWalTooLarge": 2,
+                    "begin_catch_up_session_exhausted.PostingRowBackpressure": 1,
+                },
+            )
+            self.assertEqual(serving_progress_review(r, m), ["derived_worker_failure"])
+
     def test_repeated_capacity_rejections_are_scoped_to_index_sequence(self):
         prefix = "dense posting WAL publication failed before applied watermark "
         with tempfile.TemporaryDirectory() as tmp:
