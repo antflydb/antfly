@@ -1,0 +1,417 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/api/idtoken"
+)
+
+func platformFixture(t *testing.T, fn http.HandlerFunc) http.Handler {
+	t.Helper()
+	t.Setenv("ANTFLY_API_KEY", "readonly")
+	t.Setenv("GREPSTEIN_REVIEW_API_KEY", "")
+	t.Setenv("GREPSTEIN_REVIEWERS", "")
+	t.Setenv("GREPSTEIN_GREP_PIPELINE", "v1")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer readonly" || r.Header.Get("X-Grepstein-Reviewer") != "" {
+			t.Error("incorrect upstream headers")
+		}
+		fn(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	cs := []explorerCollection{{ID: "pdf", Profile: "pdf", Table: "corpus", tableURL: srv.URL + "/tables/corpus"}}
+	h, e := platformHandler(cs, srv.Client(), explorerCollectionsHandler(cs, srv.Client(), "", nil))
+	if e != nil {
+		t.Fatal(e)
+	}
+	return h
+}
+func callSurface(h http.Handler, method, path, body string) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer untrusted")
+	r.Header.Set("X-Grepstein-Reviewer", "untrusted")
+	h.ServeHTTP(w, r)
+	return w
+}
+func TestPublicBoundaries(t *testing.T) {
+	h := platformFixture(t, func(w http.ResponseWriter, r *http.Request) { t.Error("escaped allowlist", r.URL) })
+	for _, path := range []string{"/api/status", "/api/reviews", "/v1/reviews", "/api/operations", "/v1/tables/private/indexes/document_units_text", "/v1/search?q=test&mode=graph", "/v1/search?q=x&page=51", "/v1/document?collection=journal&id=x", "/v1/original?collection=pdf&id=.."} {
+		if w := callSurface(h, "GET", path, ""); w.Code < 400 {
+			t.Error(path, w.Code)
+		}
+	}
+	for _, raw := range []string{`{"sql":"select 1"}`, `{"limit":101,"query":{"match_all":{}},"order_by":[{"field":"_id"}]}`, `{"limit":1,"query":{"match_all":{}},"select":{"x":"secret"}}`, `{"limit":1,"hierarchy":{"children":{"level":"member","artifact":"private"}}}`} {
+		if w := callSurface(h, "POST", "/v1/tables/pdf/query", raw); w.Code != 400 {
+			t.Error(w.Code)
+		}
+	}
+	if w := callSurface(webHandler(), "GET", "/api/reviews", ""); w.Code != 404 {
+		t.Error(w.Code)
+	}
+	if w := callSurface(webHandler(), "GET", "/", ""); w.Code != 200 || !strings.Contains(w.Header().Get("Content-Security-Policy"), platformURL) {
+		t.Error(w.Code)
+	}
+	for _, path := range []string{"/v1/collections", "/openapi.json", "/v1/grep.json", "/docs"} {
+		if w := callSurface(h, "GET", path, ""); w.Code != 200 || strings.Contains(w.Body.String(), "readonly") {
+			t.Error(path, w.Code)
+		}
+	}
+}
+func TestPublishedProjection(t *testing.T) {
+	v := strings.Repeat("b", 64) + ":11"
+	h := platformFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/query") {
+			var q map[string]any
+			if json.NewDecoder(r.Body).Decode(&q) != nil || q["limit"] != float64(20) || q["offset"] != float64(20) {
+				t.Error(q)
+			}
+			fmt.Fprint(w, `{"errors":[],"responses":[{"status":200,"hits":{"hits":[{"_id":"doc","_source":{"title":"paper","original_url":"private","metadata":{"source_locator":"private"}},"hierarchy":{"matches":[{"_source":{"text":"passage"},"hierarchy":{"ancestors":{"unit":{"artifact_name":"document_units_v1","provenance":{"page_number":1,"secret":"private"}}}}}]}}]}}]}`)
+			return
+		}
+		fmt.Fprintf(w, `{"version":%q,"mime_type":"application/pdf","metadata":{"original_pages":1},"ocr_reviews":{"v%s":{"p1":{"text":"corrected","location":{"reviewer":"private","original_page":1,"source_version":%q}}}}}`, v, reviewHash([]byte(v)), v)
+	})
+	for path, want := range map[string]string{"/v1/search?q=paper&page=2": "passage", "/v1/document?id=doc&collection=pdf&page=1&version=" + v: "corrected"} {
+		w := callSurface(h, "GET", path, "")
+		if w.Code != 200 || !strings.Contains(w.Body.String(), want) || strings.Contains(w.Body.String(), "private") {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+}
+func TestSignedAdmin(t *testing.T) {
+	const aud = "/projects/123/global/backendServices/456"
+	now := time.Now().Unix()
+	h := behindIAP(aud, func(ctx context.Context, token, a string) (*idtoken.Payload, error) {
+		if token == "bad" {
+			return nil, fmt.Errorf("invalid signature")
+		}
+		if token == "other" {
+			a += "1"
+		}
+		email := reviewerEmail
+		if token == "stranger" {
+			email = "other@example.com"
+		}
+		return &idtoken.Payload{Issuer: "https://cloud.google.com/iap", Audience: a, Subject: "google:1", IssuedAt: now, Expires: now + 600, Claims: map[string]any{"email": email}}, nil
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Context().Value(iapIdentity{}) != reviewerEmail {
+			t.Fatal("wrong actor")
+		}
+		w.WriteHeader(204)
+	}))
+	for _, test := range []struct {
+		jwt, origin string
+		want        int
+	}{{"", adminURL, 403}, {"bad", adminURL, 403}, {"other", adminURL, 403}, {"stranger", adminURL, 403}, {"valid", webURL, 403}, {"valid", adminURL, 204}} {
+		r := httptest.NewRequest("POST", adminURL+"/api/reviews", nil)
+		r.Header.Set("X-Goog-IAP-JWT-Assertion", test.jwt)
+		r.Header.Set("X-Goog-Authenticated-User-Email", reviewerEmail)
+		r.Header.Set("Origin", test.origin)
+		r.Header.Set("X-Grepstein-Action", "review")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != test.want {
+			t.Fatal(test, w.Code)
+		}
+	}
+}
+func TestGrepAFPublicClient(t *testing.T) {
+	binary := os.Getenv("GREPSTEIN_TEST_GREPAF")
+	if binary == "" {
+		t.Skip("set GREPSTEIN_TEST_GREPAF to test the native client")
+	}
+	h := platformFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/indexes/") {
+			fmt.Fprint(w, `{"config":{"type":"full_text","sources":[{"artifact":"document_units_v1","field":"text"}]},"status":{"readiness":{"queryable":true,"sources":[{"artifact":"document_units_v1","complete":true}],"incarnation":"abc","target_revision":1,"published_revision":1}}}`)
+			return
+		}
+		if r.Header.Get("Prefer") != "retained-snapshot" {
+			t.Error("missing retained snapshot request")
+		}
+		var query map[string]any
+		json.NewDecoder(r.Body).Decode(&query)
+		hits := "[]"
+		if query["query"] != nil {
+			hits = `[{"_id":"doc","_sort":["doc"],"_source":{"filename":"report.pdf","version":"v","indexed_at":123}}]`
+		}
+		if object(query["hierarchy"])["children"] != nil {
+			hits = `[{"_id":"member","_sort":["pos","member"],"_source":{"text":"rare phrase","provenance":{"page_number":1}},"hierarchy":{"artifact":{"name":"document_units_v1","revision":"a"},"parent_doc_key":"doc"}}]`
+		}
+		fmt.Fprintf(w, `{"responses":[{"status":200,"remote_snapshot":"pinned","hits":{"hits":%s}}]}`, hits)
+	})
+	s := httptest.NewServer(h)
+	defer s.Close()
+	w := callSurface(h, "GET", "/v1/grep.json", "")
+	cfg := strings.ReplaceAll(w.Body.String(), platformURL, s.URL)
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	file := t.TempDir() + "/grep.json"
+	if e := os.WriteFile(file, []byte(cfg), 0600); e != nil {
+		t.Fatal(e)
+	}
+	cmd := exec.CommandContext(ctx, binary, "--table-config", file, "rare")
+	output, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(output), "rare phrase") {
+		t.Fatalf("%v: %s", err, output)
+	}
+}
+func TestOperatorIsolation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer restricted" || r.URL.Path != "/tables/docs/artifacts/document_units_v2/reprocess-jobs" {
+			t.Error("unexpected operator request")
+		}
+		b, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(b), `"advance":false`) {
+			t.Error(string(b))
+		}
+		fmt.Fprint(w, `{"job_id":18446744073709551615}`)
+	}))
+	defer srv.Close()
+	o := adminOps{client: srv.Client(), collection: explorerCollection{tableURL: srv.URL + "/tables/docs"}, operator: "restricted"}
+	for _, bad := range []operation{{Action: "promote"}, {Action: "start", Pipeline: "v2"}, {Action: "advance", Pipeline: "v2", Job: "../"}, {Action: "retry", Selection: "all", ID: "x", Pipeline: "v1"}} {
+		if _, e := o.execute(t.Context(), bad, true); e == nil {
+			t.Error(bad)
+		}
+	}
+	r := httptest.NewRequest("POST", "/api/operations", strings.NewReader(`{"action":"start","confirm":"start","pipeline":"v2","to":"b"}`))
+	r.Header.Set("X-Grepstein-Action", "operate")
+	w := httptest.NewRecorder()
+	o.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), iapIdentity{}, reviewerEmail)))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"job_id":"18446744073709551615"`) {
+		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
+func TestPlatformFollowsServingAlias(t *testing.T) {
+	for _, suffix := range []string{"v1", "v2", "unapproved"} {
+		p, _ := selectPipeline(suffix)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/tables/corpus/index-aliases/document_search" {
+				t.Error(r.URL.Path)
+			}
+			sendJSON(w, map[string]string{"index": p.text})
+		}))
+		t.Cleanup(srv.Close)
+		cs := []explorerCollection{{ID: "pdf", Profile: "pdf", TextIndex: "document_search", tableURL: srv.URL + "/tables/corpus"}}
+		m := http.NewServeMux()
+		if err := registerGrep(m, srv.Client(), cs, "v1"); err != nil {
+			t.Fatal(err)
+		}
+		w := callSurface(m, "GET", "/v1/grep.json", "")
+		if suffix == "unapproved" {
+			if w.Code != 503 {
+				t.Fatal(w.Code)
+			}
+			continue
+		}
+		if w.Code != 200 || !strings.Contains(w.Body.String(), p.units) {
+			t.Fatal(w.Body.String())
+		}
+	}
+}
+
+func TestWebAssets(t *testing.T) {
+	h := webHandler()
+	for _, path := range []string{"/admin.js", "/api/reviews", "/api/operations", "/review.js"} {
+		if callSurface(h, "GET", path, "").Code != 404 {
+			t.Fatal(path)
+		}
+	}
+	for _, path := range []string{"/", "/explorer.js"} {
+		w := callSurface(h, "GET", path, "")
+		for _, private := range []string{"X-Grepstein-Reviewer", "/api/reviews", "/api/operations", "Reviewer token", "Graph evidence</option>"} {
+			if strings.Contains(w.Body.String(), private) {
+				t.Fatal(path, private)
+			}
+		}
+	}
+}
+
+func TestPrivateTransport(t *testing.T) {
+	for _, address := range []string{"10.0.0.1:443", "172.31.0.1:443", "192.168.0.2:443"} {
+		if e := privateDestination("tcp", address, nil); e != nil {
+			t.Fatal(address)
+		}
+	}
+	for _, address := range []string{"127.0.0.1:443", "169.254.169.254:443", "10.0.0.1:80", "platform.antfly.io:443", "8.8.8.8:443", "[::1]:443"} {
+		if e := privateDestination("tcp", address, nil); e == nil {
+			t.Fatal(address)
+		}
+	}
+	if privateTransport().Proxy != nil {
+		t.Fatal("unexpected proxy")
+	}
+}
+
+func TestSelectiveRetryScope(t *testing.T) {
+	t.Setenv("ANTFLY_API_KEY", "read")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		want := "Bearer restricted"
+		if r.Method == "GET" {
+			want = "Bearer read"
+		}
+		if r.Header.Get("Authorization") != want {
+			t.Error("wrong scope")
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "POST /tables/docs/artifacts/document_units_v2/reprocess":
+			var body map[string]any
+			if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 3 || body["selection"] != "needs_review" || body["exact_key"] != "doc:b" || body["limit"] != float64(1) {
+				t.Error(body)
+			}
+			fmt.Fprint(w, `{"artifact_name":"document_units_v2","reprocess_status":"complete","scanned":1,"skipped":1}`)
+		case "GET /tables/docs/artifacts/document_units_v2/reprocess-jobs/2":
+			fmt.Fprint(w, `{"job_id":2,"selection":"all","table_name":"docs","artifact_name":"document_units_v2","limit":1,"to_key":"b"}`)
+		default:
+			t.Error("unexpected call", r.Method, r.URL)
+		}
+	}))
+	defer srv.Close()
+	o := adminOps{collection: explorerCollection{Table: "docs", tableURL: srv.URL + "/tables/docs"}, operator: "restricted", client: srv.Client()}
+	if _, err := o.execute(t.Context(), operation{Action: "retry", Pipeline: "v2", ID: "doc:b", Selection: "needs_review"}, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []operation{{Action: "advance", Job: "2", Pipeline: "v2"}, {Action: "start", Pipeline: "v2", Selection: "needs_review", To: "z"}} {
+		if _, err := o.execute(t.Context(), cmd, true); err != errOperation {
+			t.Fatal(err)
+		}
+	}
+	raw := `{"job_id":18446744073709551615,"selection":"incomplete","table_name":"docs","artifact_name":"document_units_v2","limit":40,"to_key":"b","shard_cursors":[{"limit":20},{"limit":20}]}`
+	allowed := func(body string) bool {
+		return boundedJob([]byte(body), "18446744073709551615", "docs", "document_units_v2")
+	}
+	if !allowed(raw) || allowed(strings.Replace(raw, "20", "21", 1)) {
+		t.Fatal("wrong per-shard limits")
+	}
+}
+func TestProjectionGuards(t *testing.T) {
+	h := platformFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/indexes/") {
+			fmt.Fprint(w, `{"config":{"type":"full_text","sources":[{"artifact":"document_units_v1","field":"text"}]},"status":{"readiness":{"target_revision":9007199254740993,"published_revision":9007199254740992}}}`)
+			return
+		}
+		fmt.Fprint(w, `{"responses":[{"status":503,"hits":{"hits":[]}}]}`)
+	})
+	if w := callSurface(h, "HEAD", "/v1/search?q=x", ""); w.Code != 405 {
+		t.Fatal(w.Code)
+	}
+	if w := callSurface(h, "GET", "/v1/search?q=x", ""); w.Code < 400 {
+		t.Fatal(w.Code)
+	}
+	if w := callSurface(h, "GET", "/v1/tables/pdf/indexes/"+corpusUnitsIndex, ""); !strings.Contains(w.Body.String(), "9007199254740993") {
+		t.Fatal(w.Body.String())
+	}
+	out, err := publicHits([]byte(`{"hits":[{"_id":"doc","_source":{"title":{"private":"x"},"metadata":{"page_start":["private"]}}}]}`), 1)
+	if err != nil || strings.Contains(string(out), "private") {
+		t.Fatal(err, string(out))
+	}
+	if _, e := verifyIAP(t.Context(), "eyJhbGciOiJFUzI1NiJ9.e30.YQ", "aud"); e == nil {
+		t.Fatal("short signature accepted")
+	}
+}
+func TestImportProgress(t *testing.T) {
+	instance := "aaaa1111-2222-3333-4444-555566667777"
+	t.Setenv("GREPSTEIN_METRICS_ROOT", "https://platform.antfly.io/api/v1/organizations/"+instance+"/cloud")
+	t.Setenv("GREPSTEIN_INSTANCE_ID", instance)
+	t.Setenv("GREPSTEIN_CLOUD_TOKEN", "cloud")
+	o := adminOps{collection: explorerCollection{Table: "docs"}, client: &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("Authorization") != "Bearer cloud" {
+			t.Error("wrong credential")
+		}
+		body := fmt.Sprintf(`{"data":[{"table_name":"docs","name":"private"},{"table_name":"docs","cloud_instance_id":%q,"last_run":{"diagnostics":{"phase":"load","summary":{"loaded_records":12,"errors":["private"]}}}}]}`, instance)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}}
+	rows, e := o.metrics(t.Context(), "imports")
+	data, _ := json.Marshal(rows)
+	if e != nil || !strings.Contains(string(data), `"loaded_records":12`) || strings.Contains(string(data), "private") {
+		t.Fatal(e, string(data))
+	}
+}
+
+func TestHostedRestoreChecksBothStreams(t *testing.T) {
+	t.Setenv("GREPSTEIN_COLLECTIONS", "")
+	for _, ready := range []bool{false, true} {
+		var writes int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/tables/docs/indexes/document_units_text", "/tables/docs/indexes/document_text":
+				artifact := originalPipeline.chunks
+				complete := true
+				if strings.HasSuffix(r.URL.Path, originalPipeline.pages) {
+					artifact = originalPipeline.units
+					complete = ready
+				}
+				fmt.Fprintf(w, `{"config":{"type":"full_text","field":"text","sources":[{"artifact":%q}]},"status":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}},"shard_status":{"s":{"milestones":{"complete":{"reached":%t},"queryable":{"reached":true}}}}}`, artifact, complete)
+			case "/tables/docs/index-aliases/document_search":
+				if r.Method == "PUT" {
+					var body map[string]any
+					if json.NewDecoder(r.Body).Decode(&body) != nil || body["require"] != "complete" {
+						t.Error(body)
+					}
+					writes++
+				}
+				fmt.Fprint(w, `{"index":"document_text","idempotency_key":"restore"}`)
+			default:
+				t.Error(r.URL)
+			}
+		}))
+		err := migratePipeline([]string{"--url", server.URL, "--table", "docs", "--pipeline", "v1", "--action", "restore", "--expected-index", "document_text_v2", "--idempotency-key", "restore"}, io.Discard, true)
+		server.Close()
+		if (err == nil) != ready || (writes == 1) != ready {
+			t.Fatal(ready, err, writes)
+		}
+	}
+}
+
+func TestNativeMemberProjection(t *testing.T) {
+	body := `{"limit":2,"order_by":[{"field":"_hierarchy.position"}],"hierarchy":{"children":{"artifact":"document_units_v1","parent":{"level":"source","ids":["doc"]},"level":"member"}},"remote_snapshot":"cut","search_after":["a","b"]}`
+	for _, code := range []int{413, 502, 200} {
+		h := platformFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			var q grepRequest
+			if json.NewDecoder(r.Body).Decode(&q) != nil || q.Snapshot != "cut" || len(q.Cursor) != 2 {
+				t.Error("lost snapshot or cursor")
+			}
+			if code == 413 {
+				chunk := strings.Repeat("x", 1<<20)
+				for range 17 {
+					io.WriteString(w, chunk)
+				}
+				return
+			}
+			source := "{}"
+			if code == 200 {
+				source = `{"text":"content"}`
+			}
+			fmt.Fprintf(w, `{"responses":[{"status":200,"remote_snapshot":"cut","hits":{"hits":[{"_id":"member","_sort":["c","d"],"hierarchy":{"parent_doc_key":"doc","artifact":{"name":"document_units_v1"}},"_source":%s}]}}]}`, source)
+		})
+		w := callSurface(h, "POST", "/v1/tables/pdf/query", body)
+		if w.Code != code {
+			t.Fatal(code, w.Code, w.Body.String())
+		}
+	}
+}

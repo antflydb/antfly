@@ -1,0 +1,142 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+"use strict";
+(() => {
+  const root = document.querySelector("#operations");
+  const node = (parent, tag, text = "") => {
+    const el = document.createElement(tag);
+    el.textContent = text;
+    parent.append(el);
+    return el;
+  };
+  const label = (title, options) => {
+    const l = node(root, "label", title + " ");
+    const el = node(l, options ? "select" : "input");
+    for (const name of options || []) node(el, "option", name);
+    return el;
+  };
+  const pipeline = label("Generation", ["v1", "v2"]);
+  const id = label("Document ID");
+  const selection = label("Retry", ["incomplete","needs_review"]);
+  const sections = node(root, "div");
+  const result = node(root, "section");
+  result.setAttribute("aria-live", "polite");
+  const cursor = {};
+  let busy = false;
+  function group(title) {
+    const row = node(sections, "details");
+    node(row, "summary", title);
+    return row;
+  }
+  function input(row, title) {
+    return node(node(row,"label",title+" "), "input");
+  }
+  function button(row, text, action, write=false, extra=()=>({})) {
+    const b = node(row, "button", text);
+    b.onclick = async () => {
+      if (busy) return;
+      const key = action+pipeline.value;
+      const cmd = {action, pipeline:pipeline.value, ...(action==="retry" ? {id:id.value,selection:selection.value} : action==="compare" ? {id:id.value} : {}), from:cursor[key]||"", ...extra()};
+      if (write && !confirm("Confirm " + text + "? This can incur charges or change serving results.\n"+JSON.stringify(cmd,null,2))) return;
+      busy = true;
+      b.disabled = true;
+      result.textContent = "Loading…";
+      try {
+        const res = await fetch("/api/operations"+(write?"":"?"+new URLSearchParams(cmd)), {
+          method:write?"POST":"GET", redirect:"error", cache:"no-store",
+          headers:{"X-Grepstein-Action":"operate","Content-Type":"application/json"},
+          body:write?JSON.stringify({...cmd,confirm:action}):undefined
+        });
+        if (!res.ok) throw Error(await res.text());
+        const data = await res.json();
+        result.replaceChildren();
+        node(result,"h3",text);
+        if (data.cursor !== undefined) {
+          cursor[key]=data.cursor;
+          node(result,"small",data.cursor?"Run again for the next batch.":"End of inventory. Run again to restart.");
+        }
+        if (action==="discover") {
+          const pages = Object.entries(data.counts).reduce((n,[key,count])=>key==="missing"?n:n+count,0);
+          const recovered = pages ? ((data.counts.recovered||0)*100/pages).toFixed(1)+"% recovered" : "No page data";
+          node(result,"p",data.records+" records in this batch · "+pages+" pages · "+recovered);
+          node(result,"p",Object.entries(data.counts).map(([k,n])=>n+" "+k).join(" · "));
+          for (const entry of data.items) {
+            const card = node(result,"article");
+            node(card,"strong",entry.id);
+            const open = node(card,"button","Select for comparison");
+            open.onclick=()=>{id.value=entry.id;pipeline.value=cmd.pipeline;};
+            if (!entry.page) { node(card,"p","No units available"); continue; }
+            const original = "/original?"+new URLSearchParams({id:entry.id,collection:data.collection});
+            pageReview(card,{...entry,pipeline:cmd.pipeline,reasons:entry.reasons||[],reviewsEnabled:true},original,0,"Inspect the source before publishing",entry.version);
+          }
+        } else {
+          if (action==="retry") node(result,"p",data.failed?"Retry failed. Inspect the failure below.":data.skipped?"Document did not qualify for this selection.":data.reprocessed?"Retry queued. Compare the generation after processing.":"Document not found.");
+          if (data.job_id) job.value=data.job_id;
+          if (data.daily_costs) for (const d of data.daily_costs) node(result,"p",d.date+" · "+d.total_requests+" requests · $"+d.total_cost_usd);
+          if(data.models) for(const model of data.models) node(result,"p",model.model+" · "+model.request_count+" requests · $"+model.estimated_cost_usd);
+          if (action==="compare") {
+            for (const generation of ["v1","v2"]) {
+              const value = data[generation];
+              const card = node(result,"article");
+              node(card,"strong",generation+" · "+(value.merge_status||"unavailable"));
+              if (value.generation) node(card,"p","Generation "+value.generation+" · retry "+(value.reprocess?.status||"none"));
+              if (value.unit_count!==undefined) node(card,"p",value.unit_count+" units · "+(value.ocr_failed_count??"unknown")+" OCR failures");
+              if (value.quality_counts) node(card,"p",Object.entries(value.quality_counts).filter(([k])=>k!=="version").map(([k,n])=>n+" "+k).join(" · "));
+            }
+          }
+          if (action==="overview") {
+            node(result,"p",data.alias==="unavailable"?"Serving generation unavailable":"Serving "+(data.alias?.index||data.text_index||"document_text"));
+            for (const [name,status] of Object.entries(data)) {
+              if(!name.startsWith("document_")) continue;
+              const queryable = status?.milestones?.queryable?.reached ?? status?.readiness?.queryable ?? status?.queryable;
+              const state = queryable===true?"queryable":status?.readiness_state==="failed"?"failed":queryable===false?"building":"unknown";
+              node(result,"p",name+" · "+state+" · "+(status?.doc_count??"unknown")+" records");
+            }
+          }
+          if (data.events) for(const event of data.events) node(result,"p",[event.at,event.reviewer,event.action,event.id,"page "+event.page].join(" · "));
+          const details=node(result,"details");
+          details.open=!["compare","overview","usage","cost","audit"].includes(action);
+          node(details,"summary","Response details");
+          node(details,"pre",JSON.stringify(data,null,2));
+        }
+      } catch (err) {result.textContent=err.message;}
+      finally {busy=false;b.disabled=false;}
+    };
+    return b;
+  }
+  const corpus=group("Corpus and OCR");
+  corpus.open=true;
+  button(corpus,"Index coverage","overview");
+  button(corpus,"Compare document","compare");
+  button(corpus,"Find flagged pages","discover");
+  button(corpus,"Retry selected document","retry",true);
+  button(corpus,"Import progress","imports");
+  const backfill=group("Bounded backfill");
+  node(backfill,"p","Incomplete documents only. Each advance scans up to 20 documents per shard.");
+  const from=input(backfill,"After key"), to=input(backfill,"Through key"), job=input(backfill,"Job ID");
+  button(backfill,"Create paused job","start",true,()=>({from:from.value,to:to.value,selection:"incomplete"}));
+  for(const action of ["status","advance","cancel"]) button(backfill,action,action,action!=="status",()=>({job:job.value}));
+  const jobs=group("Publication and rollback");
+  node(jobs,"p","These jobs always target the sealed v2 publication. Restore returns the alias to v1.");
+  for(const action of ["attach","validate","promote","restore"]) {
+    button(jobs,action,action,true,()=>({pipeline:action==="restore"?"v1":"v2"}));
+    button(jobs,action+" history","executions",false,()=>({job:action}));
+  }
+  const audit=group("Inference and audit");
+  button(audit,"Model usage","usage");
+  button(audit,"Daily throughput and cost","cost");
+  button(audit,"Review events","audit");
+})();

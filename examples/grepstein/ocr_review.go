@@ -153,7 +153,7 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 	endpoint, encoded, ok := strings.Cut(tableURL, "/tables/")
 	table, _ := url.PathUnescape(encoded)
 	journal := os.Getenv("GREPSTEIN_REVIEW_TABLE")
-	if !ok || os.Getenv("GREPSTEIN_REVIEWERS") == "" || !reviewTableName.MatchString(journal) || journal == table || table == "" {
+	if !ok || (os.Getenv("GREPSTEIN_REVIEWERS") == "" && os.Getenv("GREPSTEIN_IAP_AUDIENCE") == "") || !reviewTableName.MatchString(journal) || journal == table || table == "" {
 		return nil
 	}
 	// Neither the reviewer key nor correction bodies may follow redirects.
@@ -176,7 +176,10 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		if token := r.Header.Get("X-Grepstein-Reviewer"); token != "" {
 			auth = "Bearer " + token
 		}
-		reviewer := reviewPrincipal(auth)
+		reviewer, _ := r.Context().Value(iapIdentity{}).(string)
+		if reviewer == "" && os.Getenv("GREPSTEIN_IAP_AUDIENCE") == "" {
+			reviewer = reviewPrincipal(auth)
+		}
 		if reviewer == "" {
 			http.Error(w, "Review access required", 401)
 			return
