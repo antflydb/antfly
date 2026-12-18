@@ -4,6 +4,16 @@
 
 **Current cutover gates**
 
+- [x] Exercise one leader admission check for ordered rows and idle
+  closes. Reject an absent current-term barrier, a remount and an
+  incompatible dependency lineage. Decode the route independently of
+  the row and reject earlier positions, foreign groups and corruption.
+  `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1` passed
+  43 executions per branch with no reported leaks.
+- [ ] Recover the route from a native Raft snapshot, reject a missing or
+  divergent binding, and apply a suffix on a replacement member. Verify
+  raw split deltas and native receipts agree across a crash between them.
+
 - [x] In the native cohort regression, install a matching logical cut on
   another physical replica. Reject swapped bounds and roots. Require
   placement rebind before the successor can sign. Reject the stale digest.

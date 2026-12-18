@@ -422,8 +422,27 @@ group, shard, range and bounds against the committed plan. A follower
 uses its own incarnation and cannot acknowledge the selected placement.
 When it takes over, rebind the placement in metadata before signing the
 existing receipt. Never transfer a signature or reuse a peer's root.
-Runtime dispatch still needs to retain the authoritative route and
-descriptor at the log position through compaction and replacement.
+
+### Replay across owner changes
+
+The data group owns one current route record for the applied prefix.
+Install the table name, replicated catalog fence, storage descriptor and
+installation term and index together with the activation watermark.
+A checksum detects damaged storage. Authority comes from ordered
+installation after the metadata preparation and member validation.
+Neither a checksum nor a descriptor copied from a row can confer it.
+
+Replay resolves the binding effective immediately before the entry.
+A position at or before installation, a regressing term or a foreign
+group fails closed. Preserve the control in the same snapshot as the
+native primary. A pending topology transition needs an ordered handoff
+before it may change this binding. Recovery of an older prefix requires
+its matching snapshot. Current routing caches cannot supply missing
+history. Query execution never writes this record.
+
+Route decoding and leader admission have direct tests. Production
+activation requires integrated projection, native apply, snapshot transfer,
+ordered topology transitions and all-member decoder negotiation.
 
 Recover the pending record from the metadata owner under a bounded read
 transaction. Check the logical cover even if a signer has moved. Rebind
