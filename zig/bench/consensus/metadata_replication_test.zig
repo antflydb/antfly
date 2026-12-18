@@ -594,6 +594,7 @@ test "QuePaxa HTTP fences agent job publication after a catalog owner handoff" {
     var first = try Catalog.open(&cluster.peers[0], &first_store, .enroll);
     var second = try Catalog.open(&cluster.peers[1], &second_store, .enroll);
     try first.activate();
+    const before_claim = try first.readCut();
     const owner = try first.claimWork(0);
     const key = "documents/agents:research:rsj_0123456789abcdef0123456789abcdef";
     const value = "{\"owner\":\"alice\",\"state\":\"queued\"}";
@@ -605,7 +606,8 @@ test "QuePaxa HTTP fences agent job publication after a catalog owner handoff" {
         defer peer.mutex.unlock(peer.io);
         peer.config.decoder_version = antfly.metadata.topology_protocol.job_state_delete_version;
     }
-    try first.ensureJobStateReady();
+    try std.testing.expectError(error.PrefixChanged, first.ensureJobStateReadyAt(before_claim));
+    try std.testing.expect(try first.ensureJobStateReadyAt(try first.readWorkCut(owner)));
     const paused = try first.readWorkCut(owner);
     const successor = try second.claimWork(owner.generation);
     const live_cut = try second.readWorkCut(successor);

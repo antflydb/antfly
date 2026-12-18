@@ -88,13 +88,21 @@ pub fn Store(comptime Group: type) type {
                 .{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = expected.? } }
             else
                 .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = expected orelse "", .value = value } };
-            if (deletion or metadata_jobs.isAgentStateKey(key)) {
-                try group.ensureJobStateReady();
-            } else try requireDecoder(group, token, command);
+            const needs_job_decoder = deletion or metadata_jobs.isAgentStateKey(key);
+            if (!needs_job_decoder) try requireDecoder(group, token, command);
             const entropy: std.Random.IoSource = .{ .io = group.peer.io };
             const request_id = entropy.interface().int(u128) | 1;
             for (0..4) |_| {
-                const cut = try group.readWorkCut(token);
+                var cut = try group.readWorkCut(token);
+                if (needs_job_decoder) {
+                    // Enrollment competes with other catalog writes too.
+                    // Retry only a proven lost slot, never an uncertain CAS.
+                    const enrolled = group.ensureJobStateReadyAt(cut) catch |err| switch (err) {
+                        error.PrefixChanged => continue,
+                        else => return err,
+                    };
+                    if (enrolled) cut = try group.readWorkCut(token);
+                }
                 const previous = try group.store.getJobState(a, cut.group, key);
                 defer if (previous) |bytes| a.free(bytes);
                 if (previous) |bytes| {

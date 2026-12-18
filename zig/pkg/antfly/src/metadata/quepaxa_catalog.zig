@@ -835,10 +835,12 @@ pub fn Group(comptime Peer: type) type {
             }
         }
 
-        pub fn ensureJobStateReady(self: *Self) !void {
+        /// A successful enrollment advances the prefix. The worker must
+        /// revalidate its original authority before observing the job row.
+        pub fn ensureJobStateReadyAt(self: *Self, cut: ReadCut) !bool {
             const version = topology_protocol.job_state_delete_version;
-            if (try self.decoderCapabilityReady(job_state_decoder_key, version)) return;
-            _ = try self.enrollDecoderCapabilityAt(try self.readCut(), job_state_decoder_key, version);
+            if (try self.decoderCapabilityReady(job_state_decoder_key, version)) return false;
+            return self.enrollDecoderCapabilityAt(cut, job_state_decoder_key, version);
         }
 
         fn decoderCapability(self: *const Self, version: u16) [74]u8 {
