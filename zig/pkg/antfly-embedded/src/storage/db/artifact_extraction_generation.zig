@@ -203,6 +203,18 @@ pub const Plan = struct {
         if (!std.mem.eql(u8, root, expected)) return error.InvalidBatchRequest;
     }
 
+    pub fn unitAt(self: *const Plan, alloc: std.mem.Allocator, txn: anytype, ordinal: u32) !Entry {
+        if (ordinal == 0 or ordinal >= self.core.spec.output.count) return error.InvalidBatchRequest;
+        const reverse = try self.ordinalKey(alloc, ordinal);
+        defer alloc.free(reverse);
+        const raw = txn.get(reverse) catch |err| if (err == error.NotFound) return error.ArtifactCatalogCorrupt else return err;
+        const descriptor = try Descriptor.decode(raw, self.core.spec.id());
+        if (descriptor.ordinal != ordinal or descriptor.name.len < 2 or descriptor.name[0] != 1) return error.ArtifactCatalogCorrupt;
+        const view: View(@TypeOf(txn.*)) = .{ .txn = txn, .plan = self.* };
+        const value = (try view.get(alloc, descriptor.name)) orelse return error.ArtifactCatalogCorrupt;
+        return .{ .name = descriptor.name[1..], .value = value };
+    }
+
     pub fn publish(self: *const Plan, txn: anytype, expected_head: ?Digest, guard: anytype) !bool {
         if (!std.meta.eql(try self.directoryProgress(txn), self.core.spec.output)) return error.ArtifactPublicationPending;
         return self.core.publish(txn, expected_head, guard);

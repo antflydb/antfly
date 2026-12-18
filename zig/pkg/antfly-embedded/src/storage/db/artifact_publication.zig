@@ -227,7 +227,7 @@ pub const ChunkGeneration = struct {
     retired_through: ?u32 = null,
 };
 pub const Command = struct {
-    mode: enum { activate, publish, baseline, validate_inputs, census, complete_streams, reconcile_units, append_chunks, prune_chunks } = .publish,
+    mode: enum { activate, publish, baseline, validate_inputs, census, complete_streams, reconcile_units, append_chunks, prune_chunks, request_extraction } = .publish,
     producer_kind: enum { index, enrichment, resolver, graph, promotion } = .index,
     namespace: Namespace,
     authority_epoch: u64,
@@ -461,7 +461,12 @@ pub const Command = struct {
             if (self.mode == .append_chunks and self.mutations.len > 128) return error.InvalidBatchRequest;
             if (self.mode == .prune_chunks and self.mutations.len != 0) return error.InvalidBatchRequest;
         }
-        if (self.mode != .publish and self.mode != .append_chunks and self.mode != .prune_chunks) {
+        if (self.mode == .request_extraction) {
+            if (self.producer_kind != .enrichment or self.producer_scope_key.len != 0 or
+                self.producer_generation != self.authority_epoch or !std.mem.eql(u8, self.producer_name, self.producer_artifact_name) or
+                self.sources.len != 1 or !self.sources[0].exists or self.artifact_sources.len != 1 or
+                (self.mutation_preconditions.len != 0 and self.mutation_preconditions.len != 2) or self.mutations.len != 0) return error.InvalidBatchRequest;
+        } else if (self.mode != .publish and self.mode != .append_chunks and self.mode != .prune_chunks) {
             if (self.producer_kind != .index) return error.InvalidBatchRequest;
             if (self.producer_scope_key.len != 0) return error.InvalidBatchRequest;
             if (self.mutation_preconditions.len != 0) return error.InvalidBatchRequest;
@@ -471,7 +476,7 @@ pub const Command = struct {
         }
         if ((self.producer_generation == 0 and self.producer_kind != .resolver) or
             self.producer_name.len == 0 or self.producer_artifact_name.len == 0 or self.sources.len == 0 or
-            self.sources.len > max_source_documents or (self.mutations.len == 0 and self.mode != .prune_chunks and self.mode != .append_chunks) or
+            self.sources.len > max_source_documents or (self.mutations.len == 0 and self.mode != .prune_chunks and self.mode != .append_chunks and self.mode != .request_extraction) or
             self.artifact_sources.len > max_source_documents or self.mutation_preconditions.len > max_source_documents - self.artifact_sources.len or
             self.mutations.len > max_mutations or
             std.mem.allEqual(u8, &self.namespace, 0) or
@@ -848,7 +853,7 @@ pub fn stageArtifactTombstoneRevision(txn: anytype, namespace: Namespace, artifa
 }
 
 pub fn guardedArtifactKey(key_bytes: []const u8) bool {
-    return guardedOutputKey(key_bytes) or @import("artifact_seed_chunks.zig").isScalarSeedKey(key_bytes);
+    return guardedOutputKey(key_bytes) or keys.isAssetReprocessReceiptKey(key_bytes) or @import("artifact_seed_chunks.zig").isScalarSeedKey(key_bytes);
 }
 
 pub fn guardedOutputKey(key_bytes: []const u8) bool {
@@ -903,6 +908,20 @@ test "ordered artifact inventory generation heads are read guards not generic mu
     try std.testing.expect(!guardedArtifactKey(malformed));
 }
 
+/// Exclude mutable retry diagnostics, but bind the ordered command even
+/// when a restored replica reuses a sequence and target generation.
+pub fn guardDigest(key_bytes: []const u8, value: []const u8) !Digest {
+    var result: Digest = undefined;
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    if (keys.isAssetReprocessReceiptKey(key_bytes)) {
+        const intent = @import("artifact_reprocess_intent.zig");
+        hash.update(try intent.receiptIdentity(value));
+        if (intent.orderedDigest(value)) |digest| hash.update(&digest);
+    } else hash.update(value);
+    hash.final(&result);
+    return result;
+}
+
 pub fn validateArtifactSources(alloc: std.mem.Allocator, txn: anytype, namespace: Namespace, sources: []const Source, artifact_sources: []const ArtifactSource) !void {
     return validateArtifactSourcesWithBudget(alloc, txn, namespace, sources, artifact_sources, null);
 }
@@ -922,8 +941,7 @@ pub fn validateArtifactSourcesWithBudget(alloc: std.mem.Allocator, txn: anytype,
         if (raw) |value| {
             const expected = source.content_digest orelse return error.EnrichmentSourceChanged;
             if (budget) |limit| try limit.consume(.bytes, value.len);
-            var actual: Digest = undefined;
-            std.crypto.hash.sha2.Sha256.hash(value, &actual, .{});
+            const actual = try guardDigest(source.key, value);
             if (!std.mem.eql(u8, &expected, &actual)) return error.EnrichmentSourceChanged;
         } else if (source.content_digest != null) return error.EnrichmentSourceChanged;
     }
@@ -1505,6 +1523,7 @@ pub const PreparedEffects = struct {
     graph_publication_digest: ?Digest = null,
     coverage: []const Coverage = &.{},
     chunk_fence: ?@import("artifact_chunk_publication.zig").Fence = null,
+    extraction_projection: []const @import("../docstore.zig").KVPair = &.{},
     chunk_vector_fence: ?@import("artifact_chunk_vector_publication.zig").Fence = null,
     asset_upstream_fences: []@import("artifact_asset_publication.zig").UpstreamFence = &.{},
     target_hints: ?[]const @import("derived/change_journal.zig").TargetHint = null,

@@ -16081,6 +16081,63 @@ pub const DB = struct {
         return self.reprocessDocumentArtifactWithCompletionWait(alloc, doc_key, artifact_name, false, false);
     }
 
+    /// The hosted owner must release its lease before waiting for apply.
+    /// Return an observation key only. The durable receipt is the acceptance.
+    pub fn submitExtractionReplay(self: *DB, alloc: Allocator, document: []const u8, requested: []const u8, only_incomplete: bool) !?[32]u8 {
+        const alias = try self.resolutionSourceAlloc(alloc, requested);
+        defer if (alias) |value| alloc.free(value);
+        const name = alias orelse requested;
+        if (self.local_execution.artifact_publication_dispatcher == null and !try self.maintenanceRequiresOrderedApply()) return null;
+        var cfg = (try self.getEnrichment(alloc, .asset, name)) orelse return null;
+        defer cfg.deinit(alloc);
+        var producer = try asset_producer_mod.parseProducerConfig(alloc, cfg.producer_json);
+        defer producer.deinit(alloc);
+        if (producer.type != .document_extraction) return null;
+        var port = self.local_execution.artifact_publication_dispatcher orelse return error.ArtifactReplayNotSubmitted;
+        port.work_token = (port.acquireWork() catch |err| switch (err) {
+            error.ArtifactPublicationPending => return error.ArtifactReplayNotSubmitted,
+            else => return err,
+        }) orelse return error.ArtifactReplayNotSubmitted;
+        const requests = @import("artifact_extraction_request.zig");
+        var token = blk: {
+            var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+            defer read.abort();
+            if (only_incomplete) {
+                const key = try internal_keys.artifactNamedPrefixAlloc(alloc, document, "asset", name);
+                defer alloc.free(key);
+                const manifest = read.get(key) catch |err| if (err == error.NotFound) null else return err;
+                if (manifest) |raw| if (try @import("enrichment/document_extraction_completion.zig").isComplete(alloc, raw))
+                    return error.ArtifactReplayAlreadyComplete;
+            }
+            break :blk requests.capture(alloc, &read, document, name) catch |err| switch (err) {
+                error.ArtifactCatalogDrift => return error.ArtifactReplayNotSubmitted,
+                error.EnrichmentSourceChanged => return error.NotFound,
+                else => return err,
+            };
+        };
+        defer token.deinit();
+        const command = if (only_incomplete) try requests.request(&token) else try requests.unconditionalRequest(&token);
+        const encoded = try @import("artifact_publication_transport_codec.zig").encodeAlloc(alloc, command);
+        defer alloc.free(encoded);
+        // The owned enqueue callback only returns success after admission.
+        // A failed reservation or a lost work token queued no proposal.
+        var ticket = port.submitTracked(command.namespace, encoded) catch |err| switch (err) {
+            error.ArtifactPublicationPending => return error.ArtifactReplayNotSubmitted,
+            else => return err,
+        };
+        defer ticket.release();
+        return command.publication_digest;
+    }
+
+    pub fn observeExtractionReplay(self: *DB, alloc: Allocator, document: []const u8, requested: []const u8, digest: [32]u8) !?u64 {
+        const alias = try self.resolutionSourceAlloc(alloc, requested);
+        defer if (alias) |value| alloc.free(value);
+        const name = alias orelse requested;
+        var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer read.abort();
+        return @import("artifact_extraction_request.zig").observe(alloc, &read, document, name, digest);
+    }
+
     pub fn reprocessDocumentArtifactAcceptance(
         self: *DB,
         alloc: Allocator,
@@ -16158,6 +16215,10 @@ pub const DB = struct {
             if (sequence_out) |out| out.* = sequence;
             return true;
         }
+        // Ordered extraction admission must release the owner before waiting
+        // for its receipt. Never fall back to rewriting the local source.
+        if (producer.type == .document_extraction and try self.maintenanceRequiresOrderedApply())
+            return error.ArtifactPublicationPending;
         // Document extraction persists a config-fenced target generation with
         // this source mutation. Replay owns provider work, including cold starts
         // and retries; accepting it must never wait for remote OCR. Other asset
@@ -25344,6 +25405,18 @@ pub const DB = struct {
         req: types.DocumentArtifactTableReprocessRequest,
     ) !types.DocumentArtifactTableReprocessResult {
         if (comptime storage_engine.enabled) return storage_engine.call("reprocessDocumentArtifactRange", .{ self, alloc, requested_name, req });
+        return self.reprocessArtifactPage(alloc, requested_name, req, null);
+    }
+
+    /// The hosted owner collects document IDs under the scan lease. Its caller
+    /// submits and observes ordered extraction requests after releasing it.
+    pub fn reprocessArtifactPage(
+        self: *DB,
+        alloc: Allocator,
+        requested_name: []const u8,
+        req: types.DocumentArtifactTableReprocessRequest,
+        deferred: ?*std.ArrayListUnmanaged([]const u8),
+    ) !types.DocumentArtifactTableReprocessResult {
         if (@import("../../privacy/document.zig").isArtifactName(requested_name) and try self.maintenanceRequiresOrderedApply()) {
             var catalog = try self.artifactInventoryCommand(alloc);
             defer catalog.catalogs.deinit(alloc);
@@ -25378,6 +25451,12 @@ pub const DB = struct {
             defer producer.deinit(alloc);
             if (producer.type != .document_extraction) return error.InvalidArgument;
         }
+        const ordered_extraction = blk: {
+            if (cfg.kind != .asset or deferred == null or self.local_execution.artifact_publication_dispatcher == null) break :blk false;
+            var producer = try asset_producer_mod.parseProducerConfig(alloc, cfg.producer_json);
+            defer producer.deinit(alloc);
+            break :blk producer.type == .document_extraction;
+        };
         var effective_req = req;
         if (req.shard_cursors.len > 0) {
             if (req.shard_cursors.len != 1) return error.InvalidArgument;
@@ -25437,6 +25516,12 @@ pub const DB = struct {
                         continue;
                     }
                 }
+            }
+            if (ordered_extraction) {
+                const key = try alloc.dupe(u8, doc.id);
+                errdefer alloc.free(key);
+                try deferred.?.append(alloc, key);
+                continue;
             }
             const handled = self.reprocessDocumentArtifactWithCompletionWait(alloc, doc.id, artifact_name, false, effective_req.selection == .incomplete) catch |err| switch (err) {
                 error.OutOfMemory => return err,
@@ -38067,6 +38152,8 @@ pub const DB = struct {
         var prepared: ?publication.PreparedBaseVectors = null;
         defer if (prepared) |*value| value.deinit();
         var preparation_error: ?anyerror = null;
+        var extraction_request: ?@import("artifact_extraction_request.zig").Prepared = null;
+        defer if (extraction_request) |*value| value.deinit();
         var chunk_control: ?@import("artifact_chunk_staging.zig").Control = null;
         defer if (chunk_control) |*value| value.deinit();
         var input_preparation_error = false;
@@ -38135,7 +38222,7 @@ pub const DB = struct {
                 break :blk null;
             };
         }
-        if (command.mode == .append_chunks or command.mode == .prune_chunks) {
+        if (command.mode == .append_chunks or command.mode == .prune_chunks or command.mode == .request_extraction) {
             if (self.core.index_manager.resource_manager) |manager| {
                 const bytes = try @import("artifact_publication_transport_codec.zig").encodedLength(command);
                 reservation = try manager.reserveWithoutReclaim(.shard_transition_working_set, try std.math.add(u64, 64 * 1024, try std.math.mul(u64, bytes, 8)));
@@ -38146,7 +38233,12 @@ pub const DB = struct {
             defer if (anticipated) |*value| value.deinit();
             if (anticipated) |value| {
                 if (value.value.command.binding.epoch == command.authority_epoch and std.mem.eql(u8, &value.value.command.binding.digest, &command.catalog_digest)) {
-                    chunk_control = @import("artifact_chunk_staging.zig").prepareControl(self.alloc, &read, command, value.value.command.catalogs) catch |err| blk: {
+                    if (command.mode == .request_extraction) {
+                        extraction_request = @import("artifact_extraction_request.zig").Prepared.init(self.alloc, &read, command, value.value.command.catalogs) catch |err| blk: {
+                            preparation_error = err;
+                            break :blk null;
+                        };
+                    } else chunk_control = @import("artifact_chunk_staging.zig").prepareControl(self.alloc, &read, command, value.value.command.catalogs) catch |err| blk: {
                         preparation_error = err;
                         break :blk null;
                     };
@@ -38306,9 +38398,11 @@ pub const DB = struct {
             var txn = try self.core.store.beginWriteTxn();
             var txn_open = true;
             defer if (txn_open) txn.abort();
-            if (command.mode == .append_chunks or command.mode == .prune_chunks) {
+            if (command.mode == .append_chunks or command.mode == .prune_chunks or command.mode == .request_extraction) {
                 const failure: ?anyerror = if (preparation_error) |err| err else blk: {
-                    if (chunk_control) |*control| control.stage(self.alloc, &txn) catch |err| break :blk err else break :blk error.InvalidBatchRequest;
+                    if (extraction_request) |*request| {
+                        request.stage(self.alloc, &txn, entry.index) catch |err| break :blk err;
+                    } else if (chunk_control) |*control| control.stage(self.alloc, &txn) catch |err| break :blk err else break :blk error.InvalidBatchRequest;
                     break :blk null;
                 };
                 if (failure) |err| {
@@ -38405,7 +38499,7 @@ pub const DB = struct {
             self.core.unlockApply();
             apply_held = false;
             if (command.mode == .activate) self.scheduleGeneratedArtifactCleanup();
-            if (command.mode == .census or command.mode == .complete_streams or command.mode == .reconcile_units) {
+            if (command.mode == .census or command.mode == .complete_streams or command.mode == .reconcile_units or command.mode == .request_extraction) {
                 // Receiver acceptance drives the document's next completion
                 // prefix. Waiting for the producer cadence would hold it up
                 // to a readiness backoff whenever unrelated work is pending,
@@ -38505,6 +38599,7 @@ pub const DB = struct {
         for (command.mutations) |effect| {
             if (effect.value) |value| try writes.append(self.alloc, .{ .key = effect.key, .value = value }) else try deletes.append(self.alloc, effect.key);
         }
+        try writes.appendSlice(self.alloc, prepared_value.extraction_projection);
         try appendSourceRevisionWritesForEffects(self.alloc, sequence, &writes, deletes.items, &.{}, &.{}, &owned_keys, &owned_values);
         try appendDenseArtifactCounterMutations(self.alloc, self.core.store, self.core.index_manager, &writes, deletes.items, &owned_keys, &owned_values);
         var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;

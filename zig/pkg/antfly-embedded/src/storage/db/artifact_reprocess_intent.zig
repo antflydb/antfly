@@ -26,8 +26,24 @@ const receipt_len = 53;
 const retry_code_capacity = 96;
 const diagnostic_receipt_len = receipt_len + 1 + retry_code_capacity;
 
+const ordered_len = diagnostic_receipt_len + 32;
+
+pub fn orderedDigest(raw: []const u8) ?[32]u8 {
+    if (raw.len != ordered_len or !std.mem.eql(u8, raw[0..4], "ARR3")) return null;
+    return raw[diagnostic_receipt_len..][0..32].*;
+}
+
+pub fn newOrderedReceipt(target: *const [encoded_len]u8, index: u64, digest: [32]u8) ![ordered_len]u8 {
+    var result: [ordered_len]u8 = @splat(0);
+    @memcpy(result[0..4], "ARR3");
+    @memcpy(result[4..36], target[44..76]);
+    @memcpy(result[diagnostic_receipt_len..], &digest);
+    try stampReceipt(&result, index);
+    return result;
+}
+
 fn isReceipt(raw: []const u8) bool {
-    return (raw.len == receipt_len and std.mem.eql(u8, raw[0..4], "ARR1")) or
+    return orderedDigest(raw) != null or (raw.len == receipt_len and std.mem.eql(u8, raw[0..4], "ARR1")) or
         (raw.len == diagnostic_receipt_len and std.mem.eql(u8, raw[0..4], "ARR2"));
 }
 
@@ -63,6 +79,11 @@ pub fn receiptSequence(raw: []const u8, checked_intent: []const u8) ?u64 {
     return stampedSequence(raw);
 }
 
+pub fn receiptIdentity(raw: []const u8) ![]const u8 {
+    _ = stampedSequence(raw) orelse return error.ArtifactCatalogCorrupt;
+    return raw[4..44];
+}
+
 fn stampedSequence(raw: []const u8) ?u64 {
     if (!isReceipt(raw)) return null;
     const sequence = std.mem.readInt(u64, raw[36..44], .little);
@@ -83,12 +104,19 @@ pub fn observeRetry(raw: []const u8) ?RetryObservation {
     const retry_at_ms = std.mem.readInt(u64, raw[44..52], .little);
     if (retry_at_ms == 0) return null;
     var observation: RetryObservation = .{ .reason = reason, .retry_at_ms = retry_at_ms };
-    if (raw.len == diagnostic_receipt_len) {
+    if (raw.len >= diagnostic_receipt_len) {
         observation.stage = std.enums.fromInt(RetryStage, raw[receipt_len]);
-        const code = std.mem.sliceTo(raw[receipt_len + 1 ..], 0);
+        const code = std.mem.sliceTo(raw[receipt_len + 1 .. diagnostic_receipt_len], 0);
         if (code.len != 0 and std.unicode.utf8ValidateSlice(code)) observation.error_code = RetryErrorCode.init(code);
     }
     return observation;
+}
+
+pub fn withOrderedRetry(raw: []const u8, sequence: u64, retry: RetryObservation) ?[ordered_len]u8 {
+    const digest = orderedDigest(raw) orelse return null;
+    var result = (withRetry(raw, sequence, retry) orelse return null) ++ digest;
+    @memcpy(result[0..4], "ARR3");
+    return result;
 }
 
 pub fn withRetry(raw: []const u8, accepted_sequence: u64, retry: RetryObservation) ?[diagnostic_receipt_len]u8 {

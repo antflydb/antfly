@@ -604,6 +604,9 @@ pub const Fence = struct {
     generation_state_key: ?[]const u8 = null,
     extraction_directory: ?struct {
         progress: []const u8,
+        sequence: u64,
+        generation: u64,
+        config: []const u8,
         intent: []const u8,
         receipt: []const u8,
         repair: []const u8,
@@ -635,7 +638,15 @@ pub const Fence = struct {
                 if (!std.mem.eql(u8, progress, &spec.output.encode())) return error.ArtifactCatalogCorrupt;
                 // A fresh extraction may race explicit replay or page repair
                 // even when the primary revision and prior head are unchanged.
-                for ([_][]const u8{ directory.intent, directory.receipt, directory.repair }) |key| {
+                if (directory.sequence != 0) {
+                    const intent = @import("artifact_reprocess_intent.zig");
+                    const target = txn.get(directory.intent) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
+                    const receipt = txn.get(directory.receipt) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
+                    if (intent.orderedDigest(receipt) == null or intent.receiptSequence(receipt, target) != directory.sequence or
+                        try intent.generationForConfig(target, directory.config) != directory.generation) return error.EnrichmentSourceChanged;
+                }
+                const absent = [_][]const u8{ directory.intent, directory.receipt, directory.repair };
+                for (absent[if (directory.sequence == 0) @as(usize, 0) else 2..]) |key| {
                     _ = txn.get(key) catch |err| if (err == error.NotFound) continue else return err;
                     return error.EnrichmentSourceChanged;
                 }
