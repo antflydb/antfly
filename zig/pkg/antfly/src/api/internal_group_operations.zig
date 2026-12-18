@@ -68,6 +68,7 @@ pub const Error = @import("external_transaction_errors.zig").Error || @import("s
     HierarchyCursorStale,
     DocumentArtifactPublicationFailed,
     ArtifactPublicationPending,
+    ArtifactReplayNotSubmitted,
     DocIdentityNamespaceMismatch,
     StorageReadTemporarilyUnavailable,
     ReadIndexTimeout,
@@ -1127,6 +1128,7 @@ pub const Operations = struct {
             artifact_name,
         ) catch |err| switch (err) {
             error.InvalidBatchRequest, error.InvalidArgument => return error.InvalidArgument,
+            error.ArtifactReplayNotSubmitted => return error.ArtifactReplayNotSubmitted,
             error.ArtifactPublicationPending => return error.ArtifactPublicationPending,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.UnsupportedOperation => return error.Unsupported,

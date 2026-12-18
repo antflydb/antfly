@@ -9444,11 +9444,14 @@ fn documentKeyNeedsBody(key: []const u8) bool {
 }
 
 fn remoteArtifactReprocessError(status: u16, body: []const u8) anyerror {
+    if (status == 503 and std.mem.eql(u8, body, "artifact replay not submitted")) return error.ArtifactReplayNotSubmitted;
     if (status == 503 and std.mem.eql(u8, body, "artifact publication pending")) return error.ArtifactPublicationPending;
     return error.UnexpectedHttpStatus;
 }
 
 test "privacy reprocess transport preserves pending catalog retries without accepting unrelated failures" {
+    try std.testing.expectEqual(error.ArtifactReplayNotSubmitted, remoteArtifactReprocessError(503, "artifact replay not submitted"));
+    try std.testing.expectEqual(error.UnexpectedHttpStatus, remoteArtifactReprocessError(500, "artifact replay not submitted"));
     try std.testing.expectEqual(error.ArtifactPublicationPending, remoteArtifactReprocessError(503, "artifact publication pending"));
     try std.testing.expectEqual(error.UnexpectedHttpStatus, remoteArtifactReprocessError(500, "artifact publication pending"));
     try std.testing.expectEqual(error.UnexpectedHttpStatus, remoteArtifactReprocessError(503, "internal server error"));

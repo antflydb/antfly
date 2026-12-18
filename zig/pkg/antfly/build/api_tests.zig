@@ -1188,7 +1188,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("provisioned-native-history-test", "Verify provisioned native history identity, resident leases and writer reopen").dependOn(&b.addRunArtifact(native_history_root_tests).step);
     const ordered_history_tests = b.addTest(.{ .root_module = write_implementation_module, .filters = &.{ "ordered history consumer", "history page wire", "history grant wire" }, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
     b.step("ordered-history-consumer-test", "Verify atomic Raft retention outcomes, replay, rejection and reopen").dependOn(&b.addRunArtifact(ordered_history_tests).step);
-    const artifact_policy_local_filters = &.{ "enrichment shorthand local PUT", "privacy reprocess continuations", "artifact replay defers" };
+    const artifact_policy_local_filters = &.{ "enrichment shorthand local PUT", "privacy reprocess continuations", "privacy reprocess transport", "artifact replay defers" };
     const artifact_policy_local_tests = b.addTest(.{
         .root_module = write_implementation_module,
         .filters = artifact_policy_local_filters,

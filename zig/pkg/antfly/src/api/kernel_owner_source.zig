@@ -13871,6 +13871,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             platform_time.sleepNs(delay);
             delay = @min(delay * 2, 50 * std.time.ns_per_ms);
         }
+        if (probe == null) return error.ArtifactReplayNotSubmitted;
         return error.ArtifactPublicationPending;
     }
 
@@ -13924,7 +13925,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         for (envelope.value.extraction_keys) |key| {
             const accepted = self.replayArtifactDocument(alloc, group_id, table_name, key, artifact_name, request.selection == .incomplete) catch |err| {
                 if (err == error.OutOfMemory) return err;
-                try appendReplayFailure(alloc, &failures, key, @errorName(err));
+                try appendReplayFailure(alloc, &failures, key, if (err == error.ArtifactReplayNotSubmitted) "ArtifactPublicationPending" else @errorName(err));
                 continue;
             };
             if (accepted.handled) result.reprocessed += 1 else result.skipped += 1;

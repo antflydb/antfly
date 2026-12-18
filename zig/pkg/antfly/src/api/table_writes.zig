@@ -25908,7 +25908,8 @@ pub const ProvisionedTableWriteSource = struct {
         var delay: u64 = std.time.ns_per_ms;
         while (true) {
             self.admitArtifactReplay(group_id) catch |err| {
-                if (err != error.ArtifactPublicationPending or platform_time.monotonicNs() >= deadline) return err;
+                if (err != error.ArtifactPublicationPending) return err;
+                if (platform_time.monotonicNs() >= deadline) return error.ArtifactReplayNotSubmitted;
                 platform_time.sleepNs(delay);
                 delay = @min(delay * 2, 50 * std.time.ns_per_ms);
                 continue;
@@ -28852,6 +28853,25 @@ pub const HostedProvisionedTableWriteSource = struct {
     ) !?db_mod.types.DocumentArtifactReprocessAcceptance {
         const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         const group_id = (try table_catalog.resolveGroupForKey(alloc, self.catalog, table_name, doc_key)) orelse return null;
+        // Refresh a stale assignment once, only for an explicit refusal
+        // before submission. An outstanding receipt must never trigger a
+        // second command, even if ownership has changed in the meantime.
+        return self.routeDocumentReplay(alloc, group_id, table_name, doc_key, artifact_name) catch |err| {
+            if (err != error.ArtifactReplayNotSubmitted) return err;
+            try self.router.budget.check();
+            return self.routeDocumentReplay(alloc, group_id, table_name, doc_key, artifact_name);
+        };
+    }
+
+    fn routeDocumentReplay(
+        self: *HostedProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        doc_key: []const u8,
+        artifact_name: []const u8,
+    ) !?db_mod.types.DocumentArtifactReprocessAcceptance {
+        const ptr: *anyopaque = self;
         var resolved_route = try self.artifactReplayRoute(alloc, group_id);
         if (resolved_route) |*route| {
             defer route.deinit(alloc);
@@ -43368,6 +43388,52 @@ fn implementationTests() type {
                 try std.testing.expectError(error.OnlineSourceScopeChanged, owner.bindNativeHistoryRoot(a, "docs", group));
             }
         }
+        test "artifact replay defers to a fresh worker only on explicit non-submission" {
+            const Fake = struct {
+                refusal: []const u8,
+                calls: usize = 0,
+
+                fn absent(_: *anyopaque, _: u64) raft_mod.HostedReplicaStatus {
+                    return .absent;
+                }
+
+                fn route(ptr: *anyopaque, a: std.mem.Allocator, group: u64, _: table_router.RouteBudget) !?table_router.GroupRoute {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqual(@as(u64, 7001), group);
+                    return .{ .remote = .{
+                        .node_id = if (self.calls == 0) 2 else 3,
+                        .base_uri = try a.dupe(u8, if (self.calls == 0) "http://old" else "http://new"),
+                    } };
+                }
+
+                fn execute(ptr: *anyopaque, a: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expect(std.mem.startsWith(u8, req.uri, if (self.calls == 0) "http://old/" else "http://new/"));
+                    self.calls += 1;
+                    if (self.calls == 1) return .{ .status = 503, .body = try a.dupe(u8, self.refusal) };
+                    return .{ .status = 202, .body = try a.dupe(u8, "{\"accepted_sequence\":42}") };
+                }
+            };
+            const a = std.testing.allocator;
+            var catalog = StructuralReconcileTestCatalog{ .mode = .stable };
+            var fake = Fake{ .refusal = "artifact publication pending" };
+            var hosted = HostedProvisionedTableWriteSource.init("unused", catalog.fencedIface(), .{
+                .ptr = &fake,
+                .vtable = &.{
+                    .local_node_id = HostedStructuralReconcileTestRouter.localNodeId,
+                    .local_status = Fake.absent,
+                    .node_base_uri = HostedStructuralReconcileTestRouter.nodeBaseUri,
+                    .projection_work_route = Fake.route,
+                },
+            }, .{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } });
+            try std.testing.expectError(error.ArtifactPublicationPending, HostedProvisionedTableWriteSource.reprocessDocumentArtifact(&hosted, a, "docs", "doc", "asset"));
+            try std.testing.expectEqual(@as(usize, 1), fake.calls);
+            fake = .{ .refusal = "artifact replay not submitted" };
+            const receipt = (try HostedProvisionedTableWriteSource.reprocessDocumentArtifact(&hosted, a, "docs", "doc", "asset")).?;
+            try std.testing.expectEqual(@as(?u64, 42), receipt.accepted_sequence);
+            try std.testing.expectEqual(@as(usize, 2), fake.calls);
+        }
+
         test "artifact replay defers only unassigned shards and preserves empty bounds" {
             const a = std.testing.allocator;
             const Fake = struct {
