@@ -3462,6 +3462,38 @@ test "row filter null api keys carry no durable restriction and single filters b
     try std.testing.expect(filter.json.ptr == restricted[0].filter.ptr);
 }
 
+test "usermgr conditional role and permission revocation reject stale regrants" {
+    const a = std.testing.allocator;
+    var store = MemoryStore.init(a);
+    defer store.deinit();
+    var policies = casbin.MemoryAdapter.init(a);
+    defer policies.deinit();
+    var manager = try UserManager.init(a, store.iface(), try initDefaultEnforcer(a, policies.iface()));
+    defer manager.deinit();
+    var permission = try Permission.initOwned(a, .table, "docs", .read);
+    defer permission.deinit(a);
+    var user = try manager.createUser("alice", "secret", &.{permission});
+    defer user.deinit(a);
+    const role = "role:reader";
+    try manager.addRoleToUser("alice", role);
+    var first = try manager.userWithPolicyStamp("alice");
+    defer first.user.deinit(a);
+    try std.testing.expectEqual(user.instance_id, first.user.instance_id);
+    try manager.removeRoleIfCurrent("alice", role, &first.stamp);
+    try manager.addRoleToUser("alice", role);
+    try std.testing.expectError(error.AuthorizationChanged, manager.removeRoleIfCurrent("alice", role, &first.stamp));
+    try std.testing.expectError(error.AuthorizationChanged, manager.removePermissionIfCurrent("alice", "docs", .table, &first.stamp));
+    const roles = try manager.getRolesForUser("alice");
+    defer freeOwnedStrings(a, roles);
+    try std.testing.expectEqual(@as(usize, 1), roles.len);
+    try std.testing.expectEqualStrings(role, roles[0]);
+    try std.testing.expect(try manager.enforce("alice", .table, "docs", .read));
+    var current = try manager.userWithPolicyStamp("alice");
+    defer current.user.deinit(a);
+    try manager.removePermissionIfCurrent("alice", "docs", .table, &current.stamp);
+    try std.testing.expect(!try manager.enforce("alice", .table, "docs", .read));
+}
+
 test "usermgr.producer read snapshot fences policy changes between grant, execution and delivery" {
     const a = std.testing.allocator;
     var store = MemoryStore.init(a);
