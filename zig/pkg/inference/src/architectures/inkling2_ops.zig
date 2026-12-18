@@ -327,6 +327,11 @@ pub const Sequence = struct {
     stack: CT,
     prelude: CT,
     bank: CT,
+    /// Each group's device page table and the ids it holds: a table is
+    /// uploaded again only when a page opens, not every step (an upload
+    /// synchronizes the stream on CUDA).
+    page_tables: [2]?CT = .{ null, null },
+    page_ids: [2]std.ArrayList(i32) = .{ .empty, .empty },
 
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, max_tokens: u32) !Sequence {
         const text = model.text;
@@ -383,6 +388,8 @@ pub const Sequence = struct {
         self.prelude = try zerosBf16(cb, allocator, 1, hidden);
         try made.append(allocator, self.prelude);
         self.bank = try zerosBf16(cb, allocator, 2, hidden);
+        self.page_tables = .{ null, null };
+        self.page_ids = .{ .empty, .empty };
         made.clearRetainingCapacity();
         return self;
     }
@@ -394,6 +401,10 @@ pub const Sequence = struct {
         }
         for (self.histories) |kinds| for (kinds) |history| cb.free(history);
         for ([_]CT{ self.stack, self.prelude, self.bank }) |t| cb.free(t);
+        for (&self.page_tables, &self.page_ids) |table, *ids| {
+            if (table) |t| cb.free(t);
+            ids.deinit(self.allocator);
+        }
         self.pages.deinit();
         self.allocator.destroy(self.pages);
         for (self.pools) |*pool| pool.deinit(self.allocator);
@@ -525,13 +536,20 @@ const Step = struct {
     }
 
     fn uploadPageIds(self: *Step) !void {
-        for ([_]Group{ .full, .sliding }, &self.page_ids) |group, *slot| {
+        for ([_]Group{ .full, .sliding }, &self.page_ids, &self.seq.page_tables, &self.seq.page_ids) |group, *slot, *table, *held| {
             const range = try self.append.stagedRange(group);
             const ids = try self.allocator.alloc(i32, range.page_count);
             defer self.allocator.free(ids);
             for (ids, range.first_page..) |*id, logical|
                 id.* = @intCast(self.append.pageId(group, logical) orelse return error.InvalidKvRange);
-            slot.* = try self.need(try self.cb.fromConstantBytes(std.mem.sliceAsBytes(ids), .i32, &.{@intCast(ids.len)}));
+            if (table.* == null or !std.mem.eql(i32, held.items, ids)) {
+                const fresh = (try self.cb.fromConstantBytes(std.mem.sliceAsBytes(ids), .i32, &.{@intCast(ids.len)})) orelse return error.UnsupportedOperation;
+                if (table.*) |old| self.cb.free(old);
+                table.* = fresh;
+                held.clearRetainingCapacity();
+                try held.appendSlice(self.seq.allocator, ids);
+            }
+            slot.* = table.*.?;
         }
     }
 
@@ -718,11 +736,16 @@ pub fn step(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *con
     var state: Step = .{ .cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &append, .position = @intCast(seq.position()) };
     defer state.deinit();
     try state.uploadPageIds();
+    // One backend frame for the step where the backend has frames (Metal):
+    // the device starts each visit while the host encodes the next.
+    const framed = try cb.decoderRuntimeBeginFrame();
+    errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
     const embedded = try state.need(try cb.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = &.{token}, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
     try state.copyRows(seq.stack, 0, embedded, 0, 1);
     for (model.schedule, 0..) |visit, ordinal| {
         try state.advance(visit);
         try state.visitLayer(visit, ordinal);
+        if (framed) cb.decoderRuntimeStreamFrame();
     }
     if (state.depth + 1 != block_slots) return error.InvalidResidualSchedule;
     const normalized = try state.mix(try state.block(state.depth), null, state.depth + 1, model.output_query, model.final_norm);
@@ -736,6 +759,7 @@ pub fn step(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *con
         .softcap = text.final_logit_softcapping,
     })) orelse return error.UnsupportedOperation;
     errdefer cb.free(logits);
+    if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
     append.commit();
     committed = true;
     // The step's histories become the committed ones.
@@ -747,8 +771,13 @@ pub fn step(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *con
     return logits;
 }
 
-/// The highest logit's token.
+/// The highest logit's token, chosen on the backend where it can (one id
+/// read back instead of the vocabulary's logits).
 pub fn greedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, logits: CT) !u32 {
+    if (try cb.argmaxRows(logits, 0, 1, model.text.unpadded_vocab_size, allocator)) |ids| {
+        defer allocator.free(ids);
+        return ids[0];
+    }
     const values = try cb.toFloat32(logits, allocator);
     defer allocator.free(values);
     if (values.len < model.text.unpadded_vocab_size) return error.InvalidShape;
