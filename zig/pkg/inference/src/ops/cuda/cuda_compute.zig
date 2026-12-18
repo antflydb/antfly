@@ -11386,6 +11386,11 @@ fn cudaKeepQ6KQuantizedByName(name: []const u8) bool {
     }
     if (std.mem.endsWith(u8, name, ".ffn_down.weight")) return true;
     if (std.mem.indexOf(u8, name, ".mlp.down_proj.weight") != null) return true;
+    // Packed routed experts (and their per-expert views, `name#e`): the
+    // routed row GEMV reads Q6_K directly, and dequantizing would quadruple
+    // the experts' footprint (Qwen4's Q6_K down experts are 1 GiB a layer
+    // as F32) and send them down the per-expert fallback.
+    if (std.mem.indexOf(u8, name, "_exps.weight") != null) return true;
     return false;
 }
 
@@ -30124,7 +30129,7 @@ fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsReque
     const formats = [3]?kernels_mod.KernelModule.RoutedRowFormat{ routedRowFormat(gate_w), routedRowFormat(up_w), routedRowFormat(down_w) };
     if (formats[0] == null or formats[1] == null or formats[2] == null) {
         if (platform.env.getenvBool("ANTFLY_CUDA_TRACE_DEVICE_ROUTES")) for ([_]*const CudaTensor{ gate_w, up_w, down_w }, [_][]const u8{ "gate", "up", "down" }) |w, name|
-            std.debug.print("cuda_device_routes: experts declined reason=format weight={s} quant={s} dtype={s} elems={d} shape={any}\n", .{ name, if (w.quant_type) |q| @tagName(q) else "none", @tagName(w.dtype), w.elem_count, w.shape });
+            std.debug.print("cuda_device_routes: experts declined reason=format weight={s} quant={s} dtype={s} elems={d} shape={any}\n", .{ name, cudaTensorQuantName(w), @tagName(w.dtype), w.elem_count, w.shape });
         return null;
     }
     const gate_format = formats[0].?;
