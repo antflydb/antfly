@@ -955,6 +955,7 @@ pub const Reader = struct {
     metric: u8,
     posting_count: usize,
     index_offset: usize,
+    index_checksum: u32,
     admission_stats: AdmissionStats,
 
     pub fn init(data: []const u8) !Reader {
@@ -970,7 +971,8 @@ pub const Reader = struct {
         if (dims == 0 or index_offset < header_size or index_offset > data.len or index_bytes != data.len - index_offset) {
             return error.InvalidQuantizedDirectory;
         }
-        if (Crc32.hash(data[index_offset..]) != readU32(data, 12)) {
+        const index_checksum = readU32(data, 12);
+        if (Crc32.hash(data[index_offset..]) != index_checksum) {
             return error.QuantizedDirectoryIndexChecksumMismatch;
         }
         var previous_id: u64 = 0;
@@ -994,6 +996,7 @@ pub const Reader = struct {
             .metric = data[6],
             .posting_count = posting_count,
             .index_offset = index_offset,
+            .index_checksum = index_checksum,
             .admission_stats = try decodeAdmissionStats(data),
         };
     }
@@ -1252,6 +1255,21 @@ pub const Reader = struct {
     }
 };
 
+// An advisory snapshot only. Callers retain byte limits and normal demand
+// reads because residency may change immediately after mincore returns.
+fn mappedResident(bytes: []const u8) ?bool {
+    if (comptime @import("builtin").os.tag != .linux) return null;
+    const size = std.heap.pageSize();
+    const start = @intFromPtr(bytes.ptr);
+    const aligned = std.mem.alignBackward(usize, start, size);
+    const length = start - aligned + bytes.len;
+    var pages: [1024 * 1024 / std.heap.page_size_min + 1]u8 = undefined;
+    const count = std.math.divCeil(usize, length, size) catch return null;
+    if (count > pages.len or std.os.linux.mincore(@ptrFromInt(aligned), length, &pages) != 0) return null;
+    for (pages[0..count]) |bits| if (bits & 1 == 0) return false;
+    return true;
+}
+
 /// Lazily authenticates each independently indexed posting exactly once. This
 /// preserves mmap-lazy restart while ensuring a corrupted payload can never be
 /// consumed merely because the compact directory index itself was valid.
@@ -1345,16 +1363,27 @@ pub const VerifiedReader = struct {
     }
 
     pub fn scanBytes(self: *const VerifiedReader, posting_id: u64, filtered: bool) ?u64 {
-        return self.reader.scanBytes(posting_id, filtered);
+        const index = self.resolveIndex(posting_id) orelse return null;
+        return self.scanBytesAt(index, filtered);
+    }
+
+    fn residentRoutes(self: *const VerifiedReader) ?[]const HotLeaves.Route {
+        if (self.hot.limit == 0) return null;
+        const slots = self.hot.slots.load(.acquire) orelse return null;
+        const routes = slots[0].routes orelse return null;
+        return routes[0..self.reader.posting_count];
     }
 
     pub fn resolveIndex(self: *const VerifiedReader, posting_id: u64) ?usize {
+        if (self.residentRoutes()) |routes| {
+            return std.sort.binarySearch(HotLeaves.Route, routes, posting_id, HotLeaves.Route.compare);
+        }
         return self.reader.findIndex(posting_id);
     }
 
     pub fn scanBytesAt(self: *const VerifiedReader, index: usize, filtered: bool) u64 {
         std.debug.assert(index < self.reader.posting_count);
-        const bytes = self.reader.indexScanBytes(index);
+        const bytes = if (self.residentRoutes()) |routes| routes[index].cost else self.reader.indexScanBytes(index);
         return if (filtered) bytes.filtered else bytes.unfiltered;
     }
 
@@ -1742,15 +1771,7 @@ pub const VerifiedReader = struct {
         const loc = self.locationAt(index) orelse return false;
         const limit = 1024 * 1024;
         if (loc.len == 0 or loc.len > limit) return false;
-        const size = std.heap.pageSize();
-        const start = @intFromPtr(self.reader.data.ptr) + @as(usize, @intCast(loc.offset));
-        const aligned = std.mem.alignBackward(usize, start, size);
-        const length = (start - aligned) + loc.len;
-        var pages: [limit / std.heap.page_size_min + 1]u8 = undefined;
-        const count = std.math.divCeil(usize, length, size) catch return false;
-        if (count > pages.len or std.os.linux.mincore(@ptrFromInt(aligned), length, &pages) != 0) return false;
-        for (pages[0..count]) |bits| if (bits & 1 == 0) return true;
-        return false;
+        return !(mappedResident(self.reader.data[@intCast(loc.offset)..][0..loc.len]) orelse true);
     }
 
     /// Tree traversal and adaptive follow-up probes have no complete
@@ -1866,7 +1887,7 @@ pub const VerifiedReader = struct {
         // Projection rows are independently authenticated. Never pull the
         // entire plane into memory for a quantized search.
         if (self.reader.projectionRange(index).len != 0) return self.getAt(index, posting_id);
-        const slot = self.hot.ensureSlot(self.verification.len, index) orelse return self.getAt(index, posting_id);
+        const slot = self.hot.ensureDirectorySlot(self.verification.len, index, self.reader) orelse return self.getAt(index, posting_id);
         switch (slot.phase.load(.acquire)) {
             .ready => if (slot.borrow(lease)) |view| return view,
             .seen => if (state == valid and slot.phase.cmpxchgStrong(.seen, .copying, .acq_rel, .acquire) == null) {
@@ -2112,8 +2133,20 @@ const HotLeaves = struct {
         }
     };
     var used: Counter = .{};
+    const Route = struct {
+        id: u64,
+        cost: ScanBytes,
+
+        fn compare(key: u64, value: Route) std.math.Order {
+            return std.math.order(key, value.id);
+        }
+    };
+
     const Slot = struct {
         const Phase = enum(u8) { cold, seen, copying, ready };
+        // Only slot zero owns the immutable admission table. It is published
+        // by the same CAS and retired with the last identical mapping.
+        routes: ?[*]Route = null,
         owners: std.atomic.Value(usize) = .init(1), // only slot zero owns the array
         phase: std.atomic.Value(Phase) = .init(.cold),
         value: Payload = undefined,
@@ -2194,6 +2227,43 @@ const HotLeaves = struct {
     }
 
     fn ensureSlot(self: *HotLeaves, count: usize, index: usize) ?*Slot {
+        return self.ensureDirectorySlot(count, index, null);
+    }
+
+    // Resolve selected IDs and exact scan charges without faulting the
+    // mapped index before bandwidth admission. Only a serving touch may
+    // copy metadata. Singleton deltas already carry their charges. Bound
+    // the first-touch scan and never displace payloads to make room.
+    fn copyRoutes(self: *HotLeaves, reader: Reader) ?[*]Route {
+        const count = reader.posting_count;
+        if (count < 2 or count > (1024 * 1024) / index_entry_size) return null;
+        const charge = rounded(count * @sizeOf(Route));
+        if (charge > self.limit / 16 or !self.reserve(charge, false)) return null;
+        var published = false;
+        defer if (!published) self.release(charge);
+        const routes = std.heap.page_allocator.alloc(Route, count) catch return null;
+        defer if (!published) std.heap.page_allocator.free(routes);
+        const index_bytes = reader.data[reader.index_offset..];
+        // On Linux skip cold indexes, including when residency is unknown.
+        // Keep the original checksum to avoid fetching a separate header page.
+        if (comptime @import("builtin").os.tag == .linux) {
+            if (!(mappedResident(index_bytes) orelse false)) return null;
+        }
+        if (Crc32.hash(index_bytes) != reader.index_checksum) return null;
+        for (routes, 0..) |*route, i| {
+            route.* = .{ .id = reader.indexId(i), .cost = reader.indexScanBytes(i) };
+        }
+        published = true;
+        return routes.ptr;
+    }
+
+    fn releaseRoutes(self: *HotLeaves, first: *Slot, count: usize) void {
+        const routes = first.routes orelse return;
+        std.heap.page_allocator.free(routes[0..count]);
+        self.release(rounded(count * @sizeOf(Route)));
+    }
+
+    fn ensureDirectorySlot(self: *HotLeaves, count: usize, index: usize, directory: ?Reader) ?*Slot {
         if (self.slots.load(.acquire)) |ptr| return &ptr[index];
         if (count > self.limit / @sizeOf(Slot)) return null;
         const charge = rounded(count * @sizeOf(Slot));
@@ -2211,7 +2281,9 @@ const HotLeaves = struct {
             return null;
         };
         for (slots) |*item| item.* = .{ .counter = self.counter };
+        if (directory) |reader| slots[0].routes = self.copyRoutes(reader);
         if (self.slots.cmpxchgStrong(null, slots.ptr, .acq_rel, .acquire)) |existing| {
+            self.releaseRoutes(&slots[0], count);
             std.heap.page_allocator.free(slots);
             self.release(charge);
             return &existing.?[index];
@@ -2223,6 +2295,7 @@ const HotLeaves = struct {
         const ptr = self.slots.load(.acquire) orelse return;
         if (ptr[0].owners.fetchSub(1, .acq_rel) != 1) return;
         const slots = ptr[0..count];
+        self.releaseRoutes(&slots[0], count);
         var charge = rounded(slots.len * @sizeOf(Slot));
         for (slots) |*item| if (item.phase.load(.acquire) == .ready) {
             self.counter.lock();
@@ -2764,6 +2837,71 @@ test "quantized directory authenticates its compact index eagerly" {
     defer alloc.free(encoded);
     encoded[encoded.len - index_entry_size] ^= 1;
     try std.testing.expectError(error.QuantizedDirectoryIndexChecksumMismatch, Reader.init(encoded));
+}
+
+test "hot posting admission routes share only a pinned mapping and preserve both charges" {
+    const alloc = std.testing.allocator;
+    var writer = try Writer.init(alloc, 1, 0);
+    defer writer.deinit();
+    const set = proto.RaBitQuantizedVectorSet{
+        .centroid = @constCast(&[_]f32{1}),
+        .codes = .{ .count = 1, .width = 1, .data = @constCast(&[_]u64{1}) },
+        .code_counts = @constCast(&[_]u32{1}),
+        .centroid_distances = @constCast(&[_]f32{1}),
+        .quantized_dot_products = @constCast(&[_]f32{1}),
+        .centroid_dot_products = @constCast(&[_]f32{1}),
+    };
+    for ([_]u64{ 5, 12, 99 }) |id| try writer.append(id, &set);
+    const encoded = try writer.build();
+    defer alloc.free(encoded);
+    var budget: HotLeaves.Counter = .{};
+    const page = std.heap.pageSize();
+    {
+        var successor = try VerifiedReader.init(alloc, encoded);
+        defer successor.deinit();
+        successor.hot.counter = &budget;
+        successor.mapped_checksum_reads = true;
+        successor.enableHotLeaves(32 * page);
+        {
+            var source = try VerifiedReader.init(alloc, encoded);
+            defer source.deinit();
+            source.hot.counter = &budget;
+            source.mapped_checksum_reads = true;
+            source.enableHotLeaves(32 * page);
+            try std.testing.expect(source.residentRoutes() == null);
+            var lease: hbc_runtime.NativeLeafLease = .{};
+            defer lease.release();
+            _ = try source.getSearchAt(1, 12, &lease);
+            try std.testing.expect(source.residentRoutes() != null);
+            try std.testing.expectEqual(HotLeaves.rounded(3 * @sizeOf(HotLeaves.Slot)) + page, budget.bytes.load(.acquire));
+            try std.testing.expect(successor.inheritHotLeaves(&source));
+            try std.testing.expectEqual(source.residentRoutes().?.ptr, successor.residentRoutes().?.ptr);
+        }
+        for ([_]u64{ 0, 5, 6, 12, 98, 99, 100 }) |id| {
+            try std.testing.expectEqual(successor.reader.findIndex(id), successor.resolveIndex(id));
+            inline for (.{ false, true }) |filtered| {
+                try std.testing.expectEqual(successor.reader.scanBytes(id, filtered), successor.scanBytes(id, filtered));
+            }
+        }
+        // Sharing admission metadata cannot certify a successor's payload.
+        try std.testing.expect(successor.needsVerificationAt(1));
+        encoded[successor.reader.indexOffset(1) + entry_header_size] ^= 1;
+        try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, successor.getAt(1, 12));
+    }
+    try std.testing.expectEqual(0, budget.bytes.load(.acquire));
+    {
+        var small = try VerifiedReader.init(alloc, encoded);
+        defer small.deinit();
+        small.hot.counter = &budget;
+        small.mapped_checksum_reads = true;
+        small.enableHotLeaves(2 * page);
+        var lease: hbc_runtime.NativeLeafLease = .{};
+        defer lease.release();
+        _ = try small.getSearchAt(0, 5, &lease);
+        try std.testing.expect(small.residentRoutes() == null);
+        try std.testing.expectEqual(small.reader.scanBytes(5, true), small.scanBytes(5, true));
+    }
+    try std.testing.expectEqual(0, budget.bytes.load(.acquire));
 }
 
 test "adjacent posting hints preserve holes, verified rows, and checksum failures" {

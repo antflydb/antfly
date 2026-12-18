@@ -47,18 +47,21 @@ for advice in random normal; do
         else
             docker run --rm -i --network=none --cpus=4 --memory=8g --memory-swap=8g \
                 --device-read-iops "$device:300" -v /work -w /work \
-                -e "FIXTURE_SHA256=$sha" -e "ANTFLY_BENCH_DENSE_IO_DEVICE=$number" \
+                -e "ARM=${trial#*-}" -e "FIXTURE_SHA256=$sha" -e "ANTFLY_BENCH_DENSE_IO_DEVICE=$number" \
                 ${env_args[@]+"${env_args[@]}"} "${ANTFLY_BENCH_ALPINE_IMAGE:-alpine:3.22}" sh -ec '
                 cat >/fixture
                 chmod 500 /fixture
                 echo "$FIXTURE_SHA256  /fixture" | sha256sum -c -
                 grep -E "^$ANTFLY_BENCH_DENSE_IO_DEVICE .*riops=300( |$)" /sys/fs/cgroup/io.max
+                if [ "$ARM" = candidate ] && [ -z "${ANTFLY_BENCH_NORMAL_READAHEAD:-}" ]; then
+                    ANTFLY_BENCH_SPARSE_ADMISSION=1 /fixture
+                fi
                 for mode in mapped retained competing oversized; do
                     ANTFLY_BENCH_PRESSURE_MODE=$mode /fixture
                 done
                 ' <"$bin" >"$log" 2>&1 || { tail -12 "$log" >&2; exit 1; }
         fi
-        pattern='^fixture budget=1048576 bytes=[1-9][0-9]* hits=912 sha256=[0-9a-f]{64}$'
+        pattern='^fixture admission=1 budget=1048576 bytes=[1-9][0-9]* hits=912 sha256=[0-9a-f]{64}$'
         [[ $(grep -Ec "$pattern" "$log") == 4 ]] || exit 1
         proof=$(grep -E "$pattern" "$log" | sort -u)
         [[ "$proof" != *$'\n'* ]] || { echo "mixed results: $log" >&2; exit 1; }
@@ -72,6 +75,16 @@ for advice in random normal; do
         done
         # An inactive cgroup counter cannot establish a zero-read hit.
         [[ $(grep -Ec '^wave mode=mapped kept=0 .* reads=[1-9][0-9]* bytes=[1-9][0-9]* .* resident=0$' "$log") == 3 ]] || exit 1
+        if [[ "$advice" == random && "$trial" == *candidate ]]; then
+            # The sparse control and treatment share a binary. Each fresh
+            # directory starts cold and resolves exactly one posting.
+            [[ $(grep -Ec '^sparse cache=false pages=[1-9][0-9]* charge=[1-9][0-9]* reads=[1-9][0-9]* bytes=[1-9][0-9]*$' "$log") == 2 ]]
+            [[ $(grep -Ec '^sparse cache=true ' "$log") == 2 ]]
+            [[ $(grep '^sparse ' "$log" | cut -d' ' -f3- | sort -u | wc -l) -eq 1 ]] || {
+                echo "sparse admission cost differs: $log" >&2
+                exit 1
+            }
+        fi
         grep -E '^wave .*round=0 ' "$log"
     done
 done

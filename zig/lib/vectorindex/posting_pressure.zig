@@ -36,9 +36,14 @@ const Hit = struct {
 const Result = struct {
     hits: [leaves * rows]Hit = undefined,
     resident: usize = 0,
+    costs: [leaves]vi.quantized_directory.ScanBytes = undefined,
 
     fn digest(self: *const Result) [32]u8 {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        for (&self.costs) |*cost| {
+            hash.update(std.mem.asBytes(&cost.filtered));
+            hash.update(std.mem.asBytes(&cost.unfiltered));
+        }
         for (&self.hits) |*hit| {
             hash.update(std.mem.asBytes(&hit.id));
             hash.update(std.mem.asBytes(&hit.score));
@@ -72,13 +77,23 @@ fn fixture(random: std.Random) ![]u8 {
 
 fn query(reader: *Reader, vector: []const f32) !Result {
     var result = Result{};
-    for (0..leaves) |leaf| {
+    // Resolve the entire selected frontier before loading any payload,
+    // as in finalizeFlatSearchAdmission. Include both charges in the proof.
+    var handles: [leaves]usize = undefined;
+    for (&handles, 0..) |*handle, leaf| {
+        handle.* = reader.resolveIndex(leaf + 1) orelse return error.MissingLeaf;
+        result.costs[leaf] = .{
+            .filtered = reader.scanBytesAt(handle.*, true),
+            .unfiltered = reader.scanBytesAt(handle.*, false),
+        };
+    }
+    for (handles, 0..) |index, leaf| {
         var lease: vi.hbc_runtime.NativeLeafLease = .{};
         defer lease.release();
-        const view = try reader.borrowResident(leaf, leaf + 1, &lease) orelse
-            try reader.getSearchAt(leaf, leaf + 1, &lease);
+        const view = try reader.borrowResident(index, leaf + 1, &lease) orelse
+            try reader.getSearchAt(index, leaf + 1, &lease);
         if (view.member_ids.len != rows or view.ex_bits != 4) return error.InvalidFixture;
-        if (reader.hotSearchReady(leaf)) result.resident += 1;
+        if (reader.hotSearchReady(index)) result.resident += 1;
         const set = view.asProto();
         var scorer = try quant.ExEstimator.init(alloc, &set, vector);
         defer scorer.deinit(alloc);
@@ -104,9 +119,60 @@ fn sample(io: std.Io) !storage.Device {
 
 const Mode = enum { mapped, retained, competing, oversized };
 
+// This directory spans multiple metadata pages. A first sparse lookup
+// should not pull the entire index into the page cache for admission.
+fn sparse(io: std.Io, random: std.Random) !void {
+    const n = 1024;
+    var writer = try vi.quantized_directory.Writer.init(alloc, 64, 2);
+    defer writer.deinit();
+    var q = try quant.RaBitQuantizer.init(alloc, 64, 42, .cosine);
+    defer q.deinit();
+    q.ex_bits = 4;
+    var vector: [64]f32 = undefined;
+    for (&vector) |*v| v.* = random.floatNorm(f32);
+    var set = try q.quantize(&@as([64]f32, @splat(0.1)), &vector, 1);
+    defer set.deinit(alloc);
+    for (1..n + 1) |id| {
+        const member: u64 = id;
+        try writer.appendWithMemberBytes(id, &set, std.mem.asBytes(&member));
+    }
+    const data = try writer.build();
+    defer alloc.free(data);
+    const dir = std.Io.Dir.cwd();
+    const file = try dir.createFile(io, "sparse.bin", .{ .read = true, .exclusive = true });
+    defer file.close(io);
+    try dir.deleteFile(io, "sparse.bin");
+    try file.writeStreamingAll(io, data);
+    try file.sync(io);
+    const map = try std.posix.mmap(null, data.len, .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
+    defer std.posix.munmap(map);
+    try std.posix.madvise(map.ptr, map.len, std.posix.MADV.RANDOM);
+    if (std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.RANDOM) != 0) return error.AdviceFailed;
+    for ([_]bool{ false, true, true, false }) |cache| {
+        var reader = try Reader.init(alloc, map);
+        defer reader.deinit();
+        reader.mapped_checksum_reads = true;
+        if (cache) reader.enableHotLeaves(budget);
+        const pages = try storage.evictSyncedFixtureIo(alloc, io, file, map);
+        const before = try sample(io);
+        const id = n - 7;
+        const index = reader.resolveIndex(id) orelse return error.MissingLeaf;
+        if (index != id - 1) return error.BadIndex;
+        const cost = reader.scanBytesAt(index, true);
+        var lease: vi.hbc_runtime.NativeLeafLease = .{};
+        defer lease.release();
+        const view = try reader.getSearchAt(index, id, &lease);
+        if (view.member_ids.len != 1 or view.member_ids[0] != id) return error.InvalidFixture;
+        const delta = try (try sample(io)).difference(before);
+        if (delta.reads == 0 or delta.bytes == 0) return error.UnaccountedRead;
+        std.debug.print("sparse cache={} pages={} charge={} reads={} bytes={}\n", .{ cache, pages, cost, delta.reads, delta.bytes });
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     var prng = std.Random.DefaultPrng.init(17);
+    if (std.c.getenv("ANTFLY_BENCH_SPARSE_ADMISSION") != null) return sparse(io, prng.random());
     const data = try fixture(prng.random());
     defer alloc.free(data);
     var reference = try Reader.init(alloc, data);
@@ -128,7 +194,7 @@ pub fn main(init: std.process.Init) !void {
         try std.posix.madvise(map.ptr, map.len, std.posix.MADV.RANDOM);
         if (std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.RANDOM) != 0) return error.AdviceFailed;
     }
-    std.debug.print("fixture budget={} bytes={} hits={} sha256={s}\n", .{ budget, data.len, leaves * rows, std.fmt.bytesToHex(proof, .lower) });
+    std.debug.print("fixture admission=1 budget={} bytes={} hits={} sha256={s}\n", .{ budget, data.len, leaves * rows, std.fmt.bytesToHex(proof, .lower) });
     // Each process exercises only one policy so the process-wide
     // admission cooldown cannot carry over from another treatment.
     const name = std.c.getenv("ANTFLY_BENCH_PRESSURE_MODE") orelse return error.MissingMode;
