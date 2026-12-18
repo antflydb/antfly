@@ -206,12 +206,7 @@ pub const RetainedSegment = union(enum) {
     }
 };
 
-pub const BatchRecord = struct {
-    kind: posting_wal.RecordKind,
-    posting_id: posting_wal.PostingId,
-    source_sequence: u64,
-    payload: []const u8,
-};
+pub const BatchRecord = posting_wal.BatchRecord;
 
 fn testSharedSegmentOwnership(alloc: Allocator) !void {
     var payload = RetainedSegment{ .heap = try RetainedSegment.alignedHeapCopy(alloc, "immutable segment") };
@@ -876,24 +871,17 @@ pub const Store = struct {
         const started = if (trace) @import("antfly_platform").time.monotonicNs() else 0;
         if (self.poisoned) return error.PostingStoreRequiresReopen;
         if (self.checkpoint == null) return error.MissingPostingCheckpoint;
-        if (records.len == 0) return error.EmptyPostingWalBatch;
-        for (records) |record| {
-            if (record.source_sequence < self.covered_source_sequence) return error.PostingWalOverlapsCheckpoint;
-            if (record.source_sequence > covered_source_sequence) return error.InvalidPostingWalCommit;
-        }
-        var writer = posting_wal.Writer.initAfterCommitted(
+        const encoded = try posting_wal.encodeBatchAlloc(
             self.alloc,
             self.last_committed_batch,
             self.covered_source_sequence,
+            batch_id,
+            records,
+            covered_source_sequence,
+            self.walCapacity() -| self.wal_committed_bytes,
         );
-        defer writer.deinit();
-        for (records) |record| {
-            try writer.append(record.kind, batch_id, record.posting_id, record.source_sequence, record.payload);
-        }
-        try writer.commit(batch_id, covered_source_sequence);
-        const next_committed_bytes = std.math.add(u64, self.wal_committed_bytes, writer.bytes().len) catch
-            return error.PostingWalTooLarge;
-        if (next_committed_bytes > self.walCapacity()) return error.PostingWalTooLarge;
+        defer self.alloc.free(encoded);
+        const next_committed_bytes = self.wal_committed_bytes + encoded.len;
 
         const wal_path = try self.walPathAlloc(self.wal_generation);
         defer self.alloc.free(wal_path);
@@ -901,7 +889,7 @@ pub const Store = struct {
         if (options.on_admitted) |action| action.run(action.ctx);
         const admitted_at = if (trace and options.on_admitted != null) @import("antfly_platform").time.monotonicNs() else encoded_at;
         var may_have_appended: bool = undefined;
-        self.storage.appendFileAbsoluteChecked(self.alloc, wal_path, writer.bytes(), options.sync, &may_have_appended) catch |err| {
+        self.storage.appendFileAbsoluteChecked(self.alloc, wal_path, encoded, options.sync, &may_have_appended) catch |err| {
             // An uncertain append must be reconciled against the durable WAL.
             self.poisoned = may_have_appended;
             return err;
@@ -910,14 +898,14 @@ pub const Store = struct {
         for (records) |record| {
             if (record.kind != .coverage) {
                 self.wal_has_state_records = true;
-                self.last_state_batch_bytes = writer.bytes().len;
+                self.last_state_batch_bytes = encoded.len;
                 break;
             }
         }
         self.last_committed_batch = batch_id;
         self.covered_source_sequence = covered_source_sequence;
         if (trace) std.log.info("dense WAL stages batch={} sequence={} records={} bytes={} encode_ns={} append_sync_ns={} sync={}", .{
-            batch_id,              covered_source_sequence,                                      records.len,  writer.bytes().len,
+            batch_id,              covered_source_sequence,                                      records.len,  encoded.len,
             encoded_at -| started, @import("antfly_platform").time.monotonicNs() -| admitted_at, options.sync,
         });
     }
@@ -1871,6 +1859,42 @@ test "storage.posting segment store reclaims crash orphans from CURRENT" {
     try std.testing.expectError(error.FileNotFound, storage.fileSize("/posting-gc/wal-99.afpw"));
     try std.testing.expectEqual(@as(u64, 0), try storage.fileSize("/posting-gc/wal-1.afpw"));
     try std.testing.expectEqual(@as(u64, "keep".len), try storage.fileSize("/posting-gc/unmanaged"));
+}
+
+test "storage.posting sealed batch checks capacity before allocating and preserves frame bytes" {
+    const alloc = std.testing.allocator;
+    const payload: [4096]u8 = @splat(0xab);
+    var records: [128]BatchRecord = undefined;
+    var reference_alloc = std.testing.FailingAllocator.init(alloc, .{ .resize_fail_index = 0 });
+    var reference = posting_wal.Writer.initAfterCommitted(reference_alloc.allocator(), 7, 10);
+    defer reference.deinit();
+    for (&records, 0..) |*record, i| {
+        record.* = .{ .kind = .mutation, .posting_id = i + 1, .source_sequence = 11, .payload = &payload };
+    }
+    records[125].kind = .base;
+    records[126] = .{ .kind = .tombstone, .posting_id = 12, .source_sequence = 12, .payload = "" };
+    records[127] = .{ .kind = .coverage, .posting_id = 0, .source_sequence = 13, .payload = "" };
+    for (records) |r| try reference.append(r.kind, 8, r.posting_id, r.source_sequence, r.payload);
+    try reference.commit(8, 14);
+    const needed = reference.bytes().len;
+    var counter = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1, .resize_fail_index = 0 });
+    const limited = counter.allocator();
+    try std.testing.expectError(error.PostingWalTooLarge, posting_wal.encodeBatchAlloc(limited, 7, 10, 8, &records, 14, needed - 1));
+    try std.testing.expectError(error.OutOfOrderPostingWalBatch, posting_wal.encodeBatchAlloc(limited, 8, 10, 8, &records, 14, 0));
+    try std.testing.expectError(error.PostingWalOverlapsCheckpoint, posting_wal.encodeBatchAlloc(limited, 7, 12, 8, &records, 14, 0));
+    try std.testing.expectError(error.InvalidPostingWalCommit, posting_wal.encodeBatchAlloc(limited, 7, 10, 8, &records, 12, 0));
+    try std.testing.expectError(error.OutOfOrderPostingWalSequence, posting_wal.encodeBatchAlloc(limited, 7, 10, 8, &.{ records[126], records[0] }, 14, 0));
+    var malformed = records[127];
+    malformed.posting_id = 1;
+    try std.testing.expectError(error.InvalidPostingWalRecord, posting_wal.encodeBatchAlloc(limited, 7, 10, 8, &.{malformed}, 14, 0));
+    try std.testing.expectEqual(0, counter.alloc_index);
+    const encoded = try posting_wal.encodeBatchAlloc(limited, 7, 10, 8, &records, 14, needed);
+    defer limited.free(encoded);
+    try std.testing.expectEqualSlices(u8, reference.bytes(), encoded);
+    try std.testing.expectEqual(1, counter.alloc_index);
+    try std.testing.expectEqual(needed, counter.allocated_bytes);
+    try std.testing.expect(reference_alloc.alloc_index > 1);
+    std.debug.print("posting_wal_batch bytes={} incremental_allocations={} incremental_bytes={} batch_allocations={} batch_bytes={}\n", .{ needed, reference_alloc.alloc_index, reference_alloc.allocated_bytes, counter.alloc_index, counter.allocated_bytes });
 }
 
 test "storage.posting segment store publishes checkpoint and committed WAL generations" {
