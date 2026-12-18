@@ -3851,6 +3851,73 @@ class CompareTests(unittest.TestCase):
             self.assertFalse(exercised(text.replace("135000000", "127623146")))
             self.assertFalse(exercised(text.replace("success=true", "success=false")))
 
+    def test_obsolete_full_cost_needs_a_larger_published_prefix_above_delta(self):
+        policy = "obsolete_full_cost"
+        arms = ("shipping", "defer_obsolete", "coalesce_growth", policy)
+        self.assertEqual(comparison_arms(False, policy), arms)
+        self.assertEqual(
+            arm_args(policy), ["-e", "ANTFLY_EXPERIMENT_OBSOLETE_FULL_COST=1"]
+        )
+        trials = {a: fixture(a) for a in arms}
+        tag = "generation=54 sequence=9774 kind=full attempt=9_1"
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+
+            def receipt(
+                held=0, growth=0, prior=68336604, total=152782037, held_seq=9760
+            ):
+                log.write_text(
+                    "\n".join(
+                        [
+                            f"dense posting checkpoint resumed {tag} deferred_prefix={prior} deferred_sequence=9695 growth_window_ns={growth} held_above_delta={held} held_sequence={held_seq}",
+                            f"dense posting checkpoint build started {tag} wal_prefix_bytes={total} obsolete_scan_bytes=1828974276",
+                            f"dense checkpoint worker {tag} success=true build_wall_ns=4200",
+                            f"dense checkpoint handoff {tag} written_bytes=500 completed_wait_ns=40",
+                            f"dense posting checkpoint published {tag} bytes=500 wal_prefix_bytes={total}",
+                        ]
+                    )
+                )
+                return checkpoint_work(log)
+
+            for i, arm in enumerate(arms):
+                trials[arm][1].update(
+                    checkpoint_bytes_per_row=500 - i,
+                    completed_segment_bytes_per_row=510 - i,
+                    write_bytes_per_row_through_validation=600 - i,
+                    rows_per_s_through_catchup=100 + i,
+                )
+            trials["defer_obsolete"][1]["checkpoint_work"] = receipt()
+            trials["coalesce_growth"][1]["checkpoint_work"] = receipt(growth=10)
+
+            def review(**kwargs):
+                trials[policy][1]["checkpoint_work"] = receipt(**kwargs)
+                return compare(trials, policy=policy)["arms"][policy]
+
+            report = review(held=135000000)
+            self.assertEqual(report["review"], [])
+            self.assertEqual(
+                report["resumed_layouts"]["advanced"]["bytes_after_delta_threshold"],
+                17782037,
+            )
+            self.assertEqual(review(held=135000000, prior=135000000)["review"], [])
+            for seq in (9694, 9774, 9775, "bad"):
+                self.assertIn(
+                    "checkpoint_policy_not_exercised",
+                    review(held=135000000, held_seq=seq)["review"],
+                )
+            for held in (0, "bad", 128 * 2**20 - 1, 152782037, 152782038, 192 * 2**20):
+                self.assertIn(
+                    "checkpoint_policy_not_exercised", review(held=held)["review"]
+                )
+            self.assertIn(
+                "checkpoint_policy_not_exercised",
+                review(held=192 * 2**20, total=210000000)["review"],
+            )
+            trials["coalesce_growth"][1]["checkpoint_work"] = receipt(
+                held=135000000, growth=10
+            )
+            self.assertIn("missing_growth_control", review(held=135000000)["review"])
+
     def test_obsolete_growth_requires_actual_renewal_and_reduced_work(self):
         policy = "coalesce_growth"
         arms = ("shipping", "defer_obsolete", policy)
