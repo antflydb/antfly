@@ -208,6 +208,19 @@ class Revisions(unittest.TestCase):
                     rev.compare_bases("a", "1", "b", "2", "p", "3")["decision"],
                     expected,
                 )
+        for vectors in (0, 1249999, 1250000):
+            audit = {"documents": 1250000, "vectors": vectors}
+            report = {**success, "pr": {**success["pr"], "recovery_audit": audit}}
+            with patch.object(rev, "compare", return_value=report):
+                final = rev.compare_bases(
+                    "a", "1", "b", "2", "p", "3", require_vector_audit=True
+                )
+            self.assertEqual(final["required_recovery_audit"], "vectors")
+            self.assertEqual(
+                final["decision"], "pass" if vectors == 1250000 else "inconclusive"
+            )
+            if vectors != 1250000:
+                self.assertIn("v0.3.x:vector_audit", final["inconclusive"])
         with self.assertRaises(ValueError):
             rev.compare_bases("a", "1", "b", "1", "p", "3")
 

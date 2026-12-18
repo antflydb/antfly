@@ -238,7 +238,9 @@ def compare(base_path, base_sha, pr_path, pr_sha):
     }
 
 
-def compare_bases(main, main_sha, release, release_sha, pr, pr_sha):
+def compare_bases(
+    main, main_sha, release, release_sha, pr, pr_sha, *, require_vector_audit=False
+):
     """Evaluate the same sealed candidate against both shipping baselines."""
     check(main_sha != release_sha, "duplicate base revision")
     reports = {
@@ -311,9 +313,13 @@ def compare_bases(main, main_sha, release, release_sha, pr, pr_sha):
                 failed if report["warm_latency_evidence"] == "regression" else missing
             )
             bucket.append(f"{name}:warm_latency")
-        if not candidate["recovery_audit"]:
+        audit = candidate["recovery_audit"]
+        if not audit:
             missing.append(f"{name}:document_audit")
+        elif require_vector_audit and audit.get("vectors") != audit["documents"]:
+            missing.append(f"{name}:vector_audit")
     return {
+        "required_recovery_audit": "vectors" if require_vector_audit else "documents",
         "comparisons": reports,
         "failed": failed,
         "inconclusive": missing,
@@ -335,6 +341,11 @@ if __name__ == "__main__":
     for name in ("main", "release", "pr"):
         both.add_argument(name, type=Path)
         both.add_argument(name + "_sha")
+    both.add_argument(
+        "--require-vector-audit",
+        action="store_true",
+        help="Require a byte-verified embedding for every recovered document",
+    )
     args = parser.parse_args()
     if args.action == "compare-bases":
         report = compare_bases(
@@ -344,6 +355,7 @@ if __name__ == "__main__":
             args.release_sha,
             args.pr,
             args.pr_sha,
+            require_vector_audit=args.require_vector_audit,
         )
         print(json.dumps(report, allow_nan=False))
         raise SystemExit({"pass": 0, "fail": 1, "inconclusive": 2}[report["decision"]])

@@ -3257,6 +3257,19 @@ removes its stopped disposable containers and leaves the receipts.
 This uses synthetic vectors and an accelerated sampling cadence. Exclude
 these runs from performance comparisons.
 
+For an abrupt process restart, add `--crash`. After the ordinary smoke
+checks, the independent fixture reopens its disposable volume, appends
+another 128 rows at `sync_level=write` and requests SIGKILL as soon as
+the client confirms commit. It checks exit status 137 and excludes OOM
+kills. It reopens the same volume, waits for primary visibility and both
+index frontiers, and requires the final inserted ID to rank first in both
+text and vector search. The audit compares all 4,224 documents and every
+float32 embedding with the deterministic inputs. Require a successful exit
+and `complete` in `crash.json`. The interval to Docker's kill return includes
+command overhead. The test exercises process death with a live OS cache.
+It cannot establish power-loss durability or which checkpoint phase was
+active when the process stopped.
+
 For a completed run in each mode, add `--delay-pair`. Both arms delay
 the first replacement vector response by two seconds after the server
 answers. A synchronous probe must block the writer for that interval.
@@ -5626,6 +5639,12 @@ and guest I/O separately. Both scans precede the second shutdown, so
 compare shutdown only between like audit modes. Sample mode retains the
 historical witness checks and cannot prove complete recovery. These are
 clean-restart checks. Crash recovery requires separate fault injection.
+
+For final VectorDBBench comparisons pass `--require-vector-audit` to
+`vdb_revisions.py compare-bases` and use `--recovery-audit vectors` on
+all matched arms. The final comparison marks document-only evidence
+inconclusive. Development comparisons default to requiring documents,
+and the output records which level was required.
 
 Across revisions, report `faster_searchable_convergence` and
 `lower_checkpoint_bytes_per_row` separately against each pinned base.
