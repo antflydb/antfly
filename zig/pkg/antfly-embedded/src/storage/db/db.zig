@@ -793,6 +793,16 @@ pub const PrimaryOpenObserver = struct {
 };
 
 pub const OpenOptions = struct {
+    /// A restore job owns replay and projection rebuild until publication.
+    /// Retain its backend, keys, staged generation and resource reservations.
+    pub fn forSnapshotRepair(self: OpenOptions) OpenOptions {
+        var opts = self;
+        opts.start_index_workers = false;
+        opts.start_optional_runtimes = false;
+        opts.start_optional_runtime_workers = false;
+        return opts;
+    }
+
     /// A transported primary contains no local journal. The first inspection
     /// and an installed frozen primary must never enroll or replay one.
     pub fn inspectTransportedPrimary() OpenOptions {
@@ -30355,11 +30365,7 @@ pub const DB = struct {
         // This temporary owner reconstructs an unpublished destination. It
         // must not start replay or optional maintenance over the same HBC
         // captures that this synchronous repair owns.
-        var repair_options = opts;
-        repair_options.start_index_workers = false;
-        repair_options.start_optional_runtimes = false;
-        repair_options.start_optional_runtime_workers = false;
-        var restored = try DB.open(alloc, path, repair_options);
+        var restored = try DB.open(alloc, path, opts.forSnapshotRepair());
         defer restored.close();
         _ = try restored.rebuildDenseIndexesForTargetCoverage(alloc);
         _ = try restored.rebuildSparseIndexesForTargetCoverage(alloc);
@@ -44794,6 +44800,14 @@ pub const DB = struct {
                 try self.lockApplyForPortableRuntimeWithin(io, wait);
                 defer self.core.unlockApply();
                 while (try self.core.index_manager.runTextMergeSchedulerWithin(1, budget) != 0) {}
+                // A just-completed merge can be visible in the writer's
+                // snapshot while its native catalog edits still await the
+                // next barrier. Seal that prefix before taking the refresh
+                // view, only on a refusal. Normal merges still share syncs.
+                if (self.physical_root_mode == .external_backend and self.core.index_manager.textTipRefreshPending()) {
+                    try wait.check();
+                    try self.core.syncStore(true);
+                }
             }
             if (!self.core.index_manager.textTipRefreshPending()) return;
             if (comptime builtin.os.tag == .freestanding) return error.ResourceTemporarilyUnavailable;
@@ -48443,6 +48457,8 @@ pub const DB = struct {
             (resolution.catch_up_required and !resolution.blocked) or (promotion.catch_up_required and !promotion.blocked);
     }
 
+    /// Full rebuild on an unpublished restore destination. Its logical
+    /// archive can omit the physical artifact counters used by replay.
     pub fn rebuildDenseIndexesForTargetCoverage(self: *DB, alloc: Allocator) !usize {
         if (comptime storage_engine.enabled) return storage_engine.call("rebuildDenseIndexesForTargetCoverage", .{ self, alloc });
         var snapshot_replay = try self.acquireSnapshotReplayMutation();
@@ -48470,7 +48486,10 @@ pub const DB = struct {
 
         var rebuilt: usize = 0;
         for (names.items) |name| {
-            rebuilt += try rebuildDenseIndexForTargetCoverageContext(self.async_context, name, 2048);
+            var result = try rebuildDenseIndexSlice(self.async_context, name, 2048, null, .restore);
+            defer result.deinit(self.async_context.alloc);
+            if (!result.complete()) return error.RestoreDenseCoverageProofIncomplete;
+            rebuilt += result.rebuilt;
         }
         return rebuilt;
     }
@@ -80600,7 +80619,7 @@ fn rebuildDenseIndexSlice(
     index_name: []const u8,
     rebuild_chunk_size: usize,
     resume_key: ?[]const u8,
-    source: enum { automatic, primary, artifacts },
+    source: enum { automatic, primary, artifacts, restore },
 ) !DenseRebuildSliceResult {
     // Pin the index before choosing its source, and hold the same admission
     // through capture, WAL commit, and publication for either rebuild path.
@@ -80610,14 +80629,35 @@ fn rebuildDenseIndexSlice(
     if (builtin.is_test) if (test_dense_artifact_rebuild_apply_admitted) |hook|
         try hook.call(hook.ctx, ctx.index_manager, index_name);
     const artifacts = switch (source) {
-        .automatic => denseIndexIsArtifactBacked(entry),
+        .automatic, .restore => denseIndexIsArtifactBacked(entry),
         .primary => false,
         .artifacts => true,
     };
-    return if (artifacts)
-        rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(ctx, index_name, entry, rebuild_chunk_size, resume_key)
-    else
-        rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(ctx, index_name, entry, rebuild_chunk_size, resume_key);
+    if (!artifacts) return rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(ctx, index_name, entry, rebuild_chunk_size, resume_key);
+    var result = try rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(ctx, index_name, entry, rebuild_chunk_size, resume_key);
+    errdefer result.deinit(ctx.alloc);
+    if (source == .restore and densePublicationTargetUsesArtifactCounter(entry)) {
+        // Only a complete, unresumed scan of the private generation proves
+        // the artifact total. The number of source documents is unrelated
+        // for partial external vectors. Check the physical projection before
+        // exposing the source count to the replay watermark guard.
+        if (resume_key != null or !result.complete() or
+            !denseCoverageMatchesTarget(entry.index.stats().active_count, result.rebuilt))
+            return error.RestoreDenseCoverageProofIncomplete;
+        const current = try DB.loadDenseArtifactTargetCounter(ctx.alloc, ctx.store, index_name);
+        if (current == null or current.? != result.rebuilt or
+            try DB.loadDenseArtifactCounterBootstrap(ctx.alloc, ctx.store, index_name) != null)
+        {
+            const key = try DB.denseArtifactTargetCounterKeyAlloc(ctx.alloc, index_name);
+            defer ctx.alloc.free(key);
+            var bytes: [8]u8 = undefined;
+            std.mem.writeInt(u64, &bytes, result.rebuilt, .little);
+            const marker = try DB.denseArtifactCounterBootstrapKeyAlloc(ctx.alloc, index_name);
+            defer ctx.alloc.free(marker);
+            try ctx.store.putBatch(&.{.{ .key = key, .value = &bytes }}, &.{marker});
+        }
+    }
+    return result;
 }
 
 fn flushSparseArtifactRebuildChunkContext(

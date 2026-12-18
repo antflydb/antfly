@@ -1997,10 +1997,11 @@ test "lite portable restore preserves quota and fault injection allocators" {
 
 test "lite portable restore gives text merge ownership to the explicit drain" {
     for ([_]bool{ false, true }) |staged| {
-        var opts = db_mod.OpenOptions{ .text_merge = .{ .enabled = true }, .start_optional_runtime_workers = true };
+        var opts = db_mod.OpenOptions{ .text_merge = .{ .enabled = true }, .start_index_workers = true, .start_optional_runtime_workers = true };
         @import("portable_restore.zig").configureUnpublishedIndexes(&opts, staged);
         try std.testing.expect(!opts.text_merge.enabled);
         try std.testing.expect(opts.start_optional_runtime_workers);
+        try std.testing.expectEqual(!staged, opts.start_index_workers);
         try std.testing.expectEqual(staged, opts.defer_index_backfill_on_open);
         try std.testing.expectEqual(staged, opts.defer_derived_replay_on_open);
     }

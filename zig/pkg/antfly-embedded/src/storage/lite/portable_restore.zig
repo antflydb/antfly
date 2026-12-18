@@ -196,7 +196,11 @@ pub fn unpublishedRuntimeAllocator(allocator: Allocator) Allocator {
 pub fn configureUnpublishedIndexes(opts: *db_mod.OpenOptions, staged: bool) void {
     opts.text_merge.enabled = false;
     if (staged) {
-        // Activation builds the projections once from authenticated rows.
+        // Activation replaces the catalog and rebuilds from authenticated
+        // rows. A resident replay worker can capture the old catalog or
+        // wait on an artifact target before the rebuild publishes it.
+        // The private owner drains replay synchronously before adoption.
+        opts.start_index_workers = false;
         opts.defer_index_backfill_on_open = true;
         opts.defer_derived_replay_on_open = true;
     }
@@ -514,10 +518,10 @@ pub const RestoreWorkProfile = struct {
                 const elapsed = platform_time.monotonicNs() -| self.started;
                 const memory = @import("antfly_platform").process_memory.pressureSnapshot();
                 const merges = db.snapshotTextMergeStats();
-                std.debug.print("antfly_lite_restore phase={s} ns={d} rss_bytes={d} peak_rss_bytes={d} file_bytes=null completed_merges={d} failed_merges={d} merge_input_bytes={d} merge_output_bytes={d} merge_peak_task_alloc_bytes={d}\n", .{
-                    label,                              elapsed,              memory.resident_bytes,          memory.peak_resident_bytes,
-                    merges.completed_merges,            merges.failed_merges, merges.merge_input_bytes_total, merges.merge_output_bytes_total,
-                    merges.merge_peak_task_alloc_bytes,
+                std.debug.print("antfly_lite_restore phase={s} ns={d} rss_bytes={d} peak_rss_bytes={d} file_bytes=null completed_merges={d} failed_merges={d} skipped_stale_merges={d} deferred_for_pressure={d} pending_segments={d} merge_input_bytes={d} merge_output_bytes={d} merge_peak_task_alloc_bytes={d}\n", .{
+                    label,                   elapsed,                        memory.resident_bytes,           memory.peak_resident_bytes,
+                    merges.completed_merges, merges.failed_merges,           merges.skipped_stale_merges,     merges.deferred_for_pressure,
+                    merges.pending_segments, merges.merge_input_bytes_total, merges.merge_output_bytes_total, merges.merge_peak_task_alloc_bytes,
                 });
                 self.started = platform_time.monotonicNs();
                 return;

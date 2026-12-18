@@ -21,6 +21,7 @@ import os
 import secrets
 import subprocess
 import sys
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -363,6 +364,9 @@ def test_lite_restore_profile_is_opt_in_and_reports_only_completed_phases(requir
                     {
                         "completed_merges",
                         "failed_merges",
+                        "skipped_stale_merges",
+                        "deferred_for_pressure",
+                        "pending_segments",
                         "merge_input_bytes",
                         "merge_output_bytes",
                         "merge_peak_task_alloc_bytes",
@@ -420,6 +424,84 @@ def test_streamed_lite_indexes_are_searchable_at_activation_and_after_reopen(req
             assert hits(table, f"{prefix}word0") == ["0"]
         assert hits(db, "childupdated") == []
         assert hits(named, "rootupdated") == []
+
+
+def _external_vector(kind, index):
+    if kind == "dense_vector":
+        return [1, 0] if index == 0 else [0, 1]
+    return {"indices": [7 + index], "values": [1]}
+
+
+def _restore_partial_vectors(root, kind):
+    # A missing artifact counter used to park the replay worker indefinitely.
+    # Keep the wait in a child so a regression has a hard deadline.
+    def check(db, expected):
+        indexes = {index["name"]: index for index in db.status()["stats"]["indexes"]}
+        for name, count in (("profiles", expected), ("empty", 0)):
+            assert indexes[name]["doc_count"] == count, (name, indexes[name], count)
+            assert not indexes[name]["repair_degraded"], indexes[name]
+            assert not indexes[name].get("load_error")
+            assert indexes[name]["coverage_summary_ready"]
+        for i, key in enumerate(("first", "later")[:expected]):
+            result = db.search(
+                {"embeddings": {"profiles": _external_vector(kind, i)}, "indexes": ["profiles"], "limit": 1}
+            )
+            assert result["responses"][0]["hits"]["hits"][0]["_id"] == key
+
+    target = root / "target.aflite"
+    with af.create(target, file_keyring=root / "reader") as db:
+        db.import_encrypted_file(root / "backup.afe", keyring=root / "transfer")
+        check(db, 1)
+        db.batch_json(
+            {
+                "sync_level": "full_index",
+                "inserts": {"later": {"term": "additional", "_embeddings": {"profiles": _external_vector(kind, 1)}}},
+            }
+        )
+        db.run_until_idle()
+        deadline = time.monotonic() + 5
+        while any(i["replay_catch_up_required"] for i in db.status()["stats"]["indexes"]):
+            if time.monotonic() >= deadline:
+                raise AssertionError(db.status()["stats"]["indexes"])
+            time.sleep(0.01)
+        check(db, 2)
+    with af.open_readonly(target, file_keyring=root / "reader") as db:
+        check(db, 2)
+
+
+@pytest.mark.parametrize("kind", ["dense_vector", "sparse_vector"])
+def test_encrypted_restore_recounts_partial_and_empty_external_vectors(require_native, tmp_path, kind):
+    writer, transfer, _ = (write_ring(tmp_path / name) for name in ("writer", "transfer", "reader"))
+    source = tmp_path / "source.aflite"
+    with af.create(source, file_keyring=writer) as db:
+        for name in ("profiles", "empty"):
+            config = {"field": name, "external": True}
+            if kind == "dense_vector":
+                config.update(dims=2, metric="l2_squared")
+            db.add_index({"name": name, "kind": kind, "config_json": json.dumps(config)})
+        db.batch_json(
+            {
+                "inserts": {
+                    "first": {"term": "vector", "_embeddings": {"profiles": _external_vector(kind, 0)}},
+                    "second": {"term": "plain"},
+                }
+            }
+        )
+        db.run_until_idle()
+    with af.open_readonly(source, file_keyring=writer) as db:
+        db.backup_to_file(tmp_path / "backup.afe", keyring=transfer)
+    writer.unlink()
+    source.unlink()
+    child = multiprocessing.get_context("spawn").Process(target=_restore_partial_vectors, args=(tmp_path, kind))
+    child.start()
+    try:
+        child.join(60)
+        assert child.exitcode == 0, f"restore failed or timed out (exit code {child.exitcode})"
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join()
+        child.close()
 
 
 def test_directory_keys_recover_root_and_table_primaries(require_native, tmp_path):
