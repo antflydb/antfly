@@ -1502,7 +1502,12 @@ def run(a):
     if trace_inserts:
         receipt.update(diagnostic_only=True, trace_inserts=trace_inserts)
     if replay_probe:
-        receipt.update(diagnostic_only=True, replay_probe=True, probe_queries=len(q))
+        receipt.update(
+            diagnostic_only=True,
+            replay_probe=True,
+            probe_queries=len(q),
+            quiet_drain=a.quiet_drain,
+        )
 
     def save():
         tmp = root / "next.json"
@@ -1766,7 +1771,9 @@ def run(a):
             target_before_batch = rec["dense"].get("dense_replay_target_sequence")
             upper = rec["dense"].get("total_indexed", 0)
             n = max((n for n in witnesses if n <= upper), default=0)
-            if n:
+            if n and replay_probe and a.quiet_drain and rec.get("drain_ready") is False:
+                rec["witness_suppressed"] = True
+            elif n:
                 key, vec = witnesses[n]
                 if witness_lane is None:
                     result = check_witness(origin, n, key, vec, prior_targets[n])
@@ -2064,6 +2071,8 @@ def run(a):
                         ],
                     )
                     rec["system"] = observe(rec, t, "system", sample)
+                    if replay_probe:
+                        rec["drain_ready"] = done
                     record(rec, t)
                     print(
                         "drain",
@@ -2385,7 +2394,14 @@ def parse_args(argv=None):
     snapshots = p.add_mutually_exclusive_group()
     snapshots.add_argument("--seed-only", action="store_true")
     snapshots.add_argument("--snapshot", type=Path)
+    p.add_argument(
+        "--quiet-drain",
+        action="store_true",
+        help="Short replay only. Suppress intermediate replacement witnesses during catch-up.",
+    )
     a = p.parse_args(argv)
+    if a.quiet_drain and not a.replay_probe:
+        p.error("quiet drain requires --replay-probe")
     if a.recovery_audit != "sample" and (a.seed_only or a.scan_interference):
         p.error("recovery audits require a restart trial")
     if a.seed_only and (a.rows != 1_000_000 or a.arm != "shipping" or a.prefix_oracle):

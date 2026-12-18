@@ -460,6 +460,11 @@ class DiagnosticTests(unittest.TestCase):
 
         from vdb_scale import restart_rankings
 
+        self.records[-1].update(drain_ready=True, witness_busy=True)
+        self.receipt["witness_busy_samples"] = 1
+        self.save()
+        (self.root / "writes_ms.json").write_text(json.dumps([1] * 128))
+
         def sample(n):
             return dict(
                 monotonic_ns=n * 10**9,
@@ -1657,6 +1662,39 @@ class CompareTests(unittest.TestCase):
             trials["shipping"][1]["checkpoint_work"] = checkpoint_work(path)
             self.assertIn("unexpected_replay_pressure_control", issues())
 
+    def test_quiet_drain_only_skips_intermediate_replacement_checks(self):
+        from vdb_compare import replay_witness_counts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "progress.jsonl"
+            rec = dict(
+                table="replacement",
+                phase="drain",
+                drain_ready=False,
+                witness_suppressed=True,
+            )
+            last = dict(
+                table="replacement",
+                phase="drain",
+                drain_ready=True,
+                witness_scheduled=True,
+            )
+
+            def read(quiet):
+                path.write_text(json.dumps(rec) + "\n" + json.dumps(last) + "\n")
+                return replay_witness_counts(path, quiet)
+
+            self.assertEqual(read(True)["suppressed"], 1)
+            with self.assertRaisesRegex(ValueError, "unexpected suppressed"):
+                read(False)
+            rec.update(witness_suppressed=False, witness_scheduled=True)
+            self.assertEqual(read(False)["intermediate"], 1)
+            with self.assertRaisesRegex(ValueError, "intermediate witness"):
+                read(True)
+            last.update(witness_scheduled=False)
+            with self.assertRaisesRegex(ValueError, "missing final"):
+                read(False)
+
     def test_short_replay_requires_same_work_and_reports_order_changes(self):
         from vdb_compare import replay_probe_comparison, MATCHED_LIMITS
 
@@ -1678,6 +1716,9 @@ class CompareTests(unittest.TestCase):
                 read_cap=dict.fromkeys(("initial", "pre_restart", "reopened"), cap),
             )
             m.update(
+                serving_phases=dict(
+                    ingestion=dict(skips=0, arrivals=4), drain=dict(skips=0, arrivals=0)
+                ),
                 checkpoints={"written_bytes": 120},
                 checkpoint_work={},
                 load_drain_window={"checkpoint_overlap": {"build_ns": 1}},
@@ -1693,6 +1734,24 @@ class CompareTests(unittest.TestCase):
 
         self.assertTrue(run()["diagnostic_only"])
         self.assertEqual(run()["review"], [])
+        r["quiet_drain"] = True
+        with self.assertRaisesRegex(ValueError, "same policy"):
+            run()
+        r.update(arm="shipping", flags=[])
+        for _, side in trials:
+            side["drain_probes"] = {}
+        self.assertIn("no_drain_probe_contrast", run()["review"])
+        trials[0][1]["drain_probes"]["intermediate"] = 2
+        m["drain_probes"]["suppressed"] = 2
+        self.assertEqual(run()["review"], [])
+        self.assertIn("shipping_quiet_drain", run()["arms"])
+        m["serving_phases"]["drain"].update(arrivals=4, skips=1)
+        rates = run()["phase_skip_rates"]
+        self.assertEqual(rates["shipping"], {"ingestion": 0, "drain": None})
+        self.assertEqual(rates["shipping_quiet_drain"]["drain"], 0.25)
+        r.update(
+            arm="checkpoint_plan", flags=arm_args("checkpoint_plan"), quiet_drain=False
+        )
         m["load_drain_window"]["checkpoint_overlap"] = {"build_ns": 0}
         self.assertIn("checkpoint_plan_checkpoint_overlap_unproven", run()["review"])
         m["checkpoints"]["written_bytes"] = 0

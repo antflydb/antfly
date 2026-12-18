@@ -2700,6 +2700,17 @@ guest load baseline through the post-drain witness and excludes restart.
 These runs always set `complete=false`. They cannot replace a sustained
 control or a full recovery audit.
 
+To isolate diagnostic load, repeat a short replay with the **same** arm and
+add `--quiet-drain` to the second run only. Compare the two directories with
+`vdb_compare.py --device "$DEVICE" --replay-probe`, normal first. This
+suppresses new intermediate replacement-vector and lexical witnesses while
+waiting for readiness. Already running requests may finish. The active serving
+schedule, ingestion probes, readiness polling, final witness and restart
+checks remain in place. Check `drain_probes` for actual dispatches and
+suppressed opportunities. If the drain is too short to observe both, the
+report flags missing contrast. Compare `phase_skip_rates` (null for no arrivals) because the two drains
+can differ in length. This diagnostic never changes the sustained workload.
+
 ### Sustained control and treatment
 
 After the final seed acknowledgement the driver samples both index
