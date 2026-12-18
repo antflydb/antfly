@@ -6956,6 +6956,16 @@ The [encrypted Raft retrieval test](e2e/antfly/test_context_sources_auth.py)
 removes the reader's table permission while a local model fixture is
 answering. The client receives HTTP 403 without the source or answer.
 
+With CLI `5fbe0fb171ee`, both encrypted Raft and volume-backed retrieval
+rejected the in-flight answer even when the administrator restored the
+same permission before the model returned. The streamed response stopped
+after an already authorized hit and a fixed error. A fresh request
+returned the answer. The vector and graph tests also changed and removed
+a source row filter while a local reranker held the candidates. The old
+request returned HTTP 403 without hits or graph results. A new request
+could obtain the reranked response, including traversal from public hits
+to protected edges. These checks use local models and one coordinator.
+
 From metadata protocol 352, relational routes add the current SQL
 catalog revision to the table's persisted grant counter. Both point and
 range coordinators and the data voter use the same rule. A role change

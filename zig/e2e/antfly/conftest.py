@@ -1761,6 +1761,7 @@ class InferenceRerankerServer:
         self.url = f"http://{host}:{port}"
 
         self.requests_received = 0
+        self.before_reply = None
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -1789,6 +1790,8 @@ class InferenceRerankerServer:
                     else:
                         scores.append(0.1)
 
+                if callback := outer.before_reply:
+                    callback()
                 body = json.dumps({"scores": scores}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")

@@ -1884,6 +1884,36 @@ def test_hierarchy_member_hint_requires_source_access(
         assert '"hits"' not in denied.text
 
 
+def _check_rerank_revision(api, server, path, query, reader, filter_path, markers):
+    # Change the source policy after admission, once the model has scored
+    # the candidates. Restoring it must not revive an older request.
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    updated = threading.Event()
+
+    def change_source_filter():
+        server.before_reply = None
+        api.put(filter_path, {"term": {"org": "unavailable"}})
+        removed = api.request_raw("DELETE", filter_path)
+        assert removed.status_code in (200, 204), removed.text
+        updated.set()
+
+    server.before_reply = change_source_filter
+    try:
+        blocked = requests.post(
+            api.url + path, auth=(reader, reader), json=query, timeout=30
+        )
+    finally:
+        server.before_reply = None
+    assert updated.is_set(), blocked.text
+    assert blocked.status_code == 403, blocked.text
+    for marker in ('"hits"', '"graph_results"', '"highlight"', *markers):
+        assert marker not in blocked.text
+    _as(api, reader, reader)
+    fresh = api.post(path, query)["responses"][0]
+    assert fresh["profile"]["reranker"]["documents_reranked"] > 0, fresh
+    return fresh
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
 def test_artifact_vector_search_requires_source_access(
@@ -2226,9 +2256,19 @@ def test_artifact_vector_search_requires_source_access(
         _as(api, reader, reader)
         assert_search_denied()
 
+    filter_path = "/auth/v1/users/vector_reader/row-filters/vector_inputs"
+    _check_rerank_revision(
+        api,
+        inference_reranker_server,
+        query_path,
+        reranked,
+        "vector_reader",
+        filter_path,
+        ("Protected vector input", '"generated"'),
+    )
+
     # A source filter that still admits the input row permits point projection
     # but must deny index-wide queries, including counts, on the warm index.
-    filter_path = "/auth/v1/users/vector_reader/row-filters/vector_inputs"
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.put(filter_path, {"term": {"org": "private"}})
     for restart in (False, True):
@@ -2867,6 +2907,7 @@ def _check_manual_match(api, path, *, allowed, marker, target_table=None):
 def test_generated_graph_and_ranked_index_recheck_source_grants(
     derived_artifact_auth_api,
     echo_generator,  # noqa: F811 - imported pytest fixture
+    inference_reranker_server,
     num_shards,
 ):
     api = derived_artifact_auth_api
@@ -3295,6 +3336,28 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             )
         ), key
     visible()
+    # The public ranked seed and the generated edge have different source
+    # dependencies. A stale combined response must release neither half.
+    fresh = _check_rerank_revision(
+        api,
+        inference_reranker_server,
+        query_path,
+        {
+            **primary_walk,
+            "profile": True,
+            "reranker": {
+                "provider": "antfly",
+                "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+                "url": inference_reranker_server.url,
+                "field": "body",
+            },
+        },
+        reader,
+        f"/auth/v1/users/{reader}/row-filters/edge_inputs",
+        ("classified", '"fact"', '"origin"'),
+    )
+    assert [hit["_id"] for hit in fresh["hits"]["hits"]] == ["origin"]
+    assert [n["key"] for n in fresh["graph_results"]["walk"]["nodes"]] == ["fact"]
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     permissions = f"/auth/v1/users/{reader}/permissions"
     removed = api.request_raw(
@@ -3572,9 +3635,13 @@ def test_graph_target_rechecks_its_own_artifact_sources(
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.parametrize("derived_artifact_auth_api", ["encrypted-raft"], indirect=True)
+@pytest.mark.parametrize(
+    "derived_artifact_auth_api", ["encrypted-raft", "encrypted-volume"], indirect=True
+)
+@pytest.mark.parametrize("regrant", [False, True], ids=["revoked", "regranted"])
 def test_retrieval_rechecks_grant_after_model_call(
     derived_artifact_auth_api,
+    regrant,
     echo_generator,  # noqa: F811 - imported pytest fixture
 ):
     api = derived_artifact_auth_api
@@ -3595,6 +3662,12 @@ def test_retrieval_rechecks_grant_after_model_call(
     revoke = threading.Event()
     removed = threading.Event()
 
+    def grant():
+        api.post(
+            permissions,
+            {"resource": "answers", "resource_type": "table", "type": "read"},
+        )
+
     def reply(payload):
         assert marker in json.dumps(payload)
         if revoke.is_set():
@@ -3602,6 +3675,10 @@ def test_retrieval_rechecks_grant_after_model_call(
                 "DELETE", permissions + "?resource=answers&resourceType=table"
             )
             assert result.status_code == 204, result.text
+            # An identical grant at a newer revision can admit a fresh
+            # request, but cannot authorize this model call retroactively.
+            if regrant:
+                grant()
             removed.set()
         return json.dumps(
             {
@@ -3649,10 +3726,8 @@ def test_retrieval_rechecks_grant_after_model_call(
 
     # A stream may already have delivered an authorized hit. Revocation
     # during generation must stop the next handoff even after HTTP 200.
-    api.post(
-        permissions,
-        {"resource": "answers", "resource_type": "table", "type": "read"},
-    )
+    if not regrant:
+        grant()
     removed.clear()
     with run(stream=True) as events:
         assert events.status_code == 200
@@ -3664,3 +3739,10 @@ def test_retrieval_rechecks_grant_after_model_call(
         assert answer not in content
         assert "event: generation" not in content
         assert "event: done" not in content
+
+    revoke.clear()
+    if not regrant:
+        grant()
+    fresh = run()
+    assert fresh.status_code == 200, (fresh.text, echo_generator.errors)
+    assert fresh.json()["generation"] == answer
