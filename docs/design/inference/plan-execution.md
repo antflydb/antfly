@@ -1347,10 +1347,12 @@ still 4.7 s of ours, so the next step is a CUDA dialect of the
 `prefill_attention` description. The SM121 paired F16 layout keeps its
 own prefill (A4B, 5.1 s; through the MMA tiles it was 6.1 s).
 
-A resident A4B request without a KV budget sizes its cache from what the
-full expert set leaves in the envelope (about 3.3 GiB of 16 GiB on CUDA)
-instead of the streamed 1 GiB cap. Before, a 3600-token prompt failed with
-`MemoryBudgetExceeded` unless given `--a4b-kv-budget-mb`.
+On CUDA, A4B's default 16 GiB envelope holds the resident weights (15.4
+GB, dense included) and a 1 GiB KV cache, about 2200 tokens. A 3600-token
+prompt fails with `MemoryBudgetExceeded` unless given
+`--a4b-memory-budget-mb 40000 --a4b-kv-budget-mb 4000`. Giving the KV what
+the expert set leaves starves the dense weights, so the default needs a
+larger envelope where the device has room.
 
 ### Metal
 
@@ -1515,12 +1517,22 @@ steps.
   steps to one planned forward (`planned_batch.zig`). They share one
   session-owned `MetalCompute` (`getCoordinatedMetalComputeBackend`). A
   request-built compute holds the shared provider for its life, so before
-  this the second concurrent request failed with `QueueFull`. The last
-  request releases it. Four concurrent Qwen3 requests give the same text as
-  four sequential ones. The switch stays off by default until release timings
-  show the shared compute's churn does not cost sequential requests. On CUDA
+  this the second concurrent request failed with `QueueFull`. It stays
+  alive between requests, and an ordinary request retires it while it is
+  idle. On the M4 Max, four concurrent Qwen3 requests finish in 5.3 s with
+  the same text as four sequential ones. A lone cooperative request still
+  takes the scheduled step instead of the plain planned step (about 94 ms a
+  token), so the switch stays off by default until it does. On CUDA
   the same admission failed concurrent requests with
   `InvalidBatchDecodeState`, so CUDA keeps its cooperative path.
+- **Requests after the first.** The pipeline keeps its plain-KV step
+  across requests and matched it by sequence id. A server makes a KV manager
+  per request, so ids repeat; the step is now keyed by the request's decode
+  state as well. A pipelined step also writes its run-ahead row into a page
+  the sequence reserved but has not appended. The device path accepted that
+  row, but a recording step's host write rejected it (`KvCapacityTooSmall`),
+  and on Metal the second server request with a different prompt failed. The
+  host write now admits reserved pages.
 - **TDT.** The device prediction network runs as a relaunched step where
   the backend can relaunch; on native and Metal it gives the host step
   loop's text, tokens and steps (Parakeet TDT 0.6B v3). The joint network

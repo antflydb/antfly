@@ -2564,6 +2564,9 @@ const PlainKvDecode = struct {
     plan: *plan_mod.PlanCompute,
     /// The paged sequence the views stand for.
     sequence_id: runtime.kv.manager.SequenceId,
+    /// The request's decode state (`batchIdentity`): a server makes a KV
+    /// manager per request, so sequence ids repeat across requests.
+    owner: u64 = 0,
     /// A greedy step submitted ahead of its caller (`plainKvPipelinedStep`).
     pending: ?Pending = null,
     /// The token slot the next pipelined step stages into.
@@ -6324,7 +6327,8 @@ pub const NativeGenerationPipeline = struct {
         const sequence_id = decode_state.sequence_id orelse return error.InvalidPagedKvState;
         // The prefill already filled this sequence's paged KV; a new
         // sequence makes new views.
-        if (self.plain_kv) |plain| if (plain.sequence_id != sequence_id) {
+        const owner = graph_mod.decode_state_runtime.batchIdentity(decode_state);
+        if (self.plain_kv) |plain| if (plain.sequence_id != sequence_id or plain.owner != owner) {
             // The earlier sequence's decode state may be gone: drop its
             // recurrent slots rather than write them back.
             plain.drain(&self.cb);
@@ -6341,7 +6345,7 @@ pub const NativeGenerationPipeline = struct {
             errdefer cache.deinit(&self.cb);
             var options = plan_mod.optionsFor(&self.cb);
             options.adopt_foreign = true;
-            made.* = .{ .cache = cache, .plan = try plan_mod.PlanCompute.create(self.allocator, self.cb, options), .sequence_id = sequence_id };
+            made.* = .{ .cache = cache, .plan = try plan_mod.PlanCompute.create(self.allocator, self.cb, options), .sequence_id = sequence_id, .owner = owner };
             self.plain_kv = made;
             if (plan_mod.stats_requested()) std.log.info("plain kv: sequence {d} at {d} tokens, reserving {d} ahead, {d} blocks with reservations", .{
                 sequence_id, decode_state.total_tokens, decode_state.kv_reserve_ahead_tokens, manager.logicalBlocksWithReservationsCount(sequence_id) catch 0,

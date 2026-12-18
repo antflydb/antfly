@@ -5308,6 +5308,7 @@ fn acquireComputeBackendForRequest(session: Session, allocator: std.mem.Allocato
     if (session.compute_backend_provider != null) return session.acquireComputeBackend(allocator, options);
     if (session.vtable != &arch_vtable) return error.NotArchSession;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (comptime build_options.enable_metal) try retireIdleCooperativeMetal(self);
     var cb = try makeComputeBackend(self, allocator, options.run_budget);
     cb.session_projector = getSessionProjector(session);
     const scoped_cleanup = options.cleanup.boundary != null or options.cleanup.operation != null or options.cleanup.outside_execution;
@@ -7416,16 +7417,21 @@ pub fn getCoordinatedMetalComputeBackend(session: Session) !ops.ComputeBackend {
     return cb;
 }
 
-/// The last cooperative request retires the shared compute, which returns
-/// the shared provider to ordinary requests.
+/// The shared compute outlives its requests (building one costs seconds of
+/// weight preparation); an ordinary request retires it while idle.
 pub fn releaseCoordinatedMetalComputeBackend(session: Session) void {
     if (comptime !build_options.enable_metal) return;
     if (session.vtable != &arch_vtable) return;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (self.cooperative_metal_users == 0) return;
-    self.cooperative_metal_users -= 1;
-    if (self.cooperative_metal_users != 0) return;
-    if (self.cooperative_metal) |*owned| owned.deinit();
+    if (self.cooperative_metal_users != 0) self.cooperative_metal_users -= 1;
+}
+
+/// A request-built compute needs the shared provider the cooperative compute
+/// holds: retire it when no cooperative request uses it.
+fn retireIdleCooperativeMetal(self: *ArchSession) !void {
+    if (self.cooperative_metal == null) return;
+    if (self.cooperative_metal_users != 0) return error.QueueFull;
+    self.cooperative_metal.?.deinit();
     self.cooperative_metal = null;
 }
 
