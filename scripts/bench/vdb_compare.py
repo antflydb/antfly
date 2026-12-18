@@ -626,6 +626,8 @@ def checkpoint_work(path):
             "compact_hint_bytes",
             "directory_hint_bytes",
             "direct_node_bytes",
+            "page_plan_calls",
+            "page_plan_bytes",
             "trimmed_row_bytes",
             "repacked_leaves",
             "deferred_append_repack",
@@ -755,6 +757,21 @@ def checkpoint_work(path):
                     counts["invalid_delta_prime"] = (
                         counts.get("invalid_delta_prime", 0) + 1
                     )
+            if name == "published" and (
+                "page_plan_calls" in fields or "page_plan_bytes" in fields
+            ):
+                calls = fields.get("page_plan_calls", "")
+                size = fields.get("page_plan_bytes", "")
+                if not (
+                    calls.isdecimal()
+                    and size.isdecimal()
+                    and (
+                        int(calls) == int(size) == 0
+                        or fields.get("kind") == "delta"
+                        and 0 < int(calls) <= int(size) <= int(calls) * 1024**2
+                    )
+                ):
+                    counts["invalid_page_plan"] = counts.get("invalid_page_plan", 0) + 1
             if name == "published" and fields.get("direct_node_bytes", "0") != "0":
                 direct = fields["direct_node_bytes"]
                 wal = fields.get("wal_prefix_bytes", "")
@@ -2620,6 +2637,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         if arm == "row_nodes":
                             count_key = "patch costs.node_hits"
                             stage = "patch costs.node_lookup"
+
                             missing, slower = (
                                 "no_extra_node_hits",
                                 "no_node_lookup_saving",
@@ -2714,23 +2732,35 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             elif arm in (
                 "patch_window",
                 "node_budget",
+                "checkpoint_plan",
                 "delta_patch_reads",
                 "group_delta_reads",
             ):
                 work = counters.get("work", {})
-                if arm == "node_budget":
-                    triggered = work.get("published.delta.direct_node_bytes", {}).get(
+                if arm in ("node_budget", "checkpoint_plan"):
+                    planned = arm == "checkpoint_plan"
+                    counter = "page_plan_calls" if planned else "direct_node_bytes"
+                    triggered = work.get("published.delta." + counter, {}).get(
                         "total", 0
                     )
-                    if counters.get("events", {}).get("invalid_node_budget"):
-                        report["review"].append("invalid_node_budget")
+                    invalid = "invalid_page_plan" if planned else "invalid_node_budget"
+                    if counters.get("events", {}).get(invalid):
+                        report["review"].append(invalid)
+                    if planned and control.get("checkpoint_work", {}).get(
+                        "work", {}
+                    ).get("published.delta.page_plan_calls", {}).get("total", 0):
+                        report["review"].append("contaminated_page_plan_control")
                     for field in (
                         "guest_write_bytes_per_row",
                         "write_bytes_per_row_through_validation",
                     ):
                         if not 0 < m.get(field, 0) < control.get(field, 0) * 1.05:
                             report["review"].append("write_amplification_" + field)
-                    stage = "patch costs.node_lookup"
+                    stage = (
+                        "patch costs.quantized_lookup"
+                        if planned
+                        else "patch costs.node_lookup"
+                    )
                     candidate_ms = (
                         counters.get("stages_ms", {}).get(stage, {}).get("total")
                     )
@@ -2745,7 +2775,11 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         or not control_ms
                         or candidate_ms >= control_ms
                     ):
-                        report["review"].append("no_node_lookup_saving")
+                        report["review"].append(
+                            "no_quantized_lookup_saving"
+                            if planned
+                            else "no_node_lookup_saving"
+                        )
                 elif arm in ("delta_patch_reads", "group_delta_reads"):
                     calls = work.get("published.delta.delta_prime_calls", {})
                     size = work.get("published.delta.delta_prime_bytes", {})

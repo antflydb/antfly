@@ -5234,3 +5234,37 @@ Localized recovery took 206–212 ms and 69 reads versus 310 ms and
 115 reads. These are HBC reopen measurements. They exclude the server,
 transaction recovery and query execution. Large-log wave boundaries
 and the effect of simultaneous recovery still require device testing.
+
+### Planning delta checkpoint reads
+
+The Linux trial `ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=1` plans reads of
+immutable patch dependencies before serializing the next batch of keys.
+It scans at most 512 keys per batch with an 8 MiB hint budget. Each hint
+covers at most 1 MiB. The writer still resolves and verifies the original
+values in order. Contended planners leave reads to normal resolution.
+This opt-in trial excludes direct node writes, patch windows and compaction.
+
+Use separate output folders for the broad and localized inputs.
+
+```bash
+bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/plan" \
+  /dev/vda 254:0 layouts-plan "$out/sample.f32"
+python3 -B scripts/bench/summarize_hbc_nodes.py layouts-plan "$out/plan"
+bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/local-plan" \
+  /dev/vda 254:0 layouts-plan "$out/hot16.f32"
+python3 -B scripts/bench/summarize_hbc_nodes.py layouts-plan "$out/local-plan" --localized
+```
+
+The standalone report checks the two planned runs between same-binary
+controls for matching ordered results, identical checkpoint boundaries
+and output sizes, and a pinned reader during publication. It requires
+hint activity in every cold candidate cycle. Count device reads from the
+cgroup separately from accepted hints. Warm pages can require no hints.
+
+For the retained snapshot, compare `shipping` and `checkpoint_plan` with
+the same witness scheduling mode. The comparator requires activity on
+published deltas, lower total quantized lookup time, fewer device reads
+per inserted row through both ingestion and validation, and less than
+5% additional written bytes per row. Also inspect checkpoint coverage,
+serving skips, memory, recovery and post-maintenance recall. The trial
+does not switch on WAL replay planning.

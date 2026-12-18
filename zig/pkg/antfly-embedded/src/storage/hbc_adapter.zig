@@ -6874,6 +6874,8 @@ const CheckpointPatchStats = struct {
     delta_prime_calls: usize = 0,
     delta_prime_bytes: usize = 0,
     delta_group_calls: usize = 0,
+    page_plan_calls: usize = 0,
+    page_plan_bytes: usize = 0,
     direct_node_bytes: usize = 0,
     edge_hint_bytes: usize = 0,
     compact_hint_bytes: usize = 0,
@@ -12923,7 +12925,7 @@ pub const HBCIndex = struct {
         // installed prefix independently of any rebased WAL tail. An
         // unstaged publication has unknown coverage, not zero manifests.
         const staged_root = if (build.staged_readers) |readers| experimentalPostingRootState(readers) else null;
-        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} compact_hint_bytes={} directory_hint_bytes={} direct_node_bytes={} scan_edge_bytes={} scan_padding_bytes={} delta_prime_calls={} delta_prime_bytes={} delta_group_calls={}", .{
+        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} compact_hint_bytes={} directory_hint_bytes={} direct_node_bytes={} scan_edge_bytes={} scan_padding_bytes={} delta_prime_calls={} delta_prime_bytes={} delta_group_calls={} page_plan_calls={} page_plan_bytes={}", .{
             build.segment_generation,
             build.covered_source_sequence,
             result.segment_len,
@@ -12954,6 +12956,8 @@ pub const HBCIndex = struct {
             result.patch_stats.delta_prime_calls,
             result.patch_stats.delta_prime_bytes,
             result.patch_stats.delta_group_calls,
+            result.patch_stats.page_plan_calls,
+            result.patch_stats.page_plan_bytes,
         });
         if (build.kind == .delta) std.log.info("dense posting delta acceleration source_values={} changed_leaves={} scan_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={}", .{
             result.source_value_count,
@@ -15782,6 +15786,8 @@ pub const HBCIndex = struct {
             compact_deltas,
         ) else ExperimentalPostingScanBuildStats{};
         if (streaming) patch_stats.scan_edge_bytes = writer.sink.retainedEdgeBytes() - prior_hints;
+        patch_stats.page_plan_calls = pages.calls;
+        patch_stats.page_plan_bytes = pages.bytes;
         patch_stats.direct_node_bytes = node_budget.spent;
         if (window) |*w| {
             if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN"))
