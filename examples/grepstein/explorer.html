@@ -82,7 +82,7 @@
   <form id="search">
     <select id="collection" aria-label="Record collection"><option value="all">All records</option></select>
     <input
-      id="query"
+      id="query" aria-describedby="syntax"
       aria-label="Search records"
       placeholder="Name, place, or phrase"
       maxlength="2048"
@@ -93,6 +93,7 @@
       <option value="graph">Graph evidence</option></select
     ><button>Search</button>
   </form>
+  <small id="syntax">By default, all words must occur in one passage. Use quotes for a phrase, OR for alternatives, and * for a word prefix.</small>
   <p id="status" role="status"></p>
   <main id="results"></main>
   <script src="/explorer.js"></script>

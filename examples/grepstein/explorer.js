@@ -19,6 +19,11 @@ const collectionPicker = document.querySelector("#collection");
 const platform = globalThis.grepsteinPlatform || "";
 const admin = globalThis.grepsteinAdmin === true;
 const api = path => platform ? platform + "/v1/" + path : "/api/" + path;
+const modePicker = document.querySelector("#mode");
+modePicker.onchange = () => {
+  document.querySelector("#syntax").hidden = modePicker.value !== "text";
+};
+modePicker.onchange();
 let request;
 fetch(api("collections")).then(async response => {
   if (!response.ok) throw Error("Collections unavailable");
