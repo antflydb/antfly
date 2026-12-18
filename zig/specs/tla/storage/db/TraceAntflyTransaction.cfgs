@@ -1,0 +1,80 @@
+\* Copyright 2026 Antfly, Inc.
+\*
+\* Licensed under the Apache License, Version 2.0 (the "License");
+\* you may not use this file except in compliance with the License.
+\* You may obtain a copy of the License at
+\*
+\*     http://www.apache.org/licenses/LICENSE-2.0
+\*
+\* Unless required by applicable law or agreed to in writing, software
+\* distributed under the License is distributed on an "AS IS" BASIS,
+\* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+\* See the License for the specific language governing permissions and
+\* limitations under the License.
+
+\* Trace validation config for TraceAntflyTransaction.tla. Constants are
+\* derived from the trace (JSON env var). Run with -workers 1.
+\* positive: pass/fail; used by `make tla-trace-txn` (live Zig traces) and
+\*   `make tla-trace TRACE_MODEL=TraceAntflyTransaction`. POSTCONDITION
+\*   TraceAccepted; on rejection TLC prints
+\*   <<"TraceUnmatched", index, name, shardId>> for the first unmatched event.
+\* witness: same, plus INVARIANT TraceNotFinished, which the shortest
+\*   explaining behavior violates; its counterexample labels each step with
+\*   the model action (act). Used by scripts/tla-conformance.py.
+\*   TraceNotFinished is listed last: TLC stops at the first violated
+\*   invariant, so every safety invariant is checked on the final state first.
+
+==== positive
+CONSTANTS
+    BuggySkipIntentConflict = FALSE
+    Txns                  <- TraceTxns
+    Shards                <- TraceShards
+    Keys                  <- TraceKeys
+    TxnShards             <- TraceTxnShards
+    TxnKeys               <- TraceTxnKeys
+    TxnReadSet            <- TraceTxnReadSet
+    TxnCoord              <- TraceTxnCoord
+    MaxTimestamp          <- TraceMaxTimestamp
+    StalePendingThreshold <- TraceStalePendingThreshold
+
+SPECIFICATION TraceSpec
+VIEW TraceView
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    TypeOK
+    AtomicityInvariant
+    NoOrphanedIntents
+    OCCSerializationInvariant
+    LWWConsistency
+
+POSTCONDITION TraceAccepted
+
+==== witness
+CONSTANTS
+    BuggySkipIntentConflict = FALSE
+    Txns                  <- TraceTxns
+    Shards                <- TraceShards
+    Keys                  <- TraceKeys
+    TxnShards             <- TraceTxnShards
+    TxnKeys               <- TraceTxnKeys
+    TxnReadSet            <- TraceTxnReadSet
+    TxnCoord              <- TraceTxnCoord
+    MaxTimestamp          <- TraceMaxTimestamp
+    StalePendingThreshold <- TraceStalePendingThreshold
+
+SPECIFICATION TraceSpec
+VIEW TraceView
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    TypeOK
+    AtomicityInvariant
+    NoOrphanedIntents
+    OCCSerializationInvariant
+    LWWConsistency
+    TraceNotFinished
+
+POSTCONDITION TraceAccepted

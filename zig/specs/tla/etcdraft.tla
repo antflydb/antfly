@@ -563,21 +563,28 @@ HasNoConflict(i, index, ents) ==
 
 \* @type: (Int, Int, Int, AEREQT) => Bool;
 AppendEntriesAlreadyDone(i, j, index, m) ==
+    \* Antfly: the zig engine has no etcd "m.Index < committed" shortcut. When
+    \* every entry of an append below the commit index is already present it
+    \* answers like any other accepted append (prevIndex + len, commit to
+    \* min(leader commit, that index)). Seen on duplicate MsgApp in VOPR.
+    LET present == /\ m.mentries /= << >>
+                   /\ m.mprevLogIndex + Len(m.mentries) <= Len(log[i])
+                   /\ HasNoConflict(i, index, m.mentries)
+        zigAck == index <= commitIndex[i] /\ m.msubtype /= "heartbeat" /\ present
+    IN
     /\ \/ index <= commitIndex[i]
        \/ /\ index > commitIndex[i]
           /\ \/ m.mentries = << >>
-             \/ /\ m.mentries /= << >>
-                /\ m.mprevLogIndex + Len(m.mentries) <= Len(log[i])
-                /\ HasNoConflict(i, index, m.mentries)          
-    /\ IF index <= commitIndex[i] THEN 
+             \/ present
+    /\ IF index <= commitIndex[i] /\ ~zigAck THEN
             IF m.msubtype = "heartbeat" THEN CommitTo(i, m.mcommitIndex) ELSE UNCHANGED commitIndex
-       ELSE 
+       ELSE
             CommitTo(i, Min({m.mcommitIndex, m.mprevLogIndex+Len(m.mentries)}))
     /\ Reply([  mtype           |-> AppendEntriesResponse,
                 msubtype        |-> m.msubtype,
                 mterm           |-> currentTerm[i],
                 msuccess        |-> TRUE,
-                mmatchIndex     |-> IF m.msubtype = "heartbeat" \/ index > commitIndex[i] THEN m.mprevLogIndex+Len(m.mentries) ELSE commitIndex[i],
+                mmatchIndex     |-> IF m.msubtype = "heartbeat" \/ index > commitIndex[i] \/ zigAck THEN m.mprevLogIndex+Len(m.mentries) ELSE commitIndex[i],
                 msource         |-> i,
                 mdest           |-> j],
                 m)

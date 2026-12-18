@@ -1097,6 +1097,7 @@ pub const ManagedReadinessScenario = struct {
         }
 
         fn executeStep(self: *@This()) !void {
+            @import("antfly_local_sources").tracing_antfly_trace_writer.protocolEvent("driver.stage", &.{ .text("stage", @tagName(self.stage)), .text("mode", if (self.mode) |mode| @tagName(mode) else "") });
             switch (self.stage) {
                 .choose, .complete => return error.InvalidManagedIndexReadinessStage,
                 .seed => try self.seed(),

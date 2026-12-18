@@ -1,0 +1,87 @@
+\* Copyright 2026 Antfly, Inc.
+\*
+\* Licensed under the Apache License, Version 2.0 (the "License");
+\* you may not use this file except in compliance with the License.
+\* You may obtain a copy of the License at
+\*
+\*     http://www.apache.org/licenses/LICENSE-2.0
+\*
+\* Unless required by applicable law or agreed to in writing, software
+\* distributed under the License is distributed on an "AS IS" BASIS,
+\* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+\* See the License for the specific language governing permissions and
+\* limitations under the License.
+
+\* All TLC check configs for AntflyPlacementReadiness.tla.
+
+==== positive tier=fast
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggyUnknownReportLatchesAmbiguity = FALSE
+    BuggyLeaderAloneAdmitsTransition = FALSE
+    BuggyLeaderReportCountsAllVoters = FALSE
+
+INVARIANTS
+    TypeOK
+    UnknownReportsDoNotCreateAuthoritativeConflict
+    TransitionRequiresStablePlacement
+    KnownAndAmbiguousAreExclusive
+    HealthyCountNeverExceedsReporters
+
+==== heavy-liveness tier=heavy
+SPECIFICATION FairSpec
+
+CONSTANTS
+    BuggyUnknownReportLatchesAmbiguity = FALSE
+    BuggyLeaderAloneAdmitsTransition = FALSE
+    BuggyLeaderReportCountsAllVoters = FALSE
+
+INVARIANTS
+    TypeOK
+    UnknownReportsDoNotCreateAuthoritativeConflict
+    TransitionRequiresStablePlacement
+    KnownAndAmbiguousAreExclusive
+    HealthyCountNeverExceedsReporters
+
+PROPERTIES
+    EvidenceEventuallyRecoversReadiness
+    TransitionEventuallyStarts
+
+==== BadUnknownReportLatchesAmbiguity
+\* Expected-failure B1 mutant: a follower that disclaims voter-set knowledge
+\* reports a partial count and latches ambiguity against the exact leader count.
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggyUnknownReportLatchesAmbiguity = TRUE
+    BuggyLeaderAloneAdmitsTransition = FALSE
+    BuggyLeaderReportCountsAllVoters = FALSE
+
+INVARIANT UnknownReportsDoNotCreateAuthoritativeConflict
+
+==== BadLeaderAloneAdmitsTransition
+\* Expected-failure mutant: a known leader bypasses the remaining stable
+\* placement conjuncts.
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggyUnknownReportLatchesAmbiguity = FALSE
+    BuggyLeaderAloneAdmitsTransition = TRUE
+    BuggyLeaderReportCountsAllVoters = FALSE
+
+INVARIANT TransitionRequiresStablePlacement
+
+==== BadLeaderReportCountsAllVoters
+\* Expected-failure mutant: the leader's report alone sets the healthy-voter
+\* count to the expected voter count, so a two-voter transition can be admitted
+\* before the peer reports. Production counts distinct reporting voter stores
+\* (state.zig mergeHealthyGroupStatuses healthy_voter_reports).
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggyUnknownReportLatchesAmbiguity = FALSE
+    BuggyLeaderAloneAdmitsTransition = FALSE
+    BuggyLeaderReportCountsAllVoters = TRUE
+
+INVARIANT HealthyCountNeverExceedsReporters

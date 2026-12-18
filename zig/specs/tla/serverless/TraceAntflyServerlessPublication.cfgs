@@ -1,0 +1,108 @@
+\* Copyright 2026 Antfly, Inc.
+\*
+\* Licensed under the Apache License, Version 2.0 (the "License");
+\* you may not use this file except in compliance with the License.
+\* You may obtain a copy of the License at
+\*
+\*     http://www.apache.org/licenses/LICENSE-2.0
+\*
+\* Unless required by applicable law or agreed to in writing, software
+\* distributed under the License is distributed on an "AS IS" BASIS,
+\* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+\* See the License for the specific language governing permissions and
+\* limitations under the License.
+
+\* TLC config for TraceAntflyServerlessPublication.tla. Bounds come from the
+\* trace (JSON env var). Run with -workers 1.
+\* positive: pass/fail (POSTCONDITION TraceAccepted; on rejection TLC prints
+\*   <<"TraceUnmatched", index, name, proc>> for the first unmatched event).
+\* witness: same, plus INVARIANT TraceNotFinished; its counterexample is the
+\*   shortest explanation, each step labeled with act. Used by
+\*   scripts/tla-conformance.py.
+\*   TraceNotFinished is listed last: TLC stops at the first violated
+\*   invariant, so every safety invariant is checked on the final state first.
+\* ReaderPinsSnapshot = FALSE lets each read pin or not, as the logged
+\* manifest decides. Invariants over the ghost artifact state
+\* (HeadManifestDurable, AdoptableManifestDurable, ReaderSnapshotIntact) are
+\* not checked here: real artifacts are not matched to model artifacts.
+
+==== positive
+CONSTANTS
+    MaxAttempts <- TraceMaxAttempts
+    MaxBarriers <- TraceMaxBarriers
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = FALSE
+    VacuumMayCrash = TRUE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+SPECIFICATION TraceSpec
+VIEW TraceView
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    TypeOK
+    FencedHeadWrites
+    NoForkedCommit
+    CommittedManifestImmutable
+    ReaderSeesCommittedSnapshot
+    NeverAdoptedAndCollected
+
+POSTCONDITION TraceAccepted
+
+==== witness
+CONSTANTS
+    MaxAttempts <- TraceMaxAttempts
+    MaxBarriers <- TraceMaxBarriers
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = FALSE
+    VacuumMayCrash = TRUE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+SPECIFICATION TraceSpec
+VIEW TraceView
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    TypeOK
+    FencedHeadWrites
+    NoForkedCommit
+    CommittedManifestImmutable
+    ReaderSeesCommittedSnapshot
+    NeverAdoptedAndCollected
+    TraceNotFinished
+
+POSTCONDITION TraceAccepted

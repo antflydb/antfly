@@ -26,6 +26,7 @@ pub const replica_catalog_iface = @import("replica_catalog_iface.zig");
 pub const group = @import("group.zig");
 pub const scheduler = @import("scheduler.zig");
 pub const multi_raft = @import("multi_raft.zig");
+pub const ready_trace = @import("ready_trace.zig");
 pub const control_plane = @import("control_plane.zig");
 pub const memory_batcher = @import("memory_batcher.zig");
 pub const apply_worker = @import("apply_worker.zig");

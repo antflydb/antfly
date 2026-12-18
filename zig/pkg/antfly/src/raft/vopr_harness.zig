@@ -329,6 +329,9 @@ pub const VirtualHttpNetwork = struct {
     reset_count: u64 = 0,
     unavailable_count: u64 = 0,
     saturated_count: u64 = 0,
+    /// drainDue calls that returned without delivering because another
+    /// scheduler task owned the serialized drain.
+    skipped_drain_count: u64 = 0,
 
     pub fn init(alloc: std.mem.Allocator) VirtualHttpNetwork {
         return .{
@@ -707,8 +710,10 @@ pub const VirtualHttpNetwork = struct {
         // queue. Only one owner may select/remove queue indices at a time;
         // enqueues remain legal while that owner is suspended and are picked
         // up by its next loop iteration.
-        if (self.drain_in_progress.cmpxchgStrong(false, true, .acq_rel, .acquire) != null)
+        if (self.drain_in_progress.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) {
+            self.skipped_drain_count +|= 1;
             return 0;
+        }
         defer self.drain_in_progress.store(false, .release);
         var delivered: usize = 0;
         while (true) {

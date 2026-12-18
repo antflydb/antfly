@@ -1,0 +1,193 @@
+\* All TLC check configs for AntflyNodeDrainLifecycle.tla, one section per check.
+\* Sections are verbatim TLC config syntax; the build extracts them
+\* (scripts/tla-check.sh). Section names match the check ids.
+
+==== positive tier=fast
+\* Safety plus the finalize-completion liveness property under FairSpec.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    BuggyFinalizeSkipsDebtCheck = FALSE
+    BuggyApplyTrustsPreflight = FALSE
+    BuggyNoRetriggerOnReport = FALSE
+    BuggyRegistrationClearsDrain = FALSE
+    BuggyIgnoreDrainFence = FALSE
+    BuggyStaleStatusRead = FALSE
+    BuggyRequestRegressesFinalizing = FALSE
+    BuggyFinalizingVolatile = FALSE
+
+INVARIANTS
+    TypeOK
+    DrainStateConsistent
+    NoDeleteWithPlacement
+    NoDeleteWithStoreDebt
+    FinalizingImpliesDebt
+    SafeReportImpliesNoPlacement
+    TerminatedNodeHasNoPlacement
+
+PROPERTIES
+    FinalizeCompletesWhilePodAlive
+
+==== BadFinalizeSkipsDebtCheck
+\* Expected failure: the pre-finalizing behavior. Finalize deletes the node
+\* while a placement intent still targets it.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggyFinalizeSkipsDebtCheck = TRUE
+    BuggyApplyTrustsPreflight = FALSE
+    BuggyNoRetriggerOnReport = FALSE
+    BuggyRegistrationClearsDrain = FALSE
+    BuggyIgnoreDrainFence = FALSE
+    BuggyStaleStatusRead = FALSE
+    BuggyRequestRegressesFinalizing = FALSE
+    BuggyFinalizingVolatile = FALSE
+
+INVARIANT NoDeleteWithPlacement
+
+==== BadApplyTrustsPreflight
+\* Expected failure: the preflight passes, the live node then reports a hosted
+\* group, and an apply that does not re-check debt deletes the store.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggyFinalizeSkipsDebtCheck = FALSE
+    BuggyApplyTrustsPreflight = TRUE
+    BuggyNoRetriggerOnReport = FALSE
+    BuggyRegistrationClearsDrain = FALSE
+    BuggyIgnoreDrainFence = FALSE
+    BuggyStaleStatusRead = FALSE
+    BuggyRequestRegressesFinalizing = FALSE
+    BuggyFinalizingVolatile = FALSE
+
+INVARIANT NoDeleteWithStoreDebt
+
+==== BadNoRetriggerOnReport
+\* Expected failure: a store report clears the last debt without retrying the
+\* parked finalize, leaving `finalizing` debt-free.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggyFinalizeSkipsDebtCheck = FALSE
+    BuggyApplyTrustsPreflight = FALSE
+    BuggyNoRetriggerOnReport = TRUE
+    BuggyRegistrationClearsDrain = FALSE
+    BuggyIgnoreDrainFence = FALSE
+    BuggyStaleStatusRead = FALSE
+    BuggyRequestRegressesFinalizing = FALSE
+    BuggyFinalizingVolatile = FALSE
+
+INVARIANT FinalizingImpliesDebt
+
+==== BadRegistrationClearsDrain
+\* Expected failure: re-registration resets the lifecycle to active while the
+\* store keeps drain_requested.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggyFinalizeSkipsDebtCheck = FALSE
+    BuggyApplyTrustsPreflight = FALSE
+    BuggyNoRetriggerOnReport = FALSE
+    BuggyRegistrationClearsDrain = TRUE
+    BuggyIgnoreDrainFence = FALSE
+    BuggyStaleStatusRead = FALSE
+    BuggyRequestRegressesFinalizing = FALSE
+    BuggyFinalizingVolatile = FALSE
+
+INVARIANT DrainStateConsistent
+
+==== BadIgnoreDrainFence
+\* Expected failure: a placement CAS planned before the drain request lands
+\* after the operator observed safe_to_terminate.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggyFinalizeSkipsDebtCheck = FALSE
+    BuggyApplyTrustsPreflight = FALSE
+    BuggyNoRetriggerOnReport = FALSE
+    BuggyRegistrationClearsDrain = FALSE
+    BuggyIgnoreDrainFence = TRUE
+    BuggyStaleStatusRead = FALSE
+    BuggyRequestRegressesFinalizing = FALSE
+    BuggyFinalizingVolatile = FALSE
+
+INVARIANT SafeReportImpliesNoPlacement
+
+==== BadIgnoreDrainFenceTerminated
+\* Expected failure: same mutant, pinned to the operator stake: the stale
+\* placement lands on a node that has already been terminated.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggyFinalizeSkipsDebtCheck = FALSE
+    BuggyApplyTrustsPreflight = FALSE
+    BuggyNoRetriggerOnReport = FALSE
+    BuggyRegistrationClearsDrain = FALSE
+    BuggyIgnoreDrainFence = TRUE
+    BuggyStaleStatusRead = FALSE
+    BuggyRequestRegressesFinalizing = FALSE
+    BuggyFinalizingVolatile = FALSE
+
+INVARIANT TerminatedNodeHasNoPlacement
+
+==== BadStaleStatusRead
+\* Expected failure: status served from a lagging snapshot. Drain, evacuate,
+\* cancel, re-place, re-request; the stale snapshot still says complete and
+\* the operator terminates a node that owns placement.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggyFinalizeSkipsDebtCheck = FALSE
+    BuggyApplyTrustsPreflight = FALSE
+    BuggyNoRetriggerOnReport = FALSE
+    BuggyRegistrationClearsDrain = FALSE
+    BuggyIgnoreDrainFence = FALSE
+    BuggyStaleStatusRead = TRUE
+    BuggyRequestRegressesFinalizing = FALSE
+    BuggyFinalizingVolatile = FALSE
+
+INVARIANT TerminatedNodeHasNoPlacement
+
+==== BadRequestRegressesFinalizing
+\* Expected failure (liveness): a request retry demotes finalizing to draining,
+\* so the accepted finalize is lost once debt clears.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    BuggyFinalizeSkipsDebtCheck = FALSE
+    BuggyApplyTrustsPreflight = FALSE
+    BuggyNoRetriggerOnReport = FALSE
+    BuggyRegistrationClearsDrain = FALSE
+    BuggyIgnoreDrainFence = FALSE
+    BuggyStaleStatusRead = FALSE
+    BuggyRequestRegressesFinalizing = TRUE
+    BuggyFinalizingVolatile = FALSE
+
+PROPERTY FinalizeCompletesWhilePodAlive
+
+==== BadFinalizingVolatile
+\* Expected failure (liveness): the parked finalize lives only in leader
+\* memory and is dropped by a metadata leader change.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    BuggyFinalizeSkipsDebtCheck = FALSE
+    BuggyApplyTrustsPreflight = FALSE
+    BuggyNoRetriggerOnReport = FALSE
+    BuggyRegistrationClearsDrain = FALSE
+    BuggyIgnoreDrainFence = FALSE
+    BuggyStaleStatusRead = FALSE
+    BuggyRequestRegressesFinalizing = FALSE
+    BuggyFinalizingVolatile = TRUE
+
+PROPERTY FinalizeCompletesWhilePodAlive

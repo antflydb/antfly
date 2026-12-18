@@ -123,8 +123,14 @@ pub const Owners = struct {
         return .{ .metadata_group_id = 6849, .tables = @constCast(&tables), .ranges = @constCast(&ranges) };
     }
     fn freeRouting(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
+    /// Public reads and writes fence on the table's privacy policy version.
+    /// `standby_docs` declares no privacy policy, which production reports as
+    /// the all-zero version.
+    fn privacyBinding(_: *anyopaque, _: []const u8, _: ?u64) !metadata_api.PrivacyPolicyBinding {
+        return .{ .metadata_group_id = 6849, .metadata_incarnation = null, .catalog_revision = 0, .policy_version = @splat(0) };
+    }
     fn catalogSource(self: *Owners) catalog.CatalogSource {
-        return .{ .ptr = self, .io = @import("antfly_runtime_abi").io_abi.Borrow.init(&self.io), .vtable = &.{ .admin_snapshot = snapshot, .free_admin_snapshot = freeSnapshot, .routing_snapshot = routing, .linearizable_routing_snapshot = routing, .free_routing_snapshot = freeRouting } };
+        return .{ .ptr = self, .io = @import("antfly_runtime_abi").io_abi.Borrow.init(&self.io), .vtable = &.{ .admin_snapshot = snapshot, .free_admin_snapshot = freeSnapshot, .routing_snapshot = routing, .linearizable_routing_snapshot = routing, .free_routing_snapshot = freeRouting, .privacy_policy_binding = privacyBinding } };
     }
     fn systemCatalog(_: *anyopaque, alloc: std.mem.Allocator, context: operation.RequestContext, call: catalog_call.Call) ![]u8 {
         try context.ensureActive();

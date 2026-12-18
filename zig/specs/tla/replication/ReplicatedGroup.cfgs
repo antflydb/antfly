@@ -1,0 +1,99 @@
+\* All TLC check configs for ReplicatedGroup.tla, one section per check.
+\* Sections are verbatim TLC config syntax extracted by scripts/tla-check.sh.
+\* `positive` is the QuePaxa slot pin; `generation` is an expected-generation
+\* check (at append or at apply). BadGenerationNotPinned records that the
+\* generation fence does not give PreparedOnCurrentState, and
+\* BadLeadRaftLeaderCheckOnly that Raft's own leader check does not give
+\* OwnerOrdered.
+
+==== positive tier=fast
+\* Fence = "slot": QuePaxaJobOwner's PinSlot.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Nodes = {a, b}
+    MaxLen = 4
+    Fence = "slot"
+    BuggyServeEarly = FALSE
+
+INVARIANTS
+    TypeOK
+    OwnerOrdered
+    PreparedOnCurrentState
+    FreshRead
+
+==== generation tier=fast
+\* Fence = "generation": expected-generation check at append or apply.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Nodes = {a, b}
+    MaxLen = 4
+    Fence = "generation"
+    BuggyServeEarly = FALSE
+
+INVARIANTS
+    TypeOK
+    OwnerOrdered
+    FreshRead
+
+==== BadNoFence expect=OwnerOrdered
+\* Publication with no fence lets a deposed owner's work land after a new grant.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Nodes = {a, b}
+    MaxLen = 4
+    Fence = "none"
+    BuggyServeEarly = FALSE
+
+INVARIANTS
+    OwnerOrdered
+
+==== BadGenerationNotPinned expect=PreparedOnCurrentState
+\* Raft's fence admits a command between prepare and publish.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Nodes = {a, b}
+    MaxLen = 4
+    Fence = "generation"
+    BuggyServeEarly = FALSE
+
+INVARIANTS
+    PreparedOnCurrentState
+
+==== BadServeEarly expect=FreshRead
+\* A read served without the barrier misses entries decided before it began.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Nodes = {a, b}
+    MaxLen = 4
+    Fence = "slot"
+    BuggyServeEarly = TRUE
+
+INVARIANTS
+    FreshRead
+
+==== BadLeadRaftLeaderCheckOnly expect=OwnerOrdered
+\* Raft as the engine provides it: a node that loses and regains leadership
+\* publishes work prepared under its earlier term. A lead for host code that
+\* relies on leadership alone; most Raft transition commands carry their own
+\* apply-time checks (attempt epochs), which this module does not model.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Nodes = {a, b}
+    MaxLen = 4
+    Fence = "leader"
+    BuggyServeEarly = FALSE
+
+INVARIANTS
+    OwnerOrdered
