@@ -138,7 +138,7 @@ pub fn quickScanCharges(idx: *HBCIndex, io: std.Io, depth: usize) !void {
     // The quick driver is also compiled against unmodified base revisions.
     if (comptime !@hasField(ExperimentalPostingReadState.DeltaScanBlock, "scan_bytes")) return error.UnsupportedChargeProfile;
     if (root.delta_scan_blocks.count() == 0) return error.NoDeltaScans;
-    std.debug.print("quick_charge_selection production={}\n", .{@hasDecl(ExperimentalPostingReadGeneration, "selectLeafScan")});
+    std.debug.print("quick_charge_selection production=true\n", .{});
     var signature: ?u64 = null;
     for ([_]bool{false,true,true,false}) |cached| {
         try quickEvictCheckpoint(idx, io, depth);
@@ -150,9 +150,9 @@ pub fn quickScanCharges(idx: *HBCIndex, io: std.Io, depth: usize) !void {
         while (ids.next()) |id| {
             const block = (try root.deltaScanBlockIfCurrent(id.*)) orelse continue;
             // Measure actual query selection, including owner resolution
-            // and the generation-bound handle. Older binaries support
-            // only the original directory-charge microbenchmark.
-            const bytes = if ((comptime @hasDecl(ExperimentalPostingReadGeneration, "selectLeafScan")) and cached) admission: {
+            // and the generation-bound handle. Never substitute a direct
+            // field read when the production selector is unavailable.
+            const bytes = if (cached) admission: {
                 var probe: vectorindex_search_types.FlatCentroidProbe = .{ .posting_id = id.*, .distance = 0, .error_bound = 0 };
                 var lease: HBCIndex.SearchAdmissionLease = .{};
                 const values = vectorindex_quantized_directory.ScanBytes{
@@ -164,7 +164,7 @@ pub fn quickScanCharges(idx: *HBCIndex, io: std.Io, depth: usize) !void {
                     handle.generation != @as(*const anyopaque, gen) or
                     handle.directory != @as(*anyopaque, &block.directory)) return error.InvalidHandle;
                 break :admission values;
-            } else if (cached) block.scan_bytes else vectorindex_quantized_directory.ScanBytes{
+            } else vectorindex_quantized_directory.ScanBytes{
                 .filtered = block.directory.scanBytes(id.*,true) orelse return error.NoCharge,
                 .unfiltered = block.directory.scanBytes(id.*,false) orelse return error.NoCharge,
             };

@@ -78,6 +78,7 @@ def node_trial(
     direct=False,
     interruption=None,
     reserve=None,
+    allow_idle_plan=False,
 ):
     # Early standalone builds escaped the line ending on this marker.
     text = re.sub(r"(quick_evicted segment=\d+ pages=\d+ bytes=\d+)\\n", r"\1\n", text)
@@ -176,7 +177,10 @@ def node_trial(
                 rf"info: dense_checkpoint_page_plan sequence={end} calls=(\d+) hint_bytes=(\d+)",
             )
             n, size = map(int, plan.groups())
-            if not 0 < n <= size <= n * 1024**2:
+            if (
+                not (allow_idle_plan and not cold and n == size == 0)
+                and not 0 < n <= size <= n * 1024**2
+            ):
                 raise ValueError("inactive or invalid checkpoint page plan")
             cycles[-1].update(plan_calls=n, plan_hint_bytes=size)
             if interruption is not None:
@@ -565,6 +569,76 @@ def compare_sampling(
     }
 
 
+def batch_trace(section):
+    lines = section.splitlines()
+    rows = [line for line in lines if line.startswith("quick_batch ")]
+    if len(rows) != 8:
+        raise ValueError("incomplete batch trace")
+    batches = []
+    for i, row in enumerate(rows):
+        entry = one(
+            [row],
+            rf"quick_batch batch={i} ns=([1-9]\d*) mutation_ns=(\d+) persist_ns=(\d+) writer_loads=(\d+) writer_faults=(\d+) leaf_splits=(\d+)",
+        )
+        elapsed, mutate, persist, loads, faults, splits = map(int, entry.groups())
+        if mutate + persist != elapsed:
+            raise ValueError("overlapping mutation and persistence")
+        batches.append(
+            {
+                "ns": elapsed,
+                "mutation_ns": mutate,
+                "persist_ns": persist,
+                "loads": loads,
+                "faults": faults,
+                "splits": splits,
+            }
+        )
+    ingest = one(lines, r"quick_ingest rows=1024 ns=([1-9]\d*) rows_s=\d+")
+    if sum(b["ns"] for b in batches) > int(ingest[1]):
+        raise ValueError("batch time exceeds ingest")
+    return batches
+
+
+def compare_capture(folder):
+    read = verified_reader(folder)
+    order = ["natural", "evict", "evict", "natural"]
+    if read("order").split() != order:
+        raise ValueError("unexpected capture schedule")
+    signatures = set()
+    trials = []
+    for i, arm in enumerate(order, 1):
+        text = read(f"{i}-{arm}.log")
+        sample, ids, metrics = node_trial(
+            text,
+            "delta",
+            arm == "evict",
+            small_delta=True,
+            prefetch=True,
+            allow_idle_plan=True,
+        )
+        if "lifecycle reads" not in metrics or "reader drain ms" not in metrics:
+            raise ValueError("missing continuous counters or pinned reader")
+        work = []
+        for section, cycle in zip(
+            text.split("quick_cycle start=")[1:], metrics["cycles"], strict=True
+        ):
+            batches = batch_trace(section)
+            cycle["batches"] = batches
+            work.extend((b["loads"], b["splits"]) for b in batches)
+        signatures.add(
+            (
+                sample,
+                tuple(ids),
+                cycle_signature(metrics, include_output=True),
+                tuple(work),
+            )
+        )
+        trials.append({"policy": arm, **metrics})
+    if len(signatures) != 1:
+        raise ValueError("changed rankings, input, writer work or checkpoint layout")
+    return {"diagnostic_only": True, "ordered": ids, "trials": trials}
+
+
 def wal_trial(text, arm):
     # Earlier activation lines are from checkpoint preparation. Only count
     # work after all three immutable mappings have been evicted.
@@ -711,6 +785,9 @@ def compare_wal(folder, planned, *, short=False):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "layouts-capture":
+        print(json.dumps(compare_capture(Path(sys.argv[2])), indent=2))
+        sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] in (
         "layouts-wal",
         "layouts-wal-plan",
