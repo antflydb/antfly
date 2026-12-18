@@ -176,9 +176,11 @@ class ScaleTests(unittest.TestCase):
             "--read-iops-device",
             "/dev/vdb",
         ]
+        self.assertTrue(parse_args(base + ["--quiet-drain"]).quiet_drain)
         for rows in ("1016384", "1032768"):
             self.assertTrue(parse_args(base + ["--rows", rows]).replay_probe)
         for args in (
+            [a for a in base if a != "--replay-probe"] + ["--quiet-drain"],
             base[:-2],
             base[:-4] + base[-2:],
             base + ["--rows", "1250000"],

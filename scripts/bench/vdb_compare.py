@@ -3111,6 +3111,45 @@ def recovery_evidence(receipt):
     return data
 
 
+def replay_witness_counts(path, quiet):
+    counts = Counter()
+    ready = False
+    with path.open() as stream:
+        for rec in map(json.loads, stream):
+            if rec["table"] != "replacement":
+                continue
+            drain = rec.get("phase") == "drain"
+            suppressed = bool(rec.get("witness_suppressed"))
+            dispatched = bool(rec.get("witness_scheduled"))
+            busy = bool(rec.get("witness_busy"))
+            check(
+                not ready
+                and (
+                    not suppressed or (drain and quiet and not dispatched and not busy)
+                ),
+                "unexpected suppressed witness",
+            )
+            if not drain:
+                continue
+            ready = rec.get("drain_ready")
+            check(type(ready) is bool, "missing drain readiness")
+            if ready:
+                check(
+                    not suppressed and (busy or dispatched),
+                    "missing final replacement probe",
+                )
+            elif quiet:
+                check(
+                    not dispatched and not busy,
+                    "intermediate witness during quiet drain",
+                )
+                counts["suppressed"] += int(suppressed)
+            else:
+                counts["intermediate"] += int(dispatched)
+    check(ready, "no final drain sample")
+    return dict(counts)
+
+
 def read(root, device, *, replay_probe=False):
     def load(name):
         return json.loads((root / name).read_text())
@@ -3218,6 +3257,10 @@ def read(root, device, *, replay_probe=False):
             )
         },
     }
+    if replay_probe:
+        metrics["drain_probes"] = replay_witness_counts(
+            root / "progress.jsonl", r.get("quiet_drain", False)
+        )
     metrics.update(validation_metrics(r, device, rows))
     if "after_validation" in r:
         intervals = checkpoint_intervals(root)
@@ -3257,10 +3300,17 @@ def read(root, device, *, replay_probe=False):
 def replay_probe_comparison(trials, device):
     """Keep short trials out of qualification and compare the complete search schedule."""
     [(base, control), (candidate, trial)] = trials
+    quiet = candidate.get("quiet_drain", False)
     check(
-        base["arm"] == "shipping" and candidate["arm"] != "shipping",
-        "expected shipping then treatment",
+        not base.get("quiet_drain")
+        and (
+            base["arm"] == candidate["arm"]
+            if quiet
+            else base["arm"] == "shipping" and candidate["arm"] != "shipping"
+        ),
+        "expected shipping then treatment or the same policy with quiet drain second",
     )
+    labels = (base["arm"], candidate["arm"] + ("_quiet_drain" if quiet else ""))
     for receipt in (base, candidate):
         cap = verified_cap(receipt, device)
         check(cap and MATCHED_LIMITS.items() <= cap.items(), "missing probe limits")
@@ -3292,30 +3342,42 @@ def replay_probe_comparison(trials, device):
     issues = []
     if any(changes.values()):
         issues.append("changed_replacement_rankings")
-    for r, m in trials:
-        issues.extend(r["arm"] + "_" + issue for issue in serving_progress_review(r, m))
+    if quiet and not (
+        control["drain_probes"].get("intermediate")
+        and trial["drain_probes"].get("suppressed")
+    ):
+        issues.append("no_drain_probe_contrast")
+    for label, (r, m) in zip(labels, trials, strict=True):
+        issues.extend(label + "_" + issue for issue in serving_progress_review(r, m))
         if r["arm"] == "storage_io" and not any(
             r["baseline"]["monotonic_ns"] <= t <= r["before_restart"]["monotonic_ns"]
             for t in m["checkpoint_work"].get("replay_pressure_ns", ())
         ):
-            issues.append("storage_io_no_observed_replay_pressure")
+            issues.append(label + "_no_observed_replay_pressure")
         if m["skips"] or m["errors"]:
-            issues.append(r["arm"] + "_serving")
+            issues.append(label + "_serving")
         if m["replacement_rankings"]["changed"]:
-            issues.append(r["arm"] + "_restart_rankings")
+            issues.append(label + "_restart_rankings")
         if m["checkpoint_work"].get("watchdog_exits"):
-            issues.append(r["arm"] + "_watchdog")
+            issues.append(label + "_watchdog")
         if not m["checkpoints"]["written_bytes"]:
-            issues.append(r["arm"] + "_no_checkpoint")
+            issues.append(label + "_no_checkpoint")
         if not m["load_drain_window"]["checkpoint_overlap"].get("build_ns"):
-            issues.append(r["arm"] + "_checkpoint_overlap_unproven")
+            issues.append(label + "_checkpoint_overlap_unproven")
     return {
         "diagnostic_only": True,
         "inserted": inserted(base),
         "queries": REPLAY_QUERIES,
         "changed_queries": changes,
         "review": issues,
-        "arms": {base["arm"]: control, candidate["arm"]: trial},
+        "phase_skip_rates": {
+            label: {
+                phase: data["skips"] / data["arrivals"] if data["arrivals"] else None
+                for phase, data in metrics["serving_phases"].items()
+            }
+            for label, (_, metrics) in zip(labels, trials, strict=True)
+        },
+        "arms": {labels[0]: control, labels[1]: trial},
     }
 
 
