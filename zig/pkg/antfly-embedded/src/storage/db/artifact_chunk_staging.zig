@@ -487,6 +487,45 @@ fn hasTextConsumer(a: Allocator, config: catalog.EnrichmentConfig, catalogs: inv
     }
     return false;
 }
+// A replacement leaves physical children to the generation-bound unit
+// census. It can retire removed units only under the same producer catalog
+// and only for ranges still owned by this document's shard.
+const PriorManifest = struct {
+    generation: u64,
+    unit_count: u32,
+    chunk_count: u32,
+    reprocess_sequence: u64 = 0,
+    child_ranges: []const struct {
+        range_kind: []const u8,
+        child_count: u64,
+        placement: []const u8,
+        owner_group_id: ?u64 = null,
+        route_status: ?[]const u8 = null,
+    } = &.{},
+
+    fn requireLocalChildren(self: PriorManifest, a: Allocator, producer: []const u8, catalogs: inventory.Catalogs, previous: publication.Authority, next: publication.Authority) !void {
+        if (self.chunk_count == 0) return;
+        if (!std.meta.eql(previous, next)) return error.ArtifactCoverageBaselinePending;
+        var count: u64 = 0;
+        for (self.child_ranges) |range| {
+            if (!std.mem.eql(u8, range.placement, "parent") or (range.owner_group_id orelse 0) != 0 or
+                !std.mem.eql(u8, range.route_status orelse "", "local_committed")) return error.ArtifactCoverageBaselinePending;
+            if (std.mem.eql(u8, range.range_kind, "chunk")) count +|= range.child_count;
+        }
+        if (count != self.chunk_count) return error.ArtifactCoverageBaselinePending;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const configs = try catalog.deserializeCatalog(arena.allocator(), catalogs.enrichments);
+        var found = false;
+        for (configs) |config| {
+            if (config.kind != .chunk or !std.mem.eql(u8, config.source_artifact_name, producer)) continue;
+            if (config.neighbor_context_json.len != 0 or config.context_sources_json.len != 0) return error.ArtifactCoverageBaselinePending;
+            found = true;
+        }
+        if (!found) return error.ArtifactCoverageBaselinePending;
+    }
+};
+
 pub fn bindSelection(a: Allocator, txn: anytype, command: publication.Command, catalogs: inventory.Catalogs, prepared: *publication.PreparedEffects) !void {
     if (prepared.chunk_fence) |fence| if (fence.extraction_directory) |directory| {
         try publication.validateArtifactSources(a, txn, command.namespace, command.sources, command.mutation_preconditions);
@@ -521,14 +560,14 @@ pub fn bindSelection(a: Allocator, txn: anytype, command: publication.Command, c
         }
         if (directory.generation > 1) {
             const prior = txn.get(fence.key) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
-            const prior_header = try std.json.parseFromSlice(struct { generation: u64, unit_count: u32, chunk_count: u32, reprocess_sequence: u64 = 0 }, a, prior, .{ .ignore_unknown_fields = true });
+            const prior_header = try std.json.parseFromSlice(PriorManifest, a, prior, .{ .ignore_unknown_fields = true });
             defer prior_header.deinit();
             if (prior_header.value.generation != directory.generation - 1) return error.EnrichmentSourceChanged;
             var previous = (try extraction.View(@TypeOf(txn.*)).open(a, txn, scope)) orelse return error.EnrichmentSourceChanged;
             defer previous.deinit();
             try previous.plan.requireStagedRoot(a, txn, prior);
             if (previous.plan.core.spec.output.count -| 1 != prior_header.value.unit_count) return error.ArtifactCatalogCorrupt;
-            if (prior_header.value.chunk_count != 0) return error.ArtifactCoverageBaselinePending;
+            try prior_header.value.requireLocalChildren(a, command.producer_name, catalogs, previous.plan.core.spec.authority, plan.core.spec.authority);
             prior_units = prior_header.value.unit_count;
             prepared.chunk_fence.?.extraction_directory.?.prior_sequence = prior_header.value.reprocess_sequence;
             if (failed) {
@@ -1036,4 +1075,27 @@ test "ordered artifact inventory staged extraction binds page order, producer an
     effects[1].key = unit;
     command.sources = &.{.{ .document_key = "doc", .timestamp = 2, .content_digest = @splat(4), .input_position = null }};
     try std.testing.expectError(error.InvalidBatchRequest, Check.run(a, command, catalogs));
+}
+
+test "ordered artifact inventory extraction replacement needs local ranges and the same child catalog" {
+    const a = std.testing.allocator;
+    const authority: publication.Authority = .{ .namespace = @splat(1), .epoch = 1, .catalog_digest = @splat(2) };
+    const encoded = try catalog.serializeCatalog(a, &.{.{ .name = "chunks", .kind = .chunk, .source_field = "text", .source_artifact_name = "units", .chunk_size = 16 }});
+    defer a.free(encoded);
+    const catalogs: inventory.Catalogs = .{ .indexes = "", .enrichments = encoded, .resolvers = "" };
+    var ranges = [_]std.meta.Elem(@FieldType(PriorManifest, "child_ranges")){
+        .{ .range_kind = "unit", .placement = "parent", .child_count = 1, .route_status = "local_committed" },
+        .{ .range_kind = "chunk", .placement = "parent", .child_count = 2, .route_status = "local_committed" },
+    };
+    const prior: PriorManifest = .{ .generation = 1, .unit_count = 1, .chunk_count = 2, .child_ranges = &ranges };
+    try prior.requireLocalChildren(a, "units", catalogs, authority, authority);
+    try std.testing.expectError(error.ArtifactCoverageBaselinePending, prior.requireLocalChildren(a, "other", catalogs, authority, authority));
+    var stale = authority;
+    stale.epoch += 1;
+    try std.testing.expectError(error.ArtifactCoverageBaselinePending, prior.requireLocalChildren(a, "units", catalogs, stale, authority));
+    ranges[1].owner_group_id = 9;
+    try std.testing.expectError(error.ArtifactCoverageBaselinePending, prior.requireLocalChildren(a, "units", catalogs, authority, authority));
+    ranges[1].owner_group_id = 0;
+    ranges[1].child_count = 1;
+    try std.testing.expectError(error.ArtifactCoverageBaselinePending, prior.requireLocalChildren(a, "units", catalogs, authority, authority));
 }

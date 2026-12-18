@@ -1438,21 +1438,29 @@ def test_artifact_full_text_chunks_remain_with_parents_across_three_shards(
 ):
     """Parent range routing, not the shared ``af1:chunk`` display prefix, owns chunks."""
 
+    _assert_artifact_full_text_three_shards(stateful_api)
+
+
+def _assert_artifact_full_text_three_shards(stateful_api, cluster=None):
     table_name = f"artifact_full_text_three_shards_{time.time_ns()}"
     created = stateful_api.create_table(
         table_name,
         num_shards=3,
     )
     assert created.get("name") == table_name or created.get("table_name") == table_name
+    if cluster is not None:
+        read_committed_document(
+            stateful_api, f"/tables/{table_name}/documents/doc", 404
+        )
     _provision_artifact_full_text(stateful_api, table_name, chunk_size=16)
 
     # Three-shard tables start with lexical ranges. These parent keys
     # deliberately land below, between, and above the two initial boundaries.
     # Their generated artifact keys must stay in the selected parent group.
     parent_markers = {
-        "0/parent-left": "leftartifactmarker",
-        "8/parent-middle": "middleartifactmarker",
-        "z/parent-right": "rightartifactmarker",
+        "0/parent-left": "leftmark",
+        "8/parent-middle": "midmark",
+        "z/parent-right": "rightmark",
     }
     inserts = {}
     for parent_key, marker in parent_markers.items():
@@ -1464,13 +1472,24 @@ def test_artifact_full_text_chunks_remain_with_parents_across_three_shards(
             "url": "data:text/plain;base64," + base64.b64encode(source).decode(),
         }
 
-    written = stateful_api.batch_write(
-        table_name,
-        inserts=inserts,
-        sync_level="full_index",
-    )
-    assert written["inserted"] == len(inserts)
+    def write(rows):
+        if cluster is None:
+            written = stateful_api.batch_write(
+                table_name, inserts=rows, sync_level="full_index"
+            )
+            assert written["inserted"] == len(rows)
+        else:
+            from test_backup_restore import _batch_cluster_docs_when_writable
 
+            _batch_cluster_docs_when_writable(
+                cluster,
+                stateful_api.s,
+                table_name,
+                inserts=rows,
+                sync_level="full_index",
+            )
+
+    write(inserts)
     manifests = {}
     for parent_key in parent_markers:
         manifest = wait_until(
@@ -1486,7 +1505,11 @@ def test_artifact_full_text_chunks_remain_with_parents_across_three_shards(
             timeout_s=90.0,
             interval_s=0.5,
         )
-        assert manifest is not None
+        if manifest is None:
+            path = _document_artifact_path(
+                table_name, parent_key, DOCUMENT_UNITS_ARTIFACT
+            )
+            _manifest_failure(stateful_api, path, cluster, "Missing derived chunks")
         assert manifest["child_ranges"]
         assert all(
             child_range.get("placement") == "parent"
@@ -1498,7 +1521,7 @@ def test_artifact_full_text_chunks_remain_with_parents_across_three_shards(
         detail = stateful_api.get_index(table_name, DEFAULT_FULL_TEXT_INDEX)
         shards = detail.get("shard_status", {})
         counts = [int(status.get("total_indexed", 0)) for status in shards.values()]
-        if len(counts) != 3 or not all(count > 0 for count in counts):
+        if len(counts) != 3 or not all(count > 1 for count in counts):
             return None
         return detail
 
@@ -1507,23 +1530,61 @@ def test_artifact_full_text_chunks_remain_with_parents_across_three_shards(
         timeout_s=90.0,
         interval_s=0.5,
     )
-    assert detail is not None, json.dumps(
-        stateful_api.get_index(table_name, DEFAULT_FULL_TEXT_INDEX),
-        indent=2,
-        sort_keys=True,
-    )
+    assert detail is not None, {
+        "index": stateful_api.get_index(table_name, DEFAULT_FULL_TEXT_INDEX),
+        "logs": cluster.debug_logs() if cluster is not None else "",
+    }
 
+    # Equal scores can fill an entire top ten with chunks of one parent.
+    # Query every marker and include all expected children for the common term.
+    for parent, marker in parent_markers.items():
+        result = stateful_api.query_table(
+            table_name,
+            {"full_text_search": {"field": "text", "match": marker}, "limit": 10},
+        )
+        assert set(_query_source_ids(result)) == {parent}, (marker, result, detail)
     result = stateful_api.query_table(
         table_name,
         {
             "full_text_search": {"field": "text", "match": "common"},
-            "limit": 10,
+            "limit": sum(manifest["chunk_count"] for manifest in manifests.values()),
         },
     )
-    assert set(parent_markers).issubset(_query_source_ids(result)), {
-        "manifests": manifests,
-        "result": result,
-    }
+    assert set(_query_source_ids(result)) == set(parent_markers), result
+
+    parent = "8/parent-middle"
+    replacement = dict(inserts[parent], version="2")
+    replacement["url"] = (
+        "data:text/plain;base64," + base64.b64encode(b"newmark common " * 4).decode()
+    )
+    write({parent: replacement})
+    updated = wait_until(
+        lambda: _manifest_ready(stateful_api, table_name, parent),
+        ready_when=lambda m: m is not None and m["source_url"] == replacement["url"],
+        timeout_s=45,
+    )
+    if updated is None:
+        path = _document_artifact_path(table_name, parent, DOCUMENT_UNITS_ARTIFACT)
+        _manifest_failure(stateful_api, path, cluster, "Missing chunk replacement")
+    assert updated["generation"] > manifests[parent]["generation"]
+    assert 0 < updated["chunk_count"] < manifests[parent]["chunk_count"]
+
+    def parents(term):
+        return set(
+            _query_source_ids(
+                stateful_api.query_table(
+                    table_name,
+                    {"full_text_search": {"field": "text", "match": term}, "limit": 10},
+                )
+            )
+        )
+
+    assert wait_until(
+        lambda: parents("newmark") == {parent} and not parents("midmark"),
+        timeout_s=45,
+    ), (parents("newmark"), parents("midmark"))
+    assert parents("leftmark") == {"0/parent-left"}
+    assert parents("rightmark") == {"z/parent-right"}
 
 
 @pytest.mark.slow

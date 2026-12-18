@@ -11116,7 +11116,9 @@ pub const DataServer = struct {
                     var decoded = try local.storage_db_artifact_publication_transport_codec.decodeBorrowed(self.alloc, command);
                     defer decoded.deinit();
                     switch (decoded.command.mode) {
-                        .activate, .baseline, .validate_inputs, .complete_streams => {},
+                        // Unit reconciliation verifies child receipts at apply
+                        // and cannot publish any provider output.
+                        .activate, .baseline, .validate_inputs, .complete_streams, .reconcile_units => {},
                         else => return error.ArtifactPublicationPending,
                     }
                     if (!std.mem.eql(u8, &namespace, &decoded.command.namespace)) return error.IdentityNamespaceMismatch;

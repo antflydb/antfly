@@ -23,6 +23,7 @@ import pytest
 from helpers import read_committed_document, wait_until
 from test_artifacts import (
     DOCUMENT_UNITS_ARTIFACT,
+    _assert_artifact_full_text_three_shards,
     _assert_extraction_changed_units,
     _assert_manifest_and_reprocess_job,
     _assert_terminal_pdf,
@@ -140,3 +141,10 @@ def test_distributed_extraction_recreate(three_by_three_backup_cluster, replicat
 @both_replication_backends
 def test_distributed_changed_units(three_by_three_backup_cluster, replicated_api):
     _assert_extraction_changed_units(replicated_api, three_by_three_backup_cluster)
+
+
+@both_replication_backends
+def test_distributed_derived_chunks(three_by_three_backup_cluster, replicated_api):
+    _assert_artifact_full_text_three_shards(
+        replicated_api, three_by_three_backup_cluster
+    )

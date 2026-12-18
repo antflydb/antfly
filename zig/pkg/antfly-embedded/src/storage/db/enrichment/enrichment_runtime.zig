@@ -32561,6 +32561,9 @@ fn publishOrderedUnitChunksGenerationWithAllocator(runtime: *EnrichmentRuntime, 
     defer arena.deinit();
     const owned = arena.allocator();
     var config: enrichment_catalog.EnrichmentConfig = undefined;
+    // Capture the assignment before reading inputs or invoking a chunker.
+    // A handoff during provider work must invalidate this exact result.
+    const work = if (runtime.artifact_publication_dispatcher) |dispatcher| try dispatcher.acquireWork() else null;
     var input: publication.UnitInput = capture: {
         if (runtime.coverage_apply_mutex) |mutex| mutex.lockShared();
         defer if (runtime.coverage_apply_mutex) |mutex| mutex.unlockShared();
@@ -32584,6 +32587,7 @@ fn publishOrderedUnitChunksGenerationWithAllocator(runtime: *EnrichmentRuntime, 
         } else return error.ArtifactCatalogDrift;
         break :capture selected;
     };
+    input.token.work_token = work;
     defer input.deinit();
     var desired: []chunker_mod.Chunk = &.{};
     defer chunker_mod.freeChunks(alloc, desired);
@@ -35556,6 +35560,8 @@ const OrderedChunkVectorProgress = enum { materialize, pending, complete };
 
 fn driveOrderedChunkVectorCensus(runtime: *EnrichmentRuntime, alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, limits: @import("../artifact_stream_census.zig").Limits, publication: ProducerPublicationOptions) !OrderedChunkVectorProgress {
     const progress = @import("../artifact_stream_progress.zig");
+    var optional_dispatcher = runtime.artifact_publication_dispatcher;
+    if (optional_dispatcher) |*active| active.work_token = try active.acquireWork();
     var encoded: ?[]u8 = null;
     defer if (encoded) |bytes| alloc.free(bytes);
     var namespace: ordered_publication.Namespace = undefined;
@@ -35596,11 +35602,13 @@ fn driveOrderedChunkVectorCensus(runtime: *EnrichmentRuntime, alloc: Allocator, 
     }
     // Release the pinned read, immutable plan and ownership/apply fence before
     // touching the dispatcher. Queue refusal leaves durable progress unchanged.
-    const dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
-    if (flight) |witness|
-        try runtime.publication_flights.submit(runtime, dispatcher, witness, encoded.?, null)
-    else
-        try dispatcher.submit(namespace, encoded.?);
+    const dispatcher = optional_dispatcher orelse return error.ArtifactCatalogDrift;
+    if (flight) |witness| {
+        try runtime.publication_flights.submit(runtime, dispatcher, witness, encoded.?, null);
+    } else {
+        var receipt = try dispatcher.submitTracked(namespace, encoded.?);
+        receipt.release();
+    }
     publication.dispatched();
     return .pending;
 }
@@ -36196,6 +36204,7 @@ fn publicationAdmissionOutcome(runtime: *EnrichmentRuntime, owner: ?u64) anyerro
 }
 
 fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, dense: ?embedder_mod.DenseEmbedder, sparse: ?embedder_mod.SparseEmbedder, consumers: []const []const u8, shared: ?*OrderedDenseTextBatch, submission: ProducerPublicationOptions) !bool {
+    const work = if (runtime.artifact_publication_dispatcher) |dispatcher| try dispatcher.acquireWork() else null;
     var staged_vectors = MediaPassVectorCache{ .allocator = alloc };
     defer staged_vectors.deinit();
     // Capture once, outside any storage snapshot. Every accepted member must
@@ -36360,6 +36369,7 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
                     input.deinit();
                     return error.OnlineMergeArtifactTailsUnsupported;
                 }
+                input.token.work_token = work;
                 input.token.execution_identity = execution_revision;
                 input.token.execution_bound = true;
                 var input_owned = true;
@@ -39126,6 +39136,7 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
         retain_payload: bool,
         accepted: bool,
     };
+    const work = if (runtime.artifact_publication_dispatcher) |dispatcher| try dispatcher.acquireWork() else null;
     var captured: Captured = blk: {
         if (runtime.coverage_apply_mutex) |mutex| mutex.lockShared();
         defer if (runtime.coverage_apply_mutex) |mutex| mutex.unlockShared();
@@ -39181,6 +39192,7 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
         const persist = try shouldStoreChunkArtifacts(runtime.alloc, request, has_text);
         break :blk .{ .token = token, .manifest_key = manifest_key, .has_generation = head_raw != null, .previous = previous, .source_digest = if (logical) |raw| sourceRecordDigest(raw) else null, .persist = persist, .retain_payload = try retainChunkPayload(runtime.alloc, request, has_text), .accepted = accepted };
     };
+    captured.token.work_token = work;
     defer captured.token.deinit();
     if (captured.accepted) {
         if (try runtime.publication_flights.reconcile(runtime, logicalRequestFingerprint(request)))
@@ -39524,12 +39536,13 @@ fn driveOrderedChunkInventoryScoped(runtime: *EnrichmentRuntime, request: enrich
         null;
     defer if (budget) |*tracked| tracked.deinit();
     const alloc = if (budget) |*tracked| tracked.allocator() else runtime.alloc;
+    var dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
+    dispatcher.work_token = try dispatcher.acquireWork();
     const prepared = prepareOrderedChunkInventory(runtime, store, alloc, request, unit, owner) catch |err|
         return if (err == error.ResourceTemporarilyUnavailable) publicationAdmissionOutcome(runtime, owner) else err;
     if (prepared) |publication| {
         defer alloc.free(publication.bytes);
         defer alloc.free(publication.manifest);
-        const dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
         runtime.publication_flights.submit(runtime, dispatcher, publication.flight, publication.bytes, if (budget) |*tracked| tracked else null) catch |err|
             return if (err == error.PublicationEncoderAdmissionDenied) publicationAdmissionOutcome(runtime, owner) else err;
     }
@@ -48544,6 +48557,41 @@ test "asset batch fallback isolates malformed envelope and preserves typed mixed
     try std.testing.expectEqual(@as(usize, 1), mixed.single_count);
 }
 
+fn TestChunkWorkFence(comptime Harness: type) type {
+    const publication = ordered_publication;
+    return struct {
+        sink: *Harness,
+        submitted: usize = 0,
+        work_generation: u8 = 1,
+        stale_submissions: usize = 0,
+        handoff: bool = false,
+        fn acquire(ptr: *anyopaque, token: *publication.WorkToken) callconv(.c) @import("kernel_error_identity").Status {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            token.* = @splat(self.work_generation);
+            if (self.handoff) {
+                self.work_generation += 1;
+                self.handoff = false;
+            }
+            return .ok;
+        }
+        fn enqueueOwned(ptr: *anyopaque, namespace: *const publication.Namespace, bytes: [*]const u8, len: usize, token: *const publication.WorkToken, receipt: *publication.DispatchReceipt) callconv(.c) @import("kernel_error_identity").Status {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (!std.mem.allEqual(u8, token, self.work_generation)) {
+                self.stale_submissions += 1;
+                return @import("kernel_error_identity").statusFromError(error.NotLeader);
+            }
+            Harness.enqueue(self.sink, namespace.*, bytes[0..len]) catch |err| return @import("kernel_error_identity").statusFromError(err);
+            self.submitted += 1;
+            receipt.* = .{};
+            return .ok;
+        }
+
+        fn dispatcher(self: *@This()) publication.Dispatcher {
+            return .{ .ptr = self, .acquire_work_status = acquire, .enqueue_owned_status = enqueueOwned };
+        }
+    };
+}
+
 test "ordered artifact inventory unit chunk callback reconstructs publishes and retires accepted inputs" {
     const alloc = std.testing.allocator;
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
@@ -48662,6 +48710,13 @@ test "ordered artifact inventory unit chunk callback reconstructs publishes and 
         try std.testing.expectEqual(@as(usize, 1), harness.calls);
     }
     try harness.apply(&db, 5);
+    const unfenced = runtime.artifact_publication_dispatcher;
+    defer runtime.artifact_publication_dispatcher = unfenced;
+    var fence: TestChunkWorkFence(Harness) = .{ .sink = &harness, .handoff = true };
+    runtime.artifact_publication_dispatcher = fence.dispatcher();
+    try std.testing.expectError(error.ArtifactPublicationPending, publishOrderedUnitChunks(runtime, request, "chunks", unit_key));
+    try std.testing.expectEqual(@as(usize, 1), fence.stale_submissions);
+    try std.testing.expectEqual(@as(usize, 1), harness.calls);
     const AllocationCheck = struct {
         fn run(a: Allocator, worker: *EnrichmentRuntime, parent_request: enrichment_types.GeneratedEnrichmentRequest, key: []const u8) !void {
             publishOrderedUnitChunksWithAllocator(worker, a, parent_request, "chunks", key) catch |err| {
@@ -50998,8 +51053,13 @@ fn testOrderedChunkVectorCarryWithStorage(dense: bool, batching: ChunkVectorBatc
         }
         return;
     }
+    const original_dispatcher = runtime.artifact_publication_dispatcher;
+    defer runtime.artifact_publication_dispatcher = original_dispatcher;
+    var work_fence: TestChunkWorkFence(Harness) = .{ .sink = &harness };
+    runtime.artifact_publication_dispatcher = work_fence.dispatcher();
     try std.testing.expectError(error.ArtifactPublicationPending, harness.process(runtime, vector_request, &window, dense));
     try std.testing.expectEqual(@as(usize, 1), harness.provider_calls);
+    try std.testing.expectEqual(@as(usize, 1), work_fence.submitted);
     try harness.apply(&db, 5);
     var first: ?[]u8 = null;
     defer if (first) |bytes| alloc.free(bytes);
