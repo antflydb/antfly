@@ -102,7 +102,7 @@ test "retained read client search cohort intersects native primary pins after co
     const imports = @import("antfly_local_sources");
     const Stamp = @import("../data/statement_close.zig").Stamp;
     const realm: [32]u8 = @splat('a');
-    const timeline = try imports.common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 1);
+    const timeline = try imports.common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 2);
     const left_route: imports.metadata_catalog_route_contract.CatalogRouteFence = .{
         .metadata_group_id = 1,
         .metadata_incarnation = realm,
@@ -143,16 +143,45 @@ test "retained read client search cohort intersects native primary pins after co
     }
     opts.required_lineage = timeline.lineage;
     try std.testing.expectError(error.CatalogGenerationChanged, sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts));
-    // Offline migration of two drained databases. The only common time is
-    // tick 7. The independent receipt positions deliberately differ.
+    // Two independent primary checkpoints share a store signing key.
+    // Migrate at one instant despite different physical receipt positions.
+    const migration = @import("../metadata/storage/statement_activation.zig");
+    var store_path = try TestDirectory.init("cold-signing-root");
+    defer store_path.cleanup();
+    const signer = try imports.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, store_path.path());
+    var owners: [2]migration.Range = undefined;
+    for (&owners, ids, 0..) |*route, id, i| route.* = .{
+        .group = id,
+        .shard = id,
+        .range = id,
+        .bounds = native.RankedRead.rangeDigest(if (i == 0) "" else "m", if (i == 0) "m" else ""),
+        .primary_root = if (i == 0) left.root_incarnation else right.root_incarnation,
+        .placement = .{ .node = 1, .store = 2, .replica = id, .version = 1, .root = signer.root_incarnation },
+    };
+    const intent = migration.Intent{
+        .metadata_group = 1,
+        .table = 7,
+        .incarnation = realm,
+        .generation = 1,
+        .definition = @splat(7),
+        .baseline = 4,
+        .ranges = &owners,
+    };
+    const digest = try intent.digest(a);
     for ([_]*db_mod.DB{ &left, &right }, 0..) |database, i| {
         const owner = receipts.visibility.Owner{ .lineage = timeline.lineage, .incarnation = domains[i] };
         const index: u64 = if (i == 0) 3 else 70;
         const entry = receipts.visibility.Entry{ .owner = owner, .term = 1, .index = index, .predecessor = 0 };
-        const instant = T.tick(if (i == 0) 4 else 7);
+        const instant = T.tick(intent.baseline);
         var wrong = entry;
         wrong.owner.incarnation = domains[1 - i];
         try std.testing.expectError(error.InvalidTimelineOwner, database.applyOrderedTimelineBaseline(wrong, instant));
+        const pos = receipts.OrderedApplyReceipt{ .term = 1, .index = index };
+        const route = owners[i];
+        try std.testing.expectError(error.InvalidTimelineOwner, migration.Ack.install(a, intent, ids[1 - i], owners[1 - i].placement, database, pos, 0, signer));
+        const proof = try migration.Ack.install(a, intent, ids[i], route.placement, database, pos, 0, signer);
+        try proof.verify(digest, route, signer.public_key);
+        try std.testing.expectEqualDeep(proof, try migration.Ack.install(a, intent, ids[i], route.placement, database, pos, 0, signer));
         const ack = try database.applyOrderedTimelineBaseline(entry, instant);
         try std.testing.expectEqual(instant, ack.progress.closed);
         try std.testing.expectEqual(index, ack.progress.position.index);

@@ -22,17 +22,20 @@ const Timeline = local.common_topology_records.TableRecord.StatementTimeline;
 const Placement = local.storage_read_consistency.ReadSafetyBarrier.Placement;
 const visibility = local.storage_db_apply_receipts.visibility;
 const Time = @FieldType(visibility.Progress, "closed");
-const Ed25519 = std.crypto.sign.Ed25519;
+const root_signing = local.storage_db_root_signing_identity;
 
 pub const Range = struct {
     group: u64,
     shard: u64,
     range: u64,
     bounds: [32]u8,
+    /// Per-database root_identity.checkpoint. placement.root identifies
+    /// the enclosing store's enrollment, shared by several databases.
+    primary_root: u128,
     placement: Placement,
 
     fn domain(self: Range, table: u64) ![16]u8 {
-        const binding = visibility.Binding{ .root = self.placement.root, .namespace = .{
+        const binding = visibility.Binding{ .root = self.primary_root, .namespace = .{
             .table_id = table,
             .shard_id = self.shard,
             .range_id = self.range,
@@ -60,6 +63,7 @@ pub const Intent = struct {
             !std.meta.eql(self.definition, prior.definition) or !std.meta.eql(self.incarnation, prior.incarnation) or
             self.ranges.len != prior.ranges.len) return false;
         for (self.ranges, prior.ranges) |r, p| {
+            if (std.meta.eql(r.placement, p.placement) and r.primary_root != p.primary_root) return false;
             if (r.group != p.group or r.shard != p.shard or r.range != p.range or !std.meta.eql(r.bounds, p.bounds)) return false;
         }
         return true;
@@ -99,6 +103,10 @@ pub const Intent = struct {
                 if (n == 0) return error.InvalidTableTransitionFence;
                 number(&hash, n);
             }
+            var signer: [16]u8 = undefined;
+            if (p.root == 0) return error.InvalidTimelineOwner;
+            std.mem.writeInt(u128, &signer, p.root, .big);
+            hash.update(&signer);
             const domain = try r.domain(self.table);
             hash.update(&domain);
         }
@@ -132,28 +140,47 @@ pub const Ack = struct {
         return out;
     }
 
+    /// Called by the ordered apply owner with a committed prepare and its
+    /// independently resolved local placement. Never derive the physical
+    /// target from a caller's proposed acknowledgment.
+    pub fn install(a: std.mem.Allocator, intent: Intent, group: u64, placement: Placement, db: anytype, position: local.storage_db_apply_receipts.OrderedApplyReceipt, predecessor: u64, signer: root_signing.State) !Ack {
+        _ = try intent.digest(a);
+        const i = for (intent.ranges, 0..) |r, n| {
+            if (r.group == group) break n;
+        } else return error.InvalidTimelineOwner;
+        const route = intent.ranges[i];
+        if (placement.root != signer.root_incarnation or !std.meta.eql(route.placement, placement))
+            return error.InvalidTimelineOwner;
+        const installed = try db.applyOrderedTimelineBaseline(.{
+            .owner = .{ .lineage = (try intent.timeline()).lineage, .incarnation = try route.domain(intent.table) },
+            .term = position.term,
+            .index = position.index,
+            .predecessor = predecessor,
+        }, Time.tick(intent.baseline));
+        return sign(a, intent, i, installed, signer);
+    }
+
     /// Only the ordered baseline installer supplies this result. A
     /// progress sample from an ordinary write is not an installation.
-    pub fn sign(a: std.mem.Allocator, intent: Intent, ordinal: usize, installed: visibility.InstalledBaseline, pair: Ed25519.KeyPair) !Ack {
+    pub fn sign(a: std.mem.Allocator, intent: Intent, ordinal: usize, installed: visibility.InstalledBaseline, signer: root_signing.State) !Ack {
         if (ordinal >= intent.ranges.len) return error.InvalidTableTransitionFence;
         const route = intent.ranges[ordinal];
         const point = installed.progress;
         const owner = visibility.Owner{ .lineage = (try intent.timeline()).lineage, .incarnation = try route.domain(intent.table) };
-        if (!std.meta.eql(owner, point.owner) or installed.binding.root != route.placement.root or
+        if (!std.meta.eql(owner, point.owner) or signer.root_incarnation != route.placement.root or installed.binding.root != route.primary_root or
             !std.meta.eql(installed.binding.domain(), @as(?[16]u8, owner.incarnation)) or
             point.closed != Time.tick(intent.baseline) or point.last != point.closed)
             return error.InvalidTimelineBaseline;
         const pos = point.position;
         const payload = try message(try intent.digest(a), route.group, pos.term, pos.index);
-        return .{ .term = pos.term, .index = pos.index, .signature = (try pair.sign(&payload, null)).toBytes() };
+        return .{ .term = pos.term, .index = pos.index, .signature = try signer.sign(&payload) };
     }
 
     /// The key is loaded from the current enrolled root in metadata
     /// apply. The submitted command cannot supply its own verifier.
     pub fn verify(self: Ack, digest: [32]u8, route: Range, public_key: [32]u8) !void {
-        const verifier = Ed25519.PublicKey.fromBytes(public_key) catch return error.InvalidTimelineOwner;
         const payload = try message(digest, route.group, self.term, self.index);
-        Ed25519.Signature.fromBytes(self.signature).verify(&payload, verifier) catch return error.InvalidTimelineBaseline;
+        root_signing.verify(public_key, &payload, self.signature) catch return error.InvalidTimelineBaseline;
     }
 };
 

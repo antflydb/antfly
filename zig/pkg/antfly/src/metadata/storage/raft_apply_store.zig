@@ -15845,6 +15845,7 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
         .shard = row.shard,
         .range = row.range,
         .bounds = row.bounds,
+        .primary_root = row.group + 100,
         .placement = row.placement,
     };
     const activation_plan = migration.Intent{ .incarnation = incarnation, .table = 9, .metadata_group = group, .generation = base.generation, .definition = base.definition, .ranges = &owners, .baseline = 6 };
@@ -15922,13 +15923,25 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
         try std.testing.expectEqualSlices(u8, rebind, try txn.get(pending_key));
     }
     const visibility = @import("antfly_local_sources").storage_db_apply_receipts.visibility;
-    const signer = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(9));
+    const test_pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(9));
+    const signer = @import("antfly_local_sources").storage_db_root_signing_identity.State{
+        .root_incarnation = 7,
+        .seed = @splat(9),
+        .public_key = test_pair.public_key.toBytes(),
+    };
     var acks: [2]migration.Ack = undefined;
     for (owners, 0..) |route, i| {
-        const binding = visibility.Binding{ .root = route.placement.root, .namespace = .{ .table_id = 9, .shard_id = route.shard, .range_id = route.range } };
+        const binding = visibility.Binding{ .root = route.primary_root, .namespace = .{ .table_id = 9, .shard_id = route.shard, .range_id = route.range } };
         const instant = @FieldType(visibility.Progress, "closed").tick(activation_plan.baseline);
         const progress = visibility.Progress{ .owner = .{ .lineage = active_table.statement_timeline.?.lineage, .incarnation = binding.domain().? }, .position = .{ .term = 4, .index = 6 + i }, .closed = instant, .last = instant };
-        acks[i] = try migration.Ack.sign(a, activation_plan, i, .{ .binding = binding, .progress = progress }, signer);
+        const receipt = visibility.InstalledBaseline{ .binding = binding, .progress = progress };
+        var replaced = signer;
+        replaced.root_incarnation += 1;
+        try std.testing.expectError(error.InvalidTimelineBaseline, migration.Ack.sign(a, activation_plan, i, receipt, replaced));
+        var mounted = receipt;
+        mounted.binding.root = signer.root_incarnation;
+        try std.testing.expectError(error.InvalidTimelineBaseline, migration.Ack.sign(a, activation_plan, i, mounted, signer));
+        acks[i] = try migration.Ack.sign(a, activation_plan, i, receipt, signer);
     }
     for (0..4) |fault| {
         var invalid = acks;

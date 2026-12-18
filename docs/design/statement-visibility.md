@@ -378,7 +378,12 @@ pending record exists only during migration. Its identity binds the
 metadata incarnation, table, definition, transition generation, ordered
 range cover and baseline. Each range binds its logical document identity,
 bounds, placement version and enrolled store root. The signature also
-covers the applied term and index. Validate the current enrolled key at
+covers the applied term and index. The signer belongs to the enrolled
+store. Each database has a separate physical root checkpoint. Bind both
+identities to the plan and derive the visibility domain from the database
+root and document namespace. Resolve placement under the owner lease and
+compare the mounted database inside ordered apply. Reissuing a receipt
+requires the same durable baseline. Validate the current enrolled key at
 apply. A retry with an obsolete owner or an incomplete set of signatures
 must leave the pending fence intact.
 
