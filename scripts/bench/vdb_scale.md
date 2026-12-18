@@ -4380,6 +4380,17 @@ establish the cause of a stall. Check the corresponding admission and
 storage events and compare with the concurrent search and witness windows.
 Correlation assumes one shard, disjoint document keys and no retries.
 
+`probe_write_trace` contrasts the acknowledged batch with the longest
+single vector-probe overlap and the slowest batch outside all such probes.
+A null arm means no matching request. For each phase gap the overlap
+bounds allow the entire unobserved client time to fall before or after
+the server trace. They assume equal clock rates and require the server
+events to fit inside the request. The maxima for different gaps may occur
+at different alignments. Do not sum them. `apply_wait_readers` counts
+reader operations and last-reader activities correlated by lock and
+server time with the batch's apply wait. They may describe the same
+reader. The counts establish overlap, not exclusive responsibility.
+
 ### Driver delays and sampled progress
 
 Use `--async-witness` on **every** arm of a sustained ingestion comparison.

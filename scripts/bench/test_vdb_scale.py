@@ -73,6 +73,48 @@ class ScaleTests(unittest.TestCase):
             for missing in (token + 1, token + 2):
                 self.assertIn("unavailable", write_phase_report(path, missing, (0, 1)))
 
+    def test_probe_phase_overlap_bounds_and_unexposed_control(self):
+        from vdb_scale import probe_phase_report
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            progress = root / "progress.jsonl"
+            progress.write_text(
+                '{"witness_scheduled":true,"witness_s":{"vector_probe":[1.5,4]}}\n'
+            )
+            (root / "server.log").write_text(
+                "antfly_stall_phase batch=11 phase=apply_lock at_ns=50000000000\n"
+                "antfly_stall_apply batch=11 lock=1 event=queued at_ns=50000000000\n"
+                "antfly_stall_apply batch=11 lock=1 event=acquired at_ns=53000000000\n"
+                "antfly_stall_reader lock=1 operation=dense start_ns=49000000000 end_ns=52900000000\n"
+                "antfly_stall_reader lock=2 operation=unrelated start_ns=49000000000 end_ns=52900000000\n"
+                "antfly_stall_last_reader lock=1 activity=storage at_ns=52900000000\n"
+                "antfly_stall_phase batch=11 phase=apply_acquired at_ns=53000000000\n"
+                "antfly_stall_phase batch=12 phase=owner_open at_ns=80000000000\n"
+                "antfly_stall_phase batch=12 phase=apply_lock at_ns=85000000000\n"
+            )
+            spans = [(0, 1), (1, 5), (5, 11)]
+            result = probe_phase_report(root, [10, 11, 12], spans)
+            self.assertEqual(result["outside"]["request_ms"], 6000)
+            self.assertEqual(result["overlap"]["overlap_ms"], 2500)
+            self.assertEqual(
+                result["overlap"]["apply_wait_readers"],
+                {"reader.dense": 1, "last_reader.storage": 1},
+            )
+            self.assertEqual(result["outside"]["apply_wait_readers"], {})
+            (gap,) = result["overlap"]["phase_gaps"]
+            self.assertEqual(
+                (gap["min_overlap_ms"], gap["max_overlap_ms"]), (2000, 2500)
+            )
+            result = probe_phase_report(root, [11], [(1, 3)])
+            self.assertIn("probe_bounds_unavailable", result["overlap"])
+            self.assertIsNone(result["outside"])
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                probe_phase_report(root, [10, 11, 11], spans)
+            progress.write_text('{"witness_scheduled":true}\n')
+            with self.assertRaisesRegex(ValueError, "probe window"):
+                probe_phase_report(root, [10, 11, 12], spans)
+
     def test_trace_needs_capped_async_insert_prefix(self):
         import contextlib
         import io
