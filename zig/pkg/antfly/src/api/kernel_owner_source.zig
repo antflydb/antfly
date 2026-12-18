@@ -135,6 +135,40 @@ test "native index owner adapter rejects cancellation deadline and foreign group
     try std.testing.expectError(error.InvalidPrivateIndexInputs, source.admitNativeIndexOwner(std.testing.allocator, 7, "rows", undefined, "", .{}));
 }
 
+test "owner publication retries after temporary exclusion without another notification" {
+    const Source = ProvisionedKernelOwnerSource;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var source = Source.init(a, path, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    var lease = try source.acquireDescriptor(1, "docs", path, .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+        .schema_json = "{\"version\":0}",
+    });
+    defer lease.deinit();
+    const users = lease.entry.active_users;
+    lease.entry.bulk_ingest_active.store(true, .release);
+    const bulk = try Source.publishDenseCheckpoints(&source);
+    lease.entry.bulk_ingest_active.store(false, .release);
+    try std.testing.expect(bulk.deferred);
+    try std.testing.expectEqual(users, lease.entry.active_users);
+    lease.entry.exclusive_pending = true;
+    const blocked = try Source.publishDenseCheckpoints(&source);
+    lease.entry.exclusive_pending = false;
+    try std.testing.expect(blocked.deferred);
+    lease.entry.retired = true;
+    const retired = try Source.publishDenseCheckpoints(&source);
+    lease.entry.retired = false;
+    try std.testing.expect(!retired.deferred and !retired.busy);
+    const drained = try Source.publishDenseCheckpoints(&source);
+    try std.testing.expect(!drained.deferred and !drained.busy);
+    try std.testing.expectEqual(users, lease.entry.active_users);
+}
+
 test "owner shutdown reports owner destruction separately from lease drain" {
     const Source = ProvisionedKernelOwnerSource;
     const a = std.testing.allocator;
@@ -1818,6 +1852,8 @@ pub const ProvisionedKernelOwnerSource = struct {
     quiescing: bool = false,
     shutdown_abandoned: bool = false,
     entries: std.ArrayListUnmanaged(*Entry) = .empty,
+    // Ordered removals can shift an unvisited owner behind a sweep cursor.
+    maintenance_removals: u64 = 0,
     // Retain per-group admission watermarks across owner close/reopen gaps. Otherwise
     // a delayed pre-DDL descriptor can remove a newer index and its artifacts
     // without changing the schema version or physical root generation.
@@ -5878,6 +5914,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         for (self.entries.items, 0..) |candidate, current_index| {
             if (candidate == entry) {
                 _ = self.entries.orderedRemove(current_index);
+                self.maintenance_removals +%= 1;
                 break;
             }
         } else unreachable;
@@ -5996,11 +6033,20 @@ pub const ProvisionedKernelOwnerSource = struct {
             lock(&self.mutex);
         }
         defer self.mutex.unlock();
+        return self.nextMaintenanceLeaseLocked(cursor, limit, skip_bulk_ingest, null);
+    }
+
+    fn nextMaintenanceLeaseLocked(self: *ProvisionedKernelOwnerSource, cursor: *usize, limit: usize, skip_bulk_ingest: bool, retry: ?*bool) ?Lease {
         while (cursor.* < limit and cursor.* < self.entries.items.len) {
             const entry = self.entries.items[cursor.*];
             cursor.* += 1;
-            if (entry.retired or entry.catalog_drain_pending or entry.transient_retirement_pending or entry.exclusive_pending or
-                entry.exclusive_active or (skip_bulk_ingest and entry.bulk_ingest_active.load(.acquire))) continue;
+            if (entry.retired) continue;
+            if (entry.catalog_drain_pending or entry.transient_retirement_pending or entry.exclusive_pending or
+                entry.exclusive_active or (skip_bulk_ingest and entry.bulk_ingest_active.load(.acquire)))
+            {
+                if (retry) |pending| pending.* = true;
+                continue;
+            }
             entry.active_users += 1;
             return .{ .source = self, .entry = entry };
         }
@@ -6184,11 +6230,22 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     fn publishDenseCheckpoints(ptr: *anyopaque) !db_types.NativePublicationResult {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
-        const limit = self.maintenanceEntryLimit(true) orelse return .{ .busy = true };
-        var cursor: usize = 0;
+        // Completion notifications are edge-triggered. A skipped live owner
+        // needs a retry even when it was the last slot in this sweep.
         var combined: db_types.NativePublicationResult = .{};
-        while (self.nextMaintenanceLease(&cursor, limit, true, true)) |borrowed| {
-            var lease = borrowed;
+        var cursor: usize = 0;
+        if (!self.mutex.tryLock()) return .{ .busy = true };
+        const limit = self.entries.items.len;
+        const removals = self.maintenance_removals;
+        self.mutex.unlock();
+        while (cursor < limit) {
+            const next = blk: {
+                if (!self.mutex.tryLock()) break :blk null;
+                defer self.mutex.unlock();
+                if (self.maintenance_removals != removals) combined.deferred = true;
+                break :blk self.nextMaintenanceLeaseLocked(&cursor, limit, true, &combined.deferred);
+            };
+            var lease = next orelse break;
             defer lease.deinit();
             const result = try lease.owner().maintenance(lease.entry.table_name, .publish_dense_checkpoints);
             if (result.published != 0) self.refreshMaintenanceStatus(&lease);

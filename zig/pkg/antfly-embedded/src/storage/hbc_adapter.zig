@@ -2777,6 +2777,7 @@ const ExperimentalPostingReadState = struct {
     wal_bytes: ?[]u8 = null,
     wal_committed_bytes: u64,
     materialized: std.AutoHashMapUnmanaged(u128, ExperimentalPostingMaterializedValue) = .empty,
+    recovered_scan_keys: u64 = 0,
     // Immutable patch values are decoded only when a query or mutation first
     // touches them. Sharding avoids serializing cold concurrent queries, and
     // cached allocations remain stable for the lifetime of this leased root.
@@ -3678,6 +3679,16 @@ const ExperimentalPostingReadState = struct {
         // walk or checksum unrelated vector metadata payloads on restart.
         var changed = std.AutoHashMapUnmanaged(u64, void).empty;
         defer changed.deinit(self.alloc);
+        // Count recovered WAL shadows before adding immutable scan debt.
+        // Several scan-affecting records can belong to the same posting.
+        // Reuse this census so scheduling never scans the WAL under admission.
+        var materialized = self.materialized.keyIterator();
+        while (materialized.next()) |key| {
+            const kind: vectorindex_posting_wal.RecordKind = @fromBackingInt(@as(u8, @truncate(key.*)));
+            if (experimentalPostingKindAffectsLeafScan(kind))
+                try changed.put(self.alloc, experimentalPostingValueKeyId(key.*), {});
+        }
+        self.recovered_scan_keys = changed.count();
         // Row-native leaves are deliberately absent from the aggregate AFQD.
         // Discover their compact keys without touching unrelated payloads.
         const prefix = self.retainedPrefix();
@@ -3712,12 +3723,6 @@ const ExperimentalPostingReadState = struct {
         std.debug.assert(self.leaf_scan_shadows_ready);
         var immutable_ids = self.latest_leaf_delta.keyIterator();
         while (immutable_ids.next()) |id| try changed.put(self.alloc, id.*, {});
-        var materialized = self.materialized.keyIterator();
-        while (materialized.next()) |key| {
-            const kind: vectorindex_posting_wal.RecordKind = @fromBackingInt(@as(u8, @truncate(key.*)));
-            if (experimentalPostingKindAffectsLeafScan(kind))
-                try changed.put(self.alloc, experimentalPostingValueKeyId(key.*), {});
-        }
         // Only a single new delta over the identical physical prefix can
         // borrow logical scan costs. No reuse on WAL replay, suffix folds,
         // reopen or a changed quantizer. The new reader still validates
@@ -5116,8 +5121,8 @@ const ExperimentalPostingReadGeneration = struct {
     /// bounded by allocation-free ownership transfer when no query lease is
     /// active; foreground readers never trigger a cloned aggregate.
     overlay_depth: u32 = 0,
-    // Distinct changed scan keys since the pinned base. Only unpublished
-    // overlays mutate this counter. The immutable base itself starts at zero.
+    // Distinct scan keys in the uncheckpointed prefix, including the WAL
+    // materialized at open. Only unpublished overlays mutate this count.
     changed_scan_keys: u64 = 0,
     root: ?*ExperimentalPostingReadState = null,
     parent: ?*ExperimentalPostingReadGeneration = null,
@@ -5153,6 +5158,7 @@ const ExperimentalPostingReadGeneration = struct {
             .wal_committed_bytes = .init(state.wal_committed_bytes),
             .peer_last_batch = .init(state.peer_last_batch orelse 0),
             .scan_admission = state.scan_admission,
+            .changed_scan_keys = state.recovered_scan_keys,
             .row_debt_deadline_ns = state.row_debt_deadline_ns,
             .row_debt_totals = state.row_debt_totals,
             .row_ingest_deadline_ns = state.row_ingest_deadline_ns,
@@ -5525,8 +5531,9 @@ const ExperimentalPostingReadGeneration = struct {
             // the immutable base directory to make a layout decision.
             var ancestor = self.parent;
             while (ancestor) |prior| : (ancestor = prior.parent) {
-                if (prior.root != null) {
-                    self.changed_scan_keys += 1;
+                if (prior.root) |root| {
+                    if (root.recovered_scan_keys == 0 or !root.walShadowsLeafScan(posting_id))
+                        self.changed_scan_keys += 1;
                     break;
                 }
                 if (prior.leaf_scan_bytes.contains(posting_id)) break;
@@ -34523,6 +34530,39 @@ test "checkpoint patch window broad layout accepts sustained WAL inherited by ma
     }
     for ([_]HBCIndex.CheckpointTrigger{ .explicit, .row_ingest, .row_idle, .row_burst, .row_space, .obsolete, .readiness, .capacity }) |trigger|
         try std.testing.expect(!broadCheckpointPrefix(trigger, 175963095));
+}
+
+test "checkpoint patch window counts recovered WAL shadows once across overlay and immutable root" {
+    const alloc = std.testing.allocator;
+    const bytes = try buildTestExperimentalPostingSegment(alloc, 41, .base, 1, "base");
+    defer alloc.free(bytes);
+    const state = try createTestExperimentalPostingReadState(alloc, &.{bytes});
+    const root = blk: {
+        errdefer alloc.destroy(state);
+        errdefer state.deinit();
+        state.leaf_scan_shadows_ready = true;
+        state.wal_committed_bytes = 128 * 1024 * 1024;
+        const tombstone = ExperimentalPostingMaterializedValue{ .bytes = null, .owned = false };
+        for (1..7) |id| {
+            try state.materialized.put(alloc, experimentalPostingValueKey(id, .base), tombstone);
+            try state.materialized.put(alloc, experimentalPostingValueKey(id, .posting_state), tombstone);
+        }
+        try state.materialized.put(alloc, experimentalPostingValueKey(7, .vector_metadata), tombstone);
+        try state.rebuildScanAdmission(128, 4);
+        break :blk try ExperimentalPostingReadGeneration.createRoot(alloc, state);
+    };
+    defer root.release();
+    root.search_view.node_count = 9;
+    try std.testing.expectEqual(6, root.changed_scan_keys);
+    const child = try ExperimentalPostingReadGeneration.createOverlay(alloc, root, 2, 0, state.wal_committed_bytes + 1);
+    defer child.release();
+    child.search_view.node_count = 9;
+    try child.recordChangedLeafAdmission(1, .{});
+    try std.testing.expect(!broadPostingOverlay(child));
+    try child.recordChangedLeafAdmission(7, .{});
+    try std.testing.expect(broadPostingOverlay(child));
+    try std.testing.expectEqual(7, child.changed_scan_keys);
+    try std.testing.expectEqual(6, root.changed_scan_keys);
 }
 
 test "independent maintenance broad checkpoint selection never sums repeated overlay keys" {
