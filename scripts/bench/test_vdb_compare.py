@@ -2352,6 +2352,19 @@ class CompareTests(unittest.TestCase):
         from copy import deepcopy
         from vdb_compare import replay_probe_series
 
+        pair = deepcopy(trials)
+        pair[1][0].update(arm="append_snapshot", flags=arm_args("append_snapshot"))
+        review = replay_probe_comparison(pair, "253:16")["review"]
+        self.assertIn("no_append_snapshot_during_ingestion", review)
+        self.assertIn("missing_probe_overlap_shipping", review)
+        for _, stats in pair:
+            stats["source_progress"]["driver_timing"] = {
+                "vector_probe_writes": {"writes_overlapping": 1}
+            }
+        pair[1][1]["worker_windows"] = {"saturation": {"ingest_guest_ns": [100, 300]}}
+        pair[1][1]["checkpoint_work"]["append_snapshot_ns"] = [200]
+        self.assertEqual(replay_probe_comparison(pair, "253:16")["review"], [])
+
         series = []
         for arm, effect in zip(
             comparison_arms(False, "paced_replay"),

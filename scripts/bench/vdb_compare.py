@@ -4409,6 +4409,22 @@ def replay_probe_series(trials, device):
     }
 
 
+def append_snapshot_issues(base, control, r, m):
+    arm = "append_snapshot"
+    issues = []
+    if control.get("checkpoint_work", {}).get("append_snapshot_ns"):
+        issues.append("contaminated_append_snapshot_control")
+    if not r.get("_ranking_proof") or not base.get("_ranking_proof"):
+        issues.append("missing_ordered_comparison")
+    for name, trial, stats in (("shipping", base, control), (arm, r, m)):
+        overlap = (stats.get("source_progress", {}).get("driver_timing") or {}).get(
+            "vector_probe_writes", {}
+        )
+        if not trial.get("async_witness") or not overlap.get("writes_overlapping"):
+            issues.append("missing_probe_overlap_" + name)
+    return issues
+
+
 def replay_probe_comparison(trials, device):
     """Keep short trials out of qualification and compare the complete search schedule."""
     [(base, control), (candidate, trial)] = trials
@@ -4454,6 +4470,10 @@ def replay_probe_comparison(trials, device):
     issues = []
     if any(changes.values()):
         issues.append("changed_replacement_rankings")
+    if candidate["arm"] == "append_snapshot" and not quiet:
+        issues.extend(append_snapshot_issues(base, control, candidate, trial))
+        if not replay_effect(trial, "append_snapshot"):
+            issues.append("no_append_snapshot_during_ingestion")
     if quiet and not (
         control["drain_probes"].get("intermediate")
         and trial["drain_probes"].get("suppressed")
@@ -6143,18 +6163,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     report["review"].append("missing_ordered_comparison")
             elif arm == "append_snapshot":
                 triggered = replay_effect(m, arm)
-                if control.get("checkpoint_work", {}).get("append_snapshot_ns"):
-                    report["review"].append("contaminated_append_snapshot_control")
-                if not r.get("_ranking_proof") or not base.get("_ranking_proof"):
-                    report["review"].append("missing_ordered_comparison")
-                for name, trial, stats in (("shipping", base, control), (arm, r, m)):
-                    overlap = (
-                        stats.get("source_progress", {}).get("driver_timing") or {}
-                    ).get("vector_probe_writes", {})
-                    if not trial.get("async_witness") or not overlap.get(
-                        "writes_overlapping"
-                    ):
-                        report["review"].append("missing_probe_overlap_" + name)
+                report["review"].extend(append_snapshot_issues(base, control, r, m))
             elif arm in ("query_scope", "paced_replay"):
                 effect = "replay_paced" if arm == "paced_replay" else "query_gap"
                 triggered = replay_effect(m, effect)
