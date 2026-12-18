@@ -3968,6 +3968,72 @@ class CompareTests(unittest.TestCase):
         del trials[policy][1]["checkpoint_work"]["events"]["scan_input_plans"]
         self.assertIn("unexpected_scan_inputs_flatten_inputs", issues())
 
+    def test_node_prefix_requires_verified_reuse_on_the_same_full_publication(self):
+        policy = "flatten_prefix"
+        arms = (
+            "shipping",
+            "flatten_stages",
+            "flatten_inputs",
+            "flatten_centroids",
+            policy,
+        )
+        self.assertEqual(arms, comparison_arms(False, policy))
+        self.assertEqual(
+            arm_args(policy),
+            arm_args("flatten_centroids")
+            + ["-e", "ANTFLY_EXPERIMENT_FLATTEN_NODE_PREFIX=1"],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            trials = {}
+            for n, arm in enumerate(arms):
+                line = "dense posting checkpoint published kind=delta bytes=42\ndense posting checkpoint published kind=full bytes=80"
+                if n:
+                    line += " deferred_patches=2 scan_plan_calls=1 scan_plan_bytes=8192 page_plan_calls=1 page_plan_bytes=8192 directory_plan_calls=1 directory_plan_bytes=8192"
+                if n in (2, 3):
+                    line += " scan_input_ranges=7"
+                if n == 3:
+                    line += (
+                        " centroid_ranges=4 centroid_calls=1 centroid_hint_bytes=8192"
+                    )
+                path.write_text(line)
+                trials[arm] = fixture(arm)
+                trials[arm][1].update(
+                    checkpoint_work=checkpoint_work(path),
+                    guest_reads_per_row=5 - n,
+                    reads_per_row_through_validation=5 - n,
+                    guest_write_bytes_per_row=100,
+                    write_bytes_per_row_through_validation=100,
+                )
+
+            def review(extra):
+                path.write_text(line + extra)
+                trials[policy][1]["checkpoint_work"] = checkpoint_work(path)
+                return compare(trials, policy=policy)["arms"][policy]["review"]
+
+            valid = " prefix_reserved=1024 prefix_used=800 prefix_centroids=46 prefix_scans=45"
+            self.assertEqual([], review(valid))
+            for invalid in (
+                "",
+                valid.replace("1024", "512"),
+                valid.replace("800", "invalid"),
+                valid.replace("45", "0"),
+                valid.replace("45", "47"),
+                "\ndense posting checkpoint published kind=full bytes=1" + valid,
+                valid
+                + "\ndense posting checkpoint published kind=delta bytes=1"
+                + valid,
+            ):
+                self.assertIn("unexpected_node_prefix_flatten_prefix", review(invalid))
+            trials[policy][1]["guest_reads_per_row"] = 2
+            self.assertIn(
+                "no_saving_guest_reads_per_row_vs_flatten_centroids", review(valid)
+            )
+            trials["flatten_centroids"][1]["checkpoint_work"] = trials[policy][1][
+                "checkpoint_work"
+            ]
+            self.assertIn("unexpected_node_prefix_flatten_centroids", review(valid))
+
     def test_centroid_plan_requires_cold_hints_on_the_same_full_publication(self):
         policy = "flatten_centroids"
         arms = ("shipping", "flatten_stages", "flatten_inputs", policy)

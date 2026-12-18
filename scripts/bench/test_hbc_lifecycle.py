@@ -79,6 +79,29 @@ def receipt(arms=("defaults", "rows")):
 
 
 class Lifecycle(unittest.TestCase):
+    def test_retained_node_credits(self):
+        from hbc_flatten import node_costs
+
+        record = dict(
+            through=4096, enabled=1, used=256, reserved=512, centroids=10, scans=9
+        )
+        self.assertEqual(node_costs(record, 4096, True)["scans"], 9)
+        idle = dict(record, used=0, reserved=0, centroids=0, scans=0)
+        self.assertEqual(node_costs(idle, 4096, True)["reserved"], 0)
+        for changes in (
+            dict(reserved=0),
+            dict(reserved=255),
+            dict(scans=11),
+            dict(centroids=22),
+            dict(through=4095),
+            dict(enabled=0),
+            dict(reserved=2**26),
+        ):
+            with self.assertRaises(ValueError):
+                node_costs(dict(record, **changes), 4096, True)
+        with self.assertRaises(ValueError):
+            node_costs(dict(record, enabled=0), 4096, False)
+
     def test_suffix_includes_searches_and_rewrite(self):
         def sample(logical):
             lines = [
