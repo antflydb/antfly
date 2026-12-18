@@ -170,6 +170,34 @@ class DiagnosticTests(unittest.TestCase):
         self.assertIsNone(result["vector_probe_overlap_s"])
         self.assertIn("unavailable", result["checkpoint_overlap"])
 
+    def test_enclosing_io_reports_pressure_without_attributing_all_reads_to_writer(
+        self,
+    ):
+        from vdb_compare import enclosing_io
+
+        def observation(t):
+            return {
+                "observation_s": {"system": [t, t + 0.1]},
+                "system": {
+                    "monotonic_ns": t * 10**9,
+                    "devices": {"x": {"rios": 300 * t}},
+                    "memory_stat": {"pgmajfault": 50 * t},
+                    "io_pressure_us": {"full": 600000 * t},
+                },
+            }
+
+        left, right = observation(1), observation(11)
+        request = {"begin_s": 2, "end_s": 10}
+        io = enclosing_io(left, right, request, "x")
+        self.assertEqual(io["read_iops"], 300)
+        self.assertEqual(io["request_fraction"], 0.8)
+        self.assertEqual(io["io_pressure_full_fraction"], 0.6)
+        self.assertEqual(io["pgmajfault_per_s"], 50)
+        self.assertIsNone(enclosing_io(left, right, request, "y"))
+        self.assertIsNone(enclosing_io(left, right, dict(request, begin_s=1), "x"))
+        right["system"]["monotonic_ns"] += 10**9
+        self.assertIsNone(enclosing_io(left, right, request, "x"))
+
     def test_unconfirmed_worker_overlap_requires_bracketed_attempts(self):
         from vdb_compare import failed_write_overlap
 
@@ -822,6 +850,57 @@ class CompareTests(unittest.TestCase):
             report = checkpoint_work(path)
             self.assertEqual(report["invalid_close_events"], 1)
             self.assertEqual(report["unfinished_close_attempts"], 1)
+
+    def test_completed_files_include_unpublished_and_direct_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            key = "generation=9 sequence=12 kind=delta attempt=99_"
+            start = "dense posting checkpoint build started " + key
+            worker = "dense checkpoint worker " + key
+            handoff = "dense checkpoint handoff " + key
+            install = "dense checkpoint install generation=9 sequence=17"
+            log = [
+                start + "1",
+                worker + "1 success=false staged_bytes=25",
+                start + "2",
+                worker + "2 success=true staged_bytes=75",
+                install,
+                handoff + "2 written_bytes=75",
+                start + "3",
+                worker + "3 success=true staged_bytes=0",
+                start + "4",
+                worker + "4 success=true staged_bytes=20",
+                install,
+                "dense checkpoint direct source=initial staged_bytes=100 installed=true",
+                "dense checkpoint direct source=flatten staged_bytes=30 installed=false",
+            ]
+
+            def measured(lines):
+                path.write_text("\n".join(lines))
+                return checkpoint_work(path)["segment_output"]
+
+            self.assertEqual(
+                measured(log),
+                dict(
+                    issues=[],
+                    completed_bytes=250,
+                    installed_bytes=175,
+                    unpublished_bytes=75,
+                    direct_bytes=130,
+                ),
+            )
+            for invalid in [
+                log + [install],
+                log + [log[1]],
+                log + [start + "5"],
+                log + [worker + "bad"],
+                log + [handoff + "1 written_bytes=25"],
+                [line.replace("staged_bytes=25", "") for line in log],
+                [line.replace("written_bytes=75", "written_bytes=77") for line in log],
+            ]:
+                result = measured(invalid)
+                self.assertTrue(result["issues"])
+                self.assertIsNone(result["completed_bytes"])
 
     def test_worker_without_handoff_and_provider_timeout(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3632,6 +3711,56 @@ class CompareTests(unittest.TestCase):
             self.assertFalse(exercised(text.replace("135000000", "127623146")))
             self.assertFalse(exercised(text.replace("success=true", "success=false")))
 
+    def test_obsolete_growth_requires_actual_renewal_and_reduced_work(self):
+        policy = "coalesce_growth"
+        arms = ("shipping", "defer_obsolete", policy)
+        self.assertEqual(comparison_arms(False, policy), arms)
+        self.assertEqual(
+            arm_args(policy), ["-e", "ANTFLY_EXPERIMENT_COALESCE_OBSOLETE_GROWTH=1"]
+        )
+        trials = {a: fixture(a) for a in arms}
+        tag = "generation=9 sequence=11 kind=full attempt=2_1"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+
+            def history(window):
+                path.write_text(
+                    "\n".join(
+                        [
+                            f"dense posting checkpoint resumed {tag} deferred_prefix=67108864 deferred_sequence=10 growth_window_ns={window}",
+                            f"dense posting checkpoint build started {tag} wal_prefix_bytes=140000000 obsolete_scan_bytes=1700000000",
+                            f"dense checkpoint worker {tag} success=true build_wall_ns=4200",
+                            f"dense checkpoint handoff {tag} written_bytes=501 completed_wait_ns=40",
+                            f"dense posting checkpoint published {tag} bytes=501 wal_prefix_bytes=140000000",
+                        ]
+                    )
+                )
+                return checkpoint_work(path)
+
+            for n, arm in enumerate(arms):
+                trials[arm][1].update(
+                    checkpoint_bytes_per_row=500 - n,
+                    completed_segment_bytes_per_row=510 - n,
+                    write_bytes_per_row_through_validation=600 - n,
+                    rows_per_s_through_catchup=99 + n,
+                )
+            trials["defer_obsolete"][1]["checkpoint_work"] = history(0)
+
+            def review(window):
+                trials[policy][1]["checkpoint_work"] = history(window)
+                return compare(trials, policy=policy)["arms"][policy]["review"]
+
+            self.assertEqual(review(20000000000), [])
+            for window in (0, 90000000001, "bad"):
+                self.assertIn("checkpoint_policy_not_exercised", review(window))
+            trials[policy][1]["write_bytes_per_row_through_validation"] = 599
+            self.assertIn(
+                "no_saving_write_bytes_per_row_through_validation_vs_defer_obsolete",
+                review(1),
+            )
+            trials["defer_obsolete"][1]["checkpoint_work"] = history(1)
+            self.assertIn("missing_fixed_delay_control", review(1))
+
     def test_paired_members_require_incremental_savings_and_matched_controls(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "server.log"
@@ -4013,6 +4142,8 @@ class CompareTests(unittest.TestCase):
 
             valid = " prefix_reserved=1024 prefix_used=800 prefix_centroids=46 prefix_scans=45"
             self.assertEqual([], review(valid))
+            counters = trials[policy][1]["checkpoint_work"]["work"]
+            self.assertEqual(counters["published.full.prefix_scans"]["total"], 45)
             for invalid in (
                 "",
                 valid.replace("1024", "512"),

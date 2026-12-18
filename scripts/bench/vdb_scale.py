@@ -883,6 +883,7 @@ POLICY_FLAGS = {
     ),
     "defer_wide": ("DEFER_WIDE_MAINTENANCE",),
     "defer_obsolete": ("DEFER_OBSOLETE_REWRITE",),
+    "coalesce_growth": ("COALESCE_OBSOLETE_GROWTH",),
     "rows": ROW_STORAGE,
     "row_tail": (*ROW_STORAGE, "REPACK_APPEND_TAIL"),
     "row_wal": (*ROW_STORAGE, "TRIM_ROW_WAL"),

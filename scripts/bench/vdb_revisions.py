@@ -135,7 +135,13 @@ def check_pair(base, candidate):
 
 
 def performance(r, m):
+    output = m["checkpoint_work"].get("segment_output", {})
     return {
+        "segment_output": output,
+        "completed_segment_bytes_per_row": m.get("completed_segment_bytes_per_row"),
+        "observed_search_write_bytes_per_row": m.get(
+            "observed_search_write_bytes_per_row"
+        ),
         "passed": r["complete"],
         "progress_review": serving_progress_review(r, m),
         "acknowledged": r["acknowledged"],
@@ -349,6 +355,25 @@ def compare_bases(
                 else missing
             )
             bucket.append(f"{name}:checkpoint_amplification")
+        # Legacy baselines can prove a lower bound from published workers.
+        # Never compare a candidate's smaller handoff total alone when it
+        # staged additional files during cancellation, restart or shutdown.
+        staged = candidate.get("completed_segment_bytes_per_row")
+        baseline = report["base"]
+        reference = (
+            baseline.get("completed_segment_bytes_per_row")
+            or baseline["checkpoint_bytes_per_row"]
+        )
+        if staged is None:
+            if require_vector_audit:
+                missing.append(f"{name}:segment_output")
+        elif reference > 0 and not 0 < staged < reference:
+            bucket = (
+                failed
+                if baseline.get("completed_segment_bytes_per_row") is not None
+                else missing
+            )
+            bucket.append(f"{name}:completed_segment_amplification")
         if not report["consolidation_proven_on_both"]:
             missing.append(f"{name}:consolidation")
         else:
