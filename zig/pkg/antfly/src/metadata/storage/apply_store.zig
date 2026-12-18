@@ -32582,13 +32582,7 @@ pub const ApplyStore = struct {
         defer alloc.free(projection.name);
         var definition = projection.query_definition;
         if (definition) |*value| {
-            var projection_arena = std.heap.ArenaAllocator.init(alloc);
-            defer projection_arena.deinit();
-            var projections: ResolverProjectionCache = .empty;
-            const indexes = try self.resolverExecutionIndexesTxn(projection_arena.allocator(), txn, group_id, value.table_id, value.indexes_json, &projections);
-            const owned_indexes = try alloc.dupe(u8, indexes);
-            alloc.free(value.indexes_json);
-            value.indexes_json = owned_indexes;
+            try self.expandExecutionIndexesTxn(alloc, txn, group_id, value.table_id, &value.indexes_json);
             var binding = try system_catalog_storage.getById(alloc, txn, group_id, .table, identity.table_id);
             defer if (binding) |*owned| owned.deinit();
             if (binding) |owned| value.native_service = owned.value.native_service;
@@ -34176,6 +34170,7 @@ pub const ApplyStore = struct {
             table.indexes_json = table.query_indexes_json;
             table.query_indexes_json = "";
         }
+        if (with_definition) try self.expandExecutionIndexesTxn(alloc, txn, group_id, table.table_id, &table.indexes_json);
         const ids = try self.indexedTableRangeIdsTxnUntil(alloc, txn, group_id, table.table_id, budget);
         defer alloc.free(ids);
         const ranges = try alloc.alloc(metadata.RangeRecord, ids.len);
@@ -48834,7 +48829,9 @@ pub const ApplyStore = struct {
             return std.json.Stringify.valueAlloc(alloc, result, .{});
         }
         if (continuation != null and continuation.?.scoped) return error.CatalogGenerationChanged;
-        if (input.consumer_limit != 0 or input.cold_only) return error.Unavailable;
+        // Use a declared kernel status while the durable consumer index is
+        // bootstrapping. A bounded read cannot fall back to a table scan.
+        if (input.consumer_limit != 0 or input.cold_only) return error.ResourceTemporarilyUnavailable;
         var prefix_buf: [160]u8 = undefined;
         const prefix = if (result.indexed) try self.resolverConsumerPrefixTxn(a, &txn, group_id, table.table_id) else try a.dupe(u8, try tablePrefixForGroup(&prefix_buf, group_id));
         const after = if (continuation) |value| value.after else prefix;
@@ -49541,6 +49538,20 @@ pub const ApplyStore = struct {
     /// Expand compact bindings only on execution/provisioning reads. One
     /// immutable snapshot is shared across all consumers in this read cut;
     /// source metadata and Raft updates never serialize the policy payload.
+    // Keep namespace resolution in the transaction that supplied the owner
+    // definition. A later catalog revision may refer to a different authority.
+    fn expandExecutionIndexesTxn(self: *ApplyStore, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, source: u64, indexes: *[]const u8) !void {
+        if (indexes.len == 0) return;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        var projections: ResolverProjectionCache = .empty;
+        const expanded = try self.resolverExecutionIndexesTxn(arena.allocator(), txn, group, source, indexes.*, &projections);
+        if (expanded.ptr == indexes.*.ptr and expanded.len == indexes.len) return;
+        const owned = try alloc.dupe(u8, expanded);
+        alloc.free(indexes.*);
+        indexes.* = owned;
+    }
+
     fn resolverExecutionIndexesTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, source: u64, indexes: []const u8, cache: *ResolverProjectionCache) ![]const u8 {
         return self.resolverSelectedExecutionIndexesTxn(a, txn, group, source, indexes, cache, null);
     }
@@ -79093,6 +79104,18 @@ test "resolver curation namespace propagation persists compact bindings and mate
     try std.testing.expectEqual(@as(usize, 1), store.resolver_projection_exports);
     try std.testing.expectEqual(@as(u64, 0), page_configs[0].namespace_curation_generation);
     try std.testing.expectEqual(@as(u64, 1), page_configs[0].namespace_curation_table_id);
+    const owner = try store.captureCatalogTableDefinition(a, group, "source-0", null);
+    defer store.freeTables(a, owner.tables);
+    defer store.freeRanges(a, owner.ranges);
+    try std.testing.expectEqual(@as(usize, 1), owner.tables.len);
+    const resolved = try resolver_curation.metadataFromValue(a, try std.json.parseFromSliceLeaky(std.json.Value, a, owner.tables[0].indexes_json, .{}));
+    try std.testing.expect(!resolved.identities[0].projection_only);
+    try std.testing.expectEqual(@as(usize, 1000), resolved.identities[0].merges.len);
+    const route = try store.captureCatalogTableProjection(a, group, "source-0", null);
+    defer store.freeTables(a, route.tables);
+    defer store.freeRanges(a, route.ranges);
+    try std.testing.expectEqual(owner.catalog_revision, route.catalog_revision);
+    try std.testing.expectEqual(@as(usize, 0), route.tables[0].indexes_json.len);
     const before_descriptors = store.resolver_projection_exports;
     const descriptors = try std.json.parseFromSliceLeaky(@import("../resolver_catalog_read.zig").Page, a, try store.resolverCatalogRead(a, group, .{ .table_name = "source-0", .projection_names = &.{} }), .{});
     try std.testing.expect(descriptors.execution_indexes == null);
@@ -79793,7 +79816,7 @@ test "resolver curation namespace propagation progress reads bounded resolver ro
         try txn.delete(try std.fmt.allocPrint(a, "{s}{x:0>16}/{s}", .{ try ApplyStore.namespaceProgressPrefix(a, target, template), @as(u64, 2), try @import("antfly_local_sources").storage_db_resolver_authority.routes.digest(a, definitions[0].name) }));
         try txn.commit();
     }
-    try std.testing.expectError(error.Unavailable, store.resolverCatalogRead(a, group, .{ .table_name = "entities", .mode = .consumers, .key = "entity/a", .compact_consumers = true, .consumer_limit = 37, .standalone = true }));
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, store.resolverCatalogRead(a, group, .{ .table_name = "entities", .mode = .consumers, .key = "entity/a", .compact_consumers = true, .consumer_limit = 37, .standalone = true }));
     // Publish the same complete v8 index readiness that the leader backfill
     // certifies. The test contains exactly one resolver-bearing source.
     {
@@ -79906,7 +79929,7 @@ test "resolver curation namespace propagation idle upgrade discovers and fences 
     var stale = work.advance;
     stale.job_digest[0] ^= 1;
     try store.applyStandaloneCommand(group, .{ .advance_resolver_namespace = stale });
-    try std.testing.expectError(error.Unavailable, store.resolverCatalogRead(a, group, .{ .table_name = "entities", .mode = .consumers, .key = "entity/a", .compact_consumers = true, .consumer_limit = 1, .standalone = true }));
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, store.resolverCatalogRead(a, group, .{ .table_name = "entities", .mode = .consumers, .key = "entity/a", .compact_consumers = true, .consumer_limit = 1, .standalone = true }));
     var rounds: usize = 0;
     while (try store.pendingResolverNamespaceWork(a, group, true)) |pending| {
         try std.testing.expect(rounds < 8);

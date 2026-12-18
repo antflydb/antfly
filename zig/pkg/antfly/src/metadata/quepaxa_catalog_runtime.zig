@@ -336,6 +336,7 @@ pub fn Server(comptime voters: usize) type {
             var last_error: ?anyerror = null;
             var last_restore_error: ?anyerror = null;
             var last_schema_error: ?anyerror = null;
+            var last_resolver_error: ?anyerror = null;
             var next_fk_activation_ns: u64 = 0;
             var last_fk_activation_error: ?anyerror = null;
             var last_validation_error: ?anyerror = null;
@@ -426,6 +427,22 @@ pub fn Server(comptime voters: usize) type {
                             std.log.warn("QuePaxa schema validation reconciliation deferred err={s}", .{@errorName(err)});
                             last_validation_error = err;
                         },
+                    }
+                    // Drain short bootstrap jobs promptly without starving
+                    // the other catalog workers on a large upgrade.
+                    for (0..8) |_| {
+                        const advanced = self.host.voter.catalog.reconcileResolverNamespaces(token) catch |err| switch (err) {
+                            error.Canceled, error.Cancelled => return,
+                            error.NotLeader, error.PrefixChanged, error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => break,
+                            else => {
+                                if (last_resolver_error == null or last_resolver_error.? != err)
+                                    std.log.warn("QuePaxa resolver namespace reconciliation deferred err={s}", .{@errorName(err)});
+                                last_resolver_error = err;
+                                break;
+                            },
+                        };
+                        last_resolver_error = null;
+                        if (!advanced) break;
                     }
                     if (self.host.voter.catalog.finalizeOneSchemaMigration(token)) {
                         last_schema_error = null;

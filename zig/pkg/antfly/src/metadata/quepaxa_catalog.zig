@@ -563,6 +563,17 @@ pub fn Group(comptime Peer: type) type {
             };
         }
 
+        /// Bootstrap the consumer index and propagate namespace changes one
+        /// durable page at a time. The committed cursor is the retry receipt.
+        pub fn reconcileResolverNamespaces(self: *Self, owner: jobs.WorkToken) !bool {
+            const cut = try self.readWorkCut(owner);
+            var arena = std.heap.ArenaAllocator.init(self.peer.alloc);
+            defer arena.deinit();
+            const command = (try @import("service.zig").resolverNamespaceCommand(self.store, arena.allocator(), cut.group)) orelse return false;
+            try self.applyObservedWork(owner, cut, command);
+            return true;
+        }
+
         /// One bounded reconciliation round. Multiple voters may compute a
         /// plan, and only a proposal at the observed committed prefix can win.
         pub fn reconcileRelations(self: *Self, prefer_gc: *bool, now_ns: u64) !enum { idle, scanning, advanced } {

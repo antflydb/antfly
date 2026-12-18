@@ -4391,6 +4391,20 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
         defer a.free(corrected);
         const correction_receipt = try std.json.parseFromSliceLeaky(struct { receipt: bool, definition_changed: bool }, tmp, corrected, resolver_parse_options);
         try std.testing.expect(correction_receipt.receipt and correction_receipt.definition_changed);
+        try std.testing.expectError(error.NotLeader, survivor.reconcileResolverNamespaces(restore_owner));
+        for (0..64) |_| {
+            if (!try survivor.reconcileResolverNamespaces(successor)) break;
+        } else return error.ResolverNamespaceReconciliationStalled;
+        const consumers = try client.readSystemCatalog(follower_uri, .{ .resolver_catalog_read = .{
+            .table_name = resolver_table_name,
+            .mode = .consumers,
+            .key = "concept/alpha",
+            .compact_consumers = true,
+            .consumer_limit = 1,
+        } }, 5000, null);
+        defer consumers.deinit(a);
+        const consumer_page = try std.json.parseFromSliceLeaky(struct { indexed: bool }, tmp, consumers.body, resolver_parse_options);
+        try std.testing.expect(consumer_page.indexed);
     }
     {
         const lake_write: CatalogCall = .{ .lake_index_lifecycle_mutate = .{
