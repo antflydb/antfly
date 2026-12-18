@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	sources "github.com/antflydb/antfly/go/pkg/sources"
@@ -71,6 +72,7 @@ func run() error {
 		return migrateLocal(os.Args[2:])
 	}
 	flags := flag.NewFlagSet("antfly-source sync", flag.ContinueOnError)
+	knowledgeDomains := flags.String("knowledge-domains", "", "operator-controlled private source domain bindings JSON")
 	knowledgeAudience := flags.String("knowledge-audience", "", "operator assertion of one native instance audience")
 	profile := flags.String("config", "", "source profile JSON")
 	state := flags.String("state-dir", "", "private durable state directory")
@@ -96,6 +98,10 @@ func run() error {
 	if flags.NArg() != 0 || *profile == "" || *state == "" {
 		return fmt.Errorf("config and state-dir are required")
 	}
+	domains, err := loadKnowledgeDomains(*knowledgeDomains)
+	if err != nil {
+		return err
+	}
 	configuration, err := loadProfile(*profile)
 	if err != nil {
 		return err
@@ -103,7 +109,7 @@ func run() error {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	runner := sources.Runner{MicrosoftGraphKey: sources.OSMicrosoftGraphKey, KnowledgeAudience: *knowledgeAudience, Profile: configuration, StateDir: *state, CatalogPath: *catalog, Restart: *restart, SourceID: *sourceID, RetryQuarantined: *retryQuarantined}
+	runner := sources.Runner{MicrosoftGraphKey: sources.OSMicrosoftGraphKey, KnowledgeDomains: domains, KnowledgeAudience: *knowledgeAudience, Profile: configuration, StateDir: *state, CatalogPath: *catalog, Restart: *restart, SourceID: *sourceID, RetryQuarantined: *retryQuarantined}
 	if defaults {
 		if len(configuration.Sources) == 0 {
 			return errors.New("add a source before syncing")
@@ -122,6 +128,28 @@ func run() error {
 		}
 	}
 	return runner.Sync(ctx)
+}
+
+func loadKnowledgeDomains(path string) (sources.KnowledgeDomains, error) {
+	if path == "" {
+		return nil, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 1<<20+1))
+	if err != nil || len(data) > 1<<20 {
+		return nil, errors.New("invalid knowledge domain file")
+	}
+	var domains sources.KnowledgeDomains
+	d := json.NewDecoder(strings.NewReader(string(data)))
+	d.DisallowUnknownFields()
+	if d.Decode(&domains) != nil || len(domains) == 0 || d.Decode(new(any)) != io.EOF {
+		return nil, errors.New("invalid knowledge domain file")
+	}
+	return domains, nil
 }
 
 func loadProfile(path string) (sources.Profile, error) {

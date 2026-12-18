@@ -81,12 +81,15 @@ func (e GraphTemporalBindingMapping) Valid() bool {
 // Defines values for KnowledgeDeclarationMode.
 const (
 	InstanceOneAudience KnowledgeDeclarationMode = "instance_one_audience"
+	PrivateSourceTables KnowledgeDeclarationMode = "private_source_tables"
 )
 
 // Valid indicates whether the value is a known member of the KnowledgeDeclarationMode enum.
 func (e KnowledgeDeclarationMode) Valid() bool {
 	switch e {
 	case InstanceOneAudience:
+		return true
+	case PrivateSourceTables:
 		return true
 	default:
 		return false
@@ -631,12 +634,12 @@ type KnowledgeDeclaration struct {
 	Entities []EntityBinding `json:"entities,omitempty,omitzero"`
 	Graphs   []GraphBinding  `json:"graphs,omitempty,omitzero"`
 
-	// Mode Requires an independently configured runtime deployment boundary; never grants authorization. Mixed-audience matching/promotion is unsupported.
+	// Mode The operator either isolates the instance or pins a private source and entity table pair for each security domain. Declarations alone grant no access. Cross-domain matching and promotion are forbidden.
 	Mode    KnowledgeDeclarationMode    `json:"mode"`
 	Version KnowledgeDeclarationVersion `json:"version"`
 }
 
-// KnowledgeDeclarationMode Requires an independently configured runtime deployment boundary; never grants authorization. Mixed-audience matching/promotion is unsupported.
+// KnowledgeDeclarationMode The operator either isolates the instance or pins a private source and entity table pair for each security domain. Declarations alone grant no access. Cross-domain matching and promotion are forbidden.
 type KnowledgeDeclarationMode string
 
 // KnowledgeDeclarationVersion defines model for KnowledgeDeclaration.Version.

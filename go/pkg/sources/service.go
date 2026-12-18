@@ -43,6 +43,7 @@ import (
 type Service struct {
 	hybridView                HybridView
 	liveTargets               func(context.Context) ([]SearchTarget, error)
+	knowledgeDomains          KnowledgeDomains
 	knowledgeAudience         string
 	ctx                       context.Context
 	stop                      context.CancelFunc
@@ -71,7 +72,9 @@ type ServiceOptions struct {
 	HybridView HybridView
 	// LiveTargets supplies authorized request-bound providers for this single-admin runtime.
 	LiveTargets func(context.Context) ([]SearchTarget, error)
-	// KnowledgeAudience enables only deployments isolated to one audience across all native data and APIs.
+	// KnowledgeDomains selects a pinned private table pair for each source.
+	KnowledgeDomains KnowledgeDomains
+	// KnowledgeAudience requires one isolated instance audience.
 	KnowledgeAudience string
 	Profile           Profile
 	StateDir          string
@@ -107,7 +110,7 @@ func NewService(o ServiceOptions) (*Service, error) {
 	if err := ValidateEndpoint(o.PublicURL); err != nil {
 		return nil, err
 	}
-	s := &Service{hybridView: o.HybridView, liveTargets: o.LiveTargets, knowledgeAudience: o.KnowledgeAudience, profile: cloneProfile(o.Profile), directory: o.StateDir, baseURL: strings.TrimRight(o.PublicURL, "/"), token: o.AdminToken, mediaKey: bytes.Clone(o.MediaKey), factory: o.Factory, fetchSlots: make(chan struct{}, 4)}
+	s := &Service{knowledgeDomains: append(KnowledgeDomains(nil), o.KnowledgeDomains...), hybridView: o.HybridView, liveTargets: o.LiveTargets, knowledgeAudience: o.KnowledgeAudience, profile: cloneProfile(o.Profile), directory: o.StateDir, baseURL: strings.TrimRight(o.PublicURL, "/"), token: o.AdminToken, mediaKey: bytes.Clone(o.MediaKey), factory: o.Factory, fetchSlots: make(chan struct{}, 4)}
 	s.ctx, s.stop = context.WithCancel(context.Background())
 	if s.factory == nil {
 		s.factory = CredentialFactory(s.resolveSecret)
@@ -152,13 +155,7 @@ func NewService(o ServiceOptions) (*Service, error) {
 	}
 	// Revoked connections may leave source definitions behind. They remain inert
 	// until reconnected; their durable ownership must survive a restart.
-	validation := cloneProfile(s.profile)
-	for _, source := range validation.Sources {
-		if _, ok := validation.Connections[source.Connection]; !ok {
-			validation.Connections[source.Connection] = Connection{}
-		}
-	}
-	if err := s.validateProfile(validation); err != nil {
+	if err := s.validateProfile(s.profile); err != nil {
 		return nil, err
 	}
 	if err := writeJSON(s.profilePath(), s.profile, 1<<20); err != nil {
@@ -199,12 +196,9 @@ func (s *Service) validateProfile(p Profile) error {
 		if !validConnectionName(source.Connection) {
 			return fmt.Errorf("invalid source connection name")
 		}
-		if _, ok := p.Connections[source.Connection]; !ok {
-			p.Connections[source.Connection] = Connection{}
-		}
 	}
-	r := Runner{KnowledgeAudience: s.knowledgeAudience, Profile: p, StateDir: s.runnerPath(), CatalogPath: filepath.Join(s.runnerPath(), "catalog.json"), MediaReference: s.pinMedia}
-	if err := r.validate(); err != nil {
+	r := Runner{KnowledgeDomains: s.knowledgeDomains, KnowledgeAudience: s.knowledgeAudience, Profile: p, StateDir: s.runnerPath(), CatalogPath: filepath.Join(s.runnerPath(), "catalog.json"), MediaReference: s.pinMedia}
+	if err := r.validateConfig(true); err != nil {
 		return err
 	}
 	for _, source := range p.Sources {
@@ -299,6 +293,20 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if d.Decode(&candidate) != nil {
 				serviceError(w, 400, "invalid_connection")
 				return
+			}
+			if len(s.knowledgeDomains) != 0 {
+				// Check the proposed acquisition before resolving credential
+				// references or opening a connection. The write path checks
+				// again under the lock against the latest source profile.
+				name := strings.TrimPrefix(r.URL.Path, "/v1/connections/")
+				s.mu.Lock()
+				next := cloneProfile(s.profile)
+				s.mu.Unlock()
+				next.Connections[name] = candidate
+				if err := s.knowledgeDomains.validate(next, s.knowledgeAudience); err != nil {
+					serviceError(w, 400, "invalid_source_profile")
+					return
+				}
 			}
 			if _, err := s.providerConnector(r.Context(), candidate); err != nil {
 				serviceError(w, 400, "invalid_connection")
@@ -877,7 +885,7 @@ func (s *Service) run(ctx context.Context, profile Profile, restart, purgeOnly b
 		}
 		return ref, err
 	}
-	runner := Runner{KnowledgeAudience: s.knowledgeAudience, SourceID: sourceID, mediaReferenceAuthorizes: true, Profile: profile, StateDir: s.runnerPath(), CatalogPath: filepath.Join(s.runnerPath(), "catalog.json"), Factory: s.providerConnector, Restart: restart, MediaReference: resolver, MediaInventory: s.publishMediaAuthority}
+	runner := Runner{KnowledgeDomains: s.knowledgeDomains, KnowledgeAudience: s.knowledgeAudience, SourceID: sourceID, mediaReferenceAuthorizes: true, Profile: profile, StateDir: s.runnerPath(), CatalogPath: filepath.Join(s.runnerPath(), "catalog.json"), Factory: s.providerConnector, Restart: restart, MediaReference: resolver, MediaInventory: s.publishMediaAuthority}
 	purged := []string{}
 	err := runner.withStateLock(ctx, func() error {
 		before, err := s.readPurges()

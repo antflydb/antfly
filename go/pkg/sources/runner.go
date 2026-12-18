@@ -80,6 +80,7 @@ type Runner struct {
 	// MicrosoftGraphKey opts into durable incremental topology with a private 32-byte key.
 	MicrosoftGraphKey func(context.Context, Source) ([]byte, error)
 	RetryQuarantined  bool
+	KnowledgeDomains  KnowledgeDomains
 	KnowledgeAudience string // Trusted deployment boundary, never source configuration.
 	// SourceID selects one source while retaining the complete profile/catalog.
 	// Filtering Profile.Sources would incorrectly retire unrelated bindings.
@@ -184,6 +185,9 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 	if err := r.resolveMicrosoftURLs(ctx); err != nil {
 		return err
 	}
+	if err := r.KnowledgeDomains.validate(r.Profile, r.KnowledgeAudience); err != nil {
+		return err
+	}
 	catalog := Catalog{Version: 2, Endpoint: r.Profile.Endpoint, Principals: append([]string{}, r.Profile.Principals...)}
 	var existing Catalog
 	if err := loadJSON(r.CatalogPath, &existing, 32<<20); err == nil {
@@ -262,14 +266,19 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 			continue
 		}
 		if source.Processing != nil {
+			if len(r.KnowledgeDomains) > 0 {
+				if err := r.Publisher.EnsureTable(ctx, source.Knowledge.Entities[0].Table); err != nil {
+					return err
+				}
+			}
 			if err := r.Publisher.EnsureProfileTable(ctx, source.Table, r.Profile.Sources); err != nil {
 				return err
 			}
-			if err := ReconcileSourceSearch(ctx, r.Publisher, source, r.KnowledgeAudience); err != nil {
+			if err := ReconcileSourceSearch(ctx, r.Publisher, source, r.KnowledgeDomains.audience(source.ID, r.KnowledgeAudience)); err != nil {
 				return err
 			}
 		} else if source.Knowledge != nil {
-			if err := ValidateInstalledKnowledge(ctx, r.Publisher, Binding{Table: source.Table, Knowledge: source.Knowledge}, r.KnowledgeAudience); err != nil {
+			if err := ValidateInstalledKnowledge(ctx, r.Publisher, Binding{ID: source.ID, Table: source.Table, Knowledge: source.Knowledge}, r.KnowledgeDomains.audience(source.ID, r.KnowledgeAudience)); err != nil {
 				return err
 			}
 		}
@@ -362,8 +371,15 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 	return nil
 }
 func (r *Runner) validate() error {
+	return r.validateConfig(false)
+}
+
+func (r *Runner) validateConfig(allowRevoked bool) error {
 	if r.Profile.Version != 1 || r.StateDir == "" || r.CatalogPath == "" || len(r.Profile.Sources) > 1000 {
 		return fmt.Errorf("invalid source profile or state/catalog paths")
+	}
+	if err := r.KnowledgeDomains.validate(r.Profile, r.KnowledgeAudience); err != nil {
+		return err
 	}
 	if err := ValidateEndpoint(r.Profile.Endpoint); err != nil {
 		return err
@@ -384,7 +400,7 @@ func (r *Runner) validate() error {
 		if !canonicalID(s.ID) || seen[s.ID] || s.Table == "" || strings.ContainsAny(s.Table, "\x00\r\n") || s.Table == "." || s.Table == ".." || s.Permissions == nil || s.Permissions.Mode != "" {
 			return fmt.Errorf("source needs a unique UUID, destination and explicit permissions")
 		}
-		if err := ValidateKnowledgeProcessing(s.Knowledge, s.Processing, r.KnowledgeAudience); err != nil {
+		if err := ValidateKnowledgeProcessing(s.Knowledge, s.Processing, r.KnowledgeDomains.audience(s.ID, r.KnowledgeAudience)); err != nil {
 			return err
 		}
 		if err := ValidateProcessing(s.Processing); err != nil {
@@ -400,7 +416,7 @@ func (r *Runner) validate() error {
 			return fmt.Errorf("media publication requires a revision-enforcing fetch resolver; use antfly-source serve")
 		}
 		seen[s.ID] = true
-		if _, ok := r.Profile.Connections[s.Connection]; !ok && (r.SourceID == "" || r.SourceID == s.ID) {
+		if _, ok := r.Profile.Connections[s.Connection]; !ok && !allowRevoked && (r.SourceID == "" || r.SourceID == s.ID) {
 			return fmt.Errorf("source connection is not configured")
 		}
 		if s.PermissionTTLSeconds != 0 && (s.PermissionTTLSeconds < 60 || s.PermissionTTLSeconds > 86400) {

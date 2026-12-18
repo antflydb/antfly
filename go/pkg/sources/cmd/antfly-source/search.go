@@ -113,6 +113,7 @@ func searchCommand(args []string) error {
 }
 func processingCommand(args []string) error {
 	flags := flag.NewFlagSet("antfly-source processing", flag.ContinueOnError)
+	private := flags.String("knowledge-domains", "", "operator-controlled private source domain bindings JSON")
 	audience := flags.String("knowledge-audience", "", "operator assertion of one native instance audience")
 	path := flags.String("config", "", "source profile JSON")
 	state := flags.String("state", "", "optional existing runner state directory for discovery publication")
@@ -123,6 +124,14 @@ func processingCommand(args []string) error {
 		return err
 	}
 	profile, err := loadProfile(*path)
+	if err != nil {
+		return err
+	}
+	domains, err := loadKnowledgeDomains(*private)
+	if err != nil {
+		return err
+	}
+	approved, err := domains.ProcessingAudience(profile, *sourceID, *audience)
 	if err != nil {
 		return err
 	}
@@ -147,14 +156,19 @@ func processingCommand(args []string) error {
 			return json.NewEncoder(os.Stdout).Encode(plan)
 		}
 		if *apply {
+			if len(domains) > 0 {
+				if err = publisher.EnsureTable(ctx, source.Knowledge.Entities[0].Table); err != nil {
+					return err
+				}
+			}
 			if err = publisher.EnsureProfileTable(ctx, source.Table, profile.Sources); err != nil {
 				return err
 			}
-			if err = sources.ReconcileSourceSearch(ctx, publisher, source, *audience); err != nil {
+			if err = sources.ReconcileSourceSearch(ctx, publisher, source, approved); err != nil {
 				return err
 			}
 			if *state != "" {
-				runner := sources.Runner{KnowledgeAudience: *audience, Profile: profile, StateDir: *state, Publisher: publisher}
+				runner := sources.Runner{KnowledgeDomains: domains, KnowledgeAudience: *audience, Profile: profile, StateDir: *state, Publisher: publisher}
 				if err := runner.RefreshSearchDiscovery(ctx, source.ID); err != nil {
 					return err
 				}

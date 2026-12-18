@@ -585,9 +585,10 @@
         "mode": {
           "type": "string",
           "enum": [
-            "instance_one_audience"
+            "instance_one_audience",
+            "private_source_tables"
           ],
-          "description": "Requires an independently configured runtime deployment boundary; never grants authorization. Mixed-audience matching/promotion is unsupported."
+          "description": "The operator either isolates the instance or pins a private source and entity table pair for each security domain. Declarations alone grant no access. Cross-domain matching and promotion are forbidden."
         },
         "audience": {
           "type": "string",

@@ -40,9 +40,13 @@ Desired-plan validation checks resolver identity, namespace/template, source mem
 
 ## Security and deployment
 
-Knowledge is disabled by default. Initial server-side support requires an operator-enforced **one instance, one audience** boundary covering all participating source data, entity tables, graph outputs, curation, native API routes and cached projections. Every person able to reach those resources must belong to that audience. Equal source lists do not establish this boundary if row, attribute, table or curation permissions still differ.
+Knowledge is disabled by default. Standalone operators can select one of two deployment modes outside the mutable profile.
 
-Standalone enables this explicit deployment assertion with:
+### Single-audience instance
+
+The original `instance_one_audience` mode requires an operator-enforced **one instance, one audience** boundary covering all participating source data, entity tables, graph outputs, curation, native API routes and cached projections. Every person able to reach those resources must belong to that audience. Equal source lists do not establish this boundary if row, attribute, table or curation permissions still differ.
+
+Use this deployment assertion on a standalone service.
 
 ```sh
 antfly-source serve --config PROFILE --state-dir STATE --public-url URL \
@@ -53,7 +57,41 @@ The embedding Go API uses `ServiceOptions.KnowledgeAudience` or `Runner.Knowledg
 
 Colony reads `IMPORT_SOURCE_KNOWLEDGE_AUDIENCES` once at service creation: a JSON map from `ORGANIZATION_UUID/INSTANCE_UUID` to audience identity. An absent/invalid configuration disables knowledge. A source's audience must match its exact organization/instance entry. Hosted installation and queries require source-table administration and administration of referenced entity tables; access is rechecked after retrieval. Credentials remain runtime-owned. The dashboard displays discovery/status and offers bounded administrative inspection.
 
-Unknown modes and mismatched/disabled audiences fail closed. Source graph/resolver processing cannot bypass this gate by omitting discovery: every installed resolver must have a matching entity binding, which drives hosted entity-table authorization. Native administration remains a separately authorized surface. There is no resolver-level security-domain implementation, multi-tenant knowledge isolation, or implicit mixed-audience promotion. Embedding-cache domains are unrelated. Current permissions continue to apply to historical queries. Native curation remains separately authorized by the existing native/gateway policy.
+### Private source tables
+
+Use `private_source_tables` to run multiple tenants or audiences on the same standalone native instance. Each input must be a complete source authorized for exactly one tenant and audience. Assign each copy a distinct source UUID. One operator controls the source service, native credentials, catalog, state, curation and all derived tables. Keep the input and entity tables outside the tenant SQL allowlist and deny direct tenant access to native APIs. Only release authorized evidence through the [tenant search interface](../reference/auth.md#searching-mixed-audience-evidence).
+
+1. Review each acquisition, connection, permission set and endpoint. Use an independent input for each audience. Do not pass mixed raw records to a resolver.
+2. Derive a private recipe and pair of table names for each source with the Go sources package. The example assumes an existing configured source with a structured `facts` field.
+
+   ```go
+   source := &profile.Sources[i]
+   domain := sources.KnowledgeDomain{SourceID: source.ID, TenantID: "alpha", AudienceID: "red"}
+   input, _, err := domain.Tables()
+   if err != nil { return err }
+   plan, knowledge, artifact, err := domain.BuildKnowledgeProcessing(
+       sources.KnowledgePreset{Name: "facts", Field: "facts"},
+   )
+   if err != nil { return err }
+   source.Table, source.Processing, source.Knowledge = input, &plan, &knowledge
+   source.SearchVersion = 2
+   source.Artifacts = []sources.ArtifactBinding{artifact}
+   pinned, err := domain.Pin(profile)
+   if err != nil { return err }
+   domains = append(domains, pinned)
+   ```
+
+3. Store the resulting `sources.KnowledgeDomains` array as JSON in an operator-controlled file separate from the profile. Every source in this profile needs its own pin. Reissue the pin after reviewing changes to acquisition, permissions, endpoint, destination or processing. Never generate it automatically from a management request. Revoked connections stay disabled across restart. Reconnecting requires the approved acquisition identity.
+4. Use `ServiceOptions.KnowledgeDomains`, `Runner.KnowledgeDomains`, or the `--knowledge-domains` flag for `serve`, `sync`, `processing` and `knowledge`. Omit `--knowledge-audience`. For catalog inspection, pass the approved `--config` alongside `--catalog`. A mismatched endpoint, source acquisition, recipe or table rejects inspection.
+
+```sh
+antfly-source serve --config PROFILE --state-dir STATE --public-url URL \
+  --knowledge-domains /etc/antfly/knowledge-domains.json
+```
+
+The runner provisions an input table and an entity table per source. Source identity, canonical namespace, graph and resolver identities derive from the approved tenant, audience and source ID. Traversals require both source and domain provenance. Migrate into fresh tables, rebuild the projections, and verify the new evidence before switching discovery. Keep the previous instance isolated until its data can be retired. Colony continues to use the single-audience mode.
+
+Unknown modes and mismatched/disabled audiences fail closed. Source graph/resolver processing cannot bypass this gate by omitting discovery: every installed resolver must have a matching entity binding, which drives hosted entity-table authorization. Native administration remains a separately authorized surface. A resolver can consume an entire input table. Mixing audiences inside that table remains unsupported. Embedding-cache domains are unrelated. Current permissions continue to apply to historical queries. Native curation remains separately authorized by the existing native/gateway policy.
 
 ## Stable entities and client composition
 
@@ -130,4 +168,4 @@ The example copies explicitly synthetic structured facts, performs native resolu
 
 `TestNativeSourceKnowledge`, included in `scripts/ci/check_source_native.py`, checks actual public native APIs for table/readiness validation, temporal filtering, source separation, parallel owner evidence, owner deletion and empty-output retraction. Shared Go tests cover declaration/version rejection, unstable keys, namespace collisions, alias boundaries, query limits, recipe mismatches, numeric evidence and unchanged acquisition identity. Colony adds deployment/tenant fencing and table-admin regressions; dashboard tests cover stale binding removal.
 
-Extraction accuracy, promotion quality and model/hardware throughput still require deployed-data qualification. Deterministic fixtures and the microbenchmarks are not model-quality or full historical-replay evidence. Unsupported mixed-audience operation stays rejected while a future relationship/evidence-aware security model is developed.
+Extraction accuracy, promotion quality and model/hardware throughput still require deployed-data qualification. Deterministic fixtures and the microbenchmarks are not model-quality or full historical-replay evidence. `TestNativeSourceKnowledgePrivateDomains` checks two private audiences on one owner, overlapping labels, the wrong audience and independent deletion. It does not qualify a resolver over a shared input table.

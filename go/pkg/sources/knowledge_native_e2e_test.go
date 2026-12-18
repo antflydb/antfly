@@ -351,3 +351,64 @@ func TestNativeSourceKnowledgeAfterRestart(t *testing.T) {
 	require.NoError(t, err)
 	verify("a-owner")
 }
+
+// Two independently pinned native domains use the same mention and graph
+// endpoints on one server. Each must resolve, expand and retract locally.
+func TestNativeSourceKnowledgePrivateDomains(t *testing.T) {
+	endpoint := os.Getenv("ANTFLY_SOURCES_E2E_URL")
+	if endpoint == "" {
+		t.Skip("requires a disposable native owner")
+	}
+	u, err := url.Parse(endpoint)
+	require.NoError(t, err)
+	require.True(t, u.Scheme == "http" && net.ParseIP(u.Hostname()).IsLoopback())
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	p := &Publisher{Endpoint: endpoint}
+	domains := KnowledgeDomains{{TenantID: "one", AudienceID: "red", SourceID: testSourceID}, {TenantID: "one", AudienceID: "blue", SourceID: "22222222-2222-4222-8222-222222222222"}}
+	var bindings []Binding
+	until := time.Now().Add(3 * time.Minute).Unix()
+	for _, d := range domains {
+		input, entities, err := d.Tables()
+		require.NoError(t, err)
+		plan, k, _, err := d.BuildKnowledgeProcessing(KnowledgePreset{Name: "facts", Field: "facts",
+			Source: map[string]any{"path": "$.relations[*]", "format": "extraction_relation", "nodes": map[string]any{"source": "{{ _item.source }}", "target": "{{ _item.target }}"}, "edge": map[string]any{"edge_id": "{{ _item.id }}", "type": "RELATES_TO"}}})
+		require.NoError(t, err)
+		require.NoError(t, p.EnsureTable(ctx, input))
+		require.NoError(t, p.EnsureTable(ctx, entities))
+		require.NoError(t, ReconcileSourceSearch(ctx, p, Source{ID: d.SourceID, Table: input, Knowledge: &k, Processing: &plan}, k.Audience))
+		b := Binding{ID: d.SourceID, Table: input, Knowledge: &k, Status: "searchable", ValidUntil: &until}
+		bindings = append(bindings, b)
+		resources, err := EntityResources(b, "facts")
+		require.NoError(t, err)
+		raw, err := p.call(ctx, "POST", resources["render"], map[string]any{"text": "Alice", "label": "person", "local_id": "a"})
+		require.NoError(t, err)
+		require.Contains(t, string(raw), k.Entities[0].Namespace+"person/alice")
+		fact := map[string]any{"source_id": d.SourceID, "doc_type": "source_item", "source": map[string]any{"id": d.SourceID, "revision": "r1", "uri": "local:///claim"}, "permissions": map[string]any{"public": false}, "facts": map[string]any{"entities": []any{map[string]any{"id": "a", "text": "Alice", "label": "person"}}, "relations": []any{map[string]any{"id": "edge", "source": "alice", "target": "acme"}}}}
+		_, err = p.call(ctx, "POST", tablePath(input)+"/batch", map[string]any{"inserts": map[string]any{"claim-" + d.AudienceID: fact}, "sync_level": "write"})
+		require.NoError(t, err)
+	}
+	req := KnowledgeRequest{Graph: "facts", Start: []string{"alice"}, Depth: 1, Limit: 10}
+	check := func(index int, present bool) {
+		b := bindings[index]
+		var last error
+		var raw []byte
+		ok := assert.Eventually(t, func() bool {
+			raw, last = p.QueryKnowledge(ctx, b, req, b.Knowledge.Audience)
+			return last == nil && strings.Contains(string(raw), "claim-"+domains[index].AudienceID) == present
+		}, 30*time.Second, 200*time.Millisecond)
+		if !ok {
+			t.Fatalf("domain=%d err=%v result=%s", index, last, raw)
+		}
+		require.NotContains(t, string(raw), "claim-"+domains[1-index].AudienceID)
+	}
+	require.NotEqual(t, bindings[0].Knowledge.Entities[0].Namespace, bindings[1].Knowledge.Entities[0].Namespace)
+	check(0, true)
+	check(1, true)
+	_, err = p.QueryKnowledge(ctx, bindings[0], req, bindings[1].Knowledge.Audience)
+	require.Error(t, err)
+	_, err = p.call(ctx, "POST", tablePath(bindings[0].Table)+"/batch", map[string]any{"deletes": []string{"claim-red"}, "sync_level": "write"})
+	require.NoError(t, err)
+	check(0, false)
+	check(1, true)
+}

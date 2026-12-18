@@ -34,6 +34,8 @@ func knowledgeCommand(args []string) error {
 	entity := flags.String("entity", "", "entity binding for namespaced canonical start keys")
 	graph := flags.String("graph", "", "graph binding")
 	start := flags.String("start", "", "exact native node key")
+	private := flags.String("knowledge-domains", "", "operator-controlled private source domain bindings JSON")
+	profilePath := flags.String("config", "", "approved source profile for private domains")
 	audience := flags.String("knowledge-audience", "", "operator assertion of one native instance audience")
 	valid := flags.String("valid-at", "", "relationship valid instant (RFC3339)")
 	known := flags.String("known-at", "", "knowledge instant (RFC3339; current retained metadata only)")
@@ -70,8 +72,26 @@ func knowledgeCommand(args []string) error {
 	defer cancel()
 	for _, binding := range catalog.Sources {
 		if binding.ID == *source {
+			approved := *audience
+			if *private != "" || binding.Knowledge != nil && binding.Knowledge.Mode == "private_source_tables" {
+				if approved != "" || *profilePath == "" || *private == "" {
+					return fmt.Errorf("private domains require --config and --knowledge-domains")
+				}
+				domains, err := loadKnowledgeDomains(*private)
+				if err != nil {
+					return err
+				}
+				profile, err := loadProfile(*profilePath)
+				if err != nil {
+					return err
+				}
+				approved, err = domains.CatalogAudience(profile, catalog.Endpoint, binding)
+				if err != nil {
+					return err
+				}
+			}
 			p := &sources.Publisher{Endpoint: catalog.Endpoint, Token: os.Getenv(*token)}
-			out, err := p.QueryKnowledge(ctx, binding, sources.KnowledgeRequest{Graph: *graph, Entity: *entity, Start: []string{*start}, Depth: *depth, Limit: *limit, ValidAt: *valid, KnownAt: *known, RequireSnapshot: *snapshot}, *audience)
+			out, err := p.QueryKnowledge(ctx, binding, sources.KnowledgeRequest{Graph: *graph, Entity: *entity, Start: []string{*start}, Depth: *depth, Limit: *limit, ValidAt: *valid, KnownAt: *known, RequireSnapshot: *snapshot}, approved)
 			if err != nil {
 				return err
 			}

@@ -32,7 +32,7 @@ func (b localManagement) QueryKnowledge(ctx context.Context, id string, input Kn
 		return nil, err
 	}
 	source := snapshot.source
-	if err = ValidateKnowledge(source.Knowledge, b.s.knowledgeAudience); err != nil || source.Knowledge == nil {
+	if err = ValidateKnowledge(source.Knowledge, b.s.knowledgeDomains.audience(id, b.s.knowledgeAudience)); err != nil || source.Knowledge == nil {
 		return nil, management.Failure(403, "knowledge_deployment_boundary_unavailable")
 	}
 	var catalog Catalog
@@ -44,11 +44,11 @@ func (b localManagement) QueryKnowledge(ctx context.Context, id string, input Kn
 			if binding.AcquisitionID == "" || binding.AcquisitionID != snapshot.acquisition || strings.TrimRight(catalog.Endpoint, "/") != snapshot.endpoint {
 				return nil, management.Failure(409, "knowledge_acquisition_not_current")
 			}
-			if _, err := BuildKnowledgeQuery(binding, input, b.s.knowledgeAudience); err != nil {
+			if _, err := BuildKnowledgeQuery(binding, input, b.s.knowledgeDomains.audience(id, b.s.knowledgeAudience)); err != nil {
 				return nil, management.Failure(400, "invalid_knowledge_query")
 			}
 			publisher := &Publisher{Endpoint: snapshot.endpoint, Token: os.Getenv(snapshot.tokenEnv)}
-			raw, err := publisher.QueryKnowledge(ctx, binding, input, b.s.knowledgeAudience)
+			raw, err := publisher.QueryKnowledge(ctx, binding, input, b.s.knowledgeDomains.audience(id, b.s.knowledgeAudience))
 			if err != nil {
 				return nil, err
 			}

@@ -36,6 +36,9 @@ type completedPublication struct {
 // acquired generation. It never acquires content or extends its access expiry.
 // A configuration or destination mismatch requires a normal source run.
 func (r *Runner) RefreshSearchDiscovery(ctx context.Context, sourceID string) error {
+	if err := r.KnowledgeDomains.validate(r.Profile, r.KnowledgeAudience); err != nil {
+		return err
+	}
 	if r.Publisher == nil {
 		return fmt.Errorf("discovery publication requires a publisher")
 	}
@@ -68,7 +71,7 @@ func (r *Runner) RefreshSearchDiscovery(ctx context.Context, sourceID string) er
 			if source.ID != sourceID {
 				continue
 			}
-			if err := ValidateKnowledgeProcessing(source.Knowledge, source.Processing, r.KnowledgeAudience); err != nil {
+			if err := ValidateKnowledgeProcessing(source.Knowledge, source.Processing, r.KnowledgeDomains.audience(source.ID, r.KnowledgeAudience)); err != nil {
 				return err
 			}
 			if source.Permissions == nil {

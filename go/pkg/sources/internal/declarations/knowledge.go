@@ -36,14 +36,28 @@ func AudiencePrefix(audience string) string {
 	return fmt.Sprintf("audience/v1/%x/", sha256.Sum256([]byte(audience)))
 }
 
+func InputTable(domain string) string {
+	digest := sha256.Sum256([]byte(domain))
+	return fmt.Sprintf("knowledge_src_%x", digest[:16])
+}
+func EntityTable(domain string) string {
+	digest := sha256.Sum256([]byte(domain))
+	return fmt.Sprintf("knowledge_ent_%x", digest[:16])
+}
+
 // ValidateKnowledge validates discovery only. The trusted runtime supplies its
 // deployment audience separately; a declaration cannot enable a security mode.
 func ValidateKnowledge(k *KnowledgeDeclaration, audience string) error {
 	if k == nil {
 		return nil
 	}
-	if k.Version != 1 || k.Mode != "instance_one_audience" || !ValidBindingName(k.Audience) {
+	if k.Version != 1 || (k.Mode != management.InstanceOneAudience && k.Mode != management.PrivateSourceTables) || !ValidBindingName(k.Audience) {
 		return fmt.Errorf("invalid knowledge contract")
+	}
+	if k.Mode == management.PrivateSourceTables {
+		if !strings.HasPrefix(k.Audience, "private-") || len(k.Audience) != 72 || len(k.Entities) != 1 || len(k.Graphs) != 1 || len(k.Graphs[0].Entities) != 1 || k.Entities[0].Table != EntityTable(k.Audience) || !strings.HasPrefix(k.Entities[0].Namespace, AudiencePrefix(k.Audience)+"source/") {
+			return fmt.Errorf("invalid private knowledge binding")
+		}
 	}
 	if len(k.Entities) > 64 || len(k.Graphs) > 64 {
 		return fmt.Errorf("invalid knowledge binding count")
@@ -54,7 +68,7 @@ func ValidateKnowledge(k *KnowledgeDeclaration, audience string) error {
 		return nil
 	}
 	if audience == "" || k.Audience != audience || !ValidBindingName(audience) {
-		return fmt.Errorf("knowledge requires a runtime-enforced single-audience instance")
+		return fmt.Errorf("knowledge requires a matching runtime audience")
 	}
 
 	entities := map[string]bool{}

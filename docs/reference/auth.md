@@ -532,8 +532,8 @@ that have additional row restrictions into a broader collection.
 4. Verify the receipt against the trusted owner and current generation.
    Set the grant's `publication` to the returned publication object.
    Update the matching credential revision when changing access.
-   The worker stages data without editing grants. Have the issuer
-   serialize promotions and reject older receipts, including on replay.
+   By default the worker only stages data. Serialize promotions at the
+   issuer, or use the issuer policy below for automatic publication.
 5. For immediate removal, withdraw an evidence ID from all affected
    grants, or disable the grants before rebuilding. Retain tombstones
    when replaying older events. Retire unreferenced pages only after
@@ -561,6 +561,36 @@ A minimal job looks like this, shown expanded for readability.
 }
 ```
 
+#### Automatic publication
+
+For a single preapproved grant, store a separate issuer policy outside the
+job queue. Substitute the actual table ID, grant revision and the numeric
+`X-Antfly-Version` from the operator's lookup of the grant before its
+first publication. Omit `initial_version` to allow rotations only.
+
+```json
+{
+  "tenant_id":"alpha","audience_id":"red","collection":"handbook",
+  "table_id":19,"principal":"basic:tenant-reader","revision":1,
+  "first_generation":7,"initial_version":72
+}
+```
+
+```sh
+GOEXPERIMENT=simd GOWORK=off go run ./cmd/tenant-indexer -url https://db.example.com -promotion-policy issuer.json < jobs.ndjson > receipts.ndjson
+```
+
+This calls `AntflyClient.PublishTenantIndex`. The grant must already be
+enabled. The worker checks the target before staging, preserves withdrawals
+and commits the new publication only if the grant version is unchanged.
+It confirms the result with a fresh read before issuing a receipt.
+Replaying the same generation requires the same digest. Later jobs must
+advance by one generation. A conflict or uncertain outcome requires
+checking the current grant before retrying. Never take the policy or
+principal from an input job.
+
+#### Searching a publication
+
 A search uses the same parameters as the bounded path. The table is
 the membership relation, and the grant pins its ID. The caller has no
 generation, audience or index key parameter.
@@ -569,14 +599,23 @@ generation, audience or index key parameter.
 {"statement":"SEARCH TENANT INDEX $1 ON $2","parameters":[{"vector":[1,0],"text":"contract","k":5},"members"]}
 ```
 
-The reader verifies the SHA-256 digest and scope of the manifest and
-each page. It uses persisted vector buckets, term postings and adjacency
-lists. Every request currently reads all the pages. There is no
-cross-request cache. Limits are 65,536 contributions, 262,144 edges,
-512 pages, 256 contributions per page, 24 MiB of publisher payload and
-128 MiB of reader scratch space. The first limit reached wins. Dense or
-high-dimensional collections can hit memory limits early. The original
-`SEARCH TENANT` command retains its 4,095-row limit.
+The reader verifies the SHA-256 digest and scope of every object it reads.
+Snapshots with up to 256 contributions use the original inline format.
+Larger snapshots use version 2. Upgrade every reader before promoting
+version 2. Older readers reject the new manifest.
+
+Each request reads the directory pages containing evidence, graph edges,
+angular and term postings, and quantized vector directions. After filtering
+withdrawals and graph reachability, the reader bounds the cosine score of
+each candidate. It fetches full vectors only for blocks that can still
+affect the result, including ties. Exact search and exhaustive fallback
+read all eligible vectors. There is no cross-request cache.
+
+Limits are 65,536 contributions, 262,144 edges, 512 directory pages of up
+to 2,048 contributions, 1,024 vector blocks of up to 128 vectors, 512 KiB
+per object, 24 MiB of publisher payload and 128 MiB of reader scratch.
+Dense or high-dimensional collections can hit memory limits first. The
+original `SEARCH TENANT` command retains its 4,095-row limit.
 
 Use `sdk.NewTenantReader` with distinct trusted HTTPS origins in the
 same cluster, one bearer credential and a per-host timeout. Its two
@@ -639,15 +678,14 @@ recorded keys. This preference gives no guarantee of a dedicated node or
 balanced storage. On relational tables, consider a composite primary key
 starting with `tenant_id`.
 
-For the separate source extraction and resolver pipeline, set
-`KnowledgePreset.ScopeByAudience` on new single-audience deployments
-to qualify canonical keys, candidate prefixes, recipe identities and edge
-provenance with the deployment audience. Native resolver validation
-checks audience prefixes on candidates, redirects, aliases, curation
-targets and rewrites. Rebuild derived data before
-switching discovery. Quarantine older mixed evidence. Keep a separate
-instance per audience. The `instance_one_audience` requirement remains in
-force pending [mixed-audience enforcement](https://github.com/antflydb/antfly/issues/1710).
+For source extraction and entity resolution, see the
+[private source tables deployment](../design/source-knowledge.md#private-source-tables).
+One native instance can host several isolated sources using a dedicated
+input table and entity table for each source, tenant and audience. Keep
+both tables private to the operator. Expose approved evidence through
+the tenant search paths. The original `instance_one_audience` mode still
+requires a separate audience boundary. Quarantine mixed evidence and
+rebuild derived data before switching discovery.
 
 ### Validating and rekeying a document export
 
@@ -724,6 +762,21 @@ probes.
 cd zig
 ANTFLY_TENANT_SDK_PROBE="$PWD/.zig-cache/tenant-sdk-test" zig build antfly-api-sql-join-read-test -Dstrip=true -j2 -fno-incremental
 ```
+
+To test failover locally, build `antfly` and run the following from `zig/`.
+
+```sh
+zig build antfly
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly pytest -q e2e/antfly/test_tenant_failover.py
+```
+
+The fixture starts three metadata and three data processes with separate
+storage. It kills the grants shard leader, checks the surviving quorum,
+restarts the process, then repeats with the metadata leader. At each
+stage a signed request must succeed for the granted tenant, the other
+tenant must receive HTTP 403 without rows, and the quota ledger must show
+a new committed version with no outstanding lease. The test runs on
+loopback and covers process loss on one host.
 
 To check two deployed HTTPS origins, set `ANTFLY_TENANT_PROBE_TOKEN`
 to a test reader's bearer credential. Only supply trusted endpoints of

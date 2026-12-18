@@ -19,12 +19,12 @@
 import argparse
 import json
 import os
-from pathlib import Path
-import socket
 import shlex
+import socket
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 
 def main():
@@ -161,7 +161,7 @@ def main():
                         "-count=1",
                         "-v",
                         "-run",
-                        "^TestNative(SourceSearchStreams|TranscriptSearchEvidence|PDFInputAdmission|SourceKnowledge|SourceKnowledgePrefixResolution|SourceKnowledgeRecipeMigration)$",
+                        "^TestNative(SourceSearchStreams|TranscriptSearchEvidence|PDFInputAdmission|SourceKnowledge|SourceKnowledgePrivateDomains|SourceKnowledgePrefixResolution|SourceKnowledgeRecipeMigration)$",
                         "-timeout",
                         "4m",
                     ],
