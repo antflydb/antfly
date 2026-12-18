@@ -7089,6 +7089,7 @@ pub const ProvisionedTableWriteSource = struct {
     startup_write_cache: ?*ProvisionedTableWriteCache = null,
     backend_runtime: ?*db_mod.background_runtime.BackendRuntime = null,
     routed_backup_source: ?TableWriteSource = null,
+    backup_local_node_id: ?u64 = null,
     routed_index_activation_source: ?TableWriteSource = null,
     hosted_transaction_worker: ?distributed_txn.HostedParticipantWorker = null,
     // Hosted storage shares a process-wide cache whose mutex must fence both
@@ -22750,6 +22751,15 @@ pub const ProvisionedTableWriteSource = struct {
     fn backupPinControl(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("antfly_local_sources").storage_db_native_backup_seal.Request, control: backups_api.BackupOperationControl) !?[]u8 {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try control.ensureActive();
+        // The coordinator may run on a gateway with no local replica.
+        // Seal and reclaim on the physical node selected at admission,
+        // including after a change in the preferred voter.
+        if (!control.owner_local_only and control.capture_node_id != null and
+            control.capture_node_id != self.backup_local_node_id)
+        {
+            if (self.routed_backup_source) |routed|
+                return routed.backupPinControl(alloc, table_name, group_id, request, control);
+        }
         if (comptime control_only_storage_sources) {
             const owner_source = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
             return owner_source.backupPinControl(alloc, table_name, group_id, request, control);
@@ -28090,7 +28100,24 @@ pub const HostedProvisionedTableWriteSource = struct {
                 var client = self.httpClient(alloc);
                 const body = try std.json.Stringify.valueAlloc(alloc, request, .{});
                 defer alloc.free(body);
-                var response = try client.fetchBackupPinControl(remote.base_uri, group_id, table_name, body, control);
+                var response = client.fetchBackupPinControl(remote.base_uri, group_id, table_name, body, control) catch |err| retry: {
+                    // A repeated seal opens the same immutable checkpoint under
+                    // the same fence. Never reroute a missed reply to another
+                    // replica or retry an artifact upload under this rule.
+                    if (request != .seal or control.capture_node_id != remote.node_id) return err;
+                    switch (err) {
+                        error.UpstreamResponseTruncated,
+                        error.HttpConnectionClosing,
+                        error.ConnectionResetByPeer,
+                        error.BrokenPipe,
+                        error.EndOfStream,
+                        error.Timeout,
+                        error.ConnectionTimedOut,
+                        => {},
+                        else => return err,
+                    }
+                    break :retry try client.fetchBackupPinControl(remote.base_uri, group_id, table_name, body, control);
+                };
                 defer response.deinit(alloc);
                 return try alloc.dupe(u8, response.body);
             },

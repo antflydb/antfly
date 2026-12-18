@@ -173,6 +173,13 @@ The test then crashes both successors and reopens only those two disks.
 It checks the restored rows, retries the original request again, verifies
 the later update survived, and commits a new write.
 
+A backup coordinator can run on a gateway without a local shard. It sends
+checkpoint pin and cleanup requests to the capture node recorded at admission.
+If the seal reply is lost, the coordinator retries once against the same node
+with the same fence and deadline. A lost export reply leaves the attempt
+reserved for reconciliation. The [backup fault tests](../../e2e/antfly/test_online_merge_recovery.py)
+check both outcomes for portable and native backups on Raft and QuePaxa.
+
 The shared host enrollment binds a fresh disk to an independently authorized
 successor configuration and sealed predecessor cut. Its directory claim and
 WAL encode that same identity. The host may reopen an activated successor WAL

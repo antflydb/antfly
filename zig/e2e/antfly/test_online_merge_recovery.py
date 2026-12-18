@@ -1351,9 +1351,28 @@ class DagActivationFenceProbe(OwnerLinkFault):
                         self.stale_acquire = (response.status_code, response.text)
 
 
+class BackupReplyFault(OwnerLinkFault):
+    def __init__(self, window):
+        super().__init__(window)
+        self.replies = []
+
+    def matches(self, body):
+        # Pin control and artifact export share the same HTTP route.
+        field = "seal" if self.window == "backup_pin_reply" else "backup_id"
+        return field in body and body.get("_fault_path", "").endswith("/backup-shard")
+
+    def observe_response(self, index, body, response):
+        super().observe_response(index, body, response)
+        if self.matches(body) and response.status_code == 200:
+            with self.lock:
+                self.replies.append((index, body, response.json()))
+
+
 @pytest.fixture
 def owner_link_fault(request, monkeypatch):
-    if request.param.startswith("cdc_"):
+    if request.param in ("backup_shard_reply", "backup_pin_reply"):
+        fault_type = BackupReplyFault
+    elif request.param.startswith("cdc_"):
         fault_type = CdcUploadFault
     elif request.param == "dag_activation_source_fences":
         fault_type = DagActivationFenceProbe
@@ -1603,6 +1622,110 @@ def owner_link_fault(request, monkeypatch):
 @pytest.fixture
 def faulted_merge_cluster(owner_link_fault, three_by_three_backup_cluster):
     return three_by_three_backup_cluster
+
+
+@backups.both_replication_backends
+@pytest.mark.parametrize(
+    "owner_link_fault", ["backup_shard_reply", "backup_pin_reply"], indirect=True
+)
+@pytest.mark.parametrize("backup_format", ["portable", "native"])
+def test_backup_recovers_lost_owner_reply(
+    faulted_merge_cluster, owner_link_fault, backup_format
+):
+    cluster = faulted_merge_cluster
+    table = "lost_backup_reply"
+    repository = cluster.root / "lost-reply-repository"
+    repository.mkdir()
+    request = {
+        "backup_id": "lost-shard-reply",
+        "location": backups._file_location(repository),
+        "connection": backups.BACKUP_CONNECTION,
+        "table_names": [table],
+        "format": backup_format,
+    }
+
+    def artifact_contents(path):
+        if backup_format == "portable":
+            return path.read_bytes()
+        return {
+            item.relative_to(path): item.read_bytes()
+            for item in path.rglob("*")
+            if item.is_file()
+        }
+
+    pin = owner_link_fault.window == "backup_pin_reply"
+    with requests.Session() as session, ExitStack() as stack:
+        backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 1}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, table, {"doc:1": {"title": "before lost reply"}}
+        )
+
+        # A non-voting ingress guarantees that the selected pin owner
+        # is remote even when all three data voters host every shard.
+        ingress = None
+        if pin and cluster.backend == "quepaxa":
+            ingress, log, _ = stack.enter_context(cluster.additional_data_frontend())
+
+        def submit(body):
+            for _ in range(3):
+                url = ingress or cluster.backup_url(timeout_s=30)
+                response = session.post(f"{url}/backup", json=body, timeout=30)
+                if not backups._is_metadata_not_leader_response(response):
+                    return response
+            pytest.fail(cluster.debug_logs())
+
+        owner_link_fault.heal_with_lost_reply()
+        response = submit(request)
+        assert owner_link_fault.reply_dropped.is_set(), (
+            response.text,
+            backups._read_log_tail(log) if ingress else cluster.debug_logs(),
+        )
+        assert response.status_code == 200, (
+            response.text,
+            backups._read_log_tail(log) if ingress else cluster.debug_logs(),
+        )
+        outcome = backups._check_response(response)
+        if pin:
+            assert outcome["status"] == "completed", outcome
+            first, replay = owner_link_fault.replies
+            assert first == replay, "pin retry changed the source, fence or handle"
+            aggregate = json.loads(
+                (repository / "lost-shard-reply-cluster-metadata.json").read_bytes()
+            )
+            (published,) = aggregate["tables"]
+            manifest = json.loads(
+                (
+                    repository / f"{published['table_backup_id']}-metadata.json"
+                ).read_bytes()
+            )
+            (shard,) = manifest["shards"]
+            assert manifest["format"] == backup_format
+            assert artifact_contents(repository / shard["snapshot_path"])
+            return
+
+        assert outcome["status"] == "ambiguous", outcome
+        (entry,) = outcome["tables"]
+        assert (
+            entry["code"] == "backup_outcome_ambiguous" and entry["retryable"] is False
+        ), entry
+        ((_, _, accepted),) = owner_link_fault.replies
+        snapshot = repository / accepted["shards"][0]["snapshot_path"]
+        saved = artifact_contents(snapshot)
+        assert saved and entry["artifact_backup_id"] in str(snapshot)
+        assert not (repository / "lost-shard-reply-cluster-metadata.json").exists()
+
+        # An independent request cannot take the repository while the
+        # original publisher's outcome remains unresolved.
+        competing = submit({**request, "backup_id": "competing-backup"})
+        assert competing.status_code == 409, competing.text
+        assert artifact_contents(snapshot) == saved
+        assert not (repository / "competing-backup-cluster-metadata.json").exists()
 
 
 @pytest.fixture
