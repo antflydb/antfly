@@ -3998,12 +3998,6 @@ pub const ComputeBackend = struct {
         /// logits. Returns flat row-major arrays of length rows * top_k.
         moeSelectRoutes: ?*const fn (ctx: *anyopaque, layer_index: usize, logits: CT, rows: usize, num_experts: usize, top_k: usize, logit_scale: f32, allocator: std.mem.Allocator) anyerror!?MoeRouteSelection = null,
 
-        /// Fused MoE forward: route selection + expert compute + scatter-add,
-        /// entirely on GPU with no CPU round-trips for routing. Backends that
-        /// don't support this return null, and the caller falls back to the
-        /// existing CPU-orchestrated path.
-        moeForwardFused: ?*const fn (ctx: *anyopaque, request: *const MoeForwardFusedRequest) anyerror!?CT = null,
-
         /// Execute a routed-expert decoder block. This is the MoE analogue of
         /// the dense/gated decoder-block contracts and should only exist where
         /// routed-expert execution is structurally distinct.
@@ -5813,13 +5807,6 @@ pub const ComputeBackend = struct {
                 .rows = rows,
                 .dim = dim,
             });
-        }
-        return null;
-    }
-
-    pub fn moeForwardFused(self: *const ComputeBackend, request: *const MoeForwardFusedRequest) !?CT {
-        if (self.vtable.moeForwardFused) |fused| {
-            return fused(self.ptr, request);
         }
         return null;
     }
