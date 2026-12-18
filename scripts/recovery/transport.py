@@ -1,0 +1,227 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Reconcile trusted deployed TLS observations against an independent inventory.
+
+Run python3 -m scripts.recovery.transport PLAN.json EVIDENCE.json from the
+repository root. The operator authenticates collector provenance and supplies
+a unique run_id and the complete list of links, including both sides of each
+terminating proxy. Each connection_id identifies a distinct observed session.
+A hop's observed_at is the oldest observation in its handshake and negative
+controls. An endpoint is the expected TLS authority including its port.
+
+This offline check cannot authenticate unsigned telemetry, discover omitted
+paths, or establish that an untested client enforces the same policy.
+"""
+
+import argparse
+import hashlib
+import json
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from .evidence import string_set, timestamp, unique_fields
+
+_GROUPS = {
+    "require_hybrid": {"X25519MLKEM768", "SecP384r1MLKEM1024"},
+    "require_mlkem1024": {"SecP384r1MLKEM1024"},
+    "require_mlkem1024_mldsa87": {"SecP384r1MLKEM1024"},
+}
+_IDENTITY = {"id", "channel", "client", "server", "endpoint"}
+_OBSERVATION = _IDENTITY | {
+    "connection_id",
+    "observed_at",
+    "key_exchange",
+    "tls_version",
+    "peer_verified",
+    "classical_kex_rejected",
+    "mlkem768_rejected",
+    "server_signature",
+    "chain_mldsa87",
+    "classical_signature_rejected",
+}
+_SCOPE = {"version", "deployment", "run_id", "hops"}
+
+
+def _text(value):
+    return (
+        isinstance(value, str)
+        and value
+        and value.isprintable()
+        and value.strip() == value
+    )
+
+
+def _hops(data, plan=False):
+    if (
+        not isinstance(data, dict)
+        or not _SCOPE <= data.keys()
+        or type(data["version"]) is not int
+        or data["version"] != 1
+    ):
+        raise ValueError("expected version 1 transport evidence or plan")
+    if (
+        not all(_text(data[k]) for k in ("deployment", "run_id"))
+        or not isinstance(data["hops"], list)
+        or not data["hops"]
+    ):
+        raise ValueError("missing transport scope or hops")
+    result = {}
+    for hop in data["hops"]:
+        if not isinstance(hop, dict) or not all(_text(hop.get(k)) for k in _IDENTITY):
+            raise ValueError("missing transport hop identity")
+        endpoint = hop["endpoint"]
+        address = urlsplit("//" + endpoint)
+        if (
+            not address.hostname
+            or not address.port
+            or address.username is not None
+            or address.netloc != endpoint
+            or "\\" in endpoint
+            or any(c.isspace() for c in endpoint)
+        ):
+            raise ValueError("expected TLS authority with an explicit port")
+        if hop["id"] in result or hop["client"] == hop["server"]:
+            raise ValueError("duplicate or self-referential hop")
+        if not plan and hop.keys() - _OBSERVATION:
+            raise ValueError("unexpected transport observation fields")
+        if plan and (
+            hop.keys() != _IDENTITY | {"policy"}
+            or not isinstance(hop["policy"], str)
+            or hop["policy"] not in _GROUPS
+        ):
+            raise ValueError("invalid hop policy")
+        result[hop["id"]] = hop
+    return result
+
+
+def verify(plan, evidence, now=None):
+    """Return a receipt only when every planned link has matching evidence."""
+    pinned = _hops(plan, plan=True)
+    actual = _hops(evidence)
+    if (
+        plan.keys() - {"proxies"} != _SCOPE | {"max_age_seconds"}
+        or evidence.keys() != _SCOPE
+    ):
+        raise ValueError("unexpected transport fields")
+    if (
+        any(plan[k] != evidence[k] for k in ("deployment", "run_id"))
+        or pinned.keys() != actual.keys()
+    ):
+        raise ValueError("transport scope or hop inventory mismatch")
+    age = plan["max_age_seconds"]
+    if type(age) is not int or age <= 0:
+        raise ValueError("expected a positive maximum evidence age")
+    proxies = string_set(plan.get("proxies", []))
+    for proxy in proxies:
+        incoming = {h["channel"] for h in pinned.values() if h["server"] == proxy}
+        outgoing = {h["channel"] for h in pinned.values() if h["client"] == proxy}
+        if not incoming or incoming != outgoing:
+            raise ValueError(
+                "proxy needs ingress and upstream evidence for every channel"
+            )
+
+    # Matching names alone would accept a cycle made entirely of proxies.
+    for channel in {hop["channel"] for hop in pinned.values()}:
+        edges = [
+            (hop["client"], hop["server"])
+            for hop in pinned.values()
+            if hop["channel"] == channel
+        ]
+        nodes = {node for pair in edges for node in pair}
+        for direction in (edges, [(v, u) for u, v in edges]):
+            seen = nodes - proxies
+            while True:
+                reached = seen | {v for u, v in direction if u in seen}
+                if reached == seen:
+                    break
+                seen = reached
+            if seen != nodes:
+                raise ValueError(
+                    "proxy path lacks an originating client or terminal server"
+                )
+    now = datetime.now(UTC) if now is None else now
+    connections = set()
+    verified = []
+    for name, hop in pinned.items():
+        row = actual[name]
+        policy = hop["policy"]
+        if any(row[k] != hop[k] for k in _IDENTITY):
+            raise ValueError(f"hop identity mismatch for {name}")
+        connection = row.get("connection_id")
+        if not _text(connection) or connection in connections:
+            raise ValueError(f"missing or reused connection for {name}")
+        connections.add(connection)
+        elapsed = (now - timestamp(row.get("observed_at"))).total_seconds()
+        if not 0 <= elapsed <= age:
+            raise ValueError(f"stale or future evidence for {name}")
+        group = row.get("key_exchange")
+        if (
+            row.get("tls_version") != "TLSv1.3"
+            or not isinstance(group, str)
+            or group not in _GROUPS[policy]
+            or row.get("peer_verified") is not True
+            or row.get("classical_kex_rejected") is not True
+            or (policy != "require_hybrid" and row.get("mlkem768_rejected") is not True)
+        ):
+            raise ValueError(f"unverified TLS policy for {name}")
+        if policy == "require_mlkem1024_mldsa87" and (
+            row.get("server_signature") != "ML-DSA-87"
+            or row.get("chain_mldsa87") is not True
+            or row.get("classical_signature_rejected") is not True
+        ):
+            raise ValueError(f"unverified ML-DSA-87 authentication for {name}")
+        verified.append(
+            {
+                "id": name,
+                "policy": policy,
+                "observed_at": row["observed_at"],
+                "key_exchange": group,
+            }
+        )
+    return {
+        "version": 1,
+        "deployment": plan["deployment"],
+        "run_id": plan["run_id"],
+        "verified_hops": verified,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("plan", type=Path)
+    parser.add_argument("evidence", type=Path)
+    args = parser.parse_args()
+    try:
+        plan, evidence = args.plan.read_bytes(), args.evidence.read_bytes()
+        result = verify(
+            *(
+                json.loads(raw, object_pairs_hook=unique_fields)
+                for raw in (plan, evidence)
+            )
+        )
+    except (ValueError, OSError) as error:
+        print(f"transport verification failed: {error}", file=sys.stderr)
+        return 1
+    result["plan_sha256"] = hashlib.sha256(plan).hexdigest()
+    result["evidence_sha256"] = hashlib.sha256(evidence).hexdigest()
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

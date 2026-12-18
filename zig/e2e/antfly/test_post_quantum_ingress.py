@@ -1438,3 +1438,201 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
             success = True
         finally:
             cluster.stop(test_failed=not success)
+
+
+@contextmanager
+def _local_tls_process(haproxy, config, env, log, ports):
+    with (
+        log.open("w") as output,
+        subprocess.Popen(
+            [haproxy, "-db", "-f", str(config)],
+            env=env,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        ) as process,
+    ):
+        try:
+            for port in ports:
+                assert harness.wait_for_listener(f"tcp://127.0.0.1:{port}"), (
+                    log.read_text()
+                )
+            yield
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path):
+    haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
+    openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
+    psql = os.environ.get("ANTFLY_PSQL") or shutil.which("psql")
+    if not all((haproxy, openssl, psql)):
+        pytest.skip("Requires HAProxy, OpenSSL 3.5+ and PostgreSQL 17+ psql")
+    group = "SecP384r1MLKEM1024"
+    _require_tls_support(openssl, group, True)
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    if not Path(binary).is_file():
+        pytest.skip("Set ANTFLY_BIN to a built Antfly server")
+    configs = Path(__file__).resolve().parents[3] / "devops/haproxy"
+    edge_ca, _, edge_pem = _tls_certificate(tmp_path, openssl, "ML-DSA-87")
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    ca, _, pem = _tls_certificate(
+        upstream, openssl, "ML-DSA-87", issuer="Antfly sidecar CA"
+    )
+    pg_config = tmp_path / "psql.cnf"
+    pg_config.write_text(
+        "openssl_conf = init\n[init]\nssl_conf = conf\n[conf]\nsystem_default = tls\n"
+        f"[tls]\nGroups = {group}\nSignatureAlgorithms = mldsa87\n"
+    )
+    server = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    success = False
+    try:
+        for case in (
+            "valid",
+            "wrong-host",
+            "wrong-ca",
+            "weaker-group",
+            "classical-signature",
+        ):
+            with harness.LoopbackPortReservations("127.0.0.1") as ports:
+                api, pg, api_up, pg_up = ports.reserve_many(4)
+            upstream_pem = pem
+            trust = ca
+            if case == "wrong-ca":
+                trust = edge_ca
+            if case == "classical-signature":
+                rsa = tmp_path / "rsa"
+                rsa.mkdir()
+                trust, _, upstream_pem = _tls_certificate(
+                    rsa, openssl, "rsa:2048", authority=upstream
+                )
+            upstream_env = {
+                **os.environ,
+                "ANTFLY_PQ_API_BIND": f"127.0.0.1:{api_up}",
+                "ANTFLY_PQ_PGWIRE_BIND": f"127.0.0.1:{pg_up}",
+                "ANTFLY_PQ_CERT_PEM": str(upstream_pem),
+                "ANTFLY_PQ_API_BACKEND_PORT": str(server.port),
+                "ANTFLY_PQ_PGWIRE_BACKEND_PORT": str(server.pgwire_port),
+                "ANTFLY_PQ_TLS_GROUP": "X25519MLKEM768"
+                if case == "weaker-group"
+                else group,
+            }
+            edge_env = {
+                **os.environ,
+                "ANTFLY_PQ_API_BIND": f"127.0.0.1:{api}",
+                "ANTFLY_PQ_PGWIRE_BIND": f"127.0.0.1:{pg}",
+                "ANTFLY_PQ_CERT_PEM": str(edge_pem),
+                "ANTFLY_PQ_API_UPSTREAM": f"127.0.0.1:{api_up}",
+                "ANTFLY_PQ_PGWIRE_UPSTREAM": f"127.0.0.1:{pg_up}",
+                "ANTFLY_PQ_UPSTREAM_NAME": "wrong.invalid"
+                if case == "wrong-host"
+                else "localhost",
+                "ANTFLY_PQ_UPSTREAM_CA": str(trust),
+            }
+            if case == "valid":
+                invalid = subprocess.run(
+                    [haproxy, "-c", "-f", configs / "antfly-pq-relay.cfg"],
+                    env={**edge_env, "ANTFLY_PQ_UPSTREAM_NAME": ""},
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                assert invalid.returncode != 0
+                assert "ANTFLY_PQ_UPSTREAM_NAME is required" in invalid.stderr
+            log = tmp_path / f"{case}.log"
+            client = {
+                **os.environ,
+                "ANTFLY_URL": f"https://localhost:{api}",
+                "ANTFLY_TLS_KEY_EXCHANGE": "require_mlkem1024_mldsa87",
+                "ANTFLY_TLS_CA_FILE": str(edge_ca),
+                "ANTFLY_USERNAME": "admin",
+                "ANTFLY_PASSWORD": harness.AUTH_BOOTSTRAP_PASSWORD,
+                "ANTFLY_AGENT_MODE": "1",
+            }
+            client.pop("ANTFLY_TOKEN", None)
+            with (
+                _local_tls_process(
+                    haproxy,
+                    configs / "antfly-pq.cfg",
+                    upstream_env,
+                    tmp_path / f"{case}-upstream.log",
+                    (api_up, pg_up),
+                ),
+                _local_tls_process(
+                    haproxy, configs / "antfly-pq-relay.cfg", edge_env, log, (api, pg)
+                ),
+            ):
+                http = subprocess.run(
+                    [binary, "sql", "--statement", "SELECT 4242"],
+                    env=client,
+                    capture_output=True,
+                    text=True,
+                    timeout=40,
+                )
+                sql = subprocess.run(
+                    [psql, "-XAtw", "-v", "ON_ERROR_STOP=1", "-c", "SELECT 4242"],
+                    env={
+                        **os.environ,
+                        "PGHOST": "localhost",
+                        "PGHOSTADDR": "127.0.0.1",
+                        "PGPORT": str(pg),
+                        "PGDATABASE": "default",
+                        "PGUSER": "admin",
+                        "PGPASSWORD": harness.AUTH_BOOTSTRAP_PASSWORD,
+                        "PGCONNECT_TIMEOUT": "5",
+                        "PGSSLNEGOTIATION": "direct",
+                        "PGSSLMODE": "verify-full",
+                        "PGSSLROOTCERT": str(edge_ca),
+                        "PGGSSENCMODE": "disable",
+                        "OPENSSL_CONF": str(pg_config),
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                for result in (http, sql):
+                    assert (result.returncode == 0) == (case == "valid"), (
+                        case,
+                        result.stderr,
+                        log.read_text(),
+                    )
+                    assert ("4242" in result.stdout) == (case == "valid")
+
+                def observed():
+                    lines = log.read_text().splitlines()
+                    for name in ("api", "pgwire"):
+                        prefix = f"relay {name}~ {name} TLSv1.3 {group.upper()} "
+                        matching = [
+                            line[len(prefix) :]
+                            for line in lines
+                            if line.startswith(prefix)
+                        ]
+                        if not matching:
+                            return False
+                        if case == "valid":
+                            if not any(
+                                line.startswith(f"TLSv1.3 {group.upper()} ")
+                                and int(line.split()[2]) > 0
+                                for line in matching
+                            ):
+                                return False
+                        else:
+                            if not all(line.split()[2] == "0" for line in matching):
+                                return False
+                    return True
+
+                assert wait_until(observed, timeout_s=4, interval_s=0.1), (
+                    case,
+                    log.read_text(),
+                )
+        success = True
+    finally:
+        server.stop(test_failed=not success)

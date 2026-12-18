@@ -1,0 +1,209 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Qualification checks for trusted, normalized TLS collector evidence."""
+
+import json
+import sys
+from datetime import UTC, datetime
+
+import pytest
+
+from recovery.transport import main, verify
+
+
+NOW = datetime(2026, 12, 17, 12, tzinfo=UTC)
+
+
+@pytest.fixture
+def inputs():
+    scope = {"version": 1, "deployment": "gke-dev", "run_id": "drill-7"}
+    incoming = {
+        "id": "ingress",
+        "client": "go-sdk",
+        "server": "proxy",
+        "channel": "api",
+        "endpoint": "edge.example.org:443",
+    }
+    upstream = {
+        "id": "backend",
+        "client": "proxy",
+        "server": "voter4",
+        "channel": "api",
+        "endpoint": "internal.example.org:8443",
+    }
+    plan = {
+        **scope,
+        "max_age_seconds": 60,
+        "proxies": ["proxy"],
+        "hops": [
+            {**incoming, "policy": "require_hybrid"},
+            {**upstream, "policy": "require_mlkem1024_mldsa87"},
+        ],
+    }
+    common = {
+        "observed_at": "2026-12-17T11:59:00Z",
+        "tls_version": "TLSv1.3",
+        "peer_verified": True,
+        "classical_kex_rejected": True,
+    }
+    evidence = {
+        **scope,
+        "hops": [
+            {
+                **incoming,
+                **common,
+                "connection_id": "edge-1",
+                "key_exchange": "X25519MLKEM768",
+            },
+            {
+                **upstream,
+                **common,
+                "connection_id": "backend-1",
+                "key_exchange": "SecP384r1MLKEM1024",
+                "mlkem768_rejected": True,
+                "server_signature": "ML-DSA-87",
+                "chain_mldsa87": True,
+                "classical_signature_rejected": True,
+            },
+        ],
+    }
+    return plan, evidence
+
+
+def test_pinned_proxy_links(inputs):
+    plan, data = inputs
+    data["hops"].reverse()
+    result = verify(plan, data, NOW)
+    assert [hop["id"] for hop in result["verified_hops"]] == ["ingress", "backend"]
+    plan["hops"][1]["policy"] = "require_mlkem1024"
+    del data["hops"][0]["server_signature"]
+    assert verify(plan, data, NOW)["verified_hops"][1]["policy"] == "require_mlkem1024"
+
+
+@pytest.mark.parametrize(
+    "field,wrong",
+    [
+        ("observed_at", "2026-12-17T11:58:59Z"),
+        ("observed_at", "2026-12-17T12:00:01Z"),
+        ("connection_id", "edge-1"),
+        ("client", "go-sdk"),
+        ("server", "voter5"),
+        ("channel", "sql"),
+        ("endpoint", "localhost:5432"),
+        ("peer_verified", 1),
+        ("tls_version", "TLSv1.2"),
+        ("classical_kex_rejected", False),
+        ("mlkem768_rejected", False),
+        ("key_exchange", "X25519MLKEM768"),
+        ("key_exchange", "X25519"),
+        ("server_signature", "RSA"),
+        ("chain_mldsa87", False),
+        ("classical_signature_rejected", False),
+    ],
+)
+def test_bad_or_missing_upstream_evidence(inputs, field, wrong):
+    plan, data = inputs
+    row = data["hops"][1]
+    row[field] = wrong
+    with pytest.raises(ValueError):
+        verify(plan, data, NOW)
+    del row[field]
+    with pytest.raises(ValueError):
+        verify(plan, data, NOW)
+
+
+@pytest.mark.parametrize(
+    "field,wrong", [("version", True), ("deployment", "other"), ("run_id", "old")]
+)
+def test_stale_scope(inputs, field, wrong):
+    plan, data = inputs
+    data[field] = wrong
+    with pytest.raises(ValueError):
+        verify(plan, data, NOW)
+
+
+def test_conflicting_observation_metadata(inputs):
+    plan, data = inputs
+    data["hops"][1]["policy"] = "require_hybrid"
+    with pytest.raises(ValueError, match="unexpected transport observation fields"):
+        verify(plan, data, NOW)
+
+
+def test_exact_coverage(inputs):
+    plan, data = inputs
+    data["hops"].append(data["hops"][0])
+    with pytest.raises(ValueError):
+        verify(plan, data, NOW)
+    data["hops"] = data["hops"][:1]
+    with pytest.raises(ValueError):
+        verify(plan, data, NOW)
+    plan["hops"].pop()
+    with pytest.raises(ValueError, match="upstream"):
+        verify(plan, data, NOW)
+
+
+def test_cli_fingerprints_and_duplicate_fields(inputs, tmp_path, monkeypatch, capsys):
+    plan, data = inputs
+    for hop in data["hops"]:
+        hop["observed_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    pins = tmp_path / "plan.json"
+    observed = tmp_path / "observation.json"
+    pins.write_text(json.dumps(plan))
+    observed.write_text(json.dumps(data))
+    monkeypatch.setattr(sys, "argv", ["transport", str(pins), str(observed)])
+    assert main() == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert len(receipt["evidence_sha256"]) == len(receipt["plan_sha256"]) == 64
+    observed.write_text('{"version":2,' + json.dumps(data)[1:])
+    assert main() == 1
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "edge.example.org",
+        "host:0",
+        "user@host:444",
+        "https://host:443",
+        "host:443/path",
+        "ho st:123",
+        "host:70000",
+    ],
+)
+def test_invalid_pinned_authority(inputs, bad):
+    plan, data = inputs
+    plan["hops"][0]["endpoint"] = data["hops"][0]["endpoint"] = bad
+    with pytest.raises(ValueError):
+        verify(plan, data, NOW)
+
+
+def test_closed_proxy_cycle_cannot_replace_a_terminal_server(inputs):
+    plan, data = inputs
+    plan["proxies"].append("voter4")
+    for doc in (plan, data):
+        doc["hops"].append(
+            {
+                **doc["hops"][1],
+                "id": "cycle",
+                "client": "voter4",
+                "server": "proxy",
+                "endpoint": "edge.example.org:443",
+            }
+        )
+    data["hops"][-1]["connection_id"] = "other"
+    with pytest.raises(ValueError, match="terminal server"):
+        verify(plan, data, NOW)
