@@ -558,12 +558,10 @@ def _create_replicated_occ_tables(cluster, session):
     ids=["default", "write", "write-remote"],
 )
 def test_replicated_occ_cross_table_commit(
-    three_by_three_backup_cluster, monkeypatch, request, sync_level, frontend_only
+    three_by_three_backup_cluster, replicated_api, sync_level, frontend_only
 ):
     cluster = three_by_three_backup_cluster
-    monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_urls[0])
-    monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
-    api = request.getfixturevalue("stateful_api")
+    api = replicated_api
     tables = _create_replicated_occ_tables(cluster, api.s)
     frontend = (
         cluster.additional_data_frontend()
@@ -588,13 +586,11 @@ def test_replicated_occ_cross_table_commit(
     "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
 )
 def test_quepaxa_remote_occ_retries_unavailable_owner_probe(
-    owner_link_fault, three_by_three_backup_cluster, monkeypatch, request
+    owner_link_fault, three_by_three_backup_cluster, replicated_api, monkeypatch
 ):
     cluster = three_by_three_backup_cluster
     owner_link_fault.heal()
-    monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_urls[0])
-    monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
-    api = request.getfixturevalue("stateful_api")
+    api = replicated_api
     tables = _create_replicated_occ_tables(cluster, api.s)
 
     probes = []
@@ -625,12 +621,10 @@ def test_quepaxa_remote_occ_retries_unavailable_owner_probe(
 
 @both_replication_backends
 def test_replicated_stale_occ_aborts_after_cold_recovery(
-    three_by_three_backup_cluster, monkeypatch, request
+    three_by_three_backup_cluster, replicated_api
 ):
     cluster = three_by_three_backup_cluster
-    monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_urls[0])
-    monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
-    api = request.getfixturevalue("stateful_api")
+    api = replicated_api
     users, orders = _create_replicated_occ_tables(cluster, api.s)
     assert (
         api.batch_write(users, inserts={"account": {"balance": 0}}, sync_level="write")[
@@ -965,12 +959,10 @@ def test_session_transform_savepoint_rollback(stateful_api):
 
 @both_replication_backends
 def test_replicated_transform_savepoint_survives_cold_majorities(
-    three_by_three_backup_cluster, monkeypatch, request
+    three_by_three_backup_cluster, replicated_api
 ):
     cluster = three_by_three_backup_cluster
-    monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_urls[0])
-    monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
-    api = request.getfixturevalue("stateful_api")
+    api = replicated_api
     table = f"replicated_savepoint_{time.time_ns()}"
     _create_cluster_table_when_admitted(cluster, api.s, table, {"num_shards": 1})
     assert wait_until(
@@ -1187,12 +1179,10 @@ def test_session_stage_read_version_conflict(stateful_api):
 
 @both_replication_backends
 def test_replicated_session_mutations_across_gateways(
-    three_by_three_backup_cluster, monkeypatch, request
+    three_by_three_backup_cluster, replicated_api
 ):
     cluster = three_by_three_backup_cluster
-    monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_urls[0])
-    monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
-    owner = request.getfixturevalue("stateful_api")
+    owner = replicated_api
     writer, finisher = (
         type(owner)(owner.s, url, None) for url in cluster.data_api_urls[1:]
     )
