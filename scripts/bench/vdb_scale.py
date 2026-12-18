@@ -2204,6 +2204,9 @@ def run(a):
                 sample=sample if profile_scans else None,
             )
             restart["after_repeat_s"] = clock() - t
+        # Capture deferred reads before the exhaustive audit can dominate I/O.
+        restart["through_search_devices"] = sample()["devices"]
+        restart["search_sample_s"] = clock() - t
         audit = getattr(a, "recovery_audit", "sample")
         if audit != "sample":
             save()

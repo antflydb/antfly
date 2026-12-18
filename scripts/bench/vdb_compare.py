@@ -2651,6 +2651,47 @@ def validation_diagnostics(r, device, intervals):
     return out
 
 
+def search_io(r, device, through, rows):
+    """Sum observed windows only. Stop destroys the first cgroup."""
+    restart = r.get("restart_observations", {})
+    if not {"through_search_devices", "search_sample_s"}.intersection(restart):
+        return {}
+    check(
+        0
+        < r["recovered_query_s"]
+        <= restart.get("device_sample_s", 0)
+        <= restart.get("after_repeat_s", restart.get("device_sample_s", 0))
+        <= restart.get("search_sample_s", 0)
+        < math.inf,
+        "invalid reopened search interval",
+    )
+    first = restart.get("through_query_devices", {}).get(device, {})
+    last = restart.get("through_search_devices", {}).get(device, {})
+    fields = ("rios", "wios", "rbytes", "wbytes")
+    check(
+        all(
+            type(sample.get(k)) is int and sample[k] >= 0
+            for sample in (through, first, last)
+            for k in fields
+        )
+        and all(first[k] <= last[k] for k in fields),
+        "missing or reset search counters",
+    )
+    # The first witness is already included in the cumulative restart sample.
+    total = {k: through[k] + last[k] for k in fields}
+    return {
+        "search_io": {
+            "load_through_validation": through,
+            "restart_through_witness": first,
+            "reopened_after_witness": {k: last[k] - first[k] for k in fields},
+            "observed_total": total,
+        },
+        "observed_search_reads_per_row": total["rios"] / rows,
+        "observed_search_read_bytes_per_row": total["rbytes"] / rows,
+        "observed_search_write_bytes_per_row": total["wbytes"] / rows,
+    }
+
+
 def validation_metrics(r, device, rows):
     keys = (
         "after_validation",
@@ -2676,6 +2717,7 @@ def validation_metrics(r, device, rows):
     return {
         "validation_s": r["validation_s"],
         "validation_io": extra[device],
+        **search_io(r, device, through[device], rows),
         **(
             {"reads_per_row_through_validation": through[device]["rios"] / rows}
             if "rios" in through[device]
@@ -3398,6 +3440,17 @@ def review_scan_edges(arm, parent, receipts, report):
         if parent:
             shares = report.get("scan_edge_share", [])
             if arm == "planned_elastic":
+                for metric in (
+                    "observed_search_reads_per_row",
+                    "observed_search_read_bytes_per_row",
+                ):
+                    if not (reference.get(metric, 0) > 0 and m.get(metric, 0) > 0):
+                        report["review"].append("missing_" + metric)
+                    elif m[metric] > reference[metric] or (
+                        metric == "observed_search_reads_per_row"
+                        and m[metric] == reference[metric]
+                    ):
+                        report["review"].append("no_saving_" + metric)
                 for side in (reference, m):
                     history = side.get("checkpoint_work", {})
                     work = history.get("work", {})

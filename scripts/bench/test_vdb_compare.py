@@ -1220,6 +1220,19 @@ class CompareTests(unittest.TestCase):
             )
             estats["work"]["published.delta.edge_hint_bytes"]["total"] = 34783232
             estats["events"]["extended_delta_edges"] = 1
+            self.assertIn("missing_observed_search_reads_per_row", elastic_review())
+            for side in (padded, elastic):
+                side[1].update(
+                    observed_search_reads_per_row=2,
+                    observed_search_read_bytes_per_row=4096,
+                )
+            self.assertIn("no_saving_observed_search_reads_per_row", elastic_review())
+            elastic[1]["observed_search_reads_per_row"] = 1
+            elastic[1]["observed_search_read_bytes_per_row"] += 1
+            self.assertIn(
+                "no_saving_observed_search_read_bytes_per_row", elastic_review()
+            )
+            elastic[1]["observed_search_read_bytes_per_row"] -= 1
             self.assertEqual([], elastic_review())
             estats["work"]["published.delta.scan_edge_bytes"]["max"] = 41 * 1024**2
             self.assertIn("invalid_edge_peak", elastic_review())
@@ -1619,6 +1632,45 @@ class CompareTests(unittest.TestCase):
                 self.assertAlmostEqual(
                     report["percent_vs_shipping"]["guest_write_bytes_per_row"], -10
                 )
+
+    def test_reopened_search_uses_fresh_cgroup_and_excludes_audit(self):
+        def devices(n):
+            return {"1:0": dict(rios=n, wios=n, rbytes=n * 4096, wbytes=n * 8192)}
+
+        def sample(n):
+            return dict(devices=devices(n), peak=512, disk_free=1024)
+
+        restart = dict(device_sample_s=5, through_query_devices=devices(3))
+        r = dict(
+            baseline=sample(10),
+            before_restart=sample(20),
+            after_validation=sample(30),
+            validation_s=7,
+            document_s=1,
+            recovered_ready_s=3,
+            recovered_query_s=4,
+            restart_observations=restart,
+            recovery_audit={"io": devices(1000)},
+        )
+
+        def metrics():
+            return validation_metrics(r, "1:0", 2)
+
+        self.assertNotIn("search_io", metrics())
+        restart.update(search_sample_s=10, after_repeat_s=9)
+        with self.assertRaisesRegex(ValueError, "search counters"):
+            metrics()
+        restart.update(through_search_devices=devices(8))
+        m = metrics()
+        self.assertEqual(m["search_io"]["observed_total"], devices(28)["1:0"])
+        self.assertEqual(m["search_io"]["reopened_after_witness"], devices(5)["1:0"])
+        self.assertEqual(m["observed_search_reads_per_row"], 14)
+        restart["through_search_devices"] = devices(2)
+        with self.assertRaisesRegex(ValueError, "search counters"):
+            metrics()
+        restart.update(through_search_devices=devices(8), search_sample_s=8)
+        with self.assertRaisesRegex(ValueError, "search interval"):
+            metrics()
 
     def test_charge_post_convergence_io_before_cgroup_restart(self):
         def sample(written):

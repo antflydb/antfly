@@ -6548,6 +6548,20 @@ the paired p95 interval even if early passes are slower. Profiles and
 guest samples can change resource contention. Use unprofiled receipts
 for release qualification.
 
+### Check for deferred reads
+
+`search_io` adds the selected guest device's counters from the load baseline
+through validation to the fresh restart cgroup's cumulative counters through
+the last search pass. The first restart witness is counted once. The remainder
+includes the serving checks and any effort sweep and warm repeats, including
+concurrent background work. Shutdown, the interval between cgroups and the
+exhaustive recovery audit are outside these windows. Compare identical search
+schedules. Historical receipts without the final sample have unknown coverage.
+
+The `planned_elastic` comparison against `planned_paired` requires fewer
+observed reads per inserted row across these windows without increased read
+bytes per row. Missing coverage requires review even if checkpoint reads fell.
+
 ### Restart audit
 
 Use `--recovery-audit documents` on every arm to scan the replacement

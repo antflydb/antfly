@@ -160,6 +160,7 @@ def performance(r, m):
         "checkpoints": m["checkpoints"],
         "peak_cgroup_bytes": m["peak_cgroup_bytes"],
         "guest_io": m["guest_io"],
+        "search_io": m.get("search_io"),
         "worker_windows": m["worker_windows"],
         "validation_windows": m.get("validation_windows"),
         "slowest_acknowledged_write": m.get("slowest_acknowledged_write"),
