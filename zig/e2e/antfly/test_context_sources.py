@@ -363,10 +363,10 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
                 offline_metadata=0 if recovered else None,
             )
 
-        def output_contains(title, *, excludes=""):
+        def output_contains(origin, title, *, excludes=""):
             response = session.get(
-                f"{base}/tables/{dependent}/documents/person",
-                params={"fields": "_artifacts.brief"},
+                f"{origin}/tables/{dependent}/documents/person",
+                params={"fields": "_artifacts.brief", "consistency": "read_index"},
                 timeout=10,
             )
             if response.status_code in (404, 503, 504):
@@ -385,7 +385,7 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
             dependent,
             inserts={"person": {"org": "acme", "body": "person one"}},
         )
-        assert wait_until(lambda: output_contains("Acme Alpha"), timeout_s=90), (
+        assert wait_until(lambda: output_contains(base, "Acme Alpha"), timeout_s=90), (
             echo_generator.inputs,
             echo_generator.errors,
             cluster.debug_logs(),
@@ -396,9 +396,17 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
             cluster.restart_cold_majority(metadata=True)
             cluster.restart_cold_majority(metadata=False)
             base = cluster.data_api_urls[1]
+
+        # The publisher can be current while another voter missed promotion
+        # of the dependency intent. Check every surviving gateway.
+        survivors = cluster.data_api_urls[1:] if cold else cluster.data_api_urls
         write_title("Acme Beta", recovered=cold)
         assert wait_until(
-            lambda: output_contains("Acme Beta", excludes="Acme Alpha"), timeout_s=90
+            lambda: all(
+                output_contains(origin, "Acme Beta", excludes="Acme Alpha")
+                for origin in survivors
+            ),
+            timeout_s=90,
         ), (echo_generator.inputs, echo_generator.errors, cluster.debug_logs())
 
         artifacts = f"{base}/tables/{dependent}/artifacts"
@@ -411,34 +419,36 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
             return {item["name"]: item["kind"] for item in catalog["artifacts"]}
 
         assert listed()["brief"] == "asset"
-        path = (
-            f"{base}/tables/{dependent}/documents/person/artifacts/brief/dependencies"
-        )
+        last_pending = {}
 
-        last_pending = None
-
-        def current_dependencies():
-            nonlocal last_pending
+        def current_dependencies(origin):
             response = session.get(
-                path,
+                f"{origin}/tables/{dependent}/documents/person/artifacts/brief/dependencies",
                 params={"freshness": "require_current", "wait_timeout_ms": 5000},
                 timeout=10,
             )
             if response.status_code == 409:
-                last_pending = response.json()
-                assert last_pending["error"] == "artifact_not_current"
+                last_pending[origin] = response.json()
+                assert last_pending[origin]["error"] == "artifact_not_current"
                 return None
             response.raise_for_status()
             return response.json()
 
-        current = wait_until(current_dependencies, timeout_s=60)
-        assert current is not None, (last_pending, cluster.debug_logs())
-        assert current["current"] is True
-        assert current["freshness"]["state"] == "current"
-        assert current["versions"]
-        assert [(item["name"], item["tracking"]) for item in current["sources"]] == [
-            ("orgs", "live")
-        ]
+        for voter in survivors:
+            current = wait_until(
+                lambda voter=voter: current_dependencies(voter), timeout_s=60
+            )
+            assert current is not None, (
+                voter,
+                last_pending.get(voter),
+                cluster.debug_logs(),
+            )
+            assert current["current"] is True
+            assert current["freshness"]["state"] == "current"
+            assert current["versions"]
+            assert [
+                (item["name"], item["tracking"]) for item in current["sources"]
+            ] == [("orgs", "live")]
         impact = session.post(
             f"{base}/tables/{source}/dependencies/impact",
             json={"key": "org", "limit": 50},

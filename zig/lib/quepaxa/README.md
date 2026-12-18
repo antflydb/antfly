@@ -583,7 +583,13 @@ inbox notices by digest, so a new source worker can retry delivery after
 a lost acknowledgment. The [shared context test](../../e2e/antfly/test_context_sources.py)
 reopens only a cold majority of metadata and data voters, leaving the original
 gateway offline. Updating the source alone rebuilds the dependent artifact
-on both engines. [Data runtime](../../pkg/antfly/src/data/runtime.zig)
+on both engines. Each surviving gateway must return the new artifact on a
+read-index request and report current dependency history. During replay,
+a voter may receive a publication before it mounts the enrichment definition.
+[Ordered apply](../../pkg/antfly-embedded/src/storage/db/db.zig) checks the
+output digest against the durable intent in the artifact transaction.
+A missing or superseded intent rejects a context-bound publication even on
+a voter without a local worker. [Data runtime](../../pkg/antfly/src/data/runtime.zig)
 
 The [artifact queue](../../pkg/antfly/src/storage/artifact_publication_dispatch.zig)
 shares a live attempt receipt only for the same group, namespace, command

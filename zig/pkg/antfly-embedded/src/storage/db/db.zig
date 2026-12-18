@@ -38822,7 +38822,7 @@ pub const DB = struct {
                 try guard.prepared.bindDagPublication(txn, guard.command);
                 try guard.stageMetadata(alloc, txn);
                 if (guard.command.producer_kind == .resolver) try @import("artifact_publication_resolution.zig").stageHandoff(alloc, txn, guard.command);
-                try guard.db.promoteContextIntentsTxn(alloc, txn, guard.command);
+                try DB.promoteContextIntentsTxn(alloc, txn, guard.command);
                 try DB.completeArtifactUpload(txn, guard.upload, .{ .term = guard.position.raft.term, .index = guard.position.raft.index });
                 try guard.db.stageRestoreStagingReplicationOutbox(txn, guard.replication_payload);
             }
@@ -39018,8 +39018,9 @@ pub const DB = struct {
     /// Inside an ordered publication's commit, on every replica: promote the
     /// context publish intent recorded for each published asset output (by
     /// exact output digest), so dependency state lands with the artifact.
-    fn promoteContextIntentsTxn(self: *DB, alloc: Allocator, txn: anytype, command: anytype) !void {
-        if (!self.core.index_manager.hasAssetContextSources()) return;
+    /// A follower can replay this before mounting its enrichment definitions.
+    /// Only the ordered command and transactional state may decide promotion.
+    fn promoteContextIntentsTxn(alloc: Allocator, txn: anytype, command: anytype) !void {
         // Only context-bound enrichment outputs carry an execution identity
         // (their rendered context). Their dependency state must land with
         // them: an intent superseded by a newer source change (or missing)
@@ -183501,11 +183502,7 @@ test "db ordered context-bound publication requires its promoted dependency inte
     defer tmp.cleanup();
     var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
     defer db.close();
-    const declaration = try contextSourcesTestDeclarationAlloc(alloc,
-        \\{"peers":{"query":{"filter_query":{"field":"org","term":{"$source":"/org"}}},"fields":["title"],"max_documents":10}}
-    );
-    defer alloc.free(declaration);
-    try db.addEnrichment(.{ .name = "summary", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}", .context_sources_json = declaration });
+    try std.testing.expect(!db.core.index_manager.hasAssetContextSources());
     const output_key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:a", "asset", "summary");
     defer alloc.free(output_key);
     const source = publication.Source{ .document_key = "doc:a", .content_digest = @splat(1), .timestamp = 1, .input_position = null };
@@ -183516,10 +183513,31 @@ test "db ordered context-bound publication requires its promoted dependency inte
     // Context-bound output with no intent for these bytes (superseded or
     // never recorded): the publication must not commit.
     command.execution_identity = @splat(3);
-    try std.testing.expectError(error.EnrichmentSourceChanged, db.promoteContextIntentsTxn(alloc, &txn, command));
+    try std.testing.expectError(error.EnrichmentSourceChanged, DB.promoteContextIntentsTxn(alloc, &txn, command));
     // Outputs that are not context-bound keep the old, optional promotion.
     command.execution_identity = null;
-    try db.promoteContextIntentsTxn(alloc, &txn, command);
+    try DB.promoteContextIntentsTxn(alloc, &txn, command);
+
+    // Replay registration, intent and publication before the follower mounts
+    // the definition. A skipped promotion leaves version zero on this voter.
+    const deps = @import("enrichment/context_dependency_store.zig");
+    var reader = deps.TxnReader(@TypeOf(txn)){ .txn = &txn };
+    var plan = deps.Plan.init(alloc);
+    defer plan.deinit();
+    const capture = try deps.planRegister(alloc, reader.reader(), &plan, "doc:a", "summary", &.{}, @splat(1));
+    try deps.applyPlanToTxn(&txn, &plan);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(effect.value.?, &digest, .{});
+    var intent = deps.Plan.init(alloc);
+    defer intent.deinit();
+    try deps.planPublishIntent(alloc, reader.reader(), &intent, "doc:a", "summary", digest, .{ .capture = capture, .tuples = &.{}, .input_fingerprint = @splat(9), .published_at_ms = 5 });
+    try deps.applyPlanToTxn(&txn, &intent);
+    command.execution_identity = @splat(3);
+    try DB.promoteContextIntentsTxn(alloc, &txn, command);
+    var state = (try deps.loadState(alloc, reader.reader(), null, "doc:a", "summary")).?;
+    defer state.deinit(alloc);
+    try std.testing.expectEqual(deps.Freshness.current, state.freshness);
+    try std.testing.expectEqual(@as(u64, 1), state.published_version);
 }
 
 test "db replicated inbox apply splits high fan-out notices across bounded commands" {
