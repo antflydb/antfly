@@ -5738,6 +5738,53 @@ persistence varies substantially even at similar fault counts. A first
 batch delay remains without forced eviction. These are isolated batch
 timings, unsuitable for estimating sustained ingestion throughput.
 
+### Separating mutation and WAL patch costs
+
+On `e4503bbd5a` the ungrouped streaming loop forwards the caller's
+profiling clock and counts a routed insert once. Earlier streaming
+routing and leaf mutation timers could read zero regardless of work.
+The first batch of round three took 9–13 ms routing with natural cache
+state, 115–122 ms loading split inputs and 180–197 ms finalizing splits.
+Patch preparation took 572–581 ms. The durable append took 5 ms in one
+run and 1,254 ms in the other. With forced eviction the same four splits
+spent 898–907 ms loading inputs and 600–612 ms finalizing children.
+Partitioning took less than 10 ms in both natural runs.
+
+Use `layouts-prime` in place of `layouts-capture` in both commands
+above, with a fresh output directory. This keeps normal cache behavior
+in all four runs. The two inner runs set
+`ANTFLY_EXPERIMENT_CAPTURE_PAGE_PLAN=1`. The planner advises up to
+8 MiB per source commit from the first 1,024 sorted keys, skips newer
+overlay values and tombstones, and yields to storage read pressure.
+WAL encoding, authentication and publication still resolve each base
+through the usual path. Advice bytes are separate from device reads.
+
+Check the first batch after each checkpoint and the total across all
+24 batches. The routing and mutation counters cover parts of the apply
+interval. Split timers nest inside leaf mutation. Persistence includes
+patch construction, durable append, handoff, publication and cleanup.
+The report matches capture stages by source sequence. It rejects
+missing phases and a planned run with no accepted advice.
+
+The Linux run at `9e0de42fac` used 4 vCPUs, 8 GiB and 300 read IOPS.
+Times below sum the 24 foreground batches. Lifecycle reads include
+the pinned reader, checkpoint, inter-stage queries and reopen.
+
+| Run | Patch preparation (ms) | WAL append (ms) | Batch total (ms) | Ingest reads | Lifecycle reads |
+|---|---:|---:|---:|---:|---:|
+| Control | 1,686 | 1,817 | 6,635 | 1,109 | 2,994 |
+| Plan | 1,533 | 2,918 | 7,560 | 1,068 | 2,953 |
+| Plan | 1,521 | 183 | 4,814 | 1,070 | 2,955 |
+| Control | 1,679 | 95 | 4,880 | 1,113 | 2,998 |
+
+Each planned run advised 5,603,328 bytes. All four runs read
+99,692,544 device bytes, wrote 131,919,872 device bytes and produced
+27,476,670 WAL bytes and 104,320,649 checkpoint bytes. Ordered results
+matched at every boundary through reopen. Both planned runs reduced
+patch CPU-plus-wait time and read count. The spread in durable append
+times precludes a conclusion about throughput. This optimization does
+not reduce checkpoint write amplification. Keep it opt-in.
+
 ### Competing for directory retention during checkpoint output
 
 The 1M trial at `e60fc83a19` spent 256.9 seconds preparing scan blocks

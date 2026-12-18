@@ -572,7 +572,8 @@ def compare_sampling(
 def batch_trace(section):
     lines = section.splitlines()
     rows = [line for line in lines if line.startswith("quick_batch ")]
-    if len(rows) != 8:
+    phases = [line for line in lines if line.startswith("quick_batch_phases ")]
+    if len(rows) != 8 or len(phases) not in (0, 8):
         raise ValueError("incomplete batch trace")
     batches = []
     for i, row in enumerate(rows):
@@ -593,15 +594,99 @@ def batch_trace(section):
                 "splits": splits,
             }
         )
+        if phases:
+            keys = (
+                "capture_ns",
+                "capture_faults",
+                "apply_faults",
+                "persist_faults",
+                "routing_ns",
+                "mutate_leaf_ns",
+                "split_ns",
+                "refresh_ns",
+                "split_load_ns",
+                "split_partition_ns",
+                "split_finalize_ns",
+            )
+            fields = one(
+                [phases[i]],
+                f"quick_batch_phases batch={i} "
+                + " ".join(k + r"=(\d+)" for k in keys),
+            )
+            data = dict(zip(keys, map(int, fields.groups()), strict=True))
+            if (
+                data["capture_ns"] > mutate
+                or sum(data[k] for k in keys if k.endswith("_faults")) != faults
+            ):
+                raise ValueError("inconsistent batch phases")
+            if not data["routing_ns"] or not data["mutate_leaf_ns"]:
+                raise ValueError("missing streaming insert clock")
+            batches[-1].update(data)
     ingest = one(lines, r"quick_ingest rows=1024 ns=([1-9]\d*) rows_s=\d+")
     if sum(b["ns"] for b in batches) > int(ingest[1]):
         raise ValueError("batch time exceeds ingest")
     return batches
 
 
-def compare_capture(folder):
+def attach_persistence(section, batches):
+    # Source sequence joins the writer's own capture to its timed insert.
+    boundary = int(section.split()[0])
+    rows = [line for line in section.splitlines() if "dense capture stages " in line]
+    if len(rows) != len(batches):
+        raise ValueError("incomplete persistence trace")
+    keys = (
+        "patch_ns",
+        "wal_ns",
+        "handoff_ns",
+        "publication_ns",
+        "cleanup_ns",
+        "total_ns",
+    )
+    for i, (batch, row) in enumerate(zip(batches, rows, strict=True), 1):
+        fields = one(
+            [row],
+            rf".*dense capture stages batch=\d+ sequence={boundary + i * 128} completed=true "
+            + " ".join(k + r"=(\d+)" for k in keys),
+        )
+        stages = dict(zip(keys, map(int, fields.groups()), strict=True))
+        if (
+            sum(stages[k] for k in keys[:-1]) > stages["total_ns"]
+            or stages["total_ns"] > batch["persist_ns"]
+        ):
+            raise ValueError("inconsistent persistence timers")
+        batch["persistence"] = stages
+
+
+def capture_hints(section, planned):
+    boundary = int(section.split()[0])
+    rows = [line for line in section.splitlines() if "dense capture plan " in line]
+    if len(rows) != (8 if planned else 0):
+        raise ValueError("unexpected capture hint schedule")
+    total = 0
+    for i, row in enumerate(rows, 1):
+        fields = one(
+            [row],
+            rf".*dense capture plan sequence={boundary + i * 128} hints=(\d+) hint_bytes=(\d+)",
+        )
+        calls, size = map(int, fields.groups())
+        if (
+            bool(calls) != bool(size)
+            or size > 8 * 1024 * 1024
+            or size > calls * 1024 * 1024
+            or calls * 4096 > size
+        ):
+            raise ValueError("capture hints outside byte budget")
+        total += size
+    return total
+
+
+def compare_capture(folder, *, planned=False):
     read = verified_reader(folder)
-    order = ["natural", "evict", "evict", "natural"]
+    order = (
+        ["natural", "prime", "prime", "natural"]
+        if planned
+        else ["natural", "evict", "evict", "natural"]
+    )
     if read("order").split() != order:
         raise ValueError("unexpected capture schedule")
     signatures = set()
@@ -623,8 +708,15 @@ def compare_capture(folder):
             text.split("quick_cycle start=")[1:], metrics["cycles"], strict=True
         ):
             batches = batch_trace(section)
+            if ("capture_ns" in batches[0]) != ("quick_batch_phases " in text):
+                raise ValueError("missing phase cycle")
+            if planned and "capture_ns" not in batches[0]:
+                raise ValueError("missing phase timings")
+            cycle["capture hint bytes"] = capture_hints(section, arm == "prime")
+            if "capture_ns" in batches[0]:
+                attach_persistence(section, batches)
             cycle["batches"] = batches
-            work.extend((b["loads"], b["splits"]) for b in batches)
+            work.extend((b["loads"], b["splits"], "capture_ns" in b) for b in batches)
         signatures.add(
             (
                 sample,
@@ -633,7 +725,11 @@ def compare_capture(folder):
                 tuple(work),
             )
         )
-        trials.append({"policy": arm, **metrics})
+        if arm == "prime" and not any(
+            c["capture hint bytes"] for c in metrics["cycles"]
+        ):
+            raise ValueError("capture planner inactive")
+        trials.append({**metrics, "policy": arm})
     if len(signatures) != 1:
         raise ValueError("changed rankings, input, writer work or checkpoint layout")
     return {"diagnostic_only": True, "ordered": ids, "trials": trials}
@@ -785,8 +881,15 @@ def compare_wal(folder, planned, *, short=False):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "layouts-capture":
-        print(json.dumps(compare_capture(Path(sys.argv[2])), indent=2))
+    if len(sys.argv) == 3 and sys.argv[1] in ("layouts-capture", "layouts-prime"):
+        print(
+            json.dumps(
+                compare_capture(
+                    Path(sys.argv[2]), planned=sys.argv[1] == "layouts-prime"
+                ),
+                indent=2,
+            )
+        )
         sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] in (
         "layouts-wal",

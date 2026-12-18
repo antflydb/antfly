@@ -75,6 +75,23 @@ class TestCycles(unittest.TestCase):
             for i in range(8)
         )
         self.assertEqual(7, batch_trace(text)[-1]["faults"])
+        traced = (
+            text
+            + "\n"
+            + "\n".join(
+                f"quick_batch_phases batch={i} capture_ns=2 capture_faults=0 apply_faults={i} persist_faults=0 routing_ns=1 mutate_leaf_ns=4 split_ns=3 refresh_ns=2 split_load_ns=1 split_partition_ns=1 split_finalize_ns=1"
+                for i in range(8)
+            )
+        )
+        self.assertEqual(7, batch_trace(traced)[-1]["apply_faults"])
+        for bad in (
+            traced.replace("capture_ns=2", "capture_ns=8"),
+            traced.replace("routing_ns=1", "routing_ns=0"),
+            traced.replace("apply_faults=7", "apply_faults=4"),
+            traced.rsplit("\n", 1)[0],
+        ):
+            with self.assertRaises(ValueError):
+                batch_trace(bad)
         for bad in (
             text.replace("batch=7", "batch=3"),
             text.replace("ns=90", "ns=79"),
@@ -83,6 +100,42 @@ class TestCycles(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 batch_trace(bad)
+
+    def test_capture_advice_requires_bounded_matching_batches(self):
+        from summarize_hbc_nodes import capture_hints
+
+        section = "25600 rows=1024\n" + "\n".join(
+            f"info: dense capture plan sequence={25600 + 128 * i} hints=2 hint_bytes=8192"
+            for i in range(1, 9)
+        )
+        self.assertEqual(65536, capture_hints(section, True))
+        with self.assertRaises(ValueError):
+            capture_hints(section, False)
+        for bad in (
+            section.replace("25728", "25856"),
+            section.replace("hints=2", "hints=0"),
+            section.replace("8192", "3000000"),
+            section.replace("2 hint_bytes=8192", "10 hint_bytes=10000000"),
+        ):
+            with self.assertRaises(ValueError):
+                capture_hints(bad, True)
+
+    def test_source_capture_must_match_batch_and_durable_interval(self):
+        from summarize_hbc_nodes import attach_persistence
+
+        text = "25600 rows=1024\ninfo: dense capture stages batch=4 sequence=25728 completed=true patch_ns=3 wal_ns=4 handoff_ns=1 publication_ns=2 cleanup_ns=1 total_ns=12"
+        batches = [{"persist_ns": 14}]
+        attach_persistence(text, batches)
+        self.assertEqual(4, batches[0]["persistence"]["wal_ns"])
+        for bad in (
+            text.replace("25728", "25856"),
+            text.replace("true", "false"),
+            text.replace("total_ns=12", "total_ns=15"),
+            text.replace("patch_ns=3", "patch_ns=9"),
+            text.splitlines()[0],
+        ):
+            with self.assertRaises(ValueError):
+                attach_persistence(bad, batches)
 
     def test_reopen_reports_require_consistent_phases(self):
         original = receipt()
