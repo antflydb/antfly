@@ -56,7 +56,9 @@ for a physical v1 or v2 deployment and optional `GREPSTEIN_CACHE_ORIGINALS=true`
 for version-checked, generation-pinned originals only.
 
 Admin verifies the signed IAP assertion against `GREPSTEIN_IAP_AUDIENCE` and
-allows only ajroetker@antfly.io. The value `disabled` serves only 404 during
+requires a signed Antfly workspace email. IAP grants the backend accessor role
+to `group:engineering@antfly.io`. Check for broader inherited grants before
+activation. Each correction and operation uses the signed individual email. The value `disabled` serves only 404 during
 bootstrap. Provide a private journal in `GREPSTEIN_REVIEW_TABLE`, a transaction
 key in `GREPSTEIN_REVIEW_API_KEY` and a separate reprocessing key in
 `GREPSTEIN_OPERATOR_KEY`. Never configure `GREPSTEIN_REVIEWERS` here.
@@ -69,7 +71,7 @@ Discovery visits four sources per batch and up to 100 units per source. Its
 recovery share describes just that batch. Use the sealed publication check
 for corpus-wide qualification. The selected document retry can incur OCR
 charges. Deploy the Antfly server with exact_key support on all nodes before
-enabling selective retries. RC.6 lacks this option and rejects the request.
+enabling selective retries with `GREPSTEIN_EXACT_KEY=true` on admin. RC.6 lacks this option and rejects the request.
 The dashboard never falls back to forced regeneration. A backfill starts paused, with an exclusive lower key, inclusive upper
 key and up to 20 records per shard per advance. Check job status after an
 ambiguous response before retrying. Cloud usage, daily cost and import views

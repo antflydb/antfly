@@ -113,13 +113,16 @@ func TestSignedAdmin(t *testing.T) {
 		if token == "other" {
 			a += "1"
 		}
-		email := reviewerEmail
+		email := "Engineer@antfly.io"
+		if token == "missing" {
+			email = ""
+		}
 		if token == "stranger" {
 			email = "other@example.com"
 		}
 		return &idtoken.Payload{Issuer: "https://cloud.google.com/iap", Audience: a, Subject: "google:1", IssuedAt: now, Expires: now + 600, Claims: map[string]any{"email": email}}, nil
 	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Context().Value(iapIdentity{}) != reviewerEmail {
+		if r.Context().Value(iapIdentity{}) != "engineer@antfly.io" {
 			t.Fatal("wrong actor")
 		}
 		w.WriteHeader(204)
@@ -127,10 +130,10 @@ func TestSignedAdmin(t *testing.T) {
 	for _, test := range []struct {
 		jwt, origin string
 		want        int
-	}{{"", adminURL, 403}, {"bad", adminURL, 403}, {"other", adminURL, 403}, {"stranger", adminURL, 403}, {"valid", webURL, 403}, {"valid", adminURL, 204}} {
+	}{{"", adminURL, 403}, {"bad", adminURL, 403}, {"other", adminURL, 403}, {"missing", adminURL, 403}, {"stranger", adminURL, 403}, {"valid", webURL, 403}, {"valid", adminURL, 204}} {
 		r := httptest.NewRequest("POST", adminURL+"/api/reviews", nil)
 		r.Header.Set("X-Goog-IAP-JWT-Assertion", test.jwt)
-		r.Header.Set("X-Goog-Authenticated-User-Email", reviewerEmail)
+		r.Header.Set("X-Goog-Authenticated-User-Email", "spoof@antfly.io")
 		r.Header.Set("Origin", test.origin)
 		r.Header.Set("X-Grepstein-Action", "review")
 		w := httptest.NewRecorder()
@@ -201,7 +204,7 @@ func TestOperatorIsolation(t *testing.T) {
 	r := httptest.NewRequest("POST", "/api/operations", strings.NewReader(`{"action":"start","confirm":"start","pipeline":"v2","to":"b"}`))
 	r.Header.Set("X-Grepstein-Action", "operate")
 	w := httptest.NewRecorder()
-	o.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), iapIdentity{}, reviewerEmail)))
+	o.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), iapIdentity{}, "engineer@antfly.io")))
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"job_id":"18446744073709551615"`) {
 		t.Fatal(w.Code, w.Body.String())
 	}
@@ -293,7 +296,12 @@ func TestSelectiveRetryScope(t *testing.T) {
 	}))
 	defer srv.Close()
 	o := adminOps{collection: explorerCollection{Table: "docs", tableURL: srv.URL + "/tables/docs"}, operator: "restricted", client: srv.Client()}
-	if _, err := o.execute(t.Context(), operation{Action: "retry", Pipeline: "v2", ID: "doc:b", Selection: "needs_review"}, true); err != nil {
+	retry := operation{Action: "retry", Pipeline: "v2", ID: "doc:b", Selection: "needs_review"}
+	if _, err := o.execute(t.Context(), retry, true); err != errOperation {
+		t.Fatalf("retry without server support: %v", err)
+	}
+	o.exactKey = true
+	if _, err := o.execute(t.Context(), retry, true); err != nil {
 		t.Fatal(err)
 	}
 	for _, cmd := range []operation{{Action: "advance", Job: "2", Pipeline: "v2"}, {Action: "start", Pipeline: "v2", Selection: "needs_review", To: "z"}} {

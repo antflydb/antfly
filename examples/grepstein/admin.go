@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
@@ -41,7 +42,17 @@ import (
 //go:embed admin.js
 var adminJS string
 
-const reviewerEmail = "ajroetker@antfly.io"
+// IAP authorizes the engineering group on this backend. Preserve each
+// signed principal for attribution and reject non-workspace identities.
+var workspaceEmail = regexp.MustCompile(`^[a-z0-9][a-z0-9._+-]*@antfly[.]io$`)
+
+func iapActor(ctx context.Context) string {
+	email, _ := ctx.Value(iapIdentity{}).(string)
+	if !workspaceEmail.MatchString(email) {
+		return ""
+	}
+	return email
+}
 
 var adminLog = slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
@@ -79,7 +90,13 @@ func behindIAP(aud string, verify verifyAssertion, next http.Handler) http.Handl
 		defer cancel()
 		p, err := verify(ctx, jwt, aud)
 		now := time.Now().Unix()
-		if err != nil || p == nil || p.Audience != aud || p.Issuer != "https://cloud.google.com/iap" || p.Subject == "" || p.IssuedAt > now+30 || p.Expires <= now || p.Expires <= p.IssuedAt || p.Expires-p.IssuedAt > 660 || p.Claims["email"] != reviewerEmail {
+		if err != nil || p == nil || p.Audience != aud || p.Issuer != "https://cloud.google.com/iap" || p.Subject == "" || p.IssuedAt > now+30 || p.Expires <= now || p.Expires <= p.IssuedAt || p.Expires-p.IssuedAt > 660 {
+			denied()
+			return
+		}
+		email, _ := p.Claims["email"].(string)
+		email = strings.ToLower(email)
+		if !workspaceEmail.MatchString(email) {
 			denied()
 			return
 		}
@@ -88,9 +105,9 @@ func behindIAP(aud string, verify verifyAssertion, next http.Handler) http.Handl
 				denied()
 				return
 			}
-			adminLog.Info("Grepstein administrative request", "actor", reviewerEmail, "subject", p.Subject, "path", r.URL.Path)
+			adminLog.Info("Grepstein administrative request", "actor", email, "subject", p.Subject, "path", r.URL.Path)
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), iapIdentity{}, reviewerEmail)))
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), iapIdentity{}, email)))
 	})
 }
 func validAdminAction(r *http.Request) bool {
@@ -123,7 +140,7 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 	if !audiencePattern.MatchString(aud) || c.ID == "" || reviewHandler(c.tableURL, client) == nil || os.Getenv("GREPSTEIN_REVIEWERS") != "" {
 		return nil, errors.New("admin requires IAP, a dedicated reviewer key and a private journal")
 	}
-	ops := adminOps{collection: c, client: client, operator: os.Getenv("GREPSTEIN_OPERATOR_KEY"), jobs: os.Getenv("GREPSTEIN_RUN_JOBS")}
+	ops := adminOps{exactKey: os.Getenv("GREPSTEIN_EXACT_KEY") == "true", collection: c, client: client, operator: os.Getenv("GREPSTEIN_OPERATOR_KEY"), jobs: os.Getenv("GREPSTEIN_RUN_JOBS")}
 	if ops.jobs != "" {
 		if !regexp.MustCompile(`^projects/[a-z0-9-]+/locations/[a-z0-9-]+/jobs/grepstein-$`).MatchString(ops.jobs) {
 			return nil, errors.New("invalid job prefix")
@@ -140,7 +157,7 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 	m.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'; base-uri 'none'")
-		fmt.Fprint(w, strings.Replace(strings.Replace(explorerHTML, "<h1>Grepstein</h1>", `<small>PRIVATE · `+reviewerEmail+`</small><h1>Grepstein operations</h1><section id="operations"></section><h2>Find a document</h2>`, 1), "</html>", `<script src="/admin.js"></script></html>`, 1))
+		fmt.Fprint(w, strings.Replace(strings.Replace(explorerHTML, "<h1>Grepstein</h1>", `<small>PRIVATE · `+html.EscapeString(iapActor(r.Context()))+`</small><h1>Grepstein operations</h1><section id="operations"></section><h2>Find a document</h2>`, 1), "</html>", `<script src="/admin.js"></script></html>`, 1))
 	})
 	m.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
@@ -148,6 +165,7 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 	})
 	m.HandleFunc("GET /admin.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
+		fmt.Fprintf(w, "globalThis.grepsteinExactKey=%t;\n", ops.exactKey)
 		fmt.Fprint(w, adminJS)
 	})
 	m.Handle("/api/operations", ops)
@@ -156,6 +174,7 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 }
 
 type adminOps struct {
+	exactKey       bool
 	collection     explorerCollection
 	client, run    *http.Client
 	operator, jobs string
@@ -179,8 +198,8 @@ func (o adminOps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(405)
 		return
 	}
-	actor, _ := r.Context().Value(iapIdentity{}).(string)
-	if actor != reviewerEmail {
+	actor := iapActor(r.Context())
+	if actor == "" {
 		w.WriteHeader(403)
 		return
 	}
@@ -230,7 +249,7 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 	if !write {
 		switch cmd.Action {
 		case "overview":
-			out := map[string]any{"collection": c.ID, "reviewer": reviewerEmail, "jobs": o.jobs != "", "operator": o.operator != "", "text_index": c.TextIndex}
+			out := map[string]any{"collection": c.ID, "reviewer": iapActor(ctx), "jobs": o.jobs != "", "operator": o.operator != "", "text_index": c.TextIndex}
 			for _, name := range []string{"v1", "v2"} {
 				pipeline, _ := selectPipeline(name)
 				for _, idx := range []string{pipeline.pages, pipeline.text} {
@@ -337,7 +356,7 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 		}
 		return post(path+"/"+cmd.Action, map[string]any{})
 	case "retry":
-		if !validDocumentID(cmd.ID) || cmd.Selection != "incomplete" && cmd.Selection != "needs_review" {
+		if !o.exactKey || !validDocumentID(cmd.ID) || cmd.Selection != "incomplete" && cmd.Selection != "needs_review" {
 			return nil, errOperation
 		}
 		// The single-document route forces regeneration and ignores selection.

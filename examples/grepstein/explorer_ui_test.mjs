@@ -263,7 +263,7 @@ test("admin reports native readiness and confirms the actual job scope", async (
   const calls = [];
   const context = vm.createContext({
     document: {querySelector: () => root, createElement: tag => new Element(tag)},
-    URLSearchParams, confirm: () => true,
+    grepsteinExactKey: true, URLSearchParams, confirm: () => true,
     fetch: async (url, options) => {
       if (options.body) calls.push(JSON.parse(options.body));
       return reply({alias:"unavailable", document_text:{readiness_state:"ready", milestones:{queryable:{reached:true}},doc_count:8},document_text_v2:null});
@@ -277,4 +277,14 @@ test("admin reports native readiness and confirms the actual job scope", async (
   find("Retry ").children[0].value="needs_review";
   await find("Create paused job").onclick();
   assert.equal(calls[0].selection,"incomplete");
+});
+
+test("admin hides selective retry on older servers", () => {
+  const root = new Element();
+  const context = vm.createContext({
+    document: {querySelector: () => root, createElement: tag => new Element(tag)},
+  });
+  vm.runInContext(readFileSync(new URL("./admin.js",import.meta.url),"utf8"),context);
+  assert.ok(!descendants(root).some(el => el.textContent === "Retry selected document"));
+  assert.ok(descendants(root).some(el => el.textContent?.startsWith("Single-document retry is disabled")));
 });
