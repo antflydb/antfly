@@ -16,19 +16,47 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
 	"unicode/utf8"
 )
 
+type pageRegion struct {
+	BBox [4]float64 `json:"bbox"`
+}
+
+type pageRegionsList []pageRegion
+
+// The outer JSON decoder validates the complete value. Decode only the
+// visible prefix so dense pages cannot expand into unbounded Go slices.
+func (regions *pageRegionsList) UnmarshalJSON(raw []byte) error {
+	if bytes.Equal(raw, []byte("null")) {
+		*regions = nil
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') {
+		return errors.New("invalid text regions")
+	}
+	*regions = nil
+	for len(*regions) < 128 && dec.More() {
+		var region pageRegion
+		if err := dec.Decode(&region); err != nil {
+			return err
+		}
+		*regions = append(*regions, region)
+	}
+	return nil
+}
+
 type pageGeometry struct {
-	Page    int       `json:"page_number"`
-	Box     []float64 `json:"page_bbox"`
-	Regions []struct {
-		BBox []float64 `json:"bbox"`
-	} `json:"text_regions"`
+	Page    int             `json:"page_number"`
+	Box     [4]float64      `json:"page_bbox"`
+	Regions pageRegionsList `json:"text_regions"`
 }
 
 // Fetch coordinates only for the opened page. The first query skips preceding
@@ -43,21 +71,36 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 			http.Error(w, "Invalid page", 400)
 			return
 		}
+		conflict := func() { http.Error(w, "Page changed or unavailable", 409) }
+		failed := func() { http.Error(w, "Page lookup failed", 502) }
 		source := func() (int, string, bool) {
 			var h http.Header
 			raw, err := corpusRequestHeaders(r.Context(), client, "GET", c.tableURL+"/documents/"+url.PathEscape(id)+"?fields=version,metadata,mime_type", nil, nil, &h)
 			var doc reviewSource
 			rev := h.Get("X-Antfly-Version")
-			if err != nil || json.Unmarshal(raw, &doc) != nil || doc.Version != version || rev == "" {
+			var upstream *corpusHTTPError
+			if errors.As(err, &upstream) && upstream.StatusCode == 404 {
+				conflict()
+				return 0, "", false
+			}
+			revision, parseErr := strconv.ParseUint(rev, 10, 64)
+			if err != nil || json.Unmarshal(raw, &doc) != nil || parseErr != nil || revision == 0 {
+				failed()
+				return 0, "", false
+			}
+			if doc.Version != version {
+				conflict()
 				return 0, "", false
 			}
 			first, ok := doc.window(page)
-			return page - first + 1, rev, ok
+			if !ok || page-first >= 100 {
+				conflict()
+				return 0, "", false
+			}
+			return page - first + 1, rev, true
 		}
-		conflict := func() { http.Error(w, "Page changed or unavailable", 409) }
 		local, rev, ok := source()
-		if !ok || local > 100 {
-			conflict()
+		if !ok {
 			return
 		}
 		children := map[string]any{"level": "unit", "parent": map[string]string{"level": "source", "id": id}}
@@ -80,26 +123,32 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 			}
 			raw, err := corpusRequestWithContext(r.Context(), client, "POST", c.tableURL+"/query", body)
 			var res struct {
+				Errors    bool
 				Responses []struct {
 					Status   int
 					Error    json.RawMessage
 					Snapshot string `json:"remote_snapshot"`
 					Hits     struct {
 						Hits []struct {
-							Sort   []string `json:"_sort"`
-							Source struct {
+							Hierarchy struct{ Artifact struct{ Name string } }
+							Sort      []string `json:"_sort"`
+							Source    struct {
 								Geometry pageGeometry `json:"provenance"`
 							} `json:"_source"`
 						}
 					}
 				}
 			}
-			if err != nil || json.Unmarshal(raw, &res) != nil || len(res.Responses) != 1 {
-				http.Error(w, "Page lookup failed", 502)
+			if err != nil || json.Unmarshal(raw, &res) != nil || res.Errors || len(res.Responses) != 1 {
+				failed()
 				return
 			}
 			group := res.Responses[0]
-			if group.Status != 200 || len(group.Hits.Hits) != n || (len(group.Error) > 0 && string(group.Error) != "null") || (body["remote_snapshot"] != nil && body["remote_snapshot"] != group.Snapshot) {
+			if group.Status != 200 || (len(group.Error) > 0 && string(group.Error) != "null") {
+				failed()
+				return
+			}
+			if len(group.Hits.Hits) != n || (body["remote_snapshot"] != nil && body["remote_snapshot"] != group.Snapshot) {
 				conflict()
 				return
 			}
@@ -116,12 +165,17 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 				continue
 			}
 			geometry := hit.Source.Geometry
-			if current, v, ok := source(); !ok || current != local || v != rev || geometry.Page != local {
+			current, v, ok := source()
+			if !ok {
+				return
+			}
+			if current != local || v != rev || geometry.Page != local {
 				conflict()
 				return
 			}
-			if len(geometry.Regions) > 128 {
-				geometry.Regions = geometry.Regions[:128]
+			if expected := q.Get("artifact"); expected != "" && expected != hit.Hierarchy.Artifact.Name {
+				conflict()
+				return
 			}
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]any{"box": geometry.Box, "regions": geometry.Regions})

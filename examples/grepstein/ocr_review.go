@@ -156,6 +156,13 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 	if !ok || os.Getenv("GREPSTEIN_REVIEWERS") == "" || !reviewTableName.MatchString(journal) || journal == table || table == "" {
 		return nil
 	}
+	// Neither the reviewer key nor correction bodies may follow redirects.
+	if client == nil {
+		client = http.DefaultClient
+	}
+	reviewerClient := *client
+	reviewerClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client = &reviewerClient
 	ledger := endpoint + "/tables/" + journal
 	scope := "ocr:" + reviewHash([]byte(table)) + ":"
 	queue := scope + "queue:"

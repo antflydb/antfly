@@ -365,7 +365,7 @@ func TestPageRegions(t *testing.T) {
 	version := strings.Repeat("a", 64) + ":1"
 	revision := "1"
 	queries := 0
-	stale := false
+	var stale atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "GET" {
 			w.Header().Set("X-Antfly-Version", revision)
@@ -389,19 +389,44 @@ func TestPageRegions(t *testing.T) {
 		if body["remote_snapshot"] != "pin" || body["search_after"] == nil {
 			t.Error("lost cursor")
 		}
-		if stale {
+		if stale.Load() {
 			revision = "2"
 		}
-		fmt.Fprint(w, `{"responses":[{"status":200,"remote_snapshot":"pin","hits":{"hits":[{"_source":{"provenance":{"page_number":2,"page_bbox":[0,0,5,5],"text_regions":[{"bbox":[1,1,2,2],"text":"private"}]}}}]}}]}`)
+		fmt.Fprint(w, `{"responses":[{"status":200,"remote_snapshot":"pin","hits":{"hits":[{"hierarchy":{"artifact":{"name":"units"}},"_source":{"provenance":{"page_number":2,"page_bbox":[0,0,5,5],"text_regions":[{"bbox":[1,1,2,2],"text":"private"}]}}}]}}]}`)
 	}))
 	defer server.Close()
 	c := explorerCollection{Profile: "pdf", tableURL: server.URL, TextIndex: "document_search"}
-	for _, want := range []int{200, 409} {
+	for i, want := range []int{200, 409, 409} {
+		artifact := []string{"units", "old", "units"}[i]
 		w := httptest.NewRecorder()
-		c.handler(server.Client(), "", nil).ServeHTTP(w, httptest.NewRequest("GET", "/api/page-regions?id=x&page=11&version="+version, nil))
+		c.handler(server.Client(), "", nil).ServeHTTP(w, httptest.NewRequest("GET", "/api/page-regions?id=x&page=11&artifact="+artifact+"&version="+version, nil))
 		if w.Code != want || strings.Contains(w.Body.String(), "private") || want == 200 && !strings.Contains(w.Body.String(), "bbox") {
 			t.Fatal(w.Code, w.Body.String())
 		}
-		stale = true
+		stale.Store(i == 1)
+	}
+}
+
+func TestDensePageGeometry(t *testing.T) {
+	var g pageGeometry
+	if err := json.Unmarshal([]byte(`{"text_regions":[`+strings.Repeat(`{"bbox":[1,2,3,4]},`, 5000)+`{}]}`), &g); err != nil || len(g.Regions) != 128 {
+		t.Fatal(err, len(g.Regions))
+	}
+}
+
+func TestPageRegionsUnavailable(t *testing.T) {
+	for _, code := range []int{404, 503, 200} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(code); fmt.Fprint(w, `{}`) }))
+		c := explorerCollection{Profile: "pdf", tableURL: server.URL}
+		w := httptest.NewRecorder()
+		c.pageRegions(server.Client())(w, httptest.NewRequest("GET", "/?id=x&page=1&version="+strings.Repeat("f", 64)+":1", nil))
+		server.Close()
+		want := 502
+		if code == 404 {
+			want = 409
+		}
+		if w.Code != want {
+			t.Fatal(code, w.Code)
+		}
 	}
 }
