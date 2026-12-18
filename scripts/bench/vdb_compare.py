@@ -3117,6 +3117,52 @@ def review_scan_edges(arm, parent, receipts, report):
     return triggered
 
 
+def review_source_metadata(receipts, report):
+    """Require actual metadata coverage and account for deferred payload reads."""
+    costs = report["source_restart"] = {}
+    flags = report["review"]
+    for label in ("shipping", "source_metadata"):
+        receipt, stats = receipts[label]
+        restart = stats.get("restart_observations", {})
+        ready = stats.get("recovered_ready_s", 0)
+        lexical = restart.get("lexical_witness_s", 0)
+        query = stats.get("recovered_query_s", 0)
+        device = receipt.get("read_cap", {}).get("initial", {}).get("device")
+        io = restart.get("through_query_devices", {}).get(device, {})
+        stores = [
+            entry
+            for entry in restart.get("source_opens", [])
+            if entry["blocks"] and 0 <= entry["logged_s"] <= ready
+        ]
+        if not (
+            0 < ready <= lexical <= query <= restart.get("device_sample_s", 0)
+            and device
+            and 0 < io.get("rios", 0) <= io.get("rbytes", 0)
+            and stores
+            and all("metadata_blocks" in entry for entry in stores)
+        ):
+            flags.append("missing_source_evidence_" + label)
+            return False
+        largest = max(stores, key=lambda entry: entry["blocks"])
+        if (largest["metadata_blocks"] > 0) != (label == "source_metadata") or (
+            label == "shipping" and any(x["metadata_blocks"] for x in stores)
+        ):
+            flags.append("unexpected_source_metadata_" + label)
+            return False
+        costs[label] = {
+            "largest_store": largest,
+            "lexical_s": lexical - ready,
+            "dense_s": query - lexical,
+            "through_query_s": query,
+            "reads": io["rios"],
+            "bytes": io["rbytes"],
+        }
+    for key in ("reads", "through_query_s"):
+        if costs["source_metadata"][key] >= costs["shipping"][key]:
+            flags.append("no_source_saving_" + key)
+    return True
+
+
 def review_reopen_plan(receipts, findings):
     """Isolate restart planning from the logical checkpoint representation."""
     proven = True
@@ -3382,7 +3428,9 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     )
         if arm in POLICY_FLAGS:
             counters = m.get("checkpoint_work", {})
-            if policy in ("checkpoint_stages", "logical_stages", "logical_reopen"):
+            if arm == "source_metadata":
+                triggered = review_source_metadata(receipts, report)
+            elif policy in ("checkpoint_stages", "logical_stages", "logical_reopen"):
                 triggered = review_checkpoint_stages(receipts, arm, report)
             elif arm == "logical_wal":
                 triggered = (

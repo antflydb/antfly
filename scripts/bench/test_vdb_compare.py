@@ -32,6 +32,7 @@ from vdb_compare import (
     publication_windows,
     read,
     review_reopen_plan,
+    review_source_metadata,
     source_progress,
     tail_window,
     validation_metrics,
@@ -3203,6 +3204,38 @@ class CompareTests(unittest.TestCase):
             self.assertIn("checkpoint_policy_not_exercised", issues(kind="full"))
             self.assertIn("contaminated_membership_control", issues(existing=3))
             self.assertIn("no_saving_guest_reads_per_row", issues(reads=2))
+
+    def test_source_metadata_needs_coverage_and_first_query_io(self):
+        trials = {}
+        for label, n in (("shipping", 0), ("source_metadata", 16)):
+            trials[label] = (
+                {"read_cap": {"initial": {"device": "254:0"}}},
+                {
+                    "recovered_ready_s": 2,
+                    "recovered_query_s": 5 if n else 6,
+                    "restart_observations": {
+                        "lexical_witness_s": 4,
+                        "device_sample_s": 7,
+                        "through_query_devices": {
+                            "254:0": {"rios": 64 - n, "rbytes": 4096}
+                        },
+                        "source_opens": [
+                            {"blocks": 64, "metadata_blocks": n, "logged_s": 1}
+                        ],
+                    },
+                },
+            )
+        report = {"review": []}
+        self.assertTrue(review_source_metadata(trials, report))
+        self.assertEqual([], report["review"])
+        restart = trials["source_metadata"][1]["restart_observations"]
+        restart["through_query_devices"]["254:0"]["rios"] = 65
+        self.assertTrue(review_source_metadata(trials, report))
+        self.assertIn("no_source_saving_reads", report["review"])
+        restart["source_opens"][0]["metadata_blocks"] = 0
+        self.assertFalse(review_source_metadata(trials, report))
+        del restart["source_opens"][0]["metadata_blocks"]
+        self.assertFalse(review_source_metadata(trials, report))
 
     def test_reopen_needs_actual_advice_before_first_query_and_new_cgroup_counters(
         self,
