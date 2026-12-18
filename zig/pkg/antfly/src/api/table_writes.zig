@@ -7089,6 +7089,8 @@ pub const ProvisionedTableWriteSource = struct {
     startup_write_cache: ?*ProvisionedTableWriteCache = null,
     backend_runtime: ?*db_mod.background_runtime.BackendRuntime = null,
     routed_maintenance_source: ?TableWriteSource = null,
+    artifact_work: ?@import("../storage/artifact_publication_dispatch.zig").Port = null,
+
     backup_local_node_id: ?u64 = null,
     routed_index_activation_source: ?TableWriteSource = null,
     hosted_transaction_worker: ?distributed_txn.HostedParticipantWorker = null,
@@ -25842,6 +25844,19 @@ pub const ProvisionedTableWriteSource = struct {
         return try applyDocumentArtifactChildRangeBatchGroupLocal(ptr, alloc, group_id, table_name, doc_key, artifact_name, child_batch);
     }
 
+    // A route is just a hint. Check once per shard, outside the writer
+    // lease, before accepting local replay debt. The producer acquires its
+    // own token when it starts and ordered apply fences the actual output.
+    fn admitArtifactReplay(self: *ProvisionedTableWriteSource, group_id: u64) !void {
+        const port = self.artifact_work orelse return;
+        const acquire = port.acquire_work_fn orelse return error.ArtifactPublicationPending;
+        const work = acquire(port.ptr, group_id) catch |err| switch (err) {
+            error.NotLeader, error.GroupLeaderUnavailable => return error.ArtifactPublicationPending,
+            else => return err,
+        };
+        if (work == null) return error.ArtifactPublicationPending;
+    }
+
     fn reprocessDocumentArtifactGroupLocal(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -25851,6 +25866,7 @@ pub const ProvisionedTableWriteSource = struct {
         artifact_name: []const u8,
     ) !?db_mod.types.DocumentArtifactReprocessAcceptance {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        try self.admitArtifactReplay(group_id);
         if (comptime !control_only_storage_sources) {
             if (self.localWriteOwnerSource()) |owner| return try owner.reprocessDocumentArtifactGroupLocal(alloc, group_id, table_name, doc_key, artifact_name);
         }
@@ -26089,6 +26105,7 @@ pub const ProvisionedTableWriteSource = struct {
         req: db_mod.types.DocumentArtifactTableReprocessRequest,
     ) !?db_mod.types.DocumentArtifactTableReprocessResult {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        try self.admitArtifactReplay(group_id);
         if (comptime !control_only_storage_sources) {
             if (self.localWriteOwnerSource()) |owner| return try owner.reprocessDocumentArtifactRangeGroupLocal(alloc, group_id, table_name, artifact_name, req);
         }

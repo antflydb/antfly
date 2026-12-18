@@ -10542,6 +10542,7 @@ pub const DataServer = struct {
             _ = maintenance.withInternalServiceAuth(api_server_cfg.internal_service_secret, api_server_cfg.internal_service_issuer);
             self.write_source.backup_local_node_id = if (self.store_registration) |registration| registration.node_id else router.localNodeId();
             self.write_source.routed_maintenance_source = maintenance.source();
+            self.write_source.artifact_work = self.artifactPublicationPort();
             if (self.quepaxa_shards != null) {
                 // A QuePaxa frontend may host none of a transaction's shards.
                 // Route phase messages to their voters through the participant

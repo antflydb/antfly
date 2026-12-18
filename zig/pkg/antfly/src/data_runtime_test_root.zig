@@ -1555,6 +1555,23 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expect(!table_host.stillAssigned(suspended));
             try std.testing.expect(table_host.stillAssigned(replacement));
             try std.testing.expect(replacement.generation > suspended.generation);
+            // A request routed before handoff must not schedule a local
+            // replay after losing the assignment. No DB should be opened.
+            {
+                const Lost = struct {
+                    const port = @import("storage/artifact_publication_dispatch.zig");
+                    fn acquire(_: *anyopaque, _: u64) !?port.WorkToken {
+                        return error.NotLeader;
+                    }
+                    fn enqueue(_: *anyopaque, _: u64, _: port.Namespace, _: []const u8) !void {
+                        unreachable;
+                    }
+                };
+                recipient.artifact_work = .{ .ptr = &recipient, .enqueue_fn = Lost.enqueue, .acquire_work_fn = Lost.acquire };
+                defer recipient.artifact_work = null;
+                try std.testing.expectError(error.ArtifactPublicationPending, recipient.source().reprocessDocumentArtifactGroupLocal(a, second_cfg.group, "docs", "zulu", "resolved"));
+                try std.testing.expectError(error.ArtifactPublicationPending, recipient.source().reprocessDocumentArtifactRangeGroupLocal(a, second_cfg.group, "docs", "resolved", .{}));
+            }
             const publish: app.db.types.BatchRequest = .{
                 .writes = &.{.{ .key = "zulu", .value = "{\"count\":25}" }},
                 .sync_level = .write,
