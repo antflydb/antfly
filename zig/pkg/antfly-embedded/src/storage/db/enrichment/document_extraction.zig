@@ -1486,9 +1486,23 @@ fn nextContactToken(input: *[]const u8) ?[]const u8 {
     if (s.len == 0) return null;
     var end: usize = 1;
     if (s[0] == '<') {
-        end = if (std.mem.indexOfScalar(u8, s, '>')) |at| at + 1 else s.len;
+        var quote: ?u8 = null;
+        while (end < s.len) {
+            const c = s[end];
+            end += 1;
+            if (quote) |q| {
+                if (c == q) quote = null;
+            } else if (c == '"' or c == '\'') {
+                quote = c;
+            } else if (c == '>') break;
+        }
     } else if (std.mem.startsWith(u8, s, "![")) {
-        end = if (std.mem.indexOfScalar(u8, s, ')')) |at| at + 1 else s.len;
+        end = if (std.mem.indexOf(u8, s, "](")) |at| at + 2 else s.len;
+        var depth: usize = 1;
+        while (end < s.len and depth != 0) : (end += 1) {
+            if (s[end] == '(') depth += 1;
+            if (s[end] == ')') depth -= 1;
+        }
     } else {
         while (end < s.len and !std.ascii.isWhitespace(s[end]) and s[end] != '<' and !std.mem.startsWith(u8, s[end..], "![")) end += 1;
     }
@@ -1500,20 +1514,16 @@ fn contactCounts(text: []const u8) struct { images: usize, labels: usize } {
     var rest = text;
     var images: usize = 0;
     var labels: usize = 0;
-    while (true) {
-        const start = std.mem.indexOf(u8, rest, "![") orelse rest.len;
-        var words = std.mem.tokenizeAny(u8, rest[0..start], " \t\r\n<>|,;()[]\"");
+    while (nextContactToken(&rest)) |token| {
+        if (token[0] == '<') continue;
+        if (std.mem.startsWith(u8, token, "![")) {
+            if (std.mem.indexOf(u8, token, "](") != null and token[token.len - 1] == ')') images += 1;
+            continue;
+        }
+        var words = std.mem.tokenizeAny(u8, token, "|,;()[]\"");
         while (words.next()) |word| {
             if (numberedLabel(word)) labels += 1;
         }
-        if (start == rest.len) break;
-        rest = rest[start + 2 ..];
-        const bracket = std.mem.indexOfScalar(u8, rest, ']') orelse break;
-        rest = rest[bracket + 1 ..];
-        if (rest.len == 0 or rest[0] != '(') continue;
-        const close = std.mem.indexOfScalar(u8, rest, ')') orelse break;
-        rest = rest[close + 1 ..];
-        images += 1;
     }
     return .{ .images = images, .labels = labels };
 }
@@ -1533,6 +1543,9 @@ test "OCR resume contact sheet placeholders are not labels" {
     try std.testing.expect(pageQuality(u).retryReason(u) == .uncovered_text_regions);
     u.tables_json = @constCast("[]");
     try std.testing.expect(pageQuality(u).retryReason(u) == null);
+    const hidden = "<td title=\"photo > 01.jpg\">![alt 02.jpg](folder(1)/03.jpg)</td>";
+    try std.testing.expect(missingContactLabels(hidden ++ hidden ++ hidden ++ hidden));
+    try std.testing.expect(!contactLabelsAdded(image, "![image](image_1.png 01.jpg)"));
     try std.testing.expect(!missingContactLabels(image ++ image ++ image));
     try std.testing.expect(!missingContactLabels(sheet ++ " 01.JPG 02.jpg 03.TIF 04.png"));
     try std.testing.expect(!missingContactLabels("ordinary table 001 002 003"));
