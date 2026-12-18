@@ -718,8 +718,10 @@ fn a4bRequestReplayEligible(self: *const CudaCompute, prompt: usize, output: usi
     if (!a4bRequestReplayShape(prompt, output) or self.ctx.info.compute_major != 12 or
         self.ctx.info.compute_minor != 1) return false;
     const runtime = if (self.gemma4.a4b_runtime) |*resident| resident else return false;
+    // The qualified envelope or a larger one: the device-sized envelope
+    // grows only the KV cache, with the same resident weights.
     const budget: u64 = 16 * 1024 * 1024 * 1024;
-    return runtime.config.residency_mode == .resident and runtime.config.memory_budget_bytes == budget and
+    return runtime.config.residency_mode == .resident and runtime.config.memory_budget_bytes >= budget and
         runtime.config.kv_budget_bytes >= backend_contracts.A4bInferenceConfig.kvBudgetBytesForBudget(budget) and
         self.kernels.value_contiguous_f16_cols4_prefetch32_warp_prefix != null;
 }

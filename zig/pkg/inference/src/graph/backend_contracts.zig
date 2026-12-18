@@ -132,10 +132,17 @@ pub const cuda_a4b_device_headroom_mb: u32 = 4 * 1024;
 
 pub fn deviceSizedCudaA4bRequest(request: ?A4bInferenceRequest, device_bytes: u64) ?A4bInferenceRequest {
     const base = request orelse A4bInferenceRequest{};
-    if (base.memory_budget_mb != 0 or base.kv_budget_mb != 0 or base.residency_mode == .streamed or device_bytes == 0) return request;
-    const device_mb = device_bytes / (1024 * 1024);
     const default_kv_mb: u64 = A4bInferenceConfig.kvBudgetBytesForBudget(@as(u64, qualified_cuda_a4b_memory_budget_mb) * 1024 * 1024) / (1024 * 1024);
     const fixed_mb = @as(u64, qualified_cuda_a4b_memory_budget_mb) - default_kv_mb;
+    // An explicit KV budget alone sits on top of the qualified non-KV
+    // envelope rather than inside it, which would starve the weights.
+    if (base.memory_budget_mb == 0 and base.kv_budget_mb != 0 and base.residency_mode != .streamed) {
+        var sized = base;
+        sized.memory_budget_mb = @intCast(fixed_mb + base.kv_budget_mb);
+        return sized;
+    }
+    if (base.memory_budget_mb != 0 or base.residency_mode == .streamed or device_bytes == 0) return request;
+    const device_mb = device_bytes / (1024 * 1024);
     const room_mb = device_mb -| (fixed_mb + cuda_a4b_device_headroom_mb);
     const kv_mb = @min(room_mb, cuda_a4b_max_kv_budget_mb);
     if (kv_mb <= default_kv_mb) return request;
@@ -154,8 +161,12 @@ test "CUDA A4B KV grows with device room and leaves the qualified non-KV envelop
     try std.testing.expectEqual(A4bResidencyMode.resident, config.residency_mode);
     // A 24 GiB device keeps the qualified envelope's 1 GiB cache.
     try std.testing.expect(deviceSizedCudaA4bRequest(null, 20 * gib) == null);
-    // Explicit budgets and streamed requests are left alone.
-    try std.testing.expectEqual(@as(u32, 4096), deviceSizedCudaA4bRequest(.{ .kv_budget_mb = 4096 }, 128 * gib).?.kv_budget_mb);
+    // An explicit KV budget keeps the non-KV envelope; explicit memory
+    // budgets and streamed requests are left alone.
+    const kv_only = deviceSizedCudaA4bRequest(.{ .kv_budget_mb = 4096 }, 128 * gib).?;
+    try std.testing.expectEqual(@as(u32, 4096), kv_only.kv_budget_mb);
+    try std.testing.expectEqual(qualified_cuda_a4b_memory_budget_mb - 1024 + 4096, kv_only.memory_budget_mb);
+    try std.testing.expectEqual(@as(u32, 9000), deviceSizedCudaA4bRequest(.{ .memory_budget_mb = 9000, .kv_budget_mb = 512 }, 128 * gib).?.memory_budget_mb);
     try std.testing.expectEqual(@as(u32, 0), deviceSizedCudaA4bRequest(.{ .residency_mode = .streamed }, 128 * gib).?.kv_budget_mb);
 }
 

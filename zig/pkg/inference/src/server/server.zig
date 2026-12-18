@@ -7022,7 +7022,7 @@ pub const Node = struct {
             promptCacheBackendEligible(self.config.prompt_cache.mode, backend_kind);
         const use_metal_whole_model = build_options.enable_metal and
             model.session.backend() == .metal and
-            graph_mod.metal_executor.supportsSession(model.session) and
+            graph_mod.metal_executor.liveExecutorServes(model.session) and
             !generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config) and
             !prompt_cache_requested and
             !generateMessagesHaveMedia(messages);
@@ -19046,7 +19046,7 @@ pub const Node = struct {
             session_factory.recommendedKvDTypeForSession(model.session, backend_kind);
         const auto_metal_whole_model = !selected_kv and shouldAutoUseMetalWholeModelGenerate(
             model.session.backend(),
-            graph_mod.metal_executor.supportsSession(model.session),
+            graph_mod.metal_executor.liveExecutorServes(model.session),
             generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config),
             config.prompt_cache_enabled,
             config.speculation_requested,

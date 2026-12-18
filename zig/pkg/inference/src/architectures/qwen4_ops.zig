@@ -639,6 +639,7 @@ const Step = struct {
                 defer self.cb.free(shared);
                 return self.cb.add(shared, routed);
             }
+            std.log.warn("qwen4 ops: device-routed experts declined; routing on the host", .{});
             self.seq.device_routes = false;
         }
         const logits = try self.readback(router);
@@ -687,6 +688,7 @@ const Step = struct {
         const down_w = try self.weight(layer, "ffn_down_exps.weight");
         defer self.cb.free(down_w);
         const gate = (try self.cb.mulMatId(&.{ .input = repeated, .expert_ids = &ids, .weight = gate_w, .rows = top_k, .in_dim = hidden, .out_dim = expert_width })) orelse {
+            std.log.warn("qwen4 ops: mulMatId over packed experts declined; one linear per expert", .{});
             self.seq.packed_experts = false;
             return self.moePerExpert(layer, mixed, &ids, &weights);
         };
