@@ -104,11 +104,13 @@ def test_distributed_extraction_recreate(three_by_three_backup_cluster, replicat
             timeout_s=45,
         )
         assert current is not None, three_by_three_backup_cluster.debug_logs()
-        assert current["generation"] == 1
+        # Background publication may have advanced before this read.
+        # A replay receipt from the previous document must never carry over.
+        assert current["generation"] >= 1
         assert not json.loads(current["manifest_json"]).get("reprocess_sequence")
-        return current["source_fingerprint"]
+        return current
 
-    def replay():
+    def replay(previous):
         receipt = _request_artifact_replay(api, path, three_by_three_backup_cluster)
         sequence = receipt["accepted_sequence"]
         selected = wait_until(
@@ -120,17 +122,19 @@ def test_distributed_extraction_recreate(three_by_three_backup_cluster, replicat
             timeout_s=45,
         )
         assert selected is not None, three_by_three_backup_cluster.debug_logs()
-        assert selected["generation"] == 2
+        assert selected["generation"] > previous["generation"]
+        assert selected["source_fingerprint"] == previous["source_fingerprint"]
         return sequence
 
     first = publish(b"before")
-    original = replay()
+    original = replay(first)
     api.batch_write(table, deletes=["doc"], sync_level="full_index")
     read_committed_document(api, f"/tables/{table}/documents/doc", 404)
     removed = api._request("GET", f"{path}?detail=raw")
     assert removed.status_code == 404, removed.text[:1000]
-    assert first != publish(b"after")
-    assert replay() > original
+    recreated = publish(b"after")
+    assert first["source_fingerprint"] != recreated["source_fingerprint"]
+    assert replay(recreated) > original
 
 
 @both_replication_backends
