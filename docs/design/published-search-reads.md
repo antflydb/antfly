@@ -2,6 +2,40 @@
 
 ## Release acceptance checklist (both main and v0.3.x)
 
+**Current cutover gates**
+
+- [x] Replay prepare and activation on both branches. Restore a pending
+  intent on another metadata owner, reject stale signers, malformed
+  coverage, incomplete receipts and a changed baseline. Rebind only by
+  predecessor and preserve the original epoch. Never activate on a probe.
+  The focused suites passed 151 test executions on main and 129 on
+  v0.3.x. These exercise metadata apply with test signing keys. Live
+  proposal dispatch and automatic owner installation remain gated.
+- [ ] Recheck rerank cleanup on both stripped servers after the first-page
+  fencing change. Run both native retention HTTP modules together. A
+  capacity rejection before reservation must leave no marker, and a late
+  publisher must fail before charging either linked or chunk inventory.
+  Both pre-fix servers reproduced the marker leak on the first rejected admission.
+
+- [ ] Admit a fresh coordinator solely from durable owner progress. Keep
+  timeline advertisement off until replicated prepare, owner drain,
+  activation CAS, all writer paths, idle closes, split and restore pass
+  together. A successful legacy hourly run cannot close this gate.
+- [x] Exercise routed source groups with two changed owners, projected
+  evidence and both significant terms and a hidden sum input. Require
+  the original version throughout and zero leaked readers on both branches.
+- [x] Release both native leaf reservations on a fully drained union and
+  count. Preserve both on a delivered cursor through subsequent writes.
+  Both previous binaries retained both slots after a two-hit RRF
+  union with limit ten and no continuation. Reproduce with
+  `test_native_retention_lifecycle.py -k composed_cursor`. Both stripped
+  servers passed after per-leaf ownership transfer. The same runs passed
+  87 Zig cases on main and 69 on v0.3.x before the activation edits.
+- [ ] Before release, repeat #2164 on the activated writer path during
+  coordinator replacement and qualify authorization revocation with two
+  identities. Then verify the five live sources and native diagnostics.
+
+
 [Issue #2172](https://github.com/antflydb/antfly/issues/2172) governs
 both #2166 and #2167. Visibility selects row versions and atomic batch
 membership. Coverage establishes which of those versions a reader can
@@ -105,6 +139,38 @@ requires all gates on the same candidate, including the complete hourly
 suite, competing transaction recovery, and browser checks for two
 employees. Repeat the v0.3.x Cypher catalog retirement case under load
 and investigate any recurrence of `RaftApplyWriterUnavailable`.
+
+## December 17 qualification of the serving path
+
+- [x] After forced rerank rejection, admit a different revision without
+  waiting for expiration. The one-slot regression and both rejected-sort
+  cases passed on both stripped servers. Metadata install rejected a
+  surviving table's timeline rollback and accepted the valid retry.
+- [x] Run #2164 with four readers and 400 concurrent batch rotations
+  against 120,000 rows across 16 shards. The four-case selection also
+  includes tagged atomic batches, indexed restart and exact fallback.
+  Both servers passed all four cases with no mixed histograms or
+  spurious 503s. Commands below run from each Zig root.
+
+| Server source before base merge | Reads | Reads/s | Read p99 | Batch p99 |
+| --- | ---: | ---: | ---: | ---: |
+| main 189d22954b | 392 | 7.16 | 1496 ms | 244 ms |
+| v0.3.x 893d76fe5d | 466 | 8.96 | 2299 ms | 218 ms |
+
+```sh
+zig build statement-metadata-test antfly -Dstrip=true -j1
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_HOURLY_BATCHES=400 \
+  uv run --project e2e/antfly --frozen python -m pytest -q -s \
+  e2e/antfly/test_hourly_statement.py \
+  -k 'distributed-120000 or tagged or restart_indexed or distributed_fallback'
+```
+
+The release run included a 6655 ms exact scan during stale temporal
+coverage. This sample cannot establish a latency regression or explain
+the earlier timeout. Binaries preceded the OCR merges. The release
+worktree already included the new fixture at test time. Repeat on final
+merged candidates with active timelines, leader replacement and matched
+read-only controls. Keep the production gate open.
 
 ## Commit-time visibility checkpoint
 
@@ -232,6 +298,23 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
   response encoding, plus cancellation before dispatch and during handoff.
 
 ## Connector qualification
+
+Colony `939e7aa2b` passed the local PostgreSQL scheduling, renewal,
+permission and ranked-route tests and the Slack provider tests. The
+scheduler checks the active employee and connection before the page
+limit and again after locking. Auto mode uses keyword retrieval for
+502/503/504 from capability discovery after confirming the delegated
+actor. Authentication, throttling and search errors still fail.
+The counter `colony_slack_search_capability_fallbacks_total` records this
+case without user or provider content. The live cause remains unconfirmed.
+
+Antfly `789c840911` and `8c9c0a13e8` passed
+`zig build antfly-api-ranked-cohort-test antfly-api-native-query-repository-test -Dstrip=true -j1`
+with 137 and 133 test executions respectively. These cover the pinned
+grouped projection and a cancellation before the first reservation.
+The subsequent baseline and independent floor suites passed 54 and 36
+executions. Verify the named decoder tests in the metadata worker suite.
+
 
 **Read-only production check, December 17.** Nectar reports all four
 Google source configurations reconciled. The most recent Engineering run

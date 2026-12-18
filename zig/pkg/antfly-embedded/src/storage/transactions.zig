@@ -9510,6 +9510,41 @@ test "docstore statement timeline abort recovers before prepare without consumin
     try std.testing.expectEqual(@as(u64, 4), (try visibility_receipts.readOrderedApplyReceiptTxn(&read)).?.index);
 }
 
+test "docstore statement timeline baseline rejects legacy work before and after prepare" {
+    const a = std.testing.allocator;
+    const path = try tempTestPath(a, "ordered-drain");
+    defer a.free(path);
+    cleanupTestDir(path);
+    defer cleanupTestDir(path);
+    var store = try DocStore.open(a, path, .{});
+    defer store.close();
+    var mgr = try TxnManager.init(a, &store);
+    defer mgr.deinit();
+    const id: TxnId = @splat(7);
+    const entry: range_visibility.Entry = .{ .owner = .{ .lineage = @splat(21), .incarnation = @splat(22) }, .term = 3, .index = 8, .predecessor = 0 };
+    const baseline: range_visibility.Command = .{ .baseline = @import("statement_timeline.zig").Time.tick(9) };
+    try mgr.initTransaction(id, 100);
+    for (0..2) |phase| {
+        if (phase == 1) try mgr.writeIntents(id, &.{.{ .key = "row", .value = "value" }}, &.{});
+        var w = try store.beginWriteTxn();
+        defer w.abort();
+        try std.testing.expectError(error.TimelineDrainRequired, visibility_receipts.stageVisibility(&w, entry, baseline));
+        try std.testing.expect(try visibility_receipts.readOrderedApplyReceiptTxn(&w) == null);
+        try std.testing.expect(try range_visibility.recoveryOwner(&w) == null);
+    }
+    try mgr.resolveIntents(id, .aborted, 200);
+    {
+        var w = try store.beginWriteTxn();
+        errdefer w.abort();
+        try std.testing.expectEqual(visibility_receipts.OrderedApplyDisposition.apply, try visibility_receipts.stageVisibility(&w, entry, baseline));
+        try w.commit();
+    }
+    var retry = try store.beginWriteTxn();
+    defer retry.abort();
+    try std.testing.expectEqual(visibility_receipts.OrderedApplyDisposition.already_applied, try visibility_receipts.stageVisibility(&retry, entry, baseline));
+    try std.testing.expectError(error.InvalidTimelineBaseline, visibility_receipts.stageVisibility(&retry, entry, .{ .baseline = @import("statement_timeline.zig").Time.tick(10) }));
+}
+
 test "docstore statement timeline reserves and resolves with real transaction intents" {
     const a = std.testing.allocator;
     const path = try tempTestPath(a, "ordered-visibility");

@@ -2547,6 +2547,7 @@ pub const MetadataHttpClient = struct {
         if (T == metadata_api.TableTopologyProtocolStatus) {
             var status = parsed.value;
             status.statement_frontier_decoder = metadata_api.observedFrontierDecoder(resp.headers);
+            status.statement_timeline_decoder = metadata_api.observedTimelineDecoder(resp.headers);
             return status;
         }
         if (T == metadata_api.MetadataStatus)

@@ -5175,10 +5175,13 @@ fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []c
         required_version = @max(required_version, (try transitionRequiredCoordinatedDecoderVersion(service.alloc, command)));
         if (metadata_storage.raft_apply_store.apply_contract.transitionMutatesRelationSource(command)) required_version = @max(required_version, source_floor);
     }
-    const frontier = for (commands) |command| {
-        if (command == .publish_statement_frontier) break true;
-    } else false;
-    if (!frontier and required_version == 0) return .{ .source_mutation = has_source };
+    var decoders: metadata_api.StatementDecoders = .{};
+    for (commands) |command| {
+        if (command == .publish_statement_frontier) decoders.frontier = true;
+        if (command == .prepare_statement_timeline or command == .activate_statement_timeline) decoders.timeline = true;
+    }
+    if (decoders.timeline and !metadata_api.timeline_decoder_ready) return error.TableTopologyProtocolUpgradeRequired;
+    if (!decoders.required() and required_version == 0) return .{ .source_mutation = has_source };
     if (comptime !@hasDecl(@TypeOf(service.*), "cachedCoordinatedDecoderReadiness"))
         return error.TableTopologyProtocolUpgradeRequired;
     // An ordinary readiness token only covers numeric formats. Preserve
@@ -5188,9 +5191,9 @@ fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []c
         try service.ensureTableTopologyProtocolReadyMode(request, required_version, true, true)
     else
         try service.cachedCoordinatedDecoderReadiness(required_version);
-    const readiness = if (frontier) blk: {
+    const readiness = if (decoders.required()) blk: {
         if (comptime @TypeOf(service.*) != MetadataHttpService) return error.TableTopologyProtocolUpgradeRequired;
-        const fresh = try service.probeTopologyDecoders(request, @max(1, required_version), false, false, true);
+        const fresh = try service.probeTopologyDecoders(request, @max(1, required_version), false, false, decoders);
         if (numeric) |prior| if (!tableTopologyReadinessEqual(prior, fresh)) return error.TableTopologyProtocolUpgradeRequired;
         break :blk fresh;
     } else numeric.?;
@@ -13273,10 +13276,11 @@ pub const MetadataHttpService = struct {
     // Proposal-time admission must not instantiate the network/activation path:
     // activation itself proposes a command, and callers may hold mutation locks.
     fn ensureTableTopologyProtocolReadyMode(self: *MetadataHttpService, request: api_operation.RequestContext, minimum_version: u16, comptime cached_only: bool, comptime commit_activation: bool) !TableTopologyProtocolReadiness {
-        return self.probeTopologyDecoders(request, minimum_version, cached_only, commit_activation, false);
+        return self.probeTopologyDecoders(request, minimum_version, cached_only, commit_activation, .{});
     }
 
-    fn probeTopologyDecoders(self: *MetadataHttpService, request: api_operation.RequestContext, minimum_version: u16, comptime cached_only: bool, comptime commit_activation: bool, frontier: bool) !TableTopologyProtocolReadiness {
+    fn probeTopologyDecoders(self: *MetadataHttpService, request: api_operation.RequestContext, minimum_version: u16, comptime cached_only: bool, comptime commit_activation: bool, decoders: metadata_api.StatementDecoders) !TableTopologyProtocolReadiness {
+        const named = decoders.required();
         var zig017_return_error: ?anyerror = null;
         (request.ensureActive() catch |zig017_err| {
             zig017_return_error = zig017_err;
@@ -13361,7 +13365,7 @@ pub const MetadataHttpService = struct {
                 zig017_return_error = zig017_err;
                 return zig017_err;
             })) |activation| {
-                if (!frontier and activation.satisfies(required_activation)) return expected_readiness;
+                if (!named and activation.satisfies(required_activation)) return expected_readiness;
             }
         }
 
@@ -13369,7 +13373,7 @@ pub const MetadataHttpService = struct {
         // do not advance it, so every caller queued behind the actual network
         // probe can share its outcome even after scheduler delays.
         diagnostic_stage = .cached;
-        const coordinator = if (frontier) &self.statement_frontier_probe else &self.table_topology_protocol_probe;
+        const coordinator = if (named) &self.statement_frontier_probe else &self.table_topology_protocol_probe;
         var joined_completion_epoch: ?u32 = null;
         var probe_lease = while (true) {
             (request.ensureActive() catch |zig017_err| {
@@ -13389,7 +13393,7 @@ pub const MetadataHttpService = struct {
             );
         };
         defer probe_lease.deinit();
-        if (if (frontier) null else coordinator.reusableOutcome(
+        if (if (named) null else coordinator.reusableOutcome(
             expected_readiness,
             platform_time.monotonicNs(),
             joined_completion_epoch,
@@ -13411,7 +13415,7 @@ pub const MetadataHttpService = struct {
         // consumed by concurrent waiters as success.
         coordinator.cached = null;
         const completion_epoch = probe_lease.completionEpoch();
-        errdefer if (zig017_return_error) |err| if (!frontier and err == error.TableTopologyProtocolUpgradeRequired) {
+        errdefer if (zig017_return_error) |err| if (!named and err == error.TableTopologyProtocolUpgradeRequired) {
             const failed_at_ns = platform_time.monotonicNs();
             coordinator.cached = .{
                 .completion_epoch = completion_epoch,
@@ -13469,6 +13473,7 @@ pub const MetadataHttpService = struct {
             if (node_id == local_node_id) {
                 slot.status = .{
                     .statement_frontier_decoder = true,
+                    .statement_timeline_decoder = metadata_api.timeline_decoder_ready,
                     .metadata_group_id = self.metadata_group_id,
                     .table_topology_protocol_version = metadata_topology_protocol.current_version,
                     .metadata_incarnation = incarnation,
@@ -13540,7 +13545,7 @@ pub const MetadataHttpService = struct {
                     break :zig017_failure error.TableTopologyProtocolUpgradeRequired;
                 };
             }
-            if ((frontier and !slot.status.statement_frontier_decoder) or !tableTopologyProtocolCompatible(
+            if (!decoders.accepts(slot.status) or !tableTopologyProtocolCompatible(
                 slot.status,
                 self.metadata_group_id,
                 slot.node_id,

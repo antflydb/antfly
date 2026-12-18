@@ -77,6 +77,7 @@ pub fn stageVisibility(txn: anytype, entry: visibility.Entry, command: visibilit
     const prior = try readOrderedApplyReceiptTxn(txn);
     if (try orderedApplyDisposition(prior, marker) == .already_applied) {
         try visibility.verifyHead(txn, entry.owner, prior.?);
+        if (command == .baseline) try visibility.verifyBaseline(txn, entry, command.baseline);
         return .already_applied;
     }
     if (prior) |last| {

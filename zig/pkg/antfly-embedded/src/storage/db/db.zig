@@ -10253,6 +10253,23 @@ pub const DB = struct {
         };
     }
 
+    /// Called by the ordered owner under its durable migration fence.
+    /// The expected domain is captured before drain. Never substitute the
+    /// domain of a newly mounted root during delayed or duplicate apply.
+    pub fn applyOrderedTimelineBaseline(self: *DB, entry: apply_receipts.visibility.Entry, instant: @import("../statement_timeline.zig").Time) !apply_receipts.visibility.InstalledBaseline {
+        lockApply(self);
+        defer self.core.unlockApply();
+        const binding = self.statementBinding();
+        const domain = binding.domain() orelse return error.InvalidTimelineOwner;
+        if (!std.meta.eql(domain, entry.owner.incarnation)) return error.InvalidTimelineOwner;
+        var txn = try self.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        const disposition = try apply_receipts.stageVisibility(&txn, entry, .{ .baseline = instant });
+        const progress = try apply_receipts.visibility.Progress.load(&txn, entry.owner);
+        if (disposition == .apply) try txn.commit() else txn.abort();
+        return .{ .binding = binding, .progress = progress };
+    }
+
     /// Only the ordered apply owner may supply an idle close. No read or
     /// local clock observation can advance the replicated floor.
     pub fn applyOrderedTimelineClose(self: *DB, identity: OrderedApplyReceipt, owner: apply_receipts.visibility.Owner, through: @import("../statement_timeline.zig").Time) !void {

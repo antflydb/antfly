@@ -405,6 +405,13 @@ pub const MetadataReceipt = struct {
 /// Recover proposal bounds from the same applied root as its receipt.
 /// No coordinator state is needed, even after an election. This is a
 /// proposal only. Apply revalidates the predecessor and assignment.
+/// Only minted after the baseline transaction has committed or its
+/// exact durable receipt has been verified. A read probe cannot sign.
+pub const InstalledBaseline = struct {
+    binding: Binding,
+    progress: Progress,
+};
+
 pub const Progress = struct {
     owner: Owner,
     position: @import("db/types.zig").OrderedApplyReceipt,
@@ -434,6 +441,16 @@ pub const Progress = struct {
         return if (@backingInt(through) > @backingInt(self.closed)) through else null;
     }
 };
+
+/// A later applied receipt proves ordering, but it cannot attest that
+/// the requested baseline was installed. Only acknowledge the exact cut.
+pub fn verifyBaseline(txn: anytype, entry: Entry, instant: Time) !void {
+    const state = try State.decode((try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline, entry.owner);
+    if (state.entry.term != entry.term or state.entry.index != entry.index or
+        state.row_position != entry.index or state.close_position != entry.index or
+        state.debts != 0 or state.closed != instant or state.last != instant)
+        return error.InvalidTimelineBaseline;
+}
 
 pub fn verifyHead(txn: anytype, owner: Owner, marker: @import("db/types.zig").OrderedApplyReceipt) !void {
     try owner.validate();
@@ -469,6 +486,12 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
                 if (std.mem.startsWith(u8, row.key, &prefix)) return error.InvalidTimelineRecord;
             }
         }
+        // Recheck the drain inside the baseline write transaction. An
+        // earlier control-plane sample cannot exclude a racing BEGIN or
+        // an unresolved participant whose rows are not yet visible.
+        const alloc = if (comptime @hasField(@TypeOf(txn.*), "allocator")) txn.allocator else txn.alloc;
+        if (try @import("transactions.zig").TxnManager.hasRelationLifetimeDebtInView(alloc, txn))
+            return error.TimelineDrainRequired;
         const initial = State{
             .entry = entry,
             .closed = command.baseline,
