@@ -69,6 +69,7 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
             backend=metadata,
             data_backend=data,
             data_urls=["http://gateway"],
+            metadata_admin_urls=["http://catalog"],
             host="localhost",
             additional_data_ports={7: (8001, 8002)},
         )
@@ -91,6 +92,8 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
                 SimpleNamespace(nodeid=nodeid, when=phase, passed=phase != fail)
             )
 
+    exercise("raft", "raft", "different_origins", origin="catalog")
+    exercise("quepaxa", "quepaxa", "different_origins")
     exercise("raft", "raft", "strong")
     exercise("quepaxa", "raft", "strong")
     exercise("quepaxa", "quepaxa", "weak")
@@ -99,6 +102,8 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
     assert recorder.coverage.report()["matched"] == 0
     exercise("quepaxa", "quepaxa", "strong", fail=failure, origin="localhost:8001")
     assert recorder.coverage.report()["matched"] == int(failure is None)
+    exercise("raft", "raft", "job", origin="catalog")
+    exercise("quepaxa", "quepaxa", "job", origin="catalog")
     exercise("raft", "raft", "separate")
     server.write_bytes(b"second build")
     exercise("quepaxa", "quepaxa", "separate")
@@ -111,6 +116,10 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
     assert parsed["excluded_binary_changes"] == [
         "test_replication.py::test_read[replaced-quepaxa]"
     ]
-    assert parsed["routes"][f"GET {DOCUMENT}"]["matched"] == (
+    row = parsed["routes"][f"GET {DOCUMENT}"]
+    jobs = ["test_replication.py::test_read[job-{engine}]"]
+    reads = (
         ["test_replication.py::test_read[strong-{engine}]"] if failure is None else []
     )
+    assert row["matched"] == jobs + reads
+    assert row["matched_by_role"] == {"metadata": jobs, "data": reads}

@@ -63,8 +63,8 @@ class Coverage:
         return None
 
     def record(self, scenario, backend, operations, binaries):
-        for operation in operations:
-            self.operations[operation][backend].add((scenario, binaries))
+        for role, operation in operations:
+            self.operations[operation][backend].add((scenario, binaries, role))
 
     def report(self):
         rows = {}
@@ -73,9 +73,13 @@ class Coverage:
                 "quepaxa/quepaxa", set()
             )
             rows[operation] = {
-                "matched": sorted({test for test, _ in shared}),
+                "matched": sorted({test for test, _, _ in shared}),
+                "matched_by_role": {
+                    role: sorted({test for test, _, origin in shared if origin == role})
+                    for role in ("metadata", "data")
+                },
                 "observed": {
-                    name: sorted({test for test, _ in tests})
+                    name: sorted({test for test, _, _ in tests})
                     for name, tests in sorted(observed.items())
                 },
             }
@@ -158,7 +162,8 @@ class Recorder:
             cluster.cli_binary,
         )
         binaries = tuple(map(self.fingerprint, executables))
-        origins = {urlsplit(url).netloc for url in cluster.data_urls}
+        data_origins = {urlsplit(url).netloc for url in cluster.data_urls}
+        metadata_origins = {urlsplit(url).netloc for url in cluster.metadata_admin_urls}
         hits = set()
         send = requests.Session.send
 
@@ -167,14 +172,19 @@ class Recorder:
             url = urlsplit(request.url)
             # Extra gateways are started after placement to force remote
             # participant writes. Their API ports are reserved by the fixture.
-            hosted = url.netloc in origins or any(
+            if url.netloc in metadata_origins:
+                role = "metadata"
+            elif url.netloc in data_origins or any(
                 url.netloc == f"{cluster.host}:{ports[0]}"
                 for ports in cluster.additional_data_ports.copy().values()
-            )
-            if hosted and not response.history and 200 <= response.status_code < 300:
+            ):
+                role = "data"
+            else:
+                return response
+            if not response.history and 200 <= response.status_code < 300:
                 operation = self.coverage.match(request.method, url.path)
                 if operation:
-                    hits.add(operation)
+                    hits.add((role, operation))
             return response
 
         with pytest.MonkeyPatch.context() as patch:

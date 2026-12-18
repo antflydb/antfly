@@ -133,12 +133,8 @@ def test_distributed_entity_curation_survives_cold_majorities(
         ) from exc
 
 
-def _assert_entity_curation(api, *, cluster=None):
-    suffix = uuid4().hex[:8]
-    destination = f"curation_entities_{suffix}"
-    sources = [f"curation_notes_{suffix}", f"curation_memory_{suffix}"]
-    api.create_table(destination)
-    graph = {
+def _concept_graph(destination):
+    return {
         "type": "graph",
         "source": {
             "artifact": "kg",
@@ -163,6 +159,78 @@ def _assert_entity_curation(api, *, cluster=None):
             }
         ],
     }
+
+
+@both_replication_backends
+def test_distributed_resolver_local_policy_survives_cold_majorities(
+    three_by_three_backup_cluster, replicated_api
+):
+    cluster = three_by_three_backup_cluster
+    api = replicated_api
+    suffix = uuid4().hex[:8]
+    destination = f"local_entities_{suffix}"
+    api.create_table(destination)
+    prefixes = ("", "/databases/default/namespaces/public")
+    sources = [f"local_notes_{i}_{suffix}" for i in range(2)]
+    wait = {"timeout_ms": 5000}
+    alpha = {"text": "Alpha", "label": "concept"}
+    noise = {"text": "Noise", "label": "concept"}
+    for source, prefix in zip(sources, prefixes, strict=True):
+        api.create_table(source, indexes={"knowledge": _concept_graph(destination)})
+        path = f"{prefix}/tables/{source}/resolvers/concepts"
+        redirect = api.post(
+            path + "/redirects",
+            {
+                "from": "concept/alpha",
+                "to": "concept/beta",
+                "expected_revision": 0,
+                "wait": wait,
+            },
+        )
+        assert redirect["changed"] and redirect["revision"] == 1, redirect
+        suppress = {"keys": ["concept/noise"], "expected_revision": 1, "wait": wait}
+        result = api.post(path + "/suppressions", suppress)
+        assert result["changed"] and result["revision"] == 2, result
+
+    cluster.restart_cold_majority(metadata=True)
+    cluster.restart_cold_majority(metadata=False)
+    api = type(api)(api.s, cluster.data_api_urls[1], None)
+    for source, prefix in zip(sources, reversed(prefixes), strict=True):
+        path = f"{prefix}/tables/{source}/resolvers/concepts"
+        assert api.post(path + ":render", alpha)["key"] == "concept/beta"
+        assert api.post(path + ":render", noise)["suppressed"]
+        preview = api.post(
+            path + ":resolve",
+            {"extraction": {"entities": [{"id": "a", **alpha}]}},
+        )
+        assert preview["resolution"]["entities"][0]["doc_ref"]["key"] == "concept/beta"
+        for revision, (kind, key) in enumerate(
+            (("redirects", "concept/alpha"), ("suppressions", "concept/noise")), start=2
+        ):
+            url = f"{path}/{kind}/{quote(key, safe='')}"
+            stale = api._request("DELETE", url, {"expected_revision": revision - 1})
+            assert stale.status_code == 409, stale.text
+            deleted = api._request(
+                "DELETE", url, {"expected_revision": revision, "wait": wait}
+            )
+            deleted.raise_for_status()
+            assert deleted.json()["revision"] == revision + 1, deleted.text
+        assert api.post(path + ":render", alpha)["key"] == "concept/alpha"
+        assert not api.post(path + ":render", noise)["suppressed"]
+        api._request(
+            "DELETE", f"{prefix}/tables/{source}/indexes/knowledge"
+        ).raise_for_status()
+        removed = api._request("DELETE", path)
+        removed.raise_for_status()
+        assert removed.json()["changed"], removed.text
+
+
+def _assert_entity_curation(api, *, cluster=None):
+    suffix = uuid4().hex[:8]
+    destination = f"curation_entities_{suffix}"
+    sources = [f"curation_notes_{suffix}", f"curation_memory_{suffix}"]
+    api.create_table(destination)
+    graph = _concept_graph(destination)
     for source in sources:
         api.create_table(source, indexes={"knowledge": graph})
     # Generated query adapters must reach the shared pagination/filter parser

@@ -241,7 +241,8 @@ enroll its root before requesting a proof from it.
 
 The optional `replication_coverage` pytest plugin lists the database operations
 in the root `openapi.yaml`. It records successful HTTP requests through the
-three-by-three fixture's data gateways during passing tests. From
+three-by-three fixture's data gateways and metadata endpoints during passing
+tests. Only public contract paths qualify on either endpoint. From
 `zig/e2e/antfly`, use the dedicated executable variables above with absolute
 paths, or set `ANTFLY_BIN` to a combined server executable.
 
@@ -253,8 +254,9 @@ ANTFLY_E2E_QUEPAXA=1 uv run --with PyYAML python -m pytest -n0 \
 ```
 
 Each row lists the test IDs observed per metadata/data backend pair. A match
-requires the same scenario, other parameter IDs and executable hashes on
-Raft/Raft and QuePaxa/QuePaxa. Mixed deployments appear separately. The
+requires the same server role, scenario, other parameter IDs and executable
+hashes on Raft/Raft and QuePaxa/QuePaxa. Each row separates the qualifying
+cases by serving role in `matched_by_role`. Mixed deployments appear separately. The
 `builds` section maps SHA-256 digests of the metadata, data and CLI binaries
 to passing cases. When an executable differs between the start and end of a
 test call, the report lists that case under `excluded_binary_changes` and
