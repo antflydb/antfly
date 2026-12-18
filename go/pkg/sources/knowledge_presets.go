@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/antflydb/antfly/go/pkg/sources/internal/declarations"
 	"github.com/antflydb/antfly/go/pkg/sources/management"
 )
 
@@ -28,6 +29,9 @@ import (
 // Source, Producer and Resolver use the existing native schemas. This builder
 // adds identities/provenance, not another extraction or matching language.
 type KnowledgePreset struct {
+	// ScopeByAudience creates new canonical and derived identities. Switching
+	// an installed source requires a rebuild and an explicit discovery cutover.
+	ScopeByAudience                                                bool
 	Name, SourceID, Audience, Field, UpstreamArtifact, EntityTable string
 	LocationField, SchemaURI                                       string
 	Producer                                                       map[string]any
@@ -55,6 +59,11 @@ func BuildKnowledgeProcessing(p KnowledgePreset) (ProcessingDeclaration, Knowled
 	}
 	p = owned
 	namespace := "source/" + p.SourceID + "/" + p.Name + "/"
+	domain := ""
+	if p.ScopeByAudience {
+		domain = declarations.AudiencePrefix(p.Audience)
+		namespace = domain + namespace
+	}
 	config := map[string]any{"type": "graph"}
 	asset := map[string]any{"kind": "asset", "content_type": "application/json"}
 	if p.UpstreamArtifact != "" {
@@ -68,7 +77,11 @@ func BuildKnowledgeProcessing(p KnowledgePreset) (ProcessingDeclaration, Knowled
 	if len(p.Producer) > 0 {
 		asset["producer"] = p.Producer
 	}
-	artifactName := NativeIndexName(p.Name+"_extraction", asset)
+	extractionIdentity := asset
+	if p.ScopeByAudience {
+		extractionIdentity = map[string]any{"security_domain": domain, "asset": asset}
+	}
+	artifactName := NativeIndexName(p.Name+"_extraction", extractionIdentity)
 	asset["name"] = artifactName
 
 	source := p.Source
@@ -106,6 +119,9 @@ func BuildKnowledgeProcessing(p KnowledgePreset) (ProcessingDeclaration, Knowled
 	if metadata == nil {
 		metadata = map[string]any{}
 		edge["metadata"] = metadata
+	}
+	if p.ScopeByAudience {
+		metadata["security_domain"] = domain
 	}
 	metadata["source_id"] = "{{ _doc.value.source.id }}"
 	metadata["parent_revision"] = "{{ _doc.value.source.revision }}"

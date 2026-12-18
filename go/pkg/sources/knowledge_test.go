@@ -324,3 +324,36 @@ func TestEntityOnlyDiscoveryRequiresActiveNativeScope(t *testing.T) {
 	require.Error(t, ValidateInstalledKnowledge(t.Context(), client, binding, "research"))
 	require.EqualValues(t, "unsupported", ObserveKnowledge(t.Context(), client, binding, "research").Entities[0].State)
 }
+
+func TestKnowledgeAudienceSeparatesCanonicalIdentityAndEvidence(t *testing.T) {
+	preset := KnowledgePreset{Name: "facts", SourceID: testSourceID, Audience: "one", Field: "facts", EntityTable: "entities", ScopeByAudience: true}
+	planA, a, artifactA, err := BuildKnowledgeProcessing(preset)
+	require.NoError(t, err)
+	preset.Audience = "two"
+	planB, b, artifactB, err := BuildKnowledgeProcessing(preset)
+	require.NoError(t, err)
+	ea, eb := a.Entities[0], b.Entities[0]
+	require.NotEqual(t, artifactA.Artifact, artifactB.Artifact)
+	require.NotEqual(t, ea.Index, eb.Index)
+	require.NotEqual(t, ea.Resolver, eb.Resolver)
+	require.NotEqual(t, ea.ResolutionArtifact, eb.ResolutionArtifact)
+	require.NotEqual(t, ea.Namespace, eb.Namespace)
+	require.NoError(t, ValidateKnowledgeProcessing(&b, &planB, "two"))
+	require.Error(t, ValidateKnowledgeProcessing(&b, &planB, "one"))
+	_, err = EntityJoinKey("authority", eb, ea.Namespace+"person/john_smith")
+	require.Error(t, err)
+	b.Audience = "one"
+	require.Error(t, ValidateKnowledgeProcessing(&b, &planB, "one"))
+	cfg := planA.Indexes[0].Config
+	resolver := cfg["resolvers"].([]any)[0].(map[string]any)
+	resolver["candidate_key_prefix"] = eb.Namespace
+	require.Error(t, ValidateKnowledgeProcessing(&a, &planA, "one"))
+	resolver["candidate_key_prefix"] = ea.Namespace
+	resolver["aliases"] = []any{map[string]any{"key": ea.Namespace + "person/john", "target": eb.Namespace + "person/john_smith"}}
+	require.Error(t, ValidateKnowledgeProcessing(&a, &planA, "one"))
+	delete(resolver, "aliases")
+	require.NoError(t, ValidateKnowledgeProcessing(&a, &planA, "one"))
+	edge := cfg["sources"].([]any)[0].(map[string]any)["edge"].(map[string]any)
+	delete(edge["metadata"].(map[string]any), "security_domain")
+	require.Error(t, ValidateKnowledgeProcessing(&a, &planA, "one"))
+}

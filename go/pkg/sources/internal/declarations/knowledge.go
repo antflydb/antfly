@@ -17,6 +17,7 @@ package declarations
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -27,6 +28,13 @@ import (
 type KnowledgeDeclaration = management.KnowledgeDeclaration
 type EntityBinding = management.EntityBinding
 type GraphBinding = management.GraphBinding
+
+// AudiencePrefix is a stable component of canonical entity and recipe IDs.
+// Use the exact deployment audience. Display names and source payloads are
+// neither authoritative nor safe to interpolate into a resolver template.
+func AudiencePrefix(audience string) string {
+	return fmt.Sprintf("audience/v1/%x/", sha256.Sum256([]byte(audience)))
+}
 
 // ValidateKnowledge validates discovery only. The trusted runtime supplies its
 // deployment audience separately; a declaration cannot enable a security mode.
@@ -59,6 +67,9 @@ func ValidateKnowledge(k *KnowledgeDeclaration, audience string) error {
 		}
 		if entities[e.Name] || namespaces[e.Table+"\x00"+e.Namespace] || !strings.HasSuffix(e.Namespace, "/") || strings.ContainsAny(e.Namespace, "{}") {
 			return fmt.Errorf("entity names and namespaces must be distinct stable prefixes")
+		}
+		if strings.HasPrefix(e.Namespace, "audience/") && !strings.HasPrefix(e.Namespace, AudiencePrefix(audience)+"source/") {
+			return fmt.Errorf("entity namespace belongs to a different deployment audience")
 		}
 		identityPrefix := e.Table + "\x00" + e.Namespace
 		for existing := range namespaces {
@@ -209,6 +220,24 @@ func CheckKnowledgeGraph(k *KnowledgeDeclaration, g GraphBinding, cfg map[string
 		}
 		if _, exists := declared[e.Resolver]; exists {
 			return fmt.Errorf("duplicate graph resolver binding")
+		}
+		if strings.HasPrefix(e.Namespace, "audience/") {
+			required := AudiencePrefix(k.Audience)
+			if !strings.HasPrefix(e.Namespace, required+"source/") {
+				return fmt.Errorf("resolver audience mismatch")
+			}
+			sources, _ := cfg["sources"].([]any)
+			if len(sources) == 0 {
+				return fmt.Errorf("audience-scoped graph requires explicit sources")
+			}
+			for _, v := range sources {
+				source, _ := v.(map[string]any)
+				edge, _ := source["edge"].(map[string]any)
+				metadata, _ := edge["metadata"].(map[string]any)
+				if metadata["security_domain"] != required {
+					return fmt.Errorf("graph provenance does not match the resolver audience")
+				}
+			}
 		}
 		declared[e.Resolver] = e
 	}
