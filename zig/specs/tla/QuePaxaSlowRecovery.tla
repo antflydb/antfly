@@ -99,6 +99,13 @@ Next == (\E j \in Voters, v \in {Winner,Loser} : PostBeforeCrash(j,v))
      \/ (\E i \in Proposers, j \in Voters :
            (\E s \in Steps : Post(i,j,s)) \/ (\E tie \in BOOLEAN : Count(i,j,tie)))
 Spec == Init /\ [][Next]_vars
+\* Longer recovery horizon with atomic request/reply delivery after restart.
+\* Both backups may still race, change quorums, and observe delayed requests
+\* from the original decision. Spec above also covers uncounted requests.
+PairedNext == (\E j \in Voters, v \in {Winner,Loser} : PostBeforeCrash(j,v))
+           \/ (\E i \in Proposers, j \in Voters, tie \in BOOLEAN : Count(i,j,tie))
+PairedSpec == Init /\ [][PairedNext]_vars
+
 Agreement == decisions = {Value(Winner)}
 ReachedLastStep == \E i \in Proposers : prop[i].s = LastStep
 BeforeLastStep == ~ReachedLastStep

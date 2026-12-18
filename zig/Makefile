@@ -81,7 +81,7 @@ inference-e2e-models: ## Prefetch the curated inference E2E model set with `antf
 # TLA+ Verification Commands
 # ====================================================================================
 
-.PHONY: generate generated-check tls-compat-check openapi-generate openapi-check mcp-schema-fragments-generate mcp-schema-fragments-check snowball-generate snowball-check sql-grammar-generate sql-grammar-check cabi-header-generate cabi-header-check license-headers license-check tla-tools tla-check tla-check-txn tla-check-split tla-check-snap tla-check-lsm tla-check-quepaxa-round tla-check-quepaxa-slow-recovery tla-check-quepaxa-read tla-check-quepaxa-maintenance tla-check-quepaxa-owner tla-check-quepaxa-placement tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-receipt-window tla-check-quepaxa-membership tla-check-quepaxa-membership-five tla-check-quepaxa-split-placement tla-check-quepaxa-raft-handoff tla-trace-raft tla-trace-txn
+.PHONY: generate generated-check tls-compat-check openapi-generate openapi-check mcp-schema-fragments-generate mcp-schema-fragments-check snowball-generate snowball-check sql-grammar-generate sql-grammar-check cabi-header-generate cabi-header-check license-headers license-check tla-tools tla-check tla-check-txn tla-check-split tla-check-snap tla-check-lsm tla-check-quepaxa-round tla-check-quepaxa-slow-recovery tla-check-quepaxa-slow-recovery-paired tla-check-quepaxa-read tla-check-quepaxa-maintenance tla-check-quepaxa-owner tla-check-quepaxa-placement tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-receipt-window tla-check-quepaxa-membership tla-check-quepaxa-membership-five tla-check-quepaxa-split-placement tla-check-quepaxa-raft-handoff tla-trace-raft tla-trace-txn
 
 generate: engine-errors-generate openapi-generate snowball-generate sql-grammar-generate cabi-header-generate source-catalog-generate ## Regenerate checked-in generated sources.
 
@@ -193,6 +193,13 @@ tla-check-quepaxa-slow-recovery: tla-tools
 	"$$TLA_JAVA" -Xmx2g -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
 	  -config specs/tla/QuePaxaSlowRecovery.cfg specs/tla/QuePaxaSlowRecovery.tla \
 	  -metadir .zig-cache/tlc/quepaxa-slow-recovery -workers 4 -deadlock
+
+tla-check-quepaxa-slow-recovery-paired: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -Xmx1536m -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaSlowRecoveryPaired.cfg specs/tla/QuePaxaSlowRecovery.tla \
+	  -metadir .zig-cache/tlc/quepaxa-slow-recovery-paired -workers 3 -deadlock
 
 tla-check-quepaxa-read: tla-tools
 	@mkdir -p .zig-cache/tlc

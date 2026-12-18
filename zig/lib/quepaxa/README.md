@@ -52,6 +52,18 @@ throughout. Disabling the phase-three carry produced conflicting decisions.
 Run the agreement check from `zig/` with
 `make tla-check-quepaxa-slow-recovery`.
 
+The [paired recovery check](../../specs/tla/QuePaxaSlowRecoveryPaired.cfg)
+extends the horizon to step eighteen. After restart it delivers each
+request and its reply together. Both backups can race and change majorities,
+and requests from before the crash can still arrive. The step-fourteen
+check above retains the broader message schedule. Checking `BeforeLastStep`
+separately produced a trace in which the first backup stalls at step nine
+and catches up to step twelve. The [WAL replay](src/contracts.zig) follows
+that trace and decides the original value at step eighteen. TLC explored
+3,323,797 distinct states to depth 53 without an agreement violation.
+With `CarryPrevious = FALSE`, TLC found both values decided.
+Run `make tla-check-quepaxa-slow-recovery-paired` from `zig/`.
+
 ## Ordered log
 
 The log supports windowed command IDs composed of an issuing prefix index and
@@ -196,6 +208,14 @@ A separate case kills the backup coordinator before the release reaches
 the owner. A surviving server resumes cleanup from the catalog, leaving
 the committed manifest unchanged and recording the release only on the
 original capture node.
+
+A newly placed shard may accept a document write before its topology
+reader is available. The [backup coordinator](../../pkg/antfly/src/api/backup_cohort_driver.zig)
+retains the original fence, owner cursor and deadline while freeze admission
+waits for that reader. A temporary read failure while polling drain status
+keeps the same phase. An unknown commit outcome still interrupts preparation.
+The [public restore test](../../e2e/antfly/test_system_catalog.py) exercises
+immediate backup after a write and verifies destination identity and replay.
 
 A crash before seal delivery leaves the shard frozen. The test requires a
 write to report an integrity topology conflict before it simulates reservation

@@ -758,6 +758,14 @@ test "a cold backup preserves an unannounced slow decision across a later round"
 }
 
 test "two cold backups recover a slow decision at step fourteen" {
+    try replaySlowRecovery(.lost_reply);
+}
+
+test "two cold backups recover a slow decision at step eighteen" {
+    try replaySlowRecovery(.paired);
+}
+
+fn replaySlowRecovery(trace: enum { lost_reply, paired }) !void {
     const Core = qp.Slot(u64, 3);
     const Replica = qp.WalStore(u64, 3, TestWal);
     const Schedule = struct {
@@ -808,12 +816,43 @@ test "two cold backups recover a slow decision at step fourteen" {
 
         // Replay the later-round reachability trace from
         // QuePaxaSlowRecovery with real proposer and WAL transitions.
-        _ = try Core.Recorder.record(id, delayed, &replicas[2]);
+        if (trace == .lost_reply) _ = try Core.Recorder.record(id, delayed, &replicas[2]);
         var first = try Core.Proposer.init(id, 1, 43, &replicas[1]);
         var second = try Core.Proposer.init(id, 2, 43, &replicas[2]);
         try std.testing.expectEqual(.wait, try Schedule.send(&first, 0, 0, &replicas[0], random));
         try std.testing.expectEqual(.wait, try Schedule.send(&second, 1, 0, &replicas[0], random));
         try std.testing.expectEqual(.broadcast, try Schedule.send(&first, 0, 2, &replicas[2], random));
+        if (trace == .paired) {
+            // PairedSpec witness. The first backup stalls midway through
+            // step nine. Its second reply catches it up to step twelve.
+            try std.testing.expectEqual(.broadcast, try Schedule.pair(&first, 0, 0, 1, &replicas, random));
+            try std.testing.expectEqual(.broadcast, try Schedule.pair(&first, 0, 0, 2, &replicas, random));
+            try std.testing.expectEqual(.broadcast, try Schedule.pair(&first, 0, 0, 1, &replicas, random));
+            try std.testing.expectEqual(9, first.step);
+            try std.testing.expectEqual(.wait, try Schedule.send(&first, 0, 0, &replicas[0], random));
+            try std.testing.expectEqual(.broadcast, try Schedule.send(&second, 1, 1, &replicas[1], random));
+            try std.testing.expectEqual(8, second.step);
+            try std.testing.expectEqual(.broadcast, try Schedule.pair(&second, 1, 1, 2, &replicas, random));
+            try std.testing.expectEqual(.broadcast, try Schedule.pair(&second, 1, 1, 0, &replicas, random));
+            for (10..13) |step| {
+                try std.testing.expectEqual(step, second.step);
+                try std.testing.expectEqual(.broadcast, try Schedule.pair(&second, 1, 0, 1, &replicas, random));
+            }
+            try std.testing.expectEqual(.broadcast, try Schedule.send(&first, 0, 1, &replicas[1], random));
+            try std.testing.expectEqual(12, first.step);
+            // Interleave step thirteen before the first backup completes
+            // its phase-zero draw on a different majority.
+            try std.testing.expectEqual(.wait, try Schedule.send(&first, 0, 0, &replicas[0], random));
+            try std.testing.expectEqual(.wait, try Schedule.send(&second, 1, 0, &replicas[0], random));
+            try std.testing.expectEqual(.broadcast, try Schedule.send(&first, 0, 2, &replicas[2], random));
+            for (13..18) |step| {
+                try std.testing.expectEqual(step, first.step);
+                try std.testing.expectEqual(.broadcast, try Schedule.pair(&first, 0, 0, 1, &replicas, random));
+            }
+            try std.testing.expectEqual(18, first.step);
+            try std.testing.expectEqualDeep(Core.Action{ .decide = winner.value }, try Schedule.pair(&first, 0, 0, 1, &replicas, random));
+            continue;
+        }
         for (6..9) |step| {
             try std.testing.expectEqual(step, first.step);
             try std.testing.expectEqual(.broadcast, try Schedule.pair(&first, 0, 0, 1, &replicas, random));
