@@ -1435,7 +1435,10 @@ def test_initial_fk_is_enforced_through_a_new_partition(
         cluster.restart_cold_majority(metadata=True)
         cluster.restart_cold_majority(metadata=False)
         base = cluster.data_api_urls[1]
-        assert backups._wait_for_constraints_enforced(session, base, child), (
+        # Resolve the recovered constraint through its qualified catalog
+        # address before exercising the same table via unqualified SQL.
+        qualified = f"{base}/databases/default/namespaces/public"
+        assert backups._wait_for_constraints_enforced(session, qualified, child), (
             cluster.debug_logs()
         )
 

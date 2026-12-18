@@ -4052,11 +4052,15 @@ def test_distributed_partial_backup_reuses_id_after_cold_catalog(
             )
             return topology
 
+        # Start on the normal coordinator, then resume the same identity
+        # through a different public data gateway after catalog recovery.
+        recovery_gateway = None
+
         def submit_backup():
             # Retry only a response proving the selected coordinator did not
             # handle the request. A lost reply may already have published it.
             def submit():
-                url = cluster.backup_url(timeout_s=30)
+                url = recovery_gateway or cluster.backup_url(timeout_s=30)
                 response = session.post(f"{url}/backup", json=request, timeout=30)
                 if _is_metadata_not_leader_response(response):
                     return None
@@ -4073,7 +4077,7 @@ def test_distributed_partial_backup_reuses_id_after_cold_catalog(
             return outcome
 
         def published_backups():
-            url = cluster.backup_url(timeout_s=30)
+            url = recovery_gateway or cluster.backup_url(timeout_s=30)
             response = session.get(f"{url}/backups", params=connection, timeout=30)
             return [
                 entry
@@ -4093,6 +4097,7 @@ def test_distributed_partial_backup_reuses_id_after_cold_catalog(
 
         original[second] = create_and_seed(second, "Available for the retry")
         cluster.restart_cold_majority(metadata=True)
+        recovery_gateway = cluster.data_api_urls[1]
         assert published_backups() == []
         retried = submit_backup()
         assert retried["status"] == "completed", retried
