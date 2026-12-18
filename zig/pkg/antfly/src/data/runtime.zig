@@ -4732,7 +4732,7 @@ const DataRaftBatchProtocolPreflight = struct {
     fn admitsStatementInstall(self: @This(), current_fingerprint: u64) bool {
         const protocol = @import("../common/data_raft_protocol.zig");
         return linked_storage and protocol.statement_v1_ready and self.peers_statement_v1 and
-            self.activatable_version >= protocol.batch_native_snapshot_protocol_version and current_fingerprint == self.conf_state_fingerprint;
+            self.activatable_version >= protocol.statement_v1_batch_floor and current_fingerprint == self.conf_state_fingerprint;
     }
 };
 
@@ -7685,18 +7685,37 @@ pub const DataServer = struct {
         const operationDeadline = @import("statement_recovery.zig").operationDeadline;
         const deadline = self.dataRaftMonotonicNs() +| 100 * std.time.ns_per_ms;
         self.statement_retry_ns.store(deadline, .release);
-        for (0..8) |_| {
-            if (self.background_jobs_shutdown.load(.acquire) or self.dataRaftMonotonicNs() >= deadline) return;
+        // Budget actual close attempts separately from the in-memory scan.
+        // Unrelated legacy ranges must not consume every dispatch slot.
+        var attempted: usize = 0;
+        for (0..1024) |_| {
+            if (attempted == 8 or self.background_jobs_shutdown.load(.acquire) or self.dataRaftMonotonicNs() >= deadline) return;
             const visit = try self.statement_sweep.next(self.alloc, catalog, operationDeadline(budget.nowNs())) orelse {
                 self.statement_retry_ns.store(self.dataRaftMonotonicNs() +| std.time.ns_per_s, .release);
                 return;
             };
             const table = visit.table orelse continue;
             if (table.statement_timeline == null) continue;
-            self.tryCloseStatementRange(table.name, visit.range.group_id, operationDeadline(budget.nowNs()), operationDeadline(self.dataRaftMonotonicNs())) catch |err| switch (err) {
-                error.NotLeader, error.ReadUnavailable, error.TopologyChanged, error.StorageBusy => continue,
-                else => return err,
-            };
+            attempted += 1;
+            // A single contended capture must not strand an idle shard for
+            // an entire catalog sweep. Reacquire all evidence after releasing
+            // the failed attempt. Bound retries per visit so a busy shard
+            // cannot monopolize the worker or reset the operation deadline.
+            const until = operationDeadline(budget.nowNs());
+            const close_deadline = operationDeadline(self.dataRaftMonotonicNs());
+            for (0..3) |attempt| {
+                if (self.background_jobs_shutdown.load(.acquire)) return;
+                self.tryCloseStatementRange(table.name, visit.range.group_id, until, close_deadline) catch |err| switch (err) {
+                    error.NotLeader, error.TopologyChanged => break,
+                    error.ReadUnavailable, error.StorageBusy, error.RaftApplyWriterUnavailable => {
+                        if (attempt == 2 or self.dataRaftMonotonicNs() >= deadline) break;
+                        try self.sleepDataRaftRetry(std.time.ns_per_ms);
+                        continue;
+                    },
+                    else => return err,
+                };
+                break;
+            }
         }
     }
 
@@ -7907,6 +7926,70 @@ pub const DataServer = struct {
         digest: [32]u8,
     };
 
+    fn retryStatementObservation(err: anyerror) bool {
+        return switch (err) {
+            error.ReadUnavailable, error.StorageBusy, error.RaftApplyWriterUnavailable => true,
+            else => false,
+        };
+    }
+
+    // A null result denotes a verified terminal replay. No mutation has
+    // been submitted while sampling the owner and its decision peers.
+    fn sampleStatementAdmission(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, fence: antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute, deadline_ns: u64) !?StatementWrite {
+        const transaction_id: ?[16]u8 = if (req.transaction) |txn| switch (txn) {
+            .begin => |b| b.txn_id,
+            .prepare => |p| p.txn_id,
+            .acknowledge => |ack| ack.txn_id,
+            .acknowledge_many => |ack| ack.txn_id,
+            .cleanup => |cleanup| cleanup.txn_id,
+            .resolve => |r| r.txn_id,
+            else => return error.TimelineDecisionRequired,
+        } else null;
+        const probe_deadline = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs());
+        var sample = try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline);
+        if (req.transaction) |txn| {
+            const id = transaction_id.?;
+            const held = sample.participant orelse return error.ReadUnavailable;
+            if (route.expired_coordinator) |expected| {
+                if (route.allow_remote_forward or route.required_local_term != sample.before.term or
+                    txn != .resolve or txn.resolve.status != .aborted or txn.resolve.statement_abort_group != 0)
+                    return error.InvalidTimelineDecision;
+                const policy = @import("../storage/server_transaction_recovery_contract.zig").Config{};
+                try @import("statement_recovery.zig").requireExpired(expected.*, held, policy.clock.nowRealtimeNs(), policy.cutoff_ns);
+            }
+            if ((txn == .resolve or txn == .acknowledge or txn == .acknowledge_many) and
+                (held.phase == .committed or held.phase == .aborted))
+            {
+                const current = try readStatementParticipant(self, alloc, group_id, table_name, id, fence, probe_deadline);
+                if (try @import("statement_entry.zig").terminalReplay(alloc, table_name, group_id, req, current)) return null;
+                if (!std.meta.eql(current, held)) return error.ReadUnavailable;
+            }
+            if (txn == .resolve) {
+                const resolve = txn.resolve;
+                if (resolve.status == .pending) return error.InvalidTimelineDecision;
+                const peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs()) };
+                const planner = @import("statement_entry.zig").DecisionPlan;
+                sample.decision = if (held.phase == .absent and resolve.status == .aborted)
+                    try planner.recoverMissingAbort(id, resolve.commit_version, group_id, resolve.statement_abort_group, held, peers)
+                else
+                    try planner.collect(id, resolve.status == .committed, resolve.commit_version, held, peers);
+            } else if (txn == .cleanup) {
+                const limits = @import("../storage/server_transaction_recovery_contract.zig").Config{};
+                const cutoff = @min(txn.cleanup.cutoff_timestamp, txn.cleanup.retained_cutoff_timestamp);
+                const now = limits.clock.nowRealtimeNs();
+                if (cutoff == 0 or cutoff > now -| @max(limits.retained_terminal_ns, limits.cutoff_ns))
+                    return error.InvalidTimelineDecision;
+                const peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = probe_deadline };
+                const purge = try @import("statement_entry.zig").Purge.collect(id, group_id, held, cutoff, peers);
+                sample.decision = .{ .id = id, .timestamp = held.timestamp, .groups = held.groups, .count = held.count, .ordinal = held.ordinal, .purge = purge };
+            } else if (txn == .acknowledge or txn == .acknowledge_many) {
+                const peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = probe_deadline };
+                sample.decision = try @import("statement_entry.zig").DecisionPlan.collectCompletion(id, group_id, sample.participant.?, peers);
+            }
+        }
+        return sample;
+    }
+
     fn prepareStatementWrite(self: *DataServer, alloc: std.mem.Allocator, group: u64, table: []const u8, fence: *const antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, id: ?[16]u8, deadline: u64) !StatementWrite {
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
         if (group != fence.route.group_id) return error.InvalidTimelineOwner;
@@ -7953,7 +8036,7 @@ pub const DataServer = struct {
         var guard = try admission_source.acquireRoutedWriteAdmission(self.alloc, table, fence, admission_deadline, .none);
         defer guard.deinit();
         try routes.validateCatalogRouteFenceUntil(self.alloc, catalog, table, fence, until);
-        if (!self.data_raft_mutex.tryLock()) return;
+        if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
         const proof = try self.statementBarrierLocked(group, before);
         const host = self.data_raft.?.host.http_host.host;
@@ -7973,12 +8056,15 @@ pub const DataServer = struct {
             .activation = timeline,
             .maintenance_allowed = true,
             .outstanding_index = null,
-        }, status.last_index)) return;
+        }, status.last_index)) return error.ReadUnavailable;
         if (self.background_jobs_shutdown.load(.acquire) or self.dataRaftMonotonicNs() >= deadline) return;
         apply.statement_permit = .{ .group = group, .completed = proof.applied_index, .bytes = encoded, .target = digest };
         defer apply.statement_permit = null;
         var accepted: ?u64 = null;
-        try host.proposeWithReceipt(group, encoded, &accepted);
+        host.proposeWithReceipt(group, encoded, &accepted) catch |err| {
+            if (accepted != null) return;
+            return err;
+        };
     }
 
     fn runGraphEndpointCleanupRound(self: *DataServer) !void {
@@ -14595,7 +14681,7 @@ pub const DataServer = struct {
         };
         defer plan.deinit(alloc);
         const local_deadline = self.dataRaftMonotonicNs() +| (deadline -| platform_time.monotonicNs());
-        return self.dataRaftBatchProtocolPreflight(alloc, plan, @import("../common/data_raft_protocol.zig").batch_native_snapshot_protocol_version, local_deadline, null);
+        return self.dataRaftBatchProtocolPreflight(alloc, plan, @import("../common/data_raft_protocol.zig").statement_v1_batch_floor, local_deadline, null);
     }
 
     fn loadDrainPreparation(self: *DataServer, a: std.mem.Allocator, table: []const u8, table_id: u64, digest: [32]u8, deadline: u64) !ActivationControl.Intent {
@@ -14614,7 +14700,7 @@ pub const DataServer = struct {
     // Only a validated PREPARE can raise the floor. Serialize against the
     // existing batch protocol owner and never wait with the Raft lock held.
     fn raiseStatementFloor(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, proof: antfly.raft.ReadSafetyBarrier.FrozenProof, preflight: DataRaftBatchProtocolPreflight, deadline: u64) !void {
-        const required = @import("../common/data_raft_protocol.zig").batch_native_snapshot_protocol_version;
+        const required = @import("../common/data_raft_protocol.zig").statement_v1_batch_floor;
         const activation = try self.dataRaftProtocolActivationEntry(group);
         defer activation.release(self.alloc);
         if (!activation.activation_mutex.tryLock()) return error.StorageBusy;
@@ -14691,7 +14777,7 @@ pub const DataServer = struct {
             if (!std.meta.eql(range.placement, placement) or range.primary_root != binding.root or
                 range.shard != ns.shard_id or range.range != ns.range_id or
                 !std.meta.eql(try intent.digest(a), digest)) return error.InvalidTimelineOwner;
-            if (try store.raftBatchProtocolVersionForRequest(group) < @import("../common/data_raft_protocol.zig").batch_native_snapshot_protocol_version) {
+            if (try store.raftBatchProtocolVersionForRequest(group) < @import("../common/data_raft_protocol.zig").statement_v1_batch_floor) {
                 if (!allow_upgrade) return error.NativeSnapshotRequired;
                 try self.raiseStatementFloor(a, group, table, before, preflight, deadline);
                 // The barrier advanced the applied position. Reacquire the
@@ -14933,7 +15019,7 @@ pub const DataServer = struct {
         if (apply.statement_permit != null or apply.statement_server != self or
             apply.kernel_owner_source == null or apply.topology_apply_store == null) return error.ReadUnavailable;
         const protocol = @import("../common/data_raft_protocol.zig");
-        if (try apply.topology_apply_store.?.raftBatchProtocolVersionForRequest(group) < protocol.batch_native_snapshot_protocol_version)
+        if (try apply.topology_apply_store.?.raftBatchProtocolVersionForRequest(group) < protocol.statement_v1_batch_floor)
             return error.NativeSnapshotRequired;
         if (proof.applied_index == std.math.maxInt(u64)) return error.InvalidTimelinePosition;
         const control = @import("statement_route.zig");
@@ -15056,7 +15142,13 @@ pub const DataServer = struct {
         const registration = try apply_sm.read_barriers.register(group_id, &context_buffer);
         defer apply_sm.read_barriers.cancel(registration.token);
         var prefix: antfly.raft.ReadSafetyBarrier.CompletedPrefix = .{ .incarnation = apply_sm.read_barriers.incarnation, .replica_epoch = 0, .term = expected_term, .minimum_index = minimum_index };
-        if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+        // Retained readers have already released the mutation fence.
+        // Join the next available Raft turn within the original proof budget.
+        while (!self.data_raft_mutex.tryLock()) {
+            if (cancellation.isCancelled()) return error.Cancelled;
+            if (self.dataRaftMonotonicNs() >= deadline) return error.ReadUnavailable;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
         {
             defer self.data_raft_mutex.unlock();
             if (cancellation.isCancelled()) return error.Cancelled;
@@ -15069,7 +15161,10 @@ pub const DataServer = struct {
         while (self.dataRaftMonotonicNs() < deadline) {
             if (cancellation.isCancelled()) return error.Cancelled;
             if (quorum == null) quorum = apply_sm.read_barriers.takeObservedIndex(registration.token);
-            if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+            if (!self.data_raft_mutex.tryLock()) {
+                try io.sleep(.fromMilliseconds(1), .awake);
+                continue;
+            }
             {
                 defer self.data_raft_mutex.unlock();
                 const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
@@ -22094,7 +22189,21 @@ pub const DataServer = struct {
         var request_campaign_consumed = !route.campaign_allowed;
         var last_placement_target_node_id: ?u64 = null;
         var failed_known_leader_node_id: ?u64 = null;
-        while (true) {
+        // Only resample before the user entry has been proposed. An idle
+        // close can move the applied position between the storage probe and
+        // the Raft lock. Releasing the entire attempt also drops owner leases,
+        // protocol singleflight and the proposal lock before backoff.
+        var resample_statement = false;
+        var statement_backoff: u64 = std.time.ns_per_ms;
+        proposal_attempt: while (true) {
+            if (resample_statement) {
+                resample_statement = false;
+                try ensureDataRaftBatchRouteActive(route);
+                const remaining = deadline_ns -| self.dataRaftMonotonicNs();
+                if (remaining <= statement_backoff) return error.ReadUnavailable;
+                try self.sleepDataRaftRetry(statement_backoff);
+                statement_backoff = @min(16 * std.time.ns_per_ms, statement_backoff * 2);
+            }
             required_protocol_version = minimum_protocol_version;
             try ensureDataRaftBatchRouteActive(route);
             const preflighted_local_leader = raft.host.http_host.host.isLocalLeader(group_id);
@@ -22483,57 +22592,11 @@ pub const DataServer = struct {
                     return error.InvalidTimelineOwner;
                 if (route.write_identity != null) return error.UnsupportedTimelineEffect;
                 const desc = storage_owner_descriptor orelse return error.StorageKernelOwnerUnavailable;
-                const transaction_id: ?[16]u8 = if (req.transaction) |txn| switch (txn) {
-                    .begin => |b| b.txn_id,
-                    .prepare => |p| p.txn_id,
-                    .acknowledge => |ack| ack.txn_id,
-                    .acknowledge_many => |ack| ack.txn_id,
-                    .cleanup => |cleanup| cleanup.txn_id,
-                    .resolve => |r| r.txn_id,
-                    else => return error.TimelineDecisionRequired,
-                } else null;
-                const probe_deadline = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs());
-                var sample = try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline);
-                if (req.transaction) |txn| {
-                    const id = transaction_id.?;
-                    const held = sample.participant orelse return error.ReadUnavailable;
-                    if (route.expired_coordinator) |expected| {
-                        if (route.allow_remote_forward or route.required_local_term != sample.before.term or
-                            txn != .resolve or txn.resolve.status != .aborted or txn.resolve.statement_abort_group != 0)
-                            return error.InvalidTimelineDecision;
-                        const policy = @import("../storage/server_transaction_recovery_contract.zig").Config{};
-                        try @import("statement_recovery.zig").requireExpired(expected.*, held, policy.clock.nowRealtimeNs(), policy.cutoff_ns);
-                    }
-                    if ((txn == .resolve or txn == .acknowledge or txn == .acknowledge_many) and
-                        (held.phase == .committed or held.phase == .aborted))
-                    {
-                        const current = try readStatementParticipant(self, alloc, group_id, table_name, id, fence, probe_deadline);
-                        if (try @import("statement_entry.zig").terminalReplay(alloc, table_name, group_id, req, current)) return;
-                        if (!std.meta.eql(current, held)) return error.ReadUnavailable;
-                    }
-                    if (txn == .resolve) {
-                        const resolve = txn.resolve;
-                        if (resolve.status == .pending) return error.InvalidTimelineDecision;
-                        const peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs()) };
-                        const planner = @import("statement_entry.zig").DecisionPlan;
-                        sample.decision = if (held.phase == .absent and resolve.status == .aborted)
-                            try planner.recoverMissingAbort(id, resolve.commit_version, group_id, resolve.statement_abort_group, held, peers)
-                        else
-                            try planner.collect(id, resolve.status == .committed, resolve.commit_version, held, peers);
-                    } else if (txn == .cleanup) {
-                        const limits = @import("../storage/server_transaction_recovery_contract.zig").Config{};
-                        const cutoff = @min(txn.cleanup.cutoff_timestamp, txn.cleanup.retained_cutoff_timestamp);
-                        const now = limits.clock.nowRealtimeNs();
-                        if (cutoff == 0 or cutoff > now -| @max(limits.retained_terminal_ns, limits.cutoff_ns))
-                            return error.InvalidTimelineDecision;
-                        const peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = probe_deadline };
-                        const purge = try @import("statement_entry.zig").Purge.collect(id, group_id, held, cutoff, peers);
-                        sample.decision = .{ .id = id, .timestamp = held.timestamp, .groups = held.groups, .count = held.count, .ordinal = held.ordinal, .purge = purge };
-                    } else if (txn == .acknowledge or txn == .acknowledge_many) {
-                        const peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = probe_deadline };
-                        sample.decision = try @import("statement_entry.zig").DecisionPlan.collectCompletion(id, group_id, sample.participant.?, peers);
-                    }
-                }
+                const sample = self.sampleStatementAdmission(alloc, group_id, table_name, fence, desc, req, route, deadline_ns) catch |err| {
+                    if (!retryStatementObservation(err)) return err;
+                    resample_statement = true;
+                    continue :proposal_attempt;
+                } orelse return;
                 break :preflight sample;
             };
             var target_index: ?u64 = null;
@@ -22683,7 +22746,11 @@ pub const DataServer = struct {
                         else
                             null;
                         const encoded = if (stamped) |input| stamp: {
-                            const proof = try self.statementBarrierLocked(group_id, input.before);
+                            const proof = self.statementBarrierLocked(group_id, input.before) catch |err| {
+                                if (!retryStatementObservation(err)) return err;
+                                resample_statement = true;
+                                continue :proposal_attempt;
+                            };
                             const apply = self.data_raft_apply orelse return error.NotLeader;
                             if (apply.statement_permit != null or apply.statement_server != self or apply.kernel_owner_source != self.kernel_owner_source or
                                 status.conf_state.voters_outgoing.len != 0) return error.ReadUnavailable;
@@ -22691,7 +22758,7 @@ pub const DataServer = struct {
                             const timeline = fence.statement_timeline.?;
                             const commands = @import("statement_entry.zig");
                             const target: commands.Target = .{ .table = table_name, .fence = &fence, .descriptor = storage_owner_descriptor.?.view() };
-                            const bytes = try commands.proposeMutation(alloc, target, input.before, input.probe, .{
+                            const bytes = commands.proposeMutation(alloc, target, input.before, input.probe, .{
                                 .group_id = group_id,
                                 .local_leader = true,
                                 .incarnation = proof.incarnation,
@@ -22707,7 +22774,11 @@ pub const DataServer = struct {
                                 .lineage = timeline.lineage,
                                 .physical = proposal_time,
                                 .history_commit_ns = if (@import("history_clock_entry.zig").eligible(proposal_req)) std.math.cast(i64, proposal_time) orelse return error.InvalidBatchRequest else null,
-                            }, proposal_req, input.participant, if (input.decision) |*plan| plan else null);
+                            }, proposal_req, input.participant, if (input.decision) |*plan| plan else null) catch |err| {
+                                if (!retryStatementObservation(err)) return err;
+                                resample_statement = true;
+                                continue :proposal_attempt;
+                            };
                             errdefer alloc.free(bytes);
                             try ensureDataRaftBatchRouteActive(route);
                             if (self.dataRaftMonotonicNs() >= deadline_ns) return error.DeadlineExceeded;
@@ -59509,7 +59580,16 @@ fn consumerTests() type {
             incomplete.routes_complete = false;
             try std.testing.expectEqual(@as(u16, 0), server.dataRaftBatchProtocolPreflight(alloc, incomplete, required, deadline, null).activatable_version);
             fake.decoders[2] = Fake.profile;
-            const ready = server.dataRaftBatchProtocolPreflight(alloc, plan, required, deadline, null);
+            const partial = server.dataRaftBatchProtocolPreflight(alloc, plan, required, deadline, null);
+            try std.testing.expect(partial.peers_statement_v1);
+            try std.testing.expect(!partial.admitsStatementInstall(plan.conf_state_fingerprint));
+            const floor = @import("../common/data_raft_protocol.zig").statement_v1_batch_floor;
+            fake.versions = @splat(floor);
+            fake.versions[2] -= 1;
+            const lagging = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
+            try std.testing.expect(!lagging.admitsStatementInstall(plan.conf_state_fingerprint));
+            fake.versions[2] = floor;
+            const ready = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
             try std.testing.expect(ready.peers_statement_v1);
             try std.testing.expectEqual(linked_storage and @import("../common/data_raft_protocol.zig").statement_v1_ready, ready.admitsStatementInstall(plan.conf_state_fingerprint));
             try std.testing.expect(!ready.admitsStatementInstall(plan.conf_state_fingerprint +% 1));

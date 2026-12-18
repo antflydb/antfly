@@ -21,7 +21,6 @@ const plan_mod = @import("completion_plan.zig");
 const completion = plan_mod.completion;
 const catalog_api = @import("table_catalog.zig");
 const metadata = @import("../metadata/api.zig");
-const manager = @import("../metadata/table_manager.zig");
 const Context = local.api_operation.RequestContext;
 const A = std.mem.Allocator;
 pub const Input = struct {
@@ -85,20 +84,10 @@ pub const Coordinator = struct {
             const view = try session.tableRoutingView(input.table_name, budget);
             if (view.topology_epoch != input.topology_epoch) return error.TopologyChanged;
             const table = session.snapshot.value.tables[session.table_id_indexes.get(view.table_id) orelse return error.TableNotFound];
-            const range = try session.rangeForGroup(view.table_id, input.group_id, budget);
-            const shard_id = manager.rangeDocIdentityShardId(range.*);
-            const range_id = manager.rangeDocIdentityRangeId(range.*);
-            const fence: metadata.CatalogRouteFence = .{
-                .metadata_group_id = session.snapshot.value.metadata_group_id,
-                .metadata_incarnation = session.snapshot.value.metadata_incarnation,
-                .catalog_revision = session.snapshot.value.catalog_revision,
-                .table_id = view.table_id,
-                .topology_epoch = view.topology_epoch,
-                .route = .{ .group_id = input.group_id, .range_id = range_id, .identity_namespace = .{ .table_id = view.table_id, .shard_id = shard_id, .range_id = range_id } },
-                .admission_deadline_ns = context.deadline_ns,
-                .admission_deadline_io = context.deadline_io,
-                .admission_cancellation = context.cancellation,
-            };
+            var fence = try session.fenceForGroup(view.table_id, input.group_id, budget);
+            fence.admission_deadline_ns = context.deadline_ns;
+            fence.admission_deadline_io = context.deadline_io;
+            fence.admission_cancellation = context.cancellation;
             const qualified = self.owners.read(scratch, fence, input.table_name, .{ .version = 1, .expected_table_binding = @import("../metadata/changefeed_control.zig").tableBinding(table) }, context) catch |err| switch (err) {
                 error.ChangefeedCapabilityUnsupported => {
                     unsupported += 1;

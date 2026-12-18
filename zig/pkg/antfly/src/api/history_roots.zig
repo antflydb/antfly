@@ -493,8 +493,9 @@ pub const Source = struct {
                 std.mem.writeInt(u64, namespace[0..8], table.table_id, .big);
                 std.mem.writeInt(u64, namespace[8..16], shard, .big);
                 std.mem.writeInt(u64, namespace[16..24], range_id, .big);
-                const route: catalog_api.CatalogGroupRoute = .{ .group_id = range.group_id, .range_id = range_id, .identity_namespace = .{ .table_id = table.table_id, .shard_id = shard, .range_id = range_id } };
-                const fence: metadata.CatalogRouteFence = .{ .metadata_group_id = session.snapshot.value.metadata_group_id, .metadata_incarnation = session.snapshot.value.metadata_incarnation, .catalog_revision = session.snapshot.value.catalog_revision, .table_id = table.table_id, .topology_epoch = view.topology_epoch, .route = route };
+                const fence = try session.fenceForGroup(view.table_id, range.group_id, budget);
+                if (fence.topology_epoch != view.topology_epoch or fence.route.range_id != range_id or
+                    fence.route.identity_namespace.shard_id != shard) return error.TopologyChanged;
                 try fence.validate();
                 roots[offset] = .{ .namespace = namespace, .physical_range_id = range.range_id, .table_name = table.name, .table_binding = expected.binding, .fence = fence };
                 offset += 1;

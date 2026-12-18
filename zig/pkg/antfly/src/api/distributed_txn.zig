@@ -1414,17 +1414,22 @@ pub const LocalTableWriteParticipantWorker = struct {
         return .{
             .supports_transaction_producers = self.writes.supports_transaction_producer_phases,
             .ptr = self,
-            .vtable = &.{
-                .begin_group = beginGroup,
-                .prepare_group = prepareGroup,
-                .resolve_group = resolveGroup,
-                .resolve_group_with_cancellation = resolveGroupWithCancellation,
-                .resolve_group_until = resolveGroupUntil,
-                .status_group = statusGroup,
-                .status_group_scoped = statusGroupScoped,
-                .status_group_until = statusGroupUntil,
-                .acknowledge_group = acknowledgeGroup,
-            },
+            .vtable = if (self.writes.vtable.batch_group_local != null) callbacks(true) else callbacks(false),
+        };
+    }
+
+    fn callbacks(comptime grouped: bool) *const ParticipantWorker.VTable {
+        return &.{
+            .begin_group = beginGroup,
+            .prepare_group = prepareGroup,
+            .resolve_group = resolveGroup,
+            .resolve_group_with_cancellation = resolveGroupWithCancellation,
+            .resolve_group_until = resolveGroupUntil,
+            .status_group = statusGroup,
+            .status_group_scoped = statusGroupScoped,
+            .status_group_until = statusGroupUntil,
+            .acknowledge_group = acknowledgeGroup,
+            .acknowledge_many_group = if (grouped) acknowledgeManyGroup else null,
         };
     }
 
@@ -1496,7 +1501,45 @@ pub const LocalTableWriteParticipantWorker = struct {
         const cancellation = if (self.recovery_deadline_ns != null) bound.token() else db_mod.types.CancellationToken.none;
         _ = (try acknowledgeGroupLocalWithRequest(self.writes, alloc, group_id, table_name, req, cancellation)) orelse return error.UnknownGroup;
     }
+
+    fn acknowledgeManyGroup(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnAcknowledgeManyRequest) !void {
+        const self: *LocalTableWriteParticipantWorker = @ptrCast(@alignCast(ptr));
+        if (self.recovery_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
+        var bound = DecisionRecoveryCancellation{ .deadline_ns = self.recovery_deadline_ns orelse 0 };
+        const cancellation = if (self.recovery_deadline_ns != null) bound.token() else db_mod.types.CancellationToken.none;
+        _ = (try acknowledgeManyGroupLocalWithRequest(self.writes, alloc, group_id, table_name, req, cancellation)) orelse return error.UnknownGroup;
+    }
 };
+
+test "retained read client search cohort local worker advertises and delivers atomic participant acknowledgements" {
+    const Probe = struct {
+        calls: usize = 0,
+        fn batch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest) !?void {
+            return error.TestUnexpectedBatch;
+        }
+        fn local(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, req: db_mod.types.BatchRequest) !?void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(u64, 7), group);
+            try std.testing.expectEqualStrings("docs", table);
+            const txn = req.transaction orelse return error.TestUnexpectedBatch;
+            try std.testing.expect(txn == .acknowledge_many);
+            try std.testing.expectEqual(@as(usize, 2), txn.acknowledge_many.participants.len);
+            self.calls += 1;
+            return {};
+        }
+    };
+    const alloc = std.testing.allocator;
+    var probe = Probe{};
+    var worker = LocalTableWriteParticipantWorker.init(.{ .ptr = &probe, .vtable = &.{ .batch = Probe.batch } });
+    try std.testing.expect(worker.worker().vtable.acknowledge_many_group == null);
+    worker.writes.vtable = &.{ .batch = Probe.batch, .batch_group_local = Probe.local };
+    const first = try participantIdForGroup(alloc, "docs", 7);
+    defer alloc.free(first);
+    const second = try participantIdForGroup(alloc, "docs", 8);
+    defer alloc.free(second);
+    try worker.worker().acknowledgeManyGroup(alloc, 7, "docs", .{ .txn_id = @splat(1), .participants = &.{ first, second } });
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+}
 
 test "distributed txn local participant prepare preserves the guarded catalog route fence" {
     const Probe = struct {
@@ -3363,6 +3406,7 @@ fn executeMultiTableCommitOnce(
                 return reason;
             }
             if (participant.source_producer != .unlabelled and err != error.DecisionConflict) {
+                std.log.warn("transaction producer BEGIN unconfirmed group_id={} err={s}", .{ participant.group_id, @errorName(err) });
                 // An older peer can reject the envelope while still exposing
                 // an unlabelled committed record. Plain status is not origin
                 // evidence. Retry BEGIN until the original class is checked.
@@ -3418,10 +3462,10 @@ fn executeMultiTableCommitOnce(
             // prepared followers in an earlier execution: only fresh IDs can
             // use this invocation's contact evidence to elide phase two.
             abort_on_error = false;
-            try abortParticipantsWithOptions(alloc, worker, txn_id, commit_version, participants.items, participant_ids, if (options.retain_terminal) participants.items.len else 1, fanout_slots, options);
             std.log.warn("transaction begin failed table={s} group_id={} err={s}", .{
                 participant.table_name, participant.group_id, @errorName(err),
             });
+            try abortParticipantsWithOptions(alloc, worker, txn_id, commit_version, participants.items, participant_ids, if (options.retain_terminal) participants.items.len else 1, fanout_slots, options);
             return error.TransactionBeginFailed;
         };
         begun_count = 1;
@@ -6380,7 +6424,8 @@ fn abortParticipantsWithOptions(
         // the client it lost until the coordinator decision is committed and
         // applied; follower delivery remains recoverable from that record.
         .sync_level = .write,
-    }) catch {
+    }) catch |delivery_err| {
+        std.log.warn("transaction abort decision requires readback group_id={} err={s}", .{ coordinator.group_id, @errorName(delivery_err) });
         const status = worker.statusGroupWithRequest(
             alloc,
             coordinator.group_id,
@@ -6421,7 +6466,8 @@ fn abortParticipantsWithContactMask(
         .status = .aborted,
         .commit_version = timestamp,
         .sync_level = .write,
-    }) catch {
+    }) catch |delivery_err| {
+        std.log.warn("transaction abort decision requires readback group_id={} err={s}", .{ coordinator.group_id, @errorName(delivery_err) });
         const status = worker.statusGroupWithRequest(alloc, coordinator.group_id, coordinator.table_name, coordinator.statusRequest(txn_id), null) catch
             return error.AbortDecisionNotDurable;
         if (status != .aborted) return error.AbortDecisionNotDurable;

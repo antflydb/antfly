@@ -610,6 +610,15 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
                 // A late decision can install behind a newer local write.
                 if (@backingInt(commit) > @backingInt(s.row_since)) s.row_since = commit;
                 s.row_position = entry.index;
+                // Future reservations must exceed last, which already covers
+                // this decision. Earlier reservations remain in the debt
+                // index and cap inspect() until each is resolved. Publish the
+                // committed image and this floor atomically, without waiting
+                // for an idle heartbeat or regressing a later close.
+                if (@backingInt(commit) > @backingInt(s.closed)) {
+                    s.closed = commit;
+                    s.close_position = entry.index;
+                }
             }
             if (@backingInt(t) < @backingInt(s.oldest)) return error.InvalidTimelineRecord;
             if (t == s.oldest) {

@@ -85,7 +85,12 @@ pub const batch_split_cancel_protocol_version: u16 = 81;
 pub const batch_split_destination_protocol_version: u16 = 82;
 // Independent of numeric batch versions, which differ across release lines.
 // Enable only when this binary can install, replay and restore the format.
-pub const statement_v1_profile: u16 = 3;
+// This profile fences unwrapped Raft entries after installation. Establish
+// the complete batch language for this profile before draining, including
+// transaction prepare, document revisions, resolution and bulk retirement.
+// Freeze the floor with the profile across future batch codec upgrades.
+pub const statement_v1_batch_floor: u16 = batch_split_destination_protocol_version;
+pub const statement_v1_profile: u16 = 5;
 pub const statement_v1_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
     (@hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0);
 pub const advertised_statement_v1: u16 = if (statement_v1_ready) statement_v1_profile else 0;

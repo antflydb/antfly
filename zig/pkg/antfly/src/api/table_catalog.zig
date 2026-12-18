@@ -603,6 +603,25 @@ test "retained read client search cohort uses the serving metadata group for bot
     }
 }
 
+test "retained read client search cohort completion probes preserve each activated shard fence" {
+    const incarnation: [32]u8 = @splat('a');
+    const timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(incarnation, 7, 1);
+    var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 7, .name = "docs", .statement_timeline = timeline }};
+    var ranges = [_]metadata_table_manager.RangeRecord{
+        .{ .group_id = 7001, .range_id = 11, .table_id = 7, .start_key = "", .end_key = "m" },
+        .{ .group_id = 7002, .range_id = 12, .table_id = 7, .start_key = "m" },
+    };
+    const generation = try RoutingGeneration.create(std.testing.allocator, .{ .metadata_group_id = 1, .metadata_incarnation = incarnation, .catalog_revision = 17, .tables = &tables, .ranges = &ranges }, .{});
+    defer generation.release();
+    for (ranges) |range| {
+        const fence = try generation.indexed.fenceForGroup(7, range.group_id, .{});
+        try fence.validate();
+        try std.testing.expectEqualDeep(timeline, fence.statement_timeline.?);
+        try std.testing.expectEqual(range.range_id, fence.route.range_id);
+        try std.testing.expectError(error.TopologyChanged, generation.indexed.fenceForGroup(8, range.group_id, .{}));
+    }
+}
+
 test "retained read client search cohort invalidates the route on timeline activation" {
     const table = metadata_table_manager.TableRecord{ .table_id = 7, .name = "docs" };
     const range = metadata_table_manager.RangeRecord{ .group_id = 7001, .range_id = 11, .table_id = 7, .start_key = "" };
@@ -1065,6 +1084,15 @@ pub const RoutingSession = struct {
             }
         }
         return null;
+    }
+
+    // Completion probes and history roots must carry the same timeline
+    // and execution identity as the write that selected this routing cut.
+    pub fn fenceForGroup(self: *RoutingSession, table_id: u64, group_id: u64, budget: RoutingBudget) !metadata_api.CatalogRouteFence {
+        _ = try self.rangeForGroup(table_id, group_id, budget);
+        const fence = (try routeFence(self, group_id)) orelse return error.TopologyChanged;
+        if (fence.table_id != table_id) return error.TopologyChanged;
+        return fence;
     }
 
     fn routeFence(ptr: *anyopaque, group_id: u64) !?metadata_api.CatalogRouteFence {

@@ -3007,7 +3007,7 @@ pub const RaftApplyStore = struct {
                         try normal_entries.append(alloc, .{ .index = entry.index, .data = data });
                     }
                     if (statement_control.isDrain(entry.data)) {
-                        try operations.append(alloc, .{ .require_batch_protocol = @import("../../common/data_raft_protocol.zig").batch_native_snapshot_protocol_version });
+                        try operations.append(alloc, .{ .require_batch_protocol = @import("../../common/data_raft_protocol.zig").statement_v1_batch_floor });
                         if (!native_source_delegate) return error.StorageKernelOwnerUnavailable;
                         const owner = prefix orelse return error.MissingTimelineBaseline;
                         const control = try statement_control.decodeDrain(alloc, owner.group, entry.data);
@@ -3017,7 +3017,7 @@ pub const RaftApplyStore = struct {
                         continue;
                     }
                     if (statement_control.isInstall(entry.data)) {
-                        try operations.append(alloc, .{ .require_batch_protocol = @import("../../common/data_raft_protocol.zig").batch_native_snapshot_protocol_version });
+                        try operations.append(alloc, .{ .require_batch_protocol = @import("../../common/data_raft_protocol.zig").statement_v1_batch_floor });
                         if (!native_source_delegate) return error.StorageKernelOwnerUnavailable;
                         if (row_outcome != null) return error.InvalidResolvedRowProjection;
                         const owner = prefix orelse return error.MissingTimelineBaseline;
@@ -4205,7 +4205,7 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         try std.testing.expectEqualDeep(metadata.operations, fold.operations[2..]);
         // A follower can apply the floor and both controls in a single
         // Ready. A later floor must never authorize an earlier control.
-        const floor = @import("../../common/data_raft_protocol.zig").batch_native_snapshot_protocol_version;
+        const floor = @import("../../common/data_raft_protocol.zig").statement_v1_batch_floor;
         const wire_floor = try data_raft_batch.encodeProtocolBarrier(alloc, "docs", floor);
         defer alloc.free(wire_floor);
         const upgrade = @TypeOf(first){ .term = 1, .index = 28, .entry_type = .normal, .data = @constCast(wire_floor) };

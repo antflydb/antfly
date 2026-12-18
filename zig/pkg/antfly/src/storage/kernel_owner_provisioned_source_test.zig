@@ -4269,6 +4269,23 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
     abi.antfly_storage_owner_close(reopened);
 }
 
+// Direct owner calls bypass the Raft dispatcher. Mirror its transient
+// writer admission retry, preserving the entry identity even on replay.
+fn applyTimelineFixtureEntry(owner: *@import("kernel_owner_client.zig").Owner, fence: []const u8, stamp: [128]u8, rows: []const u8, term: u64, index: u64) !void {
+    const clock = @import("antfly_platform").time;
+    const deadline = clock.monotonicNs() +| 2 * std.time.ns_per_s;
+    while (true) {
+        return owner.statementAtRaftEntry("docs", fence, stamp, rows, term, index) catch |err| switch (err) {
+            error.RaftApplyWriterUnavailable => {
+                if (clock.monotonicNs() >= deadline) return err;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+                continue;
+            },
+            else => return err,
+        };
+    }
+}
+
 test "compiled timeline owner survives remount and rejects obsolete apply" {
     const a = std.testing.allocator;
     const client = @import("kernel_owner_client.zig");
@@ -4436,8 +4453,8 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         const rows = try imports.api_internal_batch.encodeBatchRequest(a, batch);
         defer a.free(rows);
         const stamp = try Stamp.encode(&fence, .{ .rows = .{ .lineage = timeline.lineage, .physical = 6, .dependency = T.tick(8) } });
-        try native.statementAtRaftEntry("docs", route, stamp, rows, 1, 2);
-        try native.statementAtRaftEntry("docs", route, stamp, rows, 1, 2);
+        try applyTimelineFixtureEntry(&native, route, stamp, rows, 1, 2);
+        try applyTimelineFixtureEntry(&native, route, stamp, rows, 1, 2);
         const after = (try observe(held, timeline.lineage)) orelse return error.ExpectedTimeline;
         try std.testing.expectEqual(try T.tick(8).next(), after.progress.last);
         // Host cursor lost after INSTALL + rows reached the mounted store.
@@ -4454,16 +4471,16 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         obsolete.route.group_id = 22;
         const wrong = try std.json.Stringify.valueAlloc(a, obsolete, .{});
         defer a.free(wrong);
-        try std.testing.expectError(error.InvalidArgument, native.statementAtRaftEntry("docs", wrong, close, "", 1, 3));
+        try std.testing.expectError(error.InvalidArgument, applyTimelineFixtureEntry(&native, wrong, close, "", 1, 3));
         // Even a duplicate receipt cannot certify a foreign timeline.
         obsolete = fence;
         obsolete.statement_timeline = try imports.common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 3);
         const foreign = try std.json.Stringify.valueAlloc(a, obsolete, .{});
         defer a.free(foreign);
         const wrong_row = try Stamp.encode(&obsolete, .{ .rows = .{ .lineage = obsolete.statement_timeline.?.lineage, .physical = 6 } });
-        try std.testing.expectError(error.IncompatibleTimeline, native.statementAtRaftEntry("docs", foreign, wrong_row, rows, 1, 2));
+        try std.testing.expectError(error.IncompatibleTimeline, applyTimelineFixtureEntry(&native, foreign, wrong_row, rows, 1, 2));
         const wrong_close = try Stamp.encode(&obsolete, .{ .close = T.tick(11) });
-        try std.testing.expectError(error.IncompatibleTimeline, native.statementAtRaftEntry("docs", foreign, wrong_close, "", 1, 2));
+        try std.testing.expectError(error.IncompatibleTimeline, applyTimelineFixtureEntry(&native, foreign, wrong_close, "", 1, 2));
         try std.testing.expectEqualDeep(after, (try observe(held, timeline.lineage)).?);
     }
     {
@@ -4542,7 +4559,7 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
     const rejected = try imports.api_internal_batch.encodeBatchRequest(a, collision);
     defer a.free(rejected);
     const conflict_stamp = try Stamp.encode(&fence, .{ .rows = .{ .lineage = timeline.lineage, .physical = 19, .dependency = T.tick(13) } });
-    for (0..2) |_| try std.testing.expectError(error.IntentConflict, reopened.statementAtRaftEntry("docs", route, conflict_stamp, rejected, 2, 6));
+    for (0..2) |_| try std.testing.expectError(error.IntentConflict, applyTimelineFixtureEntry(&reopened, route, conflict_stamp, rejected, 2, 6));
     const conflict = try observe(recovered, timeline.lineage) orelse return error.ExpectedTimeline;
     try std.testing.expectEqual(6, conflict.progress.position.index);
     try std.testing.expectEqual(probe.progress.last, conflict.progress.last);
