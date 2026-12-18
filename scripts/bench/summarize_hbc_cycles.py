@@ -100,7 +100,7 @@ def parse(text, arm, *, small_delta=False, full=False):
                 lines,
                 rf"quick_io stage={stage} elapsed_ns=(\d+) loads=\d+ reads=(\d+) read_bytes=\d+ writes=\d+ written_bytes=(\d+)",
             )
-            row[stage + " ms"] = int(io[1]) / 1e6
+            row[stage + " ns"] = int(io[1])
             row[stage + " reads"] = int(io[2])
             row[stage + " written"] = int(io[3])
         row["insert ns"] = int(
@@ -118,20 +118,22 @@ def parse(text, arm, *, small_delta=False, full=False):
         for key in (
             "checkpoint reads",
             "capture reads",
-            "checkpoint ms",
-            "capture ms",
             "output bytes",
             "checkpoint written",
             "capture written",
         )
     }
+    # Sum exact counters before unit conversion for reproducible reports
+    # across Python versions with different floating-point summation.
+    capture_ns = sum(m["capture ns"] for m in metrics)
+    checkpoint_ns = sum(m["checkpoint ns"] for m in metrics)
+    total["capture ms"] = capture_ns / 1e6
+    total["checkpoint ms"] = checkpoint_ns / 1e6
     total["inserts/s"] = 3 * increment * 1e9 / sum(m["insert ns"] for m in metrics)
     total["next inserts/s"] = (
         2 * increment * 1e9 / sum(m["insert ns"] for m in metrics[1:])
     )
-    total["incl checkpoint/s"] = (
-        3 * increment * 1e3 / (total["capture ms"] + total["checkpoint ms"])
-    )
+    total["incl checkpoint/s"] = 3 * increment * 1e9 / (capture_ns + checkpoint_ns)
     total["reopen ms"] = int(reopen[1]) / 1000
     total["peak MiB"] = int(one(lines, r"peak_bytes=(\d+)")[1]) / 2**20
     for i, m in enumerate(metrics, 1):
