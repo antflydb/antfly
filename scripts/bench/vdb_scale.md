@@ -5703,6 +5703,41 @@ only cost lookup. It leaves the initial validation and subsequent
 scoring reads intact. The forced eviction also affects reopen timings,
 which should be excluded from restart comparisons.
 
+The updated harness requires the retained passes to exercise production
+selection for both filtered and unfiltered scans. With the main engine at
+`5594b51f00` each control took 797–809 ms for 255 reads and 1,044,480
+bytes. Both production passes issued zero reads in 34–51 microseconds.
+All four ID and charge hashes matched. Scoring may still fault in the
+same pages. Measure end-to-end latency separately.
+
+### First write after posting publication
+
+```sh
+bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/capture" /dev/vda 254:0 layouts-capture "$out/sample.f32"
+python3 -B scripts/bench/summarize_hbc_nodes.py layouts-capture "$out/capture"
+```
+
+Use the actual device and major/minor pair of the benchmark volume.
+The four runs use natural cache state, forced eviction twice, then natural
+cache state again. Eviction applies to mapped posting segments before
+checkpointing. The page planner stays enabled in all runs. Each round
+inserts eight batches of 128 vectors. Compare the first batch of round
+three after two publications on the same 28,672-vector fixture.
+
+| Cache treatment | First batch (ms) | Mutation (ms) | Persistence (ms) | Writer major faults | Lifecycle reads |
+|---|---:|---:|---:|---:|---:|
+| Natural | 1,311 | 726 | 585 | 24 | 3,001 |
+| Evict | 10,309 | 2,330 | 7,980 | 174 | 5,287 |
+| Evict | 3,456 | 2,335 | 1,121 | 173 | 5,290 |
+| Natural | 1,313 | 735 | 578 | 25 | 2,993 |
+
+All four runs wrote 104,320,649 checkpoint bytes and matched ordered
+results through reopen. The next seven batches in each round had zero
+writer major faults. Forced eviction increases mutation cost, while
+persistence varies substantially even at similar fault counts. A first
+batch delay remains without forced eviction. These are isolated batch
+timings, unsuitable for estimating sustained ingestion throughput.
+
 ### Competing for directory retention during checkpoint output
 
 The 1M trial at `e60fc83a19` spent 256.9 seconds preparing scan blocks

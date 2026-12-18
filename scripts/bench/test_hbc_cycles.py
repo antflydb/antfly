@@ -67,6 +67,23 @@ def receipt():
 
 
 class TestCycles(unittest.TestCase):
+    def test_writer_windows_exclude_concurrent_reader_work(self):
+        from summarize_hbc_nodes import batch_trace
+
+        text = "quick_ingest rows=1024 ns=90 rows_s=1\n" + "\n".join(
+            f"quick_batch batch={i} ns=10 mutation_ns=7 persist_ns=3 writer_loads=4 writer_faults={i} leaf_splits=1"
+            for i in range(8)
+        )
+        self.assertEqual(7, batch_trace(text)[-1]["faults"])
+        for bad in (
+            text.replace("batch=7", "batch=3"),
+            text.replace("ns=90", "ns=79"),
+            text.replace("persist_ns=3", "persist_ns=4"),
+            text.rsplit("\n", 1)[0],
+        ):
+            with self.assertRaises(ValueError):
+                batch_trace(bad)
+
     def test_reopen_reports_require_consistent_phases(self):
         original = receipt()
         self.assertNotIn("reopen reads", parse(original, 1)[1])
