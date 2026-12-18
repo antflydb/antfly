@@ -4430,12 +4430,51 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         defer a.free(bytes);
         try std.testing.expectError(error.InvalidTimelinePosition, source.applyPreparedStatementAtRaftEntry(a, 22, target, .{ .term = 1, .index = 3 }, bytes, terminal));
         try source.applyPreparedStatementAtRaftEntry(a, 21, target, .{ .term = 1, .index = 3 }, bytes, terminal);
+        // A close-only historical mount has no prepared graph catalog.
+        // Drive the production control worker through the transition.
+        try source.startApplyControl(std.testing.io);
+        // Use the compiled owner boundary, not a direct DB call. The
+        // reservation advances assignment but never closes the range.
+        const begin = try ordered.encodeParticipant(a, target, .{
+            .id = @splat(81),
+            .groups = &.{ 21, 34 },
+            .operation = .{ .begin = .{ .timestamp = 100, .created = 100 } },
+        });
+        defer a.free(begin);
+        const prepare = try ordered.encodeParticipant(a, target, .{
+            .id = @splat(81),
+            .groups = &.{ 21, 34 },
+            .operation = .{ .prepare = .{
+                .physical = 12,
+                .dependency = @bitCast(std.mem.nativeToBig(u128, @backingInt(T.tick(11)))),
+                .proposed = @bitCast(std.mem.nativeToBig(u128, @backingInt(T.tick(13)))),
+                .writes = &.{.{ .key = "prepared", .value = "{}" }},
+                .deletes = &.{},
+            } },
+        });
+        defer a.free(prepare);
+        for ([_][]const u8{ begin, prepare }, 4..) |command, index| {
+            for (0..2) |_| {
+                var applied = for (0..2000) |_| {
+                    const result = source.applyReturningStatementAtRaftEntry(a, 21, target, .{ .term = 2, .index = index }, command, terminal) catch |err| switch (err) {
+                        error.RaftApplyWriterUnavailable => {
+                            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+                            continue;
+                        },
+                        else => return err,
+                    };
+                    break result;
+                } else return error.ParticipantAdmissionTimeout;
+                defer applied.deinit(a);
+                try std.testing.expect(applied.rows == null and applied.participant_body != null);
+            }
+        }
     }
     var reopened = try client.Owner.open(open);
     defer reopened.deinit();
     const recovered = try reopened.timelineOwner("docs", 21);
     const probe = (try observe(recovered, timeline.lineage)) orelse return error.ExpectedTimeline;
-    try std.testing.expectEqual(3, probe.progress.position.index);
+    try std.testing.expectEqual(5, probe.progress.position.index);
     try std.testing.expectEqual(T.tick(11), probe.progress.closed);
-    try std.testing.expectEqual(try T.tick(8).next(), probe.progress.last);
+    try std.testing.expectEqual(T.tick(13), probe.progress.last);
 }
