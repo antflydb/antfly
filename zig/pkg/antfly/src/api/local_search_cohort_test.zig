@@ -223,7 +223,31 @@ test "retained read client search cohort intersects native primary pins after co
     const target: ordered.Target = .{ .table = "docs", .fence = &left_route, .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } } };
     var rows = db_mod.types.BatchRequest{ .timestamp_ns = 9001, .writes = &.{.{ .key = "a", .value = "{\"n\":17}" }} };
     if (comptime @hasField(db_mod.types.BatchRequest, "source_producer")) rows.source_producer = .ordinary;
-    const row12 = try ordered.encode(a, target, .{ .rows = .{ .lineage = idle.lineage, .physical = 12 } }, rows);
+    const leader = try left.probeTimeline(timeline.lineage) orelse return error.ExpectedLeaderProbe;
+    const proof12: imports.storage_read_consistency.ReadSafetyBarrier.FrozenProof = .{ .incarnation = 77, .term = 2, .applied_index = 7, .local_mount = 5 };
+    var admission: @import("../data/statement_close.zig").Admission = .{
+        .group_id = 21,
+        .local_leader = true,
+        .incarnation = 77,
+        .mount = 5,
+        .term = 2,
+        .committed = 7,
+        .completed = 7,
+        .current_term_barrier = null,
+        .activation = timeline,
+        .maintenance_allowed = true,
+        .outstanding_index = null,
+    };
+    const clock12: receipts.visibility.RowClock = .{ .lineage = timeline.lineage, .physical = 12, .dependency = T.tick(10) };
+    try std.testing.expectError(error.ReadUnavailable, ordered.proposeRows(a, target, proof12, leader, admission, clock12, rows));
+    admission.current_term_barrier = .{ .term = 2, .index = 7 };
+    admission.mount = 6;
+    try std.testing.expectError(error.NotLeader, ordered.proposeRows(a, target, proof12, leader, admission, clock12, rows));
+    admission.mount = 5;
+    var foreign = clock12;
+    foreign.lineage[0] ^= 1;
+    try std.testing.expectError(error.IncompatibleTimeline, ordered.proposeRows(a, target, proof12, leader, admission, foreign, rows));
+    const row12 = try ordered.proposeRows(a, target, proof12, leader, admission, clock12, rows);
     defer a.free(row12);
     try std.testing.expectError(error.InvalidTimelineOwner, ordered.apply(a, &right, target, .{ .term = 2, .index = 90 }, row12, false));
     try ordered.apply(a, &left, target, .{ .term = 2, .index = 8 }, row12, false);

@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pure admission for background idle closes. Never called by query execution.
+//! Shared leader admission for foreground mutations and background closes. Never called by query execution.
 const std = @import("std");
 const local = @import("antfly_local_sources");
 const Fence = local.metadata_catalog_route_contract.CatalogRouteFence;
@@ -46,28 +46,27 @@ pub const Admission = struct {
 /// Caller validates the authoritative route and takes a local leader proof
 /// with mount before probing Progress.load on the bound DB. Revalidate the
 /// route at acceptance. Only the resulting logical time enters the command.
-pub fn eligibleThrough(
+pub fn admitsProposal(
     fence: *const Fence,
     before: Proof,
     binding: visibility.Binding,
     progress: visibility.Progress,
     now: Admission,
-    physical: u64,
-) !?Time {
-    const timeline = fence.statement_timeline orelse return null;
+) !bool {
+    const timeline = fence.statement_timeline orelse return false;
     try fence.validate();
     if (comptime @hasField(@TypeOf(fence.route), "execution")) {
-        if (fence.route.execution != .raft) return null;
+        if (fence.route.execution != .raft) return false;
     }
     if (!now.maintenance_allowed or now.group_id != fence.route.group_id or
-        !std.meta.eql(timeline, now.activation orelse return null)) return null;
+        !std.meta.eql(timeline, now.activation orelse return false)) return false;
     if (before.incarnation == 0 or before.term == 0 or before.local_mount == null or
-        before.applied_index == 0 or now.completed != now.committed) return null;
+        before.applied_index == 0 or now.completed != now.committed) return false;
     try before.requireMount(now.mount);
     try before.validate(now.incarnation, now.term, now.local_leader, now.committed);
-    const barrier = now.current_term_barrier orelse return null;
-    if (barrier.term != now.term or barrier.index == 0 or barrier.index > now.completed) return null;
-    if (now.outstanding_index) |index| if (index > now.completed) return null;
+    const barrier = now.current_term_barrier orelse return false;
+    if (barrier.term != now.term or barrier.index == 0 or barrier.index > now.completed) return false;
+    if (now.outstanding_index) |index| if (index > now.completed) return false;
 
     const ns = fence.route.identity_namespace;
     if (!binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }) or
@@ -77,6 +76,18 @@ pub fn eligibleThrough(
     // A no-op barrier may advance Raft without writing a primary receipt.
     if (progress.position.index == 0 or progress.position.term == 0 or
         progress.position.index > now.completed or progress.position.term > now.term) return error.InvalidTimelinePosition;
+    return true;
+}
+
+pub fn eligibleThrough(
+    fence: *const Fence,
+    before: Proof,
+    binding: visibility.Binding,
+    progress: visibility.Progress,
+    now: Admission,
+    physical: u64,
+) !?Time {
+    if (!try admitsProposal(fence, before, binding, progress, now)) return null;
     return progress.idleClose(physical);
 }
 

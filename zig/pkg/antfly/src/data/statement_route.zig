@@ -1,0 +1,79 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Current replicated range descriptor, effective after its ordered
+//! installation. Resolve from the apply prefix, never the incoming row.
+//! This is one control per range. It carries no read history or local mount.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const Fence = local.metadata_catalog_route_contract.CatalogRouteFence;
+const Descriptor = @import("../storage/kernel_owner_descriptor.zig").Descriptor;
+const Target = @import("statement_entry.zig").Target;
+const Position = local.storage_db_apply_receipts.OrderedApplyReceipt;
+
+pub const Record = struct {
+    version: u8 = 1,
+    installed: Position,
+    table: []const u8,
+    fence: Fence,
+    descriptor: Descriptor,
+
+    pub fn target(self: *const Record) Target {
+        return .{ .table = self.table, .fence = &self.fence, .descriptor = self.descriptor };
+    }
+
+    fn validate(self: *const Record, group: u64) !void {
+        if (self.version != 1 or self.installed.term == 0 or self.installed.index == 0 or
+            self.fence.route.group_id != group or self.fence.statement_timeline == null or
+            self.fence.topology_epoch == 0 or self.fence.catalog_revision == 0 or
+            self.descriptor.lsm_root_generation == 0) return error.InvalidTimelineOwner;
+        try self.target().validate();
+        if (comptime @hasField(@TypeOf(self.fence.route), "execution")) {
+            if (self.fence.route.execution != .raft) return error.InvalidTimelineOwner;
+        }
+    }
+
+    pub fn forEntry(self: *const Record, group: u64, position: Position) !Target {
+        try self.validate(group);
+        if (position.index <= self.installed.index or position.term < self.installed.term)
+            return error.InvalidTimelinePosition;
+        return self.target();
+    }
+
+    pub fn encode(self: *const Record, a: std.mem.Allocator, group: u64) ![]u8 {
+        try self.validate(group);
+        const body = try std.json.Stringify.valueAlloc(a, self.*, .{});
+        defer a.free(body);
+        if (body.len > max_body) return error.InvalidTimelineRecord;
+        const bytes = try a.alloc(u8, 32 + body.len);
+        std.crypto.hash.Blake3.hash(body, bytes[0..32], .{});
+        @memcpy(bytes[32..], body);
+        return bytes;
+    }
+};
+
+const max_body = 16 * 1024 * 1024;
+
+/// Own all slices after the borrowed control page is released.
+pub fn decode(a: std.mem.Allocator, group: u64, bytes: []const u8) !std.json.Parsed(Record) {
+    if (bytes.len <= 32 or bytes.len > 32 + max_body) return error.InvalidTimelineRecord;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(bytes[32..], &digest, .{});
+    if (!std.mem.eql(u8, bytes[0..32], &digest)) return error.InvalidTimelineRecord;
+    var parsed = try std.json.parseFromSlice(Record, a, bytes[32..], .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+    errdefer parsed.deinit();
+    try parsed.value.validate(group);
+    return parsed;
+}

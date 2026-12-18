@@ -33,7 +33,7 @@ pub const Target = struct {
     fence: *const Fence,
     descriptor: Descriptor,
 
-    fn validate(self: Target) !void {
+    pub fn validate(self: Target) !void {
         try self.fence.validate();
         const d = self.descriptor;
         const ns = self.fence.route.identity_namespace;
@@ -98,6 +98,30 @@ pub fn decodeRows(a: std.mem.Allocator, payload: Stamp.Payload, body: ?[]const u
     }
     try check(payload, null);
     return null;
+}
+
+const admission = @import("statement_close.zig");
+const Proof = local.storage_read_consistency.ReadSafetyBarrier.FrozenProof;
+
+/// Final leader-side admission under proposal serialization. The dependency
+/// is already resolved by the transaction owner. A failed proof must stop
+/// the append, never send an ordinary unstamped write to an activated root.
+/// Apply recomputes the assignment after all preceding entries, including
+/// those accepted after the observed primary receipt.
+pub fn proposeRows(
+    a: std.mem.Allocator,
+    target: Target,
+    before: Proof,
+    probe: visibility.TimelineProbe,
+    now: admission.Admission,
+    clock: visibility.RowClock,
+    rows: Request,
+) ![]u8 {
+    if (!try admission.admitsProposal(target.fence, before, probe.binding, probe.progress, now))
+        return error.ReadUnavailable;
+    if (!std.meta.eql(clock.lineage, probe.progress.owner.lineage)) return error.IncompatibleTimeline;
+    _ = try probe.progress.propose(clock.physical, clock.dependency);
+    return encode(a, target, .{ .rows = clock }, rows);
 }
 
 pub fn encode(a: std.mem.Allocator, target: Target, payload: Stamp.Payload, rows: ?Request) ![]u8 {
@@ -179,7 +203,19 @@ pub fn checkOrderedEnvelope() !void {
             try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, @import("raft_batch.zig").decode(a, mixed));
         }
     }
-    var decoded = try decode(a, target, encoded);
+    const route = @import("statement_route.zig");
+    const record = route.Record{ .installed = .{ .term = 4, .index = 21 }, .table = target.table, .descriptor = target.descriptor, .fence = fence };
+    const control = try record.encode(a, 2);
+    defer a.free(control);
+    try std.testing.expectError(error.InvalidTimelineOwner, route.decode(a, 3, control));
+    var recovered = try route.decode(a, 2, control);
+    defer recovered.deinit();
+    control[32] ^= 1;
+    try std.testing.expectError(error.InvalidTimelineRecord, route.decode(a, 2, control));
+    try std.testing.expectError(error.InvalidTimelinePosition, recovered.value.forEntry(2, record.installed));
+    try std.testing.expectError(error.InvalidTimelinePosition, recovered.value.forEntry(2, .{ .term = 3, .index = 22 }));
+    const restored = try recovered.value.forEntry(2, .{ .term = 5, .index = 22 });
+    var decoded = try decode(a, restored, encoded);
     defer decoded.deinit(a);
     try std.testing.expectEqualDeep(payload, try Stamp.decode(&decoded.stamp, &fence));
     try std.testing.expectEqual(17, decoded.rows.?.req.timestamp_ns);
