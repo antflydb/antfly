@@ -8576,6 +8576,43 @@ through validation against the parent. Include write amplification and
 restart. A run that chose full checkpoints throughout cannot demonstrate
 prefix reuse. Keep these experiments opt-in pending the sustained gates.
 
+### Focused cold replay and consolidation screen
+
+Use the following from `zig/` on a Linux Docker host. Replace the example
+device and major/minor with the scratch volume's actual cgroup device.
+
+```sh
+zig build install-checkpoint-layout-bench -Dtarget=aarch64-linux-musl -Dstrip=true
+bash ../scripts/bench/run_hbc_replay_cuts.sh zig-out/bin/checkpoint-layout-bench \
+  .zig-cache/ratio-screen focused /dev/vda 254:0
+```
+
+The synthetic fixture preloads 8,192 vectors and appends 2,048 in
+128-row records with 1,536 dimensions and four-bit HBC. It compares the
+ordinary delta writer, checkpoint page planning, reserved scan edges and
+reuse of the verified reader prefix. Each treatment adds one step to the
+previous one. The runner checks the binary checksum and 300 read-IOPS cap.
+Use `planner.json` and `readers.json` together. Both include the same planner
+run. Each delta has separate device counters for patch lookup, scan and seal,
+reader preparation and publication.
+
+The focused screen uses the SMP allocator and runs three schedules. It
+retains full checkpoints as the reference, changed replay grouping as a
+negative control, and record-preserving delta publication as the treatment.
+The regular six-schedule tests still cover the remaining checkpoint orders.
+The checker requires an explicit focused marker and a changed ranking in the
+negative control. It also compares segment digests, routing, WAL boundaries
+and ordered results across arms.
+
+At the same 10,240 searchable rows the driver runs two passes over 16 queries
+with a base, three deltas and a searchable suffix, then repeats after the
+final full checkpoint and again after reopen. Every pass must match the
+reference order. Recall@10 and recall@100 use the exhaustive cosine oracle.
+The first pass can warm files before consolidation. Only the delta inputs
+have explicit eviction evidence. Treat each p95 as descriptive given the
+small sample. Use the concurrent lifecycle and retained-corpus tests for
+serving interference, confidence intervals and release decisions.
+
 ### Isolating checkpoint advice from replay grouping
 
 Build the Linux checkpoint fixture and run this pair from `zig/` on a

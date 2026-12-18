@@ -962,6 +962,34 @@ fn measureLogicalScans(idx: *hbc.HBCIndex, data: *const Data, expected: []const 
     }
 }
 
+// Compare the same fully searchable rows before and after flattening. Keep
+// these reads outside both the replay and checkpoint timers. Only the
+// synthetic focused screen opts in, since probes also warm the input files.
+fn focusedWave(alloc: std.mem.Allocator, idx: *hbc.HBCIndex, data: *const Data, reference: []const Top, phase: []const u8) !void {
+    const view = idx.postingFrontier() orelse return error.NoFrontier;
+    if (view.searchable != data.rows or view.segments != (if (std.mem.eql(u8, phase, "fragmented")) @as(usize, 4) else 1)) return error.UnexpectedRecordLayout;
+    const times = try alloc.alloc(u64, reference.len);
+    defer alloc.free(times);
+    for (0..2) |pass| {
+        var hits10: usize = 0;
+        var hits100: usize = 0;
+        for (reference, data.truth, 0..) |expected_ids, truth, q| {
+            const start = now();
+            const ids = try scheduleRank(idx, data.queries[q * data.dims ..][0..data.dims], data.rows);
+            times[q] = now() - start;
+            if (!std.mem.eql(u64, &ids, &expected_ids)) return error.ChangedRanking;
+            for (ids, 0..) |id, i| {
+                hits100 += @intFromBool(std.mem.indexOfScalar(u64, &truth, id) != null);
+                if (i < 10) hits10 += @intFromBool(std.mem.indexOfScalar(u64, truth[0..10], id) != null);
+            }
+        }
+        std.mem.sort(u64, times, {}, std.sort.asc(u64));
+        std.debug.print("checkpoint_focused_wave phase={s} pass={} rows={} segments={} queries={} hits10={} hits100={} p50_ns={} p95_ns={}\n", .{
+            phase, pass, data.rows, view.segments, reference.len, hits10, hits100, times[(times.len - 1) / 2], times[(times.len * 95 - 1) / 100],
+        });
+    }
+}
+
 // Vary the consolidation schedule independently of capture boundaries.
 // A checkpoint cannot change placement, even for later insertions.
 fn checkSchedules(comptime Layout: type, comptime Driver: type, alloc: std.mem.Allocator, runtime_io: std.Io, config: hbc.HBCConfig, data: *const Data, items: []hbc.BatchInsertItem, base: usize) !void {
@@ -989,6 +1017,12 @@ fn checkSchedules(comptime Layout: type, comptime Driver: type, alloc: std.mem.A
     } else 0;
     const record_deltas = platform.env.getenvBool("ANTFLY_BENCH_RECORD_DELTAS");
     if (record_deltas and cap == 0) return error.MissingCaptureLimit;
+    // For physical I/O iteration retain the reference, the adverse grouping
+    // control and the journal treatment. The default suite still exercises
+    // all six schedules. The comparison tool requires explicit opt-in too.
+    const focused = platform.env.getenvBool("ANTFLY_BENCH_FOCUSED_REPLAY");
+    if (focused and (!record_deltas or cap != 1)) return error.MissingReplayContrast;
+    if (focused) std.debug.print("checkpoint_focused schedules=3\n", .{});
     const worker = @import("db/derived/derived_worker.zig");
     const records = (step + 127) / 128;
     const joined = if (journal) try worker.replayCutsForTest(alloc, records, regroup / 128, false) else &.{};
@@ -1000,6 +1034,7 @@ fn checkSchedules(comptime Layout: type, comptime Driver: type, alloc: std.mem.A
         std.debug.print("checkpoint_record_cuts records={} joined={} separated={}\n", .{ records, joined.len, separated.len });
     }
     for ([_]Schedule{ .every, .final_only, .deltas, .alternate, .regroup, .records }) |schedule| {
+        if (focused and schedule != .every and schedule != .regroup and schedule != .records) continue;
         if (schedule == .regroup and regroup == 0) continue;
         if (schedule == .records and !journal) continue;
         const final = try alloc.alloc(Top, count);
@@ -1075,7 +1110,11 @@ fn checkSchedules(comptime Layout: type, comptime Driver: type, alloc: std.mem.A
                 .deltas => .delta,
                 .alternate => if (cut == 2) .full else .delta,
             };
+            if (focused and schedule == .records and cut == 4)
+                try focusedWave(alloc, idx, data, expected[4 * count ..], "fragmented");
             const cost = if (layout) |kind| try Driver.publish(idx, kind, through, false) else CheckpointCost{};
+            if (focused and schedule == .records and cut == 4)
+                try focusedWave(alloc, idx, data, expected[4 * count ..], "consolidated");
             if (journal and cut != 0 and (schedule == .regroup or schedule == .records or schedule == .every)) {
                 std.debug.print("checkpoint_record_cost schedule={s} cut={} inserted={} cap={} captures={} batches={} apply_ns={} finish_ns={} persist_ns={} searchable_ns={} wal={} segment={} build_ns={} publish_ns={}\n", .{
                     @tagName(schedule), cut, through - start, limit, captures, batch, route_ns, finish_ns, persist_ns, searchable_ns, cost.wal, cost.segment, cost.build_ns, cost.publish_ns,
@@ -1124,6 +1163,8 @@ fn checkSchedules(comptime Layout: type, comptime Driver: type, alloc: std.mem.A
         slot.opened = false;
         const reopened = try slot.open(alloc, config, runtime_io, false);
         try reopened.activateExperimentalPostingReads(items.len);
+        if (focused and schedule == .records)
+            try focusedWave(alloc, reopened, data, final, "reopened");
         for (final, 0..) |*reference, q| {
             const hits = try scheduleRank(reopened, data.queries[q * data.dims ..][0..data.dims], items.len);
             try std.testing.expectEqualSlices(u64, reference, &hits);
