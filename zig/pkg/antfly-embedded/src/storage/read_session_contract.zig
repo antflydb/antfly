@@ -27,7 +27,7 @@ const ReaderValues = @import("read_reader_values.zig");
 const View = @import("relational_read_view.zig").View;
 const Types = @import("db/types.zig");
 const Proof = @import("range_protection.zig").Proof;
-pub const abi_version: u32 = 4;
+pub const abi_version: u32 = 5;
 pub const Kind = enum(u32) { statement = 1, relational = 2, document = 3, reader = 4, document_reader = 5, statement_fence = 6, _ };
 pub const Operations = struct {
     metadata: ?*const fn (Handle) Outcome(Values.RelationalMetadata) = null,
@@ -48,6 +48,7 @@ pub const Operations = struct {
     range_proofs: ?*const fn (Handle, std.mem.Allocator) Outcome([]Proof) = null,
     normalize: ?*const fn (Handle, std.mem.Allocator, []const Types.BatchWrite) Outcome([]Types.BatchWrite) = null,
     next_typed: ?*const fn (Handle, std.mem.Allocator, ?native.IoBorrow, Values.Budget) Outcome(Values.Page) = null,
+    count_document_rows: ?*const fn (Handle) Outcome(?u64) = null,
     next_view: ?*const fn (Handle, std.mem.Allocator, u32) Outcome(View.Page) = null,
 };
 pub const Boundary = callback.Boundary(Operations);

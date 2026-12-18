@@ -223,7 +223,7 @@ const Outcome = @import("read_session_types").types.contract.NativeOutcome;
 const statement_ops: contract.Operations = .{ .close = Adapters.closeStatement };
 const relational_ops: contract.Operations = .{ .metadata = Adapters.metadata, .set_read_time = Adapters.setReadTime, .next_page = Adapters.relationalNextPage, .seek_prefix = Adapters.seekPrefix, .visit_cypher = Adapters.visitCypher, .close = Adapters.closeRelational, .checkpoint = Adapters.checkpoint, .range_proofs = Adapters.relationalProofs, .normalize = Adapters.normalizeRelational, .next_typed = Adapters.nextTyped, .next_view = Adapters.nextView };
 const reader_ops: contract.Operations = .{ .reader_seek_prefix = Adapters.readerSeekPrefix, .close = Adapters.closeReader, .next_page = Adapters.readerNextPage, .next_typed = Adapters.readerNextTyped, .lookup_batch = Adapters.readerLookupBatch, .lookup_one = Adapters.readerLookupOne };
-const document_ops: contract.Operations = .{ .close = Adapters.closeDocument, .range_proofs = Adapters.documentProofs, .normalize = Adapters.normalizeDocument, .next_view = Adapters.nextDocument };
+const document_ops: contract.Operations = .{ .close = Adapters.closeDocument, .range_proofs = Adapters.documentProofs, .normalize = Adapters.normalizeDocument, .count_document_rows = Adapters.countDocumentRows, .next_view = Adapters.nextDocument };
 const provider = @This();
 const Adapters = struct {
     fn metadata(h: contract.Handle) Outcome(Rows.RelationalMetadata) {
@@ -306,6 +306,10 @@ const Adapters = struct {
     }
     fn nextView(h: contract.Handle, a: A, limit: u32) Outcome(View.Page) {
         return .{ .value = provider.nextView(h, a, limit) catch |err| return failure(View.Page, err) };
+    }
+    fn countDocumentRows(h: contract.Handle) Outcome(?u64) {
+        const owner = h.resolve(.document, Document) catch |err| return failure(?u64, err);
+        return .{ .value = owner.countRows() catch |err| return failure(?u64, err) };
     }
     fn nextDocument(h: contract.Handle, a: A, limit: u32) Outcome(View.Page) {
         return .{ .value = provider.nextDocument(h, a, limit) catch |err| return failure(View.Page, err) };
