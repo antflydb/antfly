@@ -4271,6 +4271,50 @@ class CompareTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid worker clock"):
                 worker_windows(root, "x", samples)
 
+    def test_broad_plan_requires_published_work_and_clean_controls(self):
+        trials = {
+            a: fixture(a)
+            for a in ("shipping", "broad", "checkpoint_plan", "broad_plan")
+        }
+        self.assertEqual(
+            arm_args("broad_plan"), arm_args("broad") + arm_args("checkpoint_plan")
+        )
+        calls = "published.delta.page_plan_calls"
+        for arm, (_, metrics) in trials.items():
+            metrics["checkpoint_work"] = {
+                "broad_eligible_layouts": {
+                    "full" if "broad" in arm else "delta": {"count": 1}
+                },
+                "work": {calls: {"total": int("plan" in arm)}},
+            }
+
+        def issues():
+            return compare(trials, policy="broad_plan")["arms"]["broad_plan"]["review"]
+
+        self.assertNotIn("checkpoint_policy_not_exercised", issues())
+        self.assertIn("no_faster_convergence_vs_checkpoint_plan", issues())
+        self.assertIn("no_saving_checkpoint_bytes_per_row_vs_broad", issues())
+        self.assertIn("no_saving_guest_reads_per_row_vs_broad", issues())
+        for name, (_, metrics) in trials.items():
+            metrics["guest_reads_per_row"] = 1 if name == "broad_plan" else 2
+        self.assertNotIn("no_saving_guest_reads_per_row_vs_broad", issues())
+        planned = trials["checkpoint_plan"][1]["checkpoint_work"][
+            "broad_eligible_layouts"
+        ]
+        planned["full"] = planned.pop("delta")
+        self.assertIn("contaminated_broad_control_checkpoint_plan", issues())
+        self.assertIn("missing_eligible_delta_checkpoint_plan", issues())
+        trials["broad"][1]["checkpoint_work"]["work"][calls]["total"] = 1
+        self.assertIn("contaminated_page_plan_control_broad", issues())
+        trials["checkpoint_plan"][1]["checkpoint_work"]["work"][calls]["total"] = 0
+        self.assertIn("missing_isolated_effect_checkpoint_plan", issues())
+        work = trials["broad_plan"][1]["checkpoint_work"]
+        work["work"][calls]["total"] = 0
+        self.assertIn("checkpoint_policy_not_exercised", issues())
+        work["work"][calls]["total"] = 1
+        work["broad_eligible_layouts"].clear()
+        self.assertIn("checkpoint_policy_not_exercised", issues())
+
     def test_broad_defer_needs_both_isolated_effects(self):
         arms = ("shipping", "broad", "defer_wide", "broad_defer")
         trials = {arm: fixture(arm) for arm in arms}

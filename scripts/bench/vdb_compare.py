@@ -4513,6 +4513,8 @@ def comparison_arms(checkpoint_policies, policy):
             and (policy in POLICY_FLAGS or policy in ("layouts", "packed_lifecycle")),
             "invalid policy selection",
         )
+        if policy == "broad_plan":
+            return ("shipping", "broad", "checkpoint_plan", policy)
         if policy == "broad_defer":
             return ("shipping", "broad", "defer_wide", policy)
         if policy == "logical_reopen":
@@ -5407,7 +5409,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     "_ranking_proof"
                 ] != r.get("_ranking_proof"):
                     report["review"].append("missing_or_different_order_vs_broad")
-            elif arm in ("broad", "broad_flatten"):
+            elif arm in ("broad", "broad_flatten", "broad_plan"):
                 # A launch alone gives no evidence of publication. Compare
                 # only WALs where shipping would have picked a classic delta.
                 triggered = (
@@ -5422,6 +5424,53 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("count")
                 ):
                     report["review"].append("missing_broad_delta_control")
+                if arm == "broad_plan":
+                    # The planner must have issued reads on a remaining
+                    # delta. A full-rewrite page hint cannot establish this.
+                    calls = "published.delta.page_plan_calls"
+                    triggered = min(
+                        triggered,
+                        counters.get("work", {}).get(calls, {}).get("total", 0),
+                    )
+                    if counters.get("events", {}).get("invalid_page_plan"):
+                        report["review"].append("invalid_page_plan")
+                    for label in ("shipping", "checkpoint_plan"):
+                        layouts = (
+                            receipts[label][1]
+                            .get("checkpoint_work", {})
+                            .get("broad_eligible_layouts", {})
+                        )
+                        if layouts.get("full", {}).get("count", 0):
+                            report["review"].append(
+                                "contaminated_broad_control_" + label
+                            )
+                        if not layouts.get("delta", {}).get("count", 0):
+                            report["review"].append("missing_eligible_delta_" + label)
+                    for label in ("shipping", "broad", "checkpoint_plan"):
+                        reference = receipts[label][1]
+                        for field in (
+                            "guest_reads_per_row",
+                            "reads_per_row_through_validation",
+                        ):
+                            if (
+                                not 0
+                                < (m.get(field) or 0)
+                                < (reference.get(field) or 0)
+                            ):
+                                report["review"].append(
+                                    "no_saving_" + field + "_vs_" + label
+                                )
+                    for label in ("shipping", "broad"):
+                        if (
+                            receipts[label][1]
+                            .get("checkpoint_work", {})
+                            .get("work", {})
+                            .get(calls, {})
+                            .get("total", 0)
+                        ):
+                            report["review"].append(
+                                "contaminated_page_plan_control_" + label
+                            )
                 if arm == "broad_flatten":
                     if counters.get("events", {}).get("invalid_page_plan"):
                         report["review"].append("invalid_page_plan")
@@ -6045,37 +6094,6 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         .get("full", {})
                         .get("count", 0),
                     )
-                    for label in ("broad", "defer_wide"):
-                        prior, metrics = receipts[label]
-                        if (
-                            "checkpoint_policy_not_exercised" in result[label]["review"]
-                            or "unmatched_deferred_checkpoint"
-                            in result[label]["review"]
-                        ):
-                            report["review"].append("missing_isolated_effect_" + label)
-                        if not r.get("_ranking_proof") or r[
-                            "_ranking_proof"
-                        ] != prior.get("_ranking_proof"):
-                            report["review"].append("replacement_order_vs_" + label)
-                        if (
-                            m["rows_per_s_through_catchup"]
-                            <= metrics["rows_per_s_through_catchup"]
-                        ):
-                            report["review"].append("no_faster_convergence_vs_" + label)
-                        for field in (
-                            "checkpoint_bytes_per_row",
-                            "completed_segment_bytes_per_row",
-                            "write_bytes_per_row_through_validation",
-                        ):
-                            if not 0 < (m.get(field) or 0) < (metrics.get(field) or 0):
-                                report["review"].append(
-                                    "no_saving_" + field + "_vs_" + label
-                                )
-                        isolated = review(r, m, metrics)
-                        report[f"percent_vs_{label}"] = isolated["percent_vs_shipping"]
-                        report[f"review_vs_{label}"] = isolated["review"]
-                        if isolated["review"]:
-                            report["review"].append(f"review_vs_{label}")
                 if arm != "obsolete_full_cost" and any(
                     v.get("held_above_delta") for v in resumed.values()
                 ):
@@ -6445,6 +6463,37 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     if arm in ("rotation", "timed_rotation")
                     else "checkpoint_policy_not_exercised"
                 )
+        if arm in ("broad_defer", "broad_plan"):
+            second = "defer_wide" if arm == "broad_defer" else "checkpoint_plan"
+            for label in ("broad", second):
+                prior, metrics = receipts[label]
+                if (
+                    "invalid_page_plan" in result[label]["review"]
+                    or "checkpoint_policy_not_exercised" in result[label]["review"]
+                    or "unmatched_deferred_checkpoint" in result[label]["review"]
+                ):
+                    report["review"].append("missing_isolated_effect_" + label)
+                if not r.get("_ranking_proof") or r["_ranking_proof"] != prior.get(
+                    "_ranking_proof"
+                ):
+                    report["review"].append("replacement_order_vs_" + label)
+                if (
+                    m["rows_per_s_through_catchup"]
+                    <= metrics["rows_per_s_through_catchup"]
+                ):
+                    report["review"].append("no_faster_convergence_vs_" + label)
+                for field in (
+                    "checkpoint_bytes_per_row",
+                    "completed_segment_bytes_per_row",
+                    "write_bytes_per_row_through_validation",
+                ):
+                    if not 0 < (m.get(field) or 0) < (metrics.get(field) or 0):
+                        report["review"].append("no_saving_" + field + "_vs_" + label)
+                isolated = review(r, m, metrics)
+                report[f"percent_vs_{label}"] = isolated["percent_vs_shipping"]
+                report[f"review_vs_{label}"] = isolated["review"]
+                if isolated["review"]:
+                    report["review"].append(f"review_vs_{label}")
         if "_ranking_proof" in base and "_ranking_proof" in r:
             report["replacement_drift_vs_shipping"] = replacement_drift(base, r)
             report["replacement_changes_vs_shipping"] = {
@@ -6473,6 +6522,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 "flat_base",
                 "defer_wide",
                 "broad_defer",
+                "broad_plan",
             )
         ):
             findings = report["review"]
