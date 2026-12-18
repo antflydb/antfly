@@ -3227,6 +3227,16 @@ removes its stopped disposable containers and leaves the receipts.
 This uses synthetic vectors and an accelerated sampling cadence. Exclude
 these runs from performance comparisons.
 
+For a completed run in each mode, add `--delay-pair`. Both arms delay
+the first replacement vector response by two seconds after the server
+answers. A synchronous probe must block the writer for that interval.
+The independent probe must overlap at least one subsequent batch
+acknowledgement. The driver records the count of batches, elapsed load
+and catch-up times, serving order and recovered identities in
+`delay-pair.json`. This isolates driver scheduling on the same binary.
+The injected delay is outside the server and cannot predict large-scale
+throughput.
+
 ### Driver delays and sampled progress
 
 Use `--async-witness` on **every** arm of a sustained ingestion comparison.
