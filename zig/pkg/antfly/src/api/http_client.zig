@@ -4427,6 +4427,13 @@ pub const ApiHttpClient = struct {
     ) !BatchResponse {
         if (identity != null and (identity.?.id == 0 or forwarding == null or encoded_route_fence == null))
             return error.InvalidBatchRequest;
+        // Route discovery and encoding can consume part of the original
+        // hop budget. Neither receiver deadline may restore that time.
+        const remaining_ms = if (forwarding) |hop|
+            @min(hop.remaining_ms, timeout_ms orelse hop.remaining_ms)
+        else
+            timeout_ms orelse route_metadata_api.catalog_route_default_deadline_ms;
+        if (forwarding != null and remaining_ms == 0) return error.DeadlineExceeded;
         const windowed = if (identity) |key| key.windowed_scope else null;
         if (windowed) |scope| if (scope.group != group_id) return error.WrongRequestScope;
         const suffix_route = if (windowed != null)
@@ -4458,7 +4465,7 @@ pub const ApiHttpClient = struct {
         if (forwarding) |context| {
             request_headers[header_count] = .{
                 .name = internal_batch_forwarding.remaining_ms_header,
-                .value = try std.fmt.bufPrint(&remaining_buf, "{d}", .{context.remaining_ms}),
+                .value = try std.fmt.bufPrint(&remaining_buf, "{d}", .{remaining_ms}),
             };
             header_count += 1;
             request_headers[header_count] = .{
@@ -4479,7 +4486,7 @@ pub const ApiHttpClient = struct {
             };
             header_count += 1;
             const route_budget_ms = @min(
-                if (forwarding) |context| context.remaining_ms else timeout_ms orelse route_metadata_api.catalog_route_default_deadline_ms,
+                remaining_ms,
                 route_metadata_api.catalog_route_max_deadline_ms,
             );
             request_headers[header_count] = .{
@@ -6561,6 +6568,35 @@ fn isRetryableMetadataLeaderResponse(resp: http_common.HttpResponse) bool {
         }
     }
     return false;
+}
+
+test "routed batch caps forwarding and catalog headers by the remaining transport budget" {
+    const Executor = struct {
+        calls: usize = 0,
+        fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expectEqualStrings("37", req.header(internal_batch_forwarding.remaining_ms_header).?);
+            try std.testing.expectEqualStrings("37", req.header(route_metadata_api.catalog_route_deadline_ms_header).?);
+            return @import("http_route_helpers.zig").textResponseWithHeaders(allocator, 201, "{}", &.{
+                .{ .name = route_metadata_api.catalog_route_fence_ack_header, .value = route_metadata_api.catalog_route_fence_ack_value },
+            });
+        }
+    };
+    const alloc = std.testing.allocator;
+    var executor: Executor = .{};
+    var client = ApiHttpClient.init(alloc, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    var hop: internal_batch_forwarding.Context = .{ .remaining_ms = 1000, .forwards_remaining = 1, .campaign_allowed = false };
+    const uri = "http://node:8080";
+    try std.testing.expectError(error.DeadlineExceeded, client.fetchGroupBatchWithForwarding(uri, 7, "docs", "{}", 0, hop, null, "{}"));
+    var bounded = try client.fetchGroupBatchWithForwarding(uri, 7, "docs", "{}", 37, hop, null, "{}");
+    defer bounded.deinit(alloc);
+    hop.remaining_ms = 37;
+    var shorter = try client.fetchGroupBatchWithForwarding(uri, 7, "docs", "{}", 1000, hop, null, "{}");
+    defer shorter.deinit(alloc);
+    hop.remaining_ms = 0;
+    try std.testing.expectError(error.DeadlineExceeded, client.fetchGroupBatchWithForwarding(uri, 7, "docs", "{}", 1000, hop, null, "{}"));
+    try std.testing.expectEqual(@as(usize, 2), executor.calls);
 }
 
 test "retained quota client preserves certified rejection and committed pending" {

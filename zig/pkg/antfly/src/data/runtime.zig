@@ -10258,7 +10258,7 @@ pub const DataServer = struct {
         // proposeRaftBatchGroupWithLeaderWait, which is unsupported without a
         // data-Raft host.
         api_server_cfg.routed_raft_batch_writer = if (self.data_raft != null)
-            self.routedRaftBatchWriter()
+            self.routedBatchWriter()
         else
             null;
         api_server_cfg.native_return_source = if (self.quepaxa_shards != null) .{ .ptr = self, .execute = controlNativeReturnSource } else null;
@@ -11865,7 +11865,7 @@ pub const DataServer = struct {
         table_id: u64,
         work: ShardWork,
 
-        fn writer(self: *@This()) antfly.public_api.internal_group_operations.RoutedRaftBatchWriter {
+        fn writer(self: *@This()) antfly.public_api.internal_group_operations.RoutedBatchWriter {
             return .{ .ptr = self, .write_fn = submit };
         }
 
@@ -18826,10 +18826,10 @@ pub const DataServer = struct {
     fn writeRoutedParticipantBatch(ptr: *anyopaque, alloc: std.mem.Allocator, authority: antfly.public_api.internal_group_operations.RoutedBatchAuthority, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, forwarding: antfly.public_api.internal_batch_forwarding.Context, request: antfly.public_api.operation.RequestContext) !?void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (authority != .catalog or authority.catalog.route.group_id != group) return error.InvalidCatalogRouteFence;
-        const context = try request.platformDeadline();
+        const context = try antfly.public_api.internal_group_operations.RoutedBatchWriter.boundedRequest(request, forwarding);
         const observed = try self.observeHistoryRouteOwner(group, context);
         if (observed.local)
-            return localRaftBatchGroupForwarded(self, alloc, authority, group, table, req, forwarding, context);
+            return writeForwardedBatch(self, alloc, authority, group, table, req, forwarding, context);
 
         if (forwarding.remaining_ms == 0 or forwarding.forwards_remaining == 0) return error.PreDispatchDecisionAdmissionUnavailable;
         const remote = self.remote_metadata orelse return error.GroupLeaderUnavailable;
@@ -18900,10 +18900,12 @@ pub const DataServer = struct {
         self.remote_metadata = remote;
     }
 
-    pub fn routedRaftBatchWriter(self: *DataServer) antfly.public_api.internal_group_operations.RoutedRaftBatchWriter {
+    pub const routedRaftBatchWriter = routedBatchWriter;
+
+    pub fn routedBatchWriter(self: *DataServer) antfly.public_api.internal_group_operations.RoutedBatchWriter {
         return .{
             .ptr = self,
-            .write_fn = localRaftBatchGroupForwarded,
+            .write_fn = writeForwardedBatch,
         };
     }
 
@@ -21214,15 +21216,11 @@ pub const DataServer = struct {
         group: u64,
         table: []const u8,
         req: antfly.db.types.BatchRequest,
-        forwarding: antfly.public_api.internal_batch_forwarding.Context,
-        request: antfly.public_api.operation.RequestContext,
+        context: antfly.public_api.operation.RequestContext,
     ) !void {
         try @import("antfly_local_sources").storage_pessimistic_lock_control.validateBatch(req);
-        if (request.batch_identity != null or req.sync_level != .write) return error.InvalidBatchRequest;
-        if (forwarding.remaining_ms == 0) return error.DeadlineExceeded;
-        const context = try request.platformDeadline();
-        const hop_deadline = platform_time.monotonicNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms;
-        const deadline = @min(context.deadline_ns orelse hop_deadline, hop_deadline);
+        if (context.batch_identity != null or req.sync_level != .write) return error.InvalidBatchRequest;
+        const deadline = context.deadline_ns orelse return error.DeadlineExceeded;
         const source = self.liveRuntimeWriteSource().catalog;
         var routing = (try @import("../api/table_catalog.zig").authoritativeTableRoutingSnapshot(
             a,
@@ -21286,7 +21284,7 @@ pub const DataServer = struct {
             try mounted.batcher().batchGroupRoutedWithCancellation(alloc, fence, table, req, request.cancellation);
     }
 
-    fn localRaftBatchGroupForwarded(
+    fn writeForwardedBatch(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
         authority: antfly.public_api.internal_group_operations.RoutedBatchAuthority,
@@ -21302,18 +21300,16 @@ pub const DataServer = struct {
             (if (req.relational_topology) |command| command.fence.role == .backup_snapshot else false);
         if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
             .mounted => |table_host| {
+                // Older API archives can dispatch the callback directly.
+                const bounded = try antfly.public_api.internal_group_operations.RoutedBatchWriter.boundedRequest(request, forwarding);
                 if (authority == .relational_topology and req.restore_staging_scope != null) {
                     const command = req.relational_topology orelse return error.InvalidBatchRequest;
                     if (command.action != .install_generation_handoff or request.batch_identity != null) return error.InvalidBatchRequest;
-                    if (forwarding.remaining_ms == 0) return error.DeadlineExceeded;
-                    var bounded = try request.platformDeadline();
-                    const hop_deadline = platform_time.monotonicNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms;
-                    bounded.deadline_ns = @min(bounded.deadline_ns orelse hop_deadline, hop_deadline);
                     try self.submitQuePaxaScopedRestore(table_host, alloc, group_id, table_name, req, bounded);
                     return {};
                 }
                 if (authority == .transaction and req.sql_lock != null) {
-                    try self.submitQuePaxaSqlLock(table_host, alloc, group_id, table_name, req, forwarding, request);
+                    try self.submitQuePaxaSqlLock(table_host, alloc, group_id, table_name, req, bounded);
                     return {};
                 }
                 if (@import("antfly_local_sources").api_internal_batch.requiresCompletionProtocol(req)) {
@@ -21322,10 +21318,7 @@ pub const DataServer = struct {
                         .catalog => |value| value,
                         else => return error.InvalidCatalogRouteFence,
                     };
-                    if (fence.route.group_id != group_id or forwarding.remaining_ms == 0) return error.InvalidHistoryAdmission;
-                    var bounded = try request.platformDeadline();
-                    const hop_deadline = platform_time.monotonicNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms;
-                    bounded.deadline_ns = @min(bounded.deadline_ns orelse hop_deadline, hop_deadline);
+                    if (fence.route.group_id != group_id) return error.InvalidHistoryAdmission;
                     try self.submitQuePaxaCompletion(table_host, alloc, fence, table_name, req, bounded, null);
                     return {};
                 }
@@ -21334,7 +21327,8 @@ pub const DataServer = struct {
                         .catalog => |value| value,
                         else => return error.InvalidCatalogRouteFence,
                     };
-                    try self.applyDagSourceFenceAtOwner(alloc, table_name, fence, req, table_host, request);
+                    if (fence.route.group_id != group_id or request.batch_identity != null) return error.InvalidBatchRequest;
+                    try self.applyDagSourceFenceAtOwner(alloc, table_name, fence, req, table_host, bounded);
                     return {};
                 }
                 if (req.artifact_publication_transport) |control| if (control.action == .discard) {
@@ -21343,10 +21337,6 @@ pub const DataServer = struct {
                         else => return error.InvalidCatalogRouteFence,
                     };
                     if (fence.route.group_id != group_id or request.batch_identity != null) return error.InvalidBatchRequest;
-                    if (forwarding.remaining_ms == 0) return error.DeadlineExceeded;
-                    var bounded = try request.platformDeadline();
-                    const hop_deadline = platform_time.monotonicNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms;
-                    bounded.deadline_ns = @min(bounded.deadline_ns orelse hop_deadline, hop_deadline);
                     self.discardDagUploadAtOwner(alloc, table_name, fence, req, table_host, bounded) catch |err| return switch (err) {
                         error.NotLeader, error.ShardWorkChanged => error.StorageReadTemporarilyUnavailable,
                         else => err,
@@ -21354,7 +21344,7 @@ pub const DataServer = struct {
                     return {};
                 };
                 if (!forwarded_backup_control)
-                    return table_host.forwardedWriter().write_fn(table_host, alloc, authority, group_id, table_name, req, forwarding, request);
+                    return table_host.forwardedWriter().write_fn(table_host, alloc, authority, group_id, table_name, req, forwarding, bounded);
             },
             .unavailable => {
                 if (authority != .transaction or req.sql_lock == null or forwarding.forwards_remaining == 0)
@@ -60478,7 +60468,7 @@ fn consumerTests() type {
                 };
                 const api_server = try a.create(antfly.public_api.kernel_bridge.ApiHttpServer);
                 defer a.destroy(api_server);
-                api_server.* = try antfly.public_api.kernel_bridge.ApiHttpServer.initWithConfig(a, .{ .backend_runtime = runtime.ptr(), .internal_service_secret = secret, .internal_service_issuer = "history-runtime", .internal_service_accept_legacy_unauthenticated = true, .routed_raft_batch_writer = server.routedRaftBatchWriter(), .native_source_plan_control = .{ .ptr = server, .execute_fn = DataServer.sourcePlanControlOperation }, .native_source_plan_observe = .{ .ptr = server, .read_fn = DataServer.sourcePlanObserveOperation }, .native_source_scope_control = .{ .ptr = server, .execute_fn = DataServer.sourceScopeControlOperation }, .native_source_retirement_control = .{ .ptr = server, .execute_fn = DataServer.sourceRetirementControlOperation }, .native_source_scope_observe = .{ .ptr = server, .read_fn = DataServer.sourceScopeObserveOperation }, .native_source_producer_closure_observe = .{ .ptr = server, .read_fn = DataServer.sourceProducerClosureObserveOperation }, .native_source_producer_control = .{ .ptr = server, .execute_fn = DataServer.sourceProducerControlOperation }, .native_legacy_terminal = .{ .ptr = server, .execute_fn = DataServer.legacyTerminalOperation }, .native_legacy_inventory = .{ .ptr = server, .read_fn = DataServer.legacyInventoryOperation }, .native_source_checkpoint_observe = .{ .ptr = server, .read_fn = DataServer.sourceCheckpointObserveOperation }, .native_source_plan_chunk = .{ .ptr = server, .read_fn = DataServer.sourcePlanChunkOperation }, .native_history_control = .{ .ptr = server, .execute_fn = DataServer.historyControlOperation }, .native_history_page = .{ .ptr = server, .read_fn = DataServer.historyPageOperation }, .native_history_bootstrap_page = .{ .ptr = server, .read_fn = DataServer.historyBootstrapPageOperation }, .native_history_grant = .{ .ptr = server, .read_fn = DataServer.historyGrantOperation }, .native_history_resolution = .{ .ptr = server, .read_fn = DataServer.historyResolutionOperation }, .native_history_decision = .{ .ptr = server, .read_fn = DataServer.historyDecisionOperation }, .native_history_owner = .{ .ptr = server, .read_fn = DataServer.historyOwnerOperation }, .native_history_publication = .{ .ptr = server, .read_fn = DataServer.historyPublicationOperation }, .native_artifact_history = .{ .ptr = server, .read_fn = DataServer.artifactHistoryLocalOperation }, .native_split_cut = .{ .ptr = server, .read_fn = DataServer.splitHistoryCutLocalOperation }, .native_merge_cut = .{ .ptr = server, .read_fn = DataServer.mergeHistoryCutLocalOperation }, .native_history_roots = server.historyRootsSource() }, .{ .ptr = server, .vtable = &.{ .status = Status.read } }, null, null);
+                api_server.* = try antfly.public_api.kernel_bridge.ApiHttpServer.initWithConfig(a, .{ .backend_runtime = runtime.ptr(), .internal_service_secret = secret, .internal_service_issuer = "history-runtime", .internal_service_accept_legacy_unauthenticated = true, .routed_raft_batch_writer = server.routedBatchWriter(), .native_source_plan_control = .{ .ptr = server, .execute_fn = DataServer.sourcePlanControlOperation }, .native_source_plan_observe = .{ .ptr = server, .read_fn = DataServer.sourcePlanObserveOperation }, .native_source_scope_control = .{ .ptr = server, .execute_fn = DataServer.sourceScopeControlOperation }, .native_source_retirement_control = .{ .ptr = server, .execute_fn = DataServer.sourceRetirementControlOperation }, .native_source_scope_observe = .{ .ptr = server, .read_fn = DataServer.sourceScopeObserveOperation }, .native_source_producer_closure_observe = .{ .ptr = server, .read_fn = DataServer.sourceProducerClosureObserveOperation }, .native_source_producer_control = .{ .ptr = server, .execute_fn = DataServer.sourceProducerControlOperation }, .native_legacy_terminal = .{ .ptr = server, .execute_fn = DataServer.legacyTerminalOperation }, .native_legacy_inventory = .{ .ptr = server, .read_fn = DataServer.legacyInventoryOperation }, .native_source_checkpoint_observe = .{ .ptr = server, .read_fn = DataServer.sourceCheckpointObserveOperation }, .native_source_plan_chunk = .{ .ptr = server, .read_fn = DataServer.sourcePlanChunkOperation }, .native_history_control = .{ .ptr = server, .execute_fn = DataServer.historyControlOperation }, .native_history_page = .{ .ptr = server, .read_fn = DataServer.historyPageOperation }, .native_history_bootstrap_page = .{ .ptr = server, .read_fn = DataServer.historyBootstrapPageOperation }, .native_history_grant = .{ .ptr = server, .read_fn = DataServer.historyGrantOperation }, .native_history_resolution = .{ .ptr = server, .read_fn = DataServer.historyResolutionOperation }, .native_history_decision = .{ .ptr = server, .read_fn = DataServer.historyDecisionOperation }, .native_history_owner = .{ .ptr = server, .read_fn = DataServer.historyOwnerOperation }, .native_history_publication = .{ .ptr = server, .read_fn = DataServer.historyPublicationOperation }, .native_artifact_history = .{ .ptr = server, .read_fn = DataServer.artifactHistoryLocalOperation }, .native_split_cut = .{ .ptr = server, .read_fn = DataServer.splitHistoryCutLocalOperation }, .native_merge_cut = .{ .ptr = server, .read_fn = DataServer.mergeHistoryCutLocalOperation }, .native_history_roots = server.historyRootsSource() }, .{ .ptr = server, .vtable = &.{ .status = Status.read } }, null, null);
                 defer api_server.deinit();
                 var handler = try antfly.public_api.kernel_bridge.createHandler(api_server);
                 defer antfly.public_api.kernel_bridge.deinitHandler(&handler);

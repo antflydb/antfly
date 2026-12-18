@@ -166,7 +166,9 @@ fn validatePrivateMergeSourceRollback(group_id: u64, input: db_mod.types.BatchRe
     }
 }
 
-pub const RoutedRaftBatchWriter = struct {
+/// The same callback receives Raft and QuePaxa participant writes. Convert
+/// the sender's hop budget before dispatch so nested work cannot restart it.
+pub const RoutedBatchWriter = struct {
     ptr: *anyopaque,
     write_fn: @FieldType(VTable, "write"),
     boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
@@ -188,9 +190,21 @@ pub const RoutedRaftBatchWriter = struct {
     pub fn write(self: @This(), alloc: std.mem.Allocator, authority: RoutedBatchAuthority, group_id: u64, table_name: []const u8, input: db_mod.types.BatchRequest, forwarding: internal_batch_forwarding.Context, request: operation.RequestContext) !?void {
         // The data runtime supplies this callback to the separately compiled
         // API runtime. Native error integers are private to each archive.
-        return BoundaryAbi.call("write", self.boundary_dispatch, self.write_fn, .{ self.ptr, alloc, authority, group_id, table_name, input, forwarding, request });
+        const bounded = try boundedRequest(request, forwarding);
+        if (authority == .catalog and authority.catalog.route.group_id != group_id) return error.TopologyChanged;
+        return BoundaryAbi.call("write", self.boundary_dispatch, self.write_fn, .{ self.ptr, alloc, authority, group_id, table_name, input, forwarding, bounded });
+    }
+
+    pub fn boundedRequest(request: operation.RequestContext, forwarding: internal_batch_forwarding.Context) !operation.RequestContext {
+        if (forwarding.remaining_ms == 0) return error.DeadlineExceeded;
+        const limit = platform_time.monotonicNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms;
+        var bounded = try request.platformDeadline();
+        bounded.deadline_ns = @min(limit, bounded.deadline_ns orelse limit);
+        return bounded;
     }
 };
+
+pub const RoutedRaftBatchWriter = RoutedBatchWriter;
 
 pub const BatchValidator = struct {
     ptr: *anyopaque,
@@ -300,7 +314,7 @@ pub const Operations = struct {
     reject_unrouted_batch: bool = false,
     txn_validator: ?TxnValidator = null,
     repair_cancellation_lookup: ?RepairCancellationLookup = null,
-    routed_raft_batch_writer: ?RoutedRaftBatchWriter = null,
+    routed_raft_batch_writer: ?RoutedBatchWriter = null,
     sql_lock_validator: ?struct {
         ptr: *anyopaque,
         check: *const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, u64, []const u8, @import("antfly_local_sources").storage_pessimistic_lock_control.Command) anyerror!@import("antfly_local_sources").storage_pessimistic_lock_control.Command,
@@ -623,7 +637,7 @@ pub const Operations = struct {
             else => {
                 if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
                 if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
-                std.log.err("routed Raft batch validation failed group_id={} table={s} err={s}", .{
+                std.log.err("routed batch validation failed group_id={} table={s} err={s}", .{
                     group_id,
                     table_name,
                     @errorName(err),
@@ -795,7 +809,7 @@ pub const Operations = struct {
                 if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
                 if (@import("relational_integrity_errors.zig").classify(err)) |reason| return reason;
                 if (@import("dag_errors.zig").classify(err)) |reason| return reason;
-                std.log.err("routed Raft batch failed group_id={} table={s} err={s}", .{
+                std.log.err("routed batch failed group_id={} table={s} err={s}", .{
                     group_id,
                     table_name,
                     @errorName(err),

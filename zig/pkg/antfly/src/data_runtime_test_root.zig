@@ -5548,7 +5548,7 @@ const QuePaxaWorkHandoff = struct {
             .vtable = &.{ .status = HttpCatalog.status, .admin_snapshot = HttpCatalog.admin, .free_admin_snapshot = Catalog.free, .system_catalog = HttpCatalog.systemCatalog },
         };
         var leader_cfg = cfg;
-        leader_cfg.routed_raft_batch_writer = server.routedRaftBatchWriter();
+        leader_cfg.routed_raft_batch_writer = server.routedBatchWriter();
         var leader_api = http.ApiHttpServer.init(a, leader_cfg, source, server.read_source.source(), server.write_source.source());
         defer leader_api.deinit();
         const http_test = @import("api/http_test_runtime.zig");

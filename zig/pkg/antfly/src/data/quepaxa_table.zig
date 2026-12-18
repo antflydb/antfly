@@ -866,7 +866,7 @@ pub const TableHost = struct {
 
     /// Receiver for Antfly's authenticated group batch transport. Any mounted
     /// voter can propose locally, including on the last allowed forwarding hop.
-    pub fn forwardedWriter(self: *TableHost) group_ops.RoutedRaftBatchWriter {
+    pub fn forwardedWriter(self: *TableHost) group_ops.RoutedBatchWriter {
         return .{ .ptr = self, .write_fn = forwarded };
     }
 

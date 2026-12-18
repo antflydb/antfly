@@ -22,7 +22,7 @@ extern fn shard_adapter_test_error_ordinal(errors.Status) callconv(.c) u16;
 extern fn shard_adapter_test_call_contract(*@import("antfly_runtime_abi").native_abi.CallContract) callconv(.c) void;
 extern fn shard_adapter_test_callback_name(*usize) callconv(.c) [*]const u8;
 extern fn restore_persistence_test_provider(*@import("api/restore_jobs.zig").ReplicatedPersistence) callconv(.c) void;
-extern fn routed_batch_test_provider(*@import("api/internal_group_operations.zig").RoutedRaftBatchWriter, *errors.Status) callconv(.c) void;
+extern fn routed_batch_test_provider(*@import("api/internal_group_operations.zig").RoutedBatchWriter, *errors.Status) callconv(.c) void;
 extern fn replicated_batcher_test_provider(*@import("api/table_writes.zig").ReplicatedBatcher, *errors.Status) callconv(.c) void;
 
 test "shard adapter archive boundary replicated batcher translates mutation and status callbacks" {
@@ -65,10 +65,18 @@ test "shard adapter archive boundary replicated batcher translates mutation and 
 
 test "shard adapter archive boundary routed writes preserve deterministic errors and optional success" {
     var failure: errors.Status = .ok;
-    var writer: @import("api/internal_group_operations.zig").RoutedRaftBatchWriter = undefined;
+    var writer: @import("api/internal_group_operations.zig").RoutedBatchWriter = undefined;
     routed_batch_test_provider(&writer, &failure);
     const request: @import("antfly_source_root").antfly_sources.selected_db.types.BatchRequest = .{ .writes = &.{.{ .key = "key", .value = "{\"id\":1}" }} };
     const forwarding: @import("api/internal_batch_forwarding.zig").Context = .{ .remaining_ms = 123, .forwards_remaining = 1, .campaign_allowed = false };
+    var exhausted = forwarding;
+    exhausted.remaining_ms = 0;
+    try std.testing.expectError(error.DeadlineExceeded, writer.write(std.testing.allocator, .transaction, 17, "rows", request, exhausted, .{}));
+    const other: @import("metadata/api.zig").CatalogRouteFence = .{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 7, .topology_epoch = 1, .route = .{ .group_id = 18, .range_id = 19, .identity_namespace = .{ .table_id = 7, .shard_id = 18, .range_id = 19 } } };
+    try std.testing.expectError(error.TopologyChanged, writer.write(std.testing.allocator, .{ .catalog = other }, 17, "rows", request, forwarding, .{}));
+    const earlier = @import("antfly_platform").time.monotonicNs() +| 50 * std.time.ns_per_ms;
+    const bounded = try @TypeOf(writer).boundedRequest(.{ .deadline_ns = earlier }, forwarding);
+    try std.testing.expectEqual(earlier, bounded.deadline_ns.?);
     var distinct = false;
     inline for (.{ error.UniqueConstraintViolation, error.ForeignKeyParentMissing, error.ForeignKeyReferenced, error.IntegrityTopologyBusy, error.TopologyChanged, error.RaftBatchWriteOutcomeUnknown, error.RetainedEffectsFull, error.VersionConflict, error.IntentConflict, error.MergePageRequired, error.InvalidResponse, error.InvalidEmbeddingDimensions }) |err| {
         failure = errors.statusFromError(err);

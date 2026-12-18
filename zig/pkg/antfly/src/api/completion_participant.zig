@@ -45,12 +45,12 @@ pub const OwnedPrepare = struct {
     table_id: u64,
     key: []const u8,
     requirement: enum { delete, compare } = .delete,
-    writer: group_ops.RoutedRaftBatchWriter,
+    writer: group_ops.RoutedBatchWriter,
     context: operation.RequestContext,
 };
 
 pub const Port = struct {
-    writer: group_ops.RoutedRaftBatchWriter,
+    writer: group_ops.RoutedBatchWriter,
     owned_prepare: ?*const OwnedPrepare = null,
 
     pub fn submit(self: Port, a: A, plan: *const plan_mod.Plan, index: usize, fence: metadata.CatalogRouteFence, phase: Phase, original: operation.RequestContext) !void {
@@ -306,7 +306,7 @@ fn validateParticipantFence(owner: completion.RoutedOwner, locator_group: u64, f
 pub const HttpWriter = struct {
     client: *client_mod.ApiHttpClient,
     base_uri: []const u8,
-    pub fn writer(self: *HttpWriter) group_ops.RoutedRaftBatchWriter {
+    pub fn writer(self: *HttpWriter) group_ops.RoutedBatchWriter {
         return .{ .ptr = self, .write_fn = write };
     }
     fn write(ptr: *anyopaque, a: A, authority: group_ops.RoutedBatchAuthority, group: u64, table: []const u8, request: types.BatchRequest, forwarding: forwarding_mod.Context, context: operation.RequestContext) !?void {
