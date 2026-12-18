@@ -164,6 +164,113 @@ fn number(hash: *std.crypto.hash.Blake3, n: u64) void {
     hash.update(&buf);
 }
 
+// The active epoch identifies the timeline, but does not commit to the
+// baseline, definition or exact range cut. Replace the pending intent at
+// the same projected key with a compact retry receipt when activating.
+// Placement changes do not change the logical cut.
+pub const Receipt = struct {
+    table: u64,
+    generation: u64,
+    incarnation: [32]u8,
+    digest: [32]u8,
+
+    pub fn from(intent: Intent) @This() {
+        return .{ .table = intent.table, .generation = intent.generation, .incarnation = intent.incarnation, .digest = intent.logicalDigest() };
+    }
+
+    pub fn encode(self: @This()) [84]u8 {
+        var bytes: [84]u8 = undefined;
+        bytes[0..4].* = "SAC1".*;
+        std.mem.writeInt(u64, bytes[4..12], self.table, .big);
+        std.mem.writeInt(u64, bytes[12..20], self.generation, .big);
+        bytes[20..52].* = self.incarnation;
+        bytes[52..84].* = self.digest;
+        return bytes;
+    }
+
+    pub fn read(bytes: []const u8) !?@This() {
+        if (!std.mem.startsWith(u8, bytes, "SAC1")) return null;
+        if (bytes.len != 84) return error.InvalidTableTransitionFence;
+        const receipt = @This(){
+            .table = std.mem.readInt(u64, bytes[4..12], .big),
+            .generation = std.mem.readInt(u64, bytes[12..20], .big),
+            .incarnation = bytes[20..52].*,
+            .digest = bytes[52..84].*,
+        };
+        if (receipt.generation == 0 or receipt.generation > std.math.maxInt(u64) - 2 or receipt.table == 0) return error.InvalidTableTransitionFence;
+        return receipt;
+    }
+};
+
+/// A read-barrier observation permits selecting a different signer for
+/// the same logical cut. It is never evidence of an installed baseline.
+pub const OwnerProof = struct {
+    drained: bool = false,
+    placement: Placement,
+    primary_root: u128,
+    term: u64,
+    signature: [64]u8,
+
+    fn message(self: @This(), challenge: [32]u8, table: u64, group: u64) ![32]u8 {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update(if (self.drained) "antfly/statement-drained/v1" else "antfly/statement-owner/v1");
+        hash.update(&challenge);
+        const p = self.placement;
+        for ([_]u64{ table, group, self.term, p.node, p.store, p.replica, p.version }) |n| {
+            if (n == 0) return error.InvalidTimelineOwner;
+            number(&hash, n);
+        }
+        for ([_]u128{ p.root, self.primary_root }) |root| {
+            if (root == 0) return error.InvalidTimelineOwner;
+            var bytes: [16]u8 = undefined;
+            std.mem.writeInt(u128, &bytes, root, .big);
+            hash.update(&bytes);
+        }
+        var result: [32]u8 = undefined;
+        hash.final(&result);
+        return result;
+    }
+
+    pub fn sign(challenge: [32]u8, table: u64, group: u64, placement: Placement, primary_root: u128, term: u64, signer: root_signing.State) !@This() {
+        return signPhase(challenge, table, group, placement, primary_root, term, signer, false);
+    }
+
+    pub fn signPhase(challenge: [32]u8, table: u64, group: u64, placement: Placement, primary_root: u128, term: u64, signer: root_signing.State, drained: bool) !@This() {
+        if (signer.root_incarnation != placement.root) return error.InvalidTimelineOwner;
+        var proof = @This(){ .drained = drained, .placement = placement, .primary_root = primary_root, .term = term, .signature = @splat(0) };
+        const payload = try proof.message(challenge, table, group);
+        proof.signature = try signer.sign(&payload);
+        return proof;
+    }
+
+    pub fn verify(self: @This(), challenge: [32]u8, table: u64, group: u64, key: [32]u8) !void {
+        const payload = try self.message(challenge, table, group);
+        root_signing.verify(key, &payload, self.signature) catch return error.InvalidTimelineOwner;
+    }
+
+    pub fn successor(self: @This(), a: std.mem.Allocator, prior: Intent, group: u64, key: [32]u8) !Intent {
+        const challenge = try prior.digest(a);
+        try self.verify(challenge, prior.table, group, key);
+        if (prior.placement_epoch == std.math.maxInt(u64)) return error.InvalidTableTransitionFence;
+        const routes = try a.dupe(Range, prior.ranges);
+        errdefer a.free(routes);
+        for (routes) |*r| {
+            if (r.group != group) continue;
+            if (std.meta.eql(self.placement, r.placement)) return error.InvalidTimelineOwner;
+            r.placement = self.placement;
+            r.primary_root = self.primary_root;
+            break;
+        } else return error.InvalidTimelineOwner;
+        var next = prior;
+        next.ranges = routes;
+        next.placement_epoch += 1;
+        next.previous = challenge;
+        if (!next.sameCut(prior)) return error.InvalidTableTransitionFence;
+        _ = try next.digest(a);
+        return next;
+    }
+};
+
 pub const Ack = struct {
     term: u64,
     index: u64,
@@ -239,6 +346,29 @@ pub const Ack = struct {
         root_signing.verify(public_key, &payload, self.signature) catch return error.InvalidTimelineBaseline;
     }
 };
+
+/// Rebuild the entire command from the Raft projection. Never carry a
+/// partial set of signatures across attempts. The range receiver must
+/// independently verify the accepted preparation before mutating storage.
+pub fn collect(a: std.mem.Allocator, group: u64, table: u64, pending: []const u8, driver: anytype) ![]u8 {
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const intent = try decode(arena, Intent, pending);
+    if (intent.metadata_group != group or intent.table != table) return error.InvalidTableTransitionFence;
+    const digest = try intent.digest(arena);
+    const replies = try arena.alloc(Ack, intent.ranges.len);
+    for (intent.ranges, replies) |route, *ack| {
+        try driver.checkpoint();
+        ack.* = try driver.install(intent, digest, route);
+        if (ack.term == 0 or ack.index == 0) return error.InvalidTimelinePosition;
+    }
+    try driver.checkpoint();
+    const result = try std.json.Stringify.valueAlloc(a, Activation{ .intent = intent, .acknowledgments = replies }, .{});
+    errdefer a.free(result);
+    if (result.len > 4 * 1024 * 1024) return error.InvalidTableTransitionFence;
+    return result;
+}
 
 pub const Activation = struct {
     intent: Intent,

@@ -161,6 +161,9 @@ pub const MetadataServer = struct {
     http_observer_lease: ?@import("antfly_local_sources").storage_background_runtime.BackendRuntime.WorkerLease = null,
     owned_http_runtime: ?*httpx.HttpRuntime = null,
     owned_admin_listener: ?*MetadataAdminHttpRuntime = null,
+    statement_pending_after: u64 = 0,
+    statement_pending_busy: std.atomic.Value(bool) = .init(false),
+    statement_pending_retry: std.atomic.Value(u64) = .init(0),
     restore_supervisor_owner_id: u64 = 0,
     restore_supervisor_stop: std.atomic.Value(bool) = .init(false),
     index_reconciliation: index_worker.Coordinator = .{},
@@ -852,6 +855,38 @@ pub const MetadataServer = struct {
         self.index_supervisor_owner_id = 0;
     }
 
+    // Reuse the supervisor shutdown domain, never its polling thread.
+    fn schedulePreparedStatement(self: *MetadataServer) !void {
+        if (!@import("api.zig").timeline_decoder_ready or self.restore_supervisor_stop.load(.acquire)) return;
+        const runtime = self.svc.backend_runtime orelse return;
+        if (runtime.durable_jobs.executesInline() or @import("antfly_platform").time.monotonicNs() < self.statement_pending_retry.load(.acquire) or
+            self.statement_pending_busy.swap(true, .acq_rel)) return;
+        errdefer self.statement_pending_busy.store(false, .release);
+        try runtime.durable_jobs.submit(.{
+            .owner_id = self.restore_supervisor_owner_id,
+            .class = .maintenance,
+            .ptr = self,
+            .run = runPreparedStatement,
+            .deinit = finishPreparedStatement,
+        });
+    }
+
+    fn runPreparedStatement(ptr: *anyopaque) !void {
+        const self: *MetadataServer = @ptrCast(@alignCast(ptr));
+        if (self.restore_supervisor_stop.load(.acquire)) return;
+        self.svc.resumePreparedStatement(&self.statement_pending_after, .{ .ptr = self.svc, .deliver = service.MetadataHttpService.deliverRemoteStatement }) catch |err| {
+            if (!self.restore_supervisor_stop.load(.acquire))
+                std.log.warn("statement activation deferred err={s}", .{@errorName(err)});
+            return err;
+        };
+    }
+
+    fn finishPreparedStatement(ptr: *anyopaque) void {
+        const self: *MetadataServer = @ptrCast(@alignCast(ptr));
+        self.statement_pending_retry.store(@import("antfly_platform").time.monotonicNs() +| std.time.ns_per_s, .release);
+        self.statement_pending_busy.store(false, .release);
+    }
+
     fn restoreSupervisorRun(ptr: *anyopaque) !void {
         const self: *MetadataServer = @ptrCast(@alignCast(ptr));
         const io = (try self.svc.ensureBackendRuntime()).io() orelse return error.AsyncRestoreUnavailable;
@@ -864,6 +899,9 @@ pub const MetadataServer = struct {
             if (self.owned_admin_mux) |mux| {
                 if (mux.ensureRestoreLeadershipIfLocalLeader()) |local_leader| {
                     if (local_leader) {
+                        self.schedulePreparedStatement() catch |err| {
+                            std.log.warn("statement activation scheduling deferred err={s}", .{@errorName(err)});
+                        };
                         // Metadata owns the replicated API session keyspace.
                         // Its independent supervisor must renew leases and
                         // recover sealed writes even when no data runtime is

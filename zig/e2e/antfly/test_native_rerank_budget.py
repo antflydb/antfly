@@ -30,7 +30,8 @@ from conftest import (
 pytestmark = pytest.mark.e2e_resource("antfly_process")
 
 
-def test_failed_first_page_releases_native_capacity(tmp_path):
+@pytest.mark.parametrize("multi", [False, True], ids=["single", "ndjson"])
+def test_failed_first_page_releases_native_capacity(tmp_path, multi):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     config = tmp_path / "retention.json"
     ttl_ms = 300_000
@@ -60,17 +61,27 @@ def test_failed_first_page_releases_native_capacity(tmp_path):
         )
         assert response.ok, response.text
 
+    def query(payload, *rest):
+        if multi:
+            return requests.post(
+                table + "/query",
+                headers={"Content-Type": "application/x-ndjson"},
+                data="".join(json.dumps(line) + "\n" for line in (payload, *rest)),
+                timeout=60,
+            )
+        assert not rest
+        return requests.post(table + "/query", json=payload, timeout=60)
+
+    def ordered_body(field, **extra):
+        return {
+            "query": {"match_all": {}},
+            "limit": 1,
+            "order_by": [{"field": field}],
+            **extra,
+        }
+
     def ordered(field, **extra):
-        return requests.post(
-            table + "/query",
-            json={
-                "query": {"match_all": {}},
-                "limit": 1,
-                "order_by": [{"field": field}],
-                **extra,
-            },
-            timeout=60,
-        )
+        return query(ordered_body(field, **extra))
 
     def bindings():
         return [
@@ -99,22 +110,23 @@ def test_failed_first_page_releases_native_capacity(tmp_path):
                 self.send_error(500)
 
             inference._server.RequestHandlerClass.do_POST = fail
-            r = requests.post(
-                table + "/query",
-                json={
-                    "full_text_search": {"query": "text:Lovelace"},
-                    "order_by": [{"field": "_id"}],
-                    "limit": 2,
-                    "fields": ["text"],
-                    "reranker": {
-                        "provider": "antfly",
-                        "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
-                        "url": inference.url,
-                        "field": "text",
-                    },
+            reranked = {
+                "full_text_search": {"query": "text:Lovelace"},
+                "limit": 2,
+                "fields": ["text"],
+                "reranker": {
+                    "provider": "antfly",
+                    "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+                    "url": inference.url,
+                    "field": "text",
                 },
-                timeout=45,
-            )
+            }
+            if multi:
+                # Only the successful first line mints a cursor. A later
+                # reranker failure discards the entire buffered response.
+                r = query(ordered_body("_id"), reranked)
+            else:
+                r = query({**reranked, "order_by": [{"field": "_id"}]})
             assert seen == [1]
             assert r.status_code == 503
             assert r.json()["code"] == "reranker_temporarily_unavailable"

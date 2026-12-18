@@ -1701,6 +1701,7 @@ test "cold serving session maintenance activation follows current range leadersh
 }
 
 pub const ApiHttpServerConfig = struct {
+    statement_install: ?@import("distributed_txn.zig").StatementInstaller = null,
     statement_participant: ?@import("distributed_txn.zig").StatementParticipantReader = null,
     /// Optional query-role distributed SQL service; scoped by authenticated capabilities.
     distributed_sql: ?@import("../serverless/sql/runtime.zig").Factory = null,
@@ -28654,7 +28655,11 @@ pub const ApiHttpServer = struct {
         var arena_impl = std.heap.ArenaAllocator.init(self.alloc);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
-        var catalog_resolver = CatalogQueryResolver{ .arena = arena, .request_id = request_id };
+        // Lines share a single buffered response. A later failure discards
+        // earlier cursors before the client can receive any of them.
+        var pages: FirstPageScope = .{};
+        defer pages.finish();
+        var catalog_resolver = CatalogQueryResolver{ .first_pages = &pages, .arena = arena, .request_id = request_id };
 
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
@@ -28753,7 +28758,12 @@ pub const ApiHttpServer = struct {
 
         if (emitted == 0) return try contextual_operations.textAlloc(self.alloc, 400, "invalid query request");
         try out.writer.writeAll("]}");
-        return contextual_operations.json(try self.alloc.dupe(u8, out.written()), false);
+        ensureRequestActive(if (cancellation) |value| value.token() else null) catch |err| {
+            return try self.publicQueryOperationErrorResponse(route_table_name orelse "", body, err);
+        };
+        const response = contextual_operations.json(try self.alloc.dupe(u8, out.written()), false);
+        pages.exposed = true;
+        return response;
     }
 
     pub fn createStorageMigration(self: *ApiHttpServer, table_name: []const u8, body: []const u8) ![]u8 {

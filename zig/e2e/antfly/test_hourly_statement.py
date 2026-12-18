@@ -179,7 +179,13 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
     versions_lock = Lock()
     if (tagged or mode == "restart_indexed") and not api.supports_restart:
         pytest.skip("requires an isolated, restartable fixture")
-    name = f"hourly_{mode}_{time.time_ns()}"
+    qualified = os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE")
+    if qualified:
+        assert os.environ.get("ANTFLY_E2E_STATEFUL_RAFT") == "1"
+        assert os.environ.get("ANTFLY_E2E_DISABLE_PROCESS_REUSE") == "1"
+        assert not os.environ.get("ANTFLY_STATEFUL_URL")
+        assert re.fullmatch(r"hourly_[a-z0-9_]+", qualified) and shards > 1
+    name = qualified or f"hourly_{mode}_{time.time_ns()}"
     table = f"/tables/{name}"
     field = {"type": "string", "x-antfly-field": {"type": "date", "sortable": True}}
     recipe = {
@@ -205,6 +211,43 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         else {"counts": recipe},
     }
     finish_create_table(api, name, api._request("POST", table, config))
+    if qualified:
+        # Admission happens on the metadata maintenance worker. Wait for
+        # the actual reader proof before beginning the measured workload.
+        deadline = time.monotonic() + 90
+        while True:
+            response = api.s.post(
+                api.url + table + "/query",
+                json={
+                    "limit": 0,
+                    "count": True,
+                    "profile": True,
+                    "aggregations": {
+                        "h": {
+                            "type": "date_histogram",
+                            "field": "at",
+                            "calendar_interval": "hour",
+                            "min_doc_count": 1,
+                        }
+                    },
+                },
+                timeout=10,
+            )
+            payload = response.json() if response.status_code == 200 else {}
+            result = payload.get("responses", [payload])[0]
+            if result.get("profile", {}).get("statement_read_time") is not None:
+                break
+            assert time.monotonic() < deadline, (
+                "timeline not active",
+                Counter(
+                    re.findall(
+                        r"\berr=(?:error\.)?([A-Za-z][A-Za-z0-9_]*)", api.debug_logs()
+                    )
+                ).most_common(8),
+                response.status_code,
+                result.get("status"),
+            )
+            time.sleep(0.25)
     hours = [f"2026-12-01T{h:02}:00:00Z" for h in range(24)]
     prefixes = ["\x07", "\x1d", "*", "7", "K", "T", "m", "y", "Ö", "ѐ", "愛", "𐌰"]
     if mode == "empty_ranges":
@@ -263,6 +306,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         offset=0,
         compound=False,
         proof=None,
+        observed_times=None,
         minimum=None,
         writing=False,
     ):
@@ -337,6 +381,16 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         total = result["hits"]["total"]
         errors = []
         if shards > 1:
+            if qualified:
+                instant = result.get("profile", {}).get("statement_read_time")
+                if (
+                    not isinstance(instant, str)
+                    or not instant.isdecimal()
+                    or int(instant) >= 2**128 - 1
+                ):
+                    errors.append("missing_logical_read_time")
+                elif observed_times is not None:
+                    observed_times.append(int(instant))
             # An exact answer on quiet data can hide a route that skipped
             # statement acquisition. Require one owner proof per shard.
             if proof is not None:
@@ -430,7 +484,10 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
 
     if (distributed_indexed or mode in ("indexed", "empty_ranges")) and shards > 1:
         accelerated, scanned = {}, {}
-        indexed = read(api.s, restrict=True, proof=accelerated)
+        initial_times = []
+        indexed = read(
+            api.s, restrict=True, proof=accelerated, observed_times=initial_times
+        )
         assert indexed == ("materialized_temporal",), indexed
         bounded_read = read(api.s, restrict=True, minimum=accelerated)
         assert bounded_read == indexed, bounded_read
@@ -610,9 +667,12 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         f"batch_p99_ms={percentile_99_ms(write_latency)}"
     )
     final_cut = {}
-    final = read(api.s, proof=final_cut)
+    final_times = []
+    final = read(api.s, proof=final_cut, observed_times=final_times)
     assert successful(final), final
     if shards > 1 and (distributed_indexed or mode == "indexed"):
+        if qualified and rounds:
+            assert final_times[0] > initial_times[0], (initial_times, final_times)
         # A balanced histogram is identical after every complete rotation.
         # Prove that the readers left the initial cut and that replay reached
         # every owner's primary, including those untouched by the workload.

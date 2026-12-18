@@ -574,7 +574,7 @@ pub const RecoveryOwner = range_visibility.Owner;
 /// means a terminal abort. Only the legacy tag permits version-only RPCs.
 pub const TimelineRecovery = union(enum) {
     legacy,
-    pending,
+    pending: ?struct { owner: RecoveryOwner, roster: [32]u8 },
     participant,
     invalid,
     decision: struct {
@@ -591,7 +591,12 @@ pub const TimelineRecovery = union(enum) {
 
     fn capture(txn: anytype, owner: RecoveryOwner, id: TxnId, record: TxnRecord) !TimelineRecovery {
         const outcome = try range_visibility.outcome(txn, id);
-        if (record.status == .pending) return if (outcome == null) .pending else .invalid;
+        if (record.status == .pending) {
+            if (outcome != null) return .invalid;
+            if (!record.coordinator_known or !record.coordinator or !record.prepared_known)
+                return .{ .pending = null };
+            return .{ .pending = .{ .owner = owner, .roster = try rosterHash(txn, id) } };
+        }
         const evidence = outcome orelse return .invalid;
         if ((record.status == .committed) != (evidence.commit != null) or !record.coordinator_known or
             !record.intents_resolved_known or !record.intents_resolved) return .invalid;
@@ -692,6 +697,98 @@ fn coordinatorTime(alloc: Allocator, id: TxnId, roster: []const []const u8, vote
     return @import("statement_timeline.zig").decision(roster.len, times);
 }
 
+// A follower can finish COMPLETE and be collected before the coordinator
+// reads the reply. Keep a compact, transaction-addressed receipt outside
+// the mutable records and ACK indexes. It never authorizes a new decision.
+const retirement_prefix = "\x00\x00__txn_timeline_retired_v1__:";
+
+const Retirement = struct {
+    fn digest(id: TxnId, bytes: []const u8) [32]u8 {
+        var h = std.crypto.hash.Blake3.init(.{});
+        h.update(&id);
+        h.update(bytes);
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+
+    fn encode(alloc: Allocator, read: anytype, id: TxnId) !?[]u8 {
+        const outcome = try range_visibility.outcome(read, id) orelse return null;
+        const ordinal = outcome.ordinal orelse return null;
+        if (ordinal == 0) return null;
+        const owner = try range_visibility.recoveryOwner(read) orelse return error.MissingTimelineBaseline;
+        const names = try decodeParticipantList(alloc, try read.get(&makeSidecarKey(participants_prefix, id)));
+        defer freeParticipantList(alloc, names);
+        if (ordinal >= names.len) return error.InvalidTimelineDecision;
+        const state = try ParticipantState.read(alloc, read, owner, id, names[ordinal]);
+        defer state.deinit(alloc);
+        if (!state.retired) return error.IncompleteDelivery;
+        const roster = try encodeParticipantList(alloc, state.members);
+        defer alloc.free(roster);
+        const buf = try alloc.alloc(u8, 92 + roster.len);
+        @memcpy(buf[32..48], &owner.lineage);
+        @memcpy(buf[48..64], &owner.incarnation);
+        std.mem.writeInt(u64, buf[64..72], state.timestamp, .big);
+        std.mem.writeInt(u128, buf[72..88], if (state.logical) |at| @backingInt(at) else 0, .big);
+        std.mem.writeInt(u32, buf[88..92], ordinal, .big);
+        @memcpy(buf[92..], roster);
+        buf[0..32].* = digest(id, buf[32..]);
+        return buf;
+    }
+
+    fn readback(alloc: Allocator, read: anytype, owner: RecoveryOwner, id: TxnId, destination: []const u8) !ParticipantState {
+        const buf = read.get(&makeSidecarKey(retirement_prefix, id)) catch |err| switch (err) {
+            error.NotFound => return error.TxnNotFound,
+            else => return err,
+        };
+        if (buf.len < 96 or !std.meta.eql(buf[0..32].*, digest(id, buf[32..])) or
+            std.mem.readInt(u32, buf[92..96], .little) > 64) return error.InvalidTimelineRecord;
+        if (!std.meta.eql(buf[32..48].*, owner.lineage) or !std.meta.eql(buf[48..64].*, owner.incarnation))
+            return error.InvalidTimelineOwner;
+        const timestamp = std.mem.readInt(u64, buf[64..72], .big);
+        const logical = std.mem.readInt(u128, buf[72..88], .big);
+        const ordinal = std.mem.readInt(u32, buf[88..92], .big);
+        if (timestamp == 0 or logical == std.math.maxInt(u128) or ordinal == 0) return error.InvalidTimelineRecord;
+        const names = try decodeParticipantList(alloc, buf[92..]);
+        errdefer freeParticipantList(alloc, names);
+        if (ordinal >= names.len or !std.mem.eql(u8, names[ordinal], destination)) return error.InvalidTimelineOwner;
+        return .{
+            .phase = if (logical == 0) .aborted else .committed,
+            .ordinal = ordinal,
+            .members = names,
+            .logical = if (logical == 0) null else @fromBackingInt(logical),
+            .timestamp = timestamp,
+            .certified = false,
+            .retired = true,
+        };
+    }
+};
+
+/// The ordered owner holds its apply fence. Only a re-read of the
+/// authenticated, fully retired coordinator can authorize forgetting a
+/// follower receipt. This command runs after the retry admission cut.
+/// Neither a missing coordinator nor the initial delivery seal suffices.
+pub fn reclaimTimelineRetirement(store: *DocStore, entry: range_visibility.Entry, destination: []const u8, authority: RecoveryOwner, decision: CoordinatorDecision, retry_cut: u64) !void {
+    if (!decision.certified or !decision.retired or decision.resolutionTimestamp() >= retry_cut) return error.IncompleteDelivery;
+    const ordinal = try decision.recipientOrdinal(authority, destination, entry.owner.lineage);
+    var metadata: range_visibility.MetadataReceipt = .{};
+    const writes = try metadata.prepare(store, .{ .term = entry.term, .index = entry.index }) orelse return;
+    {
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        const owner = try range_visibility.recoveryOwner(&txn) orelse return error.MissingTimelineBaseline;
+        if (!std.meta.eql(owner, entry.owner)) return error.InvalidTimelineOwner;
+        const marker = try visibility_receipts.readOrderedApplyReceiptTxn(&txn) orelse return error.InvalidTimelinePosition;
+        if (marker.index != entry.predecessor) return error.InvalidTimelinePosition;
+        const state = try Retirement.readback(store.alloc, &txn, owner, decision.id, destination);
+        defer state.deinit(store.alloc);
+        if (state.ordinal != ordinal or !participantListsEqual(state.members, decision.participants) or
+            state.logical != decision.logical or state.timestamp != decision.resolutionTimestamp())
+            return error.InvalidTimelineDecision;
+    }
+    try store.putBatch(writes, &.{&makeSidecarKey(retirement_prefix, decision.id)});
+}
+
 /// A single primary read supplies identity, enlistment and either the
 /// reservation or the terminal decision. No probe followed by a second
 /// read of the now potentially different transaction.
@@ -701,6 +798,7 @@ pub const ParticipantState = struct {
     members: [][]u8,
     logical: ?VisibilityTime,
     timestamp: u64,
+    created_at: u64 = 0,
     certified: bool,
     retired: bool = false,
 
@@ -712,7 +810,7 @@ pub const ParticipantState = struct {
         const held = try range_visibility.recoveryOwner(txn) orelse return error.MissingTimelineBaseline;
         if (!std.meta.eql(held, owner)) return error.InvalidTimelineOwner;
         const record = try decodeRecord(txn.get(&makeRecordKey(id)) catch |err| switch (err) {
-            error.NotFound => return error.TxnNotFound,
+            error.NotFound => return Retirement.readback(alloc, txn, owner, id, destination),
             else => return err,
         });
         if (!record.coordinator_known or !record.prepared_known) return error.InvalidTimelineDecision;
@@ -731,6 +829,7 @@ pub const ParticipantState = struct {
         const evidence = try range_visibility.outcome(txn, id);
         if (record.status == .pending) {
             if (evidence != null) return error.InvalidTimelineDecision;
+            result.created_at = record.created_at;
             if (record.prepared) {
                 const vote = try range_visibility.readReservation(txn, id);
                 if (vote.ordinal != index) return error.InvalidTimelineVote;
@@ -764,6 +863,7 @@ pub const ParticipantState = struct {
 
 pub const CoordinatorDecision = struct {
     certified: bool = false,
+    retired: bool = false,
     owner: RecoveryOwner,
     id: TxnId,
     status: TxnStatus,
@@ -824,7 +924,12 @@ pub const CoordinatorDecision = struct {
         errdefer freeParticipantList(alloc, members);
         if (members.len == 0) return error.IncompletePrepare;
         const authority = try range_visibility.recoveryOwner(txn) orelse return error.MissingTimelineBaseline;
-        return .{ .certified = evidence.certified, .owner = authority, .id = id, .status = record.status, .version = record.commit_version, .finalized_at = record.finalized_at, .logical = evidence.commit, .participants = members };
+        const retired = if (evidence.certified) blk: {
+            const local = try ParticipantState.read(alloc, txn, authority, id, members[0]);
+            defer local.deinit(alloc);
+            break :blk local.retired;
+        } else false;
+        return .{ .retired = retired, .certified = evidence.certified, .owner = authority, .id = id, .status = record.status, .version = record.commit_version, .finalized_at = record.finalized_at, .logical = evidence.commit, .participants = members };
     }
 };
 
@@ -900,10 +1005,14 @@ const TimelineEffect = struct {
 pub fn verifyDecisionReplay(store: *DocStore, id: TxnId, version: u64, decision: TimelineDecision) !void {
     var read = try store.beginProbeTxn();
     defer read.abort();
-    const marker = try visibility_receipts.readOrderedApplyReceiptTxn(&read) orelse return error.InvalidTimelinePosition;
-    try range_visibility.verifyHead(&read, decision.entry.owner, marker);
-    const evidence = try range_visibility.outcome(&read, id) orelse return error.MissingTimelineDecision;
-    if (decision.route) |route| try route.verify(store.alloc, &read, id, false);
+    return verifyDecisionInRead(store.alloc, &read, id, version, decision);
+}
+
+fn verifyDecisionInRead(alloc: Allocator, read: anytype, id: TxnId, version: u64, decision: TimelineDecision) !void {
+    const marker = try visibility_receipts.readOrderedApplyReceiptTxn(read) orelse return error.InvalidTimelinePosition;
+    try range_visibility.verifyHead(read, decision.entry.owner, marker);
+    const evidence = try range_visibility.outcome(read, id) orelse return error.MissingTimelineDecision;
+    if (decision.route) |route| try route.verify(alloc, read, id, false);
     if (evidence.ordinal != decision.ordinal() or !std.meta.eql(evidence.commit, decision.commit)) return error.InvalidTimelineDecision;
     const record = try decodeRecord(try read.get(&makeRecordKey(id)));
     if (version == 0 or record.finalized_at != version or !record.intents_resolved_known or !record.intents_resolved or
@@ -1087,6 +1196,9 @@ pub const TimelinePrepare = struct {
 };
 
 pub const MutationExtraBatch = struct {
+    /// Only the ordered COMPLETE handler supplies the verified terminal
+    /// route. Ordinary ACKs must never authorize timeline retirement.
+    timeline_completion: ?struct { decision: TimelineDecision, version: u64 } = null,
     timeline_vote: ?TimelinePrepare = null,
     /// A replicated coordinator ACK may race with an external ABORT that
     /// arrived before BEGIN and already resolved its only local participant.
@@ -1778,6 +1890,7 @@ pub const TxnManager = struct {
             if (extra_batch.source_purpose == null or !retain_terminal) return error.SourceTransactionIdentityConflict;
         }
         const key = makeRecordKey(txn_id);
+        if (try self.keyExists(&makeSidecarKey(retirement_prefix, txn_id))) return error.DecisionConflict;
         const existing = self.loadTransactionRecord(txn_id) catch |err| switch (err) {
             TxnError.TxnNotFound => null,
             else => return err,
@@ -3717,6 +3830,7 @@ pub const TxnManager = struct {
     // ABORT may outrun BEGIN. Write the negative decision, full roster,
     // receipt and ordinal together so a delayed prepare cannot resurrect it.
     fn fenceUnstarted(self: *TxnManager, id: TxnId, timestamp: u64, decision: TimelineDecision) !StagedResolutionOutcome {
+        if (try self.keyExists(&makeSidecarKey(retirement_prefix, id))) return error.DecisionConflict;
         if (timestamp == 0 or decision.commit != null or decision.votes.len != 0 or !decision.fence_unstarted)
             return error.InvalidTimelineDecision;
         const route = decision.route orelse return error.InvalidTimelineDecision;
@@ -4153,6 +4267,34 @@ pub const TxnManager = struct {
         return .{ .id = id, .participant = participant, .at = observed.logical orelse return error.InvalidTimelineVote };
     }
 
+    /// An expired coordinator is a proposal candidate only. Recheck the
+    /// entire scan identity and prepare vote in a single read before enqueue.
+    pub fn readRecoveryPending(self: *TxnManager, alloc: Allocator, item: TxnSummary) !ParticipantState {
+        const expected = switch (item.timeline_recovery) {
+            .pending => |proof| proof orelse return error.InvalidTimelineDecision,
+            else => return error.InvalidTimelineDecision,
+        };
+        if (item.status != .pending or !item.coordinator_known or !item.coordinator or !item.prepared_known or
+            item.begin_timestamp == 0 or item.created_at == 0 or item.commit_version != 0 or item.finalized_at != 0 or
+            item.intents_resolved) return error.InvalidTimelineDecision;
+        var read = try self.store.beginRead();
+        defer read.abort();
+        const record = try decodeRecord(try read.get(&makeRecordKey(item.txn_id)));
+        if (record.status != item.status or record.begin_timestamp != item.begin_timestamp or record.created_at != item.created_at or
+            record.commit_version != item.commit_version or record.finalized_at != item.finalized_at or record.prepared != item.prepared or
+            record.retain_terminal != item.retain_terminal or record.intents_resolved != item.intents_resolved or
+            record.intents_resolved_known != item.intents_resolved_known or
+            !std.meta.eql(try TimelineRecovery.rosterHash(&read, item.txn_id), expected.roster)) return error.InvalidTimelineDecision;
+        const names = try decodeParticipantList(alloc, try read.get(&makeSidecarKey(participants_prefix, item.txn_id)));
+        defer freeParticipantList(alloc, names);
+        if (names.len == 0 or names.len > 64) return error.InvalidTimelineDecision;
+        const state = try ParticipantState.read(alloc, &read, expected.owner, item.txn_id, names[0]);
+        errdefer state.deinit(alloc);
+        if (state.ordinal != 0 or state.created_at != item.created_at or state.timestamp != item.begin_timestamp or
+            (if (item.prepared) state.phase != .prepared else state.phase != .begun)) return error.InvalidTimelineDecision;
+        return state;
+    }
+
     /// Rehydrate the roster one coordinator at a time. All authority must
     /// still match the page before handing out the owned decision.
     pub fn readRecoveryDecision(self: *TxnManager, alloc: Allocator, item: TxnSummary) !CoordinatorDecision {
@@ -4250,6 +4392,26 @@ pub const TxnManager = struct {
         try self.markParticipantResolvedExtraBatch(txn_id, participant, .{});
     }
 
+    fn requireTimelineCompletion(self: *TxnManager, txn_id: TxnId, members: []const []const u8, extra: MutationExtraBatch) !void {
+        if (try self.keyExists(&range_visibility.intentKey(txn_id))) return error.TimelineDecisionRequired;
+        if (extra.timeline_completion) |ack| {
+            const route = ack.decision.route orelse return error.InvalidTimelineDecision;
+            if (extra.writes.len != 2 or !participantListsEqual(route.roster, members)) return error.InvalidTimelineDecision;
+            var read = try self.store.beginRead();
+            defer read.abort();
+            try verifyDecisionInRead(self.alloc, &read, txn_id, ack.version, ack.decision);
+            if (route.ordinal == 0) {
+                const held = try range_visibility.outcome(&read, txn_id) orelse return error.MissingTimelineDecision;
+                if (!held.certified) return error.IncompleteDelivery;
+            }
+        } else if (try self.keyExists(&range_visibility.decisionKey(txn_id))) {
+            var read = try self.store.beginRead();
+            defer read.abort();
+            const held = try range_visibility.outcome(&read, txn_id) orelse return error.MissingTimelineDecision;
+            if (held.ordinal != null) return error.TimelineDecisionRequired;
+        }
+    }
+
     pub fn markParticipantResolvedExtraBatch(
         self: *TxnManager,
         txn_id: TxnId,
@@ -4260,7 +4422,7 @@ pub const TxnManager = struct {
         const index_key = makeSidecarKey(participant_index_prefix, txn_id);
         if (try self.keyExists(&index_key)) return self.markParticipantsResolvedExtraBatch(txn_id, &.{participant}, extra_batch);
         // No participant can have installed this still-unresolved decision.
-        if (try self.keyExists(&range_visibility.intentKey(txn_id))) return error.TimelineDecisionRequired;
+        try self.requireTimelineCompletion(txn_id, &.{participant}, extra_batch);
         // A replicated acknowledgement can be retried after the coordinator
         // has already cleaned the transaction. Do not recreate an orphaned
         // resolved-participants sidecar in that case, and reject corrupt
@@ -4312,7 +4474,7 @@ pub const TxnManager = struct {
     pub fn markParticipantsResolvedExtraBatch(self: *TxnManager, txn_id: TxnId, acknowledgements: []const []const u8, extra_batch: MutationExtraBatch) !void {
         try self.requireNativeMutationPin(extra_batch.native_pin);
         // No participant can have installed this still-unresolved decision.
-        if (try self.keyExists(&range_visibility.intentKey(txn_id))) return error.TimelineDecisionRequired;
+        try self.requireTimelineCompletion(txn_id, acknowledgements, extra_batch);
         if (acknowledgements.len == 0 or acknowledgements.len > 64) return error.InvalidParticipant;
         const record = try self.loadTransactionRecord(txn_id);
         if (record.replication_source_required != (extra_batch.replication_ack != null)) return error.ReplicationCutoverAuthorityLost;
@@ -4648,6 +4810,10 @@ pub const TxnManager = struct {
             if (refreshed.status != .pending and terminalRetentionElapsed(refreshed, cutoff_timestamp, options.retained_cutoff_timestamp orelse cutoff_timestamp) and
                 no_intents and !try self.hasReplicationOutbox(txn_id))
             {
+                if (try self.retainsTimelineAuthority(txn_id)) {
+                    stats.deferred_unresolved += 1;
+                    continue;
+                }
                 try self.deleteTransactionMetadataKnownRecord(txn_id, refreshed, .{});
                 stats.cleaned_records += 1;
                 if (self.trace_writer) |tw| {
@@ -5478,6 +5644,46 @@ pub const TxnManager = struct {
         return buf;
     }
 
+    // A retired coordinator is still the sole durable authority for
+    // reclaiming follower receipts. Only ordered PURGE may release it.
+    fn retainsTimelineAuthority(self: *TxnManager, id: TxnId) !bool {
+        var read = try self.store.beginRead();
+        defer read.abort();
+        const outcome = try range_visibility.outcome(&read, id) orelse return false;
+        return outcome.ordinal == 0;
+    }
+
+    /// Caller holds ordered apply exclusion and supplies the receipt writes
+    /// for this command. A replica may have run local GC at a different time.
+    /// Both representations must therefore admit the same ordered purge.
+    pub fn purgeTimelineRetirement(self: *TxnManager, id: TxnId, version: u64, retry_cut: u64, decision: TimelineDecision, markers: []const docstore.KVPair) !void {
+        const route = decision.route orelse return error.InvalidTimelineDecision;
+        if (version == 0 or version >= retry_cut or route.ordinal >= route.roster.len or markers.len != 2)
+            return error.InvalidTimelineDecision;
+        const compact = blk: {
+            var read = try self.store.beginRead();
+            defer read.abort();
+            const head = try visibility_receipts.readOrderedApplyReceiptTxn(&read) orelse return error.InvalidTimelinePosition;
+            if (head.index != decision.entry.predecessor) return error.InvalidTimelinePosition;
+            const state = try ParticipantState.read(self.alloc, &read, decision.entry.owner, id, route.roster[route.ordinal]);
+            defer state.deinit(self.alloc);
+            if (!state.retired or (route.ordinal == 0 and !state.certified)) return error.IncompleteDelivery;
+            if (state.ordinal != route.ordinal or !participantListsEqual(state.members, route.roster) or
+                state.logical != decision.commit or state.timestamp != version) return error.InvalidTimelineDecision;
+            const saved = if (read.get(&makeSidecarKey(retirement_prefix, id))) |_| true else |err| if (err == error.NotFound) false else return err;
+            const full = if (read.get(&makeRecordKey(id))) |_| true else |err| if (err == error.NotFound) false else return err;
+            if (saved == full) return error.InvalidTimelineRecord;
+            break :blk saved;
+        };
+        if (compact) return self.applyBatch(markers, &.{&makeSidecarKey(retirement_prefix, id)}, null);
+        const record = try self.loadTransactionRecord(id);
+        if (record.status == .pending or record.finalized_at >= retry_cut or try self.hasAnyIntents(id) or
+            try self.hasReplicationOutbox(id)) return error.IncompleteDelivery;
+        if (record.dag_prepared or record.external_decision_owner != null or record.source_purpose != null)
+            return error.InvalidTimelineDecision;
+        try self.deleteMetadataOrdered(id, record, .{ .writes = markers }, true);
+    }
+
     /// Apply the same cleanup predicate on every replicated state-machine
     /// copy. A missing record is already clean and is therefore idempotent.
     pub fn cleanupTransactionMetadataIfEligible(
@@ -5541,6 +5747,10 @@ pub const TxnManager = struct {
         if (retired_source) |purpose| {
             if (!samePurpose(record.source_purpose, purpose)) return error.SourceTransactionIdentityConflict;
             if (record.status != .aborted) return error.SourcePendingWork;
+        }
+        if (try self.retainsTimelineAuthority(txn_id)) {
+            try self.applyMutationExtraBatch(extra_batch);
+            return false;
         }
         const has_intents = if (record.intents_resolved_known and record.intents_resolved)
             false
@@ -5808,6 +6018,10 @@ pub const TxnManager = struct {
     }
 
     fn deleteTransactionMetadataKnownRecord(self: *TxnManager, txn_id: TxnId, record: TxnRecord, extra_batch: MutationExtraBatch) !void {
+        return self.deleteMetadataOrdered(txn_id, record, extra_batch, false);
+    }
+
+    fn deleteMetadataOrdered(self: *TxnManager, txn_id: TxnId, record: TxnRecord, extra_batch: MutationExtraBatch, purge: bool) !void {
         // All deletion paths retain the native decision until lock retirement,
         // including bulk GC and direct cleanup after coordinator ACK.
         if (!try self.nativeLockCleanupReady(txn_id)) return error.LockOwnerBusy;
@@ -5832,7 +6046,18 @@ pub const TxnManager = struct {
         const completion_admission_key = makeSidecarKey(completion_admission_prefix, txn_id);
         try deletes.append(self.alloc, &completion_admission_key);
         const decision_key = range_visibility.decisionKey(txn_id);
-        if (try self.keyExists(&decision_key)) try deletes.append(self.alloc, &decision_key);
+        const retirement = if (try self.keyExists(&decision_key)) blk: {
+            try deletes.append(self.alloc, &decision_key);
+            var view = try self.store.beginRead();
+            defer view.abort();
+            if (purge) break :blk null;
+            if (try range_visibility.outcome(&view, txn_id)) |outcome| {
+                if (outcome.ordinal == 0) return error.IncompleteDelivery;
+            }
+            break :blk try Retirement.encode(self.alloc, &view, txn_id);
+        } else null;
+        defer if (retirement) |bytes| self.alloc.free(bytes);
+        const retirement_key = makeSidecarKey(retirement_prefix, txn_id);
         try deletes.appendSlice(self.alloc, &.{ &record_key, &participant_key, &resolved_key, &hot_standby_batch_key, &hot_standby_replay_key, &intent_keys_key, &schema_lease_key });
         try deletes.appendSlice(self.alloc, extra_batch.deletes);
         const accepted_prefix = dag.TransactionParticipant.accepted_prefix.* ++ txn_id;
@@ -5875,6 +6100,7 @@ pub const TxnManager = struct {
         }
         var writes: std.ArrayListUnmanaged(docstore.KVPair) = .empty;
         defer writes.deinit(self.alloc);
+        if (retirement) |bytes| try writes.append(self.alloc, .{ .key = &retirement_key, .value = bytes });
         try writes.appendSlice(self.alloc, extra_batch.writes);
         var floor_value: [8]u8 = undefined;
         if (record.external_decision_owner) |owner| if (owner.expires_at_unix_ns > try self.externalExpiryFloor()) {
@@ -9805,6 +10031,93 @@ test "docstore statement timeline abort recovers before prepare without consumin
     try std.testing.expectEqual(TxnStatus.aborted, outcome.status);
     try std.testing.expect(outcome.logical == null);
     try std.testing.expectEqual(T.tick(3), try range_visibility.reservation(&read, other));
+    try std.testing.expectEqual(@as(u64, 4), (try visibility_receipts.readOrderedApplyReceiptTxn(&read)).?.index);
+}
+
+test "docstore statement timeline lost follower release survives GC and restart until coordinator retirement" {
+    const a = std.testing.allocator;
+    const T = @import("statement_timeline.zig").Time;
+    const path = try tempTestPath(a, "timeline-lost-release");
+    defer a.free(path);
+    defer cleanupTestDir(path);
+    const follower = RecoveryOwner{ .lineage = @splat(31), .incarnation = @splat(32) };
+    const authority = RecoveryOwner{ .lineage = follower.lineage, .incarnation = @splat(33) };
+    const entry = struct {
+        fn at(index: u64) range_visibility.Entry {
+            return .{ .owner = follower, .term = 7, .index = index, .predecessor = index - 1 };
+        }
+    }.at;
+    const roster = [_][]const u8{ "A", "B" };
+    const id: TxnId = @splat(47);
+    const abort = TimelineDecision{
+        .entry = entry(2),
+        .route = .{ .ordinal = 1, .roster = &roster },
+        .commit = null,
+        .fence_unstarted = true,
+    };
+    {
+        var store = try DocStore.open(a, path, .{});
+        defer store.close();
+        var mgr = try TxnManager.init(a, &store);
+        defer mgr.deinit();
+        {
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            _ = try visibility_receipts.stageVisibility(&txn, entry(1), .{ .baseline = T.tick(1) });
+            try txn.commit();
+        }
+        _ = try mgr.resolveIntentsWithExtraBatch(id, .aborted, 200, .{ .timeline_decision = abort });
+        try std.testing.expect(!try mgr.cleanupTransactionMetadataIfEligible(id, 500, 500));
+        var metadata: range_visibility.MetadataReceipt = .{};
+        var release = abort;
+        release.entry = entry(3);
+        try mgr.markParticipantsResolvedExtraBatch(id, &roster, .{
+            .timeline_completion = .{ .decision = release, .version = 200 },
+            .writes = (try metadata.prepare(&store, .{ .term = 7, .index = 3 })).?,
+        });
+        // Lose the COMPLETE reply before any observer reads the resolved set.
+        try std.testing.expect(try mgr.cleanupTransactionMetadataIfEligible(id, 500, 500));
+        try std.testing.expect(!try mgr.keyExists(&range_visibility.decisionKey(id)));
+    }
+    var store = try DocStore.open(a, path, .{});
+    defer store.close();
+    var mgr = try TxnManager.init(a, &store);
+    defer mgr.deinit();
+    try std.testing.expectError(error.DecisionConflict, mgr.initTransactionWithParticipantsCreatedAtAndRole(id, 100, 100, &roster, false));
+    try std.testing.expectError(error.DecisionConflict, mgr.resolveIntentsWithExtraBatch(id, .aborted, 201, .{ .timeline_decision = abort }));
+    try std.testing.expectError(error.MissingTimelineDecision, verifyDecisionReplay(&store, id, 200, abort));
+    const state = blk: {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectError(error.InvalidTimelineOwner, ParticipantState.read(a, &read, follower, id, "A"));
+        break :blk try ParticipantState.read(a, &read, follower, id, "B");
+    };
+    defer state.deinit(a);
+    try std.testing.expect(state.phase == .aborted and state.retired and !state.certified);
+    try std.testing.expectEqual(@as(u32, 1), state.ordinal);
+    try std.testing.expectEqual(@as(u64, 200), state.timestamp);
+    try std.testing.expect(participantListsEqual(state.members, &roster));
+    var decision = CoordinatorDecision{
+        .owner = authority,
+        .id = id,
+        .status = .aborted,
+        .version = 0,
+        .finalized_at = 200,
+        .logical = null,
+        .participants = state.members,
+        .certified = true,
+    };
+    try std.testing.expectError(error.IncompleteDelivery, reclaimTimelineRetirement(&store, entry(4), "B", authority, decision, 500));
+    decision.retired = true;
+    try std.testing.expectError(error.IncompleteDelivery, reclaimTimelineRetirement(&store, entry(4), "B", authority, decision, 200));
+    decision.finalized_at += 1;
+    try std.testing.expectError(error.InvalidTimelineDecision, reclaimTimelineRetirement(&store, entry(4), "B", authority, decision, 500));
+    decision.finalized_at -= 1;
+    try std.testing.expect(try mgr.keyExists(&makeSidecarKey(retirement_prefix, id)));
+    for (0..2) |_| try reclaimTimelineRetirement(&store, entry(4), "B", authority, decision, 500);
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expectError(error.TxnNotFound, ParticipantState.read(a, &read, follower, id, "B"));
     try std.testing.expectEqual(@as(u64, 4), (try visibility_receipts.readOrderedApplyReceiptTxn(&read)).?.index);
 }
 

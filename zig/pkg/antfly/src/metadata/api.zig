@@ -50,7 +50,10 @@ pub const frontier_decoder_header = "X-Antfly-Statement-Frontier-Decoder";
 pub const timeline_decoder_header = "X-Antfly-Statement-Timeline-Decoder";
 /// Enable only with prepare and activate decoders, snapshot support, and
 /// durable downgrade protection. A legacy witness decoder is insufficient.
-pub const timeline_decoder_ready = false;
+// The dedicated live-voter test root exercises the decoder before
+// advertising it from any shipping binary.
+pub const timeline_decoder_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
+    (@hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0);
 
 pub fn observedFrontierDecoder(headers: anytype) bool {
     return observedDecoder(headers, frontier_decoder_header);

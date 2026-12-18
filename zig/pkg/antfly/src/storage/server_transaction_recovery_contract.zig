@@ -41,6 +41,14 @@ pub const Config = struct {
     clock: platform_clock.Clock = platform_clock.Clock.real(),
     resolver_ctx: ?*anyopaque = null,
     resolve_participant_fn: ?ResolveParticipantFn = null,
+    /// Expiration is a hint only. The current leader must recheck the
+    /// pending identity and timeout under proposal admission before abort.
+    recover_pending_fn: ?*const fn (
+        *anyopaque,
+        transactions_mod.RecoveryOwner,
+        transactions_mod.TxnId,
+        transactions_mod.ParticipantState,
+    ) anyerror!void = null,
     /// Borrowed for this call only. Revalidate the active route, lineage,
     /// physical owner and transaction before ordered delivery, ACK and GC.
     /// Return true only after all work has finished durably.
@@ -48,6 +56,7 @@ pub const Config = struct {
         *anyopaque,
         transactions_mod.RecoveryOwner,
         transactions_mod.CoordinatorDecision,
+        u64, // conservative retry cutoff for this scan, zero before expiry
     ) anyerror!bool = null,
     /// External votes require the exact durable admission on every delivery.
     /// Missing support retains recovery debt rather than dropping authority.

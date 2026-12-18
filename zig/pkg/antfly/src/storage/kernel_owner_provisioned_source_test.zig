@@ -4316,6 +4316,26 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_owner_statement_at_raft_entry(null, &.{ .entry = .{ .version = abi.abi_version - 1 } }));
         try std.testing.expectError(error.InvalidArgument, native.timelineOwner("docs", 22));
         const held = try native.timelineOwner("docs", 21);
+        const probe_prior = struct {
+            fn run(owner: client.Owner.Timeline) !u64 {
+                for (0..1000) |_| {
+                    return owner.predecessor() catch |err| switch (err) {
+                        error.StorageBusy => {
+                            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+                            continue;
+                        },
+                        else => return err,
+                    };
+                }
+                return error.TimelineProbeTimeout;
+            }
+        }.run;
+        try std.testing.expectEqual(@as(u64, 0), try probe_prior(held));
+        try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_owner_statement_progress(native.handle, &.{
+            .operation = .predecessor,
+            .group_id = 21,
+            .table_name = .fromSlice("docs"),
+        }, &output));
         try std.testing.expectError(error.MissingTimelineBaseline, observe(held, timeline.lineage));
         const domain = held.binding.domain() orelse return error.InvalidTimelineOwner;
         var entry = imports.storage_db_apply_receipts.visibility.Entry{ .owner = .{ .lineage = timeline.lineage, .incarnation = domain }, .term = 1, .index = 1, .predecessor = 0 };
@@ -4350,6 +4370,7 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         try std.testing.expectError(error.InvalidTimelineOwner, parsed.applyReplica(a, stale, held));
         try std.testing.expectError(error.MissingTimelineBaseline, observe(held, timeline.lineage));
         _ = try parsed.applyReplica(a, range.placement, held);
+        try std.testing.expectError(error.IncompatibleTimeline, probe_prior(held));
         // A different replica replays the same command without the
         // leader's physical root or a live metadata lookup.
         {
@@ -4404,6 +4425,13 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         try native.statementAtRaftEntry("docs", route, stamp, rows, 1, 2);
         const after = (try observe(held, timeline.lineage)) orelse return error.ExpectedTimeline;
         try std.testing.expectEqual(try T.tick(8).next(), after.progress.last);
+        // Host cursor lost after INSTALL + rows reached the mounted store.
+        try parsed.replayReplica(a, stale, held);
+        try std.testing.expectEqualDeep(after, (try observe(held, timeline.lineage)).?);
+        var alien = stale;
+        alien.store += 1;
+        try std.testing.expectError(error.InvalidTimelineOwner, parsed.replayReplica(a, alien, held));
+        try std.testing.expectError(error.InvalidTimelineBaseline, held.verifyOrderedTimelineBaseline(entry, T.tick(4), bounds));
         // A committed row closes through its own assignment. The idle
         // close below advances the floor without assigning another row.
         try std.testing.expectEqual(after.progress.last, after.progress.closed);

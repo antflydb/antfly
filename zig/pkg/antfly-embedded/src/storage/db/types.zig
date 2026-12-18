@@ -259,6 +259,7 @@ pub const TransactionMutation = union(enum) {
         source_checkpoint: ?@import("../source_checkpoint.zig").Command = null,
     },
     resolve: struct {
+        statement_abort_group: u64 = 0,
         dag_source_acceptances: []const DagSourceAcceptance = &.{},
         dag_publication_cycle: bool = false,
         replication_source_permit: ?@import("../../api/replication_source_apply.zig").Permit = null,

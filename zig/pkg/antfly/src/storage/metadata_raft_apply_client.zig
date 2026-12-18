@@ -440,6 +440,19 @@ pub const RaftApplyStore = struct {
         return base;
     }
 
+    pub fn requireStatementActivation(self: *RaftApplyStore, group: u64, intent: @import("../metadata/storage/statement_activation.zig").Intent, budget: ProjectionBudget) !void {
+        const receipt = @import("../metadata/storage/statement_activation.zig").Receipt.from(intent).encode();
+        if (!try self.controlledProjection(bool, self.alloc, group, .{ .statement_activation_matches = .{ .table = intent.table, .receipt = receipt } }, budget))
+            return error.InvalidTableTransitionFence;
+    }
+
+    pub fn nextPendingStatement(self: *RaftApplyStore, group: u64, after: *u64, budget: ProjectionBudget) !?u64 {
+        const page = try self.controlledProjection(contract.PendingStatementPage, self.alloc, group, .{ .statement_pending_page = after.* }, budget);
+        if (page.table) |table| if (table == 0 or table != page.after) return error.StorageKernelFailure;
+        after.* = page.after;
+        return page.table;
+    }
+
     pub fn getStatementPreparationWithBudget(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, budget: ProjectionBudget) !?[]u8 {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();

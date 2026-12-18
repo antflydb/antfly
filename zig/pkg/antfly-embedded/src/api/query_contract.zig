@@ -687,6 +687,8 @@ pub const QueryResponseMeta = struct {
     /// Borrowed concrete execution sources; encoding copies and deduplicates.
     resolved_indexes: ?[]const []const u8 = null,
     revision_table_id: u64 = 0,
+    // Profile diagnostics only. The revision token remains the client freshness bound.
+    statement_read_time: ?u128 = null,
     revision_domain: ?[16]u8 = null,
     shard_reads: []const ShardRead = &.{},
     shard_count: u32 = 1,
@@ -3699,6 +3701,20 @@ test "api query contract published consistency reports independent shard revisio
             try std.testing.expectEqual(read.read_revision == read.target_revision, freshness.get("caught_up").?.bool);
         }
     }
+    // Only a profiled response exposes the selected logical instant.
+    // It can exceed JSON numeric precision and every local sequence.
+    meta.statement_read_time = (@as(u128, 1) << 96) + 37;
+    for ([_]bool{ false, true }) |profile| {
+        var response = try encodeQueryResponses(a, "docs", .{ .profile = profile, .index_name = "notes" }, meta, result);
+        defer response.deinit(a);
+        var body = try std.json.parseFromSlice(std.json.Value, a, response.json, .{});
+        defer body.deinit();
+        const entry = body.value.object.get("responses").?.array.items[0].object;
+        if (profile) {
+            try std.testing.expectEqualStrings("79228162514264337593543950373", entry.get("profile").?.object.get("statement_read_time").?.string);
+        } else try std.testing.expect(std.mem.indexOf(u8, response.json, "statement_read_time") == null);
+    }
+    meta.statement_read_time = null;
     try std.testing.expectError(error.UnsupportedQueryRequest, encodeQueryResponses(a, "docs", .{ .read_mode = .at_least, .minimum_revision = 8 }, meta, result));
     meta.revision_domain = @as([16]u8, @splat(7));
     const token = (try Revision.encode(a, "docs", 71, meta.revision_domain, null, reads)).?;
@@ -8103,6 +8119,9 @@ fn buildProfileValue(
     if (result.document_authority_version != 0) try parsed.value.object.put(alloc, "document_authority_version", .{ .integer = result.document_authority_version });
     if (meta.aggregation_execution) |execution| try parsed.value.object.put(alloc, "aggregation_execution", .{ .string = execution });
     if (req.profile) {
+        if (meta.statement_read_time) |instant| {
+            try parsed.value.object.put(alloc, "statement_read_time", .{ .string = try std.fmt.allocPrint(alloc, "{d}", .{instant}) });
+        }
         // The operator list the request executed (docs/design/query-api.md,
         // "Shared IR"); JSON, SQL and Cypher requests that agree share it.
         var plan_arena = std.heap.ArenaAllocator.init(alloc);

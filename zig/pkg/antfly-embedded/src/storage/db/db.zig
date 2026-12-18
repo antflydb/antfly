@@ -10231,16 +10231,51 @@ pub const DB = struct {
         return apply_receipts.visibility.alreadyApplied(self.core.store, self.statementBinding(), identity);
     }
 
+    /// Read the ordered primary marker, never the Raft applied index. A
+    /// membership entry or barrier can advance Raft without touching storage.
+    /// The install still checks this predecessor and the drain atomically.
+    pub fn probeStatementPredecessor(self: *DB, domain: [16]u8) !?OrderedApplyReceipt {
+        var read = snapshot: {
+            if (!self.core.tryLockApplyShared()) return error.StorageBusy;
+            defer self.core.unlockApplyShared();
+            if (!std.meta.eql(self.statementBinding().domain() orelse return error.InvalidTimelineOwner, domain))
+                return error.InvalidTimelineOwner;
+            // Debt detection enumerates transaction prefixes. A point
+            // probe has no cursor. Pin the native read before unlocking.
+            break :snapshot try self.core.store.beginReadTxn();
+        };
+        defer read.abort();
+        if (try apply_receipts.visibility.recoveryOwner(&read) != null) return error.IncompatibleTimeline;
+        if (try transactions_mod.TxnManager.hasRelationLifetimeDebtInView(self.alloc, &read))
+            return error.TransactionTopologyBusy;
+        return apply_receipts.readOrderedApplyReceiptTxn(&read);
+    }
+
     pub const TimelineProbe = apply_receipts.visibility.TimelineProbe;
 
     /// Sample one consistent applied prefix without waiting behind a writer.
     /// The proposer must still revalidate leadership and the route after this call.
     pub fn probeTimeline(self: *DB, lineage: [16]u8) !?TimelineProbe {
-        if (!self.core.tryLockApplyShared()) return null;
+        return self.probeMountedTimeline(lineage, null);
+    }
+
+    pub fn probeMountedTimeline(self: *DB, lineage: [16]u8, bounds: ?[32]u8) !?TimelineProbe {
+        // Replay is already on the serialized apply path and must make
+        // progress through a concurrent background refresh. Keep ordinary
+        // progress sampling nonblocking.
+        if (bounds != null) self.core.lockApplyShared() else if (!self.core.tryLockApplyShared()) return null;
         defer self.core.unlockApplyShared();
         const binding = self.statementBinding();
         var txn = try self.core.store.beginProbeTxn();
         defer txn.abort();
+        if (bounds) |expected| {
+            const active = self.core.byteRange();
+            if (!std.meta.eql(expected, @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end)))
+                return error.InvalidTimelineOwner;
+            const owner = apply_receipts.visibility.Owner{ .lineage = lineage, .incarnation = binding.domain() orelse return error.InvalidTimelineOwner };
+            const marker = try apply_receipts.readOrderedApplyReceiptTxn(&txn) orelse return error.MissingTimelineBaseline;
+            try apply_receipts.visibility.verifyHead(&txn, owner, marker);
+        }
         return .{
             .binding = binding,
             .progress = try apply_receipts.visibility.Progress.load(&txn, .{
@@ -39774,6 +39809,25 @@ pub const DB = struct {
         };
     }
 
+    /// The proposal owner verified peer retirement. Apply revalidates
+    /// the exact local outcome under the same exclusion as terminal GC.
+    pub fn purgeTimelineRetirement(self: *DB, id: transactions_mod.TxnId, version: u64, retry_cut: u64, decision: transactions_mod.TimelineDecision) !void {
+        if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
+        lockApply(self);
+        defer self.core.unlockApply();
+        const binding = self.statementBinding();
+        if (!std.meta.eql(decision.entry.owner.incarnation, binding.domain() orelse return error.InvalidTimelineOwner))
+            return error.InvalidTimelineOwner;
+        const position: OrderedApplyReceipt = .{ .term = decision.entry.term, .index = decision.entry.index };
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        // Ordered replay remains safe even after both forms of evidence
+        // have been reclaimed. A new position must find local evidence.
+        const markers = (try metadata.prepareAt(self.core.store, position, .metadata, binding)) orelse return;
+        var manager = try self.core.initTxnManager();
+        defer manager.deinit();
+        try manager.purgeTimelineRetirement(id, version, retry_cut, decision, markers);
+    }
+
     /// Retire delivery debt only for an exact, locally installed decision.
     /// Keep terminal validation and receipt advancement under the same
     /// lock as GC. A missing record is never evidence of delivery.
@@ -39789,9 +39843,9 @@ pub const DB = struct {
         var metadata: apply_receipts.visibility.MetadataReceipt = .{};
         // A covered Raft entry needs no mutation even after terminal GC.
         const markers = (try metadata.prepareAt(self.core.store, position, .metadata, binding)) orelse return;
-        try transactions_mod.verifyDecisionReplay(self.core.store, id, version, decision);
         const visibility = apply_receipts.visibility;
         if (seal) {
+            try transactions_mod.verifyDecisionReplay(self.core.store, id, version, decision);
             if (route.ordinal != 0 or markers.len != 2) return error.InvalidTimelineDecision;
             // Preserve all delivery debt until the subsequent retirement.
             // Neither time nor a lost reply may collect the coordinator here.
@@ -39800,13 +39854,10 @@ pub const DB = struct {
             const certificate = visibility.Outcome{ .commit = decision.commit, .ordinal = 0, .certified = true };
             return self.core.store.putBatch(&.{ markers[0], markers[1], .{ .key = &key, .value = certificate.encode(id, &bytes) } }, &.{});
         }
-        if (route.ordinal == 0) {
-            var read = try self.core.store.beginProbeTxn();
-            defer read.abort();
-            const held = try visibility.outcome(&read, id) orelse return error.MissingTimelineDecision;
-            if (!held.certified) return error.IncompleteDelivery;
-        }
-        try self.core.markTransactionParticipantsResolvedExtraBatch(id, route.roster, .{ .writes = markers });
+        try self.core.markTransactionParticipantsResolvedExtraBatch(id, route.roster, .{
+            .writes = markers,
+            .timeline_completion = .{ .decision = decision, .version = version },
+        });
     }
 
     pub fn markReplicatedTransactionParticipantsResolvedAtOrderedReceipt(self: *DB, txn_id: transactions_mod.TxnId, participants: []const []const u8, identity: OrderedApplyReceipt, completion: ?@import("../../api/replication_source_apply.zig").AckCompletion) !void {

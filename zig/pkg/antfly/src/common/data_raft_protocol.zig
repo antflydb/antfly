@@ -85,8 +85,9 @@ pub const batch_split_cancel_protocol_version: u16 = 81;
 pub const batch_split_destination_protocol_version: u16 = 82;
 // Independent of numeric batch versions, which differ across release lines.
 // Enable only when this binary can install, replay and restore the format.
-pub const statement_v1_profile: u16 = 2;
-pub const statement_v1_ready = false;
+pub const statement_v1_profile: u16 = 3;
+pub const statement_v1_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
+    (@hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0);
 pub const advertised_statement_v1: u16 = if (statement_v1_ready) statement_v1_profile else 0;
 
 pub const batch_protocol_version: u16 = batch_split_destination_protocol_version;

@@ -436,6 +436,8 @@ pub const StatementProtocolObservation = struct {
     activated: bool,
 };
 
+pub const PendingStatementPage = struct { after: u64, table: ?u64 };
+
 pub const CatalogProjectionRequest = union(enum) {
     statement_protocol: void,
     // Closed extension-family projections use the existing owned JSON CABI.
@@ -626,6 +628,8 @@ pub const CatalogProjectionRequest = union(enum) {
     has_index_alias_lifecycle_state: void,
     statement_base: struct { incarnation: [32]u8, table: u64, ids: []const u64 },
     statement_frontier: u64,
+    statement_pending_page: u64,
+    statement_activation_matches: struct { table: u64, receipt: [84]u8 },
     statement_preparation: u64,
     policy_create_has_capacity: void,
 

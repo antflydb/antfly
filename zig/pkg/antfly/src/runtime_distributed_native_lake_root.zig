@@ -15,6 +15,8 @@
 
 //! Compiled owner of the distributed runtime entry points.
 
+const options = @import("build_options");
+pub const statement_qualification_table = if (@hasDecl(options, "statement_qualification_table")) options.statement_qualification_table else "";
 pub const antfly_sources = @import("source_owner_control.zig");
 
 /// Native API consumers never import physical lake build sources.

@@ -37,6 +37,7 @@ pub const Receiver = struct {
 pub const Observation = struct {
     applied_index: u64 = 0,
     statement_installed: bool = false,
+    statement_drain: ?[32]u8 = null,
     statement_target: ?[32]u8 = null,
     source_scope: ?source.Scope = null,
     receiver: ?Receiver = null,
@@ -49,7 +50,7 @@ pub fn needsObservation(alloc: std.mem.Allocator, entries: []const raft.Entry) !
     for (entries) |entry| {
         if (entry.entry_type != .normal) return true;
         if (entry.data.len == 0) continue;
-        if (@import("../common/data_raft_protocol.zig").statement_v1_ready or installs(entry.data) or
+        if (@import("../common/data_raft_protocol.zig").statement_v1_ready or installs(entry.data) or drains(entry.data) or
             @import("statement_entry.zig").looksLikeEntry(entry.data) or try acquires(alloc, entry.data)) return true;
     }
     return false;
@@ -66,8 +67,16 @@ fn installs(payload: []const u8) bool {
     return @import("statement_route.zig").isInstall(payload);
 }
 
+fn drains(payload: []const u8) bool {
+    return @import("statement_route.zig").isDrain(payload);
+}
+
 pub fn checkWithInstall(alloc: std.mem.Allocator, observed: Observation, context: raft.ProposalAdmission.Context, permit: ?[]const u8) !void {
     var installing = false;
+    // A retained drain fences immediately, even across leader change. It
+    // becomes eligible for installation only after both apply watermarks
+    // cover it and the local owner has issued the exact installation permit.
+    var draining = observed.statement_drain != null;
     var fenced = observed.source_scope != null or observed.receiver != null;
     var pending_configuration = context.pending_conf_index > context.applied_index;
     // Missing compacted history or a raw projection ahead of delegate apply
@@ -88,6 +97,8 @@ pub fn checkWithInstall(alloc: std.mem.Allocator, observed: Observation, context
     for (context.retained_entries[lower..]) |entry| {
         if (entry.entry_type != .normal) {
             pending_configuration = true;
+        } else if (drains(entry.data)) {
+            draining = true;
         } else if (installs(entry.data)) {
             installing = true;
         } else if (try acquires(alloc, entry.data)) {
@@ -96,7 +107,7 @@ pub fn checkWithInstall(alloc: std.mem.Allocator, observed: Observation, context
     }
     for (context.proposed_entries) |entry| {
         if (entry.entry_type != .normal) {
-            if (fenced or installing or uncertain) return error.MembershipChangeFenced;
+            if (fenced or installing or draining or uncertain) return error.MembershipChangeFenced;
             // The installation established decoder capability only for
             // the original members. Preserve removal and leaving joint
             // consensus, but never infer capability for an incoming node.
@@ -109,12 +120,15 @@ pub fn checkWithInstall(alloc: std.mem.Allocator, observed: Observation, context
                 .conf_change_v2 => if (!raft.ConfChangeV2.removalsOnly(entry.data)) return error.MembershipChangeFenced,
             };
             pending_configuration = true;
-        } else if (installs(entry.data)) {
+        } else if (installs(entry.data) or drains(entry.data)) {
             if (context.origin != .local or uncertain or observed.statement_installed or installing or fenced)
                 return error.MembershipChangeFenced;
             if (pending_configuration) return error.PendingConfChange;
             if (context.conf_state.voters_outgoing.len != 0) return error.MustLeaveJointFirst;
-            // Installation is its own append. A legacy row in the
+            // Only the ordered pair drain -> install is legal. A duplicate
+            // drain would replace the identity of an in-flight preparation.
+            if (drains(entry.data) == draining) return error.MembershipChangeFenced;
+            // Each transition is its own append. A legacy row in the
             // unapplied suffix could otherwise invalidate the drained cut.
             if (context.proposed_entries.len != 1 or lower != context.retained_entries.len or
                 observed.applied_index != context.applied_index) return error.MembershipChangeFenced;
@@ -137,13 +151,46 @@ pub fn checkWithInstall(alloc: std.mem.Allocator, observed: Observation, context
             if (context.proposed_entries.len != 1 or observed.applied_index != context.applied_index or
                 !std.mem.eql(u8, permit orelse return error.MembershipChangeFenced, entry.data))
                 return error.MembershipChangeFenced;
+        } else if ((draining or uncertain) and try beginsTransaction(alloc, entry.data)) {
+            // Peers can forward a proposal built before they saw the drain.
+            // Existing debts must still be able to prepare and resolve.
+            return error.MembershipChangeFenced;
         } else if (try acquires(alloc, entry.data)) {
-            if (uncertain) return error.MembershipChangeFenced;
+            if (draining or uncertain) return error.MembershipChangeFenced;
             if (pending_configuration) return error.PendingConfChange;
             if (context.conf_state.voters_outgoing.len != 0) return error.MustLeaveJointFirst;
             fenced = true;
         }
     }
+}
+
+// Use the apply decoder for every transaction dialect, including escaped
+// JSON keys. Only a pending drain or an uncertain prefix pays this cost.
+fn beginsTransaction(alloc: std.mem.Allocator, payload: []const u8) !bool {
+    if (!batch.looksLikeEnvelope(payload) and std.mem.indexOf(u8, payload, "\\u") == null) return false;
+    var decoded = try batch.decodeForApply(alloc, payload);
+    defer decoded.deinit(alloc);
+    const rows = switch (decoded) {
+        .batch => |rows| rows,
+        .source_plan => |plan| return plan.value().source_plan.action == .begin,
+        else => return false,
+    };
+    if (rows.protocol_barrier_version != null) return false;
+    const req = rows.batch.req;
+    // A transaction-free control can also acquire lifetime debt. Preserve
+    // resolution, release and cleanup for obligations that predate the gate.
+    if (comptime @hasField(@TypeOf(req), "sql_lock")) {
+        if (req.sql_lock) |cmd| if (cmd.operation == .begin) return true;
+    }
+    if (comptime @hasField(@TypeOf(req), "dag_source_fence")) {
+        if (req.dag_source_fence) |cmd| if (cmd.action == .acquire) return true;
+    }
+    if (comptime @hasField(@TypeOf(req), "group_source")) {
+        if (req.group_source) |cmd| if (cmd.action == .claim) return true;
+    }
+    if (req.online_source) |cmd| if (cmd == .admit) return true;
+    const control = req.transaction orelse return false;
+    return control == .begin;
 }
 
 fn acquires(alloc: std.mem.Allocator, payload: []const u8) !bool {
@@ -195,7 +242,7 @@ test "membership reducer rejects acquire plus configuration in either batch orde
     try std.testing.expect(try needsObservation(alloc, &.{.{ .index = 1, .data = escaped }}));
     const ordinary = try batch.encode(alloc, "docs", .{});
     defer alloc.free(ordinary);
-    try std.testing.expect(!try needsObservation(std.testing.failing_allocator, &.{.{ .index = 1, .data = ordinary }}));
+    try std.testing.expectEqual(@import("../common/data_raft_protocol.zig").statement_v1_ready, try needsObservation(std.testing.failing_allocator, &.{.{ .index = 1, .data = ordinary }}));
     var entries = [_]raft.Entry{ .{ .data = payload }, .{ .entry_type = .conf_change } };
     var context: raft.ProposalAdmission.Context = .{
         .group_id = 2,
@@ -223,7 +270,9 @@ test "membership reducer rejects acquire plus configuration in either batch orde
     try std.testing.expect(try needsObservation(std.testing.failing_allocator, context.proposed_entries));
     try std.testing.expectError(error.MembershipChangeFenced, check(alloc, plain, context));
     try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, plain, context, "other"));
-    try checkWithInstall(alloc, plain, context, install);
+    try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, plain, context, install));
+    const drained: Observation = .{ .applied_index = 3, .statement_drain = @as([32]u8, @splat(1)) };
+    try checkWithInstall(alloc, drained, context, install);
     context.proposed_entries = &.{ config, pending };
     try std.testing.expectError(error.PendingConfChange, checkWithInstall(alloc, plain, context, install));
     for ([_]raft.Entry{ config, merge, pending }) |other| {
@@ -277,6 +326,76 @@ test "membership reducer rejects acquire plus configuration in either batch orde
     try check(alloc, installed, context);
     context.proposed_entries = &.{.{ .entry_type = .conf_change, .data = add }};
     try std.testing.expectError(error.MembershipChangeFenced, check(alloc, installed, context));
+}
+
+test "membership reducer fences new transactions through pending and applied statement drain" {
+    const alloc = std.testing.allocator;
+    const plain: Observation = .{ .applied_index = 3 };
+    const drained: Observation = .{ .applied_index = 4, .statement_drain = @as([32]u8, @splat(1)) };
+    const drain = "{\"statement_v1\":\"drain\",\"table\":\"docs\",\"batch\":null}";
+    const install = "{\"statement_v1\":\"install\",\"table\":\"docs\",\"batch\":null}";
+    const barrier = raft.Entry{ .index = 4, .data = @constCast(drain) };
+    const activation = raft.Entry{ .index = 5, .data = @constCast(install) };
+    const begin = try batch.encode(alloc, "docs", .{ .transaction = .{ .begin = .{
+        .txn_id = @splat(1),
+        .begin_timestamp = 7,
+        .created_at_ns = 8,
+        .topology_epoch = 1,
+        .participants = &.{"docs:2"},
+    } } });
+    defer alloc.free(begin);
+    const prepare = try batch.encode(alloc, "docs", .{ .transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 1 } } });
+    defer alloc.free(prepare);
+    const resolve = try batch.encode(alloc, "docs", .{ .transaction = .{ .resolve = .{ .txn_id = @splat(1), .status = .aborted, .commit_version = 9 } } });
+    defer alloc.free(resolve);
+    const opening = raft.Entry{ .index = 5, .data = begin };
+    var context: raft.ProposalAdmission.Context = .{
+        .group_id = 2,
+        .conf_state = .{},
+        .applied_index = 3,
+        .pending_conf_index = 0,
+        .first_index = 4,
+        .retained_entries = &.{},
+        .proposed_entries = &.{barrier},
+        .origin = .local,
+    };
+    try std.testing.expect(try needsObservation(std.testing.failing_allocator, context.proposed_entries));
+    try std.testing.expectError(error.MembershipChangeFenced, check(alloc, plain, context));
+    try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, plain, context, install));
+    try checkWithInstall(alloc, plain, context, drain);
+    context.origin = .forwarded;
+    try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, plain, context, drain));
+    context.origin = .local;
+    context.proposed_entries = &.{ barrier, opening };
+    try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, plain, context, drain));
+    context.proposed_entries = &.{opening};
+    try check(alloc, plain, context);
+    context.retained_entries = &.{barrier};
+    for ([_]Observation{ plain, drained }) |observed| {
+        context.applied_index = observed.applied_index;
+        for ([_]bool{ false, true }) |forwarded| {
+            context.origin = if (forwarded) .forwarded else .local;
+            context.proposed_entries = &.{opening};
+            try std.testing.expectError(error.MembershipChangeFenced, check(alloc, observed, context));
+            context.proposed_entries = &.{ .{ .data = prepare }, .{ .data = resolve } };
+            try check(alloc, observed, context);
+            context.proposed_entries = &.{.{ .entry_type = .conf_change }};
+            try std.testing.expectError(error.MembershipChangeFenced, check(alloc, observed, context));
+            context.proposed_entries = &.{barrier};
+            try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, observed, context, drain));
+            context.proposed_entries = &.{activation};
+            if (forwarded or observed.statement_drain == null) {
+                try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, observed, context, install));
+            } else {
+                try checkWithInstall(alloc, observed, context, install);
+            }
+        }
+    }
+    // Compaction dropped the drain entry. The applied marker alone fences.
+    context.first_index = 5;
+    context.retained_entries = &.{};
+    context.proposed_entries = &.{opening};
+    try std.testing.expectError(error.MembershipChangeFenced, check(alloc, drained, context));
 }
 
 test "membership reducer never trusts an unapplied terminal release" {

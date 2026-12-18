@@ -89,7 +89,9 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 147 holds a recovery context for one transaction record across the owner ABI.
 // Version 148 combines startup publication fencing with replica-local repair controls.
 // Timeline installation now requires the prepared range digest.
-pub const abi_version: u32 = 149;
+// Adds nonblocking timeline recovery submission to the owner configuration.
+// Pending participant readback carries its durable creation time.
+pub const abi_version: u32 = 151;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -806,6 +808,8 @@ pub const DataApplyProjectionKind = enum(u32) {
     merge_membership = 9,
     /// after_sequence=index, through_sequence=term, after_key=exact projected entry.
     statement_route = 16,
+    /// Read the installed cut after log compaction. Never authorizes apply.
+    statement_baseline = 17,
     /// Raw retained normal entry; after_sequence=index, through_sequence=term.
     committed_normal_entry = 10,
     quepaxa_work_assignment = 11,
@@ -1010,6 +1014,10 @@ pub const TransactionRecoveryConfig = extern struct {
     completion_ctx: ?*anyopaque = null,
     open_scope_fn: ?TransactionRecoveryOpenScopeFn = null,
     close_scope_fn: ?TransactionRecoveryCloseScopeFn = null,
+    // Separate context survives replacement of callback_ctx by a scoped
+    // recovery owner. Both arguments are borrowed only during submission.
+    timeline_ctx: ?*anyopaque = null,
+    enqueue_timeline_fn: ?*const fn (?*anyopaque, *const StatementParticipantRequest, *const StatementParticipantResult, u64) callconv(.c) Status = null,
 };
 
 /// One candidate entity borrowed for a synchronous resolution callback.
@@ -1372,6 +1380,7 @@ pub const StatementParticipantResult = extern struct {
             return;
         }
         if (self.count > self.groups.len or self.ordinal >= self.count or self.groups[self.ordinal] != group_id or self.timestamp == 0 or self.certified > 1) return error.InvalidTimelineDecision;
+        if (self.created_at != 0 and self.phase != .begun and self.phase != .prepared) return error.InvalidTimelineDecision;
         if (self.certified != 0 and (self.ordinal != 0 or (self.phase != .committed and self.phase != .aborted))) return error.InvalidTimelineDecision;
         if (self.retired > 1 or (self.retired != 0 and
             ((self.ordinal == 0 and self.certified == 0) or (self.phase != .committed and self.phase != .aborted)))) return error.InvalidTimelineDecision;
@@ -1395,13 +1404,14 @@ pub const StatementParticipantResult = extern struct {
     groups: [64]u64 = @splat(0),
     timestamp: u64 = 0,
     logical: [16]u8 = @splat(0),
+    created_at: u64 = 0,
 };
 
 pub extern fn antfly_storage_owner_statement_participant(owner: ?*anyopaque, request: *const StatementParticipantRequest, result: *StatementParticipantResult) callconv(.c) Status;
 
 pub const StatementProgressRequest = extern struct {
     version: u32 = abi_version,
-    operation: enum(u32) { binding, probe, install, verify_install, _ } = .binding,
+    operation: enum(u32) { binding, probe, install, verify_install, predecessor, replay_probe, _ } = .binding,
     table_name: BorrowedBytes = .{},
     group_id: u64 = 0,
     lineage: [16]u8 = @splat(0),

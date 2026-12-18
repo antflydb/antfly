@@ -124,6 +124,75 @@ pub const TxnPrepareRequest = struct {
 pub const TxnResolveRequest = contract.TxnResolveRequest;
 
 const StatementFence = @import("antfly_local_sources").metadata_catalog_route_contract.CatalogRouteFence;
+const StatementInstallAck = @import("../metadata/storage/statement_activation.zig").Ack;
+
+const OwnerProof = @import("../metadata/storage/statement_activation.zig").OwnerProof;
+pub const InstallationReply = union(enum) { installed: StatementInstallAck, owner: OwnerProof };
+pub const StatementInstaller = struct {
+    inspect: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64, bool) anyerror!OwnerProof = null,
+    ptr: *anyopaque,
+    install: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!StatementInstallAck,
+};
+
+/// The request identifies durable metadata. It never supplies the
+/// placement, predecessor, signing key or a purported Raft position.
+const StatementInstallRequest = struct {
+    drain: bool = false,
+    inspect: bool = false,
+    group: u64,
+    table: []const u8,
+    table_id: u64,
+    digest: [32]u8,
+
+    fn validate(self: @This(), group_id: u64, table_name: []const u8) !void {
+        if (group_id == 0 or self.group != group_id or self.table_id == 0 or
+            std.mem.allEqual(u8, &self.digest, 0) or !std.mem.eql(u8, self.table, table_name) or
+            table_name.len == 0 or std.mem.eql(u8, table_name, ".") or std.mem.eql(u8, table_name, "..") or
+            std.mem.indexOfAny(u8, table_name, "/\\?#%") != null) return error.InvalidInstallRequest;
+        for (table_name) |byte| if (byte <= 0x20 or byte == 0x7f) return error.InvalidInstallRequest;
+    }
+};
+
+pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, deadline_ns: u64) !InstallationReply {
+    if (body.len > 4096) return error.InvalidInstallRequest;
+    const parsed = std.json.parseFromSlice(StatementInstallRequest, alloc, body, .{}) catch return error.InvalidInstallRequest;
+    defer parsed.deinit();
+    try parsed.value.validate(group_id, table_name);
+    _ = try remainingDeadlineTimeoutMs(deadline_ns);
+    if (parsed.value.drain and !parsed.value.inspect) return error.InvalidInstallRequest;
+    if (parsed.value.inspect) {
+        const inspect = installer.inspect orelse return error.InvalidInstallRequest;
+        return .{ .owner = try inspect(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, parsed.value.drain) };
+    }
+    return .{ .installed = try installer.install(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns) };
+}
+
+/// The activation owner checks this receipt against the exact preparation
+/// and range signing identity before accepting it.
+pub fn fetchStatementInstall(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64) !StatementInstallAck {
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, false, false);
+    return if (reply == .installed) reply.installed else error.InvalidInstallRequest;
+}
+
+pub fn fetchStatementOwner(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64, drain: bool) !OwnerProof {
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, true, drain);
+    return if (reply == .owner) reply.owner else error.InvalidInstallRequest;
+}
+
+fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64, inspect: bool, drain: bool) !InstallationReply {
+    const request: StatementInstallRequest = .{ .inspect = inspect, .drain = drain, .group = group_id, .table = table_name, .table_id = table_id, .digest = digest };
+    try request.validate(group_id, table_name);
+    const body = try std.json.Stringify.valueAlloc(client.alloc, request, .{});
+    defer client.alloc.free(body);
+    var response = try client.fetchGroupStatementInstall(base_uri, group_id, table_name, body, try remainingDeadlineTimeoutMs(deadline_ns));
+    defer response.deinit(client.alloc);
+    if (response.body.len > 1024) return error.InvalidInstallRequest;
+    const parsed = try std.json.parseFromSlice(InstallationReply, client.alloc, response.body, .{});
+    defer parsed.deinit();
+    _ = try remainingDeadlineTimeoutMs(deadline_ns);
+    return parsed.value;
+}
+
 const StatementResult = @import("kernel_owner_abi").StatementParticipantResult;
 
 /// Only a live leader read-index callback may supply a participant observation.
@@ -172,6 +241,7 @@ pub const StatementParticipantResponse = struct {
     retired: u32,
     groups: [64]u64,
     timestamp: u64,
+    created_at: u64,
     logical_hex: [32]u8,
 
     fn decode(self: @This(), group_id: u64, body: []const u8) !StatementResult {
@@ -185,7 +255,9 @@ pub const StatementParticipantResponse = struct {
             .retired = self.retired,
             .groups = self.groups,
             .timestamp = self.timestamp,
+            .created_at = self.created_at,
         };
+        if ((result.phase == .begun or result.phase == .prepared) and result.created_at == 0) return error.InvalidParticipantResponse;
         _ = std.fmt.hexToBytes(&result.logical, &self.logical_hex) catch return error.InvalidParticipantResponse;
         result.validate(group_id) catch return error.InvalidParticipantResponse;
         return result;
@@ -208,6 +280,7 @@ pub fn readStatementParticipant(reader: StatementParticipantReader, alloc: std.m
         .retired = result.retired,
         .groups = result.groups,
         .timestamp = result.timestamp,
+        .created_at = result.created_at,
         .logical_hex = std.fmt.bytesToHex(result.logical, .lower),
     };
     _ = try response.decode(group_id, body);
@@ -240,7 +313,7 @@ test "retained read client search cohort binds participant readback to transacti
             try std.testing.expectEqual(group_id, fence.route.group_id);
             try std.testing.expectEqual(@as([16]u8, @splat(0xff)), id);
             try std.testing.expect(deadline > platform_time.monotonicNs());
-            var result: StatementResult = .{ .phase = .prepared, .ordinal = 1, .count = 2, .timestamp = 11 };
+            var result: StatementResult = .{ .phase = .prepared, .ordinal = 1, .count = 2, .timestamp = 11, .created_at = 13 };
             result.groups[0] = 5;
             result.groups[1] = group_id;
             std.mem.writeInt(u128, &result.logical, 19, .big);
@@ -279,6 +352,9 @@ test "retained read client search cohort binds participant readback to transacti
     try std.testing.expect((try parsed.value.decode(6, bytes)).phase == .prepared);
     try std.testing.expectError(error.InvalidParticipantResponse, parsed.value.decode(5, bytes));
     var malformed = parsed.value;
+    malformed.created_at = 0;
+    try std.testing.expectError(error.InvalidParticipantResponse, malformed.decode(6, bytes));
+    malformed = parsed.value;
     malformed.retired = 1;
     try std.testing.expectError(error.InvalidParticipantResponse, malformed.decode(6, bytes));
     malformed = parsed.value;
@@ -372,13 +448,21 @@ pub fn acknowledgeManyGroupLocalWithRequest(writes: table_writes.TableWriteSourc
 /// cancellation-aware participant callback and serving topology checks.
 pub fn resolveGroupLocalWithRequest(writes: table_writes.TableWriteSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, cancellation: db_mod.types.CancellationToken) !?void {
     try validateRestorePlan(req.restore_staging_scope, req.restore_staging_plan_id);
-    if (req.restore_staging_scope != null) {
+    if (req.statement_abort_group != 0) {
+        if (req.statement_abort_group == group_id or req.status != .aborted or req.commit_version == 0 or
+            req.topology_epoch != 0 or req.restore_staging_scope != null or req.restore_staging_plan_id != null)
+            return error.InvalidTxnRequest;
+        if (comptime @hasField(TxnResolveRequest, "external_decision_owner")) {
+            if (req.external_decision_owner != null or req.route_fence != null) return error.InvalidTxnRequest;
+        }
+    }
+    if (req.restore_staging_scope != null or req.statement_abort_group != 0) {
         try cancellation.check();
         const result = try writes.batchGroupLocal(alloc, group_id, table_name, .{
             .restore_staging_scope = req.restore_staging_scope,
             .restore_staging_plan_id = req.restore_staging_plan_id,
             .sync_level = req.sync_level,
-            .transaction = .{ .resolve = .{ .txn_id = req.txn_id, .status = req.status, .commit_version = req.commit_version, .external_decision_owner = req.external_decision_owner } },
+            .transaction = .{ .resolve = .{ .statement_abort_group = req.statement_abort_group, .txn_id = req.txn_id, .status = req.status, .commit_version = req.commit_version, .external_decision_owner = req.external_decision_owner } },
         });
         try cancellation.check();
         return result;
@@ -2905,7 +2989,7 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
         // Match all enlisted owner proofs in one traversal of this table's
         // ranges. Guarded reads keep their observed fence and bound writes get
         // a fence from the same routing snapshot used to choose their group.
-        if (bound_incarnation != null or table.range_guards.len != 0) {
+        if (bound_incarnation != null or table.range_guards.len != 0 or (routing.compact != null and routing.compact.?.statement_timeline != null)) {
             var remaining = groups.count();
             for (routing.ranges) |range| {
                 if (remaining == 0) break;
@@ -2926,7 +3010,7 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
                     if (observed.table_id != fence.table_id or observed.route.range_id != range_id or
                         !std.meta.eql(observed.statement_timeline, fence.statement_timeline) or
                         !std.meta.eql(observed.route.identity_namespace, fence.route.identity_namespace)) return error.TopologyChanged;
-                } else if (bound_incarnation != null) {
+                } else if (bound_incarnation != null or fence.statement_timeline != null) {
                     participant.route_fence = fence;
                 }
                 remaining -= 1;
@@ -2976,7 +3060,7 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
             // Hidden restore activation uses its existing scoped transaction
             // protocol. A public native route would require an external SQL
             // decision owner and is deliberately incompatible with that scope.
-            if (participant.restore_staging_scope == null and (freeze_routes or table.trigger_receipts.len != 0 or table.document_revision_handoffs.len != 0 or routing.execution == .native_local)) {
+            if (participant.restore_staging_scope == null and (freeze_routes or (routing.compact != null and routing.compact.?.statement_timeline != null) or table.trigger_receipts.len != 0 or table.document_revision_handoffs.len != 0 or routing.execution == .native_local)) {
                 const range = for (routing.ranges) |candidate| {
                     if (candidate.group_id == participant.group_id) break candidate;
                 } else return error.TopologyChanged;
@@ -3188,6 +3272,12 @@ fn executeMultiTableCommitOnce(
         for (participant.dag_domains) |domain| {
             if (!std.mem.eql(u8, &domain.attempt.transaction, &txn_id)) return error.GraphConstraintAttemptConflict;
         }
+    }
+
+    // Before BEGIN, reject a mixed timeline or an owner incapable of
+    // the ordered completion round. Do not discover it after commit.
+    if (try statementParticipants(participants.items)) {
+        if (worker.vtable.acknowledge_many_group == null) return error.TimelineDecisionRequired;
     }
 
     const participant_ids = try alloc.alloc([]const u8, participants.items.len);
@@ -4086,7 +4176,10 @@ fn runResolveFollowerFanout(
 ) void {
     std.debug.assert(participants.len == participant_ids.len and participants.len == slots.len);
     for (slots) |*slot| slot.reset();
-    if (participants.len <= 1) return;
+    if (participants.len <= 1) {
+        _ = acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, participants.len, true);
+        return;
+    }
     const width = fanoutWidth(options, participants.len - 1);
     var start: usize = 1;
     while (start < participants.len) : (start += width) {
@@ -4133,7 +4226,8 @@ fn runResolveFollowerFanout(
                 &slots[i],
             );
         }
-        acknowledgeFollowerWindow(worker, txn_id, participants, participant_ids, slots, start, end, true);
+        if (!acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, end, true))
+            acknowledgeFollowerWindow(worker, txn_id, participants, participant_ids, slots, start, end, true);
     }
 }
 
@@ -4339,7 +4433,7 @@ fn bindParticipantRoute(participant: *ParticipantTxn, identity: RoutingIdentity,
         if (observed.table_id != fence.table_id or observed.route.range_id != range_id or
             !std.meta.eql(observed.statement_timeline, fence.statement_timeline) or
             !std.meta.eql(observed.route.identity_namespace, fence.route.identity_namespace)) return error.TopologyChanged;
-    } else if (bound) {
+    } else if (bound or timeline != null) {
         participant.route_fence = fence;
     }
 }
@@ -4517,7 +4611,9 @@ fn routeParticipants(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSou
         if (identity.verified_revision != null and groups.count() != 0)
             try enlisted.append(alloc, .{ .table_name = table.table_name, .table_id = routes.ranges[0].table_id, .topology_epoch = topology_epoch });
         const decision_epoch = table_catalog.decisionEpochForAuthority(identity.group_id, identity.incarnation, topology_epoch);
-        if (bound_incarnation != null or routes.guard_owners.count() != 0) {
+        // A verified generation supplies the timeline through its indexed
+        // route. Unbound ordinary writes still need ordered completion.
+        if (identity.verified_revision != null or bound_incarnation != null or routes.guard_owners.count() != 0 or routes.descriptor.?.statement_timeline != null) {
             if (identity.verified_revision != null) {
                 for (groups.values()) |index| {
                     const participant = &participants.items[index];
@@ -4991,6 +5087,11 @@ pub fn encodeTxnResolveRequest(alloc: std.mem.Allocator, req: TxnResolveRequest)
     defer out.deinit(alloc);
     if (req.external_decision_owner != null) try out.appendSlice(alloc, "[\"external-resolve-v1\",");
     try out.appendSlice(alloc, base);
+    if (req.statement_abort_group != 0) {
+        if (req.status != .aborted or req.restore_staging_scope != null or req.restore_staging_plan_id != null) return error.InvalidTxnRequest;
+        if (comptime @hasField(TxnResolveRequest, "external_decision_owner")) if (req.external_decision_owner != null) return error.InvalidTxnRequest;
+        try out.print(alloc, ",\"statement_abort_group\":{d}", .{req.statement_abort_group});
+    }
     if (req.external_decision_owner) |owner| {
         try owner.validate();
         try out.print(alloc, ",\"_external_decision_owner\":{f}", .{std.json.fmt(owner, .{})});
@@ -5853,7 +5954,11 @@ pub fn parseTxnResolveRequest(alloc: std.mem.Allocator, body: []const u8) !TxnRe
         route = parsed_route.value;
     }
     const restore_scope = if (obj.get("restore_staging_scope")) |value| try integrity_wire.parseGenerationSet(value) else null;
+    const abort_group = try optionalU64(obj, "statement_abort_group");
+    if (abort_group != 0 and (restore_scope != null or obj.contains("_external_decision_owner") or
+        !std.mem.eql(u8, requireString(obj, "status"), "aborted"))) return error.InvalidTxnRequest;
     return .{
+        .statement_abort_group = abort_group,
         .route_fence = route,
         .external_decision_owner = owner,
         .restore_staging_scope = restore_scope,
@@ -6340,15 +6445,17 @@ const AbortFollowerFanoutTask = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         slot.reset();
-        if (resolve) worker.resolveGroup(arena.allocator(), participant.group_id, participant.table_name, .{
+        const timeline = if (coordinator.route_fence) |fence| fence.statement_timeline != null else false;
+        if (resolve or timeline) worker.resolveGroup(arena.allocator(), participant.group_id, participant.table_name, .{
             .restore_staging_scope = participant.restore_staging_scope,
             .restore_staging_plan_id = participant.restore_staging_plan_id,
             .txn_id = txn_id,
+            .statement_abort_group = if (timeline) coordinator.group_id else 0,
             .status = .aborted,
             .commit_version = timestamp,
             .sync_level = .write,
         }) catch |err| {
-            if (!allow_missing_state or err != error.TxnNotFound) {
+            if (timeline or !allow_missing_state or err != error.TxnNotFound) {
                 slot.err = err;
                 return;
             }
@@ -6356,10 +6463,57 @@ const AbortFollowerFanoutTask = struct {
         // Join the independently proven resolutions before constructing a
         // bounded coordinator command. Failed followers retain recovery debt.
         slot.acknowledgement_ready = true;
-        _ = coordinator;
         _ = participant_id;
     }
 };
+
+fn statementParticipants(participants: []const ParticipantTxn) !bool {
+    var activated: usize = 0;
+    for (participants) |member| {
+        const fence = member.route_fence orelse continue;
+        const timeline = fence.statement_timeline orelse continue;
+        const first = participants[0].route_fence orelse return error.IncompatibleTimeline;
+        if (member.group_id != fence.route.group_id or fence.table_id != first.table_id or
+            !std.mem.eql(u8, member.table_name, participants[0].table_name) or
+            !std.meta.eql(first.statement_timeline orelse return error.IncompatibleTimeline, timeline) or
+            member.restore_staging_scope != null or member.restore_staging_plan_id != null) return error.IncompatibleTimeline;
+        activated += 1;
+    }
+    if (activated != 0 and (activated != participants.len or activated > 64)) return error.IncompatibleTimeline;
+    return activated != 0;
+}
+
+/// All follower windows must finish before sealing the coordinator.
+/// Each owner independently verifies its peers. A transport success
+/// alone cannot authorize retirement. Never split a seal into ACKs.
+fn finishStatementParticipants(worker: ParticipantWorker, txn_id: db_mod.types.TxnId, participants: []const ParticipantTxn, ids: []const []const u8, slots: []const ParticipantFanoutSlot) !void {
+    if (participants.len == 0 or participants.len > 64 or participants.len != ids.len or slots.len != ids.len)
+        return error.InvalidTxnRequest;
+    for (slots[1..]) |slot| if (!slot.acknowledgement_ready) return error.IncompleteDelivery;
+    const send = worker.vtable.acknowledge_many_group orelse return error.TimelineDecisionRequired;
+    for (0..participants.len + 1) |step| {
+        const i = if (step == participants.len) 0 else step;
+        const member = participants[i];
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        // First ask the coordinator to certify delivery. The full roster
+        // identifies a retirement request on every subsequent call.
+        try send(worker.ptr, arena.allocator(), member.group_id, member.table_name, .{ .txn_id = txn_id, .participants = if (step == 0) ids[0..1] else ids });
+    }
+}
+
+fn acknowledgeStatementWindow(worker: ParticipantWorker, txn_id: db_mod.types.TxnId, participants: []const ParticipantTxn, ids: []const []const u8, slots: []ParticipantFanoutSlot, end: usize, committed: bool) bool {
+    if (participants.len == 0 or participants[0].route_fence == null or participants[0].route_fence.?.statement_timeline == null) return false;
+    if (end == participants.len) {
+        finishStatementParticipants(worker, txn_id, participants, ids, slots) catch |err| {
+            for (slots) |*slot| {
+                slot.acknowledgement_err = err;
+                if (committed) slot.propagation_pending = true;
+            }
+        };
+    }
+    return true;
+}
 
 fn acknowledgeFollowerWindow(worker: ParticipantWorker, txn_id: db_mod.types.TxnId, participants: []const ParticipantTxn, participant_ids: []const []const u8, slots: []ParticipantFanoutSlot, start: usize, end: usize, committed: bool) void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -6402,7 +6556,10 @@ fn runAbortFollowerFanout(
     options: ExecuteOptions,
 ) void {
     std.debug.assert(participants.len == participant_ids.len and participants.len == slots.len);
-    if (participants.len <= 1) return;
+    if (participants.len <= 1) {
+        _ = acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, participants.len, false);
+        return;
+    }
     const width = fanoutWidth(options, participants.len - 1);
     var start: usize = 1;
     while (start < participants.len) : (start += width) {
@@ -6419,7 +6576,8 @@ fn runAbortFollowerFanout(
             }
         }
         if (options.fanout_io) |io| awaitFanout(&group, io);
-        acknowledgeFollowerWindow(worker, txn_id, participants, participant_ids, slots, start, end, false);
+        if (!acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, end, false))
+            acknowledgeFollowerWindow(worker, txn_id, participants, participant_ids, slots, start, end, false);
     }
     for (slots[1..], 1..) |slot, i| {
         if (slot.err) |err| std.log.warn("transaction abort delivery failed table={s} group_id={} err={s}", .{ participants[i].table_name, participants[i].group_id, @errorName(err) });
@@ -6529,8 +6687,118 @@ pub const implementation_tests = implementationTests();
 fn implementationTests() type {
     if (!@import("builtin").is_test or @import("storage_source_options").control_only) return struct {};
     const Suite = struct {
+        test "distributed txn acknowledgement windows reject misdirected and expired installations before dispatch" {
+            const Receiver = struct {
+                calls: usize = 0,
+                fn accept(ptr: *anyopaque, _: std.mem.Allocator, group: u64, name: []const u8, table_id: u64, digest: [32]u8, _: u64) !StatementInstallAck {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                    try std.testing.expect(group == 42 and table_id == 7 and std.mem.eql(u8, name, "docs"));
+                    try std.testing.expectEqualDeep(@as([32]u8, @splat(9)), digest);
+                    return .{ .term = 3, .index = 17, .signature = @splat(1) };
+                }
+            };
+            var receiver = Receiver{};
+            const installer = StatementInstaller{ .ptr = &receiver, .install = Receiver.accept };
+            const a = std.testing.allocator;
+            const deadline = platform_time.monotonicNs() +| std.time.ns_per_s;
+            const command = StatementInstallRequest{ .group = 42, .table = "docs", .table_id = 7, .digest = @splat(9) };
+            const body = try std.json.Stringify.valueAlloc(a, command, .{});
+            defer a.free(body);
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 43, "docs", body, deadline));
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "other", body, deadline));
+            try std.testing.expectError(error.Timeout, installStatement(installer, a, 42, "docs", body, 0));
+            try std.testing.expectEqual(0, receiver.calls);
+            const ack = try installStatement(installer, a, 42, "docs", body, deadline);
+            try std.testing.expectEqual(17, ack.installed.index);
+            try std.testing.expectEqual(1, receiver.calls);
+        }
+
+        test "distributed txn acknowledgement windows bind ordinary writes without explicit catalog guards" {
+            const manager = @import("../metadata/table_manager.zig");
+            const Fixture = struct {
+                tables: [1]manager.TableRecord,
+                delivered: usize = 0,
+
+                fn snapshot(ptr: *anyopaque) !@import("../metadata/api.zig").AdminSnapshot {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    return .{
+                        .status = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('1'), .metrics = .{} },
+                        .tables = self.tables[0..],
+                        .ranges = @constCast((&[_]manager.RangeRecord{
+                            .{ .group_id = 7001, .table_id = 7, .start_key = "", .end_key = "doc:m" },
+                            .{ .group_id = 7002, .table_id = 7, .start_key = "doc:m", .end_key = null },
+                        })[0..]),
+                        .stores = &.{},
+                        .placement_intents = &.{},
+                        .split_transitions = &.{},
+                        .merge_transitions = &.{},
+                    };
+                }
+
+                fn release(_: *anyopaque, _: *@import("../metadata/api.zig").AdminSnapshot) void {}
+
+                fn begin(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, req: TxnBeginRequest) !void {
+                    try std.testing.expectEqual(2, req.participants.len);
+                }
+
+                fn prepare(ptr: *anyopaque, _: std.mem.Allocator, group: u64, _: []const u8, req: TxnPrepareRequest) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    const route = req.route_fence orelse return error.MissingTimeline;
+                    try std.testing.expectEqualDeep(self.tables[0].statement_timeline, route.statement_timeline);
+                    try std.testing.expectEqual(group, route.route.group_id);
+                }
+
+                fn resolve(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, req: TxnResolveRequest) !void {
+                    try std.testing.expect(req.status == .committed);
+                }
+
+                fn status(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId) !db_mod.types.TxnStatus {
+                    return .pending;
+                }
+
+                fn legacy(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: TxnAcknowledgeRequest) !void {
+                    return error.UnexpectedLegacyAck;
+                }
+
+                fn complete(ptr: *anyopaque, _: std.mem.Allocator, group: u64, _: []const u8, req: TxnAcknowledgeManyRequest) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expect(self.delivered < 3);
+                    try std.testing.expectEqual(@as(u64, if (self.delivered == 1) 7002 else 7001), group);
+                    try std.testing.expectEqual(@as(usize, if (self.delivered == 0) 1 else 2), req.participants.len);
+                    self.delivered += 1;
+                }
+            };
+            var fixture = Fixture{ .tables = .{.{ .table_id = 7, .name = "docs", .placement_role = "data", .statement_timeline = try manager.TableRecord.StatementTimeline.derive(@splat('1'), 7, 1) }} };
+            const source = table_catalog.CatalogSource{ .ptr = &fixture, .vtable = &.{ .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.release } };
+            const worker = ParticipantWorker{ .ptr = &fixture, .vtable = &.{ .begin_group = Fixture.begin, .prepare_group = Fixture.prepare, .resolve_group = Fixture.resolve, .status_group = Fixture.status, .acknowledge_group = Fixture.legacy, .acknowledge_many_group = Fixture.complete } };
+            const outcome = try executeMultiTableCommitWithOptions(std.testing.allocator, source, worker, @splat(7), 10_000, 10_001, &.{.{
+                .table_name = "docs",
+                .writes = &.{ .{ .key = "doc:a", .value = "{}" }, .{ .key = "doc:z", .value = "{}" } },
+            }}, .write, null, .{ .report_post_commit_failure = true });
+            try std.testing.expect(outcome == .committed);
+            try std.testing.expectEqual(3, fixture.delivered);
+        }
+
+        test "distributed txn acknowledgement windows preserve the abort routing hint only for ordinary aborts" {
+            const a = std.testing.allocator;
+            var request = TxnResolveRequest{ .txn_id = @splat(41), .status = .aborted, .commit_version = 25, .statement_abort_group = 21 };
+            const payload = try encodeTxnResolveRequest(a, request);
+            defer a.free(payload);
+            const recovered = try parseTxnResolveRequest(a, payload);
+            try std.testing.expectEqual(21, recovered.statement_abort_group);
+            request.status = .committed;
+            try std.testing.expectError(error.InvalidTxnRequest, encodeTxnResolveRequest(a, request));
+            request.statement_abort_group = 0;
+            const legacy = try encodeTxnResolveRequest(a, request);
+            defer a.free(legacy);
+            try std.testing.expect(std.mem.indexOf(u8, legacy, "statement_abort_group") == null);
+            try std.testing.expectEqual(0, (try parseTxnResolveRequest(a, legacy)).statement_abort_group);
+        }
+
         test "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt" {
             const Recorder = struct {
+                order: [4]u64 = @splat(0),
                 batches: usize = 0,
                 singles: usize = 0,
                 members: usize = 0,
@@ -6548,8 +6816,9 @@ fn implementationTests() type {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.singles += 1;
                 }
-                fn many(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, req: TxnAcknowledgeManyRequest) !void {
+                fn many(ptr: *anyopaque, _: std.mem.Allocator, group: u64, _: []const u8, req: TxnAcknowledgeManyRequest) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.batches < self.order.len) self.order[self.batches] = group;
                     self.batches += 1;
                     try std.testing.expect(req.participants.len <= 64);
                     for (req.participants) |id| try std.testing.expect(!std.mem.eql(u8, id, "excluded"));
@@ -6564,6 +6833,16 @@ fn implementationTests() type {
             var slots: [132]ParticipantFanoutSlot = @splat(.{ .acknowledgement_ready = true });
             slots[2] = .{ .err = error.GroupLeaderUnavailable };
             const txn: db_mod.types.TxnId = @splat(1);
+            var ordered_recorder = Recorder{};
+            var ordered_members = participants[0..3].*;
+            ordered_members[1].group_id = 8;
+            ordered_members[2].group_id = 9;
+            const roster = [_][]const u8{ "leader", "one", "two" };
+            try std.testing.expectError(error.IncompleteDelivery, finishStatementParticipants(ordered_recorder.worker(), txn, &ordered_members, &roster, slots[0..3]));
+            try std.testing.expectEqual(0, ordered_recorder.batches);
+            try finishStatementParticipants(ordered_recorder.worker(), txn, &ordered_members, &roster, &@as([3]ParticipantFanoutSlot, @splat(.{ .acknowledgement_ready = true })));
+            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 9, 7 }, &ordered_recorder.order);
+            try std.testing.expectEqual(10, ordered_recorder.members);
             acknowledgeFollowerWindow(recorder.worker(), txn, &participants, &ids, &slots, 1, slots.len, true);
             try std.testing.expectEqual(@as(usize, 3), recorder.batches);
             try std.testing.expectEqual(@as(usize, 130), recorder.members);

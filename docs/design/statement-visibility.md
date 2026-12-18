@@ -215,6 +215,27 @@ transaction. Reject a discontinuity. The protocol must authenticate
 remote completion before accepting an ACK and fence stale retries after
 metadata retirement.
 
+### Installation and recovery after compaction
+
+A pending preparation describes the logical cut and the currently selected
+physical owners. The maintenance leader reloads that preparation by table
+ID. A destination independently reads the preparation, derives the
+post-activation routing epoch over all sorted ranges and verifies the
+mounted primary identity. Its Raft leader observes the predecessor and
+checks the decoder capabilities of every applying member. Recheck term,
+mount, catalog revision, configuration and the exact applied prefix at
+proposal. Discard the observation on a change. Keep metadata RPCs and
+owner acquisition outside the Raft mutex.
+
+An accepted proposal can outlive its caller. Recover its signed reply from
+the applied route and the native installation receipt, even after the log
+is pruned. The raw projection tracks the last required native effect
+separately from the installed route. A later no-op can advance the applied
+cursor without moving that effect. Reject a restored primary older than
+the required effect. A missing route permits a first installation only
+after checking the native owner for an existing timeline and transaction
+debt. Storage errors must propagate.
+
 ### Ordered participant entries
 
 BEGIN and PREPARE use the same fenced log position and owner as a row
@@ -232,6 +253,18 @@ including retries after native apply. Do not independently reconstruct
 postimages from the proposal or replay a second ordinary write. On roots
 with producer enforcement, replicated BEGIN and PREPARE must agree on
 ordinary producer identity.
+
+### Delivery and retirement
+
+Treat an acknowledgement as a request to inspect durable state. Seal the
+decision after every participant reports the matching roster, ordinal,
+outcome and timestamp. Followers verify the coordinator seal before
+retiring. The coordinator retires last. Cleanup on a follower preserves
+a compact receipt bound to its storage identity so a replacement
+coordinator can verify retirement after a lost reply. To reclaim that
+receipt, first fence retries and verify the coordinator's exact retired
+decision. Until all followers finish reclamation the coordinator must
+retain the evidence. Absence never proves delivery or retirement.
 
 ### Cold recovery and coverage
 
@@ -594,12 +627,19 @@ their applied position. Enforce the activated lineage on read admission
 even if every replacement owner omits its window.
 
 Data Raft probes return a separate `statement_v1` codec profile. Zero
-or absence means unsupported. Profile 1 describes the v0.3.x descriptor
-and row payload. Profile 2 includes main's additional descriptor fields
-and history clock. Require exact equality until both lines have a common
-canonical codec. A higher profile cannot decode an arbitrary lower one.
-Both binaries currently advertise zero. Rolling activation must also
-check the actual storage delegate and committed native snapshot barrier.
+or absence means unsupported. Profiles 1 and 2 predate the drain
+command. The drain-aware layouts are profile 3 for main and profile 4
+for v0.3.x. Require exact equality because descriptor and history clock
+formats differ. Ordinary release builds still advertise zero.
+
+Fresh groups may lack a numeric native snapshot floor. Keep inspection
+read-only. After verifying the durable preparation, placement and replica
+capabilities, serialize a protocol barrier with the existing group upgrade
+owner. Wait for application outside the Raft mutex. Reacquire the mount,
+position, signed plan and membership evidence before draining. On a follower
+the barrier, drain and install can share a Ready. Check the floor in log
+order inside the projection transaction. A later barrier cannot admit an
+earlier command.
 
 Collect these profiles in the existing batch capability round across
 the union of current and outgoing voters, learners and next learners.
@@ -657,6 +697,38 @@ uses its own incarnation and cannot acknowledge the selected placement.
 When it takes over, rebind the placement in metadata before signing the
 existing receipt. Never transfer a signature or reuse a peer's root.
 
+On activation the metadata transaction replaces the pending value
+with one fixed-size receipt for the active cut. Its digest binds the
+logical plan independently of placement. A retried activation must
+compare this receipt even when the derived timeline matches. Snapshot
+installation preserves it and dropping the table removes it. This is
+one record per active table, independent of queries and replay progress.
+
+An unbound transaction must carry the same timeline as a transaction
+with explicit range guards. Resolve the route from the snapshot that
+selected each participant. If an abort reaches a participant before
+BEGIN, preserve the coordinator group across every forwarding hop.
+The receiver reads the decision and confirms roster membership before
+applying it. A forwarded group number alone grants no authority.
+
+### Resuming on another metadata leader
+
+A maintenance worker scans at most 32 metadata keys per pass, advancing
+an exclusive cursor even when a selected range is offline. The cursor
+is disposable. A fresh process starts at the beginning. Neither replay
+nor client reads need to request a scan. Each owner can have one such
+job in flight and the request has a five-second budget.
+
+The leader resolves the exact node, store and enrolled root before
+sending the table name, table ID, group and plan digest over authenticated
+internal transport. The data leader independently reads that preparation
+from the metadata leader before installation and repeats the check after
+decoder negotiation. Recheck term, placement and native storage receipt
+on recovery. Signed acknowledgements are verified against the selected
+root and checked again in the metadata state machine. A missing reply
+cannot authorize promotion. A changed placement requires a new signed
+round for the same logical cut.
+
 ### Serializing installation with data membership
 
 Reserve the canonical install discriminator in the statement envelope.
@@ -680,9 +752,59 @@ and is cleared on every return. Each replica derives its own physical
 root from its mount and validates the range against the frozen route.
 The raw projection folds a committed install before later operations
 in the same Ready. These checks do not themselves authorize activation.
-The production coordinator still has to hold the metadata transition
-fence, collect selected placement receipts and commit the activation.
-Keep the decoder readiness flags down until this path is qualified.
+The maintenance caller identifies a table by metadata incarnation,
+table ID, expected transition generation and definition fingerprint.
+The metadata leader obtains the sorted range cover and validates it
+against the durable membership in a single storage read. A new lineage
+starts at tick one. This is a logical floor for the sealed legacy state,
+independent of the local Raft positions. No query starts a migration.
+
+Before reserving a table, probe each serving data leader. Check all
+applying peers, the current configuration and legacy transaction debt.
+A probe signs the logical cut, table, group, term, placement and primary
+root. It cannot certify installation. The leader repeats admission at
+installation because writes and configuration changes can race discovery.
+A lost reply may leave an installed primary behind a still-pending catalog.
+Compare its descriptor with the projected activation epoch before asking
+for a new receipt.
+
+### Draining legacy transactions
+
+A metadata preparation alone cannot stop a forwarded BEGIN racing an
+installation. Before installing any range, append a separate drain command
+on every data group. Require an empty unapplied suffix, the exact append
+permit, a current leader and a verified pending digest. Persist the logical
+cut with the raw apply watermark. Block new transaction enrollment from
+the moment the barrier enters the log, including after elections. Continue
+to admit resolution and cleanup. A signed drain response binds its own
+phase. Never substitute a discovery response or an installation receipt.
+
+After the last group drains, recheck the mounted predecessor and outstanding
+debt at install. The drain alone has no native position. Native snapshots
+include its digest even before installation. Reject snapshots dropping
+that digest or installing another cut. When the installed route is present,
+it supersedes the temporary admission rule and must match the drain.
+
+Host recovery can revisit an install after native rows or idle closes
+already committed. Require exact agreement with the projected install,
+physical identity, bounds, ordered marker and native visibility head.
+A later matching head allows replay to skip the install. It can never
+sign a baseline acknowledgment. A version increase on the same mounted
+replica is acceptable for replay only.
+
+When an owner moves, verify its enrollment and signature against the
+pending digest. Rediscover every signer in a single round so simultaneous
+leader changes can converge. Advance the placement epoch by compare-and-swap and
+discard the entire old acknowledgment round. A replacement metadata
+leader needs only the durable preparation and a fresh round of signed
+receipts. On completion require the activation receipt and active table
+lineage. Replaying the same maintenance request must avoid every data RPC.
+A conflicting request must fail even after the original reply was lost.
+
+Keep shipping decoder advertisement disabled until the activated protocol
+passes failover, admission, replay, topology and resource qualification.
+The focused test roots can exercise the protocol without enabling clients
+to turn on an unqualified decoder.
 
 The installation envelope carries the frozen preparation, its digest,
 the owner descriptor, the route, the decoder profile and the previous
