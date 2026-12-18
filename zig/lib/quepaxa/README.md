@@ -540,6 +540,14 @@ reopens only a cold majority of metadata and data voters, leaving the original
 gateway offline. Updating the source alone rebuilds the dependent artifact
 on both engines. [Data runtime](../../pkg/antfly/src/data/runtime.zig)
 
+The [hosted enrichment handoff test](../../e2e/antfly/test_context_sources.py)
+holds the first generator response and pauses the shard worker. After another
+voter takes ownership and requests the same input, the test resumes the old
+worker and sends its result first. Strong reads through all three gateways
+must show no published artifact while the replacement response is held.
+After release, each gateway must return the replacement result. The source
+revision stays unchanged throughout the test on both engines.
+
 Antfly's QuePaxa metadata job adapter supplies the existing replicated job persistence interface. All four job application versions store the current worker node and generation in the metadata projection. Groups provisioned for `AFMJOBS2`, `AFMJOBS3`, or `AFMJOBS4` require a committed metadata incarnation to issue tokens and require a token to mutate agent job rows. The earlier `AFMJOBS1` retains its generation-only contract. A successful handoff assigns its committed slot index as the new generation. The adapter reserves the ownership key and admits document and agent job keys. The host owns the local apply cursor and chooses when a member should claim a new generation. [Metadata job adapter](../../pkg/antfly/src/metadata/quepaxa_jobs.zig).
 
 Managed metadata job voters use `quepaxa_jobs.Voter` with an ordered `AFMJOBS3` or `AFMJOBS4` group and a control-plane-provisioned metadata incarnation. The QPL5 WAL manifest includes all 32 bytes of that identity. It binds the directory claim and peer authentication key before the first vote. The first worker grant requires the matching incarnation in the replicated projection. A joining voter checks the authenticated donor incarnation against its assignment and carries it into the successor WAL. Existing unscoped configurations retain their original manifest, wire encoding and keys. Every voter joining the scoped group must support QPL5. Provision it in a fresh directory or recover its original QPL5 directory. An existing unscoped metadata history needs an explicit migration before it can use this profile.

@@ -24,6 +24,7 @@ the dependent artifact.
 from __future__ import annotations
 
 import json
+import signal
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -53,6 +54,7 @@ class EchoGenerator:
     def __init__(self) -> None:
         self.inputs: list[str] = []
         self.errors: list[Exception] = []
+        self.first_reply_sent = threading.Event()
         self.lock = threading.Lock()
         outer = self
 
@@ -74,6 +76,8 @@ class EchoGenerator:
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
+                self.wfile.flush()
+                outer.first_reply_sent.set()
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = start_http_server(self.server)
@@ -185,6 +189,125 @@ def _status(response) -> int:
     if isinstance(response, requests.Response):
         return response.status_code
     return getattr(response, "status_code", 0)
+
+
+@both_replication_backends
+def test_hosted_enrichment_rejects_late_result_after_worker_handoff(
+    three_by_three_backup_cluster, echo_generator, monkeypatch
+):
+    cluster = three_by_three_backup_cluster
+    table = "enrichment_handoff"
+    cluster._enroll_store_roots()
+    started = threading.Event()
+    replacement = threading.Event()
+    release_first = threading.Event()
+    release_next = threading.Event()
+    original = echo_generator.reply
+
+    def hold_result(body):
+        with echo_generator.lock:
+            first = not started.is_set()
+            (started if first else replacement).set()
+        assert (release_first if first else release_next).wait(60)
+        content = body["messages"][1]
+        prompt = json.loads(content["content"])
+        for item in prompt["items"]:
+            item["input"] = "former worker" if first else "current worker"
+        content["content"] = json.dumps(prompt)
+        return original(body)
+
+    monkeypatch.setattr(echo_generator, "reply", hold_result)
+    with requests.Session() as session:
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        (group,) = topology[1]
+        path = f"/tables/{table}"
+        config = _enrichment(echo_generator, {})
+        del config["context_sources"]
+        session.put(
+            f"{cluster.data_api_urls[0]}{path}/artifacts/brief/enrichment",
+            json=config,
+            timeout=30,
+        ).raise_for_status()
+        snapshot = cluster.metadata_snapshot(0, request_timeout_s=10)
+
+        def owner(excluded=None):
+            if cluster.backend == "raft":
+                report = cluster.wait_for_group_leader(group, timeout_s=10)
+                voter = cluster.data_node_ids.index(int(report["leader_store_id"]))
+                return voter if voter != excluded else None
+            for voter in range(len(cluster.data_procs)):
+                if voter != excluded and cluster.acquire_quepaxa_work(
+                    session, table, snapshot, group, voter
+                ):
+                    return voter
+            return None
+
+        def wait_owner(excluded=None):
+            found = wait_until(
+                lambda: owner(excluded),
+                timeout_s=30,
+                ready_when=lambda v: v is not None,
+            )
+            assert found is not None, cluster.debug_logs()
+            return found
+
+        former = wait_owner()
+        try:
+            _batch_cluster_docs_when_writable(
+                cluster, session, table, inserts={"row": {"body": "same revision"}}
+            )
+            assert started.wait(30), cluster.debug_logs()
+            assert wait_owner() == former
+            process = cluster.data_procs[former]
+            process.send_signal(signal.SIGSTOP)
+            try:
+                successor = wait_owner(former)
+                assert replacement.wait(25), cluster.debug_logs()
+                assert not echo_generator.first_reply_sent.is_set()
+            finally:
+                process.send_signal(signal.SIGCONT)
+            release_first.set()
+            assert echo_generator.first_reply_sent.wait(5)
+            assert not echo_generator.errors
+            assert wait_owner() == successor
+
+            def matches(voter, expected):
+                response = session.get(
+                    f"{cluster.data_api_urls[voter]}{path}/documents/row",
+                    params={"fields": "_artifacts.brief", "consistency": "read_index"},
+                    timeout=10,
+                )
+                if response.status_code in (503, 504):
+                    return False
+                response.raise_for_status()
+                value = (
+                    response.json().get("_artifacts", {}).get("brief", {}).get("value")
+                )
+                if isinstance(value, str):
+                    value = json.loads(value)
+                statement = value.get("statement") if isinstance(value, dict) else None
+                assert statement != "former worker", response.text
+                return statement == expected
+
+            # The input revision never changes. Only ownership can invalidate
+            # the old result. Observe the row before allowing a fresh result.
+            for voter in range(len(cluster.data_procs)):
+                assert wait_until(lambda: matches(voter, None), timeout_s=10), (
+                    cluster.debug_logs()
+                )
+            release_next.set()
+            for voter in range(len(cluster.data_procs)):
+                assert wait_until(
+                    lambda: matches(voter, "current worker"), timeout_s=60
+                ), (echo_generator.errors, cluster.debug_logs())
+        finally:
+            release_first.set()
+            release_next.set()
 
 
 @both_replication_backends

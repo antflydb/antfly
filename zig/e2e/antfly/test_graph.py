@@ -1725,29 +1725,7 @@ def test_identified_dag_reservation_rejects_after_index_removal(
 
 def _assign_dag_work_owners(cluster, session, table, snapshot, shards):
     def acquire(group, voter):
-        node = cluster.data_node_ids[voter]
-        placement = next(
-            intent["record"]
-            for intent in snapshot["placement_intents"]
-            if int(intent["record"]["group_id"]) == group
-            and int(intent["record"]["local_node_id"]) == node
-        )
-        reply = session.post(
-            f"{cluster.data_urls[voter]}/internal/v1/groups/{group}/quepaxa/work-owner",
-            headers=internal_service_headers(),
-            json={
-                "metadata_group": int(snapshot["status"]["metadata_group_id"]),
-                "metadata_incarnation": snapshot["status"]["metadata_incarnation"],
-                "table_id": cluster.table_ids[table],
-                "node": node,
-                "placement_version": int(placement["metadata_version"]),
-            },
-            timeout=10,
-        )
-        if reply.status_code == 503 and reply.text == "shard work owner unavailable":
-            return False
-        assert reply.status_code == 200, (reply.text, cluster.debug_logs())
-        return True
+        return cluster.acquire_quepaxa_work(session, table, snapshot, group, voter)
 
     for preferred, shard in enumerate(shards):
         group = int(shard["group_id"])

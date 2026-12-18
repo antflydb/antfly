@@ -2262,6 +2262,31 @@ class ThreeByThreeBackupCluster:
             ready_when=lambda value: value is not None,
         )
 
+    def acquire_quepaxa_work(self, session, table, snapshot, group, voter):
+        node = self.data_node_ids[voter]
+        placement = next(
+            intent["record"]
+            for intent in snapshot["placement_intents"]
+            if int(intent["record"]["group_id"]) == group
+            and int(intent["record"]["local_node_id"]) == node
+        )
+        reply = session.post(
+            f"{self.data_urls[voter]}/internal/v1/groups/{group}/quepaxa/work-owner",
+            headers=internal_service_headers(),
+            json={
+                "metadata_group": int(snapshot["status"]["metadata_group_id"]),
+                "metadata_incarnation": snapshot["status"]["metadata_incarnation"],
+                "table_id": self.table_ids[table],
+                "node": node,
+                "placement_version": int(placement["metadata_version"]),
+            },
+            timeout=10,
+        )
+        if reply.status_code == 503 and reply.text == "shard work owner unavailable":
+            return False
+        assert reply.status_code == 200, (reply.text, self.debug_logs())
+        return True
+
     def wait_for_group_leader(self, group_id: int, *, timeout_s: float = 30.0) -> dict:
         """Wait for the data group's asynchronous report within one deadline."""
         deadline = time.monotonic() + timeout_s
