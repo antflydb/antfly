@@ -132,7 +132,7 @@ def receipt(path, revision):
     return r
 
 
-def compare_probes(sync_path, async_path, revision):
+def compare_probes(sync_path, async_path, revision, *, report_drift=False):
     """Isolate witness scheduling without relaxing the release comparison."""
     sync, background = (receipt(path, revision) for path in (sync_path, async_path))
     a, b = key(sync), key(background)
@@ -151,7 +151,7 @@ def compare_probes(sync_path, async_path, revision):
         sync["acknowledged"] == background["acknowledged"] == inserted(sync),
         "partial probe comparison",
     )
-    proofs = []
+    runs = []
     for mode, path in (("sync", sync_path), ("async", async_path)):
         r, m = read(path, a["cap"]["device"])
         timing = m["source_progress"]["driver_timing"]
@@ -168,7 +168,8 @@ def compare_probes(sync_path, async_path, revision):
             not overlap["writes_overlapping"] or mode == "async",
             "synchronous probe overlapped a write",
         )
-        proofs.append(r.get("_ranking_proof"))
+        check(r.get("_ranking_proof"), "missing ranking proof")
+        runs.append(r)
         report[mode] = {
             "ingestion_s": r["ingestion_s"],
             "catchup_s": r["catchup_s"],
@@ -184,7 +185,12 @@ def compare_probes(sync_path, async_path, revision):
             "arrivals": r["arrivals"],
             "complete": r["complete"],
         }
-    check(proofs[0] and proofs[0] == proofs[1], "missing or changed ranking proof")
+    drift = replacement_drift(*runs)
+    report["replacement_drift"] = drift
+    report["ranking_match"] = not (
+        drift["stable_in_both_but_different"] or drift["changed_on_either_restart"]
+    )
+    check(report_drift or report["ranking_match"], "changed replacement rankings")
     # A faster writer may only move work into the drain. Keep the two
     # components signed so the end-to-end change is directly auditable.
     before, after = report["sync"], report["async"]
@@ -609,15 +615,21 @@ if __name__ == "__main__":
     probes.add_argument("sync_path", type=Path)
     probes.add_argument("async_path", type=Path)
     probes.add_argument("revision")
+    probes.add_argument(
+        "--report-drift",
+        action="store_true",
+        help="Emit diagnostic timings on replacement ranking drift and exit 3",
+    )
     args = parser.parse_args()
     if args.action == "compare-probes":
-        print(
-            json.dumps(
-                compare_probes(args.sync_path, args.async_path, args.revision),
-                allow_nan=False,
-            )
+        report = compare_probes(
+            args.sync_path,
+            args.async_path,
+            args.revision,
+            report_drift=args.report_drift,
         )
-        raise SystemExit(0)
+        print(json.dumps(report, allow_nan=False))
+        raise SystemExit(0 if report["ranking_match"] else 3)
     if args.action == "compare-bases":
         report = compare_bases(
             args.main,
