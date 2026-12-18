@@ -6533,7 +6533,11 @@ const PatchReadWindow = struct {
                 if (posting_rows.isManifest(value) or self.repacked.contains(next) or !try needsBase(root, next)) break;
                 size += loc.len;
             }
-            if (size == location.len) return null;
+            // Even an isolated high-dimensional leaf can span dozens of
+            // pages. A private positional read batches those faults without
+            // reading the next (possibly overridden) entry. Keep the mapped
+            // path for small entries and partially resident singletons.
+            if (size == location.len and (size < 4 * std.heap.pageSize() or self.warm_end > start)) return null;
             const bytes = dir.encodedBytes();
             const origin = @intFromPtr(self.mapping.bytes.ptr);
             const base = @intFromPtr(bytes.ptr);
@@ -30901,6 +30905,84 @@ test "checkpoint patch window primes only selected delta bytes without bypassing
     defer second.deinit();
     file[0] ^= 1;
     try std.testing.expectError(error.PostingSegmentChecksumMismatch, second.getValueWithReadHint(11, .base_patch, hint));
+}
+
+test "checkpoint patch window batches cold pages of one isolated leaf and verifies its checksum" {
+    const alloc = std.testing.allocator;
+    const Device = struct {
+        data: []const u8,
+        calls: usize = 0,
+        offset: usize = 0,
+        size: usize = 0,
+        corrupt: bool = false,
+
+        fn read(ctx: *anyopaque, offset: usize, out: []u8) !bool {
+            const d: *@This() = @ptrCast(@alignCast(ctx));
+            d.calls += 1;
+            d.offset = offset;
+            d.size = out.len;
+            @memcpy(out, d.data[offset..][0..out.len]);
+            if (d.corrupt) out[0] ^= 1;
+            return true;
+        }
+    };
+    const dims = 1536;
+    const count = 384;
+    var rng = std.Random.DefaultPrng.init(7);
+    const vectors = try alloc.alloc(f32, count * dims);
+    defer alloc.free(vectors);
+    for (vectors) |*v| v.* = rng.random().float(f32);
+    var q = try @import("antfly_vector").quantizer.RaBitQuantizer.init(alloc, dims, 42, .cosine);
+    defer q.deinit();
+    q.ex_bits = 4;
+    var ids: [count]u64 = undefined;
+    for (&ids, 0..) |*id, i| id.* = i + 1;
+    var set = try q.quantize(&@as([dims]f32, @splat(0.1)), vectors, count);
+    defer set.deinit(alloc);
+    var writer = try vectorindex_quantized_directory.Writer.init(alloc, dims, 2);
+    defer writer.deinit();
+    try writer.appendWithMemberBytes(1, &set, std.mem.sliceAsBytes(&ids));
+    const data = try writer.build();
+    defer alloc.free(data);
+    const file = try alloc.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), data.len);
+    defer alloc.free(file);
+    @memcpy(file, data);
+    var device = Device{ .data = file };
+    const base = try buildTestExperimentalPostingSegment(alloc, 0, .index_metadata, 1, &.{1});
+    defer alloc.free(base);
+    const state = try createTestExperimentalPostingReadState(alloc, &.{base});
+    defer {
+        state.deinit();
+        alloc.destroy(state);
+    }
+    state.quantized_directory = try PatchReadWindow.Directory.init(alloc, file);
+    const dir = &state.quantized_directory.?;
+    const location = dir.entryLocation(1).?;
+    var latest: ExperimentalPostingLatestValues = .empty;
+    var repacked = std.AutoHashMapUnmanaged(u64, void).empty;
+    var window = PatchReadWindow{
+        .alloc = alloc,
+        .mapping = .{ .bytes = file, .context = &device, .try_read_into = Device.read },
+        .latest = &latest,
+        .repacked = &repacked,
+        .check_residency = false,
+    };
+    defer window.deinit();
+    window.warm_end = @intCast(location.offset + std.heap.pageSize());
+    try std.testing.expect(try window.read(state, dir, 1) == null);
+    try std.testing.expectEqual(0, device.calls);
+    window.warm_end = 0;
+    var scalar = (try state.checkpointPatchBase(alloc, 1, .quantized_checkpoint, false)).?;
+    defer scalar.deinit(alloc);
+    var batched = (try state.checkpointPatchBaseWindow(alloc, 1, .quantized_checkpoint, false, &window)).?;
+    defer batched.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, scalar.value.bytes, batched.value.bytes);
+    try std.testing.expectEqual(1, device.calls);
+    try std.testing.expectEqual(location.offset, device.offset);
+    try std.testing.expectEqual(location.len, device.size);
+    window.len = 0;
+    device.corrupt = true;
+    try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, window.read(state, dir, 1));
 }
 
 test "checkpoint patch window coalesces adjacent bases and authenticates every private read" {
