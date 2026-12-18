@@ -773,6 +773,20 @@ The [production process fixture](../../bench/consensus/README.md)
 also exercises populated `DROP SCHEMA CASCADE` and `DROP DATABASE` through
 both engines. It checks publication and recovers the same committed receipt
 after a cold metadata majority restart.
+Transaction session forwarding tracks whether the request may have reached
+the execution owner. A gateway may take over an expired session and execute
+a mutation locally only when the forward was never sent. If the owner is
+unreachable while its lease is active, a pre-dispatch rejection returns
+HTTP 503 with `Retry-After`. A lost response after possible delivery returns
+an unknown outcome without retry advice. Reconcile the transaction ID before
+attempting another mutation. The [session recovery scenario](../../e2e/antfly/test_transactions.py)
+stages increments on either side of a savepoint and reopens cold metadata
+and data majorities. QuePaxa recovers the session from metadata with the
+issuer offline. Raft keeps its session on the issuer's disk, so a surviving
+gateway must reject rollback until that process reopens. Both cases roll
+back the second increment, commit and retry through another gateway. The
+final balance must include the first increment exactly once.
+
 The stripped ReleaseFast servers at `e038941a8e` also passed the shared
 SQL scope-retirement test on both backends. The test checks that schema
 retirement preserves a sibling table, then drops the database with

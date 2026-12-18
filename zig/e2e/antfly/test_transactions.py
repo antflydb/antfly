@@ -960,7 +960,65 @@ def test_session_stage_transform_commit(stateful_api):
 
 def test_session_transform_savepoint_rollback(stateful_api):
     table_name = _create_table(stateful_api, "session_savepoint_transform")
+    _assert_transform_savepoint(stateful_api, table_name)
 
+
+@both_replication_backends
+def test_replicated_transform_savepoint_survives_cold_majorities(
+    three_by_three_backup_cluster, monkeypatch, request
+):
+    cluster = three_by_three_backup_cluster
+    monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_urls[0])
+    monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
+    api = request.getfixturevalue("stateful_api")
+    table = f"replicated_savepoint_{time.time_ns()}"
+    _create_cluster_table_when_admitted(cluster, api.s, table, {"num_shards": 1})
+    assert wait_until(
+        lambda: cluster.fully_replicated_topology(table, shard_count=1), timeout_s=90
+    ), cluster.debug_logs()
+
+    def recover(txn_id, savepoint_id):
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        survivor = type(api)(api.s, cluster.data_api_urls[1], None)
+        if cluster.data_backend == "raft":
+            # Raft sessions live on the original gateway's disk. A surviving
+            # gateway must decline the mutation until that owner returns.
+            assert _try_rollback(survivor, txn_id, savepoint_id) is None
+            cluster.restart_crashed_node(metadata=False, index=0)
+        return survivor
+
+    try:
+        txn_id = _assert_transform_savepoint(api, table, recover=recover)
+    except requests.RequestException as exc:
+        raise AssertionError(cluster.debug_logs()) from exc
+    # A commit retry through a different gateway must return the original
+    # outcome and must not apply the surviving increment a second time.
+    other = type(api)(api.s, cluster.data_api_urls[2], None)
+    status, result = other.commit_transaction_session(txn_id)
+    assert_committed_response(status, result)
+    assert result["tables"][table]["transformed"] == 1
+    assert other.lookup_key(table, "account:alice") == {
+        "name": "Alice",
+        "balance": 1100,
+    }
+
+
+def _try_rollback(api, txn_id, savepoint_id):
+    try:
+        return api.rollback_transaction_savepoint(txn_id, savepoint_id)
+    except requests.HTTPError as exc:
+        response = exc.response
+        if response is None or response.status_code != 503:
+            raise
+        # A live lease can outlast its gateway. Only an explicit pre-dispatch
+        # rejection permits this mutation to be retried.
+        assert response.text == "transaction owner unavailable before dispatch"
+        assert response.headers["Retry-After"] == "1"
+        return None
+
+
+def _assert_transform_savepoint(stateful_api, table_name, *, recover=None):
     stateful_api.batch_write(
         table_name,
         inserts={"account:alice": {"name": "Alice", "balance": 1000}},
@@ -1001,7 +1059,14 @@ def test_session_transform_savepoint_rollback(stateful_api):
     )
     assert staged_second["status"] == "staged"
 
-    rolled_back = stateful_api.rollback_transaction_savepoint(txn_id, savepoint_id)
+    if recover is not None:
+        stateful_api = recover(txn_id, savepoint_id)
+        rolled_back = wait_until(
+            lambda: _try_rollback(stateful_api, txn_id, savepoint_id), timeout_s=40
+        )
+    else:
+        rolled_back = stateful_api.rollback_transaction_savepoint(txn_id, savepoint_id)
+    assert rolled_back is not None
     assert rolled_back["status"] == "rolled_back"
     assert rolled_back["transaction_id"] == txn_id
     assert rolled_back["savepoint_id"] == savepoint_id
@@ -1013,6 +1078,7 @@ def test_session_transform_savepoint_rollback(stateful_api):
     updated = stateful_api.lookup_key(table_name, "account:alice")
     assert updated["balance"] == 1100
     assert "rolled_back" not in updated
+    return txn_id
 
 
 def test_session_explicit_read_write_commit(stateful_api):
@@ -1099,19 +1165,39 @@ def test_session_stage_read_version_conflict(stateful_api):
     assert str(conflict["conflict"]["current_version"]) != original_version
 
 
+@both_replication_backends
+def test_replicated_session_mutations_across_gateways(
+    three_by_three_backup_cluster, monkeypatch, request
+):
+    cluster = three_by_three_backup_cluster
+    monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_urls[0])
+    monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
+    owner = request.getfixturevalue("stateful_api")
+    writer, finisher = (
+        type(owner)(owner.s, url, None) for url in cluster.data_api_urls[1:]
+    )
+    first, second = _create_replicated_occ_tables(cluster, owner.s)
+    _assert_session_delete_abort(owner, first, writer, finisher)
+    _assert_session_mixed_commit(owner, second, writer, finisher)
+
+
 def test_session_stage_delete_abort(stateful_api):
     table_name = _create_table(stateful_api, "session_delete_abort")
 
-    stateful_api.batch_write(
+    _assert_session_delete_abort(stateful_api, table_name, stateful_api, stateful_api)
+
+
+def _assert_session_delete_abort(owner, table_name, writer, finisher):
+    owner.batch_write(
         table_name,
         inserts={"doc:1": {"title": "alpha"}, "doc:2": {"title": "beta"}},
         sync_level="write",
     )
 
-    session = stateful_api.begin_transaction_session(sync_level="write")
+    session = owner.begin_transaction_session(sync_level="write")
     txn_id = session["transaction_id"]
 
-    staged_delete = stateful_api.stage_transaction_delete(
+    staged_delete = writer.stage_transaction_delete(
         txn_id,
         table_name=table_name,
         key="doc:1",
@@ -1119,13 +1205,13 @@ def test_session_stage_delete_abort(stateful_api):
     assert staged_delete["status"] == "staged"
     assert staged_delete["transaction_id"] == txn_id
 
-    aborted = stateful_api.abort_transaction_session(txn_id)
+    aborted = finisher.abort_transaction_session(txn_id)
     assert aborted["status"] == "aborted"
     assert aborted["transaction_id"] == txn_id
 
-    preserved = stateful_api.lookup_key(table_name, "doc:1")
+    preserved = owner.lookup_key(table_name, "doc:1")
     assert preserved["title"] == "alpha"
-    assert stateful_api.lookup_key(table_name, "doc:2")["title"] == "beta"
+    assert owner.lookup_key(table_name, "doc:2")["title"] == "beta"
 
 
 def test_session_stage_delete_commit(stateful_api):
@@ -1160,7 +1246,11 @@ def test_session_stage_delete_commit(stateful_api):
 def test_session_mixed_read_write_delete_commit(stateful_api):
     table_name = _create_table(stateful_api, "session_mixed")
 
-    stateful_api.batch_write(
+    _assert_session_mixed_commit(stateful_api, table_name, stateful_api, stateful_api)
+
+
+def _assert_session_mixed_commit(owner, table_name, writer, finisher):
+    owner.batch_write(
         table_name,
         inserts={
             "doc:1": {"title": "alpha", "version": 1},
@@ -1169,13 +1259,13 @@ def test_session_mixed_read_write_delete_commit(stateful_api):
         sync_level="write",
     )
 
-    _, version = stateful_api.lookup_key_with_version(table_name, "doc:1")
+    _, version = owner.lookup_key_with_version(table_name, "doc:1")
     assert version is not None
 
-    session = stateful_api.begin_transaction_session(sync_level="write")
+    session = owner.begin_transaction_session(sync_level="write")
     txn_id = session["transaction_id"]
 
-    read_status, read_result = stateful_api.stage_transaction_read(
+    read_status, read_result = writer.stage_transaction_read(
         txn_id,
         table_name=table_name,
         key="doc:1",
@@ -1184,7 +1274,7 @@ def test_session_mixed_read_write_delete_commit(stateful_api):
     assert read_status == 200
     assert read_result["snapshot"]["document"]["title"] == "alpha"
 
-    staged_write = stateful_api.stage_transaction_write(
+    staged_write = writer.stage_transaction_write(
         txn_id,
         table_name=table_name,
         key="doc:3",
@@ -1192,25 +1282,26 @@ def test_session_mixed_read_write_delete_commit(stateful_api):
     )
     assert staged_write["status"] == "staged"
 
-    staged_delete = stateful_api.stage_transaction_delete(
+    staged_delete = writer.stage_transaction_delete(
         txn_id,
         table_name=table_name,
         key="doc:2",
     )
     assert staged_delete["status"] == "staged"
 
-    status, result = stateful_api.commit_transaction_session(txn_id)
+    status, result = finisher.commit_transaction_session(txn_id)
     assert_committed_response(status, result)
     assert result["tables"][table_name]["inserted"] == 1
     assert result["tables"][table_name]["deleted"] == 1
 
-    preserved = stateful_api.lookup_key(table_name, "doc:1")
+    preserved = owner.lookup_key(table_name, "doc:1")
     assert preserved["title"] == "alpha"
-    inserted = stateful_api.lookup_key(table_name, "doc:3")
+    inserted = owner.lookup_key(table_name, "doc:3")
     assert inserted["title"] == "gamma"
     assert inserted["source"] == "doc:1"
-    with pytest.raises(requests.HTTPError):
-        stateful_api.lookup_key(table_name, "doc:2")
+    with pytest.raises(requests.HTTPError) as deleted:
+        owner.lookup_key(table_name, "doc:2")
+    assert deleted.value.response.status_code == 404
 
 
 def _put_enrichment(stateful_api, table: str, name: str, config: dict) -> None:

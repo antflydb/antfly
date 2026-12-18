@@ -16711,20 +16711,20 @@ pub const ApiHttpServer = struct {
                 state.needs_adoption = true;
                 return error.SqlPeerUnavailable;
             }
-            _ = try self.tryAdoptSession(txn_id);
-            return null;
+            if (try self.tryAdoptSession(txn_id)) return null;
+            return error.SessionOwnerUnavailableBeforeDispatch;
         };
         const uri = try std.fmt.allocPrint(self.alloc, "{s}{s}", .{ base_uri, req.uri });
         defer self.alloc.free(uri);
         var outgoing = req;
         outgoing.uri = uri;
         var delivery: http_common.RequestDeliveryTracker = .{};
+        outgoing.delivery_tracker = &delivery;
         var budget_headers: [4]http_common.RequestHeader = undefined;
         var budget_buffer: [20]u8 = undefined;
         if (sql) |state| {
             outgoing.timeout_ms = try state.control.timeoutMs();
             outgoing.cancellation = state.control.cancellation;
-            outgoing.delivery_tracker = &delivery;
             if (state.propagate_execution_deadline) {
                 @memcpy(budget_headers[0..req.headers.len], req.headers);
                 budget_headers[req.headers.len] = .{
@@ -16741,8 +16741,17 @@ pub const ApiHttpServer = struct {
             if (sql) |state| {
                 state.needs_adoption = true;
                 return sqlForwardFailure(err, delivery.load());
-            } else if (try self.tryAdoptSession(txn_id)) return null;
-            return err;
+            }
+            // Adoption transfers the durable session, including any work
+            // accepted before a lost reply. Never execute that mutation twice.
+            if (req.method != .GET and delivery.load() != .not_sent)
+                return error.SessionWriteOutcomeUnknown;
+            switch (err) {
+                error.Canceled, error.Cancelled, error.DeadlineExceeded, error.OutOfMemory => return err,
+                else => {},
+            }
+            if (try self.tryAdoptSession(txn_id)) return null;
+            return error.SessionOwnerUnavailableBeforeDispatch;
         };
     }
 
@@ -51077,7 +51086,7 @@ test "api http server enforces session adoption timeout when configured" {
     var server = try ApiHttpServer.initWithConfig(
         alloc,
         .{
-            .session_store_path = session_path,
+            .session_store = &durable,
             .session_router = router.iface(),
             .session_executor = FailingExecutor.executor(),
             .session_owner_lease_ttl_ns = std.time.ns_per_s,

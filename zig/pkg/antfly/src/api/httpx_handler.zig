@@ -2363,7 +2363,13 @@ pub const AntflyApiHandler = struct {
         body: []const u8,
     ) !?httpx.Response {
         if (ctx.request.method == .GET or ctx.header("X-Antfly-SQL-Fence") == null)
-            return self.forwardResolvedTransactionSession(ctx, txn_id, body, .lookup, null);
+            return self.forwardResolvedTransactionSession(ctx, txn_id, body, .lookup, null) catch |err| switch (err) {
+                error.SessionOwnerUnavailableBeforeDispatch => {
+                    try ctx.setHeader("Retry-After", "1");
+                    return try textResponse(ctx, 503, "transaction owner unavailable before dispatch");
+                },
+                else => return try sessionInspectionFailure(ctx, err),
+            };
         if (self.api_server.cfg.session_router == null or !self.api_server.hasSessionForwardTransport()) return null;
         const owner = self.runDurableSQLRouting(ctx.io, ApiHttpServer.sessionRoutingOwner, .{ self.api_server, txn_id, operationContext(ctx, null) }) catch |err| switch (err) {
             error.SqlWriteCapacityUnavailable => return try sqlRoutingOverloadedResponse(ctx),
@@ -28866,10 +28872,14 @@ test "httpx SQL connection routes preserve settings and retire prepared resource
         }
         fn execute(raw: *anyopaque, _: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
             const peer: *@This() = @ptrCast(@alignCast(raw));
-            try std.testing.expectEqualStrings(ApiHttpServer.sql_peer_hop_value, req.header(ApiHttpServer.sql_peer_hop_header).?);
-            const budget = req.header(@import("antfly_public_limits").Execution.timeout_header).?;
-            try std.testing.expectEqual(req.timeout_ms.?, try std.fmt.parseUnsigned(u32, budget, 10));
-            try std.testing.expect(req.timeout_ms.? <= 5000);
+            if (req.header(ApiHttpServer.sql_peer_hop_header)) |hop| {
+                try std.testing.expectEqualStrings(ApiHttpServer.sql_peer_hop_value, hop);
+                const budget = req.header(@import("antfly_public_limits").Execution.timeout_header).?;
+                try std.testing.expectEqual(req.timeout_ms.?, try std.fmt.parseUnsigned(u32, budget, 10));
+                try std.testing.expect(req.timeout_ms.? <= 5000);
+            } else {
+                try std.testing.expect(std.mem.endsWith(u8, req.uri, "/stage"));
+            }
             if (!peer.reached_peer) {
                 req.delivery_tracker.?.markNotSent();
                 return error.ConnectionRefused;
@@ -28917,6 +28927,31 @@ test "httpx SQL connection routes preserve settings and retire prepared resource
     try std.testing.expectEqual(@as(u16, 503), unavailable.status.code);
     try std.testing.expect(unavailable.headers.get("X-Antfly-SQL-Completion") != null);
     try std.testing.expect(!(try AntflyApiHandler.requestCompletion(&unsent_ctx)).unknown);
+
+    // Ordinary HTTP sessions must also distinguish unavailable owners
+    // from a lost reply after the remote side could have staged a write.
+    var stage_request = try httpx.Request.init(a, .POST, "http://localhost/db/v1/transactions/test/stage");
+    defer stage_request.deinit();
+    const staged = try server.txn_sessions.begin(a, .{}, 7);
+    peer.id = staged.txn_id;
+    peer.expiry = staged.begin_timestamp + 2 * std.time.ns_per_s;
+    var retry_ctx = httpx.Context.init(a, std.testing.io, &stage_request);
+    defer retry_ctx.deinit();
+    var retry = (try handler.forwardTransactionSession(&retry_ctx, staged.txn_id, "{}")).?;
+    defer retry.deinit();
+    try std.testing.expectEqual(@as(u16, 503), retry.status.code);
+    try std.testing.expectEqualStrings("1", retry.headers.get("Retry-After").?);
+    try std.testing.expectEqual(@as(?u64, 7), try server.txn_sessions.getOwnerNodeId(a, staged.txn_id));
+    peer.reached_peer = true;
+    var lost_ctx = httpx.Context.init(a, std.testing.io, &stage_request);
+    defer lost_ctx.deinit();
+    var lost = (try handler.forwardTransactionSession(&lost_ctx, staged.txn_id, "{}")).?;
+    defer lost.deinit();
+    try std.testing.expectEqual(@as(u16, 503), lost.status.code);
+    try std.testing.expect(lost.headers.get("Retry-After") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lost.body.?, "outcome is unknown") != null);
+    try std.testing.expectEqual(@as(?u64, 2), try server.txn_sessions.getOwnerNodeId(a, staged.txn_id));
+    peer.reached_peer = false;
 
     const remote = try server.txn_sessions.begin(a, .{ .sql = .{
         .database = "default",
