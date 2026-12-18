@@ -115,6 +115,8 @@ A member of the named successor calls `ReplicaLog.installSuccessor` with a priva
 
 Replay retains request receipts and slot numbers across epochs. Application consumes each terminal entry as a no-op at its original epoch and index. Metadata job grants acquired at or before the inherited cut expire. The successor must commit a fresh grant before a worker can publish, including on a retained member with an existing metadata projection.
 
+The [cold successor test](src/contracts.zig) drives 16 epochs with two of three voters online. Each new majority installs from separate cold donors. The sequence includes disjoint replacements, overlapping replacements and reuse of an earlier roster. It checks receipt conflicts, original slot epochs, sealed donors and rejection of delayed votes before any WAL append. This deterministic history complements the per-record crash tests. It does not model all concurrent reconfiguration schedules.
+
 For catalog-driven transitions, a planned seal also commits the digest of
 the ordered predecessor and successor physical-root assignments. The
 proposer checks support from a live quorum before issuing this terminal

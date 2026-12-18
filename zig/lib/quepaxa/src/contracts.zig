@@ -2353,3 +2353,78 @@ test "an ordered imported prefix survives successor installation and cold reopen
     expected.snapshot_base = null;
     try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverInstalled(a, &successor_wal, expected));
 }
+
+test "cold successor majorities preserve receipts and fence delayed votes across reused rosters" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    const rosters = [_][3]u64{ .{ 1, 2, 3 }, .{ 2, 3, 4 }, .{ 5, 6, 7 }, .{ 7, 1, 8 } };
+    const generations = 16;
+    var wals: [generations][2]TestWal = @splat(@splat(.{ .allocator = a }));
+    defer for (&wals) |*pair| {
+        for (pair) |*wal| wal.deinit();
+    };
+    var configs: [generations][2]Log.Config = undefined;
+    var delayed: [rosters.len]Log.Request = undefined;
+    var rng = std.Random.DefaultPrng.init(443);
+    for (0..generations) |i| {
+        const roster = i % rosters.len;
+        const members = rosters[roster];
+        var pair: [2]Log = undefined;
+        var opened: usize = 0;
+        defer for (pair[0..opened]) |*replica| replica.deinit();
+        for (&pair, 0..) |*replica, k| {
+            const wal = &wals[i][k];
+            replica.* = if (i == 0)
+                try Log.create(a, wal, .{ .group = 19, .node = members[k], .members = members, .epoch = 1, .ordered_membership = true })
+            else blk: {
+                // The two successors use different cold donors. No live
+                // proposer or third voter participates in the transfer.
+                const d = (i + k) % 2;
+                var donor = try Log.recover(a, &wals[i - 1][d], configs[i - 1][d]);
+                defer donor.deinit();
+                try std.testing.expectError(error.ConfigurationSealed, donor.propose(2 * i + 1, Log.digest(i + 1, "edit")));
+                break :blk try Log.installSuccessor(a, wal, &donor, members[k], members);
+            };
+            opened += 1;
+            configs[i][k] = replica.config;
+            try std.testing.expectEqual(i, replica.inherited_cuts.items.len);
+            for (0..i) |prior| {
+                const request_id = prior + 1;
+                try std.testing.expectEqual(@as(?u64, 2 * prior + 1), try replica.receipt(request_id, Log.digest(request_id, "edit")));
+                try std.testing.expectError(error.RequestConflict, replica.receipt(request_id, Log.digest(request_id, "changed")));
+            }
+        }
+        if (i >= rosters.len) {
+            const before = wals[i][1].rows.items.len;
+            try std.testing.expectError(error.WrongSlot, pair[1].record(delayed[roster]));
+            try std.testing.expectEqual(before, wals[i][1].rows.items.len);
+        }
+        const stop = try qp.membership.encode(a, i + 2, &rosters[(roster + 1) % rosters.len]);
+        defer a.free(stop);
+        for ([_][]const u8{ "edit", stop }, 0..) |data, offset| {
+            const index = 2 * i + 1 + offset;
+            const request = if (offset == 0) i + 1 else 0;
+            const value = if (offset == 0) Log.digest(request, data) else Log.sealDigest(data);
+            for (&pair) |*replica| try replica.retain(value, request, data);
+            var proposer = try pair[0].propose(index, value);
+            for (&pair, 0..) |*replica, k| {
+                const vote = try proposer.request(replica.local, rng.random());
+                if (k == 1 and offset == 0) delayed[roster] = vote;
+                const reply = try replica.record(vote);
+                const action = try pair[0].receive(&proposer, replica.config.node, reply);
+                if (k == 0) try std.testing.expect(action == .wait) else try std.testing.expectEqual(value, action.decide);
+            }
+            try pair[1].catchUp(members[0], try pair[1].slot(index), value, request, data);
+            try std.testing.expectEqual(pair[0].prefix_hash, pair[1].prefix_hash);
+        }
+    }
+    for (0..2) |k| {
+        var recovered = try Log.recover(a, &wals[generations - 1][k], configs[generations - 1][k]);
+        defer recovered.deinit();
+        for (0..2 * generations) |i| {
+            const position = try recovered.committedPosition(i + 1);
+            try std.testing.expectEqual(i / 2 + 1, position.epoch);
+            if (i % 2 == 0) try std.testing.expectEqual(Log.digest(i / 2 + 1, "edit"), position.value);
+        }
+    }
+}
