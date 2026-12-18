@@ -671,6 +671,15 @@ rekeyed the retained AFB2 fixture from XChaCha20-Poly1305 to AES-256-GCM
 and verified the same inspection result with no writable staging directory.
 [Portable recovery cases](e2e/antfly/test_encrypted_volume_recovery.py)
 
+On macOS arm64 the local CLI `5fbe0fb171ee` passed both standby profiles
+with HAProxy 3.5.0 linked to OpenSSL 4.1.0 and the OpenSSL 3.5.9 control
+client. Both rejected X25519 and X25519MLKEM768. The strict profile
+also rejected an RSA leaf signed by the same ML-DSA-87 issuer as its
+accepted leaf. After removing the retired issuer it repeated all three
+controls with the replacement issuer, then replicated and promoted.
+Each control first verified that a compatible client could reach the
+test proxy. This drill uses loopback and disposable private issuers.
+
 The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
 passed scratchless portable recovery with AES-256-GCM and
 XChaCha20-Poly1305 in 6.26 seconds. Each case deleted the source table
@@ -2745,6 +2754,20 @@ signature policy additionally requires ML-DSA-87 chain and handshake
 evidence and rejection of classical signatures. Optional rejection and
 chain flags must be booleans. A hop that negotiated X25519MLKEM768
 cannot also claim to have rejected it.
+
+For a rotation drill, pin an `issuer_rotation` object on each affected
+plan hop. Set `cutover_at` to the UTC time the old issuer was removed
+(`YYYY-MM-DDTHH:MM:SSZ`), `active_spki_sha256` to the current issuer
+key fingerprint and `retired_spki_sha256` to the complete nonempty list
+of retired key fingerprints. Use lowercase hex SHA-256 of DER-encoded
+SubjectPublicKeyInfo. In the corresponding observation, provide
+`issuer_rotation.active_spki_sha256` from the accepted peer chain and
+`issuer_rotation.rejected_spki_sha256` from independent rejection tests
+against each retired issuer. Use otherwise valid chains for those tests.
+The oldest observation must be at or after cutover. The checker rejects
+missing, extra or duplicate keys and refuses to count the active issuer
+as retired. Omitting rotation from both inputs qualifies only the TLS
+policy. [Example rotation](../scripts/test_transport.py)
 
 The offline check emits a receipt with both input digests on success.
 The operator must authenticate the collector and establish inventory

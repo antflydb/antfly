@@ -1434,39 +1434,43 @@ def test_standby_requires_hybrid_tls_with_private_ca(
         text=True,
         timeout=10,
     )
-    if groups.returncode or group not in groups.stdout.strip().split(":"):
-        pytest.skip(f"The OpenSSL command must support {group}")
+    required_groups = {group, "X25519MLKEM768"}
+    if groups.returncode or not required_groups.issubset(
+        groups.stdout.strip().split(":")
+    ):
+        pytest.skip("Standby TLS qualification requires ML-KEM-1024 and ML-KEM-768")
 
-    cert = tmp_path / "ca.pem"
-    key = tmp_path / "private.pem"
-    subprocess.run(
-        [
-            openssl,
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-subj",
-            "/CN=localhost",
-            "-addext",
-            "subjectAltName=DNS:localhost",
-            "-days",
-            "1",
-            "-keyout",
-            str(key),
-            "-out",
-            str(cert),
-        ],
-        check=True,
-        capture_output=True,
-        timeout=15,
-    )
-    pem = tmp_path / "proxy.pem"
-    pem.write_bytes(cert.read_bytes() + key.read_bytes())
-    trusted_ca = cert
-    trusted_pem = pem
-    if pq_authentication:
+    if not pq_authentication:
+        cert = tmp_path / "ca.pem"
+        key = tmp_path / "private.pem"
+        subprocess.run(
+            [
+                openssl,
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "subjectAltName=DNS:localhost",
+                "-days",
+                "1",
+                "-keyout",
+                str(key),
+                "-out",
+                str(cert),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=15,
+        )
+        pem = tmp_path / "proxy.pem"
+        pem.write_bytes(cert.read_bytes() + key.read_bytes())
+        trusted_ca = cert
+        trusted_pem = pem
+    else:
         signatures = subprocess.run(
             [openssl, "list", "-tls-signature-algorithms"],
             capture_output=True,
@@ -1478,13 +1482,16 @@ def test_standby_requires_hybrid_tls_with_private_ca(
         ):
             pytest.skip("The OpenSSL command must support ML-DSA-87 in TLS")
 
-        def issue_identity(name: str) -> tuple[Path, Path]:
+        def issue_identity(name: str) -> tuple[Path, Path, Path]:
             issuer = tmp_path / f"{name}-ca.pem"
             ca_key = tmp_path / f"{name}-ca-key.pem"
-            leaf_request = tmp_path / f"{name}-leaf-request.pem"
-            leaf_cert = tmp_path / f"{name}-leaf.pem"
-            leaf_key = tmp_path / f"{name}-leaf-key.pem"
-            commands = (
+
+            def run(command: list[str]) -> None:
+                subprocess.run(
+                    [openssl, *command], check=True, capture_output=True, timeout=15
+                )
+
+            run(
                 [
                     "req",
                     "-x509",
@@ -1501,51 +1508,61 @@ def test_standby_requires_hybrid_tls_with_private_ca(
                     str(ca_key),
                     "-out",
                     str(issuer),
-                ],
-                [
-                    "req",
-                    "-new",
-                    "-newkey",
-                    "ML-DSA-87",
-                    "-nodes",
-                    "-subj",
-                    "/CN=localhost",
-                    "-addext",
-                    "subjectAltName=DNS:localhost",
-                    "-keyout",
-                    str(leaf_key),
-                    "-out",
-                    str(leaf_request),
-                ],
-                [
-                    "x509",
-                    "-req",
-                    "-in",
-                    str(leaf_request),
-                    "-CA",
-                    str(issuer),
-                    "-CAkey",
-                    str(ca_key),
-                    "-set_serial",
-                    "2",
-                    "-days",
-                    "1",
-                    "-copy_extensions",
-                    "copy",
-                    "-out",
-                    str(leaf_cert),
-                ],
+                ]
             )
-            for command in commands:
-                subprocess.run(
-                    [openssl, *command], check=True, capture_output=True, timeout=15
-                )
-            identity = tmp_path / f"{name}-proxy.pem"
-            identity.write_bytes(leaf_cert.read_bytes() + leaf_key.read_bytes())
-            return issuer, identity
 
-        trusted_ca, trusted_pem = issue_identity("original")
-        replacement_ca, replacement_pem = issue_identity("replacement")
+            # Both leaves chain to the same trusted issuer. A rejected RSA
+            # leaf must not be explainable by a missing root in the bundle.
+            def leaf(algorithm: str, serial: int) -> Path:
+                stem = f"{name}-{serial}"
+                leaf_request = tmp_path / f"{stem}-leaf-request.pem"
+                leaf_cert = tmp_path / f"{stem}-leaf.pem"
+                leaf_key = tmp_path / f"{stem}-leaf-key.pem"
+                commands = (
+                    [
+                        "req",
+                        "-new",
+                        "-newkey",
+                        algorithm,
+                        "-nodes",
+                        "-subj",
+                        "/CN=localhost",
+                        "-addext",
+                        "subjectAltName=DNS:localhost",
+                        "-keyout",
+                        str(leaf_key),
+                        "-out",
+                        str(leaf_request),
+                    ],
+                    [
+                        "x509",
+                        "-req",
+                        "-in",
+                        str(leaf_request),
+                        "-CA",
+                        str(issuer),
+                        "-CAkey",
+                        str(ca_key),
+                        "-set_serial",
+                        str(serial),
+                        "-days",
+                        "1",
+                        "-copy_extensions",
+                        "copy",
+                        "-out",
+                        str(leaf_cert),
+                    ],
+                )
+                for command in commands:
+                    run(command)
+                identity = tmp_path / f"{stem}-proxy.pem"
+                identity.write_bytes(leaf_cert.read_bytes() + leaf_key.read_bytes())
+                return identity
+
+            return issuer, leaf("ML-DSA-87", 2), leaf("rsa:2048", 3)
+
+        trusted_ca, trusted_pem, trusted_rsa = issue_identity("original")
+        replacement_ca, replacement_pem, replacement_rsa = issue_identity("replacement")
         overlapping_ca = tmp_path / "overlapping-ca.pem"
         overlapping_ca.write_bytes(
             trusted_ca.read_bytes() + replacement_ca.read_bytes()
@@ -1579,6 +1596,14 @@ def test_standby_requires_hybrid_tls_with_private_ca(
     cases = [
         ("classical_group", "X25519", trusted_ca, trusted_pem, trusted_ca, "TlsAlert"),
         (
+            "weaker_hybrid",
+            "X25519MLKEM768",
+            trusted_ca,
+            trusted_pem,
+            trusted_ca,
+            "TlsAlert",
+        ),
+        (
             "untrusted_ca",
             group,
             trusted_ca,
@@ -1588,7 +1613,16 @@ def test_standby_requires_hybrid_tls_with_private_ca(
         ),
     ]
     if pq_authentication:
-        cases.append(("classical_identity", group, cert, pem, trusted_ca, "TlsAlert"))
+        cases.append(
+            (
+                "classical_identity",
+                group,
+                trusted_ca,
+                trusted_rsa,
+                trusted_ca,
+                "TlsAlert",
+            )
+        )
     cases.append(("trusted", group, trusted_ca, trusted_pem, trusted_ca, None))
     if pq_authentication:
         cases.extend(
@@ -1616,6 +1650,32 @@ def test_standby_requires_hybrid_tls_with_private_ca(
                     trusted_pem,
                     replacement_ca,
                     "TlsCertificateNotVerified",
+                ),
+                # Recheck the policy with the new trust bundle. Each control
+                # has a working proxy and a single incompatible property.
+                (
+                    "replacement_classical_identity",
+                    group,
+                    replacement_ca,
+                    replacement_rsa,
+                    replacement_ca,
+                    "TlsAlert",
+                ),
+                (
+                    "replacement_classical_group",
+                    "X25519",
+                    replacement_ca,
+                    replacement_pem,
+                    replacement_ca,
+                    "TlsAlert",
+                ),
+                (
+                    "replacement_weaker_hybrid",
+                    "X25519MLKEM768",
+                    replacement_ca,
+                    replacement_pem,
+                    replacement_ca,
+                    "TlsAlert",
                 ),
                 (
                     "replacement",

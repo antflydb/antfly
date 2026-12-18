@@ -236,3 +236,61 @@ def test_closed_proxy_cycle_cannot_replace_a_terminal_server(inputs):
     data["hops"][-1]["connection_id"] = "other"
     with pytest.raises(ValueError, match="terminal server"):
         verify(plan, data, NOW)
+
+
+@pytest.fixture
+def rotation(inputs):
+    plan, data = inputs
+    plan["hops"][1]["issuer_rotation"] = {
+        "cutover_at": "2026-12-17T11:59:00Z",
+        "active_spki_sha256": "a" * 64,
+        "retired_spki_sha256": ["b" * 64, "c" * 64],
+    }
+    data["hops"][1]["issuer_rotation"] = {
+        "active_spki_sha256": "a" * 64,
+        "rejected_spki_sha256": ["c" * 64, "b" * 64],
+    }
+    return plan, data
+
+
+def test_post_cutover_issuer_receipt_is_scoped_to_one_hop(rotation):
+    result = verify(*rotation, NOW)
+    ingress, backend = result["verified_hops"]
+    assert "issuer_rotation" not in ingress
+    assert backend["issuer_rotation"] == {
+        "cutover_at": "2026-12-17T11:59:00Z",
+        "active_spki_sha256": "a" * 64,
+        "rejected_spki_sha256": ["b" * 64, "c" * 64],
+    }
+
+
+@pytest.mark.parametrize(
+    "index,field,value",
+    [
+        (0, "cutover_at", "2026-12-17T11:59:01Z"),
+        (0, "cutover_at", None),
+        (0, "active_spki_sha256", []),
+        (0, "active_spki_sha256", "b" * 64),
+        (0, "retired_spki_sha256", []),
+        (0, "retired_spki_sha256", ["b" * 64, "b" * 64]),
+        (0, "retired_spki_sha256", ["z" * 64]),
+        (1, "active_spki_sha256", "b" * 64),
+        (1, "rejected_spki_sha256", ["c" * 64]),
+        (1, "rejected_spki_sha256", ["b" * 64, "c" * 64, "a" * 64]),
+        (1, "rejected_spki_sha256", ["b" * 64, "c" * 64, "b" * 64]),
+        (1, "rejected_spki_sha256", True),
+        (1, "unplanned", True),
+    ],
+)
+def test_invalid_issuer_rotation(rotation, index, field, value):
+    rotation[index]["hops"][1]["issuer_rotation"][field] = value
+    with pytest.raises(ValueError):
+        verify(*rotation, NOW)
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_issuer_rotation_must_be_pinned_and_observed_on_same_hop(rotation, index):
+    ingress, upstream = rotation[index]["hops"]
+    ingress["issuer_rotation"] = upstream.pop("issuer_rotation")
+    with pytest.raises(ValueError, match="paired issuer rotation"):
+        verify(*rotation, NOW)

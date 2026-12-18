@@ -29,6 +29,7 @@ paths, or establish that an untested client enforces the same policy.
 import argparse
 import hashlib
 import json
+import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,6 +44,7 @@ _GROUPS = {
 }
 _IDENTITY = {"id", "channel", "client", "server", "endpoint"}
 _OBSERVATION = _IDENTITY | {
+    "issuer_rotation",
     "connection_id",
     "observed_at",
     "key_exchange",
@@ -100,13 +102,50 @@ def _hops(data, plan=False):
         if not plan and hop.keys() - _OBSERVATION:
             raise ValueError("unexpected transport observation fields")
         if plan and (
-            hop.keys() != _IDENTITY | {"policy"}
+            hop.keys() - {"issuer_rotation"} != _IDENTITY | {"policy"}
             or not isinstance(hop["policy"], str)
             or hop["policy"] not in _GROUPS
         ):
             raise ValueError("invalid hop policy")
         result[hop["id"]] = hop
     return result
+
+
+def _issuer_rotation(hop, row, observed):
+    """Bind the successful chain and every retired issuer control to this hop."""
+    if "issuer_rotation" not in hop and "issuer_rotation" not in row:
+        return {}
+    pins = hop.get("issuer_rotation")
+    actual = row.get("issuer_rotation")
+    if (
+        not isinstance(pins, dict)
+        or pins.keys() != {"cutover_at", "active_spki_sha256", "retired_spki_sha256"}
+        or not isinstance(actual, dict)
+        or actual.keys() != {"active_spki_sha256", "rejected_spki_sha256"}
+    ):
+        raise ValueError("expected paired issuer rotation plan and observations")
+    active = pins["active_spki_sha256"]
+    retired = string_set(pins["retired_spki_sha256"])
+    if (
+        not retired
+        or not isinstance(active, str)
+        or active in retired
+        or any(not re.fullmatch("[0-9a-f]{64}", key) for key in retired | {active})
+    ):
+        raise ValueError("invalid active or retired issuer pin")
+    if (
+        observed < timestamp(pins["cutover_at"])
+        or actual["active_spki_sha256"] != active
+        or string_set(actual["rejected_spki_sha256"]) != retired
+    ):
+        raise ValueError("issuer rotation evidence does not cover the planned cutover")
+    return {
+        "issuer_rotation": {
+            "cutover_at": pins["cutover_at"],
+            "active_spki_sha256": active,
+            "rejected_spki_sha256": sorted(retired),
+        }
+    }
 
 
 def verify(plan, evidence, now=None):
@@ -166,7 +205,8 @@ def verify(plan, evidence, now=None):
         if not _text(connection) or connection in connections:
             raise ValueError(f"missing or reused connection for {name}")
         connections.add(connection)
-        elapsed = (now - timestamp(row.get("observed_at"))).total_seconds()
+        observed = timestamp(row.get("observed_at"))
+        elapsed = (now - observed).total_seconds()
         if not 0 <= elapsed <= age:
             raise ValueError(f"stale or future evidence for {name}")
         # A weaker minimum can omit the stricter controls, but evidence
@@ -204,6 +244,7 @@ def verify(plan, evidence, now=None):
                 "policy": policy,
                 "observed_at": row["observed_at"],
                 "key_exchange": group,
+                **_issuer_rotation(hop, row, observed),
             }
         )
     return {
