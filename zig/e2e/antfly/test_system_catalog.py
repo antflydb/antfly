@@ -1875,6 +1875,19 @@ def test_distributed_sql_login_defaults_survive_cold_catalog(
         def sql(origin, statement):
             return _execute_distributed_sql(cluster, session, origin, statement)
 
+        def setting(origin, mutation):
+            response = session.post(origin + "/settings", json=mutation, timeout=20)
+            assert response.status_code == 200, (response.text, cluster.debug_logs())
+            return response.json()
+
+        definition = {
+            "name": "app.region",
+            "kind": "string",
+            "default": {"string": "west"},
+        }
+        setting(initial, {"put": definition})
+        read_setting = "SELECT current_setting('app.region')"
+        assert sql(reader, read_setting)["rows"] == [["west"]]
         sql(initial, f"CREATE DATABASE {database}")
         sql(initial, f"ALTER DATABASE {database} SET statement_timeout TO '0ms'")
         old = connect(initial)
@@ -1889,6 +1902,14 @@ def test_distributed_sql_login_defaults_survive_cold_catalog(
             f"ALTER ROLE admin IN DATABASE {database} SET statement_timeout TO '15000ms'",
         )
         cluster.restart_cold_majority(metadata=True)
+        assert sql(reader, read_setting)["rows"] == [["west"]]
+        setting(reader, {"drop": "app.region"})
+        missing = session.post(
+            initial + "/sql", json={"statement": read_setting}, timeout=20
+        )
+        assert missing.status_code == 400 and missing.json()["code"] == "42704", (
+            missing.text
+        )
         assert timeout(initial, connect(initial)) == "15s"
         sql(initial, f"ALTER ROLE admin IN DATABASE {database} RESET statement_timeout")
         assert timeout(reader, connect(reader)) == inherited
