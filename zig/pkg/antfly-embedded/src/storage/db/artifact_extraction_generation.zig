@@ -190,6 +190,19 @@ pub const Plan = struct {
         }
         return changed;
     }
+    /// Selection mirrors the root manifest at its public key. Authenticate
+    /// that exact value against the private generation before preparing replay.
+    /// The committing transaction must still fence state and directory progress.
+    pub fn requireStagedRoot(self: *const Plan, alloc: std.mem.Allocator, txn: anytype, expected: []const u8) !void {
+        const state = self.core.load(txn) catch |err| if (err == error.NotFound) return error.ArtifactPublicationPending else return err;
+        if (state.retiring) return error.EnrichmentSourceChanged;
+        if (!std.meta.eql(state.progress, self.core.spec.output)) return error.ArtifactPublicationPending;
+        if (!std.meta.eql(try self.directoryProgress(txn), state.progress)) return error.ArtifactCatalogCorrupt;
+        const view: View(@TypeOf(txn.*)) = .{ .txn = txn, .plan = self.* };
+        const root = (try view.get(alloc, "root")) orelse return error.ArtifactCatalogCorrupt;
+        if (!std.mem.eql(u8, root, expected)) return error.InvalidBatchRequest;
+    }
+
     pub fn publish(self: *const Plan, txn: anytype, expected_head: ?Digest, guard: anytype) !bool {
         if (!std.meta.eql(try self.directoryProgress(txn), self.core.spec.output)) return error.ArtifactPublicationPending;
         return self.core.publish(txn, expected_head, guard);

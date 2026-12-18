@@ -602,6 +602,12 @@ pub const Fence = struct {
     next_count: u32,
     upstream_key: ?[]const u8 = null,
     generation_state_key: ?[]const u8 = null,
+    extraction_directory: ?struct {
+        progress: []const u8,
+        intent: []const u8,
+        receipt: []const u8,
+        repair: []const u8,
+    } = null,
     generation_spec: ?@import("artifact_chunk_generation.zig").Spec = null,
     upstream_certificate: ?@import("artifact_producer_provenance.zig").ArtifactCertificate = null,
 
@@ -624,6 +630,16 @@ pub const Fence = struct {
             const raw = txn.get(self.generation_state_key.?) catch |err| if (err == error.NotFound) return error.ArtifactPublicationPending else return err;
             const state = @import("artifact_chunk_generation.zig").State.decode(raw) catch return error.ArtifactCatalogCorrupt;
             if (state.retiring or !std.meta.eql(state.spec, spec) or !std.meta.eql(state.progress, spec.output)) return error.ArtifactPublicationPending;
+            if (self.extraction_directory) |directory| {
+                const progress = txn.get(directory.progress) catch |err| if (err == error.NotFound) return error.ArtifactPublicationPending else return err;
+                if (!std.mem.eql(u8, progress, &spec.output.encode())) return error.ArtifactCatalogCorrupt;
+                // A fresh extraction may race explicit replay or page repair
+                // even when the primary revision and prior head are unchanged.
+                for ([_][]const u8{ directory.intent, directory.receipt, directory.repair }) |key| {
+                    _ = txn.get(key) catch |err| if (err == error.NotFound) continue else return err;
+                    return error.EnrichmentSourceChanged;
+                }
+            }
             return;
         }
         const raw = txn.get(self.key) catch |err| {
