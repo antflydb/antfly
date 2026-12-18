@@ -605,6 +605,7 @@ pub const Fence = struct {
     extraction_directory: ?struct {
         progress: []const u8,
         sequence: u64,
+        prior_sequence: u64 = 0,
         generation: u64,
         config: []const u8,
         intent: []const u8,
@@ -642,8 +643,12 @@ pub const Fence = struct {
                     const intent = @import("artifact_reprocess_intent.zig");
                     const target = txn.get(directory.intent) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
                     const receipt = txn.get(directory.receipt) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
+                    const requested = try intent.generationForConfig(target, directory.config);
                     if (intent.orderedDigest(receipt) == null or intent.receiptSequence(receipt, target) != directory.sequence or
-                        try intent.generationForConfig(target, directory.config) != directory.generation) return error.EnrichmentSourceChanged;
+                        requested == 0 or requested > directory.generation) return error.EnrichmentSourceChanged;
+                    // Later source edits inherit a completed replay sequence.
+                    // Only the guarded prior root can prove it already applied.
+                    if (requested < directory.generation and directory.prior_sequence != directory.sequence) return error.EnrichmentSourceChanged;
                 }
                 const absent = [_][]const u8{ directory.intent, directory.receipt, directory.repair };
                 for (absent[if (directory.sequence == 0) @as(usize, 0) else 2..]) |key| {

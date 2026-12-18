@@ -23,6 +23,7 @@ import pytest
 from helpers import read_committed_document, wait_until
 from test_artifacts import (
     DOCUMENT_UNITS_ARTIFACT,
+    _assert_extraction_changed_units,
     _assert_manifest_and_reprocess_job,
     _assert_terminal_pdf,
     _document_artifact_path,
@@ -110,3 +111,8 @@ def test_distributed_extraction_recreate(three_by_three_backup_cluster, replicat
     removed = api._request("GET", f"{path}?detail=raw")
     assert removed.status_code == 404, removed.text[:1000]
     assert first != publish(b"after")
+
+
+@both_replication_backends
+def test_distributed_changed_units(three_by_three_backup_cluster, replicated_api):
+    _assert_extraction_changed_units(replicated_api, three_by_three_backup_cluster)

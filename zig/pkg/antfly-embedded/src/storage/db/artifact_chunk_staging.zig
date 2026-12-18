@@ -452,7 +452,14 @@ pub fn prepareSelection(a: Allocator, command: publication.Command, catalogs: in
 pub fn projectionWorkingSetBytes(a: Allocator, txn: anytype, command: publication.Command, catalogs: inventory.Catalogs) !u64 {
     if (extractionSelection(command)) {
         const spec = try generations.Spec.decode(&command.chunk_generation.?.spec);
-        const repeated = try std.math.mul(u64, spec.output.count, command.sources[0].document_key.len +| command.producer_name.len +| 512);
+        const navigation = @import("../hierarchy_navigation.zig");
+        const head = try extraction.headKeyAlloc(a, command.sources[0].document_key, command.producer_name);
+        defer a.free(head);
+        const raw = txn.get(head) catch |err| if (err == error.NotFound) null else return err;
+        const old_blocks = if (raw) |bytes| navigation.blockCount((try generations.Spec.decode(bytes)).output.count -| 1) else 0;
+        const removed = old_blocks -| navigation.blockCount(spec.output.count -| 1);
+        const members = try std.math.add(u64, spec.output.count, removed);
+        const repeated = try std.math.mul(u64, members, command.sources[0].document_key.len +| command.producer_name.len +| 512);
         return try std.math.mul(u64, 8, try std.math.add(u64, repeated, spec.output.payload_bytes));
     }
     var scratch = std.heap.ArenaAllocator.init(a);
@@ -494,8 +501,16 @@ pub fn bindSelection(a: Allocator, txn: anytype, command: publication.Command, c
             if (std.mem.eql(u8, effect.key, fence.key)) break effect.value orelse return error.InvalidBatchRequest;
         } else return error.InvalidBatchRequest;
         try plan.requireStagedRoot(a, txn, proposed_root);
-        try fence.requireCurrent(txn);
-        var identical_units = true;
+        const header = std.json.parseFromSlice(struct {
+            source_fingerprint: []const u8,
+            merge_plan: struct { status: []const u8 },
+        }, a, proposed_root, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidBatchRequest,
+        };
+        defer header.deinit();
+        const failed = std.mem.eql(u8, header.value.merge_plan.status, "failed");
+        var prior_units: u32 = 0;
         if (directory.generation == 1) {
             const old_head = txn.get(plan.core.head_key) catch |err| if (err == error.NotFound) null else return err;
             if (old_head) |bytes| {
@@ -506,41 +521,43 @@ pub fn bindSelection(a: Allocator, txn: anytype, command: publication.Command, c
         }
         if (directory.generation > 1) {
             const prior = txn.get(fence.key) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
-            const header = try std.json.parseFromSlice(struct { generation: u64, unit_count: u32, chunk_count: u32 }, a, prior, .{ .ignore_unknown_fields = true });
-            defer header.deinit();
-            if (header.value.generation != directory.generation - 1) return error.EnrichmentSourceChanged;
+            const prior_header = try std.json.parseFromSlice(struct { generation: u64, unit_count: u32, chunk_count: u32, reprocess_sequence: u64 = 0 }, a, prior, .{ .ignore_unknown_fields = true });
+            defer prior_header.deinit();
+            if (prior_header.value.generation != directory.generation - 1) return error.EnrichmentSourceChanged;
             var previous = (try extraction.View(@TypeOf(txn.*)).open(a, txn, scope)) orelse return error.EnrichmentSourceChanged;
             defer previous.deinit();
             try previous.plan.requireStagedRoot(a, txn, prior);
-            if (previous.plan.core.spec.output.count -| 1 != header.value.unit_count) return error.ArtifactCatalogCorrupt;
-            // An unchanged unit inventory can be replaced atomically with
-            // the navigation rows. Removals need downstream retirement.
-            if (header.value.chunk_count != 0) return error.ArtifactCoverageBaselinePending;
-            if (header.value.unit_count == 0 and plan.core.spec.output.count != 1) identical_units = false;
-            if (header.value.unit_count != 0) {
-                if (previous.plan.core.spec.output.count != plan.core.spec.output.count) return error.ArtifactCoverageBaselinePending;
+            if (previous.plan.core.spec.output.count -| 1 != prior_header.value.unit_count) return error.ArtifactCatalogCorrupt;
+            if (prior_header.value.chunk_count != 0) return error.ArtifactCoverageBaselinePending;
+            prior_units = prior_header.value.unit_count;
+            prepared.chunk_fence.?.extraction_directory.?.prior_sequence = prior_header.value.reprocess_sequence;
+            if (failed) {
+                // Failure cannot modify previously searchable children.
+                if (prior_units != plan.core.spec.output.count - 1) return error.InvalidBatchRequest;
                 for (1..plan.core.spec.output.count) |ordinal| {
                     const before = try previous.plan.unitDescriptorAt(a, txn, @intCast(ordinal));
                     const after = try plan.unitDescriptorAt(a, txn, @intCast(ordinal));
-                    if (!std.mem.eql(u8, before.name, after.name)) return error.ArtifactCoverageBaselinePending;
-                    if (!std.mem.eql(u8, &before.digest, &after.digest)) identical_units = false;
+                    if (!std.mem.eql(u8, before.name, after.name) or !std.mem.eql(u8, &before.digest, &after.digest))
+                        return error.InvalidBatchRequest;
                 }
             }
         }
-        const header = std.json.parseFromSlice(struct {
-            source_fingerprint: []const u8,
-            merge_plan: struct { status: []const u8 },
-        }, a, proposed_root, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return error.InvalidBatchRequest,
-        };
-        defer header.deinit();
-        // A failure is evidence about an attempt, never authority to
-        // change the last successfully materialized child records.
-        if (std.mem.eql(u8, header.value.merge_plan.status, "failed")) {
-            if (!identical_units or (directory.generation == 1 and plan.core.spec.output.count != 1)) return error.InvalidBatchRequest;
-        }
-        if (std.mem.eql(u8, header.value.merge_plan.status, "converged")) {
+        try prepared.chunk_fence.?.requireCurrent(txn);
+        if (failed) {
+            if (directory.generation == 1 and plan.core.spec.output.count != 1) return error.InvalidBatchRequest;
+        } else {
+            // Unit reads switch atomically with the head. The unit census
+            // discovers retired child scopes independently of the new set.
+            // Physical navigation blocks need explicit removal on shrink.
+            const navigation = @import("../hierarchy_navigation.zig");
+            const old_blocks = navigation.blockCount(prior_units);
+            const new_blocks = navigation.blockCount(plan.core.spec.output.count - 1);
+            const owned = prepared.arena.allocator();
+            const obsolete = try owned.alloc([]const u8, old_blocks -| new_blocks);
+            for (obsolete, 0..) |*key, offset| {
+                key.* = try keys.documentUnitNavigationBlockKeyAlloc(owned, command.sources[0].document_key, command.producer_name, new_blocks + @as(u32, @intCast(offset)));
+            }
+            prepared.extraction_deletes = obsolete;
             prepared.extraction_projection = try @import("enrichment/enrichment_runtime.zig").orderedExtractionProjection(prepared.arena.allocator(), a, txn, &plan, command.sources[0].document_key, command.producer_name, directory.generation, header.value.source_fingerprint);
         }
         return;
@@ -863,6 +880,11 @@ test "ordered artifact inventory staged extraction binds page order, producer an
     defer pending_head.deinit();
     try bindSelection(a, &txn, publish, catalogs, &pending_head);
     try pending_head.chunk_fence.?.requireCurrent(&txn);
+    var inherited = pending_head.chunk_fence.?;
+    inherited.extraction_directory.?.generation += 1;
+    try std.testing.expectError(error.EnrichmentSourceChanged, inherited.requireCurrent(&txn));
+    inherited.extraction_directory.?.prior_sequence = 42;
+    try inherited.requireCurrent(&txn);
     const request_bytes = try codec.encodeAlloc(a, try requests.unconditionalRequest(&newer));
     defer a.free(request_bytes);
     try std.testing.expect(codec.controlAdmissionHint(request_bytes));
@@ -933,6 +955,64 @@ test "ordered artifact inventory staged extraction binds page order, producer an
             try std.testing.expectEqual(@as(usize, 0), bound.extraction_projection.len);
         } else try std.testing.expectError(error.InvalidBatchRequest, bindSelection(a, &txn, proposed, catalogs, &bound));
     }
+    // A successful shrink replaces the summary and retires navigation
+    // blocks even when no unit remains to drive the new page traversal.
+    const empty_manifest =
+        \\{"_parent_doc_key":"doc","_artifact_name":"units","artifact_type":"document_units","manifest_version":2,"source_fingerprint":"empty","generation":2,"route_type":"text","reprocess_sequence":45,"unit_count":0,"chunk_count":0,"merge_plan":{"from_generation":1,"to_generation":2,"status":"converged"}}
+    ;
+    const empty_row = try extraction.encodeEntry(a, .{ .name = "root", .value = empty_manifest });
+    defer a.free(empty_row);
+    var empty_output = chunks.Builder.init();
+    try empty_output.append(0, empty_row);
+    const empty_effect: publication.Mutation = .{ .family = .document_artifact, .source_index = 0, .key = root, .value = empty_manifest };
+    var empty_page = try retained.command(&.{empty_effect});
+    const empty_spec = try generations.Spec.init(authority, scope, empty_page.inputDigest(), empty_output.finish(), 5);
+    const empty_encoded = empty_spec.encode();
+    empty_page.mode = .append_chunks;
+    empty_page.chunk_generation = .{ .spec = empty_encoded, .previous = start };
+    empty_page.publication_digest = empty_page.digest();
+    var empty_batch = try prepareControl(a, &txn, empty_page, catalogs);
+    defer empty_batch.deinit();
+    try empty_batch.stage(a, &txn);
+    var empty_publish = try retained.command(&.{ empty_effect, .{ .family = .document_artifact, .source_index = 0, .key = head, .value = &empty_encoded } });
+    empty_publish.chunk_generation = .{ .spec = empty_encoded };
+    empty_publish.publication_digest = empty_publish.digest();
+    var shrink = try prepareSelection(a, empty_publish, catalogs);
+    defer shrink.deinit();
+    try bindSelection(a, &txn, empty_publish, catalogs, &shrink);
+    try std.testing.expectEqual(@as(usize, 2), shrink.extraction_projection.len);
+    try std.testing.expectEqual(@as(usize, 1), shrink.extraction_deletes.len);
+    const obsolete = try keys.documentUnitNavigationBlockKeyAlloc(a, "doc", "units", 0);
+    defer a.free(obsolete);
+    try std.testing.expectEqualSlices(u8, obsolete, shrink.extraction_deletes[0]);
+    // Exercise cleanup against a real accepted replacement. A replayed
+    // prune must leave the new directory and its proof intact.
+    const provenance = @import("artifact_producer_provenance.zig");
+    var proof = try provenance.fromCommand(a, empty_publish);
+    defer proof.deinit();
+    const raw_proof = try provenance.encodeAlloc(a, proof.proof);
+    defer a.free(raw_proof);
+    var refs = try provenance.prepareDocumentReferences(a, empty_publish);
+    defer refs.deinit();
+    const position: publication.Position = .{ .native = .{ .namespace = publication.namespaceFromBytes(authority.namespace), .sequence = 46 } };
+    try txn.put(root, empty_manifest);
+    try txn.put(head, &empty_encoded);
+    try publication.stageArtifactRevisions(a, &txn, empty_publish, position);
+    try provenance.stageIndexed(&txn, empty_publish, raw_proof, position, &refs);
+    var current = try requests.capture(a, &txn, "doc", "units");
+    defer current.deinit();
+    var cleanup = try current.command(&.{});
+    cleanup.mode = .prune_chunks;
+    cleanup.chunk_generation = .{ .spec = spec.encode(), .retired_through = 0 };
+    cleanup.publication_digest = cleanup.digest();
+    var collection = try prepareControl(a, &txn, cleanup, catalogs);
+    defer collection.deinit();
+    try collection.stage(a, &txn);
+    try std.testing.expectError(error.NotFound, prepared.page.named.plan.core.load(&txn));
+    try std.testing.expectError(error.EnrichmentSourceChanged, prepareControl(a, &txn, cleanup, catalogs));
+    var surviving = try provenance.AcceptedDirectory(@TypeOf(&txn)).open(a, &txn, authority, "doc", "units");
+    defer surviving.deinit();
+    try std.testing.expectEqualDeep(empty_spec, surviving.view.plan.core.spec);
     try txn.put(primary, "changed");
     try std.testing.expectError(error.EnrichmentSourceChanged, prepared.stage(a, &txn));
     try Check.run(a, command, catalogs);

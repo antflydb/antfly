@@ -1524,6 +1524,7 @@ pub const PreparedEffects = struct {
     coverage: []const Coverage = &.{},
     chunk_fence: ?@import("artifact_chunk_publication.zig").Fence = null,
     extraction_projection: []const @import("../docstore.zig").KVPair = &.{},
+    extraction_deletes: []const []const u8 = &.{},
     chunk_vector_fence: ?@import("artifact_chunk_vector_publication.zig").Fence = null,
     asset_upstream_fences: []@import("artifact_asset_publication.zig").UpstreamFence = &.{},
     target_hints: ?[]const @import("derived/change_journal.zig").TargetHint = null,

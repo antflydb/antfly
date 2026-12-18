@@ -3248,3 +3248,69 @@ def test_unreachable_pdf_error_identity_and_successful_repair_clear_debt(statefu
         "manifest": recovered,
         "issues": stateful_api.post(issues_path, {"kind": "asset", "limit": 100}),
     }
+
+
+def test_extraction_changed_units(stateful_api):
+    _assert_extraction_changed_units(stateful_api)
+
+
+def _assert_extraction_changed_units(api, cluster=None):
+    table = f"extraction_resize_{time.time_ns()}"
+    api.create_table(table, indexes={"units": _document_units_index_config()})
+    if cluster is not None:
+        read_committed_document(api, f"/tables/{table}/documents/doc", 404)
+    path = _document_artifact_path(table, "doc", DOCUMENT_UNITS_ARTIFACT)
+    prior = 0
+    inventories = []
+    accepted = None
+    for version, pages in enumerate((3, 2, 4), 1):
+        source = "data:application/pdf;base64," + base64.b64encode(
+            _region_window_pdf(pages)
+        ).decode("ascii")
+        api.batch_write(
+            table,
+            inserts={
+                "doc": {
+                    "url": source,
+                    "filename": "report.pdf",
+                    "mime_type": "application/pdf",
+                    "version": str(version),
+                }
+            },
+            sync_level="write",
+        )
+        selected = wait_until(
+            lambda: _manifest_ready(api, table, "doc"),
+            ready_when=lambda m, prior=prior: m is not None and m["generation"] > prior,
+            timeout_s=45,
+        )
+        if selected is None:
+            _manifest_failure(api, path, cluster, f"Missing revision {version}")
+        assert selected["source_url"] == source
+        assert selected["unit_count"] == pages
+        state = json.loads(selected["state_json"])
+        keys = set(state["unit_keys"])
+        assert len(keys) == pages
+        assert {entry["key"] for entry in state["unit_descriptors"]} == keys
+        inventories.append(keys)
+        prior = selected["generation"]
+        if accepted is None:
+            accepted = _request_artifact_replay(api, path, cluster)["accepted_sequence"]
+            replayed = wait_until(
+                lambda: _manifest_ready(api, table, "doc"),
+                ready_when=lambda m, sequence=accepted: (
+                    m is not None
+                    and json.loads(m["manifest_json"]).get("reprocess_sequence")
+                    == sequence
+                ),
+                timeout_s=45,
+            )
+            if replayed is None:
+                _manifest_failure(api, path, cluster, "Missing explicit replay")
+            assert replayed["generation"] > prior
+            prior = replayed["generation"]
+        else:
+            assert (
+                json.loads(selected["manifest_json"])["reprocess_sequence"] == accepted
+            )
+    assert inventories[1] < inventories[0] < inventories[2]
