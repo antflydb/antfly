@@ -44,11 +44,20 @@ from vdb_control import (
     prefix_metrics,
     seal,
 )
-from vdb_scale import arm_args
+from vdb_scale import MATCHED_LIMITS, arm_args
 from vdb_scale_inputs import digest
 
 
-def capture(trial, archive, revision, binary, driver, *, startup_failure=False):
+def capture(
+    trial,
+    archive,
+    revision,
+    binary,
+    driver,
+    *,
+    startup_failure=False,
+    replay_probe=False,
+):
     check(re.fullmatch("[0-9a-f]{40}", revision), "expected full git revision")
     r = load(trial / "summary.json")
     identity = {
@@ -64,7 +73,26 @@ def capture(trial, archive, revision, binary, driver, *, startup_failure=False):
     check(r["flags"] == arm_args(r["arm"]), "unexpected flags")
     files = {name: trial / name for name in RECEIPTS if (trial / name).exists()}
     check("server.log" in files, "missing final log")
-    if startup_failure:
+    check(not (startup_failure and replay_probe), "ambiguous diagnostic")
+    if replay_probe:
+        check(
+            r.get("replay_probe")
+            and inserted(r) > 0
+            and r.get("acknowledged", 0) > 0
+            and r.get("checkpoints") is not None
+            and "progress.jsonl" in files,
+            "unfinished replay diagnostic",
+        )
+        cap = r.get("read_cap", {}).get("initial", {})
+        check(
+            cap.get("riops") == 300
+            and cap.get("device")
+            and cap.get("path")
+            and MATCHED_LIMITS.items() <= cap.items(),
+            "missing replay diagnostic cap",
+        )
+        identity.update(diagnostic="replay_probe", seed=r["seed_sha256"])
+    elif startup_failure:
         # A downlevel reader can reject a newer snapshot before the driver
         # has a live server on which to install and verify the IOPS cap.
         check(
@@ -551,7 +579,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     freeze = commands.add_parser("capture")
-    freeze.add_argument(
+    diagnostic = freeze.add_mutually_exclusive_group()
+    diagnostic.add_argument(
+        "--replay-probe",
+        action="store_true",
+        help="Seal short diagnostic evidence without making it a control",
+    )
+    diagnostic.add_argument(
         "--startup-failure",
         action="store_true",
         help="Seal a seeded startup diagnostic excluded from timing comparisons",
@@ -604,6 +638,7 @@ if __name__ == "__main__":
             args.binary,
             args.driver,
             startup_failure=args.startup_failure,
+            replay_probe=args.replay_probe,
         )
         raise SystemExit(0)
     print(

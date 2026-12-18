@@ -8610,3 +8610,34 @@ Repeating on v0.3.x yielded 8.468–8.475 s with shipping dispatch and
 respectively, with 655–664 pages completed at the paced wave boundary.
 The two runs screen for contention and cannot establish a steady-state
 throughput bound. Keep pacing off by default pending sustained results.
+
+
+### Short database replay screen
+
+Use the same 1M seed, driver, binary and 32-query prefix oracle for four
+serial runs. The short screen uses 16,384 inserts. Keep the incoming search
+schedule active through catch-up. The two-arm command above remains valid.
+
+```sh
+rows=1016384
+python vdb_prefix.py "$DATA" "$rows" "probe-$rows.json" --replay-probe
+for arm in shipping storage_io query_scope paced_replay
+do
+  python vdb_scale.py --dataset "$DATA" --binary "$BIN" --snapshot seed \
+    --arm "$arm" --output "$arm" --rows "$rows" --replay-probe \
+    --prefix-oracle "probe-$rows.json" --async-witness --read-iops-device "$DISK"
+  python vdb_revisions.py capture --replay-probe "$arm" "saved-$arm" \
+    "$REVISION" "$BIN" vdb_scale.py
+done
+python vdb_compare.py --device "$DEVICE" --replay-probe \
+  saved-shipping saved-storage_io saved-query_scope saved-paced_replay
+```
+
+Keep enough disk space for all copies or verify and release each disposable
+database after sealing its receipts. Review the ordered replacement digests
+against both shipping and the preceding arm. The report checks for activation
+during ingestion and unexpected treatment events in earlier arms. Missing
+activation, insufficient checkpoint overlap and unchanged activation outside
+the measured interval cannot establish effectiveness. The archive command
+can preserve failed probes. Only completed probes with a successful restart
+enter the diagnostic comparison. Release controls reject these archives.
