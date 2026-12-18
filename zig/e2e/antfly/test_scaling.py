@@ -1915,7 +1915,11 @@ def compact_scaling_cluster(request: pytest.FixtureRequest) -> MultiNodeScalingC
 
 
 def _replicated_scaling_cluster(
-    request: pytest.FixtureRequest, backend: str, initial_data_node_count: int
+    request: pytest.FixtureRequest,
+    backend: str,
+    initial_data_node_count: int,
+    *,
+    max_shard_size_bytes: int = 0,
 ) -> Iterator[MultiNodeScalingCluster]:
     if backend == "quepaxa" and os.environ.get("ANTFLY_E2E_QUEPAXA") != "1":
         pytest.skip("set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification")
@@ -1926,6 +1930,7 @@ def _replicated_scaling_cluster(
         backend=backend,
         initial_data_node_count=initial_data_node_count,
         replication_factor=3,
+        max_shard_size_bytes=max_shard_size_bytes,
         metadata_binary=resolve_binary_path(metadata) if metadata else None,
         data_binary=resolve_binary_path(data) if data else None,
     )
@@ -1955,8 +1960,24 @@ def scale_out_scaling_cluster(
         yield cluster, cold
 
 
-@pytest.fixture
-def split_scaling_cluster(request: pytest.FixtureRequest) -> MultiNodeScalingCluster:
+@pytest.fixture(params=["raft", "quepaxa"])
+def forced_scan_cluster(
+    request: pytest.FixtureRequest,
+) -> Iterator[MultiNodeScalingCluster]:
+    yield from _replicated_scaling_cluster(
+        request, request.param, 3, max_shard_size_bytes=64 * 1024 * 1024
+    )
+
+
+@pytest.fixture(params=["single", "raft", "quepaxa"])
+def split_scaling_cluster(
+    request: pytest.FixtureRequest,
+) -> Iterator[MultiNodeScalingCluster]:
+    if request.param != "single":
+        yield from _replicated_scaling_cluster(
+            request, request.param, 3, max_shard_size_bytes=512
+        )
+        return
     cluster = MultiNodeScalingCluster(
         _scaling_antfly_binary(),
         initial_data_node_count=5,
@@ -2034,7 +2055,12 @@ def _oversized_table_group_ids(
         for status in snapshot.get("merged_group_statuses", [])
         if isinstance(status, dict)
         and int(status.get("group_id", 0)) in table_group_ids
-        and status.get("leader_known") is True
+        and (
+            status.get("leader_known") is True
+            if cluster.backend == "raft"
+            else int(status.get("healthy_voter_reports", 0))
+            >= cluster.replication_factor
+        )
         and status.get("disk_bytes_known") is True
         and int(status.get("disk_bytes", 0)) > max_shard_size_bytes
     }
@@ -3065,6 +3091,58 @@ def test_requested_split_preserves_rows_on_both_ranges(
     updated = {"doc:b": {"rank": 3}, "doc:y": {"rank": 4}}
     _insert_docs(cluster, table, updated, min_group_count=2)
     _assert_docs_readable(cluster, table, original | updated, consistency="read_index")
+
+
+def test_reallocation_waits_for_each_voter_to_observe_request(
+    forced_scan_cluster: MultiNodeScalingCluster,
+) -> None:
+    cluster = forced_scan_cluster
+    table = f"forced_scan_{time.time_ns()}"
+    cluster.create_table(table, num_shards=1)
+    docs = {"doc:a": {"rank": 1}, "doc:z": {"rank": 2}}
+    _insert_docs(cluster, table, docs)
+    (group,) = _wait_for_group_count(cluster, table, min_count=1)
+
+    # There is nowhere to relocate and no need to split. The last voter
+    # must still measure its shard after this request before it can retire.
+    paused = cluster.data_procs[-1]
+    paused.send_signal(signal.SIGSTOP)
+    try:
+        cluster.trigger_reallocate()
+
+        def two_reports() -> str | None:
+            snapshot = cluster.metadata_snapshot()
+            request = snapshot.get("reallocation_request")
+            if not request:
+                return None
+            generation = str(request["request_id"])
+            reporters = {
+                store["store_id"]
+                for store in snapshot["stores"]
+                for status in store.get("group_statuses", [])
+                if int(status["group_id"]) == group
+                and str(status.get("observed_reallocation_request_id")) == generation
+            }
+            return generation if len(reporters) == 2 else None
+
+        generation = wait_until(two_reports, timeout_s=45, interval_s=0.5)
+        assert generation, cluster.metadata_snapshot_diagnostic()
+        assert two_reports() == generation
+    finally:
+        paused.send_signal(signal.SIGCONT)
+
+    def completed() -> bool | None:
+        snapshot = cluster.metadata_snapshot()
+        if snapshot.get("reallocation_request") is not None:
+            return None
+        return (
+            True if _table_group_ids_from_snapshot(snapshot, table) == {group} else None
+        )
+
+    assert wait_until(completed, timeout_s=90, interval_s=0.5), (
+        cluster.metadata_snapshot_diagnostic()
+    )
+    _assert_docs_readable(cluster, table, docs, consistency="read_index")
 
 
 def test_autoscaling_finalizes_shard_split_from_size_threshold(

@@ -174,9 +174,23 @@ pub const Reconciler = struct {
 
 pub fn admitAutomatic(group: anytype, work: jobs.WorkToken, client: *ApiHttpClient, planner: *planning.Reconciler) !void {
     if (planner.config.disable_shard_alloc or planner.config.max_shard_size_bytes == 0) return;
+    _ = try planRanges(group, work, client, planner, null);
+}
+
+pub const ForcedScan = struct { cut: ReadCut, request_id: u128 };
+
+/// The membership driver calls this at the end of a balanced placement
+/// scan. A new range admission or missing voter evidence keeps the operator
+/// request live. Only a conclusive scan at that same cut allows removal.
+pub fn planRanges(group: anytype, work: jobs.WorkToken, client: *ApiHttpClient, planner: *planning.Reconciler, forced: ?ForcedScan) !bool {
     var cut: ?ReadCut = null;
     var snapshot = try catalog_http.captureAdminSnapshot(group, .{}, &cut);
     defer catalog_http.catalogSource(group).freeAdminSnapshot(&snapshot);
+    if (forced) |scan| {
+        if (!std.meta.eql(scan.cut, cut.?)) return error.PrefixChanged;
+        const request = snapshot.reallocation_request orelse return error.PrefixChanged;
+        if (request.request_id != scan.request_id) return error.PrefixChanged;
+    }
 
     var manager = stores.TableManager.init(planner.alloc);
     defer manager.deinit();
@@ -194,6 +208,7 @@ pub fn admitAutomatic(group: anytype, work: jobs.WorkToken, client: *ApiHttpClie
         .restore_progresses = snapshot.restore_progresses,
         .split_transitions = snapshot.split_transitions,
         .merge_transitions = snapshot.merge_transitions,
+        .reallocation_request = if (forced != null) snapshot.reallocation_request else null,
     });
     defer plan.deinit(planner.alloc);
     for (plan.split_admissions) |admission| {
@@ -206,9 +221,10 @@ pub fn admitAutomatic(group: anytype, work: jobs.WorkToken, client: *ApiHttpClie
             .expected_source_epoch = admission.expected_source_epoch,
             .record = admission.record,
         } });
-        return;
+        return false;
     }
-    return admitAutomaticMerge(group, work, cut.?, plan.merge_upserts, planner);
+    try admitAutomaticMerge(group, work, cut.?, plan.merge_upserts, planner);
+    return plan.range_reallocation_complete and plan.split_admissions.len == 0 and plan.merge_upserts.len == 0;
 }
 
 fn admitAutomaticMerge(

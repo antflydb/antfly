@@ -165,6 +165,7 @@ pub const Reconciler = struct {
     repairs: Cursor = .{},
     balance: Cursor = .{},
     reallocation_id: ?u128 = null,
+    range_planner: ?*@import("reconciler.zig").Reconciler = null,
     probes: Cursor = .{},
     failures: FailureTracker = .{},
     probe_owner: ?jobs.WorkToken = null,
@@ -239,7 +240,17 @@ pub const Reconciler = struct {
                 const relocation = try std.json.parseFromSliceLeaky(successor.PlanPage, a, moves, .{});
                 const next = relocation.plan orelse {
                     try self.balance.advance(relocation.after);
-                    if (relocation.after == null) try group.completeReallocationAt(cut, request.request_id);
+                    if (relocation.after == null) {
+                        if (self.range_planner) |planner| {
+                            var api = @import("../api/http_client.zig").ApiHttpClient.init(a, group.peer.transport);
+                            _ = api.withInternalServiceAuth(client.service.secret, client.service.issuer);
+                            if (!try @import("quepaxa_split_reconciliation.zig").planRanges(group, work, &api, planner, .{
+                                .cut = cut,
+                                .request_id = request.request_id,
+                            })) return false;
+                        }
+                        try group.completeReallocationAt(work, cut, request.request_id);
+                    }
                     return true;
                 };
                 try group.reserveRepairAt(cut, next);

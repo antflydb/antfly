@@ -247,6 +247,9 @@ pub const ReconciliationPlan = struct {
     repair_placement_groups: usize = 0,
     rebalance_placement_groups: usize = 0,
     forced_reallocation: bool = false,
+    /// Placement may be reconciled by a separate membership driver. It must
+    /// also finish this request's range scan before clearing the intent.
+    range_reallocation_complete: bool = false,
     clear_reallocation_request: ?u128 = null,
 
     pub fn empty() ReconciliationPlan {
@@ -920,6 +923,9 @@ pub const Reconciler = struct {
         plan.repair_placement_groups = repair_placement_groups;
         plan.rebalance_placement_groups = rebalance_placement_groups;
         plan.forced_reallocation = current.reallocation_request != null;
+        plan.range_reallocation_complete = plan.forced_reallocation and
+            automatic_shard_planning_conclusive and desired_splits.len == 0 and desired_merges.len == 0 and
+            activeRangeTransitionCount(current, self.config.automatic_transition_backend == .quepaxa) == 0;
         // Reallocation is a level-triggered replicated intent. Do not consume
         // it unless this round completed both forced placement planning and
         // the forced shard scan with fully converged evidence. Splits, merges,
@@ -7121,8 +7127,36 @@ fn checkQuePaxaSplitPlacementEvidence(comptime count: usize) !void {
         if (expected) try std.testing.expectEqualStrings("doc:m", plan.split_admissions[0].record.split_key.?);
     }
 
-    // Replan at the same median beyond the eight-candidate search bound.
+    // A forced scan must observe this exact request from every placed voter.
     placements[0].record.metadata_version = 1;
+    for (&reports) |*report| report.observed_reallocation_request_id = 73;
+    const Scan = enum { stale, oversized, settled };
+    for ([_]Scan{ .stale, .oversized, .settled }) |scan| {
+        reports[count - 1].observed_reallocation_request_id = if (scan == .stale) 72 else 73;
+        var manager = table_manager.TableManager.init(a);
+        defer manager.deinit();
+        try manager.upsertTable(tables[0]);
+        try manager.upsertRange(ranges[0]);
+        var reconciler = Reconciler.initWithConfig(a, .{
+            .disable_shard_alloc = true,
+            .max_shard_size_bytes = if (scan == .settled) 300 else 100,
+            .median_key_lookup = lookup.iface(),
+            .automatic_transition_backend = .quepaxa,
+        });
+        defer reconciler.deinit();
+        var plan = try reconciler.computePlan(&manager, &.{}, &.{}, .{
+            .tables = &tables,
+            .ranges = &ranges,
+            .placement_intents = &placements,
+            .stores = &voters,
+            .reallocation_request = .{ .request_id = 73, .requested_at_ms = 1 },
+        });
+        defer plan.deinit(a);
+        try std.testing.expectEqual(scan == .settled, plan.range_reallocation_complete);
+        try std.testing.expectEqual(@as(usize, if (scan == .oversized) 1 else 0), plan.split_admissions.len);
+    }
+
+    // Replan at the same median beyond the eight-candidate search bound.
     var history: [12]transition_state.SplitTransitionRecord = undefined;
     var current = ranges;
     for (&history, 0..) |*terminal, epoch| {

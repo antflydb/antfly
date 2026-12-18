@@ -454,8 +454,8 @@ pub fn Group(comptime Peer: type) type {
             return request;
         }
 
-        pub fn completeReallocationAt(self: *Self, cut: ReadCut, request_id: u128) !void {
-            try self.applyObservedAfter(cut, .{ .remove_reallocation_request = .{ .expected_request_id = request_id } });
+        pub fn completeReallocationAt(self: *Self, work: jobs.WorkToken, cut: ReadCut, request_id: u128) !void {
+            try self.applyObservedWork(work, cut, .{ .remove_reallocation_request = .{ .expected_request_id = request_id } });
         }
 
         fn commitSuccessorAt(self: *Self, cut: ReadCut, plan: successor.Plan, digest: [32]u8) !void {

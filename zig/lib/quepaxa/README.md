@@ -1040,6 +1040,14 @@ After rollback the next attempt gets a new group. A request that explicitly
 names a reserved group fails before proposal. The [catalog test](../../bench/consensus/metadata_replication_test.zig)
 checks these outcomes after reopening a surviving majority.
 
+With background shard allocation disabled, an explicit reallocation request
+still triggers range planning. After placement balancing, the QuePaxa worker
+checks the same request ID and catalog cut before planning splits or merges.
+Every placed voter must report a disk observation for that request. Missing
+reports, pending transitions, or a change of ownership keep the request live.
+The [scaling suite](../../e2e/antfly/test_scaling.py) exercises an oversized
+shard and a balanced cluster with one paused voter on both engines.
+
 Automatic splits use the source's durable attempt epoch to select a fresh
 set of up to eight destination candidates after rollback. The
 [planner regression](../../pkg/antfly/src/metadata/reconciler.zig) keeps the

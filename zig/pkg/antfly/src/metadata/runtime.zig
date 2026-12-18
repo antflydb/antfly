@@ -1730,7 +1730,7 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
                 try workers.concurrent(io, Runtime.runReplicationSources, .{ server, io, options.root, options.api, cdc_payload, lake_resolver });
             try workers.concurrent(io, Runtime.runChangefeedPressure, .{ server, io });
             if (server.host.profile.runsSuccessorWorker())
-                try workers.concurrent(io, Runtime.runSuccessorReconciliation, .{ server, io });
+                try workers.concurrent(io, Runtime.runSuccessorReconciliation, .{ server, io, options.allocation });
             if (server.host.profile.initial_placement_backend == .quepaxa) {
                 try workers.concurrent(io, Runtime.runSplitReconciliation, .{ server, io, options.allocation });
                 try workers.concurrent(io, Runtime.runOnlineMergeReconciliation, .{ server, io });

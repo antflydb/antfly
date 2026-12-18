@@ -752,7 +752,7 @@ pub fn Server(comptime voters: usize) type {
             return reconciliation.step(catalog, work, self.service_auth.primary, catalog.allow_online_merge_admissions);
         }
 
-        pub fn runSuccessorReconciliation(self: *Self, io: std.Io) void {
+        pub fn runSuccessorReconciliation(self: *Self, io: std.Io, allocation: @import("reconciler.zig").Reconciler.Config) void {
             const catalog = &self.host.voter.catalog;
             const client: successor_reconciliation.Client = .{
                 .io = io,
@@ -761,7 +761,14 @@ pub fn Server(comptime voters: usize) type {
                 .setting_secret = self.service_auth.setting_authority_secret.?,
                 .setting_issuer = self.service_auth.setting_authority_issuer.?,
             };
-            var cursor: successor_reconciliation.Reconciler = .{};
+            var config = allocation;
+            config.automatic_transition_backend = .quepaxa;
+            config.allow_automatic_merges = catalog.allow_online_merge_admissions;
+            var planner = @import("reconciler.zig").Reconciler.initWithConfig(self.alloc, config);
+            defer planner.deinit();
+            var cursor: successor_reconciliation.Reconciler = .{
+                .range_planner = if (self.host.profile.initial_placement_backend == .quepaxa and config.max_shard_size_bytes != 0) &planner else null,
+            };
             var last_error: ?anyerror = null;
             while (true) {
                 const worked = self.reconcileSuccessorStep(&cursor, client) catch |err| retry: {
