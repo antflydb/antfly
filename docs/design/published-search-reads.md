@@ -4,6 +4,13 @@
 
 **Current cutover gates**
 
+- [x] Derive primary history from the latest installed row time, the
+  durable close and the earliest unresolved vote. Cold two-owner tests
+  require [1, 3) and [1, 6) before resolution and reject the mixed cut.
+  Verify conservative STL1 and STL2 upgrade with checksums. Both branches
+  passed 51 focused executions, including timeline, recovery and cohort
+  tests. This proof alone does not activate clocked serving.
+
 - [x] Mount two independent database roots under one store signing key.
   Reject swapped owners, sign only the durable baseline and reproduce
   the ACK on retry. Both branches passed 46 focused tests each.
@@ -12,6 +19,12 @@
   6ac0baeba0 had 376 materialized reads and one HTTP 504 on admission
   after 5,006 ms with two busy captures and 3,202 queue polls. Keep
   this separate from mixed-version failures and activated-path tests.
+  A temporary parallel queue experiment on 3939af772f and 5755290cc5
+  passed main after an initial seed timeout. On v0.3.x it produced 544
+  materialized reads, 31 pinned scans and one HTTP 504 at 900 busy
+  captures with zero queue polls. Discarded the queue change. Keep the
+  five-second deadline. Record the owner and phase of failed captures
+  before attributing remaining stalls to contention or transaction debt.
 
 - [x] Replay prepare and activation on both branches. Restore a pending
   intent on another metadata owner, reject stale signers, malformed

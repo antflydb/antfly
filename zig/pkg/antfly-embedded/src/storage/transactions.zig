@@ -5061,6 +5061,13 @@ test "docstore statement timeline cold coordinator rejects a partial batch and r
             errdefer w.abort();
             _ = try visibility_receipts.stageVisibility(&w, Harness.entry(i, 3), .{ .close = tl.Time.tick(10 - i) });
             try w.commit();
+            var pinned = try store.beginReadTxn();
+            defer pinned.abort();
+            var spans: [1]tl.Interval = undefined;
+            const component = try range_visibility.primary(&pinned, Harness.owner(i), &spans);
+            try std.testing.expectEqual(1, component.history.len);
+            try std.testing.expectEqual(tl.Time.tick(1), component.history[0].since);
+            try std.testing.expectEqual(votes[i].at, component.history[0].upper);
         }
     }
     {
