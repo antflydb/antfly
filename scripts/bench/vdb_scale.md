@@ -8175,6 +8175,33 @@ The differing trigger mix prevents attributing the gap to planned reads
 alone. Compare the obsolete-rewrite policy independently and include
 eventual consolidation costs even when they fall outside the drain window.
 
+### Planned delta reads with obsolete scan cleanup
+
+In the asynchronous 1M + 250K comparison at `37e6297d2a`, the sum of
+`delta_append_ns` fell from 3,832 s across eight deltas to 824 s across
+twelve. Full worker build time rose from 680 s to 3,728 s. Those intervals
+include pauses and overlap serving. The number of checkpoints and their
+triggers changed, so these totals cannot isolate the planner's effect.
+
+First measure the delay policies independently. For the most promising
+delay, run its paired treatment with the same binary and seed. Pass
+`vdb_compare.py --require-matched --policy` the combined arm name and
+the receipt directories in the order below.
+
+| Combined arm | Receipt order |
+|---|---|
+| `planned_defer_obsolete` | shipping, defer_obsolete, checkpoint_plan, planned_defer_obsolete |
+| `planned_coalesce_growth` | shipping, defer_obsolete, coalesce_growth, checkpoint_plan, planned_coalesce_growth |
+| `planned_obsolete_full_cost` | shipping, defer_obsolete, coalesce_growth, obsolete_full_cost, checkpoint_plan, planned_obsolete_full_cost |
+
+Reuse matched receipts. A changed binary requires a new baseline. Check
+that the planner issued hints on published deltas and that the selected
+delay advanced a published prefix. Compare physical read counts and write
+bytes through validation against shipping and both isolated treatments.
+Require faster searchable convergence, reduced checkpoint amplification
+and identical ordered results. Inspect the restart and consolidation
+receipts for work displaced beyond the validation interval.
+
 ### Cold checkpoint, restart and consolidation interaction
 
 Set `ANTFLY_BENCH_WAL_LIFECYCLE=1` when running `run_hbc_compose.sh`
