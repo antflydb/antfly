@@ -189,6 +189,7 @@ pub const TableWriteSource = struct {
             index_name: []const u8,
             metric_name: []const u8,
             action: []const u8,
+            control: ?db_mod.types.GraphMetricControl,
             cancellation: db_mod.types.CancellationToken,
         ) anyerror!?db_mod.types.GraphMetricStatus = null,
         sql_maintenance_group: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, []const u8, db_mod.types.CancellationToken) anyerror!?[]u8 = null,
@@ -923,10 +924,16 @@ pub const TableWriteSource = struct {
         action: []const u8,
         cancellation: db_mod.types.CancellationToken,
     ) !?db_mod.types.GraphMetricStatus {
+        return self.graphMetricActionWithControl(alloc, table_name, index_name, metric_name, action, null, cancellation);
+    }
+
+    pub fn graphMetricActionWithControl(self: TableWriteSource, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, metric_name: []const u8, action: []const u8, control: ?db_mod.types.GraphMetricControl, cancellation: db_mod.types.CancellationToken) !?db_mod.types.GraphMetricStatus {
         if (cancellation.isCancelled()) return error.Canceled;
-        const fn_ptr = self.vtable.graph_metric_action_with_cancellation orelse
-            return try self.graphMetricAction(alloc, table_name, index_name, metric_name, action);
-        return try BoundaryAbi.call("graph_metric_action_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name, index_name, metric_name, action, cancellation });
+        const fn_ptr = self.vtable.graph_metric_action_with_cancellation orelse {
+            if (control != null) return error.UnsupportedOperation;
+            return self.graphMetricAction(alloc, table_name, index_name, metric_name, action);
+        };
+        return try BoundaryAbi.call("graph_metric_action_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name, index_name, metric_name, action, control, cancellation });
     }
 
     pub fn sqlMaintenanceGroup(self: TableWriteSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, cancellation: db_mod.types.CancellationToken) !?[]u8 {

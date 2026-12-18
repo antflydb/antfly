@@ -3555,25 +3555,76 @@ def _assert_catalog_identities(api):
 
 
 def test_catalog_graph_metric_actions_follow_identity_after_rename(stateful_api):
-    api = stateful_api
+    _assert_graph_metric_identity(stateful_api)
+
+
+@both_replication_backends
+def test_distributed_graph_metric_actions_follow_identity_after_rename(
+    three_by_three_backup_cluster, replicated_api
+):
+    try:
+        _assert_graph_metric_identity(
+            replicated_api, cluster=three_by_three_backup_cluster
+        )
+    except Exception:
+        print(three_by_three_backup_cluster.debug_logs())
+        raise
+
+
+def _assert_graph_metric_identity(api, *, cluster=None):
     database = "graph_catalog_" + uuid.uuid4().hex[:12]
     api.post(f"/databases/{database}", {})
     tables = f"/databases/{database}/namespaces/public/tables"
     path = tables + "/documents"
-    created = api.post(path, {})
+    created = api.post(path, {"num_shards": 1})
+    if cluster is not None:
+        read_committed_document(api, path + "/documents/probe", 404)
     api.post(
         path + "/indexes/graph_idx",
         {"type": "graph", "metrics": {"rank": {"kind": "pagerank"}}},
     )
     metric = "/indexes/graph_idx/graph-metrics/rank"
+
+    def published(table_path):
+        response = api._request(
+            "POST",
+            table_path + "/query",
+            {"limit": 0, "graph_metric": {"index": "graph_idx", "metric": "rank"}},
+        )
+        if response.status_code == 503:
+            return None
+        assert response.status_code == 200, response.text
+        result = response.json()["responses"][0]["graph_metric_results"]["rank"]
+        return result["status"] if result["status"]["state"] == "fresh" else None
+
+    initial = wait_until(lambda: published(path), timeout_s=30)
+    assert initial and not initial["maintenance_paused"], initial
     paused = api.post(path + metric + ":pause", {})
     assert paused["status"]["maintenance_paused"] is True
     api.post(path + "/rename", {"name": "renamed"})
     renamed = tables + "/renamed"
+    if cluster is not None:
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        api = type(api)(api.s, cluster.data_api_urls[1], None)
+        read_committed_document(api, renamed + "/documents/probe", 404)
     assert api.get(renamed)["table_id"] == created["table_id"]
     assert api._request("POST", path + metric + ":resume", {}).status_code == 404
+    recovered = wait_until(lambda: published(renamed), timeout_s=30)
+    assert recovered and recovered["maintenance_paused"], recovered
+    for resource in (renamed, renamed + "/indexes", renamed + "/indexes/graph_idx"):
+        assert "_graph_metric_controls" not in json.dumps(api.get(resource))
     resumed = api.post(renamed + metric + ":resume", {})
     assert resumed["status"]["maintenance_paused"] is False
+    if cluster is not None:
+        # Bring the original voter back after it missed resume and
+        # exclude the gateway that just acknowledged resume.
+        cluster.restart_cold_majority(metadata=True, voters=(0, 2))
+        cluster.restart_cold_majority(metadata=False, voters=(0, 2))
+        api = type(api)(api.s, cluster.data_api_urls[0], None)
+        read_committed_document(api, renamed + "/documents/probe", 404)
+        reopened = wait_until(lambda: published(renamed), timeout_s=30)
+        assert reopened and not reopened["maintenance_paused"], reopened
     api.delete(renamed)
     api.delete(f"/databases/{database}")
 

@@ -258,6 +258,7 @@ pub const StorageKernelReconcileResult = struct {
 };
 
 pub const GraphMetricGroupActionRequest = struct {
+    control: ?db_mod.types.GraphMetricControl = null,
     operation: ?[]const u8 = null,
     index_name: []const u8 = "",
     metric_name: []const u8 = "",
@@ -272,10 +273,20 @@ pub fn graphMetricGroupActionBodyAlloc(
     metric_name: []const u8,
     action: []const u8,
 ) ![]u8 {
+    return graphMetricControlBodyAlloc(alloc, index_name, metric_name, action, null);
+}
+
+pub fn graphMetricControlBodyAlloc(alloc: std.mem.Allocator, index_name: []const u8, metric_name: []const u8, action: []const u8, control: ?db_mod.types.GraphMetricControl) ![]u8 {
+    if (control) |decision| {
+        if (!std.mem.eql(u8, action, if (decision.paused) "pause" else "resume")) return error.InvalidGraphMetricAction;
+    }
     return try std.json.Stringify.valueAlloc(alloc, GraphMetricGroupActionRequest{
+        .control = control,
         .operation = graph_metric_group_action_operation,
         .index_name = index_name,
         .metric_name = metric_name,
-        .action = action,
+        // Older readers ignore unknown fields. Make them reject the action
+        // instead of silently executing an unfenced pause or resume.
+        .action = if (control != null) "apply_catalog_control" else action,
     }, .{ .emit_null_optional_fields = false });
 }

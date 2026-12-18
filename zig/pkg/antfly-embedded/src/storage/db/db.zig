@@ -46766,6 +46766,21 @@ pub const DB = struct {
         return cloned;
     }
 
+    pub fn applyGraphMetricControl(self: *DB, alloc: Allocator, index_name: []const u8, metric_name: []const u8, control: types.GraphMetricControl) !types.GraphMetricStatus {
+        if (comptime storage_engine.enabled) return storage_engine.call("applyGraphMetricControl", .{ self, alloc, index_name, metric_name, control });
+        if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
+        lockApply(self);
+        defer self.core.unlockApply();
+        try self.requireGraphEndpointCleanupReady();
+        if (!self.core.index_manager.graphRetirementAdmissionOpen()) return error.IntegrityTopologyBusy;
+        const entry = self.core.graphIndex(index_name) orelse return error.IndexNotFound;
+        if (entry.config.coverage_generation != control.incarnation) return error.IndexGenerationMismatch;
+        try entry.index.reconcileMetricControl(metric_name, control.incarnation, control.revision, control.paused);
+        var status = try entry.index.graphMetricStatus(metric_name);
+        defer status.deinit(entry.index.alloc);
+        return try cloneGraphMetricStatusFromGraph(alloc, status);
+    }
+
     pub fn pauseGraphMetricMaintenance(self: *DB, alloc: Allocator, index_name: []const u8, metric_name: []const u8) !types.GraphMetricStatus {
         if (comptime storage_engine.enabled) return storage_engine.call("pauseGraphMetricMaintenance", .{ self, alloc, index_name, metric_name });
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;

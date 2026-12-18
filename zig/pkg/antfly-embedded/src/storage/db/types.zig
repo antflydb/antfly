@@ -4195,6 +4195,13 @@ pub const GraphSearchResult = struct {
     }
 };
 
+/// A table-catalog decision, fenced by the physical index incarnation.
+pub const GraphMetricControl = struct {
+    incarnation: u64,
+    revision: u64,
+    paused: bool,
+};
+
 pub const GraphMetricStatus = struct {
     name: []u8,
     state: graph_mod.GraphIndex.GraphMetricState = .not_ready,

@@ -2498,7 +2498,10 @@ pub fn runGraphMetricMaintenanceOrActionJsonAlloc(
     if (parsed.value.index_name.len == 0 or parsed.value.metric_name.len == 0 or parsed.value.action.len == 0) {
         return error.InvalidGraphMetricAction;
     }
-    var status = try applyGraphMetricActionToDb(
+    var status = if (parsed.value.control) |control| blk: {
+        if (!std.mem.eql(u8, parsed.value.action, "apply_catalog_control")) return error.InvalidGraphMetricAction;
+        break :blk try db.applyGraphMetricControl(alloc, parsed.value.index_name, parsed.value.metric_name, control);
+    } else try applyGraphMetricActionToDb(
         alloc,
         db,
         parsed.value.index_name,

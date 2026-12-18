@@ -22927,6 +22927,27 @@ pub const ApiHttpServer = struct {
         };
     }
 
+    // Pause and resume describe the desired state of the metric on every
+    // replica. Commit that state before dispatching to the current shard
+    // owners. Replacement voters reconcile it from the same index definition.
+    fn publishGraphMetricControl(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, metric_name: []const u8, action: []const u8, request: api_operation.RequestContext) !?db_mod.types.GraphMetricControl {
+        if (self.cfg.deployment_mode != .distributed) return null;
+        const paused = std.mem.eql(u8, action, "pause");
+        if (!paused and !std.mem.eql(u8, action, "resume")) return null;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var snapshot = (try self.source.linearizableSnapshot(request)) orelse return error.MetadataSnapshotUnavailable;
+        defer self.source.freeAdminSnapshot(&snapshot);
+        const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
+        const update = try indexes_api.prepareGraphMetricControl(a, table.indexes_json, index_name, metric_name, paused);
+        var replacement = table.*;
+        replacement.indexes_json = update.indexes_json;
+        try request.ensureActive();
+        try self.source.replaceTableDefinition(table.*, replacement);
+        return update.decision;
+    }
+
     fn executePublicTableGraphMetricAction(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -22940,7 +22961,18 @@ pub const ApiHttpServer = struct {
         try ensureTableOperationActive(request);
         const source = self.table_writes orelse return error.MethodNotAllowed;
         const control = @import("index_maintenance_control.zig").Control{ .request = request };
-        var status = (source.graphMetricActionWithCancellation(alloc, table_name, index_name, metric_name, action, control.cancellation()) catch |err| switch (err) {
+        const decision = self.publishGraphMetricControl(alloc, table_name, index_name, metric_name, action, request) catch |err| switch (err) {
+            error.Canceled, error.Cancelled => return error.Canceled,
+            error.DeadlineExceeded, error.Timeout => return error.DeadlineExceeded,
+            error.TableNotFound, error.IndexNotFound, error.MetricNotReady => return error.NotFound,
+            error.CatalogGenerationChanged, error.TableGenerationChanged, error.TableTransitionActive => return error.Conflict,
+            error.NotLeader, error.GroupLeaderUnavailable, error.MetadataSnapshotUnavailable => return error.NotLeader,
+            else => {
+                std.log.err("graph metric catalog update failed err={s}", .{@errorName(err)});
+                return error.InternalFailure;
+            },
+        };
+        var status = (source.graphMetricActionWithControl(alloc, table_name, index_name, metric_name, action, decision, control.cancellation()) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.HAReadOnlyStandby,
             error.HAPromotedStandbyRequiresPrimaryOpen,
@@ -22948,6 +22980,7 @@ pub const ApiHttpServer = struct {
             => return error.NotLeader,
             error.TableTransitionActive,
             error.TableGenerationChanged,
+            error.IndexGenerationMismatch,
             error.GraphMetricDisabled,
             error.GraphMetricStatusConflict,
             error.GraphMetricActionPartialOutcome,
@@ -22962,6 +22995,7 @@ pub const ApiHttpServer = struct {
             },
         }) orelse return error.NotFound;
         defer status.deinit(alloc);
+        if (decision) |expected| if (expected.paused != status.maintenance_paused) return error.Conflict;
         return indexes_api.encodeGraphMetricStatusResponse(alloc, status) catch return error.InternalFailure;
     }
 

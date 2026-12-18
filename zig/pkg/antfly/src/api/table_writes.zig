@@ -21245,7 +21245,7 @@ pub const ProvisionedTableWriteSource = struct {
         metric_name: []const u8,
         action: []const u8,
     ) !?db_mod.types.GraphMetricStatus {
-        return try graphMetricActionWithCancellation(ptr, alloc, table_name, index_name, metric_name, action, .none);
+        return try graphMetricActionWithCancellation(ptr, alloc, table_name, index_name, metric_name, action, null, .none);
     }
 
     fn graphMetricActionWithCancellation(
@@ -21255,10 +21255,11 @@ pub const ProvisionedTableWriteSource = struct {
         index_name: []const u8,
         metric_name: []const u8,
         action: []const u8,
+        control: ?db_mod.types.GraphMetricControl,
         cancellation: db_mod.types.CancellationToken,
     ) !?db_mod.types.GraphMetricStatus {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        if (self.localWriteOwnerSource()) |owner| return try owner.graphMetricActionWithCancellation(alloc, table_name, index_name, metric_name, action, cancellation);
+        if (self.localWriteOwnerSource()) |owner| return try owner.graphMetricActionWithControl(alloc, table_name, index_name, metric_name, action, control, cancellation);
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         const group_ids = try resolveCatalogGroupsEventually(alloc, self.catalog, table_name, "", "", 5 * std.time.ns_per_s, 10);
         defer alloc.free(group_ids);
@@ -21274,7 +21275,7 @@ pub const ProvisionedTableWriteSource = struct {
             defer self.endGroupOperation(table_name, group_id);
             var shard_status = if (comptime control_only_storage_sources) blk: {
                 const local_source = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
-                const body = try graphMetricGroupActionBodyAlloc(alloc, index_name, metric_name, action);
+                const body = try @import("antfly_local_sources").api_local_write_contract.graphMetricControlBodyAlloc(alloc, index_name, metric_name, action, control);
                 defer alloc.free(body);
                 const response = (try local_source.graphMetricMaintenanceGroupLocal(alloc, group_id, table_name, body)) orelse return error.UnknownGroup;
                 defer alloc.free(response);
@@ -21282,10 +21283,12 @@ pub const ProvisionedTableWriteSource = struct {
             } else if (self.write_cache) |cache| blk: {
                 var cached = try self.getOrOpenCachedDbMode(alloc, cache, path, group_id, table_name, .default, null, null);
                 defer cached.deinit(alloc);
+                if (control) |decision| break :blk try cached.db.applyGraphMetricControl(alloc, index_name, metric_name, decision);
                 break :blk try applyGraphMetricActionToDb(alloc, cached.db, index_name, metric_name, action);
             } else blk: {
                 var db = try openManagedDbForTableGroupWithRuntimeAndHotStandbyWriteGate(alloc, path, self.catalog, table_name, group_id, self.backend_runtime, self.replication_write_gate, self.hot_standby_async_mirror, self.online_source_authority);
                 defer db.close();
+                if (control) |decision| break :blk try db.applyGraphMetricControl(alloc, index_name, metric_name, decision);
                 break :blk try applyGraphMetricActionToDb(alloc, &db, index_name, metric_name, action);
             };
             if (aggregate) |*status| {
@@ -27431,7 +27434,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 break :blk try parseGraphMetricGroupActionStatusAlloc(alloc, response_body);
             },
             .remote => |remote| blk: {
-                var client = http_client.ApiHttpClient.init(alloc, self.executor);
+                var client = self.httpClient(alloc);
                 var request_cancellation = http_common.RequestCancellation.fromToken(cancellation);
                 var response = try client.fetchGroupGraphMetricMaintenanceWithCancellation(
                     remote.base_uri,
@@ -27454,7 +27457,7 @@ pub const HostedProvisionedTableWriteSource = struct {
         metric_name: []const u8,
         action: []const u8,
     ) !?db_mod.types.GraphMetricStatus {
-        return try graphMetricActionWithCancellation(ptr, alloc, table_name, index_name, metric_name, action, .none);
+        return try graphMetricActionWithCancellation(ptr, alloc, table_name, index_name, metric_name, action, null, .none);
     }
 
     fn graphMetricActionWithCancellation(
@@ -27464,13 +27467,14 @@ pub const HostedProvisionedTableWriteSource = struct {
         index_name: []const u8,
         metric_name: []const u8,
         action: []const u8,
+        control: ?db_mod.types.GraphMetricControl,
         cancellation: db_mod.types.CancellationToken,
     ) !?db_mod.types.GraphMetricStatus {
         const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         const group_ids = try resolveCatalogGroupsEventually(alloc, self.catalog, table_name, "", "", 5 * std.time.ns_per_s, 10);
         defer alloc.free(group_ids);
         if (group_ids.len == 0) return null;
-        const body = try graphMetricGroupActionBodyAlloc(alloc, index_name, metric_name, action);
+        const body = try @import("antfly_local_sources").api_local_write_contract.graphMetricControlBodyAlloc(alloc, index_name, metric_name, action, control);
         defer alloc.free(body);
 
         // Resolve the complete route set before mutating any shard. This avoids

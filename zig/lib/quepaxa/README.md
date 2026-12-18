@@ -602,6 +602,22 @@ The research-job integration exercises admission, discovery of queued work, recl
 
 The bounded owner model checks authorization between a worker's observation and the chosen slot. It assumes single-slot agreement and a durable log. With two workers and five slots TLC checked 3,669 distinct states. Allowing a delayed publication to move to another slot yields a counterexample in which the same node publishes under a superseded generation. [Job ownership model](../../specs/tla/QuePaxaJobOwner.tla).
 
+### Graph metric maintenance
+
+Distributed pause and resume use the same catalog transition on Raft and
+QuePaxa. The gateway reads the current index definition, checks the metric,
+and conditionally replaces the definition with a new control revision before
+contacting the shard owners. A failed dispatch can therefore leave a
+committed control pending local application. Reconciliation replays it on
+replacement replicas. The local graph store records the revision in the same
+batch as the pause or resume. Paired HITS metrics share a revision fence.
+
+The index incarnation separates replacement indexes from delayed commands.
+Retrying the same index definition preserves the control. Private control
+fields stay out of the storage configuration fingerprint and public index
+responses. This protocol governs maintenance scheduling only. It does not
+provide a global ranking across independently materialized shards.
+
 ### Privacy scan ownership
 
 A public gateway forwards policy changes and scan requests to the catalog

@@ -4712,6 +4712,7 @@ fn upsertVersionedFullTextIndexFromReadIndex(
         // A versioned index is a distinct desired incarnation. Retaining the
         // previous private token would let stale runtime observations satisfy
         // readiness for the newly built index.
+        removeOwnedJsonObjectField(alloc, &next_config.object, coverage_policy_mod.metric_controls_field);
         removeOwnedJsonObjectField(alloc, &next_config.object, coverage_policy_mod.incarnation_field);
         removeOwnedJsonObjectField(alloc, &next_config.object, coverage_policy_mod.legacy_coverage_incarnation_field);
         const encoded_next_config = if (pinned_incarnation) |incarnation|
