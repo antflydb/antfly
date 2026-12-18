@@ -23,7 +23,7 @@ id=${4:?expected major:minor}
 profile=${5:-screen}
 [[ -x "$bin" && "$bin" = /* && "$dev" = /dev/* && "$id" =~ ^[0-9]+:[0-9]+$ ]] || exit 2
 case "$profile" in
-  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-window|layouts-combined|layouts-sampling|layouts-plan|layouts-wal|layouts-wal-plan)
+  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-window|layouts-combined|layouts-sampling|layouts-plan-refill|layouts-plan|layouts-wal|layouts-wal-plan|layouts-wal-short)
     sample=${6:?expected absolute public 1536-dimensional sample path}
     [[ "$sample" = /* && -f "$sample" ]] || exit 2
     [[ $(wc -c < "$sample") -eq 177733632 ]] || exit 2
@@ -36,10 +36,14 @@ mkdir "$out"
 shasum -a 256 "$bin" >"$out/binary.sha256"
 if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
   shasum -a 256 "$sample" >"$out/sample.sha256"
-  if [[ "$profile" == layouts-plan ]]; then
+  if [[ "$profile" == layouts-plan-refill ]]; then
+    printf '%s\n' coupled coupled >"$out/order"
+  elif [[ "$profile" == layouts-plan ]]; then
     printf '%s\n' delta prefetch prefetch delta >"$out/order"
   elif [[ "$profile" == layouts-sampling ]]; then
     printf '%s\n' delta refill sampled sampled refill delta >"$out/order"
+  elif [[ "$profile" == layouts-wal-short ]]; then
+    printf '%s\n' planned short short planned >"$out/order"
   elif [[ "$profile" == layouts-wal-plan ]]; then
     printf '%s\n' control planned planned control >"$out/order"
   elif [[ "$profile" == layouts-wal ]]; then
@@ -73,8 +77,10 @@ for arm in $(cat "$out/order"); do
     case "$arm" in
       control|delta|full) ;;
       sampled|refill) [[ "$profile" == layouts-sampling ]] || exit 2 ;;
+      coupled) [[ "$profile" == layouts-plan-refill ]] || exit 2 ;;
       prefetch) [[ "$profile" == layouts-plan ]] || exit 2 ;;
-      planned) [[ "$profile" == layouts-wal-plan ]] || exit 2 ;;
+      short) [[ "$profile" == layouts-wal-short ]] || exit 2 ;;
+      planned) [[ "$profile" == layouts-wal-plan || "$profile" == layouts-wal-short ]] || exit 2 ;;
       batched) [[ "$profile" == layouts-wal ]] || exit 2 ;;
       window) [[ "$profile" == layouts-window || "$profile" == layouts-combined ]] || exit 2 ;;
       budget) budget=1 ;;
@@ -85,7 +91,8 @@ for arm in $(cat "$out/order"); do
       -e ANTFLY_EXPERIMENT_NODE_PATCH_BUDGET="$budget" -e ANTFLY_EXPERIMENT_CACHE_WAL_NODES="$cache")
     if [[ "$profile" == layouts-wal* ]]; then
       reads=0; plan=0
-      if [[ "$arm" == planned ]]; then plan=1; fi
+      if [[ "$arm" == short ]]; then extra+=(-e ANTFLY_BENCH_HBC_SHORT_WAVES=1); fi
+      if [[ "$arm" == planned || "$arm" == short ]]; then plan=1; fi
       if [[ "$arm" == batched ]]; then reads=1; fi
       extra+=(-e ANTFLY_BENCH_HBC_WAL_RECOVERY=1 -e ANTFLY_DB_OPEN_PROFILE=1
         -e ANTFLY_EXPERIMENT_WAL_PATCH_READS="$reads" -e ANTFLY_EXPERIMENT_WAL_PAGE_PLAN="$plan")
@@ -94,13 +101,13 @@ for arm in $(cat "$out/order"); do
     elif [[ "$profile" != nodes ]]; then
       extra+=(-e ANTFLY_BENCH_HBC_EVICT_BASES=1)
     fi
-    if [[ "$arm" == prefetch ]]; then
+    if [[ "$arm" == prefetch || "$arm" == coupled ]]; then
       extra+=(-e ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=1)
     fi
-    if [[ "$arm" == sampled ]]; then
+    if [[ "$arm" == coupled || "$arm" == sampled ]]; then
       extra+=(-e ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY=1)
     fi
-    if [[ "$arm" == sampled || "$arm" == refill || "$profile" == layouts-refill || "$profile" == layouts-combined ]]; then
+    if [[ "$arm" == coupled || "$arm" == sampled || "$arm" == refill || "$profile" == layouts-refill || "$profile" == layouts-combined ]]; then
       extra+=(-e ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1)
     fi
     if [[ "$arm" == window ]]; then
@@ -156,13 +163,13 @@ for arm in $(cat "$out/order"); do
     grep -Eq '^quick_io stage=wal_reopen .* reads=[1-9]' "$log"
     grep -q '^quick_recovery rows=28672 queries=256 ' "$log"
     grep -Eq 'dense_posting_activation_profile segments=3 .*wal_ns=[1-9]' "$log"
-    if [[ "$arm" == planned ]]; then
+    if [[ "$arm" == planned || "$arm" == short ]]; then
       grep -Eq 'dense_wal_page_plan ranges=[1-9][0-9]* hints=[1-9]' "$log"
     elif grep -q 'dense_wal_page_plan ' "$log"; then exit 1; fi
     if [[ "$arm" == batched ]]; then
       grep -Eq 'dense_wal_patch_reads .* (calls|hints)=[1-9]' "$log"
     elif grep -q 'dense_wal_patch_reads ' "$log"; then exit 1; fi
-    diff -u <(grep '^quick_recovery ' "$out/1-control.log") <(grep '^quick_recovery ' "$log")
+    diff -u <(grep '^quick_recovery ' "$out/1-$(head -1 "$out/order").log") <(grep '^quick_recovery ' "$log")
   elif [[ "$profile" == layouts-quality ]]; then
     test "$(grep -c '^quick_quality through=' "$log")" = 3
     grep -q '^life_recall phase=reopened ' "$log"

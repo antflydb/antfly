@@ -341,7 +341,27 @@ def compare_refill(folder, reference, *, localized=False, windows=None):
     return {"control": control, "candidate": candidate, "diagnostic_only": True}
 
 
-def compare_sampling(folder, *, localized=False, prefetch=False):
+def publication_io(text):
+    # Refill can simply move demand reads forward from the first query
+    # against the successor. Compare the same boundaries in every arm.
+    reads = size = ns = 0
+    cycles = text.split("quick_cycle start=")[1:]
+    if len(cycles) != 3:
+        raise ValueError("incomplete publication lifecycle")
+    for section in cycles:
+        rows = section.splitlines()
+        for stage in ("checkpoint", "published_first", "published_repeat"):
+            io = one(
+                rows,
+                rf"quick_io stage={stage} elapsed_ns=([1-9]\d*) loads=\d+ reads=(\d+) read_bytes=(\d+) writes=\d+ written_bytes=\d+",
+            )
+            ns += int(io[1])
+            reads += int(io[2])
+            size += int(io[3])
+    return {"reads": reads, "bytes": size, "stage_ms": ns / 1e6}
+
+
+def compare_sampling(folder, *, localized=False, prefetch=False, coupled=None):
     read = verified_reader(folder)
     order = (
         ["delta", "prefetch", "prefetch", "delta"]
@@ -352,16 +372,28 @@ def compare_sampling(folder, *, localized=False, prefetch=False):
         raise ValueError("unexpected sampling order")
     trials = []
     signatures = set()
-    for i, arm in enumerate(order, 1):
+    sources = [(read, i, arm) for i, arm in enumerate(order, 1)]
+    if coupled is not None:
+        if not prefetch:
+            raise ValueError("expected a checkpoint planner reference")
+        extra = verified_reader(coupled)
+        if extra("order").split() != ["coupled", "coupled"]:
+            raise ValueError("unexpected combined trial order")
+        for name in ("binary.sha256", "sample.sha256"):
+            if extra(name)[:64] != read(name)[:64]:
+                raise ValueError("changed combined input or binary")
+        sources.extend((extra, i, "coupled") for i in (1, 2))
+    for source, i, arm in sources:
+        text = source(f"{i}-{arm}.log")
         sample, ids, metrics = node_trial(
-            read(f"{i}-{arm}.log"),
+            text,
             "delta",
             True,
             small_delta=True,
             localized=localized,
-            prefetch=arm == "prefetch",
-            refill=arm in ("refill", "sampled"),
-            sampled=arm == "sampled",
+            prefetch=arm in ("prefetch", "coupled"),
+            refill=arm in ("refill", "sampled", "coupled"),
+            sampled=arm in ("sampled", "coupled"),
         )
         if "reader drain ms" not in metrics:
             raise ValueError("missing pinned publication reader")
@@ -369,6 +401,7 @@ def compare_sampling(folder, *, localized=False, prefetch=False):
             (sample, tuple(ids), cycle_signature(metrics, include_output=True))
         )
         metrics["policy"] = arm
+        metrics["publication_io"] = publication_io(text)
         trials.append(metrics)
     if len(signatures) != 1:
         raise ValueError("changed input, ranking or checkpoint boundaries")
@@ -457,9 +490,11 @@ def wal_trial(text, arm):
             private_bytes += size
             hints += advice
             hint_bytes += span
-        if arm != "planned" and line.startswith("info: dense_wal_page_plan "):
+        if arm not in ("planned", "short") and line.startswith(
+            "info: dense_wal_page_plan "
+        ):
             raise ValueError("unexpected recovery plan")
-    if arm == "planned":
+    if arm in ("planned", "short"):
         for line in replay:
             if not line.startswith("info: dense_wal_page_plan "):
                 continue
@@ -477,6 +512,8 @@ def wal_trial(text, arm):
             waves += 1
             hints += n
             hint_bytes += size
+    if arm == "short" and waves < 2:
+        raise ValueError("expected multiple recovery waves")
     if arm != "control" and not (calls or hints):
         raise ValueError("inactive recovery optimization")
     return (device, sample, tuple(evicted), activation[1], order), {
@@ -496,16 +533,22 @@ def wal_trial(text, arm):
     }
 
 
-def compare_wal(folder, planned):
+def compare_wal(folder, planned, *, short=False):
     read = verified_reader(folder)
     sample = one(read("sample.sha256").splitlines(), r"([a-f0-9]{64})  .+")[1]
     arm = "planned" if planned else "batched"
-    order = ["control", arm, arm, "control"]
+    order = (
+        ["planned", "short", "short", "planned"]
+        if short
+        else ["control", arm, arm, "control"]
+    )
     if read("order").split() != order:
         raise ValueError("invalid recovery order")
     trials = [
         wal_trial(read(f"{i}-{name}.log"), name) for i, name in enumerate(order, 1)
     ]
+    if short and any(t["waves"] != 1 for _, t in trials if t["arm"] == "planned"):
+        raise ValueError("expected single-wave reference")
     if len({signature for signature, _ in trials}) != 1:
         raise ValueError("unmatched recovery input, layout or ranking")
     return {
@@ -518,10 +561,18 @@ def compare_wal(folder, planned):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] in ("layouts-wal", "layouts-wal-plan"):
+    if len(sys.argv) == 3 and sys.argv[1] in (
+        "layouts-wal",
+        "layouts-wal-plan",
+        "layouts-wal-short",
+    ):
         print(
             json.dumps(
-                compare_wal(Path(sys.argv[2]), sys.argv[1] == "layouts-wal-plan"),
+                compare_wal(
+                    Path(sys.argv[2]),
+                    sys.argv[1] == "layouts-wal-plan",
+                    short=sys.argv[1] == "layouts-wal-short",
+                ),
                 indent=2,
             )
         )
@@ -536,8 +587,22 @@ if __name__ == "__main__":
             ["layouts-combined"],
             ["layouts-sampling"],
             ["layouts-plan"],
+            ["layouts-plan-refill"],
         ):
             sys.exit("expected a layout profile with --localized")
+    if len(sys.argv) == 4 and sys.argv[1] == "layouts-plan-refill":
+        print(
+            json.dumps(
+                compare_sampling(
+                    Path(sys.argv[2]),
+                    localized=localized,
+                    prefetch=True,
+                    coupled=Path(sys.argv[3]),
+                ),
+                indent=2,
+            )
+        )
+        sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] in ("layouts-sampling", "layouts-plan"):
         print(
             json.dumps(
