@@ -4050,11 +4050,11 @@ const ExperimentalPostingReadState = struct {
             // One optional read-ahead wave across concurrent opens. Contention,
             // allocation failure and queued foreground work all fall back to
             // ordinary replay without blocking or discarding completed work.
-            const plan = wave_limit != null and WalPagePlan.tryBegin(self);
-            defer if (plan) WalPagePlan.active.unlock();
+            const plan = wave_limit != null and PostingPagePlan.tryBegin(self);
+            defer if (plan) PostingPagePlan.active.unlock();
             if (plan) {
                 const prefix = remaining[0..@min(remaining.len, wave_limit.?)];
-                count = WalPagePlan.prime(self, prefix, &work.states);
+                count = PostingPagePlan.prime(self, prefix, &work.states);
             } else if (builtin.is_test and wave_limit != null) count = @min(count, wave_limit.?);
             std.debug.assert(count != 0 and count <= remaining.len);
             work.records = remaining[0..count];
@@ -6372,7 +6372,7 @@ pub const PostingCheckpointStats = struct {
 // Plan only immutable dependencies of the first WAL operation on each
 // logical value. The plan never supplies bytes to replay. It is discarded
 // before workers start and is optional even under allocation pressure.
-const WalPagePlan = struct {
+const PostingPagePlan = struct {
     const Kind = vectorindex_posting_wal.RecordKind;
     const max_ranges = 32768;
     const max_bytes = 64 * 1024 * 1024;
@@ -6389,6 +6389,7 @@ const WalPagePlan = struct {
 
     ranges: std.ArrayListUnmanaged(Range) = .empty,
     charge: usize = 0,
+    worker_alloc: ?Allocator = null,
     owners: []const ExperimentalPostingReadState = &.{},
     var active: std.atomic.Mutex = .unlocked;
 
@@ -6402,7 +6403,7 @@ const WalPagePlan = struct {
         if (len == 0 or offset > payload.len or len > payload.len - offset) return;
         if (plan.ranges.items.len == max_ranges) return error.PlanFull;
         plan.charge +|= std.mem.alignForward(usize, len + offset % std.heap.pageSize(), std.heap.pageSize());
-        try plan.ranges.append(root.alloc, .{
+        try plan.ranges.append(plan.worker_alloc orelse root.alloc, .{
             .segment = segment,
             .start = std.mem.alignBackward(usize, offset, std.heap.pageSize()),
             .end = offset + len,
@@ -6489,26 +6490,91 @@ const WalPagePlan = struct {
     fn prime(root: *ExperimentalPostingReadState, records: []const vectorindex_posting_wal.Record, owners: []const ExperimentalPostingReadState) usize {
         if (comptime builtin.os.tag != .linux) return records.len;
         if (root.retained_segments.len != root.segments.len) return records.len;
-        var plan: WalPagePlan = .{ .owners = owners };
+        var plan: PostingPagePlan = .{ .owners = owners };
         defer plan.ranges.deinit(root.alloc);
         const count = plan.collect(root, records) catch return records.len;
+        const stats = plan.issue(root, max_bytes, null);
+        if (@import("dense_perf_experiments.zig").enabled("ANTFLY_DB_OPEN_PROFILE"))
+            std.log.info("dense_wal_page_plan ranges={} hints={} hint_bytes={}", .{ plan.ranges.items.len, stats.calls, stats.bytes });
+        return count;
+    }
+
+    const Stats = struct { calls: usize = 0, bytes: usize = 0 };
+
+    fn issue(plan: *@This(), root: *ExperimentalPostingReadState, budget: usize, scan: ?*PostingCheckpointScan) Stats {
+        if (comptime builtin.os.tag != .linux) return .{};
+        if (root.retained_segments.len != root.segments.len) return .{};
         var issued: usize = 0;
         var calls: usize = 0;
         for (plan.coalesce()) |span| {
             if (root.patch_cache_manager) |manager| if (manager.storage_io.readPressure()) break;
+            if (scan) |progress| if (progress.pacing) |worker| {
+                if (worker.stopping(progress.manager)) break;
+            };
             const len = span.end - span.start;
             if (len <= std.heap.pageSize() or len > max_span) continue;
             const charge = std.mem.alignForward(usize, len, std.heap.pageSize());
-            if (charge > max_bytes - issued) break;
+            if (charge > budget - issued) break;
             const map = root.retained_segments[span.segment].mappedBytes() orelse continue;
             if (span.end > map.len or map.ptr != root.segments[span.segment].payloadBytes().ptr) continue;
+            if (PatchReadWindow.warmPrefix(map[span.start..span.end], 0) == len) continue;
             std.posix.madvise(@alignCast(map.ptr + span.start), len, std.posix.MADV.WILLNEED) catch continue;
             issued += charge;
             calls += 1;
         }
-        if (@import("dense_perf_experiments.zig").enabled("ANTFLY_DB_OPEN_PROFILE"))
-            std.log.info("dense_wal_page_plan ranges={} hints={} hint_bytes={}", .{ plan.ranges.items.len, calls, issued });
-        return count;
+        return .{ .calls = calls, .bytes = issued };
+    }
+};
+
+// Plan in the same key order consumed by the streaming writer. Cap both
+// metadata work and speculative payload pages before the next yield. No
+// scratch or borrowed generation reference outlives this checkpoint.
+const CheckpointPagePlan = struct {
+    const budget = 8 * 1024 * 1024;
+    through: usize = 0,
+    calls: usize = 0,
+    bytes: usize = 0,
+    plan: PostingPagePlan,
+
+    fn advance(
+        self: *@This(),
+        root: *ExperimentalPostingReadState,
+        keys: []const u128,
+        latest: *const ExperimentalPostingLatestValues,
+        repacked: *const std.AutoHashMapUnmanaged(u64, void),
+        scan: *PostingCheckpointScan,
+    ) !void {
+        const end = @min(keys.len, self.through +| 512);
+        if (!PostingPagePlan.tryBegin(root)) {
+            self.through = end;
+            return;
+        }
+        defer PostingPagePlan.active.unlock();
+        self.plan.ranges.clearRetainingCapacity();
+        self.plan.charge = 0;
+        while (self.through < end and self.plan.charge < budget) {
+            const key = keys[self.through];
+            self.through += 1;
+            if (scan.pacing) |worker| if (worker.stopping(scan.manager)) return error.Canceled;
+            const kind = try experimentalPostingValueKeyKind(key);
+            if (experimentalPostingSegmentPatchKind(kind) == null) continue;
+            const id = experimentalPostingValueKeyId(key);
+            if (kind == .quantized_checkpoint and repacked.contains(id)) continue;
+            const value = latest.get(key).? orelse continue;
+            if (posting_rows.isManifest(value)) continue;
+            if (root.cachedCheckpointBase(id, kind)) |cached| {
+                cached.pin.?.release();
+                continue;
+            }
+            self.plan.dependency(root, id, kind) catch {
+                // Ordinary resolution below remains responsible for errors.
+                self.through = keys.len;
+                return;
+            };
+        }
+        const stats = self.plan.issue(root, budget, scan);
+        self.calls += stats.calls;
+        self.bytes += stats.bytes;
     }
 };
 
@@ -15278,6 +15344,14 @@ pub const HBCIndex = struct {
             if (direct_nodes) w.direct_nodes = &node_budget;
         }
         defer if (window) |*w| w.deinit();
+        const plan_pages = builtin.os.tag == .linux and !compact_deltas and !resident_only and
+            !direct_nodes and pacing != null and window == null and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN");
+        var pages: CheckpointPagePlan = .{ .plan = .{ .worker_alloc = alloc } };
+        defer if (plan_pages) {
+            pages.plan.ranges.deinit(alloc);
+            std.log.info("dense_checkpoint_page_plan sequence={} calls={} hint_bytes={}", .{ covered_source_sequence, pages.calls, pages.bytes });
+        };
         for (keys, 1..) |key, visited| {
             const id = experimentalPostingValueKeyId(key);
             const record_kind = try experimentalPostingValueKeyKind(key);
@@ -15289,6 +15363,7 @@ pub const HBCIndex = struct {
             } else if (pacing) |worker| {
                 if (worker.stopping(foreground_manager)) return error.Canceled;
             }
+            if (plan_pages and visited > pages.through) try pages.advance(root, keys, &latest, &repacked, &scan);
             if ((record_kind == .row_chunk and redirected_chunks.contains(id)) or
                 (record_kind == .quantized_checkpoint and repacked.contains(id))) continue;
             if (record_kind == .row_chunk) if (refs) |*plan| {
@@ -29959,7 +30034,7 @@ test "partitioned posting WAL recovery plans only first-touch dependencies and c
         state.deinit();
         alloc.destroy(state);
     }
-    var plan: WalPagePlan = .{};
+    var plan: PostingPagePlan = .{};
     defer plan.ranges.deinit(alloc);
     const mutation = vectorindex_posting_wal.Record{
         .kind = .mutation,
@@ -29994,7 +30069,7 @@ test "partitioned posting WAL recovery plans only first-touch dependencies and c
         .{ .segment = 0, .start = 0, .end = 1 },
         .{ .segment = 1, .start = 0, .end = 123 },
         .{ .segment = 1, .start = 3 * page, .end = 4 * page },
-        .{ .segment = 1, .start = 4 * page, .end = 4 * page + WalPagePlan.max_span },
+        .{ .segment = 1, .start = 4 * page, .end = 4 * page + PostingPagePlan.max_span },
     });
     const spans = plan.coalesce();
     try std.testing.expectEqual(4, spans.len);
@@ -30176,6 +30251,44 @@ test "checkpoint patch window primes only selected delta bytes without bypassing
     defer second.deinit();
     file[0] ^= 1;
     try std.testing.expectError(error.PostingSegmentChecksumMismatch, second.getValueWithReadHint(11, .base_patch, hint));
+}
+
+test "checkpoint patch window planner ignores deletes and repacked rows and yields on contention" {
+    const alloc = std.testing.allocator;
+    const base = try buildTestExperimentalPostingSegment(alloc, 1, .base, 1, &.{1});
+    defer alloc.free(base);
+    const state = try createTestExperimentalPostingReadState(alloc, &.{base});
+    defer {
+        state.deinit();
+        alloc.destroy(state);
+    }
+    const keys = [_]u128{ experimentalPostingValueKey(1, .base), experimentalPostingValueKey(1, .quantized_checkpoint) };
+    var latest: ExperimentalPostingLatestValues = .empty;
+    defer latest.deinit(alloc);
+    try latest.put(alloc, keys[0], null);
+    try latest.put(alloc, keys[1], &.{7});
+    var repacked = std.AutoHashMapUnmanaged(u64, void).empty;
+    defer repacked.deinit(alloc);
+    try repacked.put(alloc, 1, {});
+    var pages: CheckpointPagePlan = .{ .plan = .{ .worker_alloc = alloc } };
+    defer pages.plan.ranges.deinit(alloc);
+    var scan: PostingCheckpointScan = .{};
+    try pages.advance(state, &keys, &latest, &repacked, &scan);
+    try std.testing.expectEqual(2, pages.through);
+    try std.testing.expectEqual(0, pages.plan.ranges.items.len);
+    try latest.put(alloc, keys[0], &.{4});
+    {
+        try std.testing.expect(PostingPagePlan.active.tryLock());
+        defer PostingPagePlan.active.unlock();
+        pages.through = 0;
+        try pages.advance(state, &keys, &latest, &repacked, &scan);
+        try std.testing.expectEqual(2, pages.through);
+        try std.testing.expectEqual(0, pages.plan.ranges.items.len);
+    }
+    pages.through = 0;
+    try pages.advance(state, &keys, &latest, &repacked, &scan);
+    try std.testing.expectEqual(1, pages.plan.ranges.items.len);
+    try std.testing.expectEqual(0, pages.calls); // heap-backed fixture
 }
 
 test "checkpoint patch window refill probing is local to each search and pass" {
