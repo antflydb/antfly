@@ -97,6 +97,7 @@ pub const commands = [_]Command{
     .{ .name = "backup", .description = "Back up tables and inspect backup files", .route = .cli, .subcommands = &backup_subcommands },
     .{ .name = "restore", .description = "Restore tables", .route = .cli },
     .{ .name = "sync", .description = "Stage a complete one-way Lite replacement", .route = .cli },
+    .{ .name = "doctor", .description = "Validate offline storage manifests", .route = .storage },
     .{ .name = "storage", .description = "Manage table storage", .route = .storage, .subcommands = &.{"migrate"} },
     .{ .name = "connections", .description = "Manage provider connections", .route = .cli, .subcommands = &connections_subcommands },
     .{ .name = "auth", .description = "Manage users and authorization", .route = .cli, .subcommands = &auth_subcommands },
@@ -286,6 +287,7 @@ fn writeFish(writer: *std.Io.Writer) !void {
 test "command table drives routes and completion entries" {
     try std.testing.expectEqual(Route.standalone, findCommand("swarm").?.route);
     try std.testing.expectEqual(Route.cli, findCommand("table").?.route);
+    try std.testing.expectEqual(Route.storage, findCommand("doctor").?.route);
     try std.testing.expectEqual(Route.storage, findCommand("storage").?.route);
     try std.testing.expectEqualStrings("migrate", findCommand("storage").?.subcommands[0]);
     try std.testing.expectEqual(Route.completion, findCommand("completion").?.route);
