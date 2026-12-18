@@ -1616,10 +1616,13 @@ fn workerIsStopping(runtime: *DerivedRuntime, worker: *const Worker, io: Io) boo
 }
 
 fn scheduleRecoverableCatchUpRetry(worker: *Worker, err: anyerror) void {
-    // A live builder may need minutes on a capped device. Yield the
-    // scheduler slot and recheck its ownership on the next dispatch.
-    // Neither spend nor replenish the failure budget while waiting.
-    if (worker.kind.kind == .dense_vector and err == error.PostingCheckpointInFlight) {
+    // A live builder or the publication fence it needs can take
+    // minutes on a capped device. Yield and recheck on each dispatch.
+    // Neither spend nor replenish the failure budget for these waits.
+    // Actual build and publication errors still use the policy below.
+    if (worker.kind.kind == .dense_vector and
+        (err == error.PostingCheckpointInFlight or err == error.PostingPublicationFenceBusy))
+    {
         const wait_ns = worker.checkpoint_wait_backoff.nextDelayNs();
         worker.retry_not_before_ns = platform_time.monotonicNs() +| wait_ns;
         worker.next_delay_ms = delayMilliseconds(wait_ns);
@@ -1879,6 +1882,7 @@ const TestThreadedRuntimeCapture = struct {
     require_capture_worker: ?*Worker = null,
     fail_next_begin: bool = false,
     checkpoint_cursor_opens: usize = 0,
+    publication_fence_busy: bool = false,
     missing_replay_input: bool = false,
     empty_coverage_checks: @import("antfly_platform").atomic.Value(u64) = .init(0),
     runtime: ?*DerivedRuntime = null,
@@ -3540,6 +3544,7 @@ test "io threaded dense replay slices wait for a live builder beyond the fault b
         fn call(ctx: *anyopaque, index: index_manager_mod.ManagedIndexRef) !CatchUpSessionToken {
             const capture: *TestThreadedRuntimeCapture = @ptrCast(@alignCast(ctx));
             if (capture.require_capture_worker.?.replay_cursor != null) capture.checkpoint_cursor_opens += 1;
+            if (capture.publication_fence_busy) return error.PostingPublicationFenceBusy;
             if (capture.fail_next_begin) return error.PostingCheckpointInFlight;
             if (capture.missing_replay_input) return error.PostingRowBackpressure;
             return testThreadedRuntimeBeginCatchUp(ctx, index);
@@ -3581,7 +3586,13 @@ test "io threaded dense replay slices wait for a live builder beyond the fault b
         try std.testing.expectEqual(0, capture.persisted_sequence.load(.monotonic));
         try std.testing.expectEqual(0, capture.truncate_calls.load(.monotonic));
         capture.checkpoint_cursor_opens = 0;
-        for (0..40) |_| {
+        for (0..80) |turn| {
+            // The checkpoint finishes but a backup still owns the fence.
+            // Each wait alone exceeds the ordinary failure budget.
+            if (turn == 40) {
+                capture.fail_next_begin = false;
+                capture.publication_fence_busy = true;
+            }
             worker.retry_not_before_ns = 0;
             const delay = workerStep(&worker) orelse return error.CheckpointWaitStoppedWorker;
             try std.testing.expect(delay > 0 and delay <= 250);
@@ -3601,7 +3612,7 @@ test "io threaded dense replay slices wait for a live builder beyond the fault b
             try std.testing.expectEqual(0, worker.persisted_sequence);
             continue;
         }
-        capture.fail_next_begin = false;
+        capture.publication_fence_busy = false;
         if (outcome == .persistent_fault) {
             // Drive the genuine failure policy without sleeping for each
             // fresh coalescing interval after the builder finishes.
