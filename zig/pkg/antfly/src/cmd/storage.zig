@@ -53,6 +53,21 @@ pub fn runDoctor(init: std.process.Init, args: *std.process.Args.Iterator) !void
     };
 }
 
+// Check all potential dependencies before replay opens any of them. The
+// walk order is unspecified and a FIFO can block even a read-only open.
+// Use an independent directory stream so we don't advance the walker.
+fn regularManifestFiles(io: std.Io, dir: std.Io.Dir, parent: []const u8) !bool {
+    const scan = try dir.openDir(io, ".", .{ .iterate = true });
+    defer scan.close(io);
+    var it = scan.iterate();
+    while (try it.next(io)) |child| {
+        if (child.kind == .file or lsm.repository.manifest_set.identify(child.name) == null) continue;
+        std.debug.print("FAIL {s} file={s} expected regular file\n", .{ parent, child.name });
+        return false;
+    }
+    return true;
+}
+
 fn inspectDirectory(alloc: std.mem.Allocator, io: std.Io, root: []const u8) !void {
     const directory = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true, .follow_symlinks = false });
     defer directory.close(io);
@@ -80,6 +95,10 @@ fn inspectDirectory(alloc: std.mem.Allocator, io: std.Io, root: []const u8) !voi
             continue;
         }
         const parent = std.fs.path.dirname(entry.path) orelse ".";
+        if (!try regularManifestFiles(io, entry.dir, parent)) {
+            failures += 1;
+            continue;
+        }
         const store = try std.fs.path.join(alloc, &.{ root, parent });
         defer alloc.free(store);
         checked += 1;

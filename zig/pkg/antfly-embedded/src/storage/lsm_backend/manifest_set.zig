@@ -130,6 +130,9 @@ pub fn nextSegment(allocator: Allocator, storage: Storage, root: []const u8, id:
     defer allocator.free(path);
     const raw = storage.readFileAlloc(allocator, path, header_len + 1) catch |err| switch (err) {
         error.FileNotFound => return null,
+        // A link has exactly one fixed-size header. The storage drivers
+        // signal an oversized read differently, but both mean a bad link.
+        error.StreamTooLong, error.FileTooBig => return error.InvalidManifest,
         else => return err,
     };
     defer allocator.free(raw);

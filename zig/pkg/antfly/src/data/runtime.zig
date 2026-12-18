@@ -5705,9 +5705,7 @@ pub const DataServer = struct {
     provisioned_startup_catch_up_started: std.atomic.Value(u64) = .init(0),
     provisioned_startup_catch_up_completed: std.atomic.Value(u64) = .init(0),
     provisioned_startup_catch_up_failed: std.atomic.Value(u64) = .init(0),
-    // A successful lookup of some other shard cannot clear a failed open.
-    // Capture the generation before scanning to fence concurrent warmups.
-    invalid_manifest_generation: std.atomic.Value(u64) = .init(0),
+    manifest_health: @import("manifest_health.zig") = .{},
     provisioned_startup_catch_up_last_group_count: std.atomic.Value(u64) = .init(0),
     provisioned_startup_catch_up_last_groups_with_debt: std.atomic.Value(u64) = .init(0),
     provisioned_startup_catch_up_last_groups_cleared: std.atomic.Value(u64) = .init(0),
@@ -9991,6 +9989,7 @@ pub const DataServer = struct {
         }
         self.provisioned_index_repair_group_ages.deinit(self.alloc);
         self.schema_repair_schedule.deinit(self.alloc);
+        self.manifest_health.deinit(self.alloc);
         self.provisioned_startup_catch_up_tables.deinit(self.alloc);
         self.provisioned_index_repair_terminal_log_groups.deinit(self.alloc);
         self.provisioned_index_repair_cancel_groups.deinit(self.alloc);
@@ -21958,7 +21957,7 @@ pub const DataServer = struct {
                 std.log.warn("provisioned cache warmup invalid donor group={d} err={}", .{ merge.donor_group_id, err });
                 continue;
             };
-            if (eligible and self.warmProvisionedGroup(merge.donor_group_id, merge.table_contract.table_name))
+            if (eligible and self.warmProvisionedGroup(merge.donor_group_id, merge.table_contract.table_name, .retained_donor))
                 stats.warmed_group_count += 1;
         }
         self.requestRuntimeStatusRefresh() catch |err| std.log.warn("provisioned cache warmup runtime status refresh deferred err={}", .{err});
@@ -21974,7 +21973,7 @@ pub const DataServer = struct {
         for (snapshot.ranges) |range| {
             if (!all_local and !containsSortedU64(groups, range.group_id)) continue;
             const table = findTableById(snapshot.tables, range.table_id) orelse continue;
-            if (self.warmProvisionedGroup(range.group_id, table.name)) warmed += 1;
+            if (self.warmProvisionedGroup(range.group_id, table.name, .serving)) warmed += 1;
         }
         return warmed;
     }
@@ -21993,14 +21992,15 @@ pub const DataServer = struct {
     }
 
     pub fn hasInvalidManifest(self: *const DataServer) bool {
-        return self.invalid_manifest_generation.load(.acquire) != 0;
+        return self.manifest_health.degraded();
     }
 
-    fn warmProvisionedGroup(self: *DataServer, group_id: u64, table_name: []const u8) bool {
+    fn warmProvisionedGroup(self: *DataServer, group_id: u64, table_name: []const u8, role: enum { serving, retained_donor }) bool {
         self.warmExistingProvisionedGroup(group_id, table_name) catch |err| {
-            if (err == error.InvalidManifest) {
-                _ = self.invalid_manifest_generation.fetchAdd(1, .release);
-                self.markProvisionedStartupCatchUpFullScanDirty();
+            // Retained merge donors have no serving range to retry.
+            if (role == .serving and err == error.InvalidManifest) {
+                self.manifest_health.record(self.alloc, group_id);
+                self.provisioned_startup_catch_up_dirty.store(true, .release);
             }
             if (err != error.FileNotFound)
                 std.log.warn("provisioned cache warmup failed table={s} group={d} err={}", .{ table_name, group_id, err });
@@ -22044,6 +22044,7 @@ pub const DataServer = struct {
         for (snapshot.ranges, 0..) |range, i| {
             if (!containsSortedU64(local_group_ids, range.group_id)) continue;
             const table_route = tables.get(range.table_id) orelse continue;
+            const manifest_retry = self.manifest_health.needsRetry(range.group_id);
             const table_index = table_route.index;
             const table = snapshot.tables[table_index];
             const route: Route = .{ .group_id = range.group_id, .range_index = i, .table_index = table_index };
@@ -22054,7 +22055,7 @@ pub const DataServer = struct {
                     .root_generation = self.liveRuntimeWriteSource().visibleRootGenerationForRepair(range.group_id),
                     .ownership_generation = ownership_generation,
                 });
-            } else if (full_scan or dirty_tables.contains(table.name) or containsSortedDeferredStartupCatchUpGroup(deferred_groups, range.group_id)) {
+            } else if (full_scan or manifest_retry or dirty_tables.contains(table.name) or containsSortedDeferredStartupCatchUpGroup(deferred_groups, range.group_id)) {
                 try ordinary.append(self.alloc, route);
             }
         }
@@ -22070,9 +22071,9 @@ pub const DataServer = struct {
 
     fn runProvisionedStartupCatchUp(self: *DataServer) ProvisionedStartupCatchUpStats {
         const started_epoch = self.provisioned_startup_catch_up_epoch.load(.acquire);
-        const manifest_generation = self.invalid_manifest_generation.load(.acquire);
+        const untracked_manifest = self.manifest_health.begin();
         const requested_full_scan_epoch = self.provisioned_startup_catch_up_full_scan_epoch.load(.acquire);
-        const full_scan = requested_full_scan_epoch !=
+        const full_scan = untracked_manifest or requested_full_scan_epoch !=
             self.provisioned_startup_catch_up_completed_full_scan_epoch.load(.acquire);
         // Consume the work that launched this pass. Producers only raise this
         // level-triggered bit, so work published while the scan is running
@@ -22132,7 +22133,7 @@ pub const DataServer = struct {
         };
         defer self.alloc.free(retained_deferred_groups);
         @memset(retained_deferred_groups, false);
-        if (!full_scan and deferred_groups.len == 0 and dirty_tables.count() == 0) {
+        if (!full_scan and deferred_groups.len == 0 and dirty_tables.count() == 0 and !self.hasInvalidManifest()) {
             inspection_complete = true;
             return stats;
         }
@@ -22235,7 +22236,10 @@ pub const DataServer = struct {
                     group_id,
                 )) {
                     .attempt => {},
-                    .skip_nonlocal => continue,
+                    .skip_nonlocal => {
+                        self.manifest_health.resolved(group_id);
+                        continue;
+                    },
                     .retry_unknown => {
                         stats.debt_remaining = true;
                         stats.unparked_debt_remaining = true;
@@ -22315,15 +22319,19 @@ pub const DataServer = struct {
                     },
                 }) catch |err| {
                     _ = self.provisioned_startup_catch_up_failed.fetchAdd(1, .monotonic);
-                    if (err == error.InvalidManifest) _ = self.invalid_manifest_generation.fetchAdd(1, .release);
+                    if (err == error.InvalidManifest) {
+                        self.manifest_health.record(self.alloc, group_id);
+                    } else {
+                        stats.full_scan_retry_required = true;
+                    }
                     std.log.warn("provisioned startup catch-up failed group={} table={s} err={}", .{ group_id, table.name, err });
                     stats.debt_remaining = true;
                     stats.unparked_debt_remaining = true;
-                    stats.full_scan_retry_required = true;
                     continue;
                 };
             };
             stats.group_count += 1;
+            if (!result.busy and !result.quarantined) self.manifest_health.resolved(group_id);
             if (schema_index_name != null) {
                 const complete = !result.busy and !result.index_repair_pending and !result.index_repair_paused and !result.restore_repair_pending and (!result.had_debt or result.cleared_debt) and !result.terminalDegraded() and (SchemaRepairFence.current(&schema_fence) catch false);
                 const retry_at_ms = if (result.index_repair_retry_at_ms != 0) indexRepairMonotonicDeadlineMs(result.index_repair_retry_at_ms, self.backgroundRealtimeMs(), started_at_ms) else if (result.index_repair_paused or result.terminalDegraded()) started_at_ms +| 30_000 else if (result.busy) started_at_ms +| 100 else 0;
@@ -22429,9 +22437,12 @@ pub const DataServer = struct {
                 self.liveRuntimeWriteSource().clearDeferredStartupCatchUpGroupIfUnchanged(deferred);
             }
         }
-        // A busy group was never inspected. Keep broad discovery armed until
-        // every local group can be checked or the failed group has been dropped.
-        if (manifest_generation != 0 and stats.busy_groups != 0) stats.full_scan_retry_required = true;
+        // Routes cover all local ranges even on targeted passes. Prune
+        // failures for removed groups only if the topology stayed current.
+        if (requested_full_scan_epoch == self.provisioned_startup_catch_up_full_scan_epoch.load(.acquire)) {
+            self.manifest_health.finish(full_scan and !stats.full_scan_retry_required and stats.busy_groups == 0);
+        }
+        if (self.hasInvalidManifest()) stats.debt_remaining = true;
         if (stats.full_scan_retry_required and !full_scan) {
             // An exact retry can graduate into replay/restore/quarantine debt
             // after it acquires the shard. Re-arm broad discovery because the
@@ -22444,7 +22455,6 @@ pub const DataServer = struct {
             requested_full_scan_epoch,
             self.provisioned_startup_catch_up_full_scan_epoch.load(.acquire),
         )) {
-            if (manifest_generation != 0) _ = self.invalid_manifest_generation.cmpxchgStrong(manifest_generation, 0, .acq_rel, .acquire);
             self.provisioned_startup_catch_up_completed_full_scan_epoch.store(requested_full_scan_epoch, .release);
         }
         if (stats.groups_cleared > 0) {
@@ -41298,6 +41308,20 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 2), targeted.len);
             try std.testing.expectEqual(@as(u64, 11), targeted[0].group_id);
             try std.testing.expectEqual(@as(u64, 33), targeted[1].group_id);
+            // With no other work pending, retry just the failed shard.
+            defer server.manifest_health.deinit(alloc);
+            server.manifest_health.record(alloc, 22);
+            try std.testing.expect(!server.manifest_health.begin());
+            var clean = queue.take();
+            defer clean.deinit(alloc);
+            const retry = try server.collectStartupCatchUpRoutes(snapshot, &.{ 11, 22, 33 }, deferred[0..0], &clean, false, 0);
+            defer alloc.free(retry);
+            try std.testing.expectEqual(@as(usize, 1), retry.len);
+            try std.testing.expectEqual(@as(u64, 22), retry[0].group_id);
+            server.manifest_health.resolved(22);
+            server.manifest_health.finish(false);
+            try std.testing.expect(!server.hasInvalidManifest());
+
             const broad = try server.collectStartupCatchUpRoutes(snapshot, &.{ 11, 22, 33 }, &deferred, &dirty, true, 0);
             defer alloc.free(broad);
             try std.testing.expectEqual(@as(usize, 3), broad.len);
