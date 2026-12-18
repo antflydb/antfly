@@ -18,6 +18,7 @@
 import argparse
 import base64
 import hashlib
+import itertools
 import json
 import math
 import re
@@ -1192,6 +1193,53 @@ def scan_interference(serve, samples, replacement, sample, timer=clock):
     return waves
 
 
+def trace_token(keys):
+    # Matches db/write_stall_trace.zig for this one-shard, no-retry workload.
+    return int.from_bytes(hashlib.sha256(min(keys).encode()).digest()[:8], "big")
+
+
+def write_phase_report(path, token, interval):
+    """Bound the phase gaps for one request. Never export keys or raw trace lines."""
+    from passage_write_stall import write_trace
+
+    phases = []
+    events = Counter()
+    for line in write_trace(path, token):
+        marker = re.search(r"\bantfly_stall_([a-z_]+) ", line)
+        if not marker or line.count("antfly_stall_") != 1:
+            continue
+        events[marker[1]] += 1
+        if marker[1] != "phase":
+            continue
+        fields = dict(re.findall(r"\b(\w+)=(\S+)", line))
+        if fields.get("batch") != str(token):
+            continue
+        phase = fields.get("phase", "")
+        at = fields.get("at_ns", "")
+        if re.fullmatch("[0-9]{1,20}", at) and re.fullmatch("[a-z0-9_]+", phase):
+            phases.append((int(at), phase))
+    phases.sort()
+    gaps = [
+        {"from": a, "to": b, "ms": (end - start) / 1e6}
+        for (start, a), (end, b) in itertools.pairwise(phases)
+    ]
+    elapsed_ms = (interval[1] - interval[0]) * 1000
+    span_ms = (phases[-1][0] - phases[0][0]) / 1e6 if phases else None
+    result = {
+        "request_ms": elapsed_ms,
+        "events": dict(events),
+        "phase_count": len(phases),
+    }
+    if len(phases) < 2:
+        return {**result, "unavailable": "missing or inconsistent phase boundaries"}
+    return {
+        **result,
+        "observed_ms": span_ms,
+        "span_exceeds_client_interval": span_ms > elapsed_ms + 1,
+        "phase_gaps": gaps,
+    }
+
+
 def run(a):
     import httpx
 
@@ -1223,6 +1271,10 @@ def run(a):
             raise ValueError("invalid neighbors")
         q = [(v, ids) for (v, _), ids in zip(q, data["neighbors"], strict=True)]
     args = arm_args(a.arm)
+    trace_inserts = getattr(a, "trace_inserts", None)
+    tokens = []
+    if trace_inserts:
+        args = [*args, "-e", "ANTFLY_BENCH_WRITE_STALL_TRACE=1"]
     profile_scans = getattr(a, "profile_scans", False)
     disk = getattr(a, "read_iops_device", None)
     cap_args = read_cap_args(disk)
@@ -1247,6 +1299,9 @@ def run(a):
         "initial_rows": offset,
         "seed_sha256": digest(a.snapshot / "seed.json") if seed else None,
     }
+
+    if trace_inserts:
+        receipt.update(diagnostic_only=True, trace_inserts=trace_inserts)
 
     def save():
         tmp = root / "next.json"
@@ -1578,6 +1633,8 @@ def run(a):
             batch[f"key:{key}"] = row(key, v)
             if len(batch) < a.batch and rows < count:
                 continue
+            if trace_inserts:
+                tokens.append(trace_token(batch))
             t = clock()
             try:
                 result = call(
@@ -1770,6 +1827,9 @@ def run(a):
         t = clock()
         worker = scheduler.submit(serve, t)
         try:
+            if trace_inserts:
+                load("replacement", offset + trace_inserts, t)
+                return
             last, packed = load("replacement", a.rows, t)
             last_sample = 0
 
@@ -1991,6 +2051,21 @@ def run(a):
         receipt["checkpoints"] = checkpoint_summary(root / "server.log")
         if (root / "progress.jsonl").exists():
             receipt["progress"] = progress_summary(root / "progress.jsonl")
+        if trace_inserts:
+            try:
+                if write_intervals:
+                    worst = max(range(len(writes)), key=writes.__getitem__)
+                    receipt["slowest_write_trace"] = write_phase_report(
+                        root / "server.log", tokens[worst], write_intervals[worst]
+                    )
+                if failed := receipt.get("unconfirmed_batch"):
+                    receipt["unconfirmed_write_trace"] = write_phase_report(
+                        root / "server.log",
+                        tokens[-1],
+                        (failed["begin_s"], failed["end_s"]),
+                    )
+            except (OSError, ValueError) as exc:
+                receipt["trace_error"] = type(exc).__name__
         receipt["complete"] = receipt.get("verified", False)
         save()
 
@@ -2041,6 +2116,11 @@ def parse_args(argv=None):
         action="store_true",
         help="Diagnostic only. Serve three waves on a restored 1M snapshot without inserting rows.",
     )
+    p.add_argument(
+        "--trace-inserts",
+        type=int,
+        help="Diagnostic only. Stop after this many incremental rows and trace the slowest write.",
+    )
     snapshots = p.add_mutually_exclusive_group()
     snapshots.add_argument("--seed-only", action="store_true")
     snapshots.add_argument("--snapshot", type=Path)
@@ -2066,6 +2146,18 @@ def parse_args(argv=None):
         p.error("snapshot trials require --rows 1250000 and a prefix oracle")
     if not (100 <= a.rows <= N and 100 <= a.preload <= N and a.batch > 0):
         p.error("invalid size")
+    if a.trace_inserts is not None and (
+        not a.snapshot
+        or a.scan_interference
+        or not a.async_witness
+        or a.recovery_audit != "sample"
+        or not 0 < a.trace_inserts <= 32768
+        or a.trace_inserts % a.batch
+        or not a.read_iops_device
+    ):
+        p.error(
+            "write tracing requires a capped async snapshot and whole insert batches without a recovery audit"
+        )
     return a
 
 
