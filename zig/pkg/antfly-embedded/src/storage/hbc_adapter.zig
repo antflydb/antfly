@@ -2510,7 +2510,9 @@ fn estimateQuantizedCacheBytes(qs: *const QuantizedSet) u64 {
             @as(u64, @intCast(set.code_counts.len * @sizeOf(u32))) +|
             @as(u64, @intCast(set.centroid_distances.len * @sizeOf(f32))) +|
             @as(u64, @intCast(set.quantized_dot_products.len * @sizeOf(f32))) +|
-            @as(u64, @intCast(set.centroid_dot_products.len * @sizeOf(f32))),
+            @as(u64, @intCast(set.centroid_dot_products.len * @sizeOf(f32))) +|
+            @as(u64, @intCast(set.ex_codes.len * @sizeOf(u64))) +|
+            @as(u64, @intCast(set.ex_factors.len * @sizeOf(f32))),
         .nonquant => |*set| @as(u64, @intCast(set.vectors.data.len * @sizeOf(f32))),
     };
 }
@@ -2586,6 +2588,90 @@ const PostingPatchEntry = struct {
     }
     fn size(self: *const @This()) usize {
         return self.bytes.len + @sizeOf(@This());
+    }
+};
+
+// Scope reconstructed search rows to the immutable root that owns all
+// three inputs. No WAL, overlay, repair or mutation caller may consume one.
+// Share the patch cache's accounting, eviction and reference protocol. The
+// high bit is outside the 72-bit posting ID / record kind key space.
+const LogicalLeaf = if (!builtin.is_test) void else struct {
+    const View = vectorindex_hbc_runtime.NativeLeafScanView;
+    const header = @sizeOf(View);
+    var cache_hits = std.atomic.Value(usize).init(0);
+
+    fn key(id: u64) u128 {
+        return (@as(u128, 1) << 127) | id;
+    }
+
+    fn release(ctx: *anyopaque) void {
+        const entry: *PostingPatchEntry = @ptrCast(@alignCast(ctx));
+        entry.release();
+    }
+
+    fn borrow(entry: *PostingPatchEntry) View {
+        var scan = std.mem.bytesAsValue(View, entry.bytes[0..header]).*;
+        scan.lease = .{ .ctx = entry, .release_fn = release };
+        return scan;
+    }
+
+    fn install(root: *ExperimentalPostingReadState, id: u64, source: View) !?View {
+        const codes = source.quantized.rabit;
+        const count = source.member_ids.len;
+        const width = rabitq.codeWidth(codes.centroid.len);
+        if (count == 0 or codes.getCount() != count or codes.codes.count != count or
+            codes.codes.width != width or codes.codes.data.len != count * width or
+            codes.centroid_distances.len != count or codes.quantized_dot_products.len != count or
+            (codes.centroid_dot_products.len != count and (codes.metric != .l2_squared or codes.centroid_dot_products.len != 0)) or
+            codes.ex_bits != 4 or !codes.hasEx()) return null;
+
+        // One allocation for the header, members and all cloned planes.
+        // Allow alignment padding for each slice. A failed promotion always
+        // leaves the ordinary, authoritative packed-node path available.
+        const len = header +| count *| 8 +| estimateQuantizedCacheBytes(&source.quantized) +| 80;
+        const charge = len +| @sizeOf(PostingPatchEntry);
+        if (!root.patch_cache_accounting.reserveWithLimit(charge, experimental_posting_patch_cache_max_bytes / 2)) return null;
+        const entry = root.alloc.create(PostingPatchEntry) catch {
+            root.patch_cache_accounting.release(charge, false);
+            return null;
+        };
+        const bytes = root.alloc.alloc(u8, len) catch {
+            root.alloc.destroy(entry);
+            root.patch_cache_accounting.release(charge, false);
+            return null;
+        };
+        entry.* = .{ .alloc = root.alloc, .bytes = bytes, .accounting = &root.patch_cache_accounting };
+        defer entry.release();
+        var buffer = std.heap.FixedBufferAllocator.init(bytes[header..]);
+        const alloc = buffer.allocator();
+        std.mem.bytesAsValue(View, bytes[0..header]).* = .{
+            .member_ids = try alloc.dupe(u64, source.member_ids),
+            .quantized = try source.quantized.clone(alloc),
+        };
+        return borrow(try root.cachePatch(key(id), entry, false, false) orelse return null);
+    }
+
+    fn search(idx: *HBCIndex, generation: *ExperimentalPostingReadGeneration, id: u64) !?View {
+        const root = generation.root orelse return null;
+        if (generation.row_budget == null or root.patch_cache_manager == null) return null;
+        if (root.acquireCachedPatch(key(id), false)) |entry| {
+            if (builtin.is_test) _ = cache_hits.fetchAdd(1, .monotonic);
+            return borrow(entry);
+        }
+        // A collision can promote an extra leaf, never select its payload.
+        const bit = @as(u64, 1) << @intCast(id % 64);
+        if (root.logical_seen[(id / 64) % root.logical_seen.len].fetchOr(bit, .monotonic) & bit == 0) return null;
+        // Optional promotion never evicts or waits for memory held by
+        // authoritative patch reads. The atomic reservation checks again.
+        if (root.patch_cache_accounting.current() >= experimental_posting_patch_cache_max_bytes / 2) return null;
+        var permit = try resource_manager_mod.StorageIo.acquireFor(idx.resource_manager, resource_manager_mod.StorageIo.current, idx.runtimeIo());
+        defer permit.release();
+        if (root.acquireCachedPatch(key(id), false)) |entry| return borrow(entry);
+        var arena = std.heap.ArenaAllocator.init(generation.rowAllocator());
+        defer arena.deinit();
+        const scan = try HBCIndex.resolvedSplitView(arena.allocator(), generation, id, null, false) orelse return null;
+        if (scan.quantized.rabit.metric != idx.config.metric or scan.quantized.rabit.centroid.len != idx.config.dims) return null;
+        return install(root, id, scan);
     }
 };
 
@@ -2766,6 +2852,9 @@ const ExperimentalPostingReadState = struct {
     // never proves query visibility, chunk integrity, or readiness.
     row_manifests: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     row_manifests_ready: bool = false,
+    // Only a verified absence on this exact root can skip a cursor probe.
+    // This says nothing about overlays or unverified manifest payloads.
+    row_cursor_absent: bool = false,
     row_space: RowSpace = .{},
     row_observed_ns: u64 = 0,
     row_layouts: std.AutoHashMapUnmanaged(u64, posting_rows.ManifestStats.Layout) = .empty,
@@ -2790,6 +2879,7 @@ const ExperimentalPostingReadState = struct {
     patch_cache: [experimental_posting_patch_cache_shards]ExperimentalPostingPatchCacheShard =
         @as([experimental_posting_patch_cache_shards]ExperimentalPostingPatchCacheShard, @splat(.{})),
     patch_cache_bytes: std.atomic.Value(usize) = .init(0),
+    logical_seen: if (builtin.is_test) [16]std.atomic.Value(u64) else void = if (builtin.is_test) @splat(.init(0)) else {},
     patch_cache_accounting: HbcPhysicalAccounting = .{},
     patch_cache_manager: ?*resource_manager_mod.ResourceManager = null,
     patch_cache_reclaimer: u64 = 0,
@@ -3568,7 +3658,8 @@ const ExperimentalPostingReadState = struct {
         self.row_debt_totals = .{};
         self.row_space = .{};
         self.row_observed_ns = nowNs();
-        if (!try self.hasValue(0, .row_chunk)) return;
+        self.row_cursor_absent = !try self.hasValue(0, .row_chunk);
+        if (self.row_cursor_absent) return;
         self.stage_classic_proof = self.staging_build != null and
             @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CLASSIC_DEBT_PROOF");
         defer self.stage_classic_proof = false;
@@ -5378,6 +5469,7 @@ const ExperimentalPostingReadGeneration = struct {
     }
 
     fn resolveOwnedRows(self: *@This(), posting_id: u64, search: ?*HBCIndex, comptime check_only: bool) !?(if (check_only) void else *NativePostingRows) {
+        if (self.root) |root| if (root.row_cursor_absent) return null;
         // A published view already proved membership and the allocation
         // cursor against this immutable owner. Avoid probing mapped segments
         // again, including when a later overlay inherits the same leaf.
@@ -9020,6 +9112,7 @@ pub const HBCIndex = struct {
     after_sync_test: if (builtin.is_test) ?PostingFrontier else void = if (builtin.is_test) null else {},
     idle_row_sample_test: if (builtin.is_test) ?struct { now: u64, total: u64, excess: u64 } else void = if (builtin.is_test) null else {},
     compose_checkpoint_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+    hot_logical_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     pause_checkpoint_for_close_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     lifecycle_test: if (builtin.is_test) struct {
         wal: u64 = 0,
@@ -23463,6 +23556,9 @@ pub const HBCIndex = struct {
         // it remains a valid maintenance input; never protobuf-decode AFRM.
         const immutable = experimentalPostingGenerationFromTxn(txn);
         const generation = immutable orelse self.experimental_posting_mutation_base_generation orelse return null;
+        // A cursor can be introduced by a writer or an overlay, but a
+        // pinned root with verified absence cannot resolve native chunks.
+        if (immutable) |pinned| if (pinned.root) |root| if (root.row_cursor_absent) return null;
         if (immutable == null) {
             if (self.experimental_posting_captured_values.get(experimentalPostingValueKey(node_id, .quantized_checkpoint))) |staged| {
                 if (staged == null or !posting_rows.isManifest(staged.?.bytes())) return null;
@@ -23949,6 +24045,15 @@ pub const HBCIndex = struct {
         const owner = generation.leafOwner(node_id);
         if (try owner.directoryView(node_id, reason)) |view| return try self.nativeLeafScanView(view);
         const scoring_snapshot = scoring and immutable_generation != null;
+        if (builtin.is_test and scoring_snapshot and self.hot_logical_test and reason.* == .delta and self.config.use_quantization and
+            !self.external_vector_projection_build_required and self.resource_manager != null and
+            (owner.generation.root.?.row_cursor_absent or owner.generation.rowManifestKnown(node_id) == false))
+        {
+            if (LogicalLeaf.search(self, owner.generation, node_id) catch |err| switch (err) {
+                error.Canceled => return err,
+                else => null,
+            }) |scan| return scan;
+        }
         if (try owner.generation.resolveOwnedRows(node_id, if (scoring_snapshot) self else null, false)) |rows| {
             if (scoring_snapshot) {
                 if (try rows.hot.borrow(&rows.snapshot)) |resident| return resident;
@@ -30718,6 +30823,64 @@ test "hbc shared cache bounds namespace state across path churn" {
     for (&cache.vector_lookup_stats) |*lookup_stats| {
         try std.testing.expectEqual(@as(usize, 0), lookup_stats.count());
     }
+}
+
+test "hbc cache reports extended planes and leases reconstructed scans across reclaim" {
+    var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
+    defer allocator_state.deinit();
+    const alloc = allocator_state.allocator();
+    var root: ExperimentalPostingReadState = .{ .alloc = alloc, .covered_source_sequence = 5, .wal_generation = 1, .wal_committed_bytes = 0, .retained_segments = &.{}, .segments = &.{} };
+    defer root.deinit();
+    var centroid: [64]f32 = @splat(0);
+    var data = [_]u64{10};
+    var counts = [_]u32{2};
+    var scalars = [_]f32{1};
+    var extended = [_]u64{ 1, 2, 3, 4 };
+    var factors = [_]f32{ 1, 2 };
+    var members = [_]u64{23};
+    var source = LogicalLeaf.View{ .member_ids = &members, .quantized = .{ .rabit = .{
+        .centroid = &centroid,
+        .codes = .{ .count = 1, .width = 1, .data = &data },
+        .code_counts = &counts,
+        .centroid_distances = &scalars,
+        .quantized_dot_products = &scalars,
+    } } };
+    const legacy = estimateQuantizedCacheBytes(&source.quantized);
+    try std.testing.expect(try LogicalLeaf.install(&root, 9, source) == null);
+    source.quantized.rabit.ex_bits = 4;
+    source.quantized.rabit.ex_codes = &extended;
+    source.quantized.rabit.ex_factors = &factors;
+    try std.testing.expectEqual(legacy + 40, estimateQuantizedCacheBytes(&source.quantized));
+    {
+        var manager = resource_manager_mod.ResourceManager.init(.{});
+        defer manager.deinit(alloc);
+        var cache = Cache.init(alloc);
+        defer cache.deinit();
+        cache.attachResourceManager(&manager);
+        try std.testing.expect(try cache.cacheQuantized(1, 9, &source.quantized));
+        var pinned = cache.borrowQuantized(1, 9).?;
+        cache.invalidateQuantized(1, 9);
+        try std.testing.expectEqual(legacy + 40, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+        pinned.deinit();
+        try std.testing.expectEqual(@as(u64, 0), manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+    }
+    const first = (try LogicalLeaf.install(&root, 9, source)).?;
+    const second = LogicalLeaf.borrow(root.acquireCachedPatch(LogicalLeaf.key(9), false).?);
+    try std.testing.expect(root.acquireCachedPatch(experimentalPostingValueKey(9, .base), false) == null);
+    try std.testing.expectEqual(@as(u64, 0), root.reclaimPatchCache(1));
+    try std.testing.expect(root.acquireCachedPatch(LogicalLeaf.key(9), false) == null);
+    members[0] = 45;
+    extended[2] = 0;
+    first.lease.release();
+    try std.testing.expectEqual(@as(u64, 23), second.member_ids[0]);
+    try std.testing.expectEqual(@as(u64, 3), second.quantized.rabit.ex_codes[2]);
+    try std.testing.expect(root.patch_cache_accounting.current() > 0);
+    second.lease.release();
+    try std.testing.expectEqual(@as(u64, 0), root.patch_cache_accounting.current());
+    root.patch_cache_bytes.store(experimental_posting_patch_cache_max_bytes, .release);
+    try std.testing.expect(try LogicalLeaf.install(&root, 9, source) == null);
+    root.patch_cache_bytes.store(0, .release);
+    try std.testing.expectEqual(@as(u64, 0), root.patch_cache_accounting.current());
 }
 
 test "hbc cache reports byte usage to resource manager" {
@@ -47379,6 +47542,11 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
         }
     };
     try fixture.checkpoints(Layout, F);
+    if (platform.env.getenvBool("ANTFLY_BENCH_RECORD_DELTAS") and platform.env.getenvBool("ANTFLY_BENCH_LOGICAL_DELTAS") and platform.env.getenvBool("ANTFLY_BENCH_HOT_LOGICAL_LEAVES")) {
+        const hits = LogicalLeaf.cache_hits.load(.monotonic);
+        std.debug.print("checkpoint_logical_hits count={}\n", .{hits});
+        if (hits == 0) return error.MissingLogicalLeafReuse;
+    }
 }
 
 const TestPath = struct {
