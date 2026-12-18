@@ -6932,18 +6932,19 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.completed_ns = nowNs();
             const cpu_end = platform.time.threadCpuNs();
             const cpu_ns: ?u64 = if (cpu_start != null and cpu_end != null and cpu_end.? >= cpu_start.?) cpu_end.? - cpu_start.? else null;
-            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{} reader_open_ns={?} reader_blocks_ns={?} reader_scan_ns={?} reader_debt_ns={?} reader_classic_prefix={} reader_pause_ns={?} reader_captured_costs={} reader_resolved_costs={} reader_inherited_scans={} reader_latest_ns={} reader_prior_ns={} reader_latest_rows={} reader_prior_rows={} reader_hint_bytes={} reader_blocks_start_ns={?}", .{
-                self.segment_generation,      self.covered_source_sequence,                @tagName(self.kind),
-                started_ns -| self.queued_ns, admitted_ns -| started_ns,                   self.completed_ns -| admitted_ns,
-                cpu_ns,                       self.readers_stage_ns,                       self.build_error == null,
-                self.staged_readers != null,  self.pacing.waited_ns -| admission_pause_ns, self.delta_open_ns,
-                self.delta_append_ns,         self.delta_finish_ns,                        self.queued_ns,
-                self.attempt,                 self.reader_open_ns,                         self.reader_blocks_ns,
-                self.reader_scan_ns,          self.reader_debt_ns,                         self.reader_classic_prefix,
-                self.reader_pause_ns,         self.reader_captured_costs,                  self.reader_resolved_costs,
-                self.reader_inherited_scans,  self.reader_latest_ns,                       self.reader_prior_ns,
-                self.reader_latest_rows,      self.reader_prior_rows,                      self.reader_hint_bytes,
-                self.reader_blocks_start_ns,
+            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{} reader_open_ns={?} reader_blocks_ns={?} reader_scan_ns={?} reader_debt_ns={?} reader_classic_prefix={} reader_pause_ns={?} reader_captured_costs={} reader_resolved_costs={} reader_inherited_scans={} reader_latest_ns={} reader_prior_ns={} reader_latest_rows={} reader_prior_rows={} reader_hint_bytes={} reader_blocks_start_ns={?} write_pause_ns={} query_pause_ns={} read_queue_pause_ns={} short_write_slices={}", .{
+                self.segment_generation,         self.covered_source_sequence,                @tagName(self.kind),
+                started_ns -| self.queued_ns,    admitted_ns -| started_ns,                   self.completed_ns -| admitted_ns,
+                cpu_ns,                          self.readers_stage_ns,                       self.build_error == null,
+                self.staged_readers != null,     self.pacing.waited_ns -| admission_pause_ns, self.delta_open_ns,
+                self.delta_append_ns,            self.delta_finish_ns,                        self.queued_ns,
+                self.attempt,                    self.reader_open_ns,                         self.reader_blocks_ns,
+                self.reader_scan_ns,             self.reader_debt_ns,                         self.reader_classic_prefix,
+                self.reader_pause_ns,            self.reader_captured_costs,                  self.reader_resolved_costs,
+                self.reader_inherited_scans,     self.reader_latest_ns,                       self.reader_prior_ns,
+                self.reader_latest_rows,         self.reader_prior_rows,                      self.reader_hint_bytes,
+                self.reader_blocks_start_ns,     self.pacing.pause.write_ns,                  self.pacing.pause.query_ns,
+                self.pacing.pause.read_queue_ns, self.pacing.pause.short_write_slices,
             });
             self.completed.store(true, .release);
             if (self.resource_manager) |manager| manager.dense_checkpoint_ready.notify();
@@ -7278,6 +7279,7 @@ const PostingCheckpointPacing = struct {
 
     forced: std.atomic.Value(bool) = .init(false),
     serving_debt: std.atomic.Value(bool) = .init(false),
+    pause: @import("posting_checkpoint_pause.zig") = .{},
     yield_after_ns: u64 = 0,
     foreground_pause_ns: u64 = work_slice_ns,
     waited_ns: u64 = 0,
@@ -7290,8 +7292,8 @@ const PostingCheckpointPacing = struct {
     // A small delta can own the only build slot long before the WAL
     // reaches a debt threshold. Give it the compaction quiet-window
     // budget, then allow one work slice even under continuous traffic.
-    const optional_pause_ns = 50 * std.time.ns_per_ms;
-    const work_slice_ns = 4 * std.time.ns_per_ms;
+    const optional_pause_ns = @import("posting_checkpoint_pause.zig").optional_ns;
+    const work_slice_ns = @import("posting_checkpoint_pause.zig").slice_ns;
 
     fn stopping(self: *const PostingCheckpointPacing, manager: ?*resource_manager_mod.ResourceManager) bool {
         if (self.stop.load(.acquire)) return true;
@@ -7329,19 +7331,24 @@ fn yieldExperimentalCheckpointForForeground(
         manager.yieldOptionalMaintenanceForForegroundQuery();
         return;
     };
-    if (worker.forced.load(.acquire) or !manager.shouldDeferOptionalMaintenanceForForegroundTraffic()) return;
+    if (worker.forced.load(.acquire)) return;
+    var reason = manager.maintenancePressure();
+    if (reason == .idle) return;
     const start = nowNs();
     if (start < worker.yield_after_ns) return;
     defer worker.waited_ns +|= elapsedSince(start);
     while (true) {
         // Recheck promotion and cancellation while waiting. A newly
         // overdue build gets credit for time it has already yielded.
-        const budget = if (worker.serving_debt.load(.acquire)) worker.foreground_pause_ns else PostingCheckpointPacing.optional_pause_ns;
         const elapsed = elapsedSince(start);
-        if (elapsed >= budget) break;
-        platform.time.sleepNs(@min(std.time.ns_per_ms, budget - elapsed));
+        const sleep = worker.pause.delay(reason, elapsed, if (worker.serving_debt.load(.acquire)) worker.foreground_pause_ns else null);
+        if (sleep == 0) break;
+        platform.time.sleepNs(sleep);
+        worker.pause.record(reason, elapsedSince(start) -| elapsed);
         if (worker.stopping(manager)) return error.Canceled;
-        if (worker.forced.load(.acquire) or !manager.shouldDeferOptionalMaintenanceForForegroundTraffic()) return;
+        if (worker.forced.load(.acquire)) return;
+        reason = manager.maintenancePressure();
+        if (reason == .idle) return;
     }
     worker.yield_after_ns = nowNs() +| PostingCheckpointPacing.work_slice_ns;
 }
@@ -12400,6 +12407,7 @@ pub const HBCIndex = struct {
             .owner_alloc = self.alloc,
             .pacing = .{
                 .pause_for_close = if (builtin.is_test) self.pause_checkpoint_for_close_test else {},
+                .pause = .{ .short_writes = kind == .delta and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DELTA_WRITE_SLICE") },
                 // Compare longer foreground pauses with identical work slices and admission.
                 .foreground_pause_ns = PostingCheckpointPacing.work_slice_ns * @as(u64, if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_POSTING_CHECKPOINT_LONG_PAUSE")) 3 else 1),
                 .serving_debt = .init(compact_obsolete_scans and
@@ -33381,6 +33389,28 @@ test "independent maintenance keeps a small posting checkpoint moving after fore
     try std.testing.expect(!probe.pacing.forced.load(.acquire));
     try std.testing.expect(!probe.pacing.serving_debt.load(.acquire));
     try std.testing.expectError(error.Canceled, yieldExperimentalCheckpointForForeground(&manager, &probe.pacing));
+}
+
+test "independent maintenance short write slice preserves priority for readers and shutdown" {
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.foreground_write_sessions.store(1, .release);
+    defer manager.foreground_write_sessions.store(0, .release);
+    var worker: PostingCheckpointPacing = .{};
+    try std.testing.expect(manager.maintenancePressure() == .write);
+    worker.pause.short_writes = true;
+    try yieldExperimentalCheckpointForForeground(&manager, &worker);
+    try std.testing.expect(worker.pause.write_ns > 0 and worker.pause.write_ns <= worker.waited_ns);
+    try std.testing.expectEqual(0, worker.pause.query_ns);
+    manager.foreground_query_sessions.store(1, .release);
+    defer manager.foreground_query_sessions.store(0, .release);
+    try std.testing.expect(manager.maintenancePressure() == .query);
+    manager.storage_io.enabled = true;
+    manager.storage_io.waiting_reads.store(1, .release);
+    defer manager.storage_io.waiting_reads.store(0, .release);
+    try std.testing.expect(manager.maintenancePressure() == .read_queue);
+    worker.stop.store(true, .release);
+    try std.testing.expectError(error.Canceled, yieldExperimentalCheckpointForForeground(&manager, &worker));
 }
 
 test "overdue serving checkpoint can progress throughout a foreground query" {

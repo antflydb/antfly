@@ -2203,10 +2203,19 @@ pub const ResourceManager = struct {
     }
 
     pub fn shouldDeferOptionalMaintenanceForForegroundTraffic(self: *const ResourceManager) bool {
-        if (self.storage_io.readPressure()) return true;
-        if (self.foreground_query_sessions.load(.acquire) != 0) return true;
-        return platform_time.monotonicNs() < self.foreground_query_quiet_until_ns.load(.acquire) or
-            self.shouldDeferPostingRefreshForForegroundWrites();
+        return self.maintenancePressure() != .idle;
+    }
+
+    pub const MaintenancePressure = @import("posting_checkpoint_pause.zig").Pressure;
+
+    // Report the highest priority reason. Query and write include their
+    // quiet intervals. A concurrent writer never masks a waiting read.
+    pub fn maintenancePressure(self: *const ResourceManager) MaintenancePressure {
+        if (self.storage_io.readPressure()) return .read_queue;
+        if (self.foreground_query_sessions.load(.acquire) != 0 or
+            platform_time.monotonicNs() < self.foreground_query_quiet_until_ns.load(.acquire)) return .query;
+        if (self.shouldDeferPostingRefreshForForegroundWrites()) return .write;
+        return .idle;
     }
 
     /// A small posting refresh admitted through the DB's nonblocking apply
