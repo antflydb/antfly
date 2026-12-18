@@ -6881,19 +6881,23 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.completed_ns = nowNs();
             const cpu_end = platform.time.threadCpuNs();
             const cpu_ns: ?u64 = if (cpu_start != null and cpu_end != null and cpu_end.? >= cpu_start.?) cpu_end.? - cpu_start.? else null;
-            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{} reader_open_ns={?} reader_blocks_ns={?} reader_scan_ns={?} reader_debt_ns={?} reader_classic_prefix={} reader_pause_ns={?} reader_captured_costs={} reader_resolved_costs={} reader_inherited_scans={} reader_latest_ns={} reader_prior_ns={} reader_latest_rows={} reader_prior_rows={} reader_hint_bytes={} reader_blocks_start_ns={?} write_pause_ns={} query_pause_ns={} read_queue_pause_ns={} short_write_slices={}", .{
-                self.segment_generation,         self.covered_source_sequence,                @tagName(self.kind),
-                started_ns -| self.queued_ns,    admitted_ns -| started_ns,                   self.completed_ns -| admitted_ns,
-                cpu_ns,                          self.readers_stage_ns,                       self.build_error == null,
-                self.staged_readers != null,     self.pacing.waited_ns -| admission_pause_ns, self.delta_open_ns,
-                self.delta_append_ns,            self.delta_finish_ns,                        self.queued_ns,
-                self.attempt,                    self.reader_open_ns,                         self.reader_blocks_ns,
-                self.reader_scan_ns,             self.reader_debt_ns,                         self.reader_classic_prefix,
-                self.reader_pause_ns,            self.reader_captured_costs,                  self.reader_resolved_costs,
-                self.reader_inherited_scans,     self.reader_latest_ns,                       self.reader_prior_ns,
-                self.reader_latest_rows,         self.reader_prior_rows,                      self.reader_hint_bytes,
-                self.reader_blocks_start_ns,     self.pacing.pause.write_ns,                  self.pacing.pause.query_ns,
-                self.pacing.pause.read_queue_ns, self.pacing.pause.short_write_slices,
+            // Keep the event atomic and within std.fmt's argument limit.
+            var pause_buf: [192]u8 = undefined;
+            const pause_fields = std.fmt.bufPrint(&pause_buf, "write_pause_ns={} query_pause_ns={} read_queue_pause_ns={} short_write_slices={}", .{
+                self.pacing.pause.write_ns, self.pacing.pause.query_ns, self.pacing.pause.read_queue_ns, self.pacing.pause.short_write_slices,
+            }) catch unreachable;
+            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{} reader_open_ns={?} reader_blocks_ns={?} reader_scan_ns={?} reader_debt_ns={?} reader_classic_prefix={} reader_pause_ns={?} reader_captured_costs={} reader_resolved_costs={} reader_inherited_scans={} reader_latest_ns={} reader_prior_ns={} reader_latest_rows={} reader_prior_rows={} reader_hint_bytes={} reader_blocks_start_ns={?} {s}", .{
+                self.segment_generation,      self.covered_source_sequence,                @tagName(self.kind),
+                started_ns -| self.queued_ns, admitted_ns -| started_ns,                   self.completed_ns -| admitted_ns,
+                cpu_ns,                       self.readers_stage_ns,                       self.build_error == null,
+                self.staged_readers != null,  self.pacing.waited_ns -| admission_pause_ns, self.delta_open_ns,
+                self.delta_append_ns,         self.delta_finish_ns,                        self.queued_ns,
+                self.attempt,                 self.reader_open_ns,                         self.reader_blocks_ns,
+                self.reader_scan_ns,          self.reader_debt_ns,                         self.reader_classic_prefix,
+                self.reader_pause_ns,         self.reader_captured_costs,                  self.reader_resolved_costs,
+                self.reader_inherited_scans,  self.reader_latest_ns,                       self.reader_prior_ns,
+                self.reader_latest_rows,      self.reader_prior_rows,                      self.reader_hint_bytes,
+                self.reader_blocks_start_ns,  pause_fields,
             });
             self.completed.store(true, .release);
             if (self.resource_manager) |manager| manager.dense_checkpoint_ready.notify();
