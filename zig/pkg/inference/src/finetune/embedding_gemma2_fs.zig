@@ -43,6 +43,13 @@ pub const OwnedStagingDir = struct {
         return error.UnableToCreateStagingDirectory;
     }
 
+    pub fn forNewOutput(allocator: std.mem.Allocator, io: std.Io, destination: []const u8) !OwnedStagingDir {
+        if (std.Io.Dir.cwd().statFile(io, destination, .{ .follow_symlinks = false })) |_| {
+            return error.PathAlreadyExists;
+        } else |err| if (err != error.FileNotFound) return err;
+        return create(allocator, io, destination, "tmp");
+    }
+
     pub fn publish(self: *OwnedStagingDir, destination: []const u8) !void {
         try std.Io.Dir.cwd().renamePreserve(self.path, std.Io.Dir.cwd(), destination, self.io);
         self.owned = false;

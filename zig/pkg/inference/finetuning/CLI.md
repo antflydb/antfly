@@ -107,8 +107,9 @@ antfly inference finetune workflow recursive-lora-smoke /models/gemma4 /tmp/recu
 antfly inference finetune workflow gliner2-entity-cleanup-smoke /models/gliner2 /tmp/adapter train.jsonl eval.jsonl /tmp/out
 ```
 
-Inkling 2 Mini has a standalone Zig/Metal LoRA trainer for Apple Silicon.
-The trainer uses full-sequence PyTorch for training qualification and matched cached PyTorch input chunks for deployed scoring. [Trainer commands and hardware qualification](../METAL.md#inkling-2-mini-adapter-training)
+Inkling 2 Mini has standalone Zig/CUDA and Zig/Metal LoRA trainers. On CUDA, the default trains the vocabulary head. Use `--targets all` to include the Q, K, V, and output projections in each of the 24 stored attention layers. Both trainers accept chat JSONL with a final assistant reply. [CUDA commands and checkpoint export](../CUDA.md#native-zigcuda-qlora) · [Metal commands and hardware qualification](../METAL.md#inkling-2-mini-adapter-training)
+
+Qwen4-35B-A3B ModelOpt NVFP4 supports vocabulary-head LoRA on GB10 through a standalone Zig/CUDA trainer. The training command exports a PEFT adapter, and the merge command produces a checkpoint for native CUDA inference. [Qwen4 training and merge commands](../scripts/qwen4/README.md#fine-tune-the-vocabulary-head-on-gb10)
 
 The CUDA text decision trainer is available as `antfly inference finetune train glide job.json`. [GLiDE job format and hardware qualification](../scripts/glide/CUDA.md#cuda-decision-readout-fine-tuning)
 

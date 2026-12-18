@@ -385,6 +385,7 @@ pub const softcapped_cross_entropy_entries = .{
     .loss_vjp = "antfly_softcapped_sparse_cross_entropy_f32",
     .wide_log_softmax_vjp = "antfly_softcapped_log_softmax_nll_vjp_wide_f32",
     .round_bf16 = "antfly_round_f32_through_bf16",
+    .plain_vjp = "antfly_sparse_cross_entropy_f32",
 };
 pub const softcapped_cross_entropy = nativeProfile("softcapped_cross_entropy_f32", "softcapped_cross_entropy_f32.ptx", "softcapped_cross_entropy_f32.cu", 80, softcapped_cross_entropy_entries, &.{ "--fmad=false", "-std=c++17" });
 

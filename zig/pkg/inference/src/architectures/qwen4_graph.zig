@@ -738,6 +738,11 @@ pub fn Graph(comptime Gpu: type) type {
             try d.batchProj(try d.mat(l, "ffn_down_shexp.weight"), d.buf(.sd), r);
             try d.kernel(.combine, 8, r, 256, &.{ d.buf(.ed), d.buf(.weights), d.buf(.shared_gate), d.buf(.sd) });
         }
+        /// The final F32 vocabulary projection input survives token selection.
+        pub fn headInput(d: *Decode) DevicePtr {
+            return d.buf(.mixed);
+        }
+
         fn selectLogits(d: *Decode, gpu: *Gpu, logits: DevicePtr, rows: u32) !void {
             try gpu.run(.argmax_parts, 970, 1, 256, &.{ logits, d.buf(.parts), d.buf(.part_ids), vocab_size });
             try gpu.run(.finish, 1, 1, 32, &.{ d.buf(.parts), d.buf(.part_ids), d.pos, d.tokens, rows, d.predictions, d.reference, @intFromBool(d.teacher) });
@@ -806,7 +811,7 @@ pub fn Graph(comptime Gpu: type) type {
                 try batch.add(batch.buf(.res), batch.moeOutput(), batch.buf(.low), count);
             }
             try batch.mix(null, "output_hc", batch.buf(.res), count);
-            try batch.proj(try batch.mat(null, "output.weight"), batch.buf(.mixed), batch.buf(.logits), 2048, count);
+            try batch.proj(try batch.mat(null, "output.weight"), batch.headInput(), batch.buf(.logits), 2048, count);
             for (members, 0..) |member, i| try member.selectLogits(batch.gpu, batch.buf(.logits) + i * vocab_size * 4, 1);
             capturing = false;
             return batch.gpu.endCapture();
@@ -848,7 +853,7 @@ pub fn Graph(comptime Gpu: type) type {
                 try d.add(res, d.moeOutput(), d.buf(.low), d.r);
             }
             try d.mix(null, "output_hc", d.buf(.res) + @as(DevicePtr, rows - 1) * 8192 * 4, 1);
-            try d.proj(try d.mat(null, "output.weight"), d.buf(.mixed), d.buf(.logits), 2048, 1);
+            try d.proj(try d.mat(null, "output.weight"), d.headInput(), d.buf(.logits), 2048, 1);
             try d.selectLogits(d.gpu, d.buf(.logits), rows);
         }
     };
