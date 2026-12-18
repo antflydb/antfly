@@ -17,7 +17,7 @@
 # Run from zig/ after install-checkpoint-layout-bench.
 set -euo pipefail
 mode=${3:-quick}
-[[ $mode == quick || $mode == extended || $mode == chains ]] || exit 2
+[[ $mode == quick || $mode == extended || $mode == chains || $mode == planner ]] || exit 2
 bin=$1
 out=$2
 mkdir "$out"
@@ -31,6 +31,42 @@ run() {
   ANTFLY_EXPERIMENT_CAPTURE_SPLIT_PREFIX="$prefix" ANTFLY_HBC_SPLIT_REUSE="$reuse" \
     "$bin" --suite-filter 'segmented HBC compares checkpoint layouts' >"$out/$name.log" 2>&1
 }
+
+if [[ $mode == planner ]]; then
+  device=${4:?Linux Docker volume device}
+  number=${5:?cgroup major:minor}
+  [[ -f $bin && $number =~ ^[0-9]+:[0-9]+$ ]] || exit 2
+  digest=$(shasum -a 256 "$bin" | awk '{print $1}')
+  echo "$digest" >"$out/binary.sha256"
+  for spec in 4096:64 2048:1536; do
+    rows=${spec%:*}
+    dims=${spec#*:}
+    for plan in 0 1; do
+      log="$out/plan-$dims-$plan.log"
+      docker run --rm --pull=never -i --network none --cpus 4 --memory 8g --memory-swap 8g \
+        --tmpfs /runner:exec,size=192m --device-read-iops "$device:300" -v /work -w /work \
+        -e "FIXTURE_SHA256=$digest" -e "ANTFLY_BENCH_DENSE_IO_DEVICE=$number" \
+        -e ANTFLY_BENCH_CHECKPOINT_SCHEDULES=1 -e ANTFLY_BENCH_DB_POLICY=1 \
+        -e ANTFLY_BENCH_SCHEDULE_REPLAY=1 -e ANTFLY_BENCH_SCHEDULE_BATCH=256 \
+        -e "ANTFLY_BENCH_SYNTHETIC_ROWS=$rows" -e ANTFLY_BENCH_RECORDS_PER_CAPTURE=1 \
+        -e ANTFLY_EXPERIMENT_CAPTURE_SPLIT_PREFIX=1 -e ANTFLY_HBC_SPLIT_REUSE=1 \
+        -e ANTFLY_BENCH_RECORD_DELTAS=1 -e ANTFLY_BENCH_FLATTEN_CHAIN=1 \
+        -e ANTFLY_BENCH_LOGICAL_DELTAS=0 -e ANTFLY_BENCH_RECORD_HASH=1 \
+        -e ANTFLY_BENCH_COLD_PATCH_CHAIN=1 -e "ANTFLY_BENCH_SYNTHETIC_DIMS=$dims" \
+        -e "ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=$plan" \
+        "${ANTFLY_BENCH_ALPINE_IMAGE:-alpine:3.22}" sh -ec '
+          cat >/runner/fixture
+          chmod 500 /runner/fixture
+          echo "$FIXTURE_SHA256  /runner/fixture" | sha256sum -c -
+          grep -E "^$ANTFLY_BENCH_DENSE_IO_DEVICE .*riops=300( |$)" /sys/fs/cgroup/io.max
+          dd if=/dev/zero of=counter-init bs=4096 count=1 conv=fsync
+          exec /runner/fixture --suite-filter "segmented HBC compares checkpoint layouts"
+        ' <"$bin" >"$log" 2>&1 || { tail -15 "$log" >&2; exit 1; }
+    done
+    python3 -B "$checker" "$out/plan-$dims-0.log" --planned-log "$out/plan-$dims-1.log" >"$out/plan-$dims.json"
+  done
+  exit 0
+fi
 
 compare_chains() {
   local name=$1 rows=$2 dims=$3

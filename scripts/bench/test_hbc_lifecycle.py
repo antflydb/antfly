@@ -172,6 +172,67 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compare_record_deltas(control, bad)
 
+        from hbc_replay_cuts import compare_record_plans
+
+        def planner_log(plan):
+            events_before = "\n".join(e for e in events if "schedule=records" not in e)
+            costs = [
+                e.replace("cap=3 captures=2", "cap=1 captures=4")
+                for e in events
+                if "schedule=records" in e
+            ]
+            output = [events_before]
+            for line in text.replace(
+                "rows=4096", "rows=4096 dims=64 query_hash=ff"
+            ).splitlines():
+                if not line.startswith("checkpoint_schedule schedule=records"):
+                    output.append(line)
+                    continue
+                i = int(line.split("cut=")[1].split()[0])
+                through = 2048 + i * 512
+                delta = 0 < i < 4
+                if delta:
+                    for j in range(i):
+                        output.append(
+                            f"checkpoint_evicted through={through} segment={j} bytes=1024"
+                        )
+                    for phase in ("patch", "scan_and_seal", "readers", "publish"):
+                        output.append(
+                            f"checkpoint_chain through={through} phase={phase} reads=4 read_bytes=16384 writes=1 write_bytes=4096"
+                        )
+                    output.append(
+                        f"checkpoint_delta_advice through={through} page_plan_calls={plan} page_plan_bytes={plan * 8192}"
+                    )
+                output.append(
+                    f"checkpoint_record_hash through={through} layout={'delta' if delta else 'full'} bytes=1024 sha256={'f' * 64}"
+                )
+                if i:
+                    output.append(costs[i - 1])
+                output.append(line)
+                output.append(
+                    f"checkpoint_record_view through={through} cut={i} segments={1 if i == 4 else i + 1} placement_hash={'a' * 64} order_hash={'b' * 64}"
+                )
+            return "\n".join(output)
+
+        base, planned = planner_log(0), planner_log(1)
+        report = compare_record_plans(base, planned)
+        self.assertEqual(report["planned"]["hint_calls"], 3)
+        self.assertEqual(report["control"]["delta_io"]["patch"]["reads"], 12)
+        for bad in (
+            base,
+            planned.replace("sha256=f", "sha256=d", 1),
+            planned.replace("order_hash=b", "order_hash=c", 1),
+            planned.replace("placement_hash=a", "placement_hash=b", 1),
+            planned.replace("segment=1 bytes=", "segment=3 bytes=", 1),
+            planned.replace("phase=publish", "phase=patch", 1),
+            planned.replace("page_plan_bytes=8192", "page_plan_bytes=0", 1),
+            planned.replace("wal=512", "wal=513"),
+            planned.replace("phase=patch reads=4", "phase=patch reads=0", 1),
+            planned.replace("cap=1 captures=4", "cap=3 captures=2"),
+        ):
+            with self.assertRaises(ValueError):
+                compare_record_plans(base, bad)
+
     def test_paired_logical_scans_require_distinct_paths(self):
         from hbc_replay_cuts import paired_logical_scans
 

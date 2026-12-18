@@ -8097,6 +8097,43 @@ ordered-result, convergence, consolidation and recovery gates. A lower
 publication count alone cannot establish improved throughput or lower
 write amplification.
 
+### Isolating checkpoint advice from replay grouping
+
+Build the Linux checkpoint fixture and run this pair from `zig/` on a
+Docker host. Substitute the device and cgroup major/minor for the scratch
+volume. The runner needs a locally available Alpine image.
+
+```sh
+zig build install-checkpoint-layout-bench -Dtarget=aarch64-linux-musl -Dstrip=true
+bash ../scripts/bench/run_hbc_replay_cuts.sh zig-out/bin/checkpoint-layout-bench \
+  .zig-cache/record-planner planner /dev/vda 254:0
+```
+
+Hold replay at one 128-vector record per capture. Publish a base, three
+deltas and a final full segment. Evict all prior segment files immediately
+before each delta. Compare the same five publication cuts with checkpoint
+page planning off and on. Require positive planner calls and bytes on each
+treated delta and none in the control. A warm run with no advice cannot
+establish planner correctness. Hash the complete installed extent after
+publication outside the timer. Require identical SHA-256 digests, WAL sizes,
+leaf assignments and ordered top-100 results at each cut. Reopen and verify
+the final rankings. The separate regrouping control must change rankings.
+
+The following local Linux ARM64 Debug runs used four CPUs, 8 GiB and a
+300 read IOPS cap. Counts sum the three delta windows from patch construction
+through publication. They exclude the full rebuild, searches and recovery.
+
+| Vectors × dimensions | Patch reads, ordinary → planned | Reader preparation reads in each arm | Total reads, ordinary → planned | Bytes read in each arm |
+|---|---:|---:|---:|---:|
+| 4,096 × 64 | 235 → 31 | 144 | 379 → 175 | 1,708,032 |
+| 2,048 × 1,536 | 1,329 → 32 | 74 | 1,403 → 106 | 5,836,800 |
+
+Main and v0.3.x produced the same counts. The planner changed physical requests while leaving serialized output
+and rankings intact in these fixtures. The sustained runs varied both
+checkpoint triggers and publication boundaries. Their ranking differences
+remain unresolved. Keep the sustained ranking gate and measure reader
+preparation and final consolidation when evaluating the planner.
+
 ### Directory deferral with fixed replay boundaries
 
 From `zig/`, with the focused benchmark installed, run
