@@ -9175,7 +9175,7 @@ pub const StorageRelationalRead = struct {
             if (query.index != null or query.auto_index) return error.SqlStatementSnapshotRequired;
             if (self.read.document) {
                 const session = try self.db.openDocumentReadSessionAtSnapshot(alloc, from, to, opts, &self.read);
-                return .{ .ptr = session, .vtable = &.{ .next = StorageRelationalRead.nextDocument, .close = StorageRelationalRead.closeDocument, .normalize = StorageRelationalRead.normalizeDocument, .range_proofs = StorageRelationalRead.documentRangeProofs } };
+                return .{ .ptr = session, .vtable = &.{ .count_rows = StorageRelationalRead.countDocumentRows, .next = StorageRelationalRead.nextDocument, .close = StorageRelationalRead.closeDocument, .normalize = StorageRelationalRead.normalizeDocument, .range_proofs = StorageRelationalRead.documentRangeProofs } };
             }
             const session = try self.db.openRelationalReadSessionAtSnapshot(alloc, from, to, opts, &self.read);
             return .{ .ptr = session, .vtable = &.{ .next = StorageRelationalRead.next, .close = StorageRelationalRead.close, .normalize = StorageRelationalRead.normalize, .range_proofs = StorageRelationalRead.rangeProofs } };
@@ -9378,7 +9378,7 @@ pub const StorageRelationalRead = struct {
         defer if (schema) |*epoch| epoch.release();
         if (schema == null or schema.?.storageMode() == .document) {
             const session = try db.openDocumentReadSession(alloc, from, to, opts);
-            return .{ .text_filter_digest = session.textFilterDigest(), .required_indexes_digest = session.requiredIndexesDigest(), .ptr = session, .vtable = &.{ .next = nextDocument, .close = closeDocument, .normalize = normalizeDocument, .range_proofs = documentRangeProofs } };
+            return .{ .text_filter_digest = session.textFilterDigest(), .required_indexes_digest = session.requiredIndexesDigest(), .ptr = session, .vtable = &.{ .count_rows = countDocumentRows, .next = nextDocument, .close = closeDocument, .normalize = normalizeDocument, .range_proofs = documentRangeProofs } };
         }
         const session = try db.openRelationalReadSession(alloc, from, to, opts);
         return .{ .ptr = session, .vtable = &.{ .next = next, .close = close, .normalize = normalize, .range_proofs = rangeProofs } };
@@ -9392,6 +9392,11 @@ pub const StorageRelationalRead = struct {
     pub fn rangeProofs(ptr: *anyopaque, alloc: std.mem.Allocator) ![]antfly.capi_dependencies.storage_range_protection.Proof {
         const session: *db_mod.DB.RelationalReadSession = @ptrCast(@alignCast(ptr));
         return session.rangeProofs(alloc);
+    }
+
+    pub fn countDocumentRows(ptr: *anyopaque) !?u64 {
+        const session: *db_mod.DB.DocumentReadSession = @ptrCast(@alignCast(ptr));
+        return session.countRows();
     }
 
     pub fn nextDocument(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32) !View.Page {

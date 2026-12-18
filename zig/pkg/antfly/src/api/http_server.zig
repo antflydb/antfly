@@ -17593,6 +17593,9 @@ pub const ApiHttpServer = struct {
             error.PersistentDescriptorAdmissionExhausted,
             => return error.StorageDescriptorPressure,
             error.ResourceBudgetExceeded,
+            // DB.batchInternal changes a committed failure into
+            // CommitVisibilityNotSatisfied before this boundary.
+            error.LiteRetirementBacklogExceeded,
             error.TextMergeBackpressureTimeout,
             error.TextMergeBackpressureUnavailable,
             error.TextMergeRuntimeShutdown,
@@ -48571,8 +48574,9 @@ test "api http server routes table batches through the batch commit hook" {
         try std.testing.expectEqual(@as(u16, 202), pending_resp.status);
         try std.testing.expect(std.mem.indexOf(u8, pending_resp.body, "\"status\":\"committed_pending\"") != null);
     }
-    writes.commit_error = error.RetainedEffectsFull;
-    {
+    const admission_pressures = [_]anyerror{ error.RetainedEffectsFull, error.LiteRetirementBacklogExceeded };
+    for (admission_pressures) |pressure| {
+        writes.commit_error = pressure;
         var pressured = try executeHttpxTestRequest(&server, .{
             .method = .POST,
             .uri = "/tables/docs/batch",
@@ -48633,7 +48637,7 @@ test "api http server routes table batches through the batch commit hook" {
     defer legacy_pending_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 202), legacy_pending_resp.status);
     try std.testing.expect(std.mem.indexOf(u8, legacy_pending_resp.body, "\"status\":\"committed_pending\"") != null);
-    try std.testing.expectEqual(@as(usize, 11) + abort_causes.len + descriptor_pressures.len, writes.batch_commit_calls);
+    try std.testing.expectEqual(@as(usize, 10) + abort_causes.len + admission_pressures.len + descriptor_pressures.len, writes.batch_commit_calls);
     for ([_]anyerror{ error.StorageBusy, error.GenerationTransitionActive }) |unavailable| {
         writes.commit_error = unavailable;
         const calls_before = writes.batch_commit_calls;

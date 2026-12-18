@@ -98,7 +98,7 @@ pub const RecoverableRetryCounters = struct {
     pub fn record(self: *@This(), err: anyerror) void {
         _ = self.total.fetchAdd(1, .monotonic);
         switch (err) {
-            error.WriterLocked, error.WouldBlock, error.FileBusy => _ = self.writer_locked.fetchAdd(1, .monotonic),
+            error.WriterLocked, error.WouldBlock, error.FileBusy, error.LiteRetirementBacklogExceeded => _ = self.writer_locked.fetchAdd(1, .monotonic),
             error.ResourceBudgetExceeded,
             error.CapacityUnavailable,
             error.CapacityObservationStale,
@@ -145,6 +145,7 @@ pub fn isRecoverableAdmissionError(err: anyerror) bool {
     return switch (err) {
         error.WriterLocked,
         error.WouldBlock,
+        error.LiteRetirementBacklogExceeded,
         error.FileBusy,
         error.ResourceBudgetExceeded,
         error.CapacityUnavailable,
@@ -587,12 +588,12 @@ test "issue1015 transient storage contention uses bounded recoverable backoff" {
     var manager = resource_manager_mod.ResourceManager.init(.{});
     defer manager.deinit(std.testing.allocator);
     var backoff = RecoverableRetryBackoff{};
-    for ([_]anyerror{ error.WouldBlock, error.FileBusy, error.WriterLocked }) |err| {
+    for ([_]anyerror{ error.WouldBlock, error.FileBusy, error.WriterLocked, error.LiteRetirementBacklogExceeded }) |err| {
         try std.testing.expect(isRecoverableAdmissionError(err));
         _ = recordRecoverableRetry(&counters, &manager, &backoff, err);
     }
-    try std.testing.expectEqual(@as(u64, 3), counters.snapshot().writer_locked);
-    try std.testing.expectEqual(@as(u64, 3), manager.derivedRecoverableRetryStats().writer_locked);
+    try std.testing.expectEqual(@as(u64, 4), counters.snapshot().writer_locked);
+    try std.testing.expectEqual(@as(u64, 4), manager.derivedRecoverableRetryStats().writer_locked);
     for ([_]anyerror{ error.CapacityUnavailable, error.CapacityObservationStale }) |err| {
         try std.testing.expect(isRecoverableAdmissionError(err));
         _ = recordRecoverableRetry(&counters, &manager, &backoff, err);
