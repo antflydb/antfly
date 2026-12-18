@@ -45,6 +45,24 @@ test "QuePaxa HTTP catalog retries only proven non-application with the original
     try std.testing.expectEqual(@as(usize, 2), session.calls);
     try std.testing.expect(submitted);
 
+    submitted = false;
+    session = .{ .failures = &.{ error.MetadataMutationNotApplied, error.TableGenerationChanged } };
+    try std.testing.expectError(error.TableGenerationChanged, retryUnapplied(&session, request, Fake.submit, .{ request, &command }));
+    try std.testing.expectEqual(@as(usize, 2), session.calls);
+
+    var bounded = request;
+    bounded.deadline_ns = antfly.platform_time.monotonicNs() + std.time.ns_per_s;
+    submitted = false;
+    session = .{ .failures = &(@as([4]anyerror, @splat(error.MetadataMutationNotApplied))) };
+    try std.testing.expectEqualStrings(&command, try retryUnapplied(&session, bounded, Fake.submit, .{ bounded, &command }));
+    try std.testing.expectEqual(@as(usize, 5), session.calls);
+    try std.testing.expect(submitted);
+    submitted = false;
+    session = .{ .failures = &(@as([8]anyerror, @splat(error.MetadataMutationNotApplied))) };
+    try std.testing.expectError(error.MetadataMutationNotApplied, retryUnapplied(&session, bounded, Fake.submit, .{ bounded, &command }));
+    try std.testing.expectEqual(@as(usize, 8), session.calls);
+    try std.testing.expect(!submitted);
+
     for ([_]bool{ false, true }) |prior_submission| {
         submitted = prior_submission;
         session = .{ .failures = &(@as([4]anyerror, @splat(error.MetadataMutationNotApplied))), .prior_submission = prior_submission };

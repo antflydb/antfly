@@ -56,13 +56,24 @@ fn retryUnapplied(
     args: anytype,
 ) anyerror!@typeInfo(@TypeOf(@call(.auto, submit, .{session} ++ args))).error_union.payload {
     const previously_submitted = if (request.sql_completion_submission) |observed| observed.* else false;
-    const max_attempts = 4;
+    const immediate_attempts = 4;
+    const max_attempts = immediate_attempts + 4;
     for (0..max_attempts) |attempt| {
         try request.ensureActive();
         return @call(.auto, submit, .{session} ++ args) catch |err| {
             if (err != error.MetadataMutationNotApplied) return err;
             if (request.sql_completion_submission) |observed| observed.* = previously_submitted;
             if (attempt + 1 == max_attempts) return err;
+            // A burst of store reports can win several consecutive slots.
+            // Only spend additional time when the caller has a bounded
+            // deadline. Stagger contenders before recapturing the prefix.
+            if (attempt + 1 >= immediate_attempts) {
+                const remaining = (try request.remainingTimeoutMs()) orelse return err;
+                const window_ms = @as(u64, 2) << @intCast(attempt + 1 - immediate_attempts);
+                const delay_ms = 1 + platform_time.monotonicNs() % window_ms;
+                if (remaining <= delay_ms) return err;
+                platform_time.sleepNs(delay_ms * std.time.ns_per_ms);
+            }
             session.cut = null;
             continue;
         };
@@ -948,9 +959,9 @@ fn AdapterFor(comptime Group: type) type {
                     else => false,
                 },
                 .database => switch (mutation.action) {
-                    .create, .rename, .comment, .set_tablespace => true,
-                    // Database retirement drains active owners through the
-                    // coordinated scope-retirement path.
+                    // HTTP DELETE uses the ordinary restricted drop. The
+                    // shared catalog admission checks contents and live owners.
+                    .create, .rename, .comment, .drop, .set_tablespace => true,
                     else => false,
                 },
                 .namespace => switch (mutation.action) {
@@ -994,6 +1005,9 @@ fn AdapterFor(comptime Group: type) type {
             relation_action: ?@import("antfly_local_sources").system_catalog_domain.Action,
         ) bool {
             if (relation_action) |action| return view == null and mutation.kind == .table and mutation.action == action;
+            // SQL DROP DATABASE must use coordinated scope retirement,
+            // including its durable admission and owner-drain receipts.
+            if (mutation.kind == .database and mutation.action == .drop) return false;
             if (mutation.kind == .graph) return false;
             if (mutation.kind == .query_source) return view == null and supportsOrdinaryCatalogMutation(mutation);
             if (mutation.kind == .subscription) return view == null and switch (mutation.action) {
@@ -1840,7 +1854,10 @@ fn AdapterFor(comptime Group: type) type {
 
         fn replaceTableDefinition(raw: *anyopaque, request: operation.RequestContext, expected: manager.TableRecord, replacement: manager.TableRecord) !api.CatalogMutationStamp {
             var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
-            return http.AdminSource.replaceTableDefinitionOnServiceStamped(&session, expected, replacement);
+            // An unrelated catalog slot can invalidate the cut. Revalidate
+            // the original compare-and-replace pair, including its expected
+            // generation, only when the proposal provably did not apply.
+            return retryUnapplied(&session, request, http.AdminSource.replaceTableDefinitionOnServiceStamped, .{ expected, replacement });
         }
 
         fn mutateSchema(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, name: []const u8, mode: tables.SchemaMutationMode, body: []const u8, expected_version: ?u32) !tables.SchemaMutationResult {

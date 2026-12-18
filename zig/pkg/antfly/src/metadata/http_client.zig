@@ -1941,7 +1941,10 @@ pub const MetadataHttpClient = struct {
             else
                 error.CatalogCommandTooLarge,
             426 => error.TableTopologyProtocolUpgradeRequired,
-            503 => error.NotLeader,
+            503 => if (std.mem.eql(u8, response.body, @errorName(error.UnsupportedOperation)))
+                error.UnsupportedOperation
+            else
+                error.NotLeader,
             else => error.MetadataMutationOutcomeUnknown,
         };
     }
@@ -6222,7 +6225,7 @@ test "system catalog relation replacement preserves private grants and definitiv
     try std.testing.expectEqual(@as(u16, 503), system_catalog.httpStatus(error.CatalogPublicationProofPending));
 }
 
-test "SQL view catalog forwarded rejections preserve exact identity without admitting ambiguous outcomes" {
+test "system catalog SQL view catalog forwarded rejections preserve exact identity without admitting ambiguous outcomes" {
     const alloc = std.testing.allocator;
     const authority = @import("../system_catalog/setting_authority.zig");
     const Executor = struct {
@@ -6250,7 +6253,7 @@ test "SQL view catalog forwarded rejections preserve exact identity without admi
         .mutation = .{ .target = .{ .table = "v" }, .operation = .{ .drop = .{ .expected = null, .if_exists = false, .cascade = false } } },
     } };
     const forwarding: raft_mutation_forwarding.Context = .{ .remaining_ms = 25, .forwards_remaining = 2, .campaign_allowed = true };
-    inline for (.{ error.SqlIndexNotFound, error.SqlConstraintNotFound, error.CatalogGenerationExhausted, error.SqlViewColumnRename, error.SqlViewColumnTypeChanged, error.SqlViewColumnDropped, error.SqlDependentObjectsExist, error.SqlViewCycle, error.SqlProgramLimitExceeded }) |err| {
+    inline for (.{ error.DatabaseNotEmpty, error.NamespaceNotEmpty, error.TablespaceInUse, error.ProtectedCatalogResource, error.UnsupportedOperation, error.SqlIndexNotFound, error.SqlConstraintNotFound, error.CatalogGenerationExhausted, error.SqlViewColumnRename, error.SqlViewColumnTypeChanged, error.SqlViewColumnDropped, error.SqlDependentObjectsExist, error.SqlViewCycle, error.SqlProgramLimitExceeded }) |err| {
         executor.response_status = system_catalog.httpStatus(err);
         executor.response_body = @errorName(err);
         executor.outcome = routes.Routes.raft_mutation_outcome_not_proposed;
