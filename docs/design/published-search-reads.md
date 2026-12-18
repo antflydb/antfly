@@ -36,7 +36,20 @@ results apply only to the tested revision. **Activation is disabled.**
 
 ## Release evidence and remaining cases
 
-- The same 53 checks below passed on both branches after binding the
+- From `zig/`, run `zig build antfly-storage-owner-source-test -Dstorage-owner-source-test-filter="compiled timeline owner" -Dstrip=true -j1`.
+  A close-only mount without a control worker returned StorageBusy on
+  transition to PREPARE. With the normal worker enabled both branches
+  replayed BEGIN and PREPARE twice through the compiled ABI, remounted
+  at receipt 5 and retained assignment 13 with close 11. No private
+  payload appeared as a projected row.
+- Colony da17ab9ec. An older running retry failed the PostgreSQL
+  acquisition regression before the fairness fix. All 25 scheduling and
+  recovery cases passed twice after it. Six Slack search tests passed
+  including bounded capability discovery, cancellation and permission
+  errors. Nectar e5d3dd4 passed all 51 hosted tests including per-source
+  throttling. These are local checks. Live provider checks remain open.
+
+- 576658e2c2 / f2199742fc passed the 53 checks below after binding the
   outcome to the local ordinal. Recovery rejects a different coordinator,
   roster, omitted route or wrong follower before resolution and on retry.
   A later confirmation cannot silently advance the wrong follower.
