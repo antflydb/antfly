@@ -19391,6 +19391,7 @@ pub const IndexManager = struct {
         if (options.replay_window) switch (entry.index.postingReplayAdmission()) {
             .capture => {},
             .retry => return error.PostingRowBackpressure,
+            .preparing => return error.PostingCheckpointInFlight,
             .publish, .publish_if_ready => |action| {
                 // Completion normally takes backup then apply. We already
                 // own apply, so never block acquiring the backup fence here.
@@ -53273,10 +53274,11 @@ test "posting capacity rejection preserves exact vector capture through retry an
     try entry.index.batchInsertWithMetadataOptions(&write, .{ .skip_vector_store = true });
     try std.testing.expect(entry.index.exactVectorReplayMutation(2) != null);
     const saved = entry.index.experimental_posting_write_store.?.wal_committed_bytes;
-    entry.index.experimental_posting_write_store.?.wal_committed_bytes = std.math.maxInt(u64);
+    entry.index.experimental_posting_write_store.?.test_wal_capacity = saved;
     @import("antfly_test_error_logs").expectErrorLogs(1);
     try std.testing.expectError(error.PostingWalTooLarge, manager.finishDensePostingSidecarCaptureLeaseByName(name, first, 2));
-    entry.index.experimental_posting_write_store.?.wal_committed_bytes = saved;
+    try std.testing.expectEqual(saved, entry.index.experimental_posting_write_store.?.wal_committed_bytes);
+    entry.index.experimental_posting_write_store.?.test_wal_capacity = posting_segment_store_mod.max_wal_bytes;
     try std.testing.expectEqual(@as(?u64, 1), entry.index.experimentalPostingDurableAppliedSequence());
     {
         const live = manager.acquireVectorBlockGeneration() orelse return error.MissingVectorGeneration;
@@ -53475,12 +53477,17 @@ fn exerciseNativePublication(idle_first: bool) !void {
     resources.dense_checkpoint_yield = false;
     try entry.index.beginExperimentalPostingMutationCapture();
     try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 4, .vector = &.{ 1, 0 }, .metadata = "doc:4" }}, .{ .skip_vector_store = true });
+    const wal_store = &entry.index.experimental_posting_write_store.?;
+    const committed = wal_store.wal_committed_bytes;
+    const capacity = committed + tail / 2;
+    wal_store.test_wal_capacity = capacity;
+    try std.testing.expectError(error.PostingWalTooLarge, entry.index.persistExperimentalPostingSidecarAtAppliedSequence(4, .{}));
+    try std.testing.expectEqual(committed, wal_store.wal_committed_bytes);
     {
-        const wal_store = &entry.index.experimental_posting_write_store.?;
-        const actual = wal_store.wal_committed_bytes;
-        defer wal_store.wal_committed_bytes = actual;
-        wal_store.wal_committed_bytes = posting_segment_store_mod.max_wal_bytes;
-        try std.testing.expectError(error.PostingWalTooLarge, entry.index.persistExperimentalPostingSidecarAtAppliedSequence(4, .{}));
+        var reopened = try posting_segment_store_mod.Store.openReadOnly(alloc, wal_store.storage, wal_store.root_dir);
+        defer reopened.deinit();
+        try std.testing.expectEqual(committed, reopened.wal_committed_bytes);
+        try std.testing.expectEqual(@as(u64, 3), reopened.covered_source_sequence);
     }
     try std.testing.expect(entry.index.posting_wal_rejected.load(.acquire));
     try std.testing.expectEqual(@as(?u64, 3), entry.index.experimentalPostingDurableAppliedSequence());
@@ -53506,7 +53513,12 @@ fn exerciseNativePublication(idle_first: bool) !void {
         if (blocked) |lease| {
             if (lease) |owned| try manager.cancelDensePostingSidecarCaptureLeaseByName("completion", owned);
             return error.ReplayReenteredBeforeWalHandoff;
-        } else |err| try std.testing.expectEqual(error.PostingRowBackpressure, err);
+        } else |err| {
+            // A rebase started by the idle turn can still be running.
+            // Once it finishes, the held backup fence blocks publication.
+            try std.testing.expect(err == error.PostingRowBackpressure or
+                (idle_first and err == error.PostingCheckpointInFlight));
+        }
         try std.testing.expect(!entry.index.experimentalPostingMutationCaptureActive());
         try std.testing.expectEqual(pending, entry.index.experimental_posting_checkpoint_build.?);
     }
@@ -53542,7 +53554,17 @@ fn exerciseNativePublication(idle_first: bool) !void {
     resources.dense_checkpoint_during_capture = true;
     try entry.index.beginExperimentalPostingMutationCapture();
     try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 4, .vector = &.{ 1, 0 }, .metadata = "doc:4" }}, .{ .skip_vector_store = true });
+    try std.testing.expectEqual(capacity, wal_store.test_wal_capacity);
     try entry.index.persistExperimentalPostingSidecarAtAppliedSequence(4, .{});
+    try std.testing.expect(wal_store.wal_committed_bytes <= capacity);
+    try std.testing.expect(wal_store.wal_committed_bytes - tail > capacity - committed);
+    {
+        var reopened = try posting_segment_store_mod.Store.openReadOnly(alloc, wal_store.storage, wal_store.root_dir);
+        defer reopened.deinit();
+        try std.testing.expectEqual(wal_store.wal_committed_bytes, reopened.wal_committed_bytes);
+        try std.testing.expectEqual(@as(u64, 4), reopened.covered_source_sequence);
+    }
+    wal_store.test_wal_capacity = posting_segment_store_mod.max_wal_bytes;
     const before = resources.dense_checkpoint_ready.snapshot();
     try std.testing.expect(try entry.index.requestExperimentalPostingFullCheckpointForReadiness());
     const ready = entry.index.experimental_posting_checkpoint_build.?;
