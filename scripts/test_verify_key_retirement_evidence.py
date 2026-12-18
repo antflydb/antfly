@@ -334,6 +334,16 @@ def test_report_cannot_change_between_scans(retirement, monkeypatch):
     assert report["scopes"][-1]["reason"] == "evidence report changed"
 
 
+@pytest.mark.parametrize("seconds", [-1, 3600])
+def test_retirement_rechecks_clock_at_decision(retirement, seconds):
+    plan, _, write, now = retirement
+    readings = iter(
+        [now] * (1 + len(plan["scopes"])) + [now + timedelta(seconds=seconds)]
+    )
+    with pytest.raises(ValueError, match="clock moved backwards|window expired"):
+        evidence.reconcile(write(), lambda: next(readings))
+
+
 def test_expired_plan_and_duplicate_scope_are_not_accepted(retirement):
     plan, _, write, now = retirement
     with pytest.raises(ValueError, match="outside its evidence window"):
@@ -6900,6 +6910,35 @@ def test_snapshot_mount_plan_requires_strict_opt_in(mounted_plan, value):
         reconcile()
 
 
+@pytest.mark.parametrize(
+    "scope", ["restored-compute-4", "restored-ebs", "restored-vaults"]
+)
+@pytest.mark.parametrize("change", ["replace", "add", "remove"])
+def test_fleet_rechecks_mounts_after_manifest_indexing(
+    mounted_plan, tmp_path, monkeypatch, scope, change
+):
+    _, reconcile = mounted_plan
+    root = tmp_path / scope
+    key = root / "directory.key"
+    index = evidence.key_reference_index
+
+    def mutate(scopes):
+        result = index(scopes)
+        if change == "replace":
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(key.read_bytes())
+            replacement.replace(key)
+        elif change == "add":
+            (root / "late").mkdir()
+        else:
+            key.unlink()
+        return result
+
+    monkeypatch.setattr(evidence, "key_reference_index", mutate)
+    with pytest.raises(ValueError, match="mounted snapshot changed"):
+        reconcile()
+
+
 def test_mounted_snapshot_rechecks_generation_after_key_read(
     mounted_plan, tmp_path, monkeypatch
 ):
@@ -7660,6 +7699,28 @@ def test_pending_keyring_must_be_approved_before_first_restart(rolling_plan, fau
     result = reconcile(rotation_progress=True)
     assert result["status"] == evidence.UNVERIFIED
     assert "clusters" not in result
+
+
+@pytest.mark.parametrize("progress", [True, False])
+def test_recheck_trusted_checkpoint_after_rotation_decision(
+    rolling_plan, tmp_path, monkeypatch, progress
+):
+    _, _, _, reconcile = rolling_plan
+    previous = reconcile(rotation_progress=True)
+    assert previous["status"] == evidence.PROGRESS
+    checkpoint = tmp_path / "previous.json"
+    checkpoint.write_text(json.dumps(previous))
+    operation = "require_continuation" if progress else "checkpoint_digest"
+    original = getattr(evidence, operation)
+
+    def replace_checkpoint(*args):
+        result = original(*args)
+        checkpoint.write_text("{}")
+        return result
+
+    monkeypatch.setattr(evidence, operation, replace_checkpoint)
+    with pytest.raises(ValueError, match="evidence changed during fleet"):
+        reconcile(rotation_progress=progress, resume_from=checkpoint)
 
 
 def test_exact_keyring_reconciles_observed_and_planned_stores(rolling_plan, tmp_path):

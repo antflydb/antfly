@@ -493,7 +493,10 @@ account and Region, owned backup vault inventory, Compute Engine project,
 S3 and GCS prefix, and local retention inventory. Keep the planned inventory digests independent of
 the reports. Collect each required report within the window using audit
 commands that emit the audit type, inventory digest and timestamps. Keep
-the files in a trusted evidence location.
+the files in a trusted evidence location. The verifier rechecks the plan,
+reports, inventories and any resume checkpoint after computing the decision.
+An expired window or a clock reading earlier than the preceding observation
+blocks clearance and publication of restart progress.
 
 Each scope has an `id`, `audit`, `scope`, `inventory`, `inventory_sha256`,
 `report`, `retiring_keys` and `retiring_archive_ciphers`. Both `inventory`
@@ -1167,8 +1170,13 @@ to 2,097,152 files and directories in total. It rehashes each restored
 `directory.key`, requires an exact match to the audited envelope set and
 rehashes individually pinned payload files, including WAL and index files.
 For a native repository it checks the manifest and each referenced blob,
-rejecting unexpected members. File generations must still match at the end
-of the scan.
+rejecting unexpected members. Each hashed file must retain its identity
+through the read. After building the dependency index or verifying a
+rolling checkpoint, the verifier checks the physical roots and every
+observed file and directory generation again before issuing the decision.
+A replacement, removal or new directory entry invalidates the result.
+Keep the trees quiescent through the operation. This metadata check does
+not lock the mounts or provide an atomic filesystem snapshot.
 
 For `directory_primary_checkpoint` and `directory_index_checkpoint`, run the
 local inventory audit with a CLI that reports `run_ids` in authenticated

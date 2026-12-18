@@ -448,8 +448,26 @@ def check_mounts(local_scopes, restored):
     return owners
 
 
+class MountedGenerations:
+    """Keep one scan's metadata until the fleet decision, without copying it."""
+
+    def __init__(self):
+        self.roots = ()
+        self.observed = {}
+
+    def check(self):
+        try:
+            if any(path.resolve(strict=True) != path for path in self.roots):
+                raise ValueError("mounted snapshot changed during verification")
+            for path, generation in self.observed.items():
+                if file_generation(path.lstat()) != generation:
+                    raise ValueError("mounted snapshot changed during verification")
+        except (OSError, RuntimeError) as error:
+            raise ValueError("mounted snapshot changed during verification") from error
+
+
 def verify_mounted_files(
-    owners, restored, envelopes, *, inventory=None, max_entries=2**21
+    owners, restored, envelopes, *, inventory=None, max_entries=2**21, generations=None
 ):
     """Verify quiescent local copies on one host, including unlisted children."""
     pending = [
@@ -466,7 +484,11 @@ def verify_mounted_files(
             raise ValueError("invalid snapshot path") from error
         if resolved != path:
             raise ValueError("snapshot path must be physical")
-    observed = {}
+    scan = MountedGenerations() if generations is None else generations
+    if scan.roots or scan.observed:
+        raise ValueError("mounted snapshot generations already in use")
+    scan.roots = tuple(path for path, _, _ in pending)
+    observed = scan.observed
     identities = {}
     links = Counter()
     inventory = inventory or SnapshotPaths()
@@ -572,6 +594,8 @@ def verify_mounted_files(
             if file_generation(os.fstat(fd)) != generation:
                 raise ValueError("mounted file differs from audit")
             digest = hashlib.file_digest(stream, "sha256")
+            if file_generation(os.fstat(fd)) != generation:
+                raise ValueError("mounted snapshot changed during verification")
             if expected is not aggregate_only and digest.hexdigest() != expected:
                 raise ValueError("mounted file differs from audit")
             if path in checkpoints.members:
@@ -589,9 +613,10 @@ def verify_mounted_files(
         raise ValueError("unaccounted hard link in mounted snapshot")
     if checked != len(envelopes) or not owners.keys() <= observed.keys():
         raise ValueError("incomplete mounted snapshot coverage")
-    for path, generation in observed.items():
-        if file_generation(path.lstat()) != generation:
-            raise ValueError("mounted snapshot changed during verification")
+    # Standalone callers finish here. Fleet callers perform the same
+    # metadata pass after assembling all receipts and key indices.
+    if generations is None:
+        scan.check()
     return {
         "checked_entries": len(observed),
         "verified_envelopes": checked,

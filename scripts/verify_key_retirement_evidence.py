@@ -71,6 +71,7 @@ from recovery.snapshots import (
     EBS,
     VAULTS,
     GCP_DISK,
+    MountedGenerations,
     SnapshotPaths,
     check_mounts,
     check_shared_contents,
@@ -1991,7 +1992,7 @@ def recovery_rows(recovery, raw):
     return evidence_rows(document["copies"])
 
 
-def match_snapshot_recovery(recovery, raw, reports, retained, now):
+def match_snapshot_recovery(recovery, raw, reports, retained, now, *, generations=None):
     """Join each snapshot restore to the independent envelope audit of its mounted copy."""
     rows = recovery_rows(recovery, raw)
     if not isinstance(retained, dict):
@@ -2085,7 +2086,11 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
     }
     if recovery.get("verify_mounted_files"):
         result["mounted_files"] = verify_mounted_files(
-            owners, used, mounted_keys, inventory=mounted_inventory
+            owners,
+            used,
+            mounted_keys,
+            inventory=mounted_inventory,
+            generations=generations,
         )
     return result
 
@@ -2296,6 +2301,17 @@ def reconcile(
     now = clock()
     if not start <= now <= end:
         raise ValueError("retirement plan is outside its evidence window")
+
+    def verification_time():
+        nonlocal now
+        current = clock()
+        if current < now or current > end:
+            raise ValueError(
+                "retirement clock moved backwards or its evidence window expired"
+            )
+        now = current
+        return current
+
     results, reports, observed = {}, {}, {}
     retiring = RetirementTargets(targets) if targets else None
     for entry in entries:
@@ -2321,7 +2337,7 @@ def reconcile(
                 if targets
                 else None
             )
-            status = match_report(entry, report, start, end, clock(), fleet)
+            status = match_report(entry, report, start, end, verification_time(), fleet)
             if (
                 "backup_recovery" in recoveries
                 and "voter_recovery" not in recoveries
@@ -2369,7 +2385,7 @@ def reconcile(
                 match = (
                     match_gcs_archives if entry["audit"] == GCS else match_s3_archives
                 )
-                match(entry, report, fleet, sources, result, clock())
+                match(entry, report, fleet, sources, result, verification_time())
             reports[identity] = (entry, report, fleet)
             observed[identity] = sources
         except (OSError, ValueError, TypeError, KeyError, VerificationError) as error:
@@ -2420,6 +2436,7 @@ def reconcile(
             )
     fleet_result = fleet_status(targets, reports, results) if targets else None
     recovery_sources = []
+    mounts = MountedGenerations()
     if resume_from is not None:
         checkpoint = recovery_generation(resume_from.absolute())
         recovery_sources.append(checkpoint)
@@ -2442,7 +2459,7 @@ def reconcile(
                     )
                 if name == "artifact_recovery":
                     outcome = match_artifact_recovery(
-                        recovery, evidence, reports, clock()
+                        recovery, evidence, reports, verification_time()
                     )
                 else:
                     outcome = match_voter_recovery(
@@ -2450,7 +2467,7 @@ def reconcile(
                         evidence,
                         reports,
                         targets,
-                        clock(),
+                        verification_time(),
                         rotation_progress,
                         resume_from is not None,
                     )
@@ -2468,7 +2485,8 @@ def reconcile(
                     evidence,
                     reports,
                     recoveries["voter_recovery"].get("retained_directories", {}),
-                    clock(),
+                    verification_time(),
+                    generations=mounts,
                 )
             else:
                 if any(
@@ -2489,7 +2507,7 @@ def reconcile(
                     recovery,
                     evidence,
                     reports,
-                    clock(),
+                    verification_time(),
                     allow_empty="snapshot_recovery" in recoveries or bool(cloud),
                     sources=recovery_sources,
                 )
@@ -2539,16 +2557,26 @@ def reconcile(
             ],
         }
         manifest["key_index"] = key_reference_index(manifest["scopes"])
-    if targets and not current_generations(
-        [source for key in reports for source in observed[key]] + recovery_sources
-    ):
-        raise ValueError("retirement evidence changed during fleet reconciliation")
-    if not current_generations([plan_source]) or clock() > end:
-        raise ValueError("retirement plan changed or its evidence window expired")
+
+    def check_current():
+        if (
+            fleet_result
+            and fleet_result.get("snapshot_recovery", {}).get("status") == "verified"
+        ):
+            mounts.check()
+        if not current_generations(
+            [source for key in reports for source in observed[key]] + recovery_sources
+        ):
+            raise ValueError("retirement evidence changed during fleet reconciliation")
+        if not current_generations([plan_source]):
+            raise ValueError("retirement plan changed during fleet reconciliation")
+        verification_time()
+
     if rotation_progress or resume_from is not None:
         # Never expose a clearance (even per key) from partial restart evidence.
         # A retained dependency may persist until after the live rollout.
         if status == UNVERIFIED:
+            check_current()
             failures = [
                 {"check": name, "reason": row.get("reason", UNVERIFIED)}
                 for name, row in [
@@ -2577,6 +2605,7 @@ def reconcile(
         if rotation_progress:
             if resume_from is not None:
                 require_continuation(previous, progress, recoveries["voter_recovery"])
+            check_current()
             return progress
         # The ordinary verifier already required the entire roster and final
         # reads. Demand the exact completed checkpoint for this approval.
@@ -2584,6 +2613,7 @@ def reconcile(
             raise ValueError(
                 "final verification requires the matching completed checkpoint"
             )
+    check_current()
     return {
         "status": status,
         "plan_sha256": plan_digest,
