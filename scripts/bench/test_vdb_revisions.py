@@ -68,6 +68,61 @@ class Revisions(unittest.TestCase):
         }
         self.pr = {**self.base, "binary_sha256": "new"}
 
+    def test_probe_comparison_is_diagnostic_and_requires_actual_lane(self):
+        base = dict(
+            self.base,
+            ingestion_s=100,
+            catchup_s=50,
+            complete=True,
+            skips=0,
+            errors=0,
+            arrivals=300,
+            _ranking_proof=["same"],
+        )
+        async_run = dict(base, async_witness=True, ingestion_s=50, catchup_s=100)
+
+        def metrics(r, lane):
+            timing = {
+                lane: {"vector_probe": 40},
+                "vector_probe_writes": {"writes_overlapping": int(r is async_run)},
+            }
+            return (
+                r,
+                {
+                    "source_progress": {"driver_timing": timing},
+                    "rows_per_s": 250000 / r["ingestion_s"],
+                    "rows_per_s_through_catchup": 250000 / 150,
+                    "checkpoint_bytes_per_row": 123,
+                },
+            )
+
+        def compare():
+            return rev.compare_probes("sync", "async", "a" * 40)
+
+        with (
+            patch.object(
+                rev,
+                "receipt",
+                side_effect=lambda path, sha: base if path == "sync" else async_run,
+            ),
+            patch.object(rev, "read") as read,
+        ):
+            sync = metrics(base, "by_operation_s")
+            read.side_effect = [sync, metrics(async_run, "independent_operations_s")]
+            report = compare()
+            self.assertTrue(report["diagnostic_only"])
+            self.assertEqual(
+                report["async_over_sync"], {"rows_s": 2, "searchable_rows_s": 1}
+            )
+            read.side_effect = [sync, metrics(async_run, "by_operation_s")]
+            with self.assertRaisesRegex(ValueError, "probe timing"):
+                compare()
+            async_run["binary_sha256"] = "different"
+            with self.assertRaisesRegex(ValueError, "different probe controls"):
+                compare()
+            with self.assertRaisesRegex(ValueError, "different trial settings"):
+                rev.check_pair(base, async_run)
+
     def test_shipping_against_shipping(self):
         rev.check_pair(self.base, self.pr)
         for field in (
