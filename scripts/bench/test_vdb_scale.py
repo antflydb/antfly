@@ -22,6 +22,79 @@ from vdb_scale import checkpoint_summary, dense_ready, progress_summary, row
 
 
 class ScaleTests(unittest.TestCase):
+    def test_trace_batch_and_phases(self):
+        import hashlib
+
+        from vdb_scale import trace_token, write_phase_report
+
+        token = trace_token(["key:2", "key:10"])
+        self.assertEqual(token, int(hashlib.sha256(b"key:10").hexdigest()[:16], 16))
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "server.log"
+            path.write_text(
+                f"antfly_stall_phase batch={token} phase=owner_open at_ns=3000000\n"
+                f"antfly_stall_phase batch={token + 1} phase=other at_ns=2000000\n"
+                f"antfly_stall_phase batch={token} phase=invalid at_ns=123.5\n"
+                f"antfly_stall_phase batch={token} at_ns=123\n"
+                f"antfly_stall_phase batch={token} phase=group_admission at_ns=1000000\n"
+            )
+            report = write_phase_report(path, token, (3, 3.01))
+            self.assertEqual(
+                report["phase_gaps"],
+                [{"from": "group_admission", "to": "owner_open", "ms": 2}],
+            )
+            self.assertFalse(report["span_exceeds_client_interval"])
+            self.assertTrue(
+                write_phase_report(path, token, (0, 0.0001))[
+                    "span_exceeds_client_interval"
+                ]
+            )
+            for missing in (token + 1, token + 2):
+                self.assertIn("unavailable", write_phase_report(path, missing, (0, 1)))
+
+    def test_trace_needs_capped_async_insert_prefix(self):
+        import contextlib
+        import io
+
+        from vdb_scale import parse_args
+
+        base = [
+            "--dataset",
+            "data",
+            "--binary",
+            "bin",
+            "--output",
+            "out",
+            "--arm",
+            "shipping",
+            "--snapshot",
+            "seed",
+            "--rows",
+            "1250000",
+            "--prefix-oracle",
+            "oracle",
+            "--async-witness",
+            "--read-iops-device",
+            "/dev/vdb",
+        ]
+        trace = ["--trace-inserts", "16384"]
+        self.assertEqual(parse_args(base + trace).trace_inserts, 16384)
+        invalid = [
+            base[:-2] + trace,
+            base[:-3] + base[-2:] + trace,
+            base + trace + ["--seed-only"],
+            base + trace + ["--recovery-audit", "documents"],
+            base + trace + ["--rows", "2000000"],
+        ]
+        invalid.extend(base + ["--trace-inserts", n] for n in ("0", "129", "65536"))
+        for args in invalid:
+            with (
+                self.subTest(args=args),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                parse_args(args)
+
     def test_pressure_totals(self):
         from vdb_scale import pressure_totals
 

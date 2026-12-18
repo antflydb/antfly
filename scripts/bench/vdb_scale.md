@@ -3280,6 +3280,30 @@ and catch-up times, serving order and recovered identities in
 The injected delay is outside the server and cannot predict large-scale
 throughput.
 
+### Diagnosing slow writes independently of checkpoint timing
+
+For a separate diagnostic, restore the same verified seed on a fresh volume.
+Keep the matched read cap and the same background search schedule.
+
+```sh
+python vdb_scale.py --arm checkpoint_plan --dataset inputs --binary ./antfly \
+  --output trace-plan --snapshot seed --rows 1250000 --prefix-oracle oracle.json \
+  --read-iops-device /dev/vdb --async-witness --trace-inserts 16384
+```
+
+The prefix must contain whole batches and at most 32,768 inserts. The
+driver enables server write tracing and stops after that prefix, before
+convergence or restart. The normal comparison and control archive reject
+these diagnostic receipts. Keep the server log for detailed investigation.
+
+`slowest_write_trace` in `summary.json` reports consecutive server phase
+gaps for the slowest acknowledged batch. A timed-out HTTP request can
+still commit. Its separate `unconfirmed_write_trace` may span more than
+the client interval. Neither missing markers nor time between markers
+establish the cause of a stall. Check the corresponding admission and
+storage events and compare with the concurrent search and witness windows.
+Correlation assumes one shard, disjoint document keys and no retries.
+
 ### Driver delays and sampled progress
 
 Use `--async-witness` on **every** arm of a sustained ingestion comparison.

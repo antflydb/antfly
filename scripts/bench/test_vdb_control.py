@@ -68,6 +68,11 @@ class ControlTests(unittest.TestCase):
     def save(self):
         self.summary.write_text(json.dumps(self.r))
 
+    def test_write_trace_cannot_be_a_control(self):
+        self.r["trace_inserts"] = 16384
+        with self.assertRaisesRegex(ValueError, "diagnostic only"):
+            c.key(self.r)
+
     def test_preflight_failure_cannot_be_a_control(self):
         del self.r["read_cap"]
         with self.assertRaisesRegex(ValueError, "preflight incomplete"):
