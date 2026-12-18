@@ -36,6 +36,40 @@ results apply only to the tested revision. **Activation is disabled.**
 
 ## Release evidence and remaining cases
 
+- With the native decision and idle admission changes on top of
+  `042cf83bbd` and `25cbc7f54a`, run
+  `zig build antfly-data-storage-test antfly-api-ranked-cohort-test antfly-storage-owner-source-test -Dstorage-owner-source-test-filter="compiled timeline owner" -Dstrip=true -j1`.
+  Main passed 183 and v0.3.x passed 174 executions, with no reported
+  leaks. This covers commit, abort, conflicting retry, reopen, the
+  installed proposal permit and suppression of an idle close behind
+  outstanding log entries. The protocol preflight and refresh contention
+  filters below passed four and three executions respectively. A cold
+  owner currently waits for a foreground mount. Qualify independent
+  progress after eviction before enabling the maintenance worker.
+
+- Main `042cf83bbd` and v0.3.x `25cbc7f54a` passed all five HTTP
+  lifecycle and rerank regressions per branch. From `zig/` build
+  `zig build antfly -Dstrip=true -j1`, set `ANTFLY_BIN` to the absolute
+  path to `zig-out/bin/antfly`, then run
+  `python -m pytest -q e2e/antfly/test_native_retention_lifecycle.py e2e/antfly/test_native_rerank_budget.py`
+  in the e2e environment. This includes a failed rerank followed by a
+  fresh request at the same capacity limit.
+- Run `ANTFLY_HOURLY_BATCHES=400 python -m pytest -q -s e2e/antfly/test_hourly_statement.py -k 'distributed-120000 or tagged or restart_indexed or distributed_fallback'`
+  with the same binaries. Main passed all four cases. Under the 120k-row
+  workload with 16 shards and four readers, 363 reads completed without
+  errors in 67.684 s (5.36/s, read p99 3639 ms, batch p99 330 ms).
+  The tagged case checked cross-shard versions separately. The previous
+  main sample had read p99 1763 ms. Other compilations ran concurrently,
+  so repeat under controlled load before attributing this difference.
+  These runs exercise the existing serving path. Neither qualifies the
+  disabled logical timeline. On v0.3.x restart, tagged and fallback
+  passed. The 120k case failed with one HTTP 504 in 564 attempts (561
+  materialized and two exact successes, 7.97/s, read p99 2494 ms and
+  batch p99 561 ms). The first reader exhausted 5000 ms at batch 15.
+  Of 173 busy attempts, 171 failed acquiring fences and two pinning.
+  Four offers and 2933 queued polls do not establish that any offered
+  window reached a fresh attempt. No mixed result or HTTP 503 appeared.
+
 - Starting from main `707abde60c` and v0.3.x `3d3c4d16d9`, verified
   installation admission, the ordered projection and replica remount
   using `zig build antfly-data-storage-test antfly-storage-owner-source-test -Dstorage-owner-source-test-filter="compiled timeline owner" -Dstrip=true -j1`
@@ -249,7 +283,7 @@ Main passed 64 executions and v0.3.x passed 63, with zero skips or
 reported leaks. The tests cover independent document and logical clocks, stale or absent
 lineage, idle leader admission, mismatched recovery evidence and refusal
 of version-only resolution. The Raft sender, elected recovery adapter and
-background close scheduler still gate activation.
+qualification of the gated background close scheduler still block activation.
 
 - Verified. **Equal-revision admission.** Hold text and namespace-vector readers
   across an idle close. New readers must observe the later close while the

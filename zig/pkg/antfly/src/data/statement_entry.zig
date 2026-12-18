@@ -33,6 +33,17 @@ pub const Target = struct {
     fence: *const Fence,
     descriptor: Descriptor,
 
+    /// Bind admission to exactly what the follower decoder compares.
+    /// Use the canonical fixed payload to omit client deadlines, local
+    /// mount identities and unrelated catalog revision changes.
+    pub fn admissionDigest(self: Target, a: std.mem.Allocator) ![32]u8 {
+        const projection = try encode(a, self, .{ .close = local.storage_statement_read_fence.timeline.Time.tick(1) }, null);
+        defer a.free(projection);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(projection, &digest, .{});
+        return digest;
+    }
+
     pub fn validate(self: Target) !void {
         try self.fence.validate();
         const d = self.descriptor;
@@ -128,6 +139,20 @@ pub fn proposeRows(
     if (!std.meta.eql(clock.lineage, probe.progress.owner.lineage)) return error.IncompatibleTimeline;
     _ = try probe.progress.propose(clock.physical, clock.dependency);
     return encode(a, target, .{ .rows = clock }, rows);
+}
+
+/// Idle progress is an ordinary ordered entry. Only an empty suffix can
+/// prove there is no prior close in flight after a lost reply or election.
+/// This restriction does not serialize ordinary row appends.
+pub fn admitsClose(
+    target: Target,
+    before: Proof,
+    probe: visibility.TimelineProbe,
+    now: admission.Admission,
+    last_index: u64,
+) !bool {
+    if (last_index != now.completed) return false;
+    return admission.admitsProposal(target.fence, before, probe.binding, probe.progress, now);
 }
 
 pub fn encode(a: std.mem.Allocator, target: Target, payload: Stamp.Payload, rows: ?Request) ![]u8 {

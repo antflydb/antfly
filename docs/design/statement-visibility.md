@@ -337,6 +337,34 @@ interval before releasing admission and keeps the original mapping and
 index readers. Never widen an issued proof, including a retained cursor.
 When rows differ, retain the cached proof. A hole in coverage stays a hole.
 
+### Durable phase two and idle progress
+
+For a stamped decision, the native transaction manager owns the only
+ordered receipt. Commit the row mutations, replay append, reservation
+release and terminal evidence together. This rule includes an abort
+before preparation and a commit that discovers another resolver already
+removed the intents. A duplicate receipt alone proves position, not the
+decision. Before acknowledging a retry, verify the mounted lineage and
+the durable transaction outcome, logical commit and document version.
+If the evidence has been reclaimed, return an error. Recovery must use
+the durable transaction protocol rather than infer an outcome.
+
+The gated maintenance worker visits up to eight ranges per turn with
+a 100 ms admission budget. Its cursor is only a discovery hint. Take an
+authoritative route, borrow the matching resident owner for a short
+probe, and release the loan before proposal. Acquire ordinary routed
+write admission and revalidate the catalog. Under proposal serialization
+require a current-term barrier, an unchanged mount, an empty Raft suffix
+and the exact replicated target. Compare the canonical descriptor and
+stamp identity independent of the command payload. A new worker can
+therefore suppress another close after a lost reply without remembering
+a prior proposal. Unresolved votes continue to bound readable time.
+
+Cold owners, split and restore exclusion, leader churn, shutdown under
+contention and automatic progress without any queries require live
+qualification. The production decoder gate stays closed. The native
+decision path also needs replicated vote and resolution dispatch.
+
 ### Internal range commands
 
 Use the ordered route at the entry's position to validate the internal

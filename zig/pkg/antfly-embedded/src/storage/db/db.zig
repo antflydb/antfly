@@ -36126,6 +36126,7 @@ pub const DB = struct {
         try local_mutation.resolveTransactionIntentsInternalScoped(self, txn_id, status, commit_version, .write, .none, identity, resolved_participant, purpose, owner, scope);
     }
 
+    pub const resolveTimelineDecision = local_mutation.resolveTimelineDecision;
     pub const resolveTransactionIntentsInternal = local_mutation.resolveTransactionIntentsInternal;
 
     pub const resolveTransactionIntentsPrepared = local_mutation.resolveTransactionIntentsPrepared;

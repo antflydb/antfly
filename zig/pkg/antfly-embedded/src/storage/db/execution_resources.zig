@@ -1444,6 +1444,7 @@ pub const DagSourcePreview = struct {
 };
 
 pub const TransactionResolution = struct {
+    timeline_decision: ?transactions_mod.TimelineDecision = null,
     dag_source_acceptances: []const @import("dag_graph_effects.zig").PreparedSource.Acceptance = &.{},
     replication_resolution: ?transactions_mod.ReplicationOrderedPhase = null,
     document_revision_references: []const @import("../document_revision_reservation.zig").Reference = &.{},
