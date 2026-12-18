@@ -21471,6 +21471,12 @@ fn consumerTests() type {
                 failure: anyerror,
                 calls: usize = 0,
                 routed: bool = false,
+                observations: usize = 0,
+
+                fn observe(ptr: *anyopaque, _: []const u8) void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.observations += 1;
+                }
 
                 fn execute(ptr: *anyopaque, _: std.mem.Allocator, request: http_common.HttpRequest) anyerror!http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -21506,13 +21512,19 @@ fn consumerTests() type {
                     .replica_root_dir = "",
                     .catalog = .{ .ptr = undefined, .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined, .route_fence = Catalog.routeFence } },
                     .read_safety_barrier = undefined,
-                    .router = undefined,
+                    .router = .{ .ptr = &executor, .vtable = &.{
+                        .local_node_id = undefined,
+                        .local_status = undefined,
+                        .node_base_uri = undefined,
+                        .observe_read_endpoint_failure = Executor.observe,
+                    } },
                     .executor = source,
                     .internal_service_secret = "test-internal-service-secret",
                 };
                 executor.routed = true;
                 try std.testing.expectError(expected, lookupRemote(hosted.internalExecutor(), std.testing.allocator, "http://127.0.0.1:1", 7, "entities", "person/ada_lovelace", .{}, .read_index));
                 try std.testing.expectEqual(@as(usize, 2), executor.calls);
+                try std.testing.expectEqual(@as(usize, @intFromBool(read_operational_errors.isReadEndpointFailure(failure))), executor.observations);
             }
         }
 
