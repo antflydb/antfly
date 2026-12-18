@@ -3340,6 +3340,20 @@ a variant issued no requests. Exit 0 means the comparison was exercised.
 Inspect `beats_controls` separately for device reads, build time and total
 time including publication. These two repeats screen candidates only.
 
+### Delta membership discovery
+
+Compare `--policy delta_members` to shipping on fresh copies of the same
+snapshot. This enables `ANTFLY_EXPERIMENT_DELTA_MEMBER_HINT=1` at directory
+open. The reader remembers whether a verified singleton directory can
+supply member IDs and projections. Ambiguous legacy layouts still check
+the entry. Shadowed rows cannot supply a hint. This only affects discovery
+of optional maintenance work. Search still verifies the accessed row.
+
+Require positive `member_hints` on published deltas, matching ordered
+results and lower guest reads per row through validation as well as during
+the trial. Include reader staging and reopen costs in the comparison.
+A hint counts an avoided metadata lookup, not necessarily a device read.
+
 ### Measuring completed checkpoint handoff
 
 For each matched publication, compare `completed_wait_ns` with

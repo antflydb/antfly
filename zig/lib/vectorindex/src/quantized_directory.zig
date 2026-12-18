@@ -1265,6 +1265,9 @@ pub const VerifiedReader = struct {
     verification: []std.atomic.Value(u8),
     projection_offsets: []usize,
     projection_verification: []std.atomic.Value(u8),
+    // Immutable singleton delta directories can be numerous. Preserve
+    // the compact-index proof across eviction, never a payload verdict.
+    singleton_membership: enum { unknown, absent, members, projected } = .unknown,
     mapped_checksum_reads: bool = false,
     refill_evicted: bool = false,
     sample_refill: bool = false,
@@ -1287,7 +1290,9 @@ pub const VerifiedReader = struct {
     /// the successor lifetime. Only decoded metadata is reusable. Verification
     /// state and query coordination belong to each reader independently.
     pub fn reopenPinned(self: *const VerifiedReader, alloc: Allocator) !VerifiedReader {
-        return initMetadata(alloc, self.reader, self.projection_offsets);
+        var next = try initMetadata(alloc, self.reader, self.projection_offsets);
+        next.singleton_membership = self.singleton_membership;
+        return next;
     }
 
     fn initMetadata(alloc: Allocator, reader: Reader, previous: ?[]const usize) !VerifiedReader {
@@ -1395,6 +1400,31 @@ pub const VerifiedReader = struct {
             if (remaining >= scalars + column and (remaining - scalars) % column < entry_alignment) return true;
         }
         return false;
+    }
+
+    // Called before publication, after the owner verified the singleton ID.
+    // A legacy ambiguous member column must keep using the verified row.
+    pub fn captureSingletonMembership(self: *VerifiedReader, id: u64) !void {
+        if (self.reader.posting_count != 1 or self.resolveIndex(id) != 0) return error.InvalidQuantizedDirectory;
+        if (try self.hasProjectedMembers(id)) {
+            self.singleton_membership = .projected;
+            return;
+        }
+        const charge = self.scanBytesAt(0, false);
+        self.singleton_membership = if (charge == 0) .absent else if (self.reader.data[7] == all_rows_have_members or !try self.couldBeMemberless(0, charge)) .members else .unknown;
+    }
+
+    // Only the generation's resolved singleton owner can supply the ID
+    // proof. Keep known corruption sticky even after caching this hint.
+    pub fn resolvedSingletonMembership(self: *const VerifiedReader, require_projection: bool) !?bool {
+        if (self.singleton_membership == .unknown) return null;
+        if (self.verification[0].load(.acquire) == corrupt) return error.QuantizedDirectoryChecksumMismatch;
+        return switch (self.singleton_membership) {
+            .projected => true,
+            .members => !require_projection,
+            .absent => false,
+            .unknown => unreachable,
+        };
     }
 
     pub fn hasScanMembers(self: *VerifiedReader, posting_id: u64, require_projection: bool) !bool {

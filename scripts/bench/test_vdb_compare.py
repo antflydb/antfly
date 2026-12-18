@@ -3015,6 +3015,31 @@ class CompareTests(unittest.TestCase):
             self.assertFalse(exercised(text.replace("135000000", "127623146")))
             self.assertFalse(exercised(text.replace("success=true", "success=false")))
 
+    def test_delta_membership_needs_published_hits_and_physical_savings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+
+            def issues(kind="delta", hits=5, existing=0, reads=1):
+                trials = {a: fixture(a) for a in ("shipping", "delta_members")}
+                for arm, (_, m) in trials.items():
+                    control = arm == "shipping"
+                    path.write_text(
+                        f"dense posting checkpoint published kind={kind} bytes=400 member_hints={existing if control else hits}"
+                    )
+                    m["checkpoint_work"] = checkpoint_work(path)
+                    m["guest_reads_per_row"] = m["reads_per_row_through_validation"] = (
+                        2 if control else reads
+                    )
+                return compare(trials, policy="delta_members")["arms"]["delta_members"][
+                    "review"
+                ]
+
+            self.assertEqual([], issues())
+            self.assertIn("checkpoint_policy_not_exercised", issues(hits=0))
+            self.assertIn("checkpoint_policy_not_exercised", issues(kind="full"))
+            self.assertIn("contaminated_membership_control", issues(existing=3))
+            self.assertIn("no_saving_guest_reads_per_row", issues(reads=2))
+
     def test_scan_planner_requires_deferred_parent_and_incremental_saving(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "server.log"
