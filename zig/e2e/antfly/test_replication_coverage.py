@@ -15,6 +15,7 @@
 
 """Checks for the optional matched public API report."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -49,6 +50,11 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
 ):
     recorder = Recorder(tmp_path / "report.json", Coverage({DOCUMENT: {"get": {}}}))
 
+    server = tmp_path / "private-server"
+    server.write_bytes(b"first build")
+    cli = tmp_path / "private-cli"
+    cli.write_bytes(b"cli")
+
     def send(session, request, **kwargs):
         return SimpleNamespace(history=[], status_code=kwargs["status"])
 
@@ -57,6 +63,9 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
     def exercise(metadata, data, mode, *, fail=None, status=200, origin="gateway"):
         nodeid = f"test_replication.py::test_read[{mode}-{metadata}]"
         cluster = SimpleNamespace(
+            metadata_command_prefix=(server, "metadata"),
+            data_command_prefix=(server, "data"),
+            cli_binary=cli,
             backend=metadata,
             data_backend=data,
             data_urls=["http://gateway"],
@@ -73,6 +82,8 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
         ).prepare()
         with requests.Session() as client:
             client.send(request, status=status)
+        if mode == "replaced":
+            server.write_bytes(b"new server during restart")
         with pytest.raises(StopIteration):
             next(hook)
         for phase in ("call", "teardown"):
@@ -88,6 +99,18 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
     assert recorder.coverage.report()["matched"] == 0
     exercise("quepaxa", "quepaxa", "strong", fail=failure, origin="localhost:8001")
     assert recorder.coverage.report()["matched"] == int(failure is None)
+    exercise("raft", "raft", "separate")
+    server.write_bytes(b"second build")
+    exercise("quepaxa", "quepaxa", "separate")
+    exercise("quepaxa", "quepaxa", "replaced")
     recorder.pytest_sessionfinish()
     report = recorder.output.read_text()
     assert all(word not in report for word in ("private", "secret", "hidden"))
+    parsed = json.loads(report)
+    assert len(parsed["builds"]) == 2
+    assert parsed["excluded_binary_changes"] == [
+        "test_replication.py::test_read[replaced-quepaxa]"
+    ]
+    assert parsed["routes"][f"GET {DOCUMENT}"]["matched"] == (
+        ["test_replication.py::test_read[strong-{engine}]"] if failure is None else []
+    )

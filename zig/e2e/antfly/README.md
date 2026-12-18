@@ -253,9 +253,14 @@ ANTFLY_E2E_QUEPAXA=1 uv run --with PyYAML python -m pytest -n0 \
 ```
 
 Each row lists the test IDs observed per metadata/data backend pair. A match
-requires the same scenario and other parameter IDs on Raft/Raft and
-QuePaxa/QuePaxa. Mixed deployments appear separately. The report retains
-contract templates and test IDs, omitting actual URLs, headers and payloads.
+requires the same scenario, other parameter IDs and executable hashes on
+Raft/Raft and QuePaxa/QuePaxa. Mixed deployments appear separately. The
+`builds` section maps SHA-256 digests of the metadata, data and CLI binaries
+to passing cases. When an executable differs between the start and end of a
+test call, the report lists that case under `excluded_binary_changes` and
+omits its observations. Keep the executables unchanged from fixture setup
+through teardown for comparisons. The report retains contract templates
+and test IDs, omitting binary paths, actual URLs, headers and payloads.
 Only the selected run contributes observations. An empty row can indicate
 an unselected workload, another client or an untested route.
 

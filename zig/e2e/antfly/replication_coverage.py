@@ -22,6 +22,7 @@ the report covers the entire selected suite.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import defaultdict
@@ -61,9 +62,9 @@ class Coverage:
                 return f"{method} {template}" if method in methods else None
         return None
 
-    def record(self, scenario, backend, operations):
+    def record(self, scenario, backend, operations, binaries):
         for operation in operations:
-            self.operations[operation][backend].add(scenario)
+            self.operations[operation][backend].add((scenario, binaries))
 
     def report(self):
         rows = {}
@@ -72,9 +73,10 @@ class Coverage:
                 "quepaxa/quepaxa", set()
             )
             rows[operation] = {
-                "matched": sorted(shared),
+                "matched": sorted({test for test, _ in shared}),
                 "observed": {
-                    name: sorted(tests) for name, tests in sorted(observed.items())
+                    name: sorted({test for test, _ in tests})
+                    for name, tests in sorted(observed.items())
                 },
             }
         return {
@@ -112,6 +114,28 @@ class Recorder:
         self.output = output
         self.coverage = coverage
         self.pending = {}
+        self.digests = {}
+        self.builds = defaultdict(set)
+        self.changed = set()
+
+    def fingerprint(self, path):
+        # The combined server can be large. Hash it once per file version,
+        # even when all roles share an executable.
+        path = Path(path)
+        info = path.stat()
+        key = (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+        if key not in self.digests:
+            with path.open("rb") as executable:
+                self.digests[key] = hashlib.file_digest(
+                    executable, "sha256"
+                ).hexdigest()
+        return self.digests[key]
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_call(self, item):
@@ -128,6 +152,12 @@ class Recorder:
             item.nodeid,
             count=1,
         )
+        executables = (
+            cluster.metadata_command_prefix[0],
+            cluster.data_command_prefix[0],
+            cluster.cli_binary,
+        )
+        binaries = tuple(map(self.fingerprint, executables))
         origins = {urlsplit(url).netloc for url in cluster.data_urls}
         hits = set()
         send = requests.Session.send
@@ -150,7 +180,11 @@ class Recorder:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(requests.Session, "send", observe)
             yield
-        self.pending[item.nodeid] = (scenario, backend, hits)
+        if binaries != tuple(map(self.fingerprint, executables)):
+            # A cold restart may have picked up another executable.
+            self.changed.add(item.nodeid)
+            return
+        self.pending[item.nodeid] = (scenario, backend, hits, binaries)
 
     def pytest_runtest_logreport(self, report):
         if report.when == "setup":
@@ -161,8 +195,18 @@ class Recorder:
             result = self.pending.pop(report.nodeid, None)
             if result:
                 self.coverage.record(*result)
+                self.builds[result[3]].add(report.nodeid)
 
     def pytest_sessionfinish(self):
-        self.output.write_text(
-            json.dumps(self.coverage.report(), indent=2) + "\n", encoding="utf-8"
-        )
+        report = self.coverage.report()
+        report["builds"] = [
+            {
+                "metadata_sha256": metadata,
+                "data_sha256": data,
+                "cli_sha256": cli,
+                "tests": sorted(tests),
+            }
+            for (metadata, data, cli), tests in sorted(self.builds.items())
+        ]
+        report["excluded_binary_changes"] = sorted(self.changed)
+        self.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
