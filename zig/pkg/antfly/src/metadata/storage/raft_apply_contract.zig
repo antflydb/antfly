@@ -643,6 +643,7 @@ pub const CatalogProjectionRequest = union(enum) {
     standalone_revision_state: void,
     standalone_native_reporter_observation: @import("../standalone_native_owner.zig").Registration,
     standalone_native_reporter_progress: u64,
+    standalone_native_reporter_pq_key_id: @import("../store_root_enrollment.zig").Identity,
     standalone_native_owner_binding: void,
     relational_index_status: @import("../relational_index/publication.zig").StatusRequest,
     relational_index_prepare: @import("../relational_index/publication.zig").PrepareRequest,

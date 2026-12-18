@@ -3162,6 +3162,10 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.standaloneNativeOwnerBinding(group_id) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
+                .standalone_native_reporter_pq_key_id => |identity| {
+                    const value = handle.store.nativeReporterPqKeyId(group_id, identity) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
                 .standalone_native_reporter_progress => |store_id| {
                     const value = handle.store.nativeReporterRestartProgress(group_id, store_id) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);

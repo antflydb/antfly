@@ -1135,6 +1135,9 @@ pub const RaftApplyStore = struct {
     pub fn standaloneNativeOwnerBinding(self: *RaftApplyStore, group_id: u64) !?@import("../metadata/standalone_native_owner.zig").Binding {
         return self.catalogProjection(?@import("../metadata/standalone_native_owner.zig").Binding, self.alloc, group_id, .standalone_native_owner_binding);
     }
+    pub fn nativeReporterPqKeyId(self: *RaftApplyStore, group_id: u64, identity: @import("../metadata/store_root_enrollment.zig").Identity) !?[32]u8 {
+        return self.catalogProjection(?[32]u8, self.alloc, group_id, .{ .standalone_native_reporter_pq_key_id = identity });
+    }
     pub fn nativeReporterRestartProgress(self: *RaftApplyStore, group_id: u64, store_id: u64) !?@import("../metadata/standalone_native_owner.zig").RestartProgress {
         return self.catalogProjection(?@import("../metadata/standalone_native_owner.zig").RestartProgress, self.alloc, group_id, .{ .standalone_native_reporter_progress = store_id });
     }
