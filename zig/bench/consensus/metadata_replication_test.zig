@@ -1183,6 +1183,57 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
     try admin.requestSplit(a, "docs", request);
     try std.testing.expectEqualDeep(admitted, try survivor.readCut());
     try std.testing.expectError(error.SplitInProgress, admin.requestSplit(a, "docs", explicit));
+
+    // Identity can become unsafe after admission. Publish the cancellation
+    // before contacting data, then let rollback run despite the bad report.
+    var runtime = [_]metadata.table_manager.RuntimeGroupStatusReport{.{
+        .group_id = source,
+        .doc_count = 1,
+        .doc_identity = .{ .rebuild_required = true },
+    }};
+    for (data_voters) |node| {
+        var report = (try recovered.readStore(temp, group, node + 100, true)).?;
+        report.runtime_statuses = &runtime;
+        report.status_generation += 1;
+        try Fixture.apply(&survivor, .{ .register_store = report });
+    }
+    const Data = struct {
+        observed: bool = false,
+        rolled_back: bool = false,
+
+        pub fn fetchGroupShardObserveSplit(self: *@This(), _: []const u8, _: u64, _: metadata.SplitTransitionRecord) !metadata.SplitObservation {
+            self.observed = true;
+            return .{ .source_local_leader = true, .status = .{
+                .phase = .prepare,
+                .bootstrapped = false,
+                .replay_required = false,
+                .replay_caught_up = false,
+                .cutover_ready = false,
+                .destination_ready_for_reads = false,
+                .source_delta_sequence = 0,
+                .dest_delta_sequence = 0,
+            } };
+        }
+        pub fn fetchGroupShardExecute(self: *@This(), _: []const u8, shard: u64, action: metadata.TransitionAction) !void {
+            self.rolled_back = shard == source and action == .rollback_split and action.rollback_split.attempt_epoch == 2;
+        }
+        pub fn fetchSplitCutoverReadiness(_: *@This(), _: []const u8, _: u64, _: metadata.quepaxa_split_cutover.Readiness) !bool {
+            return error.UnexpectedReadinessProbe;
+        }
+        pub fn fetchSplitCutoverReceipt(_: *@This(), _: []const u8, _: metadata.quepaxa_split_cutover.Request, _: antfly.public_api.operation.RequestContext) !metadata.quepaxa_split_cutover.Observation {
+            return error.UnexpectedReceipt;
+        }
+    };
+    var data: Data = .{};
+    var worker: metadata.quepaxa_split_reconciliation.Reconciler = .{};
+    const work = try survivor.claimWork(0);
+    try worker.step(&survivor, work, &data);
+    try std.testing.expect(!data.observed);
+    const rollback = (try recovered.nextActiveSplitTransition(temp, group, 0)).?;
+    try std.testing.expectEqual(metadata.TransitionPhase.rolling_back, rollback.phase);
+    try std.testing.expectEqualStrings("doc_identity_namespace_mismatch", rollback.rollback_reason.?);
+    try worker.step(&survivor, work, &data);
+    try std.testing.expect(data.rolled_back);
 }
 
 test "QuePaxa HTTP split certificate binds the source epoch and retains the original wire format" {

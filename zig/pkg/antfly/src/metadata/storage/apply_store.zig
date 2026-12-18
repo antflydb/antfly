@@ -22045,6 +22045,7 @@ pub const ApplyStore = struct {
             };
             const range = try decodeRangeRecord(a, encoded);
             if (range.table_id != request.table_id or metadata_table_manager.rangeDocIdentityShardId(range) != owner.shard_id or metadata_table_manager.rangeDocIdentityRangeId(range) != owner.range_id) return result;
+            if (request.split_attempt_epoch) |epoch| if (range.split_attempt_epoch != epoch) return result;
             try ranges.append(a, range);
             const prefix = try std.fmt.bufPrint(&key, "\x00\x00__metadata__:metadata_placement:{d}:{d}:", .{ metadata_group_id, owner.group_id });
             const rows = try docstore.DocStore.scanPrefixTxn(a, &txn, prefix);
@@ -22056,7 +22057,10 @@ pub const ApplyStore = struct {
         }
         const statuses = try @import("../state.zig").mergeHealthyGroupStatuses(a, &.{}, ranges.items, placements.items, &.{}, stores, &.{}, &.{}, &.{}, &.{});
         for (ranges.items) |range| for (statuses) |status| {
-            if (status.group_id == range.group_id and !@import("../../api/table_catalog.zig").ownerIdentityReady(status, range)) {
+            if (status.group_id != range.group_id) continue;
+            if (!@import("../../api/table_catalog.zig").ownerIdentityReady(status, range) or
+                (request.split_attempt_epoch != null and !@import("../reconciler.zig").docIdentityNamespaceReadyForAutomaticSplit(status)))
+            {
                 result.status = .identity_unavailable;
                 return result;
             }
@@ -78831,6 +78835,9 @@ fn interruptedMetadataProposal(a: std.mem.Allocator, store: *ApplyStore, group: 
 
         pub fn projectedStore(self: *@This()) ?*ApplyStore {
             return self.store;
+        }
+        pub fn metadataIncarnation(self: *@This()) !?@import("../api.zig").MetadataClusterIncarnation {
+            return self.store.getMetadataIncarnation(self.metadata_group_id);
         }
         pub fn ensureLinearizableReadWithContext(self: *@This(), request: context_mod.RequestContext) !void {
             try request.ensureActive();

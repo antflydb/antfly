@@ -25,7 +25,7 @@ const reallocation_request = @import("reallocation_request.zig");
 const transition_controller = @import("transition_controller.zig");
 const transition_state = @import("transition_state.zig");
 
-const doc_identity_transition_rollback_reason = "doc_identity_namespace_mismatch";
+pub const doc_identity_transition_rollback_reason = "doc_identity_namespace_mismatch";
 const doc_identity_merge_rollback_reason = doc_identity_transition_rollback_reason;
 
 pub const SplitRuntimeObservation = struct {
@@ -1214,6 +1214,7 @@ pub const Reconciler = struct {
                     &planning_index,
                     range.group_id,
                     owned_split_key,
+                    if (retain_completed_splits) range.split_attempt_epoch else 0,
                 );
                 if (destination_group_id == 0) {
                     if (require_conclusive_scan) planning_conclusive = false;
@@ -3024,7 +3025,7 @@ fn docIdentityNamespacesCompatibleForAutomaticMerge(left: MergedGroupStatus, rig
     return runtimeDocIdentitySameNamespace(left.doc_identity, right.doc_identity);
 }
 
-fn docIdentityNamespaceReadyForAutomaticSplit(status: MergedGroupStatus) bool {
+pub fn docIdentityNamespaceReadyForAutomaticSplit(status: MergedGroupStatus) bool {
     if (status.doc_identity_reassignment_active) return false;
     if (status.doc_identity_namespace_conflict) return false;
     if (status.doc_identity.rebuild_required) return false;
@@ -3563,10 +3564,17 @@ fn deriveAutomaticSplitDestinationId(
     planning_index: *const AutomaticPlanningIndex,
     source_group_id: u64,
     split_key: []const u8,
+    prior_split_epoch: u64,
 ) u64 {
+    // A rolled-back QuePaxa destination stays reserved. Rotate the bounded
+    // candidate set only when the source has durably advanced its epoch.
+    const seed = if (prior_split_epoch == 0) @as(u64, 0x5a1d_2026_d35a) else std.hash.Wyhash.hash(
+        0x5a1d_2026_d35a,
+        &std.mem.toBytes(std.mem.nativeToLittle(u64, prior_split_epoch)),
+    );
     var attempt: u64 = 0;
     while (attempt < 8) : (attempt += 1) {
-        var hasher = std.hash.Wyhash.init(0x5a1d_2026_d35a +% attempt);
+        var hasher = std.hash.Wyhash.init(seed +% attempt);
         hasher.update(std.mem.asBytes(&source_group_id));
         hasher.update(split_key);
         const candidate = group_ids.dataGroupIdFromHash(hasher.final());
@@ -7111,6 +7119,45 @@ fn checkQuePaxaSplitPlacementEvidence(comptime count: usize) !void {
         const expected = case == .original or case == .replacement;
         try std.testing.expectEqual(@as(usize, if (expected) 1 else 0), plan.split_admissions.len);
         if (expected) try std.testing.expectEqualStrings("doc:m", plan.split_admissions[0].record.split_key.?);
+    }
+
+    // Replan at the same median beyond the eight-candidate search bound.
+    placements[0].record.metadata_version = 1;
+    var history: [12]transition_state.SplitTransitionRecord = undefined;
+    var current = ranges;
+    for (&history, 0..) |*terminal, epoch| {
+        current[0].split_attempt_epoch = epoch;
+        var manager = table_manager.TableManager.init(a);
+        defer manager.deinit();
+        try manager.upsertTable(tables[0]);
+        try manager.upsertRange(current[0]);
+        var reconciler = Reconciler.initWithConfig(a, .{
+            .max_shard_size_bytes = 100,
+            .median_key_lookup = lookup.iface(),
+            .automatic_transition_backend = .quepaxa,
+        });
+        defer reconciler.deinit();
+        // The cooldown for the last completed attempt has elapsed.
+        try reconciler.completed_split_attempts.put(a, 4001, epoch);
+        var plan = try reconciler.computePlan(&manager, &.{}, &.{}, .{
+            .tables = &tables,
+            .ranges = &current,
+            .placement_intents = &placements,
+            .stores = &voters,
+            .split_transitions = history[0..epoch],
+        });
+        defer plan.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), plan.split_admissions.len);
+        const record = plan.split_admissions[0].record;
+        try std.testing.expectEqual(epoch + 1, record.attempt_epoch);
+        for (history[0..epoch]) |old| try std.testing.expect(old.destination_group_id != record.destination_group_id);
+        terminal.* = .{
+            .transition_id = record.transition_id,
+            .attempt_epoch = record.attempt_epoch,
+            .source_group_id = record.source_group_id,
+            .destination_group_id = record.destination_group_id,
+            .phase = .rolled_back,
+        };
     }
 }
 

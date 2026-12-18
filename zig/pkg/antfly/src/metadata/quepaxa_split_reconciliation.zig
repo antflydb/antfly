@@ -66,6 +66,32 @@ pub const Reconciler = struct {
         const table = record.table_contract.table_id;
         if (source.genesis.table_id != table or !placement.supportsHostedVoterCount(source.genesis.members.len)) return;
 
+        // A source can start rebuilding its document namespace after admission.
+        // Once finalizing is committed the source may already have cut over.
+        if (record.phase != .finalizing and record.phase != .rolling_back and record.rollback_reason == null) {
+            const range = (try group.store.getRange(a, cut.group, record.source_group_id)) orelse return;
+            const readiness = try group.store.ownerReadiness(a, cut.group, .{
+                .table_id = table,
+                .split_attempt_epoch = record.attempt_epoch,
+                .owners = &.{.{
+                    .group_id = record.source_group_id,
+                    .shard_id = stores.rangeDocIdentityShardId(range),
+                    .range_id = stores.rangeDocIdentityRangeId(range),
+                }},
+            }, .{});
+            switch (readiness.status) {
+                .ready => {},
+                .topology_changed => return,
+                .identity_unavailable => {
+                    var rollback = record;
+                    rollback.phase = .rolling_back;
+                    rollback.rollback_reason = planning.doc_identity_transition_rollback_reason;
+                    try group.applyObservedWork(work, cut, .{ .upsert_split_transition = rollback });
+                    return;
+                },
+            }
+        }
+
         const source_voters = try activeVoters(a, group.store, cut.group, source.genesis);
         if (countVoters(source_voters) < majority(source_voters.len)) return;
         const observation = (try observeSource(client, source_voters, record)) orelse return;
@@ -111,7 +137,7 @@ pub const Reconciler = struct {
             {
                 var next = record;
                 next.phase = decision.next_phase;
-                try group.applyObservedWork(work, null, .{ .upsert_split_transition = next });
+                try group.applyObservedWork(work, if (decision.next_phase == .finalizing) cut else null, .{ .upsert_split_transition = next });
                 // Data owners admit each action against the committed phase.
                 return;
             }

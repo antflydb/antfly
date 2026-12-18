@@ -1040,6 +1040,18 @@ After rollback the next attempt gets a new group. A request that explicitly
 names a reserved group fails before proposal. The [catalog test](../../bench/consensus/metadata_replication_test.zig)
 checks these outcomes after reopening a surviving majority.
 
+Automatic splits use the source's durable attempt epoch to select a fresh
+set of up to eight destination candidates after rollback. The
+[planner regression](../../pkg/antfly/src/metadata/reconciler.zig) keeps the
+median key fixed through twelve attempts with three and five voters.
+
+Before finalization the split worker checks the source's indexed identity
+reports against the admitted range and attempt. A namespace conflict,
+reassignment, rebuild, or exhausted ordinal space triggers rollback. Both
+rollback for identity failure and entry into finalization require the
+catalog cut used for the check to remain current. Once finalization is
+committed the worker must complete cutover even if later reports change.
+
 The bounded [split placement model](../../specs/tla/QuePaxaSplitPlacement.tla)
 checks the race between split admission and replacement reservation. It also
 checks that a replacement shard's source can finalize only after the catalog,
