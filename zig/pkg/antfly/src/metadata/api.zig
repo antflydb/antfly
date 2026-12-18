@@ -170,6 +170,8 @@ pub const MetadataStatus = struct {
     active_backfills: usize = 0,
     placement_upserts: usize = 0,
     placement_removals: usize = 0,
+    /// Local standalone observation. Remote stores report placement separately.
+    local_manifest_unreadable: bool = false,
     repair_placement_groups: usize = 0,
     rebalance_placement_groups: usize = 0,
 };
