@@ -3015,6 +3015,56 @@ class CompareTests(unittest.TestCase):
             self.assertFalse(exercised(text.replace("135000000", "127623146")))
             self.assertFalse(exercised(text.replace("success=true", "success=false")))
 
+    def test_paired_members_require_incremental_savings_and_matched_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            trials = {}
+            for i, arm in enumerate(
+                (
+                    "shipping",
+                    "delta_scan_edges",
+                    "delta_reserved",
+                    "delta_paired",
+                    "paired_members",
+                )
+            ):
+                trials[arm] = fixture(arm)
+                ns = 10000 - i * 1000
+                log.write_text(
+                    "dense checkpoint worker kind=delta success=true reader_latest_rows=10 reader_prior_rows=0 "
+                    f"reader_blocks_ns={ns + 200} reader_latest_ns={ns} reader_hint_bytes=0\n"
+                    f"dense posting checkpoint published kind=delta edge_hint_bytes={8192 if i else 0} "
+                    f"scan_edge_bytes={0 if not i else 1024 if i == 1 else 4096} "
+                    f"scan_padding_bytes={128 if i >= 3 else 0} member_hints={15 if i == 4 else 0}\n"
+                )
+                trials[arm][1].update(
+                    checkpoint_work=checkpoint_work(log),
+                    guest_reads_per_row=5 - i,
+                    reads_per_row_through_validation=5 - i,
+                    guest_write_bytes_per_row=100,
+                    write_bytes_per_row_through_validation=100,
+                )
+
+            def issues(arm="paired_members"):
+                return compare(trials, policy="paired_members")["arms"][arm]["review"]
+
+            for arm in trials:
+                self.assertEqual([], issues(arm), arm)
+            trials["paired_members"][1]["guest_reads_per_row"] = 2
+            self.assertIn("no_parent_saving_guest_reads_per_row", issues())
+            trials["paired_members"][1]["guest_write_bytes_per_row"] = 105
+            self.assertIn(
+                "write_amplification_guest_write_bytes_per_row_vs_shipping", issues()
+            )
+            work = trials["delta_paired"][1]["checkpoint_work"]["work"]
+            work["published.delta.member_hints"]["total"] = 1
+            self.assertIn("contaminated_membership_delta_paired", issues())
+            work["published.delta.scan_padding_bytes"]["total"] = 0
+            self.assertIn("missing_paired_edges_delta_paired", issues())
+            self.assertIn(
+                "missing_or_unmatched_directory_padding", issues("delta_paired")
+            )
+
     def test_delta_membership_needs_published_hits_and_physical_savings(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "server.log"

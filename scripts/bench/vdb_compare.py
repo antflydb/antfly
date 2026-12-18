@@ -2778,6 +2778,8 @@ POLICY_PARENT = {
     "broad_refill": "broad_directory",
     "reserve_scan_edges": "scan_edges",
     "delta_reserved": "delta_scan_edges",
+    "delta_paired": "delta_reserved",
+    "paired_members": "delta_paired",
     "planned_reserved": "checkpoint_plan",
     "planned_refill": "checkpoint_plan",
     "row_reserved": "row_lifecycle",
@@ -2836,7 +2838,12 @@ def comparison_arms(checkpoint_policies, policy):
         )
         if policy == "group_delta_reads":
             return ("shipping", "patch_window", "delta_patch_reads", policy)
-        if policy in ("broad_directory", "broad_refill"):
+        if policy in (
+            "broad_directory",
+            "broad_refill",
+            "delta_paired",
+            "paired_members",
+        ):
             return (*comparison_arms(False, POLICY_PARENT[policy]), policy)
         if policy in POLICY_PARENT:
             return ("shipping", POLICY_PARENT[policy], policy)
@@ -2928,6 +2935,7 @@ def review_scan_edges(arm, parent, receipts, report):
             if arm in (
                 "delta_scan_edges",
                 "delta_reserved",
+                "delta_paired",
                 "planned_reserved",
             ) and any(
                 stats.get("work", {})
@@ -2999,7 +3007,7 @@ def review_scan_edges(arm, parent, receipts, report):
     if arm != "metadata_pages":
         if parent:
             shares = report.get("scan_edge_share", [])
-            if arm == "row_paired":
+            if arm in ("row_paired", "delta_paired"):
                 # More useful boundaries can fit in fewer advised pages.
                 # Verify actual padding, then rely on the I/O and time gates.
                 for side in (reference, m):
@@ -3023,7 +3031,12 @@ def review_scan_edges(arm, parent, receipts, report):
                 "_ranking_proof"
             ) != r.get("_ranking_proof"):
                 report["review"].append("missing_or_different_parent_order")
-            if arm in ("reserve_scan_edges", "delta_reserved", "planned_reserved"):
+            if arm in (
+                "reserve_scan_edges",
+                "delta_reserved",
+                "delta_paired",
+                "planned_reserved",
+            ):
                 for key in ("guest_reads_per_row", "reads_per_row_through_validation"):
                     if not 0 < m.get(key, 0) < control.get(key, 0):
                         report["review"].append("no_saving_" + key + "_vs_shipping")
@@ -3676,10 +3689,11 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 "reserve_scan_edges",
                 "delta_scan_edges",
                 "delta_reserved",
+                "delta_paired",
                 "planned_reserved",
             ):
                 triggered = review_scan_edges(arm, parent, receipts, report)
-                if arm == "planned_reserved":
+                if arm in ("planned_reserved", "delta_paired"):
                     for baseline in ("shipping", parent):
                         for field in (
                             "guest_write_bytes_per_row",
@@ -3744,7 +3758,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         break
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
                     report["review"].append("missing_ordered_comparison")
-            elif arm == "delta_members":
+            elif arm in ("delta_members", "paired_members"):
                 key = "published.delta.member_hints"
                 triggered = counters.get("work", {}).get(key, {}).get("total", 0)
                 if (
@@ -3754,6 +3768,51 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("total")
                 ):
                     report["review"].append("contaminated_membership_control")
+                if arm == "paired_members":
+                    previous, ref = receipts["delta_paired"]
+                    if not previous.get("_ranking_proof") or previous[
+                        "_ranking_proof"
+                    ] != r.get("_ranking_proof"):
+                        report["review"].append("missing_or_different_parent_order")
+                    for name in (
+                        "delta_scan_edges",
+                        "delta_reserved",
+                        "delta_paired",
+                        "paired_members",
+                    ):
+                        work = (
+                            receipts[name][1].get("checkpoint_work", {}).get("work", {})
+                        )
+                        if name != arm and work.get(key, {}).get("total"):
+                            report["review"].append("contaminated_membership_" + name)
+                        if name in ("delta_paired", "paired_members"):
+                            selected = work.get("published.delta.scan_edge_bytes", {})
+                            padding = work.get("published.delta.scan_padding_bytes", {})
+                            if (
+                                not selected.get("total")
+                                or not padding.get("total")
+                                or not padding.get("samples")
+                                or selected.get("samples") != padding["samples"]
+                            ):
+                                report["review"].append("missing_paired_edges_" + name)
+                    for field in (
+                        "guest_reads_per_row",
+                        "reads_per_row_through_validation",
+                    ):
+                        if not 0 < m.get(field, 0) < ref.get(field, 0):
+                            report["review"].append("no_parent_saving_" + field)
+                    for field in (
+                        "guest_write_bytes_per_row",
+                        "write_bytes_per_row_through_validation",
+                    ):
+                        for label, baseline in (
+                            ("shipping", control),
+                            ("delta_paired", ref),
+                        ):
+                            if not 0 < m.get(field, 0) < baseline.get(field, 0) * 1.05:
+                                report["review"].append(
+                                    f"write_amplification_{field}_vs_{label}"
+                                )
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
                     report["review"].append("missing_ordered_comparison")
                 for field in (

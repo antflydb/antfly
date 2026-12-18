@@ -3354,6 +3354,49 @@ results and lower guest reads per row through validation as well as during
 the trial. Include reader staging and reopen costs in the comparison.
 A hint counts an avoided metadata lookup, not necessarily a device read.
 
+### Reproducing discovery after eviction
+
+Run from the repository root with the Linux fixture above. Use distinct
+output directories for the original writer and paired placement.
+
+```sh
+export ANTFLY_BENCH_MEMBER_DISCOVERY=1 ANTFLY_BENCH_STREAM_BINARY=1
+fixture="$PWD/zig/zig-out/bin/checkpoint-layout-bench"
+bash scripts/bench/run_hbc_lifecycle.sh "$fixture" /dev/vda 254:0 discovery
+ANTFLY_BENCH_DISCOVERY_PAIRED=1 bash scripts/bench/run_hbc_lifecycle.sh "$fixture" /dev/vda 254:0 discovery-paired
+```
+
+The Linux Debug fixture used binary
+`fd7c957294930e9569db83f5057db945572daa81d93d807ea498fe0feb1cef0c`
+on four CPUs with 8 GiB and 300 read IOPS. Each geometry ran twice per
+policy in control, hint, hint, control order. It staged 512 four-bit
+singleton directories at 1,536 dimensions, evicted the synced file,
+then checked every fifth directory. This approximates the fraction of
+unchanged leaves during broad writes. It measures the metadata operation
+alone and excludes mutation capture, search and publication.
+
+| Placement | Geometry | Stage reads | Stage ms | Discovery reads without / with hint |
+| --- | --- | ---: | ---: | ---: |
+| Discard | Uniform | 1,024 | 3,405–3,414 | 206 / 0 |
+| Discard | Mixed | 520 | 1,711–1,714 | 206 / 0 |
+| Paired | Uniform | 1 | 1.10–1.38 | 206 / 0 |
+| Paired | Mixed | 1 | 1.13–1.31 | 206 / 0 |
+
+Paired placement includes reservation of a 2 MiB page budget and added
+128 bytes of padding for uniform and 1,600 for mixed directories. After
+eviction, all 103 decisions matched. Discovery took 603–699 ms without
+the hint and 8–24 microseconds with it. The test requires at least one
+device read for the uncached control and checks the count of decisions
+using the hint. The guest may evict retained pages under concurrent load.
+
+For a sustained comparison use `--policy paired_members` with receipts
+for `shipping`, `delta_scan_edges`, `delta_reserved`, `delta_paired` and
+`paired_members`. The last step adds only the membership hint. Require
+matching ordered results, measured padding and retained scan edges on
+both paired arms, and fewer physical reads than both shipping and
+`delta_paired` through validation. Check write bytes and the lifecycle
+gates independently. This comparison keeps native row blocks disabled.
+
 ### Measuring completed checkpoint handoff
 
 For each matched publication, compare `completed_wait_ns` with
