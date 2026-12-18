@@ -26,11 +26,15 @@ dims=${ANTFLY_BENCH_SYNTHETIC_DIMS:-1536}
 [[ "$dims" == 384 || "$dims" == 1536 ]] || exit 2
 life=${ANTFLY_BENCH_WAL_LIFECYCLE:-0}
 [[ "$life" == 0 || ( "$life" == 1 && "$dims" == 1536 ) ]] || exit 2
+costs=${ANTFLY_BENCH_COST_PAIR:-0}
+[[ "$costs" == 0 || ( "$costs" == 1 && "$life" == 1 ) ]] || exit 2
 mkdir "$out"
 digest=$(shasum -a 256 "$binary" | awk '{print $1}')
 echo "$digest" >"$out/binary.sha256"
 arms=(1-direct 1-compose 1-plan 1-control 2-control 2-plan 2-compose 2-direct)
-if [[ "$life" == 1 ]]; then
+if [[ "$costs" == 1 ]]; then
+    arms=(1-direct-resolve 1-direct-capture 2-direct-capture 2-direct-resolve)
+elif [[ "$life" == 1 ]]; then
     arms=(1-direct-logical 1-plan-logical 1-plan-scan 1-direct-scan
           2-direct-scan 2-plan-scan 2-plan-logical 2-direct-logical)
 elif [[ "$dims" == 384 ]]; then
@@ -43,7 +47,11 @@ for spec in "${arms[@]}"; do
     compose=0
     direct=0
     logical=0
-    case "$spec" in *-logical) logical=1 ;; esac
+    resolve=0
+    case "$spec" in
+        *-logical|*-capture) logical=1 ;;
+        *-resolve) logical=1; resolve=1 ;;
+    esac
     case "$spec" in
         *-plan|*-plan-*) plan=1 ;;
         *-compose) compose=1 ;;
@@ -57,6 +65,7 @@ for spec in "${arms[@]}"; do
         -e "ANTFLY_BENCH_FLATTEN_HASH=$life" -e "ANTFLY_BENCH_COLD_SUFFIX=$life" \
         -e "ANTFLY_BENCH_REOPEN_SUFFIX=$life" -e "ANTFLY_BENCH_EVICT_SUFFIX=$life" \
         -e "ANTFLY_BENCH_COLD_RESTART_SUFFIX=$life" -e "ANTFLY_BENCH_LOGICAL_DELTAS=$logical" \
+        -e "ANTFLY_BENCH_RESOLVE_LOGICAL_COSTS=$resolve" \
         -e "ANTFLY_EXPERIMENT_REOPEN_NODE_PLAN=$life" -e "ANTFLY_EXPERIMENT_FLATTEN_SCAN_PLAN=$life" \
         -e "ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES=$life" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN=$life" -e "ANTFLY_EXPERIMENT_FLATTEN_DIRECTORY_PLAN=$life" \

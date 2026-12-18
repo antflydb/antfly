@@ -7641,3 +7641,54 @@ Direct WAL reuse with deferred scans spent 1.53–1.54 s preparing scan
 admission metadata for delta readers versus 0.31–0.32 s with planned
 reads. Reducing base lookups in the writer can shift work into reader
 preparation. These are fixture measurements only.
+
+### Reusing scan costs on logical deltas
+
+The experimental logical WAL policy now takes scan costs for changed
+nodes from the checkpoint's pinned overlay when the writer actually
+omitted the scan directories. This applies only to one segment appended
+to the identical immutable prefix with matching dimensions and quantizer.
+Missing costs, WAL shadows and reopened readers retain ordinary resolution.
+The newest mutation of any scan input shadows older metadata. This
+optimization leaves physical scan directory inheritance independent.
+
+Use `ANTFLY_BENCH_WAL_LIFECYCLE=1 ANTFLY_BENCH_COST_PAIR=1` with
+`run_hbc_compose.sh` to measure this decision in both orders. The Zig
+fixture forces physical resolution in the control, computes each changed
+node's cost independently from the published files outside the measured
+interval, and checks equality before evicting files for the next probe.
+Both arms use the same test-only sealed WAL composer. In each pass,
+30, 34 and 36 costs were checked at the three successive boundaries.
+
+| Reader preparation | Physical reads | Bytes read | Scan admission across three deltas | Checkpoint + cold restart + cold search |
+|---|---:|---:|---:|---:|
+| Resolve from segments | 844 | 15,863,808 | 1.536–1.547 s | 3.36–3.40 s |
+| Reuse captured costs | 360 | 13,422,592 | 0.380–0.388 ms | 1.82–1.83 s |
+
+The main Linux ARM64 Debug fixture used binary SHA-256
+`433f1de92d13a62a46a6383ccd2dde7e55a2df5b233f97a29e0a0688a8b21c32`.
+The captured-cost run on v0.3.x also used 360 reads with the same WAL
+cuts, ordered query results and final file digest. One early warm p95
+reached 38.7 ms with reuse versus 28.3–28.8 ms in the controls. Two
+runs cannot establish warm latency equivalence. These measurements
+precede the additional quiet-period accounting below.
+
+For sustained trials, inspect `broad_eligible_layouts.delta` in the
+checkpoint report. `logical_captured` and `logical_resolved` count
+costs from successful staged workers linked to the same published
+logical WAL attempt. Require evidence of reuse before crediting it.
+The ordinary shipping policy remains unchanged.
+
+### Separating checkpoint pauses
+
+On the shipping PR control at `37e6297d2a`, one broad WAL delta took
+1,489 s. Its worker recorded 598 s of query-related pause and 738 s
+of combined node and quantized base lookup time. These intervals can
+overlap and must not be added together. The original counter included
+the 25 ms quiet interval after the last active query. New workers
+preserve `query_pause_ns` and also emit `query_quiet_pause_ns` as a
+subset. The report subtracts the latter within the same worker to
+estimate `query_active_pause` before aggregation. The counters classify
+each sleep at its start. An absent quiet counter leaves that split
+unknown. Queued reads continue to take priority over both kinds of
+query pressure.

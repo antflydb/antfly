@@ -983,6 +983,28 @@ class CompareTests(unittest.TestCase):
                 checkpoint_work(path)["longest_builds_ns"]["delta.true"],
             )
 
+            path.write_text(
+                "\n".join(
+                    [
+                        lines[0] + " query_pause_ns=24 query_quiet_pause_ns=7",
+                        lines[1] + " query_pause_ns=48",
+                    ]
+                )
+            )
+            result = checkpoint_work(path)
+            self.assertEqual(
+                result["longest_builds_ns"]["delta.true"]["query_active_pause_ns"], 17
+            )
+            self.assertEqual(
+                result["stages_ms"]["worker.delta.true.query_active_pause"]["samples"],
+                1,
+            )
+            path.write_text(lines[0] + " query_pause_ns=2 query_quiet_pause_ns=3")
+            with self.assertRaisesRegex(
+                ValueError, "invalid checkpoint quiet interval"
+            ):
+                checkpoint_work(path)
+
     def test_probe_intersections_count_acknowledgements_and_split_intervals(self):
         from vdb_compare import probe_write_overlap
 
@@ -2322,14 +2344,14 @@ class CompareTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "server.log"
 
-            def record(arm, trigger="wal", written=None):
+            def record(arm, trigger="wal", written=None, staged="true", captured=6):
                 treatment = arm == "logical_wal"
                 key = "generation=3 sequence=9 kind=delta attempt=20_1"
                 extra = "deferred_scan_build=1" if treatment else ""
                 rows = written if written is not None else (0 if treatment else 6)
                 path.write_text(
                     f"dense posting checkpoint build started {key} wal_prefix_bytes=134217728 broad_rewrite=false broad_eligible=true trigger={trigger} node_count=9 changed_scan_keys=7\n"
-                    f"dense checkpoint worker {key} success=true build_wall_ns=123\n"
+                    f"dense checkpoint worker {key} success=true build_wall_ns=123 readers_staged={staged} reader_captured_costs={captured} reader_resolved_costs=1\n"
                     f"dense checkpoint delta scan {key} written_rows={rows} captured_wal_bytes=134217728\n"
                     f"dense posting checkpoint published {key} bytes=400 wal_prefix_bytes=134217728 {extra}\n"
                     f"dense checkpoint handoff {key} completed_wait_ns=7 written_bytes=400\n"
@@ -2358,6 +2380,9 @@ class CompareTests(unittest.TestCase):
             self.assertIn(
                 "read_amplification_reads_per_row_through_validation", issues()
             )
+            for staged, captured in (("false", 6), ("true", 0), ("true", "null")):
+                record("logical_wal", staged=staged, captured=captured)
+                self.assertIn("missing_captured_costs_logical_wal", issues())
             record("logical_wal", "idle_wal")
             self.assertIn("checkpoint_policy_not_exercised", issues())
             record("logical_wal", written=1)
@@ -2503,7 +2528,7 @@ class CompareTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "server.log"
             log.write_text(
-                "dense checkpoint worker kind=delta queue_ns=2000000 build_thread_cpu_ns=null success=true reader_open_ns=3000000 reader_scan_ns=2000000 reader_debt_ns=null reader_pause_ns=0 reader_captured_costs=37 reader_resolved_costs=0\n"
+                "dense checkpoint worker kind=delta queue_ns=2000000 build_thread_cpu_ns=null success=true reader_open_ns=3000000 reader_scan_ns=2000000 reader_debt_ns=null reader_pause_ns=0 reader_captured_costs=37 reader_resolved_costs=0 query_pause_ns=7000000 query_quiet_pause_ns=3000000\n"
                 "dense checkpoint worker kind=delta queue_ns=0 build_thread_cpu_ns=3000000 success=true\n"
                 "dense checkpoint worker kind=delta queue_ns=9000000 success=false\n"
                 "dense checkpoint completion blockers maintenance_capture_overlap_ns=7000000\n"
@@ -2518,6 +2543,9 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(stages["worker.delta.true.build_thread_cpu"]["samples"], 1)
         self.assertEqual(stages["worker.delta.false.queue"]["max"], 9)
         self.assertEqual(stages["worker.delta.true.reader_open"]["total"], 3)
+        self.assertEqual(stages["worker.delta.true.query_pause"]["total"], 7)
+        self.assertEqual(stages["worker.delta.true.query_quiet_pause"]["total"], 3)
+        self.assertEqual(stages["worker.delta.true.query_quiet_pause"]["samples"], 1)
         self.assertEqual(stages["worker.delta.true.reader_scan"]["total"], 2)
         self.assertEqual(stages["worker.delta.true.reader_pause"]["samples"], 1)
         self.assertNotIn("worker.delta.true.reader_debt", stages)
@@ -4077,7 +4105,9 @@ class CompareTests(unittest.TestCase):
                 checkpoint_work={
                     "work": work,
                     "events": {"combined_full_plans": int(planned)},
-                    "broad_eligible_layouts": {"delta": {wal: 1}},
+                    "broad_eligible_layouts": {
+                        "delta": {wal: 1, "logical_captured": int(logical)}
+                    },
                 },
                 guest_reads_per_row=100 if planned else 200,
                 reads_per_row_through_validation=100 if planned else 200,
