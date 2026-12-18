@@ -995,6 +995,15 @@ relational defaults and generated values.
 
 The metadata executable can start this catalog with `--quepaxa-catalog PROFILE.json`. Give either three or five metadata processes the same fixed `--cluster` peer map, QuePaxa peer key and fresh catalog incarnation. Set the profile's `group` to `9223372036854775809`, the main metadata group, and choose a distinct local replica root on each node. Use `"mode":"provision"` for empty roots and `"mode":"recover"` to reopen each root with its WAL and projection. The dedicated peer key uses the same secret setting as hosted agent voters. The admin listener requires signed internal service requests for routing reads, administrative catalog snapshots and table lifecycle operations. Administrative snapshots capture persisted catalog records at a quorum-confirmed applied index. The listener reports ready after catalog activation. Agent dispatch, placement reconciliation, and distributed data service have separate qualification work.
 
+With the distributed native secret store configured, each catalog voter
+can handle the public secret routes. Configure the same scope and keyring
+on every metadata voter and explicit reader grants for data nodes. Reads
+cross a quorum barrier. Writes encrypt the collection before replication
+and check its revision against the observed catalog prefix. If a later
+revision obscures the result, inspect the current revision before retrying.
+The [distributed secret tests](../../e2e/antfly/test_secrets.py) cover
+concurrent publication, voter recovery, rotation and grant enforcement.
+
 Metadata discovery and node and store registration use the existing signed metadata routes. Store decoder readiness publishes an activation tied to the catalog incarnation and voter membership. Registration checks the same store admission rules as Raft, conditions each command on the observed prefix, and verifies the applied store identity before acknowledging the request. For a combined registration, the store command follows the committed node receipt. If the store phase loses authority, the client receives an uncertain outcome and can inspect the catalog before retrying.
 
 Store reports use the existing heartbeat, sparse update and chunked baseline routes. Both engines run the same update and baseline admission code and apply the same commands. QuePaxa conditions each write on the quorum-confirmed catalog prefix. An acknowledged retry returns the applied cursor. Reading the canonical report basis requires the same signed setting-authority grant as Raft. Both engines accept sparse embedding activity without advancing the durable report cursor. The hosted QuePaxa case checks that an isolated voter can accept a local sample and that the sample disappears when that voter restarts. [Catalog resilience tests](../../e2e/antfly/test_catalog_resilience.py)

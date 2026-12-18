@@ -1144,6 +1144,11 @@ pub fn Group(comptime Peer: type) type {
             try self.applyCommitted(cut.index);
         }
 
+        pub fn publishSecretAfter(self: *Self, cut: ReadCut, encoded: []const u8) !void {
+            const index = try self.commitObservedAfter(cut, .{ .publish_secret_collection = encoded });
+            self.applyCommitted(index) catch return error.OutcomeUnknown;
+        }
+
         fn applyObservedAfter(self: *Self, cut: ReadCut, command: storage.TransitionCommand) !void {
             try self.applyCommitted(try self.commitObservedAfter(cut, command));
         }

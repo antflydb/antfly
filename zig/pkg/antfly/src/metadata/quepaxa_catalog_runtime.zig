@@ -74,12 +74,16 @@ pub const ServiceAuth = struct {
     setting_authority_issuer: ?[]const u8 = null,
 
     restore: ?RestorePort = null,
+    secret_store: ?*@import("antfly_local_sources").common_secrets.FileStore = null,
 
     fn enforce(self: *ServiceAuth, ctx: *httpx.Context, next: *httpx.Next) !httpx.Response {
         const path = ctx.request.uri.path;
         if (ctx.request.method == .GET and (std.mem.eql(u8, path, "/healthz") or std.mem.eql(u8, path, "/readyz"))) return next.call(ctx);
         if (self.restore) |restore| {
             const public_routes = @import("../api/http_routes.zig");
+            // The public handlers authorize the caller. Any voter can
+            // execute the scope CAS without owning the restore scheduler.
+            if (public_routes.isSecretCatalogPath(path)) return next.call(ctx);
             const schema_rewrite = (ctx.request.method == .PUT or ctx.request.method == .PATCH) and
                 public_routes.isPublicTableSchemaPath(path) and
                 std.mem.eql(u8, ctx.request.uri.query orelse "", "rewrite=true");
@@ -152,6 +156,7 @@ pub fn Server(comptime voters: usize) type {
                 .alloc = a,
                 .host = host,
                 .admin = routes.MetadataHttpServer.init(a, .{
+                    .secret_store = credentials.secret_store,
                     .setting_authority_secret = credentials.setting_authority_secret,
                     .setting_authority_issuer = credentials.setting_authority_issuer,
                 }, catalog_http.adminSource(&host.voter.catalog)),
@@ -179,6 +184,7 @@ pub fn Server(comptime voters: usize) type {
             try self.admin.registerStoreReadiness(&self.http_server);
             try self.admin.registerStoreReporting(&self.http_server);
             try self.admin.registerSchemaProgress(&self.http_server);
+            try self.admin.registerSecretRead(&self.http_server);
             try self.admin.registerSystemCatalog(&self.http_server);
             try self.admin.registerSchemaValidation(&self.http_server);
             try self.admin.registerTableRetirement(&self.http_server);

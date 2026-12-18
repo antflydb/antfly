@@ -46,8 +46,12 @@ pub const Profile = struct {
 
 const CatalogProfile = Profile;
 const Application = struct {
-    // Baseline batches need the chunk budget plus command and peer framing.
-    pub const max_frame_bytes = 2 * @import("store_report_baseline.zig").max_chunk_bytes;
+    // The largest collection must fit both a proposal and a certified
+    // catch-up record, including the transition and peer envelopes.
+    pub const max_frame_bytes = @max(
+        2 * @import("store_report_baseline.zig").max_chunk_bytes,
+        @import("secret_store.zig").max_command_bytes + 64 * 1024,
+    );
     pub const Profile = CatalogProfile;
     pub const Voter = catalog.Voter;
     pub const id = catalog.application_id;

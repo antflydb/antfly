@@ -2209,7 +2209,7 @@ pub const MetadataHttpServer = struct {
         try self.registerNodeRegistration(server);
         try self.registerStoreReporting(server);
         try server.postWithBodyLimit(@import("secret_store.zig").publication_path, @import("secret_store.zig").max_forward_bytes, httpx.Handler.bind(self, metadataSecretPublish));
-        try server.postWithBodyLimit(@import("../common/secret_delivery.zig").path, @import("../common/secret_delivery.zig").max_request_bytes, httpx.Handler.bind(self, metadataSecretRead));
+        try self.registerSecretRead(server);
         try self.registerSystemCatalog(server);
         try self.registerSchemaValidation(server);
         try self.registerTableRetirement(server);
@@ -2261,6 +2261,10 @@ pub const MetadataHttpServer = struct {
             else => return ctx.status(503).text("secret source unavailable"),
         };
         return ctx.status(204).text("");
+    }
+
+    pub fn registerSecretRead(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try server.postWithBodyLimit(@import("../common/secret_delivery.zig").path, @import("../common/secret_delivery.zig").max_request_bytes, httpx.Handler.bind(self, metadataSecretRead));
     }
 
     fn metadataSecretRead(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {

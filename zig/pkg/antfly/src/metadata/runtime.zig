@@ -1410,6 +1410,7 @@ pub fn runFromIterator(
         defer catalog_io.deinit();
         const catalog_options: CatalogOptions = .{
             .profile = profile.value,
+            .secret_keys = if (secret_store_initialized and secret_store.native_config != null) native_keys.provider() else null,
             .node = node,
             .peers = peers,
             .root = resolved.replica_root_dir,
@@ -1652,6 +1653,7 @@ fn runAgentRecovery(
 }
 
 const CatalogOptions = struct {
+    secret_keys: ?@import("antfly_local_sources").common_secret_record.KeyProvider = null,
     profile: catalog_voter.Profile,
     node: u64,
     peers: []const MetadataClusterPeer,
@@ -1670,6 +1672,16 @@ fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, su
     const Runtime = catalog_runtime.Server(voters);
     const host = try Runtime.Host.open(alloc, io, options.profile, options.node, options.peers, options.root, options.key, options.storage_context);
     defer host.deinit();
+    const Secrets = @import("secret_store.zig").QuePaxaStore(@TypeOf(host.voter.catalog));
+    var native: ?Secrets = null;
+    defer if (native) |*store| store.deinit();
+    if (options.secret_keys) |keys| {
+        const store = options.api.secret_store orelse return error.InvalidConfig;
+        const config = store.native_config orelse return error.InvalidConfig;
+        native = try Secrets.init(alloc, io, config.value.scope, keys, .{ .group = &host.voter.catalog });
+        const handle = native.?.nativeStore();
+        store.attachNative(handle.source, handle.writer);
+    }
     host.voter.catalog.allow_online_merge_admissions = options.allow_online_merge;
     host.voter.catalog.allow_five_voter_shards = options.profile.five_voter_shards;
     host.voter.catalog.initial_placement_backend = if (options.profile.initial_placement)
@@ -1694,6 +1706,7 @@ fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, su
     };
     var credentials = options.credentials;
     credentials.restore = restore.port();
+    credentials.secret_store = options.api.secret_store;
     const server = try Runtime.start(alloc, io, host, .{ .host = options.peer.bind_host, .port = options.peer.bind_port }, .{ .host = options.admin.bind_host, .port = options.admin.bind_port }, credentials);
     defer server.deinit(supervisor.deadline());
     const admin_uri = try server.baseUri(alloc);

@@ -224,6 +224,12 @@ pub fn isPrivacyControlPath(path: []const u8) bool {
     return std.mem.startsWith(u8, path, "/internal/v1/tables/") and privacyMutationBodyLimit(path) != null;
 }
 
+pub fn isSecretCatalogPath(path: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, "/db/v1/")) return false;
+    const relative = path["/db/v1".len..];
+    return std.mem.eql(u8, relative, Routes.secrets) or Routes.matchSecretPath(relative) != null;
+}
+
 pub fn isAgentCatalogPath(path: []const u8) bool {
     const jobs = "/db/v1/agents/research/jobs";
     return std.mem.eql(u8, path, jobs) or std.mem.startsWith(u8, path, jobs ++ "/") or std.mem.eql(u8, path, Routes.mcp_v1);
