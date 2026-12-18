@@ -8978,3 +8978,36 @@ come from Darwin proc_pid_rusage v4 and cannot establish device IOPS.
 CPU counters use raw Mach time units. Peak physical footprint is sampled
 before each shutdown. Load through drain, validation, restart after the
 first query and the final exhaustive recovery audit have separate counters.
+
+### Sealed WAL replay at a 4:1 preload ratio
+
+From `zig/`, run
+`bash ../scripts/bench/run_hbc_replay_cuts.sh BINARY NEW_DIRECTORY compose /dev/vda 254:0`
+with the checkpoint fixture binary and the device for the scratch
+volume. This runs three isolated 300-read-IOPS trials of the same
+8,192-vector prefix and 2,048 inserts at 1,536 dimensions. Each trial
+audits three delta publications before a final full consolidation.
+
+* `planned` computes replacement patches against immutable base values.
+* `composed` also plans base reads but reuses sealed WAL operations
+  when possible. A full WAL value equal to the pinned value allows the
+  writer to skip its optional diff.
+* `unplanned` uses the same WAL operations with base read planning off.
+  Compare this with `composed` to detect reads issued speculatively
+  for data the writer no longer needs.
+
+Each delta audit decodes published values from disk and compares them
+with the pinned source outside checkpoint timing. Delta encodings may
+differ from the planned control. Both WAL runs must produce identical
+files. All three runs must agree on placement, ordered results, WAL
+boundaries, audited value counts and the initial and final file digests.
+The fixture reports search latency and recall before consolidation,
+after consolidation and after reopening. Audit and digest reads warm
+pages outside the checkpoint intervals. The next delta starts with
+fresh eviction. These search probes measure warm behavior.
+
+Inspect `compose.json` for physical reads and bytes by phase, segment
+bytes, build and publication cost, and any increase in reader preparation
+I/O. The fixture uses a single sealed extent per delta and may read
+resident WAL pages. Production checkpoints can span larger or multiple
+extents. This experiment alone cannot establish sustained throughput.

@@ -261,6 +261,42 @@ class Lifecycle(unittest.TestCase):
             )
 
         left, right = focused(base), focused(planned)
+        audited = candidate = right
+        for n in (2560, 3072, 3584):
+            anchor = f"checkpoint_delta_advice through={n}"
+            audit = f"checkpoint_patch_audit through={n} verified=6 full=3\n"
+            composed = f"checkpoint_composed through={n} wal=512 nodes=2 quantized=3 direct=1\n"
+            audited = audited.replace(anchor, audit + anchor)
+            candidate = candidate.replace(anchor, composed + audit + anchor)
+        candidate = candidate.replace(
+            "layout=delta bytes=1024 sha256=f", "layout=delta bytes=1024 sha256=d"
+        )
+        unplanned = candidate.replace(
+            "page_plan_calls=1 page_plan_bytes=8192",
+            "page_plan_calls=0 page_plan_bytes=0",
+        )
+        reports = compare_record_plans(
+            audited, candidate, focused=True, unplanned=unplanned
+        )
+        for mismatch in (candidate, unplanned.replace("sha256=d", "sha256=e", 1)):
+            with self.assertRaises(ValueError):
+                compare_record_plans(
+                    audited, candidate, focused=True, unplanned=mismatch
+                )
+        self.assertEqual(reports["composed"]["audited_values"], [9] * 3)
+        for bad in (
+            candidate.replace("checkpoint_patch_audit", "missing", 1),
+            candidate.replace("quantized=3", "quantized=5", 1),
+            candidate.replace("direct=1", "direct=4", 1),
+            candidate.replace("wal=512 nodes", "wal=513 nodes", 1),
+            candidate.replace("full=3", "full=4", 1),
+            candidate.replace(
+                "layout=full bytes=1024 sha256=f", "layout=full bytes=1024 sha256=d"
+            ),
+            candidate.replace("order_hash=b", "order_hash=c", 1),
+        ):
+            with self.assertRaises(ValueError):
+                compare_record_plans(audited, bad, focused=True, unplanned=unplanned)
         self.assertTrue(
             compare_record_plans(left, right, focused=True)["control"]["focused"]
         )
