@@ -528,13 +528,18 @@ pub fn inspectManifest(storage: storage_io.Storage, allocator: Allocator, root: 
     const path = try manifestPath(allocator, root);
     defer allocator.free(path);
     const raw = try storage.readFileAlloc(allocator, path, max_manifest_read_bytes);
-    defer allocator.free(raw);
     if (!std.mem.startsWith(u8, raw, manifest_set.magic)) {
+        // Borrow from the single input buffer as startup does. Re-encoding a
+        // legacy journal would discard the tail and duplicate the entire store.
         diagnostic.check = "legacy_format_or_checksum";
-        var decoded = try lsm_manifest.decodeAlloc(allocator, raw);
+        var decoded = lsm_manifest.decodeBorrowedOwnedAlloc(allocator, raw) catch |err| {
+            allocator.free(raw);
+            return err;
+        };
         defer decoded.deinit(allocator);
-        return 0;
+        return decoded.torn_tail_bytes;
     }
+    defer allocator.free(raw);
     const descriptor = try manifest_set.Descriptor.decodeWithDiagnostic(raw, diagnostic);
     var catalog = try replay.loadWithDiagnostic(allocator, storage, root, descriptor, max_manifest_read_bytes, diagnostic);
     defer catalog.deinit(allocator);
@@ -545,7 +550,10 @@ fn readStreamingManifestIfPresent(storage: storage_io.Storage, allocator: Alloca
     for (0..8) |_| {
         const raw = storage.readFileAlloc(allocator, path, max_manifest_read_bytes) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => return null,
-            else => return err,
+            else => {
+                std.log.warn("lsm manifest open failed root={s} file=manifest.bin check=read_descriptor err={s}", .{ root, @errorName(err) });
+                return err;
+            },
         };
         defer allocator.free(raw);
         if (!std.mem.startsWith(u8, raw, manifest_set.magic)) return null;
@@ -571,8 +579,8 @@ fn readStreamingManifestIfPresent(storage: storage_io.Storage, allocator: Alloca
             std.log.warn("lsm manifest open failed root={s} {f} err={s}", .{ root, diagnostic, @errorName(err) });
             return if (err == error.FileNotFound or err == error.NotDir) error.InvalidManifest else err;
         };
-        const high_water = std.math.add(u64, @max(descriptor.checkpoint, catalog.active_segment), 1) catch return error.InvalidManifest;
-        catalog.next_run_id = @max(catalog.next_run_id, high_water);
+        // Streaming replay has already checked that the next file ID fits.
+        catalog.next_run_id = @max(catalog.next_run_id, @max(descriptor.checkpoint, catalog.active_segment) + 1);
         transferred = true;
         return catalog.*;
     }
@@ -2551,4 +2559,36 @@ test "manifest inspection identifies dependencies and leaves recoverable tails i
     try std.testing.expectError(error.InvalidManifest, inspectManifest(storage, a, root, &diagnostic));
     try std.testing.expectEqualStrings("frame_length", diagnostic.check);
     try std.testing.expectEqual(manifest_set.header_len, diagnostic.offset);
+    try storage.appendFileAbsolute(a, root ++ "/manifest-9.next", "extra", true);
+    try std.testing.expectError(error.InvalidManifest, inspectManifest(storage, a, root, &diagnostic));
+    try std.testing.expectEqualStrings("segment_link", diagnostic.check);
+    try std.testing.expectEqual(manifest_set.Kind.next, diagnostic.file.?);
+}
+
+test "manifest inspection retains legacy tail diagnostics and rejects exhausted file IDs" {
+    const a = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(a);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const root = "/offline";
+    try storage.createDirPath(root);
+    const checkpoint = try lsm_manifest.encodeJournalFrameAlloc(a, 3, true, &.{}, &.{}, .{ .next_run_id = 10, .runs = &.{} });
+    defer a.free(checkpoint);
+    const path = root ++ "/manifest.bin";
+    try storage.writeFileAbsolute(path, checkpoint);
+    var diagnostic: manifest_set.Diagnostic = .{};
+    try std.testing.expectEqual(@as(u64, 0), try inspectManifest(storage, a, root, &diagnostic));
+    const edit = try lsm_manifest.encodeJournalFrameAlloc(a, 4, false, &.{}, &.{}, .{ .next_run_id = 11, .runs = &.{} });
+    defer a.free(edit);
+    try storage.appendFileAbsolute(a, path, edit[0..25], true);
+    try std.testing.expectEqual(@as(u64, 25), try inspectManifest(storage, a, root, &diagnostic));
+    try storage.writeFileAbsolute(path, "truncated");
+    try std.testing.expectError(error.InvalidManifest, inspectManifest(storage, a, root, &diagnostic));
+
+    const last = std.math.maxInt(u64);
+    try manifest_set.publish(a, storage, root, .{ .checkpoint = 7, .first_segment = last, .sequence = 3 });
+    try storage.writeFileAbsolute(root ++ "/manifest-7.checkpoint", checkpoint);
+    try manifest_set.createSegment(a, storage, root, last, 4);
+    try std.testing.expectError(error.InvalidManifest, inspectManifest(storage, a, root, &diagnostic));
+    try std.testing.expectEqualStrings("file_id_exhausted", diagnostic.check);
 }

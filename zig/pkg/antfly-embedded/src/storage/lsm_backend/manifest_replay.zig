@@ -294,7 +294,14 @@ pub fn loadWithDiagnostic(allocator: Allocator, storage: storage_io.Storage, roo
         catalog.bytes_read += segment_size;
         catalog.active_segment = id;
         catalog.segments += 1;
-        id = next orelse return catalog;
+        id = next orelse {
+            // Both online open and offline inspection require another file ID.
+            if (@max(descriptor.checkpoint, catalog.active_segment) == std.math.maxInt(u64)) {
+                diagnostic.check = "file_id_exhausted";
+                return error.InvalidManifest;
+            }
+            return catalog;
+        };
     }
     return error.ManifestJournalBacklogExceeded;
 }

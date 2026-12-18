@@ -44,7 +44,7 @@ def binary():
 
 def doctor(binary, root, *, success):
     before = {
-        path.relative_to(root): (path.stat().st_size, path.stat().st_mtime_ns)
+        path.relative_to(root): (path.lstat().st_size, path.lstat().st_mtime_ns)
         for path in root.rglob("*")
     }
     result = subprocess.run(
@@ -56,7 +56,7 @@ def doctor(binary, root, *, success):
     )
     assert result.returncode == (0 if success else 1), result.stderr
     assert before == {
-        path.relative_to(root): (path.stat().st_size, path.stat().st_mtime_ns)
+        path.relative_to(root): (path.lstat().st_size, path.lstat().st_mtime_ns)
         for path in root.rglob("*")
     }
     return result.stderr
@@ -80,6 +80,21 @@ def test_auth_manifest_failure_preserves_cause(binary):
         hidden = descriptor.rename(descriptor.with_suffix(".hidden"))
         assert "sibling manifest.bin" in doctor(binary, server.root, success=False)
         hidden.rename(descriptor)
+        # A dangling next link looks like the end of the journal to a
+        # reader that follows symlinks. A FIFO could block indefinitely.
+        segment = struct.unpack_from("<Q", raw, 16)[0]
+        link = descriptor.with_name(f"manifest-{segment}.next")
+        link.symlink_to("absent")
+        assert "expected regular file" in doctor(binary, server.root, success=False)
+        link.unlink()
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(link)
+            assert "expected regular file" in doctor(binary, server.root, success=False)
+            link.unlink()
+        link.write_bytes(bytes(64))
+        report = doctor(binary, server.root, success=False)
+        assert "segment_link" in report and "InvalidManifest" in report
+        link.unlink()
         descriptor.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
         report = doctor(binary, server.root, success=False)
         assert "metadata/auth" in report and "descriptor_checksum" in report
@@ -101,7 +116,18 @@ def test_auth_manifest_failure_preserves_cause(binary):
 
 
 def test_missing_table_checkpoint_degrades_readiness(binary):
-    server = StandaloneAntflyServer(binary, "127.0.0.1", find_free_port())
+    server = StandaloneAntflyServer(binary, "127.0.0.1", find_free_port(), metrics=True)
+
+    def probes_return(expected):
+        try:
+            return all(
+                requests.get(url + "/readyz", timeout=5).status_code == expected
+                and requests.get(url + "/healthz", timeout=5).status_code == 200
+                for url in (server.url, server.health_url)
+            )
+        except requests.RequestException:
+            return False
+
     try:
         table = server.api_url + "/tables/demo"
         requests.post(table, json={"num_shards": 1}, timeout=30).raise_for_status()
@@ -117,12 +143,9 @@ def test_missing_table_checkpoint_degrades_readiness(binary):
         report = doctor(binary, server.root, success=False)
         assert checkpoint.name in report and "FileNotFound" in report
         server.resume()
-        assert wait_until(
-            lambda: requests.get(server.url + "/readyz", timeout=5).status_code == 503,
-            timeout_s=15,
-            interval_s=0.2,
-        ), server.debug_logs()
-        assert requests.get(server.url + "/healthz", timeout=5).status_code == 200
+        assert wait_until(lambda: probes_return(503), timeout_s=15, interval_s=0.2), (
+            server.debug_logs()
+        )
         status = requests.get(server.api_url + "/status", timeout=5).json()
         assert status["health"] == "degraded", status
         assert checkpoint.name in server.debug_logs()
@@ -130,10 +153,14 @@ def test_missing_table_checkpoint_degrades_readiness(binary):
         response = requests.post(table + "/query", json=body, timeout=10)
         assert response.status_code == 500, response.text
         assert response.json()["code"] == "table_storage_unreadable"
-        server.pause()
+        # Simulate the original immutable checkpoint becoming visible again.
+        # The retry must reopen this shard and recover without a process restart.
         hidden.rename(checkpoint)
-        server.resume()
-        assert requests.get(server.url + "/readyz", timeout=5).status_code == 200
+        assert wait_until(
+            lambda: probes_return(200),
+            timeout_s=30,
+            interval_s=0.2,
+        ), server.debug_logs()
         response = requests.post(table + "/query", json=body, timeout=10)
         assert response.json()["responses"][0]["hits"]["total"]["value"] == 1
     finally:
