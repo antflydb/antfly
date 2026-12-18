@@ -257,6 +257,23 @@ def parse_profile(stderr):
             if not value.isdecimal():
                 raise ValueError(f"invalid restore profile counter {key}")
             event[key] = int(value)
+        # Older libraries omit the entire merge sample. A partial sample
+        # cannot establish how much merge work a trial actually performed.
+        counters = (
+            "completed_merges",
+            "failed_merges",
+            "merge_input_bytes",
+            "merge_output_bytes",
+            "merge_peak_task_alloc_bytes",
+        )
+        if any(key in fields for key in counters):
+            for key in counters:
+                if (
+                    event["phase"] != "runUntilIdle"
+                    or not fields.get(key, "").isdecimal()
+                ):
+                    raise ValueError(f"invalid restore merge counter {key}")
+                event[key] = int(fields[key])
         events.append(event)
 
     labels = [event["phase"] for event in events]
@@ -398,8 +415,11 @@ def emit_report(report, limit, *, paired=False):
         if paired
         else (report,)
     )
-    if any(row.get("native_errors") for row in measured):
-        raise SystemExit("native errors during profiled restore or verification")
+    for row in measured:
+        if row.get("native_errors"):
+            raise SystemExit("native errors during profiled restore or verification")
+        if any(phase.get("failed_merges") for phase in row.get("restore_phases", ())):
+            raise SystemExit("failed text merges during profiled restore")
     if limit is not None and not report["memory_check"]["passed"]:
         raise SystemExit("restore exceeded --max-peak-rss-bytes")
 

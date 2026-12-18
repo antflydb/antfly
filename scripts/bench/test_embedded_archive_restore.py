@@ -71,6 +71,23 @@ def test_profile_rejects_missing_or_invalid_evidence(stderr):
         parse_profile(stderr)
 
 
+def test_merge_samples_are_complete_and_scoped_to_each_idle_drain():
+    sample = (
+        "completed_merges=3 failed_merges=0 merge_input_bytes=4500 "
+        "merge_output_bytes=4000 merge_peak_task_alloc_bytes=1234"
+    )
+    trace = profile().replace("runUntilIdle ns=4", f"runUntilIdle ns=4 {sample}")
+    first, second = [e for e in parse_profile(trace) if e["phase"] == "runUntilIdle"]
+    assert first["completed_merges"] == 3
+    assert first["merge_peak_task_alloc_bytes"] == 1234
+    assert "completed_merges" not in second
+    for invalid in ("", "failed_merges=-1"):
+        with pytest.raises(ValueError, match="merge counter"):
+            parse_profile(trace.replace("failed_merges=0", invalid))
+    with pytest.raises(ValueError, match="merge counter"):
+        parse_profile(trace.replace("runUntilIdle ns=4", "activate_image ns=4"))
+
+
 def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
     tmp_path, monkeypatch
 ):
@@ -243,3 +260,16 @@ def test_completed_restore_with_worker_error_is_not_qualified(capsys, paired):
     with pytest.raises(SystemExit, match="native errors"):
         emit_report(report, 20, paired=paired)
     assert json.loads(capsys.readouterr().out)["memory_check"]["passed"]
+
+
+def test_merge_failure_rejects_trial_even_if_retry_succeeded(capsys):
+    import json
+    from embedded_archive_restore import emit_report
+
+    row = {
+        "peak_rss_bytes": 10,
+        "restore_phases": [{"failed_merges": 1}, {"failed_merges": 0}],
+    }
+    with pytest.raises(SystemExit, match="failed text merges"):
+        emit_report(row, 10)
+    assert json.loads(capsys.readouterr().out)["memory_check"]["passed"] is True

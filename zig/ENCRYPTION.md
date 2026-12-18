@@ -1283,6 +1283,51 @@ The benchmark checks process RSS after execution. The first trial
 exceeded the target by 166 MiB. A consistent 2 GiB limit for indexed
 restore remains unverified.
 
+### Private restore allocator and merge measurements
+
+Reducing merge width alone did not reliably lower RSS. A 32 MiB input
+target hit the five-minute idle timeout. With a 96 MiB target one of
+three runs exceeded 2 GiB. Neither change is enabled. A macOS memory
+sample during a baseline restore showed 610 MiB resident in empty large
+malloc regions and 492 MiB in empty small regions.
+
+For multithreaded native builds the private generation now selects
+Zig's SMP allocator when given the unwrapped C allocator. Large buffers
+are mapped directly and released as merges finish. The file owner and
+published runtime retain their original allocators. The private
+generation still borrows the destination resource manager. Quota,
+tracking and failure-injection wrappers pass through unchanged.
+
+On encrypted APFS six fresh processes alternated the previous library
+`c5a11ffe9e1b` and `623f1e0d07c1` in pairs, reversing the order in
+the middle pair. Both were stripped ReleaseFast builds for the baseline
+CPU. All six restored the same 204,826,678-byte archive, verified 65,536
+rows and ran 1,024 searches twice against six text segments. No native
+errors or worker retry warnings appeared.
+
+| Library | Peak RSS per restore (MiB) | Median CPU seconds | Median elapsed seconds |
+|---|---|---:|---:|
+| Previous | 1,731 / 1,973 / 1,929 | 30.85 | 74.67 |
+| Private SMP | 1,008 / 1,045 / 1,039 | 32.04 | 126.91 |
+
+Median restore peak RSS fell 46%. All three new runs completed 30
+merges without a failed merge. Each processed 852,264,626 input bytes
+and emitted 849,429,636 bytes. The highest process peak through subsequent
+verification was 1,139 MiB for the new library. Elapsed times varied
+from 68 to 157 seconds across the six runs. The 2 GiB threshold checks
+this workload after execution and imposes no general limit on larger
+imports. The [restore benchmark](../scripts/bench/embedded_archive_restore.py)
+records cumulative merge counters at each idle drain and fails a profiled
+run if a merge failed, including when a later attempt succeeded.
+
+One additional run with the same new library doubled the workload to
+131,072 rows and a 409,863,420-byte archive. Restore took 217.37 seconds
+(65.64 CPU seconds), with 1,477 MiB peak RSS and 60 completed merges.
+After reopening, 17 text segments remained. Both 1,024-query passes and
+the row checks succeeded. Peak RSS through verification was 1,649 MiB.
+The trial establishes search correctness for that fixture, without
+establishing that every deferred compaction finished.
+
 ### Index queries after an encrypted volume remount
 
 The [two-volume trial](../scripts/bench/test_embedded_volume_recovery.py)

@@ -351,11 +351,24 @@ def test_lite_restore_profile_is_opt_in_and_reports_only_completed_phases(requir
         assert "phase=prepare_generation " in report[0]
         assert "phase=stage_primary " in report[1]
         assert "phase=publish_generation " in report[-1]
+        assert any("phase=runUntilIdle " in line for line in report)
         for line in report:
             assert marker not in line and str(tmp_path) not in line
             fields = dict(pair.split("=", 1) for pair in line.split()[1:])
-            assert fields.keys() == {"phase", "ns", "rss_bytes", "peak_rss_bytes", "file_bytes"}
-            for key in ("ns", "rss_bytes", "peak_rss_bytes"):
+            counters = {"ns", "rss_bytes", "peak_rss_bytes"}
+            if fields["phase"] == "runUntilIdle":
+                counters.update(
+                    {
+                        "completed_merges",
+                        "failed_merges",
+                        "merge_input_bytes",
+                        "merge_output_bytes",
+                        "merge_peak_task_alloc_bytes",
+                    }
+                )
+                assert fields["failed_merges"] == "0"
+            assert fields.keys() == {"phase", "file_bytes"} | counters
+            for key in counters:
                 assert int(fields[key]) >= 0
             if fields["phase"] in {"stage_primary", "close_generation"}:
                 assert int(fields["file_bytes"]) > 0

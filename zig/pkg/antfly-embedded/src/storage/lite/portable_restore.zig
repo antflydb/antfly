@@ -104,8 +104,10 @@ pub fn finalizeRestoredLiteDb(allocator: Allocator, db: *db_mod.DB) !void {
     profile.mark(db, "rebuildGraphIndexesForTargetCoverage");
     _ = try db.replayGeneratedEnrichmentsFromStoredDocs(allocator);
     profile.mark(db, "replayGeneratedEnrichmentsFromStoredDocs");
-    try db.runUntilIdle();
-    profile.mark(db, "runUntilIdle");
+    {
+        defer profile.mark(db, "runUntilIdle");
+        try db.runUntilIdle();
+    }
     if (db.core.index_manager.hasLoadFailures() or db.core.index_manager.hasRepairUnavailableIndexes() or
         try db.hasPendingIndexRepairIntents(allocator)) return error.RestoreIndexLoadIncomplete;
     try db.sync(true);
@@ -168,6 +170,18 @@ pub fn importPreparedIntoLiteDb(
     comptime populate: anytype,
 ) !void {
     return importStagedIntoLiteDb(allocator, db, lite_backend, root_identity, context, null, populate);
+}
+
+/// Large merge buffers allocated through libc can stay resident after
+/// release and accumulate across the idle drain. The SMP allocator maps
+/// large allocations directly. Only substitute the stateless libc root in
+/// the disposable runtime. The file owner, resource manager and published
+/// runtime keep their original allocators. Never bypass a caller's wrapper.
+pub fn unpublishedRuntimeAllocator(allocator: Allocator) Allocator {
+    if (comptime builtin.link_libc and !builtin.single_threaded and builtin.os.tag != .freestanding) {
+        if (allocator.vtable == std.heap.c_allocator.vtable) return std.heap.smp_allocator;
+    }
+    return allocator;
 }
 
 /// A private generation has a single producer. Let runUntilIdle drain
@@ -259,11 +273,12 @@ pub fn importStagedIntoLiteDb(
     }
     const can_reactivate = @TypeOf(stage) != @TypeOf(null);
     configureUnpublishedIndexes(&staged_opts, can_reactivate);
+    const runtime_allocator = unpublishedRuntimeAllocator(allocator);
     var prepared = activated: while (true) {
         const store = staged_backend.native_docstore.?;
         store.file.page_payload_overflow.store(false, .release);
         var candidate = LiteDb{
-            .db = db_mod.DB.open(allocator, tmp_path, staged_opts) catch |err| {
+            .db = db_mod.DB.open(runtime_allocator, tmp_path, staged_opts) catch |err| {
                 if (can_reactivate) {
                     if (try widenAfterActivationOverflow(store, err)) continue;
                 }
@@ -273,7 +288,7 @@ pub fn importStagedIntoLiteDb(
             .open_mode = .writer,
         };
         profile.markTime("open_generation");
-        const failure: ?anyerror = if (populate(context, allocator, &candidate)) |_| null else |err| err;
+        const failure: ?anyerror = if (populate(context, runtime_allocator, &candidate)) |_| null else |err| err;
         const overflow = store.file.page_payload_overflow.load(.acquire);
         if (failure != null or (can_reactivate and overflow)) {
             candidate.db.close();
@@ -477,7 +492,21 @@ pub const RestoreWorkProfile = struct {
 
     pub fn mark(self: *RestoreWorkProfile, db: *db_mod.DB, comptime label: []const u8) void {
         if (self.started == 0) return;
-        if (self.phases) return self.sample(label, null);
+        if (self.phases) {
+            if (comptime std.mem.eql(u8, label, "runUntilIdle")) {
+                const elapsed = platform_time.monotonicNs() -| self.started;
+                const memory = @import("antfly_platform").process_memory.pressureSnapshot();
+                const merges = db.snapshotTextMergeStats();
+                std.debug.print("antfly_lite_restore phase={s} ns={d} rss_bytes={d} peak_rss_bytes={d} file_bytes=null completed_merges={d} failed_merges={d} merge_input_bytes={d} merge_output_bytes={d} merge_peak_task_alloc_bytes={d}\n", .{
+                    label,                              elapsed,              memory.resident_bytes,          memory.peak_resident_bytes,
+                    merges.completed_merges,            merges.failed_merges, merges.merge_input_bytes_total, merges.merge_output_bytes_total,
+                    merges.merge_peak_task_alloc_bytes,
+                });
+                self.started = platform_time.monotonicNs();
+                return;
+            }
+            return self.sample(label, null);
+        }
         const now = platform_time.monotonicNs();
         const stats = db.core.index_manager.snapshotLsmWriteStats();
         std.debug.print("\nWORK restore {s} ns={d} manifest_writes={d} manifest_bytes={d} wal_resets={d}\n", .{ label, now - self.started, stats.manifest_writes, stats.manifest_bytes, stats.wal_resets });

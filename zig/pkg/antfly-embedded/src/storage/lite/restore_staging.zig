@@ -1982,6 +1982,19 @@ test "lite portable generation scavenging reaps stale data and lease-only crashe
     try std.Io.Dir.cwd().access(io, active_resize, .{});
 }
 
+test "lite portable restore preserves quota and fault injection allocators" {
+    const select = @import("portable_restore.zig").unpublishedRuntimeAllocator;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const wrapped = failing.allocator();
+    const selected = select(wrapped);
+    try std.testing.expect(selected.ptr == wrapped.ptr and selected.vtable == wrapped.vtable);
+    try std.testing.expectError(error.OutOfMemory, selected.alloc(u8, 64 * 1024));
+    const target = @import("builtin");
+    if (comptime target.link_libc and !target.single_threaded and target.os.tag != .freestanding) {
+        try std.testing.expect(select(std.heap.c_allocator).vtable == std.heap.smp_allocator.vtable);
+    }
+}
+
 test "lite portable restore gives text merge ownership to the explicit drain" {
     for ([_]bool{ false, true }) |staged| {
         var opts = db_mod.OpenOptions{ .text_merge = .{ .enabled = true }, .start_optional_runtime_workers = true };
