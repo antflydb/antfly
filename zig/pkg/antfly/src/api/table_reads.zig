@@ -19314,7 +19314,9 @@ fn consumerTests() type {
             try std.testing.expectError(error.DocIdentityNamespaceMismatch, ProvisionedTableReadSource.openCypherStatement(&provider, a, input));
             try std.testing.expectEqual(@as(usize, 2), fixture.readiness_calls);
             try std.testing.expect(fixture.acquisitions >= 2);
-            try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4 }, fixture.admitted.items);
+            // Neither a replaced generation nor an unhealthy cohort may
+            // reach physical read-index admission.
+            try std.testing.expectEqual(@as(usize, 0), fixture.admitted.items.len);
         }
 
         test "certified graph point cohorts borrow ranges without catalog-sized allocations" {
@@ -19494,13 +19496,20 @@ fn consumerTests() type {
                 fn freeAdmin(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
                 fn resolve(raw: *anyopaque, allocator: std.mem.Allocator, _: []const u8, query: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
                     const self: *@This() = @ptrCast(@alignCast(raw));
-                    try std.testing.expect(query == .key);
-                    self.resolutions += 1;
+                    // The pinned session selects keys. Only live topology validation
+                    // and the explicit compatibility path use this resolver.
+                    switch (query) {
+                        .all_ranges => {},
+                        .key => self.resolutions += 1,
+                        else => return error.UnexpectedRoute,
+                    }
                     const groups = try allocator.alloc(table_catalog.CatalogGroupRoute, 1);
                     groups[0] = .{ .group_id = 32, .range_id = 32, .identity_namespace = .{ .table_id = 7, .shard_id = 32, .range_id = 32 } };
-                    return .{ .found = .{ .metadata_group_id = 1, .metadata_incarnation = null, .catalog_revision = 7, .table_id = 7, .topology_epoch = 1, .groups = groups } };
+                    return .{ .found = .{ .metadata_group_id = 1, .metadata_incarnation = null, .catalog_revision = 7, .table_id = 7, .topology_epoch = self.generation.indexed.topology_epochs.get(7).?, .groups = groups } };
                 }
-                fn wait(raw: *anyopaque, _: u64, _: []const u8) !void {
+                fn lookup(raw: *anyopaque, _: std.mem.Allocator, _: metadata_api.CatalogRouteFence, group: u64, _: []const u8, _: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?LookupResponse {
+                    try std.testing.expectEqual(@as(u64, 32), group);
+                    try std.testing.expect(opts.cypher_prepare and consistency == .read_index);
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     self.admissions += 1;
                     // Stop before physical capture: route selection must have
@@ -19518,12 +19527,26 @@ fn consumerTests() type {
             defer generation.release();
             var fixture: Fixture = .{ .generation = generation };
             const source: table_catalog.CatalogSource = .{ .ptr = &fixture, .vtable = &.{ .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.freeAdmin, .acquire_routing_generation = Fixture.acquire, .resolve_route = Fixture.resolve } };
-            var provider = ProvisionedTableReadSource.init("unused", source, .{ .ptr = &fixture, .vtable = &.{ .wait_read_safe = Fixture.wait } });
+            var provider = ProvisionedTableReadSource.init("unused", source, .{ .ptr = &fixture, .vtable = &.{ .wait_read_safe = struct {
+                fn unexpected(_: *anyopaque, _: u64, _: []const u8) !void {
+                    return error.PrematureAdmission;
+                }
+            }.unexpected } });
+            _ = provider.withLocalReadSource(.{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .lookup_group_local_routed = Fixture.lookup } });
             const keys = try a.alloc([]const u8, 4096);
             defer a.free(keys);
             @memset(keys, "a");
+            const graph: @import("antfly_local_sources").system_catalog_domain.Resource = .{
+                .kind = .graph,
+                .id = 3,
+                .name = "knowledge",
+                .source_json = "{\"labels\":[{\"name\":\"Document\",\"table\":{\"database\":\"default\",\"namespace\":\"public\",\"table\":\"docs\"}}]}",
+                .graph_tables = &.{.{ .label_index = 0, .table_id = 7, .storage_name = "docs" }},
+            };
+            const catalog_json = try std.json.Stringify.valueAlloc(a, graph, .{});
+            defer a.free(catalog_json);
             var input: @import("antfly_local_sources").storage_statement_read_fence.GraphStatement = .{
-                .catalog_json = "",
+                .catalog_json = catalog_json,
                 .tables = &.{.{ .name = "docs", .table_id = 7, .schema_version = 1, .keys = keys }},
                 .cut_id = @splat('a'),
                 .expires_ms = std.math.maxInt(u64),
@@ -19532,6 +19555,7 @@ fn consumerTests() type {
             try std.testing.expectError(error.ReadUnavailable, ProvisionedTableReadSource.openCypherStatement(&provider, a, input));
             try std.testing.expectEqual(@as(usize, 1), fixture.acquisitions);
             try std.testing.expectEqual(@as(usize, 1), fixture.admissions);
+            try std.testing.expectEqual(@as(usize, 0), fixture.resolutions);
             const Cancel = struct {
                 calls: usize = 0,
                 fn canceled(raw: *const anyopaque) bool {
