@@ -963,6 +963,11 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const logical_only = platform.env.getenvBool("ANTFLY_BENCH_LOGICAL_DELTAS");
     const evict_suffix = platform.env.getenvBool("ANTFLY_BENCH_EVICT_SUFFIX");
     const reopen_suffix = platform.env.getenvBool("ANTFLY_BENCH_REOPEN_SUFFIX");
+    if (platform.env.getenv("ANTFLY_BENCH_FLATTEN_INTERRUPT")) |fault| {
+        if (!cold_suffix or !reopen_suffix or !evict_suffix or logical_only or
+            (!std.mem.eql(u8, fault, "drop") and !std.mem.eql(u8, fault, "resume")))
+            return error.InvalidInterruptionProfile;
+    }
     const prime_suffix = platform.env.getenv("ANTFLY_BENCH_PRIME_SUFFIX");
     if (prime_suffix != null and !(reopen_suffix and evict_suffix)) return error.InvalidPrimeProfile;
     if (reopen_suffix and !cold_suffix) return error.InvalidLogicalDeltaProfile;
