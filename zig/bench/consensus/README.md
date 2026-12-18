@@ -707,6 +707,35 @@ offline voter. The totals exclude process logs and symlinks. They measure
 retained files at that cut. Use the sampled disk counters below for live
 traffic. Filesystem allocation and time spent in fsync need separate measurements.
 
+#### Paired ReleaseFast results on macOS arm64, December 18
+
+The [12 individual trials](results/hosted-paired-failover-2026-12-18-macos-arm64.jsonl) used
+one stripped combined executable on a shared development host. The
+[comparison driver](hosted_failover_comparison.py) reversed engine order
+for round two. Each cell lists round one followed by round two.
+
+| Profile and metric | Raft | QuePaxa |
+| --- | ---: | ---: |
+| Steady mixed operations/s | 459, 544 | 511, 670 |
+| Steady update p99 (ms) | 84, 77 | 78, 55 |
+| Steady strong read p99 (ms) | 81, 66 | 77, 45 |
+| Steady sampled cluster peak RSS (MiB) | 1,314, 1,542 | 2,077, 2,701 |
+| Steady sampled cluster disk writes (MiB) | 80, 84 | 40, 40 |
+| Metadata voter loss, first new catalog commit (ms) | 4,562, 3,545 | 27, 47 |
+| Data voter loss, acknowledged writes/s | 67, 58 | 341, 182 |
+| Data voter loss, first new write acknowledgment (ms) | 4,538, 5,359 | 19, 27 |
+| Data voter loss, longest acknowledgment gap (ms) | 4,539, 5,358 | 39, 776 |
+| Data voter loss, acknowledged write p99 (ms) | 168, 129 | 76, 1,183 |
+
+All 12 trials passed cold verification. The steady and metadata fault runs
+recovered all 16 counters and 17 catalog receipts per trial. The data fault
+runs recovered all acknowledged writes and classified each ambiguous write
+as present or absent. QuePaxa's steady throughput rose 11% and 23% over
+Raft in these pairs, with 58% and 75% higher sampled peak RSS. Its second
+data fault run resumed writes quickly and had a 776 ms gap elsewhere in the run.
+Two rounds on one host leave tail latency and deployment-scale capacity
+open for qualification.
+
 #### Voter CPU and memory during live traffic
 
 Use the same stripped combined `antfly` executable for both roles, or supply
