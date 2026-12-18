@@ -2253,6 +2253,9 @@ pub const AuthenticatedIdentity = struct {
     /// Stable binding for a user token verified against the configured
     /// upstream issuer and signing authority.
     trusted_changefeed_owner: ?[32]u8 = null,
+    /// Issued only for a tenant audience after verification with the
+    /// configured external issuer. Internal credentials never set this.
+    gateway_policy: ?struct { revision: u64, expires: i64 } = null,
     /// True only for an audience-bound node/service credential. A generic
     /// trusted upstream user is deliberately not an internal service.
     is_internal_service: bool = false,
@@ -10048,6 +10051,23 @@ pub const ApiHttpServer = struct {
         scope: usermgr.row_policy_authority.Scope,
         permission: usermgr.PermissionType,
     ) ![]u8 {
+        if (identity.gateway_policy) |gateway| {
+            if (permission != .read or scope.purpose != .ordinary or scope.access != .read or
+                identity.is_internal_service or identity.live_user_manager != null or
+                !std.mem.startsWith(u8, identity.credential_principal, "trusted:")) return error.RowPolicyAuthenticationRequired;
+            if (!try tablePermissionCurrentlyAllowed(identity.*, scope.table, permission)) return error.Forbidden;
+            const authority = usermgr.row_policy_authority;
+            const tenant = try authority.tenantFromMetadata(self.alloc, identity.metadata_json) orelse return error.RowPolicyAuthenticationRequired;
+            defer self.alloc.free(tenant);
+            // Do not select policies as a same-named local database user.
+            return authority.sign(self.alloc, self.cfg.trusted_principal_secret orelse return error.RowPolicyAuthenticationRequired, self.cfg.trusted_principal_issuer orelse return error.RowPolicyAuthenticationRequired, .{
+                .principal = identity.credential_principal,
+                .roles = &.{},
+                .tenant_id = tenant,
+                .expires_before = gateway.expires,
+                .auth_revision = gateway.revision,
+            }, scope, @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s)));
+        }
         const manager = identity.live_user_manager orelse return error.RowPolicyAuthenticationRequired;
         if (identity.is_internal_service or
             !(std.mem.startsWith(u8, identity.credential_principal, "basic:") or
@@ -10373,6 +10393,7 @@ pub const ApiHttpServer = struct {
         else
             try self.alloc.dupe(u8, "{}");
 
+        errdefer self.alloc.free(metadata_json);
         const trusted_user_authority = self.cfg.trusted_principal_secret orelse "";
         const trusted_changefeed_owner = if (!is_internal_service and expected_issuer != null and
             std.mem.eql(u8, trusted_user_authority, secret))
@@ -10387,8 +10408,20 @@ pub const ApiHttpServer = struct {
             std.crypto.auth.hmac.sha2.HmacSha256.create(&owner, &digest, secret);
             break :blk owner;
         } else null;
+        const gateway_policy: @FieldType(AuthenticatedIdentity, "gateway_policy") = if (std.mem.eql(u8, jsonStringField(payload.get("aud")) orelse "", "antfly:tenant")) blk: {
+            const revision = jsonIntegerField(payload.get("auth_revision")) orelse return error.Unauthorized;
+            const issued = issued_at orelse return error.Unauthorized;
+            if (trusted_changefeed_owner == null or !std.mem.eql(u8, expected_issuer.?, self.cfg.trusted_principal_issuer orelse return error.Unauthorized) or
+                !std.mem.eql(u8, jsonStringField(payload.get("principal_kind")) orelse "", "user") or subject.len == 0 or
+                revision <= 0 or exp <= now or issued > now or exp -| issued > 300) return error.Unauthorized;
+            const tenant = try usermgr.row_policy_authority.tenantFromMetadata(self.alloc, metadata_json) orelse return error.Unauthorized;
+            defer self.alloc.free(tenant);
+            if (payload.get("tenant")) |claim| if (claim != .string or !std.mem.eql(u8, claim.string, tenant)) return error.Unauthorized;
+            break :blk .{ .revision = @intCast(revision), .expires = exp };
+        } else null;
         return .{
             .username = try self.alloc.dupe(u8, subject),
+            .gateway_policy = gateway_policy,
             .trusted_changefeed_owner = trusted_changefeed_owner,
             .credential_principal = try std.fmt.allocPrint(
                 self.alloc,
@@ -42857,7 +42890,7 @@ test "api http server authenticates trusted principal" {
         }
     };
 
-    const secret = "trusted-principal-test-secret";
+    const secret = "trusted-principal-test-secret-more-than-32";
     const now: i64 = @intCast(@divFloor(nowNs(), std.time.ns_per_s));
     const payload = try std.fmt.allocPrint(
         std.testing.allocator,
@@ -42896,6 +42929,24 @@ test "api http server authenticates trusted principal" {
         .catalog_epoch = 1,
     }, .read));
     try std.testing.expectError(error.UnsupportedOperation, server.rowPolicyWriteProof(std.testing.allocator, .{}, 7, "docs", "main", null));
+    const scoped_payload = try std.fmt.allocPrint(std.testing.allocator,
+        \\{{"iss":"trusted-upstream","sub":"alice","principal_kind":"user","aud":"antfly:tenant","metadata":{{"tenant_id":"alpha"}},"auth_revision":3,"tables":["docs"],"operations":["read"],"iat":{d},"exp":{d}}}
+    , .{ now, now + 20 });
+    defer std.testing.allocator.free(scoped_payload);
+    const scoped_token = try encodeTrustedPrincipalToken(std.testing.allocator, secret, scoped_payload);
+    defer std.testing.allocator.free(scoped_token);
+    var gateway = try server.authenticateRequest(.{ .trusted_principal = scoped_token });
+    defer gateway.deinit(std.testing.allocator);
+    const scope: usermgr.row_policy_authority.Scope = .{ .table_id = 7, .table = "docs", .database = "main", .policy_generation = 1, .catalog_epoch = 1 };
+    const proof = try server.signRowPolicyPrincipal(&gateway, scope, .read);
+    defer std.testing.allocator.free(proof);
+    var verified = try usermgr.row_policy_authority.verify(std.testing.allocator, secret, "trusted-upstream", scope, now, proof);
+    defer verified.deinit();
+    try std.testing.expectEqualStrings("alpha", verified.value.tenant_id.?);
+    try std.testing.expectEqualStrings("trusted:trusted-upstream:alice", verified.value.principal);
+    try std.testing.expectEqual(@as(u64, 3), verified.value.auth_revision);
+    try std.testing.expectError(error.Forbidden, usermgr.row_policy_authority.verify(std.testing.allocator, secret, "trusted-upstream", scope, now + 20, proof));
+    try std.testing.expectError(error.RowPolicyAuthenticationRequired, server.signRowPolicyPrincipal(&gateway, scope, .write));
 }
 
 test "api http server treats only exact extension prefixes as admin routes" {
@@ -65062,6 +65113,7 @@ pub fn cloneCatalogIdentity(alloc: std.mem.Allocator, identity: ?AuthenticatedId
     owned.user_instance_id = value.user_instance_id;
     owned.is_internal_service = value.is_internal_service;
     owned.trusted_changefeed_owner = value.trusted_changefeed_owner;
+    owned.gateway_policy = value.gateway_policy;
     owned.mcp_creation_discovery = value.mcp_creation_discovery;
     owned.live_user_manager = value.live_user_manager;
     owned.user_instance_id = value.user_instance_id;

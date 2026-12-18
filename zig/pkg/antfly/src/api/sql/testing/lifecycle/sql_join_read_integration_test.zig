@@ -43,8 +43,15 @@ const Campaign = struct {
     pub const native_sessions = true;
     pub const cold_catalog = true;
     credentials: client.ApiKeyHeaders = .{},
+    tenant_key: [192]u8 = undefined,
+    tenant_authorization: []const u8 = "",
+
     pub fn configureAuth(manager: *@import("../../../../usermgr/mod.zig").UserManager) !void {
         const users = @import("../../../../usermgr/mod.zig");
+        var read = try users.Permission.initOwned(manager.alloc, .table, "*", .read);
+        defer read.deinit(manager.alloc);
+        var tenant = try manager.createUserWithMetadata("tenant-reader", "test-only-password", &.{read}, "{\"tenant_id\":\"alpha\"}");
+        defer tenant.deinit(manager.alloc);
         for ([_][]const u8{ "pk-rewriter", "pk-reader" }) |username| {
             inline for (.{ users.ResourceType.database, users.ResourceType.namespace }) |kind| {
                 var permission = try users.Permission.initOwned(manager.alloc, kind, "*", .admin);
@@ -107,6 +114,7 @@ const Campaign = struct {
             }
         }
         try qualifyPolicies(ctx);
+        try qualifyIndependentInputs(ctx);
     }
     fn qualifyPolicies(ctx: *fixture.Context) !void {
         const api = ctx.metadata.server.owned_public_http_server orelse return error.MissingMetadataPublicApi;
@@ -129,6 +137,80 @@ const Campaign = struct {
         try std.testing.expectEqual(@as(usize, 1), parsed.value.rows.len);
         for (parsed.value.rows[0]) |cell| try std.testing.expectEqualStrings("t1", cell.string);
     }
+    // c1 is shared by t1 and "other". c2 belongs only to t2. No tenant
+    // predicate in the query can mask a missing filter on either input.
+    fn qualifyIndependentInputs(ctx: *fixture.Context) !void {
+        const manager = ctx.metadata.server.owned_public_http_server.?.cfg.user_manager.?;
+        try manager.setRowFilter("pk-reader", "usage_records", "{\"term\":{\"tenant_id\":\"t1\"}}");
+        defer manager.removeRowFilter("pk-reader", "usage_records") catch {};
+        try manager.setRowFilter("pk-reader", "customer_records", "{\"term\":{\"tenant_id\":\"t1\"}}");
+        defer manager.removeRowFilter("pk-reader", "customer_records") catch {};
+        const sql = "SELECT o.id, c.name FROM usage_records o LEFT JOIN customer_records c ON o.customer_id=c.id WHERE o.id IN ('u1','u2') ORDER BY o.id";
+        try expectPair(ctx, sql, "u1", "Ada");
+        // If the right filter runs after the join, the authorized left
+        // row would disappear instead of receiving NULL padding.
+        try manager.setRowFilter("pk-reader", "usage_records", "{\"term\":{\"tenant_id\":\"t2\"}}");
+        try expectPair(ctx, sql, "u2", null);
+        try manager.setRowFilter("pk-reader", "customer_records", "{\"term\":{\"tenant_id\":\"t2\"}}");
+        try expectPair(ctx, sql, "u2", "ad_user");
+    }
+    fn expectPair(ctx: *fixture.Context, sql: []const u8, id: []const u8, name: ?[]const u8) !void {
+        var response = try query(ctx, sql, false, &.{});
+        defer response.deinit(ctx.alloc);
+        if (response.status != 200) std.debug.print("tenant read {s} returned {d} {s}\n", .{ sql, response.status, response.body });
+        try std.testing.expectEqual(@as(u16, 200), response.status);
+        var parsed = try std.json.parseFromSlice(wire.SQLResponse, ctx.alloc, response.body, .{});
+        defer parsed.deinit();
+        const rows = parsed.value.rows;
+        try std.testing.expectEqual(@as(usize, 1), rows.len);
+        try std.testing.expectEqual(@as(usize, 2), rows[0].len);
+        try std.testing.expectEqualStrings(id, rows[0][0].string);
+        if (name) |expected| {
+            try std.testing.expectEqualStrings(expected, rows[0][1].string);
+        } else try std.testing.expect(rows[0][1] == .null);
+    }
+    fn publishTenantPolicy(self: *@This(), ctx: *fixture.Context) !void {
+        const users = @import("../../../../usermgr/mod.zig");
+        const manager = ctx.metadata.server.owned_public_http_server.?.cfg.user_manager.?;
+        var read = try users.Permission.initOwned(ctx.alloc, .table, "*", .read);
+        defer read.deinit(ctx.alloc);
+        var key = try manager.createApiKey("tenant-reader", "tenant-scope", &.{read}, &.{}, null);
+        defer key.deinit(manager.alloc);
+        self.tenant_authorization = try std.fmt.bufPrint(&self.tenant_key, "ApiKey {s}", .{key.encoded});
+        var region = std.heap.ArenaAllocator.init(ctx.alloc);
+        defer region.deinit();
+        const a = region.allocator();
+        const schema = try std.json.parseFromSliceLeaky(Json, a,
+            \\{"storage_mode":"document","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"tenant_id":{"type":"string"},"label":{"type":"string"}}}}}}
+        , .{});
+        const rows = try std.json.parseFromSliceLeaky([]const Row, a,
+            \\[{"key":"a","value":{"tenant_id":"alpha","label":"visible"}},{"key":"b","value":{"tenant_id":"beta","label":"hidden"}}]
+        , .{});
+        try seed(ctx, "tenant_docs", schema, rows);
+        const owner = try fixture.waitServingSchema(ctx, "tenant_docs", 0);
+        try fixture.waitForDonorRoute(ctx.alloc, ctx.io, ctx.metadata, ctx.data, owner.table_id);
+        var admin = ctx.*;
+        admin.headers = ctx.admin_headers;
+        admin.base = ctx.metadata_uri;
+        for ([_][]const u8{
+            "CREATE POLICY app_access ON tenant_docs AS PERMISSIVE FOR ALL TO PUBLIC USING (true) WITH CHECK (true)",
+            "CREATE POLICY tenant_boundary ON tenant_docs AS RESTRICTIVE FOR ALL TO PUBLIC USING (tenant_id = auth_attribute('tenant_id')) WITH CHECK (tenant_id = auth_attribute('tenant_id'))",
+            "ALTER TABLE tenant_docs ENABLE ROW LEVEL SECURITY",
+        }) |ddl| {
+            var response = try client.execute(&admin, ddl, .write_admission);
+            defer response.deinit(ctx.alloc);
+            if (response.status != 200) std.debug.print("tenant policy DDL {s} returned {d} {s}\n", .{ ddl, response.status, response.body });
+            try std.testing.expectEqual(@as(u16, 200), response.status);
+        }
+        _ = try @import("sql_policy_lifecycle_integration_test.zig").waitPublication(ctx, owner.table_id, .active, 0);
+    }
+
+    fn checkTenantPolicy(self: *@This(), ctx: *fixture.Context) !void {
+        var tenant = ctx.*;
+        tenant.reader_headers = &.{.{ .name = "authorization", .value = self.tenant_authorization }};
+        try expectPair(&tenant, "SELECT tenant_id, label FROM tenant_docs ORDER BY label", "alpha", "visible");
+    }
+
     pub fn beforeRestart(self: *@This(), ctx: *fixture.Context) !void {
         try self.credentials.activateWithCatalog(ctx, true);
         var golden = try std.json.parseFromSlice(Golden, ctx.alloc, local.sql_parity_fixtures.join_read_reference, .{ .ignore_unknown_fields = true });
@@ -136,11 +218,14 @@ const Campaign = struct {
         try seed(ctx, "usage_records", golden.value.profile.schema, golden.value.profile.rows);
         for (golden.value.profile.additional_tables) |table| try seed(ctx, table.name, table.schema, table.rows);
         try qualify(ctx);
+        try self.publishTenantPolicy(ctx);
+        try self.checkTenantPolicy(ctx);
     }
-    pub fn afterRestart(_: *@This(), ctx: *fixture.Context) !void {
+    pub fn afterRestart(self: *@This(), ctx: *fixture.Context) !void {
         _ = try fixture.waitServingSchema(ctx, "usage_records", 0);
         _ = try fixture.waitServingSchema(ctx, "customer_records", 0);
         try qualify(ctx);
+        try self.checkTenantPolicy(ctx);
     }
 };
 

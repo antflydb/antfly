@@ -125,12 +125,31 @@ pub const Scope = struct {
     purpose: Purpose = .ordinary,
 };
 
+/// Only carry the tenant identifier. Arbitrary user metadata may include
+/// secrets and is never copied into a storage proof. Invalid values yield
+/// no claim, so policies requiring the attribute deny admission.
+pub fn tenantFromMetadata(a: std.mem.Allocator, metadata: []const u8) !?[]const u8 {
+    if (metadata.len == 0 or std.mem.eql(u8, metadata, "{}")) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, a, metadata, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const tenant = parsed.value.object.get("tenant_id") orelse return null;
+    if (tenant != .string or !validName(tenant.string)) return null;
+    return try a.dupe(u8, tenant.string);
+}
+
 pub const PinnedRoles = struct {
     principal: []const u8,
     /// Read-only view delegation selects policies as this principal while SQL
     /// expressions/settings continue to observe the authenticated caller.
     policy_principal: ?[]const u8 = null,
     setting_principal: ?[]const u8 = null,
+    tenant_id: ?[]const u8 = null,
+    /// Exclusive expiration of a verified upstream credential, if any.
+    expires_before: ?i64 = null,
     roles: []const []const u8,
     /// Canonical UUID hex authenticated by SQL catalog admission. Native
     /// Casbin role strings cannot manufacture these typed claims.
@@ -143,6 +162,7 @@ pub const Payload = struct {
     principal: []const u8,
     policy_principal: ?[]const u8 = null,
     setting_principal: ?[]const u8 = null,
+    tenant_id: ?[]const u8 = null,
     roles: []const []const u8,
     /// Canonical UUID hex authenticated by SQL catalog admission. Native
     /// Casbin role strings cannot manufacture these typed claims.
@@ -158,6 +178,26 @@ pub const Payload = struct {
     purpose: Purpose = .ordinary,
 
     pub fn jsonStringify(self: Payload, writer: anytype) !void {
+        // Preserve the canonical wire shape of existing proofs without
+        // attributes. Older readers reject unknown claims.
+        if (self.tenant_id != null) return writer.write(.{
+            .partition = self.partition,
+            .principal = self.principal,
+            .policy_principal = self.policy_principal,
+            .setting_principal = self.setting_principal,
+            .tenant_id = self.tenant_id,
+            .roles = self.roles,
+            .sql_roles = self.sql_roles,
+            .auth_revision = self.auth_revision,
+            .table_id = self.table_id,
+            .table = self.table,
+            .database = self.database,
+            .policy_generation = self.policy_generation,
+            .catalog_epoch = self.catalog_epoch,
+            .access = self.access,
+            .expires = self.expires,
+            .purpose = self.purpose,
+        });
         if (self.partition != null) return writer.write(.{ .partition = self.partition, .principal = self.principal, .policy_principal = self.policy_principal, .setting_principal = self.setting_principal, .roles = self.roles, .sql_roles = self.sql_roles, .auth_revision = self.auth_revision, .table_id = self.table_id, .table = self.table, .database = self.database, .policy_generation = self.policy_generation, .catalog_epoch = self.catalog_epoch, .access = self.access, .expires = self.expires, .purpose = self.purpose });
         if (self.sql_roles.len != 0) return writer.write(.{
             .principal = self.principal,
@@ -245,12 +285,18 @@ pub fn sign(
     if (pinned.policy_principal) |principal| {
         if (!validName(principal) or scope.access != .read) return error.InvalidRowPolicyPrincipal;
     }
+    if (pinned.tenant_id) |tenant| if (!validName(tenant)) return error.InvalidRowPolicyPrincipal;
     if (pinned.setting_principal) |principal| if (!validName(principal)) return error.InvalidRowPolicyPrincipal;
-    const expires = try std.math.add(i64, now_seconds, ttl_seconds);
+    const deadline = try std.math.add(i64, now_seconds, ttl_seconds);
+    const expires = if (pinned.expires_before) |end| blk: {
+        if (end <= now_seconds) return error.RowPolicyAuthenticationRequired;
+        break :blk @min(deadline, end - 1);
+    } else deadline;
     const payload = try std.json.Stringify.valueAlloc(alloc, Payload{
         .principal = pinned.principal,
         .policy_principal = pinned.policy_principal,
         .setting_principal = pinned.setting_principal,
+        .tenant_id = pinned.tenant_id,
         .roles = pinned.roles,
         .sql_roles = pinned.sql_roles,
         .auth_revision = pinned.auth_revision,
@@ -346,6 +392,7 @@ fn requireScope(value: Payload, scope: Scope, now_seconds: i64) !void {
     if (value.policy_principal) |principal| {
         if (!validName(principal) or value.access != .read) return error.Forbidden;
     }
+    if (value.tenant_id) |tenant| if (!validName(tenant)) return error.Forbidden;
     if (value.setting_principal) |principal| if (!validName(principal)) return error.Forbidden;
 }
 
@@ -408,6 +455,7 @@ test "role proof binds principal, table, policy epoch, signer and expiry" {
     try std.testing.expectEqual(@as(usize, 2), verified.value.roles.len);
     const legacy = try std.json.Stringify.valueAlloc(alloc, verified.value, .{});
     defer alloc.free(legacy);
+    try std.testing.expect(std.mem.indexOf(u8, legacy, "tenant_id") == null);
     try std.testing.expect(std.mem.indexOf(u8, legacy, "policy_principal") == null);
     try std.testing.expect(std.mem.indexOf(u8, legacy, "setting_principal") == null);
     try std.testing.expectError(error.Forbidden, verify(alloc, key, "cluster-a", .{ .table_id = 41, .table = "other", .database = "main", .policy_generation = 8, .catalog_epoch = 31 }, 100, token));
@@ -521,4 +569,20 @@ test "partition scoped role proof binds child owner and immutable routing genera
     changed = scope;
     changed.table_id += 1;
     try std.testing.expectError(error.InvalidRowPolicyPrincipal, sign(a, key, "cluster-a", .{ .principal = "alice", .roles = &.{}, .auth_revision = 1 }, changed, 100));
+}
+
+test "SQL privileges signed tenant is a single validated metadata string" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "", "{}", "null", "{\"tenant_id\":false}", "{\"tenant_id\":[\"a\"]}", "{\"tenant_id\":\"\"}", "{\"tenant_id\":\"A\",\"tenant_id\":\"B\"}" }) |bad| {
+        try std.testing.expect(try tenantFromMetadata(a, bad) == null);
+    }
+    const tenant = (try tenantFromMetadata(a, "{\"tenant_id\":\"A\",\"unrelated_secret\":\"hidden\"}")).?;
+    defer a.free(tenant);
+    const scope: Scope = .{ .table_id = 41, .table = "orders", .database = "main", .policy_generation = 8, .catalog_epoch = 31 };
+    const key = "1234567890abcdef1234567890abcdef";
+    const token = try sign(a, key, "cluster-a", .{ .principal = "alice", .roles = &.{}, .auth_revision = 5, .tenant_id = tenant }, scope, 100);
+    defer a.free(token);
+    var verified = try verify(a, key, "cluster-a", scope, 100, token);
+    defer verified.deinit();
+    try std.testing.expectEqualStrings("A", verified.value.tenant_id.?);
 }

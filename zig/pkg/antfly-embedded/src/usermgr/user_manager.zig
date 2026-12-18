@@ -1364,7 +1364,10 @@ pub const UserManager = struct {
             }
         }.less);
         if (expected_roles) |digest| if (!std.meta.eql(digest, sortedRoleDigest(role_views[0..role_count]))) return error.Forbidden;
+        const tenant = try authority.tenantFromMetadata(alloc, self.user_metadata.get(authenticated_username) orelse "");
+        defer if (tenant) |value| alloc.free(value);
         return authority.sign(alloc, secret, issuer, .{
+            .tenant_id = tenant,
             .principal = authenticated_username,
             .policy_principal = if (delegation) |value| (if (value.invoker) null else value.owner) else null,
             .setting_principal = if (delegation != null and std.mem.startsWith(u8, credential_principal, "api-key:")) credential_principal else null,
@@ -1772,18 +1775,19 @@ pub const UserManager = struct {
         if (delegation.required == 0 or delegation.roles.len > authority.maximum_roles) return error.RowPolicyAuthenticationRequired;
         if ((scope.purpose.requiresWritePermission() or scope.access == .write) and delegation.required & mutation_mask == 0) return error.Forbidden;
         if ((scope.purpose == .ordinary and scope.access == .read or scope.purpose.requiresSelectPermission()) and delegation.required & sql.Access.bit(.select) == 0) return error.Forbidden;
+        var region = std.heap.ArenaAllocator.init(alloc);
+        defer region.deinit();
+        const a = region.allocator();
         const snapshot = blk: {
             var receiver = try self.io_borrow.receive();
             const io = receiver.io();
             self.mutation_mutex.lockUncancelable(io);
             defer self.mutation_mutex.unlock(io);
             if (!self.sqlCredentialPermitsUnlocked(io, username, delegation.principal_instance, credential, logical_table, delegation.required)) return error.Forbidden;
-            break :blk .{ .roles = try self.getRolesForUser(username), .revision = self.role_revision };
+            const tenant = try authority.tenantFromMetadata(a, self.user_metadata.get(username) orelse "");
+            break :blk .{ .roles = try self.getRolesForUser(username), .revision = self.role_revision, .tenant = tenant };
         };
         defer freeOwnedStrings(self.alloc, snapshot.roles);
-        var region = std.heap.ArenaAllocator.init(alloc);
-        defer region.deinit();
-        const a = region.allocator();
         var roles: std.ArrayList([]const u8) = .empty;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         for (snapshot.roles) |role| {
@@ -1809,7 +1813,7 @@ pub const UserManager = struct {
                 return std.mem.order(u8, left, right) == .lt;
             }
         }.less);
-        return authority.sign(alloc, secret, issuer, .{ .principal = username, .roles = roles.items, .sql_roles = sql_roles.items, .auth_revision = snapshot.revision }, scope, now_seconds);
+        return authority.sign(alloc, secret, issuer, .{ .principal = username, .tenant_id = snapshot.tenant, .roles = roles.items, .sql_roles = sql_roles.items, .auth_revision = snapshot.revision }, scope, now_seconds);
     }
 
     /// Recheck the restrictions attached to an already authenticated durable

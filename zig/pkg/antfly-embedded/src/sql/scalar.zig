@@ -859,12 +859,13 @@ pub const Function = enum {
     has_schema_privilege,
     pg_get_serial_sequence,
     pg_get_expr,
+    auth_attribute,
 
     pub fn volatility(self: Function) Volatility {
         if (@import("advisory_effects.zig").function(@tagName(self)) != null) return .@"volatile";
         return switch (self) {
             .@"$routine", .ai_decide, .ai_choice, .ai_score, .ai_probability, .gen_random_uuid, .uuidv7, .nextval, .currval, .lastval, .setval, .pg_current_xact_id => .@"volatile",
-            .now, .transaction_timestamp, .@"$current_timestamp", .@"$current_date", .@"$current_user", .current_setting, .date_part, .extract, .date_trunc, .to_jsonb, .jsonb_build_object, .concat, .concat_ws, .current_schemas, .col_description, .pg_get_serial_sequence, .has_schema_privilege, .pg_current_wal_lsn => .stable,
+            .now, .transaction_timestamp, .@"$current_timestamp", .@"$current_date", .@"$current_user", .auth_attribute, .current_setting, .date_part, .extract, .date_trunc, .to_jsonb, .jsonb_build_object, .concat, .concat_ws, .current_schemas, .col_description, .pg_get_serial_sequence, .has_schema_privilege, .pg_current_wal_lsn => .stable,
             else => .immutable,
         };
     }
@@ -4200,7 +4201,7 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         .array_length, .array_lower, .array_upper => count == 2,
         .ai_decide, .ai_probability => count == 3,
         .ai_choice, .ai_score => count == 4,
-        .abs, .lower, .upper, .length, .octet_length, .ceil, .floor, .sign, .sqrt, .to_timestamp, .current_setting, .to_jsonb, .bit_length, .jsonb_typeof, .reverse, .ascii, .chr => count == 1,
+        .abs, .lower, .upper, .length, .octet_length, .ceil, .floor, .sign, .sqrt, .to_timestamp, .auth_attribute, .current_setting, .to_jsonb, .bit_length, .jsonb_typeof, .reverse, .ascii, .chr => count == 1,
         .round, .trunc => count == 1 or count == 2,
         .concat_ws => count >= 2,
         .jsonb_build_object => count % 2 == 0,
@@ -4886,6 +4887,11 @@ const Binder = struct {
                 }
 
                 if (function == .@"$current_user") break :blk .{ .kind = .string, .nullable = false };
+                if (function == .auth_attribute) {
+                    const name = call.args[0];
+                    if (name.* != .literal or name.literal != .string or !std.mem.eql(u8, name.literal.string, "tenant_id")) return error.UnsupportedSqlShape;
+                    break :blk .{ .kind = .string, .nullable = false };
+                }
                 if (function == .current_setting) {
                     const name = call.args[0];
                     if (name.* != .literal or name.literal != .string) return error.UnsupportedSqlShape;
@@ -5307,6 +5313,14 @@ const Binder = struct {
                 break :blk .{ .call = .{ .function = function, .args = args } };
             }
 
+            if (function == .auth_attribute) {
+                // The only admitted argument is a static tenant_id. Store
+                // the opcode, never the binding user's value, in the catalog.
+                if (call.args.len != 1 or call.args[0].* != .literal or call.args[0].literal != .string or
+                    !std.mem.eql(u8, call.args[0].literal.string, "tenant_id")) return error.UnsupportedSqlShape;
+                _ = self.settings orelse return error.SettingCatalogUnavailable;
+                break :blk .{ .call = .{ .function = function, .args = &.{} } };
+            }
             if (function == .@"$current_user") {
                 if (self.allow_unresolved) break :blk .{ .literal = .{ .string = "" } };
                 _ = self.settings orelse return error.SettingCatalogUnavailable;
@@ -6770,6 +6784,10 @@ const Evaluator = struct {
                     }
                     if (self.limits.decision_demand) |demand| demand.* = .{ .instruction = index, .destination = if (self.limits.decision_values) |values| @constCast(&values[index]) else null, .function = desc.function, .args = args };
                     return error.DecisionNotEvaluated;
+                }
+                if (call.function == .auth_attribute) {
+                    const view = self.program.settings orelse return error.SettingCatalogUnavailable;
+                    break :blk Datum.json(.{ .string = view.policy_tenant orelse return error.RowPolicyAuthenticationRequired });
                 }
                 if (call.function == .@"$current_user") {
                     const view = self.program.settings orelse return error.SettingCatalogUnavailable;

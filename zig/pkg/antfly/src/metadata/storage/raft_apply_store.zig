@@ -22944,7 +22944,12 @@ pub const RaftApplyStore = struct {
         var parsed = try @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(a, table.schema_json);
         defer parsed.deinit(a);
         const native = try @import("antfly_local_sources").schema_mod.deriveRuntimeTableSchema(a, parsed);
-        if (native.storage_mode != .relational) return error.RowPolicyCatalogChanged;
+        // Only primary document images are qualified for policies. Derived
+        // postings, graph artifacts and external sources need independent
+        // admission before the result set can be ranked or materialized.
+        if (native.storage_mode == .document and (parsed.sql_partition != null or
+            artifacts.graph or artifacts.unsupported or native.external_base_source != null))
+            return error.RowPolicyUnsupported;
         // Search-capable scalar schema fields do not open a search API. The
         // artifact whitelist above and native raw-search gate enforce that.
         // The policy row evaluator must still understand every typed column.
