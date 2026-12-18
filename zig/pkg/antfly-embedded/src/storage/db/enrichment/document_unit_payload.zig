@@ -145,6 +145,7 @@ fn matches(comptime T: type, expected: T, actual: std.json.Value) bool {
             break :blk true;
         },
         .array => |array| blk: {
+            if (array.child == u8 and actual == .string) break :blk std.mem.eql(u8, &expected, actual.string);
             if (actual != .array or array.len != actual.array.items.len) break :blk false;
             for (expected, actual.array.items) |value, other| if (!matches(array.child, value, other)) break :blk false;
             break :blk true;
@@ -249,6 +250,12 @@ fn validateFormatMirrors(object: std.json.ObjectMap, provenance: std.json.Object
             std.mem.eql(u8, reflected_name, "tables_json") or std.mem.eql(u8, reflected_name, "text") or std.mem.eql(u8, reflected_name, "method") or
             std.mem.eql(u8, reflected_name, "char_start") or std.mem.eql(u8, reflected_name, "char_end") or std.mem.eql(u8, reflected_name, "transcript_spans");
         if (!excluded) {
+            if (comptime std.mem.eql(u8, reflected_name, "ocr_recovery")) {
+                if (format.get(reflected_name)) |item| {
+                    if (!matches(field_type, unit.ocr_recovery, item)) return error.InvalidDocumentExtractionManifest;
+                } else if (unit.ocr_recovery != null) return error.InvalidDocumentExtractionManifest;
+                continue;
+            }
             if (comptime std.mem.eql(u8, reflected_name, "page_review")) {
                 if (format.get(reflected_name)) |item| {
                     if (!matches(field_type, unit.page_review, item)) return error.InvalidDocumentExtractionManifest;
@@ -256,11 +263,11 @@ fn validateFormatMirrors(object: std.json.ObjectMap, provenance: std.json.Object
             } else if (comptime std.mem.eql(u8, reflected_name, "reader_model") or std.mem.eql(u8, reflected_name, "reader_revision")) {
                 if (format.get(reflected_name)) |item| {
                     if (!matches(field_type, @field(unit, reflected_name), item)) return error.InvalidDocumentExtractionManifest;
-                } else if (version == .v8 or version == .v9 or version == .v10) return error.InvalidDocumentExtractionManifest;
+                } else if (version == .v8 or version == .v9 or version == .v10 or (version == .v11 and @field(unit, reflected_name) != null)) return error.InvalidDocumentExtractionManifest;
             } else if (comptime std.mem.eql(u8, reflected_name, "reader_provenance_json")) {
                 if (format.get(reflected_name)) |item| {
                     if (!matches(field_type, unit.reader_provenance_json, item)) return error.InvalidDocumentExtractionManifest;
-                } else if (version == .v10) return error.InvalidDocumentExtractionManifest;
+                } else if (version == .v10 or (version == .v11 and unit.reader_provenance_json != null)) return error.InvalidDocumentExtractionManifest;
             } else if (comptime std.mem.eql(u8, reflected_name, "ocr_render_policy")) {
                 if (version != .v5 and !matches(field_type, unit.ocr_render_policy, format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
             } else if (!matches(field_type, @field(unit, reflected_name), format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
@@ -365,6 +372,7 @@ pub fn encodeWithTransitionAlloc(alloc: Allocator, doc_key: []const u8, artifact
         .ocr_embedded_quality = unit.ocr_embedded_quality,
         .quality = quality,
         .ocr_output_quality = unit.ocr_output_quality,
+        .ocr_recovery = unit.ocr_recovery,
         .ocr_confidence = unit.ocr_confidence,
         .ocr_bbox = unit.ocr_bbox,
         .transcript_confidence = unit.transcript_confidence,
@@ -398,6 +406,7 @@ pub fn encodeWithTransitionAlloc(alloc: Allocator, doc_key: []const u8, artifact
             .ocr_embedded_quality = unit.ocr_embedded_quality,
             .quality = quality,
             .ocr_output_quality = unit.ocr_output_quality,
+            .ocr_recovery = unit.ocr_recovery,
             .ocr_confidence = unit.ocr_confidence,
             .ocr_bbox = unit.ocr_bbox,
             .transcript_used = unit.transcript_used,
@@ -442,6 +451,7 @@ pub fn encodeWithTransitionAlloc(alloc: Allocator, doc_key: []const u8, artifact
                 .ocr_trigger_reasons = unit.ocr_trigger_reasons,
                 .ocr_embedded_quality = unit.ocr_embedded_quality,
                 .ocr_output_quality = unit.ocr_output_quality,
+                .ocr_recovery = unit.ocr_recovery,
                 .ocr_confidence = unit.ocr_confidence,
                 .ocr_bbox = unit.ocr_bbox,
                 .transcript_used = unit.transcript_used,
@@ -608,6 +618,22 @@ test "ordered artifact inventory typed unit payload validates offsets before acc
         defer alloc.free(encoded);
         try std.testing.expectError(error.InvalidDocumentExtractionManifest, decodeAlloc(alloc, encoded, identity));
     }
+}
+
+test "OCR resume recovery diagnostics survive storage and detect tampering" {
+    const a = std.testing.allocator;
+    var unit = extraction.Unit{ .unit_id = @constCast("page:1"), .unit_type = @constCast("page"), .method = @constCast("ocr_text"), .text = @constCast("a"), .ocr_recovery = extraction.Recovery.init("test/reader", 2, .regions, .failed) };
+    const fp = try fingerprints.fingerprintAlloc(a, unit);
+    defer a.free(fp);
+    const raw = try encodeAlloc(a, "doc", "units", unit, fp, "input", "application/pdf", .{ .range_id = "range:0" });
+    defer a.free(raw);
+    var saved = try decodeAlloc(a, raw, .{ .document = "doc", .producer = "units", .unit = unit.unit_id });
+    defer saved.deinit();
+    try std.testing.expectEqualDeep(unit.ocr_recovery, saved.unit.ocr_recovery);
+    unit.ocr_recovery.?.calls = 1;
+    try std.testing.expect(!try fingerprints.matchesPersistedFingerprint(a, unit, fp));
+    unit.ocr_recovery = null;
+    try std.testing.expect(!try fingerprints.matchesPersistedFingerprint(a, unit, fp));
 }
 
 test "OCR sampling unit payload roundtrip authenticates rendering policy" {

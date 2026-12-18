@@ -97,7 +97,7 @@ const linked_storage = @import("storage_source_options").control_only;
 pub const row_protocol = protocol.batch_row_producer_protocol_version;
 pub const transaction_protocol = protocol.batch_nonhistory_producer_protocol_version;
 pub const retirement_protocol = protocol.batch_sql_drop_control_protocol_version;
-pub const decoder_version = protocol.batch_split_destination_protocol_version;
+pub const decoder_version = protocol.batch_ocr_recovery_protocol_version;
 const restore_protocol = protocol.batch_document_retirement_protocol_version;
 const restore = local.storage_db_restore_staging_contract;
 
@@ -1352,7 +1352,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const encoded = try runtime.DataServer.encodeAdmittedTableBatch(a, binding.table, proposal, required, time, descriptor.view());
             defer a.free(encoded);
             try self.peer.validateProposalSize(encoded.len);
-            const destination_protocol = protocol.batch_split_destination_protocol_version;
+            const destination_protocol = @max(required, protocol.batch_split_destination_protocol_version);
             if (active < destination_protocol) {
                 try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, destination_protocol });
                 const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(a, binding.table, destination_protocol);
