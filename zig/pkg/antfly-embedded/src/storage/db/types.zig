@@ -6676,6 +6676,8 @@ pub fn validateContextDependencyCommand(req: BatchRequest) !void {
     }
 }
 
+pub const validateResolverReviewCommand = @import("resolver_review.zig").validateRequest;
+
 /// A LEANN record is a standalone private command: it carries no other
 /// effect, so replicas never apply part of a batch.
 pub fn validateLeannRecordCommand(req: BatchRequest) !void {

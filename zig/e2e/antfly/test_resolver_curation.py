@@ -21,6 +21,11 @@ from uuid import uuid4
 
 import pytest
 import requests
+from helpers import read_committed_document
+from test_backup_restore import both_replication_backends
+from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
+
+three_by_three_backup_cluster = _cluster_fixture
 
 # Server ownership is dynamic/direct, outside static fixture inference.
 pytestmark = pytest.mark.e2e_resource("antfly_process")
@@ -111,7 +116,22 @@ def test_entity_progress_discards_partial_snapshot_on_catalog_change(monkeypatch
 
 
 def test_entity_curation_namespace_wait_and_resolver_routes(stateful_api):
-    api = stateful_api
+    _assert_entity_curation(stateful_api)
+
+
+@both_replication_backends
+def test_distributed_entity_curation_survives_cold_majorities(
+    three_by_three_backup_cluster, replicated_api
+):
+    try:
+        _assert_entity_curation(replicated_api, cluster=three_by_three_backup_cluster)
+    except (AssertionError, requests.RequestException) as exc:
+        raise AssertionError(
+            f"{exc}\n{three_by_three_backup_cluster.debug_logs()}"
+        ) from exc
+
+
+def _assert_entity_curation(api, *, cluster=None):
     suffix = uuid4().hex[:8]
     destination = f"curation_entities_{suffix}"
     sources = [f"curation_notes_{suffix}", f"curation_memory_{suffix}"]
@@ -167,9 +187,34 @@ def test_entity_curation_namespace_wait_and_resolver_routes(stateful_api):
         api.post(f"{proposals}/{proposal_id}:reject", {})
     key = quote("concept/alpha", safe="")
     entity = f"/tables/{destination}/entities/{key}"
-    wait = {"timeout_ms": 5000}
-    merged = api.post(entity + ":merge", {"into": "concept/beta", "wait": wait})
-    assert merged["complete"] and merged["applied"], merged
+
+    def correct(action, revision, *, subject="concept/alpha", **options):
+        target = f"/tables/{destination}/entities/{quote(subject, safe='')}"
+        response = api._request(
+            "POST", f"{target}:{action}", {"wait": {"timeout_ms": 5000}, **options}
+        )
+        response.raise_for_status()
+        result = response.json()
+        assert result["complete"], result
+        assert [ns["revision"] for ns in result["namespaces"]] == [revision], result
+        if cluster is None or result["applied"]:
+            assert result["applied"] and response.status_code == 200, result
+            return result
+
+        # A 202 acknowledges the correction. Observe all consumers of this
+        # revision through the paginated progress API without resubmitting it.
+        assert response.status_code == 202 and result["progress_url"], result
+        deadline = time.monotonic() + 30
+        while True:
+            progress = _entity_progress(api, destination, subject)
+            assert len(progress) == len(sources), progress
+            assert all(row["revision"] == revision for row in progress), progress
+            if all(row["applied"] for row in progress):
+                return result
+            assert time.monotonic() < deadline, f"{action} stalled: {progress!r}"
+            time.sleep(0.25)
+
+    merged = correct("merge", 1, into="concept/beta")
     # Destination-owned policy is metadata, never an index or public config.
     assert "_resolver_namespaces" not in str(api.get_table(destination))
     assert "_resolver_namespaces" not in str(api.get(f"/tables/{destination}/indexes"))
@@ -184,10 +229,8 @@ def test_entity_curation_namespace_wait_and_resolver_routes(stateful_api):
     for source in sources:
         rendered = api.post(f"/tables/{source}/resolvers/concepts:render", mention)
         assert rendered["key"] == "concept/beta"
-    undone = api.post(entity + ":unmerge", {"pin_distinct": True, "wait": wait})
-    assert undone["complete"] and undone["applied"], undone
-    suppressed = api.post(entity + ":suppress", {"wait": wait})
-    assert suppressed["complete"] and suppressed["applied"], suppressed
+    correct("unmerge", 2, pin_distinct=True)
+    suppressed = correct("suppress", 3)
     for source in sources:
         assert api.post(f"/tables/{source}/resolvers/concepts:render", mention)[
             "suppressed"
@@ -202,8 +245,7 @@ def test_entity_curation_namespace_wait_and_resolver_routes(stateful_api):
     redirects = api.get(entity + "/redirects")
     assert redirects["atomicity"] == "namespace"
     assert len(redirects["results"]) == 1
-    restored = api.post(entity + ":unsuppress", {"wait": wait})
-    assert restored["complete"] and restored["applied"], restored
+    correct("unsuppress", 4)
     for source in sources:
         resolver = f"/tables/{source}/resolvers/concepts"
         state = api.get(resolver)
@@ -226,14 +268,17 @@ def test_entity_curation_namespace_wait_and_resolver_routes(stateful_api):
         "POST", resolver + "/redirects", {"from": "concept/zeta", "to": "concept/eta"}
     )
     assert rejected.status_code == 409, rejected.text
-    zeta = f"/tables/{destination}/entities/" + quote("concept/zeta", safe="")
-    api.post(zeta + ":merge", {"into": "concept/eta", "wait": wait})
-    decision = api.post(zeta + ":unmerge", {"pin_distinct": True, "wait": wait})
+    correct("merge", 5, subject="concept/zeta", into="concept/eta")
+    decision = correct("unmerge", 6, subject="concept/zeta", pin_distinct=True)
     assert decision["changed"], decision
     assert api.get(resolver + "/redirects")["redirects"] == []
 
     proposals = f"/tables/{destination}/curation/proposals"
     proposed = api.post(proposals, {"action": "suppress", "key": "concept/alpha"})
+    if cluster is not None:
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        api = type(api)(api.s, cluster.data_api_urls[1], None)
     for prefix in ("", "/databases/default/namespaces/public"):
         route = prefix + proposals
         page = api.get(route + "?state=open&action=suppress&limit=1")
@@ -246,16 +291,34 @@ def test_entity_curation_namespace_wait_and_resolver_routes(stateful_api):
 @pytest.mark.parametrize("raft", [False, True], ids=["standalone", "raft"])
 @pytest.mark.parametrize("promote", [False, True], ids=["resolution", "promotion"])
 def test_curator_review_decisions_survive_restart(request, monkeypatch, raft, promote):
+    if raft:
+        monkeypatch.setenv("ANTFLY_E2E_STATEFUL_RAFT", "1")
+    _assert_review_decisions(request.getfixturevalue("stateful_api"), promote)
+
+
+@both_replication_backends
+@pytest.mark.parametrize("promote", [False, True], ids=["resolution", "promotion"])
+def test_distributed_curator_review_decisions_survive_restart(
+    three_by_three_backup_cluster, replicated_api, promote
+):
+    _assert_review_decisions(
+        replicated_api, promote, cluster=three_by_three_backup_cluster
+    )
+
+
+def _assert_review_decisions(api, promote, *, cluster=None):
     import json
 
     from helpers import wait_until
 
-    if raft:
-        monkeypatch.setenv("ANTFLY_E2E_STATEFUL_RAFT", "1")
-    api = request.getfixturevalue("stateful_api")
+    logs = cluster.debug_logs if cluster is not None else api.debug_logs
     suffix = uuid4().hex[:8]
     destination, source = f"review_entities_{suffix}", f"review_sources_{suffix}"
     api.create_table(destination)
+    if cluster is not None:
+        read_committed_document(
+            api, f"/tables/{destination}/documents/concept%2Falpha", 404
+        )
     api.batch_write(
         destination,
         inserts={
@@ -351,9 +414,7 @@ def test_curator_review_decisions_survive_restart(request, monkeypatch, raft, pr
             reviews[:] = all_reviews()
             return bool(reviews)
 
-        assert wait_until(pending_review, timeout_s=30, interval_s=0.1), (
-            api.debug_logs()[-16000:]
-        )
+        assert wait_until(pending_review, timeout_s=30, interval_s=0.1), logs()[-16000:]
         review_id = quote(reviews[0]["id"], safe="")
         accepted = api.post(
             resolver + "/reviews/" + review_id,
@@ -384,10 +445,31 @@ def test_curator_review_decisions_survive_restart(request, monkeypatch, raft, pr
             decision_applied, timeout_s=30, interval_s=0.1
         ), (
             json.dumps({"accepted": accepted, "resolver": api.get(resolver)})
-            + api.debug_logs()[-16000:]
+            + logs()[-16000:]
         )
         assert all_reviews() == []
-    api.restart_server()
+    if cluster is None:
+        api.restart_server()
+    else:
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        api = type(api)(api.s, cluster.data_api_urls[1], None)
+
+        # A cold quorum may have no elected leader or assigned worker yet.
+        # Retry only the observation, never the decision or an incorrect value.
+        def recovered_reviews():
+            try:
+                return all_reviews()
+            except requests.HTTPError as exc:
+                if exc.response is None or exc.response.status_code != 503:
+                    raise
+                return None
+
+        recovered = wait_until(
+            recovered_reviews, timeout_s=40, ready_when=lambda value: value is not None
+        )
+        assert recovered == [], (recovered, logs()[-16000:])
+        return
     assert all_reviews() == []
 
 

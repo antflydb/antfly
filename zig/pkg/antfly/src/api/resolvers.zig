@@ -454,7 +454,7 @@ pub fn failureStatus(err: anyerror) u16 {
         error.Forbidden, error.RowPolicyAuthenticationRequired, error.RowPolicyUnsupported, error.RowPolicyCatalogChanged => 403,
         error.Busy, error.WriterLocked, error.CapacityExhausted, error.ResourceBudgetExceeded => 429,
         error.Conflict, error.ResolverCurationConflict, error.ResolverNamespaceMigrationConflict, error.ResolverNamespaceCurationRequired, error.TableGenerationChanged, error.CatalogGenerationChanged, error.TableLifecycleConflict, error.TableTransitionActive, error.ObjectTableDefinitionConflict => 409,
-        error.GroupLeaderUnavailable, error.HttpExecutorUnavailable, error.MetadataMutationOutcomeUnknown, error.StorageUnavailable, error.UnknownGroup, error.NotLeader, error.LeaderUnavailable, error.ProposalDropped, error.Unavailable, error.ResourceTemporarilyUnavailable => 503,
+        error.ConnectionRefused, error.MetadataSnapshotUnavailable, error.StorageReadTemporarilyUnavailable, error.GroupLeaderUnavailable, error.HttpExecutorUnavailable, error.MetadataMutationOutcomeUnknown, error.StorageUnavailable, error.UnknownGroup, error.NotLeader, error.LeaderUnavailable, error.ProposalDropped, error.Unavailable, error.ResourceTemporarilyUnavailable => 503,
         error.ResolverIdentityActive => 409,
         error.UnsupportedOperation, error.MethodNotAllowed => 405,
         error.InvalidCharacter, error.InvalidPadding, error.InvalidLength, error.InvalidResolverDistinctPair, error.InvalidResolverCurationRequest, error.InvalidResolverSuppression, error.InvalidResolverCurationKey, error.ResolverCurationLimitExceeded, error.ResolverRedirectExists, error.SuppressedResolverRedirectTarget, error.ResolverDistinctPair, error.InvalidResolverAlias, error.InvalidResolverAliasCycle, error.ResolverMergeNamespaceChange, error.InvalidArgument, error.InvalidResolverCurationVersion, error.SyntaxError, error.UnexpectedToken, error.UnknownField, error.MissingField, error.InvalidNumber, error.Overflow, error.InvalidEnumTag => 400,
@@ -1827,6 +1827,13 @@ test "resolver curation HTTP policy pages share immutable profile references and
     try std.testing.expectEqual(@as(usize, 10000), server.source.aliases);
     try std.testing.expectEqual(@as(usize, 0), server.source.references);
     try std.testing.expectEqual(@as(usize, 7), server.source.text_pages);
+}
+
+test "resolver curation HTTP exposes unavailable worker routes as temporary" {
+    try std.testing.expectEqual(@as(u16, 503), failureStatus(error.ConnectionRefused));
+    try std.testing.expectEqual(@as(u16, 503), failureStatus(error.MetadataSnapshotUnavailable));
+    try std.testing.expectEqual(@as(u16, 503), failureStatus(error.StorageReadTemporarilyUnavailable));
+    try std.testing.expectEqual(@as(u16, 409), failureStatus(error.ResolverCurationConflict));
 }
 
 test "resolver curation HTTP routes keep encoded keys inside one resource and classify reads" {

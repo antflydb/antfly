@@ -2311,6 +2311,19 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.UnsupportedTableCommand;
                 try local.api_internal_batch.validateRowPolicyPublicationRequest(req);
                 if (install.table_id != fence.table_id or install.owner_group_id != group) return error.TopologyChanged;
+            } else if (req.resolver_review) |command| {
+                // A curator submits a user decision. Its ordered comparison
+                // fences the source hash, policy, revision and prior override.
+                if (self.binding.native_first or req.sync_level != .write or work_token != null or
+                    identity != null or fence.protocol == metadata.CatalogRouteFence.decision_protocol)
+                    return error.UnsupportedTableCommand;
+                try types.validateResolverReviewCommand(req);
+                const expected = fence.route.identity_namespace;
+                if (!local.storage_db_artifact_publication.namespaceFromBytes(command.namespace).eql(.{
+                    .table_id = expected.table_id,
+                    .shard_id = expected.shard_id,
+                    .range_id = expected.range_id,
+                })) return error.IdentityNamespaceMismatch;
             } else if (req.context_dependency) |command| {
                 if (self.binding.native_first or req.sync_level != .write or identity != null or fence.protocol == metadata.CatalogRouteFence.decision_protocol)
                     return error.UnsupportedTableCommand;
@@ -2700,6 +2713,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     }
                     const online_merge = if (work.control) |private| private.* == .merge else false;
                     const record = try self.checkRouting(table, fence, &routing, req, work.control, work.ordered_control != null);
+                    if (req.resolver_review) |command| {
+                        const key = try command.ownerDocumentAlloc(a);
+                        defer a.free(key);
+                        try checkKey(&routing, fence, key);
+                    }
                     if (req.group_source) |command| {
                         const key = try command.routeAlloc(a);
                         defer a.free(key);
@@ -2798,7 +2816,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         else
                             row_protocol;
                         break :required_version @max(minimum, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req));
-                    } else if (isDagActivationCommand(req) or req.leann_record != null or req.graph_endpoint_cleanup or req.transaction != null or req.relational_topology != null or req.relational_generation_gc != null or req.relational_index_owner_control != null)
+                    } else if (isDagActivationCommand(req) or req.resolver_review != null or req.leann_record != null or req.graph_endpoint_cleanup or req.transaction != null or req.relational_topology != null or req.relational_generation_gc != null or req.relational_index_owner_control != null)
                         writeProtocol(req, try requiredBatchProtocol(a, req))
                     else
                         writeProtocol(req, 0);
@@ -3052,7 +3070,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try cut.validate(command.admission);
                     if (command.operation != .close) try cut.requireExecuting(command.admission);
                 }
-            } else if (req.split_transition == null and req.row_policy_publication == null and req.relational_index_owner_control == null and req.leann_record == null and !req.graph_endpoint_cleanup and !isDagActivationCommand(req) and
+            } else if (req.split_transition == null and req.row_policy_publication == null and req.relational_index_owner_control == null and req.resolver_review == null and req.leann_record == null and !req.graph_endpoint_cleanup and !isDagActivationCommand(req) and
                 (req.replicationSourcePermit() == null or req.externalDecisionControlOwner() == null))
             {
                 proposal.document_version_scheme = req.admittedDocumentVersionScheme(true);
@@ -4135,7 +4153,7 @@ fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {
     // preparation does not leave the surviving quorum unable to roll it back.
     if (req.split_transition != null or req.split_checkpoint != null) return protocol.batch_split_cancel_protocol_version;
     if (req.row_policy_publication != null) return @max(row_protocol, forwarding.graphTransactionProtocol(req) orelse 0);
-    if (req.context_dependency != null or req.group_source != null or req.leann_record != null or req.graph_endpoint_cleanup or isDagActivationCommand(req) or req.relational_index_owner_control != null) return @max(row_protocol, minimum);
+    if (req.resolver_review != null or req.context_dependency != null or req.group_source != null or req.leann_record != null or req.graph_endpoint_cleanup or isDagActivationCommand(req) or req.relational_index_owner_control != null) return @max(row_protocol, minimum);
     if (forwarding.retirementControlProtocol(req)) |floor| return floor;
     if (req.relational_topology != null or req.relational_generation_gc != null) return @max(retirement_protocol, minimum);
     if (req.logical_publication_control != null or req.logical_publication_gc != null) return @max(row_protocol, minimum);
