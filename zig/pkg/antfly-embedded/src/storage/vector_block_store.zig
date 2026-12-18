@@ -5242,7 +5242,7 @@ fn runPositionalReadBatchProfiled(
                 // before claiming a request so the caller can drain every
                 // remaining item when a foreground search arrives.
                 var permit: IoBudget.Lease = .{};
-                if (optional) permit = work.manager.?.storage_io.tryReplayHelper() orelse return;
+                if (optional) permit = work.manager.?.tryReplayHelper() orelse return;
                 defer permit.release();
                 const index = work.next.fetchAdd(1, .monotonic);
                 if (index >= work.requests.len) return;
@@ -5265,7 +5265,7 @@ fn runPositionalReadBatchProfiled(
     const dispatch_start = if (stats != null) time.monotonicNs() else 0;
     const ceiling: usize = if (resource_manager) |m| (if (m.dense_read_single_helper and !adaptive) 2 else Opened.positional_read_wave) else Opened.positional_read_wave;
     const lane_limit = if (requests.len - completed > 1 and io_class == .replay and resource_manager != null)
-        resource_manager.?.storage_io.replayParallelism()
+        resource_manager.?.replayParallelism()
     else
         std.math.maxInt(usize);
     const workers = @min(requests.len - completed, ceiling, lane_limit);
@@ -5376,23 +5376,52 @@ test "storage.vector_block_store replay helper yields after a foreground arrival
     defer manager.deinit(std.testing.allocator);
     manager.storage_io.enabled = true;
     const lane = &manager.storage_io;
-    try std.testing.expectEqual(3, lane.replayParallelism());
-    var helper = lane.tryReplayHelper().?;
+    try std.testing.expectEqual(3, manager.replayParallelism());
+    var helper = manager.tryReplayHelper().?;
     defer helper.release();
-    try std.testing.expectEqual(2, lane.replayParallelism());
+    try std.testing.expectEqual(2, manager.replayParallelism());
     var reader = try Budget.acquireFor(&manager, .interactive, null);
     defer reader.release();
     helper.release();
-    try std.testing.expectEqual(1, lane.replayParallelism());
-    try std.testing.expect(lane.tryReplayHelper() == null);
+    try std.testing.expectEqual(1, manager.replayParallelism());
+    try std.testing.expect(manager.tryReplayHelper() == null);
     try std.testing.expect(!lane.readPressure());
     var caller = try Budget.acquireFor(&manager, .replay, null);
     defer caller.release();
     reader.release();
-    var resumed = lane.tryReplayHelper().?;
+    var resumed = manager.tryReplayHelper().?;
     defer resumed.release();
-    try std.testing.expectEqual(1, lane.replayParallelism());
+    try std.testing.expectEqual(1, manager.replayParallelism());
     try std.testing.expect(!lane.readPressure());
+}
+
+test "storage.vector_block_store replay helpers yield across physical read gaps until the final foreground exit" {
+    const Budget = resource_manager_mod.StorageIo;
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    const lane = &manager.storage_io;
+    lane.enabled = true;
+    lane.query_scoped_helpers = false;
+    manager.beginForegroundQuery();
+    var reader = try Budget.acquireFor(&manager, .interactive, null);
+    try std.testing.expectEqual(1, manager.replayParallelism());
+    reader.release();
+    // Control admits both speculative workers in the gap.
+    try std.testing.expectEqual(3, manager.replayParallelism());
+    var existing = manager.tryReplayHelper().?;
+    lane.query_scoped_helpers = true;
+    manager.beginForegroundQuery();
+    existing.release();
+    try std.testing.expectEqual(1, manager.replayParallelism());
+    try std.testing.expect(lane.next_query_report_ns != 0);
+    manager.finishForegroundQuery();
+    try std.testing.expect(manager.tryReplayHelper() == null);
+    var replay = try Budget.acquireFor(&manager, .replay, null);
+    defer replay.release();
+    manager.finishForegroundQuery();
+    try std.testing.expectEqual(2, manager.replayParallelism());
+    var resumed = manager.tryReplayHelper().?;
+    defer resumed.release();
 }
 
 test "storage.vector_block_store replay helpers leave the foreground pool available while reads keep arriving" {
@@ -5412,8 +5441,11 @@ test "storage.vector_block_store replay helpers leave the foreground pool availa
             visits.* += 1;
         }
     };
-    for (0..3) |phase| {
+    for (0..4) |phase| {
         manager.storage_io.enabled = phase != 0;
+        manager.storage_io.query_scoped_helpers = phase == 3;
+        if (phase == 3) manager.beginForegroundQuery();
+        defer if (phase == 3) manager.finishForegroundQuery();
         var reader = if (phase == 1) try Budget.acquireFor(&manager, .interactive, runtime.io()) else Budget.Lease{};
         defer reader.release();
         var requests: [257]usize = @splat(0);
@@ -5424,7 +5456,7 @@ test "storage.vector_block_store replay helpers leave the foreground pool availa
         try std.testing.expectEqual(phase != 0, manager.storage_io.reported_replay_pressure);
         switch (phase) {
             0 => try std.testing.expect(stats.helpers > 2),
-            1 => try std.testing.expectEqual(0, stats.helpers),
+            1, 3 => try std.testing.expectEqual(0, stats.helpers),
             else => try std.testing.expect(stats.helpers > 0 and stats.helpers <= 2),
         }
     }

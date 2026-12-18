@@ -1157,6 +1157,8 @@ pub const StorageIo = struct {
     // Count only actual waiting reads, never a checkpoint waiting on itself.
     waiting_reads: std.atomic.Value(u32) = .init(0),
     reported_replay_pressure: bool = false,
+    query_scoped_helpers: bool = false,
+    next_query_report_ns: u64 = 0,
 
     pub fn readPressure(self: *const StorageIo) bool {
         return self.enabled and self.waiting_reads.load(.monotonic) != 0;
@@ -1174,7 +1176,7 @@ pub const StorageIo = struct {
     // A replay batch already has one guaranteed participant (the caller).
     // Optional workers must never occupy the shared helper pool while queued
     // behind it. The snapshot bounds dispatch; recheck before each claim.
-    pub fn replayParallelism(self: *StorageIo) usize {
+    fn replayParallelism(self: *StorageIo, query_active: bool) usize {
         if (!self.enabled) return std.math.maxInt(usize);
         if (!self.mutex.tryLock()) return 1;
         const lane = &self.lanes[@backingInt(Class.replay)];
@@ -1182,15 +1184,26 @@ pub const StorageIo = struct {
         const available = if (lane.queued != 0) 1 else @max(1, capacity -| lane.active);
         const report = capacity == 1 and !self.reported_replay_pressure;
         if (report) self.reported_replay_pressure = true;
+        // The physical queue may be empty while a reader scores one leaf
+        // before requesting the next. Suppress only speculative fan-out.
+        // No lease spans the query and the replay caller retains its lane.
+        const suppress = query_active and available > 1;
+        const now = if (suppress) platform_time.monotonicNs() else 0;
+        const observe = suppress and now >= self.next_query_report_ns;
+        if (observe) self.next_query_report_ns = now +| std.time.ns_per_s;
         self.mutex.unlock();
+        if (observe and !builtin.is_test)
+            std.log.info("dense replay helpers query_gap_limit=1 available={} at_ns={}", .{ available, now });
+        if (suppress) return 1;
         // One observation per resource manager, outside the admission lock.
         if (report and !builtin.is_test)
             std.log.info("dense replay helpers foreground_limit=1 at_ns={}", .{platform_time.monotonicNs()});
         return available;
     }
 
-    pub fn tryReplayHelper(self: *StorageIo) ?Lease {
+    fn tryReplayHelper(self: *StorageIo, query_active: bool) ?Lease {
         if (!self.enabled) return .{};
+        if (query_active) return null;
         if (!self.mutex.tryLock()) return null;
         defer self.mutex.unlock();
         const lane = &self.lanes[@backingInt(Class.replay)];
@@ -1645,7 +1658,10 @@ pub const ResourceManager = struct {
             .dense_global_subgroup_routing = dense_perf.enabled("ANTFLY_EXPERIMENT_GLOBAL_SUBGROUP_ROUTING"),
             .dense_compact_subgroup_routing = dense_perf.enabled("ANTFLY_EXPERIMENT_COMPACT_SUBGROUP_ROUTING"),
             .dense_certified_subgroups = dense_perf.enabled("ANTFLY_EXPERIMENT_CERTIFIED_SUBGROUPS"),
-            .storage_io = .{ .enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_STORAGE_IO") },
+            .storage_io = .{
+                .enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_STORAGE_IO"),
+                .query_scoped_helpers = dense_perf.enabled("ANTFLY_EXPERIMENT_REPLAY_QUERY_SCOPE"),
+            },
             .dense_checkpoint_during_capture = dense_perf.enabled("ANTFLY_EXPERIMENT_CHECKPOINT_DURING_CAPTURE"),
             .dense_replay_headroom = dense_perf.enabled("ANTFLY_EXPERIMENT_REPLAY_HEADROOM"),
             .dense_batch_row_repack = dense_perf.enabled("ANTFLY_EXPERIMENT_BATCH_ROW_REPACK"),
@@ -2066,6 +2082,19 @@ pub const ResourceManager = struct {
     pub fn shouldDeferSoftCompactionForDerivedReplay(self: *const ResourceManager) bool {
         if (self.latency_sensitive_derived_replay_sessions.load(.acquire) != 0) return true;
         return platform_time.monotonicNs() < self.latency_sensitive_derived_replay_quiet_until_ns.load(.acquire);
+    }
+
+    fn replayQueryActive(self: *const ResourceManager) bool {
+        return self.storage_io.enabled and self.storage_io.query_scoped_helpers and
+            self.foreground_query_sessions.load(.acquire) != 0;
+    }
+
+    pub fn replayParallelism(self: *ResourceManager) usize {
+        return self.storage_io.replayParallelism(self.replayQueryActive());
+    }
+
+    pub fn tryReplayHelper(self: *ResourceManager) ?StorageIo.Lease {
+        return self.storage_io.tryReplayHelper(self.replayQueryActive());
     }
 
     /// Foreground searches share storage bandwidth with LSM compaction and
