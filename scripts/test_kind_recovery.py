@@ -18,7 +18,7 @@ import subprocess
 
 import pytest
 
-from recovery.kind import qualify_report, rotation_evidence, rotation_script
+from recovery.kind import qualify_report, rotation_evidence, rotation_scripts
 
 
 def test_kind_drill_requires_candidate_digest_when_pinned():
@@ -61,7 +61,8 @@ def report(gen):
 
 def check(*reports):
     return rotation_evidence(
-        "progress\n" + "\n".join(map(json.dumps, reports)),
+        "progress\n" + json.dumps(reports[0]),
+        "\n".join(map(json.dumps, reports[1:])),
         3,
         [("wal", "wal", "journal")],
     )
@@ -129,9 +130,10 @@ fi
 """
     )
     cli.chmod(0o700)
-    script = rotation_script(
+    prepare, resume = rotation_scripts(
         str(cli), [("wal", "directory", "journal")], require_marker=False
-    ).replace("/old/wal", str(key))
+    )
+    script = (prepare + "\n" + resume).replace("/old/wal", str(key))
     result = subprocess.run(
         ["sh", "-c", script],
         cwd=tmp_path,
@@ -149,11 +151,14 @@ def test_cold_launch_mounts_only_replacement_key(monkeypatch):
     monkeypatch.setattr(
         drill, "create", lambda kind, name, **kw: pods.append(kw["spec"])
     )
-    monkeypatch.setattr(drill, "rotation", lambda node: "rotate")
+    monkeypatch.setattr(drill, "rotation", lambda node: ("prepare", "resume"))
     drill.launch(4, 2, rewrap=True)
     drill.launch(4, 2)
     rotation, cold = pods
-    assert rotation["initContainers"][0]["name"] == "rotate"
+    assert [c["name"] for c in rotation["initContainers"]] == [
+        "prepare-rotation",
+        "rotate",
+    ]
     assert "initContainers" not in cold
     assert [v["secret"]["secretName"] for v in cold["volumes"] if "secret" in v] == [
         "voter-4-2"
@@ -410,3 +415,72 @@ def test_reopened_envelopes_match_rotation_inventory(monkeypatch):
         monkeypatch.setattr(voters, "run", lambda cmd: output)
         with pytest.raises(RuntimeError, match="mismatch"):
             drill.verify_envelopes(3, targets)
+
+
+@pytest.mark.parametrize("cut", [1, 2, 3])
+def test_resume_after_envelope_publication(tmp_path, cut):
+    # Emulate an interrupted CLI after durable replacement but before returning
+    # its receipt. Re-execute only the second init container with no process state.
+    cli = tmp_path / "cli"
+    cli.write_text(
+        """#!/bin/sh
+set -eu
+owner=$4
+if test "$2" = rewrap-directory-primary; then
+    test ! -e "$owner.rotated"
+    touch "$owner.rotated"
+    echo "$owner" >> mutations
+    if test "$owner" = "$CUT"; then exit 137; fi
+elif test -e "$owner.rotated"; then
+    if test "$5" = old/wal; then echo '(error.Unavailable)' >&2; exit 1; fi
+    test "$5" = current/wal
+    cat "$owner.2"
+else
+    test "$5" = old/wal
+    cat "$owner.1"
+fi
+"""
+    )
+    cli.chmod(0o700)
+    (tmp_path / "old").mkdir()
+    (tmp_path / "old/wal").write_text("fixture")
+    targets = []
+    for number in range(1, 4):
+        owner = f"store{number}"
+        targets.append(("wal", owner, owner))
+        for gen in (1, 2):
+            receipt = report(gen)
+            receipt["store_id"] = str(number) * 32
+            receipt["key_dependency"]["member"] = owner
+            (tmp_path / f"{owner}.{gen}").write_text(json.dumps(receipt) + "\n")
+
+    prepare, resume = rotation_scripts(str(cli), targets, require_marker=False)
+
+    def run(script, stop="", *, success=True):
+        script = script.replace("/old/wal", "old/wal").replace(
+            "/current/wal", "current/wal"
+        )
+        result = subprocess.run(
+            ["sh", "-c", script],
+            cwd=tmp_path,
+            text=True,
+            capture_output=True,
+            env={"CUT": stop},
+        )
+        assert result.returncode == (0 if success else 137), result.stderr
+        return result.stdout
+
+    before = run(prepare, "store1" if cut == 1 else "", success=cut != 1)
+    if cut > 1:
+        run(resume, f"store{cut}", success=False)
+    after = run(resume)
+    assert run(resume) == after
+    assert (tmp_path / "mutations").read_text().splitlines() == [
+        owner for _, _, owner in targets
+    ]
+    evidence = rotation_evidence(before, after, 3, targets)
+    assert [item["store"] for item in evidence] == [path for _, path, _ in targets]
+    with pytest.raises(ValueError, match="missing rotation reports"):
+        rotation_evidence("", after, 3, targets)
+    with pytest.raises(ValueError):
+        rotation_evidence(before, "\n".join(reversed(after.splitlines())), 3, targets)

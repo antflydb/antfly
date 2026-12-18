@@ -31,7 +31,7 @@ import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
-from recovery.kind import main, rotation_evidence, rotation_script
+from recovery.kind import main, rotation_evidence, rotation_scripts
 
 ZIG = Path(__file__).resolve().parents[1] / "zig"
 sys.path.insert(0, str(ZIG / "bench/consensus"))
@@ -179,7 +179,7 @@ class Drill:
         ]
 
     def rotation(self, node):
-        return rotation_script(CLI, self.catalog_stores(node), require_marker=True)
+        return rotation_scripts(CLI, self.catalog_stores(node), require_marker=True)
 
     def launch(self, node, generation, *, rewrap=False):
         name = f"voter-{node}"
@@ -260,14 +260,16 @@ class Drill:
                     "secret": {"secretName": f"{name}-1", "defaultMode": 0o400},
                 }
             )
+            prepare, resume = self.rotation(node)
             spec["initContainers"] = [
                 {
                     **container,
-                    "name": "rotate",
-                    "command": ["sh", "-c", self.rotation(node)],
+                    "name": step,
+                    "command": ["sh", "-c", script],
                     "volumeMounts": mounts
                     + [{"name": "old", "mountPath": "/old", "readOnly": True}],
                 }
+                for step, script in (("prepare-rotation", prepare), ("rotate", resume))
             ]
         self.create(
             "Pod",
@@ -417,8 +419,9 @@ class Drill:
             self.launch(node, 2, rewrap=True)
             self.connect(node)
             # Kubernetes interleaves the CLI's stderr progress with its JSON reports.
-            log = run(self.kube + ["logs", name, "-c", "rotate"])
-            receipts = rotation_evidence(log, node, self.catalog_stores(node))
+            before = run(self.kube + ["logs", name, "-c", "prepare-rotation"])
+            after = run(self.kube + ["logs", name, "-c", "rotate"])
+            receipts = rotation_evidence(before, after, node, self.catalog_stores(node))
             self.check()
             if write_during_rotation:
                 self.commit(node)

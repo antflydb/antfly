@@ -28,10 +28,18 @@ from recovery.key_dependency import EnvelopeDependency
 from verify_retained_backup_keys import audit_timestamp, unique_fields
 
 
-def rotation_script(cli, targets, *, require_marker):
-    """Run only in the short-lived init container with both key generations."""
-    commands = ["set -eu"]
-    for role, suffix, owner in targets:
+def rotation_scripts(cli, targets, *, require_marker):
+    """Exercise a process boundary after the first durable envelope change.
+
+    Preserve the entire predecessor inventory separately. The second init
+    container can restart after any additional prefix, including publication
+    of an envelope before the command returns its receipt.
+    """
+    if not targets:
+        raise ValueError("empty rotation")
+    prepare = ["set -eu"]
+    resume = ["set -eu"]
+    for i, (role, suffix, owner) in enumerate(targets):
         path = "/disk/replicas/" + suffix
         before, after = "/old/" + role, "/current/" + role
         verify = [
@@ -41,46 +49,69 @@ def rotation_script(cli, targets, *, require_marker):
             path + "/directory.key",
             owner,
         ]
+        old = shlex.join([*verify, before])
+        new = shlex.join([*verify, after])
+        rewrap = (
+            shlex.join(
+                [cli, "storage", "rewrap-directory-primary", path, owner, before, after]
+            )
+            + " >/dev/null"
+        )
         if require_marker:
-            commands.append(shlex.join(["test", "-f", path + "/wal.protection"]))
-        commands.extend(
+            marker = shlex.join(["test", "-f", path + "/wal.protection"])
+            prepare.append(marker)
+            resume.append(marker)
+        prepare.append(old)
+        if i == 0:
+            first = rewrap
+        resume.append(shlex.join(["test", "-s", before]))
+        rejected = [
+            'test "$?" -eq 1',
+            """case "$rejection" in *'(error.Unavailable)'*) ;; *) exit 43 ;; esac""",
+        ]
+        if i:
+            # Never treat a missing keyring, an I/O error or a damaged
+            # envelope as evidence that the operation already finished.
+            resume.extend(
+                [
+                    f"if rejection=$({old} 2>&1); then",
+                    rewrap,
+                    "else",
+                    *rejected,
+                    "fi",
+                ]
+            )
+        resume.extend(
             [
-                shlex.join([*verify, before]),
-                shlex.join(
-                    [
-                        cli,
-                        "storage",
-                        "rewrap-directory-primary",
-                        path,
-                        owner,
-                        before,
-                        after,
-                    ]
-                )
-                + " >/dev/null",
-                shlex.join(["test", "-s", before]),
-                "if rejection=$("
-                + shlex.join([*verify, before])
-                + ' 2>&1); then exit 42; else test "$?" -eq 1; fi',
-                """case "$rejection" in *'(error.Unavailable)'*) ;; *) exit 43 ;; esac""",
-                shlex.join([*verify, after]),
+                f"if rejection=$({old} 2>&1); then exit 42; else",
+                *rejected,
+                "fi",
+                new,
             ]
         )
-    return "\n".join(commands)
+    prepare.append(first)
+    return "\n".join(prepare), "\n".join(resume)
 
 
-def rotation_evidence(log, node, targets):
-    """Match both authenticated receipts to the expected key and store owner."""
-    reports = [
-        json.loads(line, object_pairs_hook=unique_fields)
-        for line in log.splitlines()
-        if line.startswith("{")
-    ]
-    if len(reports) != len(targets) * 2:
-        raise ValueError("missing rotation reports")
+def rotation_evidence(before_log, after_log, node, targets):
+    """Match independent init container logs to the expected key and owner."""
+
+    def receipts(log):
+        reports = [
+            json.loads(line, object_pairs_hook=unique_fields)
+            for line in log.splitlines()
+            if line.startswith("{")
+        ]
+        if not targets or len(reports) != len(targets):
+            raise ValueError("missing rotation reports")
+        return reports
+
+    original = receipts(before_log)
+    replacement = receipts(after_log)
     result = []
-    for i, (role, path, owner) in enumerate(targets):
-        old, new = reports[2 * i : 2 * i + 2]
+    for (role, path, owner), old, new in zip(
+        targets, original, replacement, strict=True
+    ):
         for generation, row in enumerate((old, new), 1):
             dependency = EnvelopeDependency.read(
                 row, "directory_key", owner=owner, required=True

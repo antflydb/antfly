@@ -26,7 +26,7 @@ from urllib.error import URLError
 from urllib.parse import quote
 
 from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run
-from recovery.kind import main, rotation_evidence, rotation_script
+from recovery.kind import main, rotation_evidence, rotation_scripts
 
 DATA = (4, 5, 6)
 ROLES = ("wal", "primary", "data")
@@ -324,7 +324,7 @@ class DataDrill(Drill):
     def rotation(self, node):
         if node in NODES:
             return super().rotation(node)
-        return rotation_script(CLI, self.targets, require_marker=False)
+        return rotation_scripts(CLI, self.targets, require_marker=False)
 
     def verify_fleet(self):
         verified = super().verify_fleet()
@@ -345,8 +345,9 @@ class DataDrill(Drill):
         self.write(next(n for n in DATA if n != node))
         self.launch(node, 2, rewrap=True)
         self.connect(node)
-        log = run(self.kube + ["logs", name, "-c", "rotate"])
-        receipts = rotation_evidence(log, node, self.targets)
+        before = run(self.kube + ["logs", name, "-c", "prepare-rotation"])
+        after = run(self.kube + ["logs", name, "-c", "rotate"])
+        receipts = rotation_evidence(before, after, node, self.targets)
         self.check_rows(node)
         self.write(node)
         self.complete_rotation(node, receipts)
