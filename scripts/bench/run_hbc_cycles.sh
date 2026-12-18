@@ -23,7 +23,7 @@ id=${4:?expected major:minor}
 profile=${5:-screen}
 [[ -x "$bin" && "$bin" = /* && "$dev" = /dev/* && "$id" =~ ^[0-9]+:[0-9]+$ ]] || exit 2
 case "$profile" in
-  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-quality-refill|layouts-quality-cold|layouts-quality-direct|layouts-direct|layouts-window|layouts-combined|layouts-sampling|layouts-plan-refill|layouts-plan|layouts-wal|layouts-wal-plan|layouts-wal-short)
+  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-quality-refill|layouts-quality-cold|layouts-quality-direct|layouts-direct|layouts-start|layouts-window|layouts-combined|layouts-sampling|layouts-plan-refill|layouts-plan|layouts-wal|layouts-wal-plan|layouts-wal-short)
     sample=${6:?expected absolute public 1536-dimensional sample path}
     [[ "$sample" = /* && -f "$sample" ]] || exit 2
     [[ $(wc -c < "$sample") -eq 177733632 ]] || exit 2
@@ -36,7 +36,7 @@ mkdir "$out"
 shasum -a 256 "$bin" >"$out/binary.sha256"
 if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
   shasum -a 256 "$sample" >"$out/sample.sha256"
-  if [[ "$profile" == layouts-plan-refill ]]; then
+  if [[ "$profile" == layouts-plan-refill || "$profile" == layouts-start ]]; then
     printf '%s\n' coupled coupled >"$out/order"
   elif [[ "$profile" == layouts-plan ]]; then
     printf '%s\n' delta prefetch prefetch delta >"$out/order"
@@ -84,7 +84,7 @@ for arm in $(cat "$out/order"); do
       control|delta|full) ;;
       sampled|refill) [[ "$profile" == layouts-sampling ]] || exit 2 ;;
       direct) [[ "$profile" == layouts-quality-direct || "$profile" == layouts-direct ]] || exit 2; budget=1 ;;
-      coupled) [[ "$profile" == layouts-plan-refill || "$profile" == layouts-quality-refill || "$profile" == layouts-quality-cold || "$profile" == layouts-quality-direct || "$profile" == layouts-direct ]] || exit 2 ;;
+      coupled) [[ "$profile" == layouts-start || "$profile" == layouts-plan-refill || "$profile" == layouts-quality-refill || "$profile" == layouts-quality-cold || "$profile" == layouts-quality-direct || "$profile" == layouts-direct ]] || exit 2 ;;
       prefetch) [[ "$profile" == layouts-plan ]] || exit 2 ;;
       short) [[ "$profile" == layouts-wal-short ]] || exit 2 ;;
       planned) [[ "$profile" == layouts-wal-plan || "$profile" == layouts-wal-short ]] || exit 2 ;;
@@ -108,6 +108,9 @@ for arm in $(cat "$out/order"); do
       if [[ "$profile" == layouts-quality-cold || "$profile" == layouts-quality-direct ]]; then extra+=(-e ANTFLY_BENCH_HBC_EVICT_BASES=1); fi
     elif [[ "$profile" != nodes ]]; then
       extra+=(-e ANTFLY_BENCH_HBC_EVICT_BASES=1)
+    fi
+    if [[ "$profile" == layouts-start ]]; then
+      extra+=(-e ANTFLY_EXPERIMENT_CHECKPOINT_START_TIMING=1)
     fi
     if [[ "$arm" == prefetch || "$arm" == coupled || "$arm" == direct ]]; then
       extra+=(-e ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=1)

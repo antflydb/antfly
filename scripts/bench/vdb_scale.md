@@ -5477,3 +5477,49 @@ including 1.8 s of reader preparation. It covered a different WAL prefix
 and touched 8,682 keys versus 7,054 in the preceding delta. These
 observations identify costs to reproduce. They cannot estimate the gain
 from switching policies on identical inputs.
+
+### Direct node comparison and checkpoint dispatch timing
+
+At `356a7a6ad1` the 1,536-dimensional fixture preserved ordered results
+and tie-aware recall through restart on both inputs. Each row below
+spans two runs, summing the three checkpoint stages and their first
+two successor waves per run. The segment bytes exclude the initial
+base. Timings include contention with the pinned reader.
+
+| Input | Direct nodes | Reads | Stage sum (s) | Segment bytes |
+|---|---|---:|---:|---:|
+| Broad | Off | 2,431–2,454 | 8.10–13.62 | 104,320,649 |
+| Broad | On | 2,431–2,439 | 9.26–11.03 | 104,517,961 |
+| Localized | Off | 1,959–2,014 | 6.48–6.76 | 20,060,354 |
+| Localized | On | 1,933–1,947 | 6.36–7.19 | 20,083,842 |
+
+The broad read counts overlap. Localized reads decreased, with no
+repeatable latency gain. Keep direct writes experimental. The first
+broad control spent 2.60 s and 1.80 s before queueing its first two
+delta builds. Attribute that time separately from worker execution.
+
+Use a fresh output path to run the instrumented checkpoint planner
+twice without direct writes.
+
+```bash
+bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/start" \
+  /dev/vda 254:0 layouts-start "$sample"
+python3 -B scripts/bench/summarize_hbc_nodes.py layouts-start "$out/start"
+```
+
+This profile enables `ANTFLY_EXPERIMENT_CHECKPOINT_START_TIMING=1`.
+Each cycle reports `start_ns` matched by sequence and attempt. The
+breakdown partitions prequeue time into build-slot lock wait, selection,
+metadata, old WAL sync, next WAL creation, CURRENT publication, remaining
+seal work, worker setup and time outside the instrumented region. The
+synchronous start call may overlap the worker. Adding it to worker time
+would double count that overlap. These are end-to-end storage calls,
+including filesystem and scheduling waits.
+
+In two local Linux runs of the 28,672-vector fixture, the six delta
+starts took 8.0–43.2 ms before queueing. Creating the next WAL and
+publishing CURRENT accounted for at least 90% of each interval. The
+three ordered result hashes matched between runs and the final hash
+survived reopening. Neither run reproduced the earlier multi-second
+dispatch delay. These timings do not establish its cause or justify
+changing the durability barriers.
