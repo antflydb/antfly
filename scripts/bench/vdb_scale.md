@@ -8836,3 +8836,21 @@ from shipping remain visible even if this direct comparison passes.
 
 These short runs use sampled recovery and 32 queries. They cannot qualify
 a default or replace sustained checkpoint and full recovery measurements.
+
+### Interpreting checkpoint output changes
+
+For equal insert counts, `checkpoint_output_vs_shipping` separates the
+difference in published bytes into the change in checkpoint count times the
+average of the two mean output sizes, plus the change in mean size times
+the average count. The effects sum to the observed difference and reverse
+sign when the reference and candidate swap. The maximum count that would
+beat the reference assumes an unchanged candidate mean. These are accounting
+identities. Physical writes, failed builds, and work deferred past catch-up
+need separate device and lifecycle counters.
+
+Check `installed_worker_windows.groups` before raising a WAL trigger. Each
+group records the peak prefix plus tail and counts at the 256 MiB promotion
+threshold and 512 MiB format limit. Neither counter proves a rejected append.
+For WAL-triggered work, `additional_promotions_at_fixed_tail` counts builds
+below promotion whose unchanged tail plus a 192 MiB prefix would reach it.
+This sensitivity check cannot predict tail growth under a different schedule.

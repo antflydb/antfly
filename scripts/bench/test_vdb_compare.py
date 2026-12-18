@@ -776,6 +776,45 @@ class CompareTests(unittest.TestCase):
                 self.assertEqual(checkpoint_work(path)["matched_layouts"], {})
                 self.assertEqual(checkpoint_summary(path)["wal_comparison"]["pairs"], 0)
 
+    def test_checkpoint_output_change_separates_frequency_and_size(self):
+        from vdb_compare import checkpoint_output_change
+
+        def sample(count, size):
+            return {"checkpoints": {"count": count, "written_bytes": size}}
+
+        ref = sample(11, 13042367842)
+        alt = sample(14, 17155609424)
+        change = checkpoint_output_change(ref, alt)
+        self.assertEqual(change["largest_count_below_reference_at_candidate_mean"], 10)
+        self.assertAlmostEqual(
+            change["count_effect_bytes"] + change["mean_size_effect_bytes"],
+            change["change_bytes"],
+            places=5,
+        )
+        reverse = checkpoint_output_change(alt, ref)
+        for key in ("count_effect_bytes", "mean_size_effect_bytes", "change_bytes"):
+            self.assertEqual(reverse[key], -change[key])
+        self.assertEqual(
+            checkpoint_output_change(ref, ref)[
+                "largest_count_below_reference_at_candidate_mean"
+            ],
+            10,
+        )
+        self.assertEqual(
+            checkpoint_output_change(sample(2, 20), sample(3, 30))[
+                "mean_size_effect_bytes"
+            ],
+            0,
+        )
+        self.assertEqual(
+            checkpoint_output_change(sample(2, 20), sample(2, 30))[
+                "count_effect_bytes"
+            ],
+            0,
+        )
+        for invalid in ({}, sample(0, 0), sample(True, 1), sample(2, 0)):
+            self.assertIn("unavailable", checkpoint_output_change(invalid, ref))
+
     def test_installed_worker_windows_do_not_prorate_crossing_segments(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "server.log"
@@ -804,6 +843,14 @@ class CompareTests(unittest.TestCase):
             load = groups["load_and_drain"]["full.wal"]
             self.assertEqual(load["segment_bytes"], 160)
             self.assertEqual(load["prefix_plus_tail_ge_256_mib"], 1)
+            self.assertEqual(load["peak_prefix_plus_tail_bytes"], 256 * 2**20)
+            self.assertEqual(load["prefix_plus_tail_ge_512_mib"], 0)
+            self.assertEqual(load["below_full_threshold"], 2)
+            self.assertEqual(load["additional_promotions_at_fixed_tail"], 1)
+            path.write_text(logs(105, 512 * 2**20 - 40))
+            limit_case = read()["groups"]["load_and_drain"]["full.wal"]
+            self.assertEqual(limit_case["prefix_plus_tail_ge_512_mib"], 1)
+            self.assertEqual(limit_case["additional_promotions_at_fixed_tail"], 0)
             crossing = groups["crosses_drain"]["full.wal"]
             self.assertEqual(crossing["segment_bytes"], 80)
             self.assertEqual(crossing["load_and_drain_overlap_ns"], 4)
