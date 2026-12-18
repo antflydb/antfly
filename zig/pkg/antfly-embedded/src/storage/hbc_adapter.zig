@@ -61,6 +61,32 @@ fn hotPostingLimit() usize {
     return if (mib <= 256) mib * 1024 * 1024 else 0;
 }
 
+// Resolve the policy once per activation. Delta directories use the same
+// scoring path as the base, including after a retained prefix is reopened.
+// Each reader still starts with independent verification and lease state.
+const PostingReadPolicy = struct {
+    hot_limit: usize = 0,
+    refill: bool = false,
+    sample: bool = false,
+
+    fn current() @This() {
+        const perf = @import("dense_perf_experiments.zig");
+        const refill = builtin.os.tag == .linux and perf.enabled("ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS");
+        return .{
+            .hot_limit = hotPostingLimit(),
+            .refill = refill,
+            .sample = refill and perf.enabled("ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY"),
+        };
+    }
+
+    fn configure(self: @This(), directory: *vectorindex_quantized_directory.VerifiedReader, mapped: bool) void {
+        directory.mapped_checksum_reads = mapped;
+        directory.refill_evicted = mapped and self.refill;
+        directory.sample_refill = directory.refill_evicted and self.sample;
+        if (mapped) directory.enableHotLeaves(self.hot_limit);
+    }
+};
+
 const posting_segment_store_mod = @import("posting_segment_store.zig");
 const resource_manager_mod = @import("resource_manager.zig");
 const apply_rw_lock_mod = @import("db/apply_rw_lock.zig");
@@ -2681,6 +2707,7 @@ const ExperimentalPostingReadState = struct {
         directory: vectorindex_quantized_directory.VerifiedReader,
     };
     alloc: Allocator,
+    posting_policy: PostingReadPolicy = .{},
     // Borrowed only while opening an unpublished reader on its builder.
     staging_build: ?*ExperimentalPostingCheckpointBuild = null,
     inherited_scans: usize = 0,
@@ -3161,7 +3188,6 @@ const ExperimentalPostingReadState = struct {
         // nestedContainerAt borrows from this retained segment. Only its
         // mapped rows can use the same bounded checksum hints as the base.
         const mapped = self.retained_segments[index].isMapped();
-        const hot_limit = hotPostingLimit();
         const worker = self.staging_build;
         const started = if (worker != null) nowNs() else 0;
         defer if (worker) |build| {
@@ -3192,8 +3218,7 @@ const ExperimentalPostingReadState = struct {
             }
             var directory = try vectorindex_quantized_directory.VerifiedReader.init(self.alloc, item.bytes);
             errdefer directory.deinit();
-            directory.mapped_checksum_reads = mapped;
-            if (mapped) directory.enableHotLeaves(hot_limit);
+            self.posting_policy.configure(&directory, mapped);
             if (directory.reader.dims != dims or directory.reader.metric != metric or
                 directory.reader.posting_count != 1 or directory.scanBytes(item.id, false) == null)
                 return error.InvalidQuantizedDirectory;
@@ -3206,7 +3231,6 @@ const ExperimentalPostingReadState = struct {
     // Merge the prefix mutation map last so it cannot shadow its own rows.
     fn inheritDeltaScans(self: *@This(), previous: *const ExperimentalPostingReadState, dims: usize, metric: u8) !void {
         self.obsolete_delta_scan_bytes +|= previous.obsolete_delta_scan_bytes;
-        const limit = hotPostingLimit();
         var blocks = previous.delta_scan_blocks.iterator();
         while (blocks.next()) |entry| {
             try self.checkStage();
@@ -3220,9 +3244,8 @@ const ExperimentalPostingReadState = struct {
                 return error.InvalidQuantizedDirectory;
             var directory = try old.directory.reopenPinned(self.alloc);
             errdefer directory.deinit();
-            directory.mapped_checksum_reads = self.retained_segments[old.segment_index].isMapped();
+            self.posting_policy.configure(&directory, self.retained_segments[old.segment_index].isMapped());
             if (directory.mapped_checksum_reads) {
-                directory.enableHotLeaves(limit);
                 _ = directory.inheritHotLeaves(&old.directory);
             }
             try self.delta_scan_blocks.putNoClobber(self.alloc, id, .{ .segment_index = old.segment_index, .directory = directory });
@@ -16194,13 +16217,11 @@ pub const HBCIndex = struct {
             try vectorindex_quantized_directory.VerifiedReader.init(alloc, bytes)
         else
             null;
+        const posting_policy = PostingReadPolicy.current();
         if (opened.segments[0].isMapped()) {
             if (vector_directory) |*directory| directory.mapped_checksum_reads = true;
             if (quantized_directory) |*directory| {
-                directory.mapped_checksum_reads = true;
-                directory.enableHotLeaves(hotPostingLimit());
-                directory.refill_evicted = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS");
-                directory.sample_refill = directory.refill_evicted and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY");
+                posting_policy.configure(directory, true);
                 if (builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_EXPERIMENT_ORDERED_POSTING_READS", true)) {
                     // Only reserve claims for mappings that support positional reads.
                     // Optional acceleration must never fail generation open.
@@ -16217,6 +16238,7 @@ pub const HBCIndex = struct {
         errdefer alloc.destroy(state);
         state.* = .{
             .alloc = alloc,
+            .posting_policy = posting_policy,
             .consolidated_source_sequence = opened.store.checkpoint.?.covered_source_sequence,
             .fixture_checkpoint = if (builtin.is_test) opened.store.checkpoint else {},
             .covered_source_sequence = if (replay_wal) opened.store.covered_source_sequence else opened.store.checkpoint.?.covered_source_sequence,
@@ -30375,6 +30397,21 @@ test "checkpoint patch window batches cold pages of one isolated leaf and verifi
     }
     state.quantized_directory = try PatchReadWindow.Directory.init(alloc, file);
     const dir = &state.quantized_directory.?;
+    const policy: PostingReadPolicy = .{ .refill = true, .sample = true, .hot_limit = 4096 };
+    {
+        var inherited = try dir.reopenPinned(alloc);
+        defer inherited.deinit();
+        policy.configure(&inherited, true);
+        try std.testing.expect(inherited.refill_evicted and inherited.sample_refill);
+        try std.testing.expectEqual(4096, inherited.hot.limit);
+        try std.testing.expect(inherited.needsVerificationAt(0));
+        var heap = try inherited.reopenPinned(alloc);
+        defer heap.deinit();
+        policy.configure(&heap, false);
+        try std.testing.expect(!heap.refill_evicted and !heap.sample_refill);
+        try std.testing.expectEqual(0, heap.hot.limit);
+        try std.testing.expect(!dir.refill_evicted and !dir.sample_refill);
+    }
     const location = dir.entryLocation(1).?;
     var latest: ExperimentalPostingLatestValues = .empty;
     var repacked = std.AutoHashMapUnmanaged(u64, void).empty;
