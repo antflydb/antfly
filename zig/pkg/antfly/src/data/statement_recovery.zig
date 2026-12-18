@@ -18,6 +18,13 @@
 const std = @import("std");
 const Probe = @import("statement_entry.zig").ParticipantProbe;
 
+// Recovery has at most three passes over a validated, fixed-size roster.
+// Bound each call independently so a completed prefix of slow, healthy
+// participants cannot consume every retry before the last participant.
+pub fn operationDeadline(now: u64) u64 {
+    return now +| 5 * std.time.ns_per_s;
+}
+
 pub const Action = enum { resolve, seal, retire, purge };
 
 fn sameDecision(a: Probe, b: Probe) bool {
@@ -34,6 +41,7 @@ fn coordinator(driver: anytype, hint: Probe) !Probe {
 
 fn follower(driver: anytype, first: Probe, ordinal: usize) !Probe {
     const group = first.groups[ordinal];
+    try driver.beginOperation();
     const observed = try driver.read(group);
     try observed.validate(group);
     if (observed.phase == .absent) return observed;
@@ -86,12 +94,67 @@ pub fn resumeDecision(driver: anytype, hint: Probe, retry_cut: u64) !void {
     try driver.send(leader, .purge);
 }
 
+test "retained read client search cohort recovers through a delayed completed prefix" {
+    const Fake = struct {
+        root: Probe,
+        now: u64 = 0,
+        expires: u64 = operationDeadline(0),
+        resolved: bool = false,
+        retired: u32 = 0,
+
+        pub fn coordinator(self: *@This()) !Probe {
+            return self.root;
+        }
+
+        pub fn beginOperation(self: *@This()) !void {
+            self.expires = operationDeadline(self.now);
+        }
+
+        pub fn read(self: *@This(), group: u64) !Probe {
+            self.now += 350 * std.time.ns_per_ms;
+            if (self.now >= self.expires) return error.Timeout;
+            if (group == 16 and !self.resolved) return .{};
+            var member = self.root;
+            member.ordinal = @intCast(group - 1);
+            member.certified = 0;
+            return member;
+        }
+
+        pub fn send(self: *@This(), group: u64, action: Action) !void {
+            switch (action) {
+                .resolve => {
+                    try std.testing.expectEqual(16, group);
+                    self.resolved = true;
+                },
+                .seal => {
+                    try std.testing.expect(self.resolved and group == 1);
+                    self.root.certified = 1;
+                },
+                .retire => if (group == 1) {
+                    try std.testing.expectEqual(15, self.retired);
+                    self.root.retired = 1;
+                } else {
+                    self.retired += 1;
+                },
+                .purge => return error.UnexpectedPurge,
+            }
+        }
+    };
+    var hint = Probe{ .phase = .aborted, .timestamp = 9, .count = 16 };
+    for (hint.groups[0..16], 1..) |*group, i| group.* = i;
+    var driver = Fake{ .root = hint };
+    try resumeDecision(&driver, hint, 0);
+    try std.testing.expect(driver.root.retired == 1 and driver.now > operationDeadline(0));
+}
+
 test "retained read client search cohort restarts every completion phase from durable state" {
     const Fake = struct {
         root: Probe,
         other: Probe = .{},
         sends: u32 = 0,
         drop: u32,
+
+        pub fn beginOperation(_: *@This()) !void {}
 
         pub fn coordinator(self: *@This()) !Probe {
             return self.root;

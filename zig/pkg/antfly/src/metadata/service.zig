@@ -11313,15 +11313,21 @@ pub const MetadataHttpService = struct {
         try self.runStatementActivation(table, null, installer, .{ .deadline_ns = deadline +| allowance });
     }
 
-    fn startQualifiedStatement(self: *MetadataHttpService, name: []const u8, installer: StatementInstaller, deadline: u64) !void {
+    fn startQualifiedStatement(self: *MetadataHttpService, logical_name: []const u8, installer: StatementInstaller, deadline: u64) !void {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const group = self.metadata_group_id;
+        // A public name is bound to a random physical storage name. Resolve
+        // only the requested default-namespace binding, never a prefix scan.
+        const target = try @import("antfly_local_sources").system_catalog_domain.Target.parse(logical_name);
+        const binding = try store.resolveSystemCatalogTable(scratch.allocator(), group, target) orelse return;
+        if (binding.statement_timeline != null) return;
+        const name = binding.name;
         const view = try store.captureCatalogTableDefinition(scratch.allocator(), group, name, deadline);
         if (view.tables.len != 1 or view.ranges.len == 0 or view.ranges.len > 4096) return;
         const record = view.tables[0];
-        if (record.statement_timeline != null or !std.mem.eql(u8, record.name, name)) return;
+        if (record.table_id != binding.table_id or record.statement_timeline != null or !std.mem.eql(u8, record.name, name)) return;
         const fence = try store.getTableTransitionFence(group, record.table_id);
         if (fence.active_count != 0) return;
         const incarnation = (try store.statementProtocol(group, .{ .deadline_ns = deadline })).incarnation orelse return error.MissingMetadataIncarnation;

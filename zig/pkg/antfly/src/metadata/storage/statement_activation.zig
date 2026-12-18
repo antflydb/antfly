@@ -105,12 +105,16 @@ pub const Intent = struct {
     /// Bind every logical range in order. Placement and physical roots
     /// are checked separately against the current accepted preparation.
     pub fn logicalDigest(self: Intent) [32]u8 {
+        return cutDigest(self.incarnation, self.definition, self.metadata_group, self.table, self.generation, self.baseline, self.ranges);
+    }
+
+    pub fn cutDigest(cluster: [32]u8, definition_at_install: [32]u8, group: u64, table_id: u64, epoch: u64, initial: u64, routes: anytype) [32]u8 {
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update("antfly/statement-logical-cut/v1");
-        hash.update(&self.incarnation);
-        hash.update(&self.definition);
-        for ([_]u64{ self.metadata_group, self.table, self.generation, self.baseline, self.ranges.len }) |n| number(&hash, n);
-        for (self.ranges) |r| {
+        hash.update(&cluster);
+        hash.update(&definition_at_install);
+        for ([_]u64{ group, table_id, epoch, initial, routes.len }) |n| number(&hash, n);
+        for (routes) |r| {
             for ([_]u64{ r.group, r.shard, r.range }) |n| number(&hash, n);
             hash.update(&r.bounds);
         }
@@ -173,31 +177,41 @@ pub const Receipt = struct {
     generation: u64,
     incarnation: [32]u8,
     digest: [32]u8,
+    // Preserve only the inputs a cold receiver cannot derive from
+    // the current routes. Ordinary schema changes may follow activation.
+    definition: [32]u8,
+    baseline: u64,
+
+    pub const Encoded = [124]u8;
 
     pub fn from(intent: Intent) @This() {
-        return .{ .table = intent.table, .generation = intent.generation, .incarnation = intent.incarnation, .digest = intent.logicalDigest() };
+        return .{ .table = intent.table, .generation = intent.generation, .incarnation = intent.incarnation, .digest = intent.logicalDigest(), .definition = intent.definition, .baseline = intent.baseline };
     }
 
-    pub fn encode(self: @This()) [84]u8 {
-        var bytes: [84]u8 = undefined;
-        bytes[0..4].* = "SAC1".*;
+    pub fn encode(self: @This()) Encoded {
+        var bytes: Encoded = undefined;
+        bytes[0..4].* = "SAC2".*;
         std.mem.writeInt(u64, bytes[4..12], self.table, .big);
         std.mem.writeInt(u64, bytes[12..20], self.generation, .big);
         bytes[20..52].* = self.incarnation;
         bytes[52..84].* = self.digest;
+        bytes[84..116].* = self.definition;
+        std.mem.writeInt(u64, bytes[116..124], self.baseline, .big);
         return bytes;
     }
 
     pub fn read(bytes: []const u8) !?@This() {
-        if (!std.mem.startsWith(u8, bytes, "SAC1")) return null;
-        if (bytes.len != 84) return error.InvalidTableTransitionFence;
+        if (!std.mem.startsWith(u8, bytes, "SAC2")) return null;
+        if (bytes.len != @sizeOf(Encoded)) return error.InvalidTableTransitionFence;
         const receipt = @This(){
             .table = std.mem.readInt(u64, bytes[4..12], .big),
             .generation = std.mem.readInt(u64, bytes[12..20], .big),
             .incarnation = bytes[20..52].*,
             .digest = bytes[52..84].*,
+            .definition = bytes[84..116].*,
+            .baseline = std.mem.readInt(u64, bytes[116..124], .big),
         };
-        if (receipt.generation == 0 or receipt.generation > std.math.maxInt(u64) - 2 or receipt.table == 0) return error.InvalidTableTransitionFence;
+        if (receipt.baseline == 0 or receipt.generation == 0 or receipt.generation > std.math.maxInt(u64) - 2 or receipt.table == 0) return error.InvalidTableTransitionFence;
         return receipt;
     }
 };

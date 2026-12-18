@@ -51,6 +51,19 @@ cannot qualify this gate.
 
 ## Release evidence and remaining cases
 
+- December 18, main `429192a140` completed 86 build steps and both
+  failed-reranking cases. The isolated Raft restart case failed the
+  90-second admission check before seeding. A 200 response lacked
+  `statement_read_time`. The fixture supplied a public name while the
+  storage catalog used a random physical name. Repeat after resolving
+  the exact catalog binding. Include delayed 16-participant recovery,
+  stale range removal after activation and cold restore with changed
+  bounds. Keep successor handoff and real coordinator replacement open.
+- Colony `71d1f46ac` passed focused cloud, organization and worker tests
+  and the isolated PostgreSQL import suite after merging named-key
+  controls. The draft text-profile migration is now 176. Deployment,
+  provider access and source recovery remain unverified.
+
 - December 18, drain-aware decoder checkpoint. Across both branches,
   `antfly-data-storage-test` passed (137 main, 128 v0.3.x), including
   protocol ordering in one Ready, a forwarded BEGIN, snapshot transfer

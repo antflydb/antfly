@@ -15,8 +15,10 @@
 
 """Regress #2164 with per-prefix distributions that change every batch."""
 
+import json
 import os
 import re
+import subprocess
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +27,42 @@ from threading import Barrier, Event, Lock
 import pytest
 import requests
 from conftest import finish_create_table
+
+
+def enroll_local_owner(api):
+    # The Raft fixture registers a store, but registration alone is not
+    # administrative approval of its signing identity. Use the same ceremony
+    # as the multi-node backup suite, only on this disposable local cluster.
+    from conftest import ANTFLY_PUBLIC_API_ROOT, StatefulAntflyServer
+    from test_backup_restore import _enroll_store_root_once
+
+    server = api._server
+    assert isinstance(server, StatefulAntflyServer)
+    assert server.host == "127.0.0.1" and server.metadata_admin_url
+    base = server.metadata_admin_url
+    snapshot = requests.get(f"{base}/metadata/v1/admin/snapshot", timeout=5)
+    snapshot.raise_for_status()
+    identity = snapshot.json()["status"]["metadata_incarnation"]
+    command = [
+        server.binary,
+        "internal",
+        "store-root",
+        "proof",
+        "--replica-root-dir",
+        str(server.replica_root),
+        "--metadata-incarnation",
+        identity,
+        "--node-id",
+        "2",
+        "--store-id",
+        "2",
+    ]
+    proof = subprocess.run(
+        command, check=True, capture_output=True, text=True, timeout=15
+    )
+    _enroll_store_root_once(
+        requests, base + ANTFLY_PUBLIC_API_ROOT, json.loads(proof.stdout)
+    )
 
 
 def confirm_batch(api, name, docs, *, indexed):
@@ -210,6 +248,8 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         if mode in ("plain", "backfill", "bounded_scan")
         else {"counts": recipe},
     }
+    if qualified:
+        enroll_local_owner(api)
     finish_create_table(api, name, api._request("POST", table, config))
     if qualified:
         # Admission happens on the metadata maintenance worker. Wait for
