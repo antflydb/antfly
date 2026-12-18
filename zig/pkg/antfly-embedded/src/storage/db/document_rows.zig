@@ -60,6 +60,7 @@ pub const Implementation = struct {
     lower: []const u8,
     upper: []const u8,
     after: std.ArrayListUnmanaged(u8) = .empty,
+    count_candidate: bool,
     started: bool = false,
     done: bool = false,
     failed: bool = false,
@@ -139,6 +140,7 @@ pub const Implementation = struct {
             .conditions = conditions,
             .filter = filter,
             .range = .{ .start = try owned.dupe(u8, range.start), .end = try owned.dupe(u8, range.end) },
+            .count_candidate = input.fields.len == 0 and opts.row_policy_principal_proof.len == 0 and input.expression_equalities.len == 0,
             .from = try owned.dupe(u8, from),
             .to = try owned.dupe(u8, to),
             .inclusive_from = opts.inclusive_from,
@@ -242,6 +244,29 @@ pub const Implementation = struct {
         }
         try self.checkpoint();
         return result;
+    }
+
+    /// The persisted cardinality covers the entire owned range, including
+    /// rows awaiting TTL cleanup. Only use it when physical and visible
+    /// membership agree. A declined probe must leave the cursor untouched.
+    pub fn countRows(self: *Implementation) !?u64 {
+        try self.checkpoint();
+        if (!self.count_candidate or self.started or self.done or self.from.len != 0 or self.to.len != 0 or
+            self.conditions.len != 0 or self.filter != null or self.privacy != null or self.range_proofs != null or
+            self.include_document or self.include_primary_digest or self.text != null) return null;
+        if (self.schema) |schema| if (schema.visibilityTtlDurationNs() != 0) return null;
+        // A late-opened scan may pair newer ownership bounds with a
+        // statement's older transaction. Its counter belongs to the range
+        // in the transaction. Decline if the cursor would clip that range.
+        const raw = self.txn.get(Source.range_state.range_key) catch |err| switch (err) {
+            error.NotFound => null, // The implicit owner range is unbounded.
+            else => return err,
+        };
+        const pinned = if (raw) |bytes| try Source.range_state.decodeRangeBorrowed(bytes) else types.ByteRange{ .start = "", .end = "" };
+        if (!std.mem.eql(u8, pinned.start, self.range.start) or !std.mem.eql(u8, pinned.end, self.range.end)) return null;
+        const count = try Source.range_cardinality.loadOrProveEmptyFromTxn(&self.txn);
+        try self.checkpoint();
+        return count;
     }
 
     pub fn next(self: *Implementation, alloc: std.mem.Allocator, limit: u32) !View.Page {
