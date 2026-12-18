@@ -23,6 +23,7 @@ import re
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from pathlib import Path
+from statistics import median
 
 from vdb_scale import (
     BASE_SCAN_FIELDS,
@@ -152,6 +153,7 @@ def probe_write_overlap(probes, intervals):
     i = 0
     seconds = 0.0
     intersecting = completed = contained = 0
+    trailing = []
     for begin, end in intervals:
         while i < len(probes) and probes[i][1] <= begin:
             i += 1
@@ -165,6 +167,10 @@ def probe_write_overlap(probes, intervals):
                 if end <= right:
                     completed += 1
                     contained += int(begin >= left)
+                elif begin >= left:
+                    # A write can start within only one probe. Don't count
+                    # later probes it spans as separate delayed requests.
+                    trailing.append(end - right)
             if right >= end:
                 break
             i += 1
@@ -174,6 +180,9 @@ def probe_write_overlap(probes, intervals):
         "writes_overlapping": intersecting,
         "writes_completed_by_probe_end": completed,
         "writes_fully_inside": contained,
+        "writes_started_during_finished_after": len(trailing),
+        "median_s_after_probe": median(trailing) if trailing else None,
+        "probe_intervals": len(probes),
         "acknowledged_writes": len(intervals),
     }
 

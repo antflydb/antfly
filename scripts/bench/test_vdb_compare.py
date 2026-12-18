@@ -1214,9 +1214,24 @@ class CompareTests(unittest.TestCase):
                 "writes_overlapping": 4,
                 "writes_completed_by_probe_end": 3,
                 "writes_fully_inside": 2,
+                "writes_started_during_finished_after": 2,
+                "median_s_after_probe": 1.5,
+                "probe_intervals": 3,
                 "acknowledged_writes": 6,
             },
         )
+
+    def test_probe_trailing_writes_ignore_older_requests_and_touching_intervals(self):
+        from vdb_compare import probe_write_overlap
+
+        intervals = [(0, 2), (3, 4), (5, 8)]
+        probes = [(1, 3), (4, 5), (6, 7)]
+        result = probe_write_overlap(probes, intervals)
+        self.assertEqual(result["writes_started_during_finished_after"], 0)
+        self.assertIsNone(result["median_s_after_probe"])
+        result = probe_write_overlap(probes, [(1, 9)])
+        self.assertEqual(result["writes_started_during_finished_after"], 1)
+        self.assertEqual(result["median_s_after_probe"], 6)
 
     def test_background_probes_can_overlap_writes_but_not_each_other(self):
         from vdb_compare import driver_timing
