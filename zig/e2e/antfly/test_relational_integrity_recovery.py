@@ -2397,7 +2397,11 @@ def test_schema_rewrite_recovers_dependency_cohort(
 
 @backups._replication_backends(auth_enabled=True, enroll_store_roots=True)
 @pytest.mark.usefixtures("policy_credentials")
+@pytest.mark.parametrize(
+    "owner_link_fault", ["truncate_parent_activation"], indirect=True
+)
 def test_truncate_child_retires_external_parent_references(
+    owner_link_fault,
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
@@ -2432,8 +2436,12 @@ def test_truncate_child_retires_external_parent_references(
         sql(f"INSERT INTO {child} VALUES (1, 7)")
         delete = f"DELETE FROM {parent} WHERE id = 7"
         assert sql(delete, allowed="23503")["code"] == "23503"
+        # Lose the activation receipt after the parent applies the tombstones.
+        # The coordinator must recover that outcome before releasing the fence.
+        owner_link_fault.heal_with_lost_reply()
         statement = f"TRUNCATE TABLE {child}"
         wait_for_ddl_restore(cluster, session, statement, sql(statement)["ddl_receipt"])
+        assert owner_link_fault.reply_dropped.is_set(), cluster.debug_logs()
         assert sql(f"SELECT id FROM {child}")["rows"] == []
         assert sql(f"SELECT id FROM {parent}")["rows"] == [["7"]]
         sql(delete)

@@ -469,6 +469,10 @@ class OwnerLinkFault:
                 self.committed_decisions.add(txn_id)
 
     def matches(self, body):
+        if self.window == "truncate_parent_activation":
+            return body.get("_fault_path", "").endswith(
+                "/restore-parent-activation"
+            ) and not body.get("acknowledge", False)
         if self.window in ("initial_fk_parent_receipt", "initial_fk_child_receipt"):
             action = (
                 "parent_staged"
