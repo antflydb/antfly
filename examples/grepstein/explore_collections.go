@@ -109,7 +109,7 @@ func explorerProvenanceFields(profile string) []string {
 		return []string{"provenance.start_time_ms", "provenance.end_time_ms", "provenance.transcript_spans", "provenance.speaker"}
 	}
 	if profile == "pdf" {
-		return []string{"provenance.page_number", "provenance.quality", "provenance.reader_model", "provenance.reader_revision", "provenance.method", "provenance.extraction_warning", "provenance.page_bbox", "provenance.text_regions"}
+		return []string{"provenance.page_number", "provenance.quality", "provenance.reader_model", "provenance.reader_revision", "provenance.method", "provenance.extraction_warning", "provenance.page_bbox"}
 	}
 	return []string{"provenance.page_number"}
 }
@@ -206,6 +206,7 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 						if _, ok := g["hits"]; !ok {
 							return fmt.Errorf("missing query hits")
 						}
+						delete(g, "responses") // Native responses repeat the same hits per shard.
 						g["collection"], _ = json.Marshal(c.public())
 					}
 					results[i] = groups
@@ -224,7 +225,7 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 			json.NewEncoder(w).Encode(map[string]any{"responses": groups})
 			return
 		}
-		if r.URL.Path == "/pdf" || r.URL.Path == "/original" || r.URL.Path == "/api/status" || r.URL.Path == "/api/reviews" {
+		if r.URL.Path == "/api/page-regions" || r.URL.Path == "/pdf" || r.URL.Path == "/original" || r.URL.Path == "/api/status" || r.URL.Path == "/api/reviews" {
 			id := r.URL.Query().Get("collection")
 			if id == "" {
 				id = cs[0].ID
