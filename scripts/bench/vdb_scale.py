@@ -1170,6 +1170,41 @@ def validation_pass(items, phase, output, timer=clock):
         advance(count)
 
 
+def replacement_recall(questions, search, output, *, sample=None, timer=clock):
+    """Bracket profiled recall in the same 32-query units as warm passes."""
+    lat, rankings, windows = [], [], []
+    total = 0
+    for i, (vec, truth) in enumerate(
+        validation_pass(questions, "replacement_recall", output, timer)
+    ):
+        if sample and i % 32 == 0:
+            requests = []
+            first = sample()
+        observation = {}
+        t = timer()
+        ids = (
+            search("replacement", vec, observation=observation)
+            if sample
+            else search("replacement", vec)
+        )
+        elapsed = 1000 * (timer() - t)
+        lat.append(elapsed)
+        if sample:
+            requests.append({"ms": elapsed, "scan": observation["scan"]})
+            if len(requests) == 32 or i + 1 == len(questions):
+                windows.append(
+                    {"before": first, "after": sample(), "requests": requests}
+                )
+        rankings.append(ranking_digest(ids))
+        total += len(set(ids) & set(truth[:100]))
+    return rankings, {
+        "recall_at_100": total / (len(questions) * 100),
+        "query_ms": summary(lat),
+        "query_per_s": len(questions) * 1000 / sum(lat),
+        **({"recall_windows": windows} if sample else {}),
+    }
+
+
 def effort_sweep(
     questions, search, timer=clock, *, output=None, recovered=None, progress=None
 ):
@@ -2201,22 +2236,13 @@ def run(a):
         receipt["serving_status"] = status("serve")
         receipt["replacement_status"] = status("replacement")
         if a.rows == N or oracle:
-            lat = []
-            total = 0
-            before = []
-            for vec, truth in validation_pass(
-                q, "replacement_recall", root / "validation.jsonl"
-            ):
-                t = clock()
-                ids = search("replacement", vec)
-                lat.append(1000 * (clock() - t))
-                before.append(ranking_digest(ids))
-                total += len(set(ids) & set(truth[:100]))
-            receipt.update(
-                recall_at_100=total / (len(q) * 100),
-                query_ms=summary(lat),
-                query_per_s=len(q) * 1000 / sum(lat),
+            before, recall = replacement_recall(
+                q,
+                search,
+                root / "validation.jsonl",
+                sample=sample if profile_scans else None,
             )
+            receipt.update(recall)
             receipt["replacement_warm"] = replacement_warm(
                 q,
                 before,
