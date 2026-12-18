@@ -2907,6 +2907,30 @@ def test_distributed_scope_indexes_and_placement_overrides(
     )
 
 
+def _create_scoped_table(api, path, options, *, success=(200, 201)):
+    response = api._request("POST", path, options)
+    if response.status_code != 202:
+        assert response.status_code in success, response.text
+        return response.json()
+    assert response.json()["status"] in (
+        "committed_visibility_pending",
+        "committed_repair_required",
+    ), response.text
+
+    # A committed create must not be replayed. Observe the original path
+    # so a pending create cannot be satisfied by its sibling.
+    def observe():
+        observed = api._request("GET", path)
+        if observed.status_code in (404, 503):
+            return None
+        assert observed.status_code == 200, observed.text
+        return observed.json()
+
+    table = wait_until(observe, timeout_s=30)
+    assert table is not None, f"committed table not visible at {path}"
+    return table
+
+
 def _assert_scoped_placement(api, *, replicas):
     database = "scopes_" + uuid.uuid4().hex[:12]
     root = f"/databases/{database}"
@@ -2941,39 +2965,16 @@ def _assert_scoped_placement(api, *, replicas):
     left_table = left + "/tables/events"
     right_table = right + "/tables/events"
 
-    def create_scoped_table(path, options):
-        response = api._request("POST", path, options)
-        if response.status_code != 202:
-            assert response.status_code in (200, 201), response.text
-            return response.json()
-        assert response.json()["status"] in (
-            "committed_visibility_pending",
-            "committed_repair_required",
-        ), response.text
-
-        # Both namespaces use the same table name. Observe the original path
-        # so a pending create cannot be satisfied by its sibling.
-        def observe():
-            observed = api._request("GET", path)
-            if observed.status_code in (404, 503):
-                return None
-            assert observed.status_code == 200, observed.text
-            return observed.json()
-
-        table = wait_until(observe, timeout_s=30)
-        assert table is not None, f"committed table not visible at {path}"
-        return table
-
-    left_created = create_scoped_table(left_table, {})
-    right_created = create_scoped_table(right_table, {})
+    left_created = _create_scoped_table(api, left_table, {})
+    right_created = _create_scoped_table(api, right_table, {})
     assert len(left_created["shards"]) == 3
     assert len(right_created["shards"]) == 2
     assert left_created["table_id"] != right_created["table_id"]
     nonempty = api._request("DELETE", left)
     assert nonempty.status_code == 409, nonempty.text
     assert nonempty.json()["code"] == "NamespaceNotEmpty", nonempty.text
-    override = create_scoped_table(
-        left + "/tables/override", {"tablespace_name": database + "_table"}
+    override = _create_scoped_table(
+        api, left + "/tables/override", {"tablespace_name": database + "_table"}
     )
     assert len(override["shards"]) == 1
     for path, scope in ((left_table, "left"), (right_table, "right")):
@@ -3020,7 +3021,7 @@ def _assert_scoped_placement(api, *, replicas):
     assert in_use.status_code == 409, in_use.text
     assert in_use.json()["code"] == "TablespaceInUse", in_use.text
     api.delete(left + "/tablespace")
-    inherited = create_scoped_table(left + "/tables/inherited", {})
+    inherited = _create_scoped_table(api, left + "/tables/inherited", {})
     assert len(inherited["shards"]) == 2
     # Parent changes are defaults for future creation, not implicit resharding.
     assert len(api.get(left_table)["shards"]) == 3
@@ -3455,9 +3456,7 @@ def _assert_scoped_relational_rows(api, *, cluster=None):
             }
         },
     }
-    response = api._request("POST", path, payload={"schema": schema})
-    assert response.status_code == 201, response.text
-    created = response.json()
+    created = _create_scoped_table(api, path, {"schema": schema}, success=(201,))
     literal = f"{database}.public.rows"
     api.post(f"/tables/{literal}", {})
     if cluster is not None:
