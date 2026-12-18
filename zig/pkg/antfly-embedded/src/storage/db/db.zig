@@ -62602,6 +62602,9 @@ pub const DB = struct {
         budgets: db_query_graph.RequestGraphBudgets,
     ) !types.GraphSearchResult {
         try self.requireGraphEndpointCleanupReady();
+        // A resident graph may be the empty successor of a dropped index.
+        // Its durable repair gate still owns admission until publication.
+        try self.failIfIndexQuarantined(named.query.index_name);
         const predicate_aware = graphRequestRequiresAdmission(req, named.query.params.node_filter);
         var admission = GraphNodeAdmissionCache.init(self, alloc, req, named.query.index_name, named.query.params.node_filter);
         admission.req.graph_work_budget = budgets.work;
@@ -63954,6 +63957,7 @@ pub const DB = struct {
     }
 
     fn searchGraphWithSets(self: *DB, alloc: Allocator, req: types.SearchRequest, graph_query: graph_query_mod.GraphQuery, named_sets: []const NamedResultSet) !types.SearchResult {
+        try self.failIfIndexQuarantined(graph_query.index_name);
         _ = req.index_name;
 
         if (graph_query.query_type == .pattern) {
@@ -100086,6 +100090,30 @@ test "db graph artifact source lifecycle reuses and protects asset enrichments" 
         tmp.deinit(alloc);
     }
     try std.testing.expectEqualStrings("relations", still_present.field);
+}
+
+test "db query repair gate rejects a resident graph awaiting validation" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(alloc, std.mem.span(path), .{ .start_index_workers = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "knowledge", .kind = .graph, .config_json = "{}" });
+    const cfg = db.core.index_manager.get("knowledge") orelse return error.TestUnexpectedResult;
+    _ = try db.createGenerationRepairIntent(alloc, cfg.*, .projection_generation_invalid, 0, 0, null);
+    try db.core.index_manager.markUnscopedRepairUnavailable("knowledge");
+    try std.testing.expect(db.core.graphIndex("knowledge") != null);
+    const walk: graph_query_mod.GraphQuery = .{
+        .query_type = .traverse,
+        .index_name = "knowledge",
+        .start_nodes = .{ .keys = &.{"doc"} },
+        .params = .{ .direction = .both, .max_depth = 1 },
+    };
+    try std.testing.expectError(error.IndexRebuilding, db.search(alloc, .{
+        .graph_queries = &.{.{ .name = "walk", .query = walk }},
+    }));
 }
 
 test "db query repair gate revalidates stale debt" {
