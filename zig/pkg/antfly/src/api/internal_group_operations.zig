@@ -63,6 +63,8 @@ pub const Error = @import("external_transaction_errors.zig").Error || @import("s
     IndexGenerationMismatch,
     CapacityUnavailable,
     IndexRebuilding,
+    MetricNotReady,
+    MetricStale,
     IncompletePublishedSnapshot,
     GenerationTransitionActive,
     HierarchyCursorStale,
@@ -360,6 +362,8 @@ pub const Operations = struct {
             error.IndexGenerationMismatch => error.IndexGenerationMismatch,
             error.CapacityUnavailable => error.CapacityUnavailable,
             error.IndexRebuilding => error.IndexRebuilding,
+            error.MetricNotReady => error.MetricNotReady,
+            error.MetricStale => error.MetricStale,
             error.IncompletePublishedSnapshot => error.IncompletePublishedSnapshot,
             error.GenerationTransitionActive => error.GenerationTransitionActive,
             error.DocIdentityNamespaceMismatch => error.DocIdentityNamespaceMismatch,
@@ -2663,7 +2667,7 @@ fn consumerTests() type {
                 mapLookupError(error.ResourceBudgetExceeded),
             );
             try std.testing.expectEqual(error.Internal, mapLookupError(error.CorruptInput));
-            for ([_]anyerror{ error.CapacityUnavailable, error.IndexRebuilding, error.IncompletePublishedSnapshot }) |failure| {
+            for ([_]anyerror{ error.CapacityUnavailable, error.IndexRebuilding, error.IncompletePublishedSnapshot, error.MetricNotReady, error.MetricStale }) |failure| {
                 fake.scan_error = failure;
                 try std.testing.expectError(failure, operations.query(alloc, .{}, 7, "docs", .{}));
                 try std.testing.expectError(failure, operations.queryPreflight(alloc, .{}, 7, "docs", .{}, 0));
