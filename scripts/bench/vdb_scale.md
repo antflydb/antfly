@@ -5268,3 +5268,15 @@ per inserted row through both ingestion and validation, and less than
 5% additional written bytes per row. Also inspect checkpoint coverage,
 serving skips, memory, recovery and post-maintenance recall. The trial
 does not switch on WAL replay planning.
+
+The broad Linux fixture at `e594078cc2` ran two controls bracketing
+two trials with the same ReleaseFast binary at 300 read IOPS. Across
+three batches of 1,024 additions to 25,600 vectors, checkpoint time
+fell from 75.12–75.57 s to 6.07–6.24 s and checkpoint device reads
+from 22,530–22,536 to 1,834–1,847. The four runs read 92.73–92.82 MB
+each during checkpoints and produced 104,320,649 encoded bytes each
+with matching ordered digests. Quantized lookup fell from 66.54–66.55 s
+to 2.21–2.24 s. Ingestion including checkpoints rose from 36.6–37.2 to
+210–225 rows/s. The simultaneous closed-loop reader completed fewer
+queries during shorter checkpoint phases. This experiment cannot
+establish sustained server throughput or the warm latency gate.
