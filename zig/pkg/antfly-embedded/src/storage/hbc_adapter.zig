@@ -3699,9 +3699,13 @@ const ExperimentalPostingReadState = struct {
         // its own directories, manifests and row membership on access.
         const capture = if (prefix) |previous| capture: {
             const worker = self.staging_build.?;
+            const manager = worker.resource_manager orelse break :capture null;
+            // Classic deltas can also contain internal nodes, tombstones and
+            // dirty leaves without an accelerated directory. The writer's
+            // logical scan cost for these records is independent of layout.
             if (previous.segments.len + 1 != self.segments.len or
                 worker.metadata.dims != dims or scanQuantizationBits(worker.metadata) != bits or
-                worker.resource_manager == null or !worker.resource_manager.?.dense_posting_row_deltas)
+                !(manager.dense_posting_row_deltas or manager.dense_inherit_delta_scans))
                 break :capture null;
             break :capture worker;
         } else null;
@@ -34825,6 +34829,21 @@ test "native posting initial acceleration is distinct from later consolidation" 
     try std.testing.expect(idx.experimental_posting_checkpoint_build.?.pacing.serving_debt.load(.acquire));
     try std.testing.expect(!idx.experimental_posting_checkpoint_build.?.pacing.forced.load(.acquire));
     idx.experimental_posting_checkpoint_build.?.awaitCompletion();
+    {
+        const delta = idx.experimental_posting_checkpoint_build.?;
+        try delta.stageReaders(idx.alloc);
+        try std.testing.expect(delta.reader_captured_costs > 0);
+        const staged = delta.staged_readers.?.root.?;
+        const admission = staged.scan_admission;
+        var costs = staged.leaf_scan_bytes;
+        defer costs.deinit(staged.alloc);
+        staged.leaf_scan_bytes = .empty;
+        try staged.rebuildScanAdmission(idx.metadata.dims, scanQuantizationBits(idx.metadata));
+        try std.testing.expectEqualDeep(admission, staged.scan_admission);
+        try std.testing.expectEqual(costs.count(), staged.leaf_scan_bytes.count());
+        var entries = costs.iterator();
+        while (entries.next()) |e| try std.testing.expectEqualDeep(e.value_ptr.*, staged.leaf_scan_bytes.get(e.key_ptr.*).?);
+    }
     try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
     try std.testing.expect(!idx.nativePostingAccelerationPending());
 
