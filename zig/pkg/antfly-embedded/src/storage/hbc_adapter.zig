@@ -16237,6 +16237,7 @@ pub const HBCIndex = struct {
                 directory.mapped_checksum_reads = true;
                 directory.enableHotLeaves(hotPostingLimit());
                 directory.refill_evicted = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS");
+                directory.sample_refill = directory.refill_evicted and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY");
                 if (builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_EXPERIMENT_ORDERED_POSTING_READS", true)) {
                     // Only reserve claims for mappings that support positional reads.
                     // Optional acceleration must never fail generation open.
@@ -22160,6 +22161,36 @@ pub const HBCIndex = struct {
         return hint;
     }
 
+    // mincore per leaf costs two syscalls per posting on a warm flat
+    // search. Check the first four verified leaves and every sixteenth
+    // thereafter. A miss restores full probing for this pass. No sample
+    // can suppress a first verification, alter selection or grant access.
+    const RefillProbe = struct {
+        const cold = std.math.maxInt(u8);
+        counter: ?*std.atomic.Value(u8) = null,
+
+        fn init(txn: anytype, enabled: bool, comptime planning: bool) RefillProbe {
+            if (comptime @TypeOf(txn) != *vectorindex_store.NamespaceReadTxn) return .{};
+            if (!enabled) return .{};
+            return .{ .counter = if (planning) &txn.posting_plan_probe else &txn.posting_score_probe };
+        }
+
+        fn sample(self: @This()) bool {
+            const counter = self.counter orelse return true;
+            var n = counter.load(.monotonic);
+            while (n != cold) {
+                if (counter.cmpxchgWeak(n, if (n == 19) 4 else n + 1, .monotonic, .monotonic)) |changed| {
+                    n = changed;
+                } else return n < 4 or n == 19;
+            }
+            return true;
+        }
+
+        fn miss(self: @This()) void {
+            if (self.counter) |counter| counter.store(cold, .monotonic);
+        }
+    };
+
     pub fn loadNativeLeafScanViewFromHandle(self: *HBCIndex, txn: anytype, node_id: u64, handle: vectorindex_search_types.NativeLeafScanHandle) !?vectorindex_hbc_runtime.NativeLeafScanView {
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.Corrupted;
         if (handle.generation != @as(*const anyopaque, generation)) return error.StalePublishedSnapshot;
@@ -22171,7 +22202,9 @@ pub const HBCIndex = struct {
             reused = false;
             var permit = try resource_manager_mod.StorageIo.acquireFor(self.resource_manager, resource_manager_mod.StorageIo.current, self.runtimeIo());
             defer permit.release();
-            var hint = directory.adviseEvicted(handle.entry_index);
+            const probe = RefillProbe.init(txn, directory.sample_refill, false);
+            var hint = if (probe.sample()) directory.adviseEvicted(handle.entry_index) else @as(vectorindex_quantized_directory.ReadHint, .{});
+            if (hint.bytes != 0) probe.miss();
             errdefer hint.release();
             const view = try directory.getSearchAt(handle.entry_index, node_id, &lease);
             lease.refill = hint;
@@ -23685,7 +23718,12 @@ pub const HBCIndex = struct {
         defer if (selected) |*bits| bits.deinit(self.alloc);
         for (probes) |probe| {
             const handle = probe.native_scan_handle orelse continue;
-            if (handle.directory != @as(*anyopaque, @ptrCast(dir)) or handle.generation != @as(*const anyopaque, generation) or dir.hotSearchReady(handle.entry_index) or !dir.wantsOrderedRead(handle.entry_index)) continue;
+            if (handle.directory != @as(*anyopaque, @ptrCast(dir)) or handle.generation != @as(*const anyopaque, generation) or dir.hotSearchReady(handle.entry_index)) continue;
+            const cadence = RefillProbe.init(txn, dir.sample_refill, true);
+            if (!dir.canGroupColdEntry(handle.entry_index)) {
+                if (!dir.refill_evicted or !cadence.sample() or !dir.wantsOrderedRead(handle.entry_index)) continue;
+                cadence.miss();
+            }
             if (selected == null) selected = std.DynamicBitSetUnmanaged.initEmpty(self.alloc, count) catch return;
             selected.?.set(handle.entry_index);
         }
@@ -30943,6 +30981,26 @@ test "checkpoint patch window primes only selected delta bytes without bypassing
     defer second.deinit();
     file[0] ^= 1;
     try std.testing.expectError(error.PostingSegmentChecksumMismatch, second.getValueWithReadHint(11, .base_patch, hint));
+}
+
+test "checkpoint patch window refill probing is local to each search and pass" {
+    var txn: vectorindex_store.NamespaceReadTxn = undefined;
+    txn.posting_plan_probe = .init(0);
+    txn.posting_score_probe = .init(0);
+    const plan = HBCIndex.RefillProbe.init(&txn, true, true);
+    const score = HBCIndex.RefillProbe.init(&txn, true, false);
+    for (0..4) |_| try std.testing.expect(plan.sample());
+    for (0..32) |_| {
+        for (0..15) |_| try std.testing.expect(!plan.sample());
+        try std.testing.expect(plan.sample());
+    }
+    try std.testing.expect(!plan.sample());
+    plan.miss();
+    for (0..512) |_| try std.testing.expect(plan.sample());
+    for (0..4) |_| try std.testing.expect(score.sample());
+    try std.testing.expect(!score.sample());
+    const control = HBCIndex.RefillProbe.init(&txn, false, false);
+    for (0..32) |_| try std.testing.expect(control.sample());
 }
 
 test "checkpoint patch window batches cold pages of one isolated leaf and verifies its checksum" {

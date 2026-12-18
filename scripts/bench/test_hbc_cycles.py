@@ -313,6 +313,24 @@ class TestCycles(unittest.TestCase):
                 localized, "full", True, small_delta=True, localized=True, refill=True
             )
         refilled = "refill_evicted=1\n" + localized
+        sampled = "sample_residency=1\n" + refilled
+        with self.assertRaisesRegex(ValueError, "unexpected residency sampling"):
+            node_trial(
+                sampled, "full", True, small_delta=True, localized=True, refill=True
+            )
+        with self.assertRaisesRegex(ValueError, "sampling requires refill"):
+            node_trial(
+                sampled, "full", True, small_delta=True, localized=True, sampled=True
+            )
+        node_trial(
+            sampled,
+            "full",
+            True,
+            small_delta=True,
+            localized=True,
+            refill=True,
+            sampled=True,
+        )
         with self.assertRaisesRegex(ValueError, "unexpected eviction refill"):
             node_trial(refilled, "full", True, small_delta=True, localized=True)
         node_trial(

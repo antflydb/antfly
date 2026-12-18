@@ -1267,6 +1267,7 @@ pub const VerifiedReader = struct {
     projection_verification: []std.atomic.Value(u8),
     mapped_checksum_reads: bool = false,
     refill_evicted: bool = false,
+    sample_refill: bool = false,
     hot: HotLeaves = .{},
     residency: if (@import("builtin").is_test) ?@import("passage_residency.zig").Budget else void = if (@import("builtin").is_test) null else {},
     pending: []std.atomic.Mutex = &.{},
