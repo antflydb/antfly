@@ -677,6 +677,31 @@ throughput, and the Raft pair lost data and catalog throughput. The
 experiment was reverted after these runs.
 [Per-trial results and executable digests](results/hosted-stack-http-admission-wait-2026-12-13-macos-arm64.jsonl)
 
+#### Paired failover trials
+
+Run from `zig/` on an otherwise idle host. Supply a new output directory.
+The runner selects the same combined executable for both roles and checks
+its SHA-256 before and after every trial. Two rounds reverse engine order
+to reduce bias from running one engine first. Each engine starts with a
+fresh cluster for steady traffic, metadata voter loss and data voter loss.
+
+```sh
+zig build antfly -Doptimize=ReleaseFast -Dstrip=true
+uv run --no-project --with psutil python bench/consensus/hosted_failover_comparison.py \
+  zig-out/bin/antfly .zig-cache/paired-failover
+```
+
+Each trial uses 16 clients and 25 indexed writes and strong reads per
+client. Steady and metadata fault trials also create 16 sequences and
+verify all 17 catalog receipts including setup. The data fault trial
+accounts separately for acknowledged writes and ambiguous outcomes.
+Compare engines within each profile. Data voter loss measures acknowledged
+writes per second while the other profiles measure mixed operations per
+second. The runner retains individual logs and writes `comparison.json`
+only after every trial passes cold verification. The report includes the
+commands, throughput, latency percentiles, voter resources and interruption
+timings. These trials use three live voters per group.
+
 #### Voter CPU and memory during live traffic
 
 Use the same stripped combined `antfly` executable for both roles, or supply
