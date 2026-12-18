@@ -36,6 +36,12 @@ _METHODS = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
 _PARAMETER = re.compile(r"\{[^{}]+\}")
 
 
+def _origin(url):
+    # Metadata public URLs may carry fixture credentials. Match the listener
+    # independently of userinfo and keep request credentials out of reports.
+    return url.scheme, url.hostname, url.port
+
+
 class Coverage:
     def __init__(self, paths):
         self.routes = []
@@ -162,8 +168,10 @@ class Recorder:
             cluster.cli_binary,
         )
         binaries = tuple(map(self.fingerprint, executables))
-        data_origins = {urlsplit(url).netloc for url in cluster.data_urls}
-        metadata_origins = {urlsplit(url).netloc for url in cluster.metadata_admin_urls}
+        data_origins = {_origin(urlsplit(url)) for url in cluster.data_urls}
+        metadata_origins = {
+            _origin(urlsplit(url)) for url in cluster.metadata_admin_urls
+        }
         hits = set()
         send = requests.Session.send
 
@@ -172,10 +180,11 @@ class Recorder:
             url = urlsplit(request.url)
             # Extra gateways are started after placement to force remote
             # participant writes. Their API ports are reserved by the fixture.
-            if url.netloc in metadata_origins:
+            origin = _origin(url)
+            if origin in metadata_origins:
                 role = "metadata"
-            elif url.netloc in data_origins or any(
-                url.netloc == f"{cluster.host}:{ports[0]}"
+            elif origin in data_origins or any(
+                origin == ("http", cluster.host, ports[0])
                 for ports in cluster.additional_data_ports.copy().values()
             ):
                 role = "data"

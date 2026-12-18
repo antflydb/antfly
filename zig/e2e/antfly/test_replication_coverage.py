@@ -99,10 +99,12 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
     exercise("quepaxa", "quepaxa", "weak")
     exercise("quepaxa", "quepaxa", "strong", status=503)
     exercise("quepaxa", "quepaxa", "strong", origin="external")
+    exercise("quepaxa", "quepaxa", "strong", origin="gateway:8000")
+    exercise("quepaxa", "quepaxa", "strong", origin="gateway:secret@external")
     assert recorder.coverage.report()["matched"] == 0
     exercise("quepaxa", "quepaxa", "strong", fail=failure, origin="localhost:8001")
     assert recorder.coverage.report()["matched"] == int(failure is None)
-    exercise("raft", "raft", "job", origin="catalog")
+    exercise("raft", "raft", "job", origin="admin:secret@catalog")
     exercise("quepaxa", "quepaxa", "job", origin="catalog")
     exercise("raft", "raft", "separate")
     server.write_bytes(b"second build")
