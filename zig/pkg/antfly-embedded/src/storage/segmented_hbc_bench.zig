@@ -969,6 +969,8 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             return error.InvalidInterruptionProfile;
     }
     const prime_suffix = platform.env.getenv("ANTFLY_BENCH_PRIME_SUFFIX");
+    const cold_restart = platform.env.getenvBool("ANTFLY_BENCH_COLD_RESTART_SUFFIX");
+    if (cold_restart and !(reopen_suffix and evict_suffix)) return error.InvalidColdRestartProfile;
     if (prime_suffix != null and !(reopen_suffix and evict_suffix)) return error.InvalidPrimeProfile;
     if (reopen_suffix and !cold_suffix) return error.InvalidLogicalDeltaProfile;
     if ((logical_only or evict_suffix) and !cold_suffix) return error.InvalidLogicalDeltaProfile;
@@ -1188,6 +1190,11 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                         continue;
                     }
                     const track_suffix = cold_suffix and layout == .delta and round != 0;
+                    // Charge all I/O from eviction through the first wave. Closing
+                    // can touch the old mapping, so include it in this profile.
+                    const restart_cut = cold_restart and track_suffix and round + 1 == rounds;
+                    const cold_device = if (restart_cut) try Driver.evictFiles(idx, through, true, "search_evicted") else null;
+                    const cold_start = if (restart_cut) now() else 0;
                     // Reopen the full reference at the same boundary. Subsequent
                     // splits must have the same lifetime of in-memory state.
                     if (reopen_suffix and round + 1 == rounds) {
@@ -1206,9 +1213,13 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                         if (track_suffix and logical_only and !pending_scans) return error.MissingScanDebt;
                         if (track_suffix) std.debug.print("checkpoint_suffix_restart through={} ns={} pending={}\n", .{ through, reopen_duration, pending_scans });
                     }
-                    if (track_suffix and evict_suffix) _ = try Driver.evictFiles(idx, through, true, "search_evicted");
+                    if (track_suffix and evict_suffix and !restart_cut) _ = try Driver.evictFiles(idx, through, true, "search_evicted");
                     const first_io = if (track_suffix) try IoStart.capture() else null;
                     const search_start = if (track_suffix) now() else 0;
+                    if (cold_device) |initial| {
+                        const open_io = try (first_io.?.device orelse return error.MissingBenchmarkDevice).difference(initial);
+                        std.debug.print("checkpoint_cold_restart through={} ns={} reads={} read_bytes={} writes={} write_bytes={}\n", .{ through, search_start - cold_start, open_io.reads, open_io.bytes, open_io.writes.?, open_io.written.? });
+                    }
                     if (track_suffix and round + 1 == rounds) {
                         if (prime_suffix) |mode| try Driver.primeSuffix(idx, through, mode);
                     }
@@ -1218,6 +1229,8 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                     }
                     if (first_io) |search_io| {
                         const search_ns = now() - search_start;
+                        if (round + 1 == rounds and prime_suffix != null and std.mem.eql(u8, prime_suffix.?, "inputs"))
+                            try Driver.finishInputs(idx, through);
                         const device_start = search_io.device orelse return error.MissingBenchmarkDevice;
                         const search_cost = try ((try IoStart.Device.sample()) orelse return error.MissingBenchmarkDevice).difference(device_start);
                         std.debug.print("checkpoint_after_publish through={} logical_only={} collapsed={} queries={} ns={} reads={} read_bytes={}\n", .{ through, logical_only and !collapse, collapse, count, search_ns, search_cost.reads, search_cost.bytes });

@@ -3591,6 +3591,65 @@ to 289–292 ms. Total checkpoint reads rose from 96–97 to 120. Total
 checkpoint time rose from 0.97–0.99 s to 1.12 s. A faster individual
 lookup does not justify enabling the combined policy.
 
+### Measuring restart and the first search together
+
+The eviction point matters. Use the same 3,968-row prefix and three
+32-row deltas as the checkpoint planner comparison. Keep
+`ANTFLY_BENCH_FLATTEN_HASH=1` and the five `checkpoint_stages` switches
+enabled. Compare ordinary scan directories, logical deltas
+(`ANTFLY_BENCH_LOGICAL_DELTAS=1`) and logical deltas with
+`ANTFLY_EXPERIMENT_REOPEN_NODE_PLAN=1`. The small fixture forces
+deferral below the production WAL threshold. Set
+`ANTFLY_BENCH_COLD_RESTART_SUFFIX=1` in all three arms. At 4,064 rows
+this evicts the four immutable posting files before close and leaves
+the pages read during reopen available to the first eight searches.
+Only those files are deliberately cold. The restart window includes
+close, reopen, activation and checking acceleration debt. The fixture
+runs in one process and does not measure HTTP service readiness.
+
+Compare the scan control against each logical arm using
+`python3 hbc_lifecycle.py scan.log --logical-suffix candidate.log`.
+Check `cold_restart.through_first_wave` for combined cost. The reader
+rejects mixed eviction schedules and different final segment hashes.
+
+| Local Linux Debug, 300 read IOPS | Admission reads | Close through first wave, reads | Close through first wave, ms | Segment bytes over four checkpoints |
+| --- | ---: | ---: | ---: | ---: |
+| Scan directories | 3 | 260 | 1,069–1,076 | 13,956,803 |
+| Logical deltas | 119 | 195–196 | 787–799 | 7,076,846 |
+| Logical deltas with node planning | 17 | 93 | 434–445 | 7,076,846 |
+
+Two runs per arm used 4,096 synthetic vectors of 1,536 dimensions. The
+first two arms ran in opposite orders. Both node trials ran afterward.
+Every arm matched on ordered hits, recall counts and the final file
+digest. Both logical arms read 5,709,824 bytes through the first wave.
+Warm repeats issued zero device reads. The optional Linux planner
+inspects at most 1,024 changed IDs on open, skips current scan rows and
+recovered node overrides, and hints up to 8 MiB of aligned node
+dependencies. Existing resolution still enforces checksums and deletion
+precedence. Background checkpoint staging does not issue these hints.
+
+A separate eviction **after** reopening showed that a second cold miss
+is still costly. On the same logical fixture without node planning,
+the third wave took 351 reads. The test-only `inputs` mode hinted each
+selected value when requested and took 256 reads. The broader `demand`
+mode took 151 reads. Each arm ran twice and transferred 5,709,824
+bytes per wave. Leave the cold restart switch off for this comparison
+and use `python3 hbc_lifecycle.py off.log --input-suffix demand.log inputs.log`.
+The two candidates use `ANTFLY_BENCH_PRIME_SUFFIX=demand` and
+`ANTFLY_BENCH_PRIME_SUFFIX=inputs`. Neither search hint is enabled in
+production.
+
+For sustained runs use `--policy logical_stages` with shipping,
+checkpoint_stages and logical_stages. Require deferral on a published
+broad WAL delta and fewer bytes written through validation. Add
+logical_reopen as the fourth directory with `--policy logical_reopen`.
+It adds only the reopen planner. Compare its first recovered query time
+and newly started cgroup device counters with logical_stages. The sample
+follows the lexical and dense witness checks and precedes further probes.
+It includes concurrent startup activity. The comparator flags missing
+plan activity, no read or latency savings, and read byte growth of 5% or
+more. Record the 1M + 250K comparison before advancing any settings.
+
 ### Isolating a full rewrite after three deltas
 
 Run from `zig/` with the experimental switches initially unset.

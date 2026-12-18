@@ -2749,6 +2749,11 @@ const ExperimentalPostingReadState = struct {
     /// from authenticated segment indexes, not payloads, before publication.
     /// Queries must still check recovered WAL/overlay mutations separately.
     latest_leaf_delta: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+    bench_input_hints: if (builtin.is_test) struct {
+        enabled: std.atomic.Value(bool) = .init(false),
+        calls: std.atomic.Value(usize) = .init(0),
+        bytes: std.atomic.Value(usize) = .init(0),
+    } else void = if (builtin.is_test) .{} else {},
     bench_delta_prime: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {},
     leaf_scan_shadows_ready: bool = false,
     /// Lower bound: superseded delta serving rows only. Does not count base
@@ -3752,6 +3757,12 @@ const ExperimentalPostingReadState = struct {
                 break :capture null;
             break :capture worker;
         } else null;
+        if (builtin.os.tag == .linux and self.staging_build == null and self.latest_leaf_delta.count() != 0 and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_REOPEN_NODE_PLAN"))
+        {
+            const hints = PostingPagePlan.primeAdmission(self);
+            if (hints.calls != 0) std.log.info("dense posting admission plan sequence={} calls={} bytes={}", .{ self.covered_source_sequence, hints.calls, hints.bytes });
+        }
         var ids = changed.keyIterator();
         while (ids.next()) |posting_id| {
             try self.checkStage();
@@ -3939,8 +3950,39 @@ const ExperimentalPostingReadState = struct {
             const hint = PatchReadWindow.DeltaHint{ .window = w, .segment = &self.retained_segments[index], .root = self, .index = index };
             return self.segments[index].getValueWithReadHint(id, kind, hint);
         };
+        if (builtin.is_test and index > 0 and index < self.retained_segments.len and self.bench_input_hints.enabled.load(.acquire)) {
+            return self.segments[index].getValueWithReadHint(id, kind, InputHint{ .root = self, .index = index });
+        }
         return self.segments[index].getValue(id, kind);
     }
+
+    // This benchmark hints only the value about to be checksum verified,
+    // avoiding lookahead into unselected or superseded posting payloads.
+    const InputHint = struct {
+        root: *ExperimentalPostingReadState,
+        index: usize,
+
+        pub fn prime(self: @This(), bytes: []const u8) !void {
+            const page = std.heap.pageSize();
+            if (bytes.len <= page or bytes.len > PatchReadWindow.DeltaHint.cap) return;
+            const segment = &self.root.retained_segments[self.index];
+            const map = segment.mappedBytes() orelse return;
+            const offset = @intFromPtr(bytes.ptr) -% @intFromPtr(map.ptr);
+            if (offset > map.len or bytes.len > map.len - offset) return;
+            const range = PostingPagePlan.Range{
+                .segment = @intCast(self.index),
+                .start = std.mem.alignBackward(usize, offset, page),
+                .end = offset + bytes.len,
+            };
+            const hints = &self.root.bench_input_hints;
+            const budget = (4 * 1024 * 1024) -| hints.bytes.load(.monotonic);
+            const stats = PostingPagePlan.issue(self.root, &.{range}, budget, null, 0, false);
+            if (stats.calls != 0) {
+                _ = hints.calls.fetchAdd(stats.calls, .monotonic);
+                _ = hints.bytes.fetchAdd(stats.bytes, .monotonic);
+            }
+        }
+    };
 
     fn resolveSegmentWindow(
         self: *ExperimentalPostingReadState,
@@ -6681,6 +6723,29 @@ const PostingPagePlan = struct {
             if (root.patch_cache_manager) |manager| if (manager.storage_io.readPressure()) break;
             try plan.dependency(root, experimentalPostingValueKeyId(key), kind);
         }
+    }
+
+    // Reopen resolves packed nodes to compute exact scan costs. Plan only
+    // those immutable node chains, never the optional code or projection
+    // planes. A failed hint cannot supply a value or bypass validation.
+    fn collectAdmission(plan: *@This(), root: *ExperimentalPostingReadState) !void {
+        var ids = root.latest_leaf_delta.keyIterator();
+        var remaining: usize = 1024;
+        while (remaining != 0 and plan.charge < capture_budget) : (remaining -= 1) {
+            const id = (ids.next() orelse break).*;
+            if (root.delta_scan_blocks.contains(id) or root.materialized.contains(experimentalPostingValueKey(id, .base))) continue;
+            if (root.patch_cache_manager) |manager| if (manager.storage_io.readPressure()) break;
+            try plan.dependency(root, id, .base);
+        }
+    }
+
+    fn primeAdmission(root: *ExperimentalPostingReadState) Stats {
+        if (!root.leaf_scan_shadows_ready or root.retained_segments.len != root.segments.len or !tryBegin(root)) return .{};
+        defer active.unlock();
+        var plan: PostingPagePlan = .{};
+        defer plan.ranges.deinit(root.alloc);
+        plan.collectAdmission(root) catch return .{};
+        return issue(root, plan.coalesce(), capture_budget, null, 0, false);
     }
 
     const capture_budget = 8 * 1024 * 1024;
@@ -32223,6 +32288,36 @@ test "checkpoint patch window full rewrite plans only live base dependencies" {
     try std.testing.expectEqual(0, pages.plan.ranges.items[0].segment);
 }
 
+test "checkpoint patch window admission plans node chains up to the newest replacement or WAL shadow" {
+    const alloc = std.testing.allocator;
+    const original = try buildTestExperimentalPostingSegment(alloc, 7, .base, 1, "old");
+    defer alloc.free(original);
+    const replacement = try buildTestExperimentalPostingSegment(alloc, 7, .base, 2, "new");
+    defer alloc.free(replacement);
+    const patch = try vectorindex_posting_wal.encodeReplacementPatchAlloc(alloc, .base, "new", "newer");
+    defer alloc.free(patch);
+    const delta = try buildTestExperimentalPostingSegment(alloc, 7, .base_patch, 3, patch);
+    defer alloc.free(delta);
+    const state = try createTestExperimentalPostingReadState(alloc, &.{ original, replacement, delta });
+    defer {
+        state.deinit();
+        alloc.destroy(state);
+    }
+    state.leaf_scan_shadows_ready = true;
+    try state.latest_leaf_delta.put(alloc, 7, 2);
+    var plan: PostingPagePlan = .{};
+    defer plan.ranges.deinit(alloc);
+    try plan.collectAdmission(state);
+    const ranges = plan.coalesce();
+    try std.testing.expectEqual(2, ranges.len);
+    try std.testing.expectEqual(1, ranges[0].segment);
+    try std.testing.expectEqual(2, ranges[1].segment);
+    plan.ranges.clearRetainingCapacity();
+    try state.materialized.put(alloc, experimentalPostingValueKey(7, .base), .{ .bytes = null, .owned = false });
+    try plan.collectAdmission(state);
+    try std.testing.expectEqual(0, plan.ranges.items.len);
+}
+
 test "checkpoint patch window capture only hints unshadowed immutable values" {
     const alloc = std.testing.allocator;
     const base = try buildTestExperimentalPostingSegment(alloc, 1, .base, 1, &.{1});
@@ -45959,15 +46054,29 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
         // the captured WAL and application caches intact in both profiles.
         // Diagnostic only. Charge all reads to the wave, including speculative
         // pages. Limit this to the small retained-chain fixture.
+        pub fn finishInputs(idx: *HBCIndex, through: usize) !void {
+            const gen = idx.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoGeneration;
+            defer gen.release();
+            const root = experimentalPostingRootState(gen) orelse return error.NoGeneration;
+            const hints = &root.bench_input_hints;
+            if (!hints.enabled.swap(false, .acq_rel)) return error.InvalidPrimeProfile;
+            std.debug.print("checkpoint_suffix_prime through={} mode=inputs bytes={} calls={}\n", .{ through, hints.bytes.load(.monotonic), hints.calls.load(.monotonic) });
+        }
+
         pub fn primeSuffix(idx: *HBCIndex, through: usize, mode: []const u8) !void {
             if (comptime builtin.os.tag != .linux) return error.RequiresLinux;
             const base = std.mem.eql(u8, mode, "base");
+            const inputs = std.mem.eql(u8, mode, "inputs");
             const ranges = std.mem.eql(u8, mode, "ranges") or std.mem.eql(u8, mode, "codes") or std.mem.eql(u8, mode, "demand");
-            if (!base and !ranges and !std.mem.eql(u8, mode, "deltas")) return error.InvalidPrimeMode;
+            if (!base and !ranges and !inputs and !std.mem.eql(u8, mode, "deltas")) return error.InvalidPrimeMode;
             const gen = idx.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoGeneration;
             defer gen.release();
             const root = experimentalPostingRootState(gen) orelse return error.NoGeneration;
             if (root.retained_segments.len != 4) return error.MissingDeltaChain;
+            if (inputs) {
+                root.bench_input_hints.enabled.store(true, .release);
+                return;
+            }
             if (ranges) {
                 if (std.mem.eql(u8, mode, "demand")) {
                     root.bench_delta_prime.store(through, .release);

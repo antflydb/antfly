@@ -415,6 +415,19 @@ class ScaleTests(unittest.TestCase):
             ],
         )
         self.assertEqual(restart_profiles([], "2026-12-01T02:00:00Z"), [])
+        origin = "2026-12-01T02:00:00Z"
+        event = " dense posting admission plan sequence=3 calls=2 bytes=16384"
+        plans = []
+        self.assertEqual(
+            [],
+            restart_profiles(
+                ["2026-12-01T01:59:59Z" + event, origin + event], origin, plans
+            ),
+        )
+        self.assertEqual(plans, [{"logged_s": 0, "calls": 2, "bytes": 16384}])
+        for invalid in ("0", "4096", "16385", "4194304"):
+            with self.assertRaises(ValueError):
+                restart_profiles([origin + event.replace("16384", invalid)], origin, [])
 
     def test_limit_requires_kernel_confirmation_on_backing_disk(self):
         from unittest.mock import patch

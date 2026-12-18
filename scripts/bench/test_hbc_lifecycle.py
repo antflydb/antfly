@@ -216,6 +216,44 @@ class Lifecycle(unittest.TestCase):
         resumed = suffix_costs(b + restart, True)
         self.assertNotEqual(resumed["identity"], control["identity"])
         self.assertEqual(resumed["suffix_restart_ns"], 4)
+        cold = "\ncheckpoint_cold_restart through=18 ns=7 reads=3 read_bytes=12288 writes=0 write_bytes=0"
+        measured = suffix_costs(b + restart + cold, True)
+        self.assertNotEqual(measured["identity"], resumed["identity"])
+        digest = "\ncheckpoint_flatten_hash through=20 bytes=30 sha256=" + "cd" * 32
+        hashed = suffix_costs(b + restart + cold + digest, True)
+        self.assertNotEqual(measured["identity"], hashed["identity"])
+        with self.assertRaises(ValueError):
+            suffix_costs(
+                b + restart + cold + digest.replace("bytes=30", "bytes=31"), True
+            )
+
+        self.assertEqual(
+            measured["cold_restart"]["through_first_wave"],
+            {"ns": 12, "reads": 4, "read_bytes": 16384},
+        )
+        for bad in (
+            cold + cold,
+            cold.replace("through=18", "through=16"),
+            cold.replace("ns=7", "ns=1"),
+            cold.replace("reads=3", "reads=0"),
+        ):
+            with self.assertRaises(ValueError):
+                suffix_costs(b + restart + bad, True)
+
+        def inputs(size, calls):
+            hint = f"\ncheckpoint_suffix_prime through=18 mode=inputs bytes={size} calls={calls}"
+            return suffix_costs(b + restart + hint, True, prime="inputs")
+
+        self.assertEqual(inputs(8192, 1)["identity"], resumed["identity"])
+        for size, calls in (
+            (0, 0),
+            (8193, 1),
+            (8192, 2),
+            (270336 + 4096, 1),
+            (4198400, 32),
+        ):
+            with self.assertRaises(ValueError):
+                inputs(size, calls)
         for mode in ("codes", "ranges", "demand"):
             event = f"\ncheckpoint_suffix_prime through=18 mode={mode} bytes=16384 calls=2 spans=3 leaves=2"
             log = b + restart + event

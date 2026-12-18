@@ -793,7 +793,7 @@ def suffix_costs(log, logical, *, prime=None, replica=False):
             logical
             and restarts
             and warm
-            and prime in ("base", "deltas", "codes", "ranges", "demand")
+            and prime in ("base", "deltas", "codes", "ranges", "demand", "inputs")
             and len(hints) == 1,
             "missing prime profile",
         )
@@ -812,7 +812,17 @@ def suffix_costs(log, logical, *, prime=None, replica=False):
             "invalid primed range",
         )
         calls, charged = int(hint["calls"]), int(hint["bytes"])
-        if prime in ("codes", "ranges", "demand"):
+        if prime == "inputs":
+            # An unaligned 256 KiB input can span 65 pages.
+            require(
+                calls > 0
+                and charged % 4096 == 0
+                and 8192 * calls
+                <= charged
+                <= min((256 * 1024 + 4096) * calls, 4 * chunk),
+                "invalid input hints",
+            )
+        elif prime in ("codes", "ranges", "demand"):
             # Linux arm64 benchmark VM uses 4 KiB pages. The planner accounts
             # for page-rounded hints and skips single-page spans.
             require(
@@ -899,6 +909,38 @@ def suffix_costs(log, logical, *, prime=None, replica=False):
             "invalid phase measurements",
         )
         stages.append(stage)
+    full_hash = None
+    if seals := select("flatten_hash"):
+        (seal,) = seals
+        require(
+            seal["through"] == cuts[-1]
+            and int(seal["bytes"]) == stages[-1]["segment_bytes"]
+            and len(bytes.fromhex(seal["sha256"])) == 32,
+            "invalid full segment digest",
+        )
+        full_hash = seal["sha256"]
+    restart_cost = None
+    if cold := select("cold_restart"):
+        (record,) = cold
+        require(
+            warm and restarts and record["through"] == cuts[-2],
+            "misplaced cold restart",
+        )
+        restart_cost = {
+            key: int(record[key])
+            for key in ("ns", "reads", "read_bytes", "writes", "write_bytes")
+        }
+        require(
+            restart_cost["ns"] >= int(restart["ns"])
+            and 0 < restart_cost["reads"] <= restart_cost["read_bytes"]
+            and 0 <= restart_cost["writes"] <= restart_cost["write_bytes"],
+            "invalid cold restart",
+        )
+        wave = stages[-2]
+        restart_cost["through_first_wave"] = {
+            key: restart_cost[key] + wave["search_" + key]
+            for key in ("ns", "reads", "read_bytes")
+        }
     totals = {field: sum(r[field] for r in stages) for field in stages[0]}
     require(
         totals["segment_bytes"] == int(summary["written"])
@@ -920,7 +962,10 @@ def suffix_costs(log, logical, *, prime=None, replica=False):
             summary["recall_total"],
             bool(warm),
             bool(restarts),
+            bool(restart_cost),
+            full_hash,
         ],
+        "cold_restart": restart_cost,
         "suffix_restart_ns": int(restart["ns"]) if restarts else None,
         "prime": hints[0] if hints else None,
         "trigger": triggers[0] if triggers else None,
@@ -2431,6 +2476,13 @@ if __name__ == "__main__":
         help="Compare unprimed restart with quantized and combined delta ranges",
     )
     parser.add_argument(
+        "--input-suffix",
+        type=Path,
+        nargs=2,
+        metavar=("DEMAND", "INPUTS"),
+        help="Compare changed-leaf planning with hints for verified lookups only",
+    )
+    parser.add_argument(
         "--demand-suffix",
         type=Path,
         nargs=2,
@@ -2512,6 +2564,7 @@ if __name__ == "__main__":
     diagnostics = {
         "prime_suffix": ("base", "deltas"),
         "range_suffix": ("codes", "ranges"),
+        "input_suffix": ("demand", "inputs"),
         "demand_suffix": ("ranges", "demand"),
     }
     for option, modes in diagnostics.items():

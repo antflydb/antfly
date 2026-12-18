@@ -2879,6 +2879,10 @@ def comparison_arms(checkpoint_policies, policy):
             not checkpoint_policies and (policy in POLICY_FLAGS or policy == "layouts"),
             "invalid policy selection",
         )
+        if policy == "logical_reopen":
+            return ("shipping", "checkpoint_stages", "logical_stages", policy)
+        if policy == "logical_stages":
+            return ("shipping", "checkpoint_stages", policy)
         if policy == "checkpoint_stages":
             return ("shipping", "checkpoint_plan", "flatten_stages", policy)
         if policy == "group_delta_reads":
@@ -3113,13 +3117,70 @@ def review_scan_edges(arm, parent, receipts, report):
     return triggered
 
 
+def review_reopen_plan(receipts, findings):
+    """Isolate restart planning from the logical checkpoint representation."""
+    proven = True
+    observations = {}
+    for label in ("logical_stages", "logical_reopen"):
+        r, stats = receipts[label]
+        restart = stats.get("restart_observations", {})
+        end = restart.get("device_sample_s", 0)
+        planned = label == "logical_reopen"
+        device = r.get("read_cap", {}).get("initial", {}).get("device")
+        counters = restart.get("through_query_devices", {}).get(device, {})
+        query = stats.get("recovered_query_s", 0)
+        if not (
+            device
+            and 0 < query <= end
+            and 0 < counters.get("rios", 0) <= counters.get("rbytes", 0)
+        ):
+            findings.append("missing_reopen_io_" + label)
+            proven = False
+        else:
+            observations[label] = (query, counters)
+        plans = restart.get("node_plans")
+        if (
+            plans is None
+            or (plans and not planned)
+            or (
+                planned
+                and not any(
+                    0 <= p["logged_s"] <= query
+                    and 0
+                    < p["calls"] * 8192
+                    <= p["bytes"]
+                    <= min(p["calls"] * 1024**2, 8 * 1024**2)
+                    and p["bytes"] % 4096 == 0
+                    for p in plans
+                )
+            )
+        ):
+            findings.append("unexpected_reopen_plan_" + label)
+            proven = False
+    if len(observations) == 2:
+        baseline, before = observations["logical_stages"]
+        elapsed, after = observations["logical_reopen"]
+        if after["rios"] >= before["rios"]:
+            findings.append("no_reopen_read_saving")
+        if after["rbytes"] >= before["rbytes"] * 1.05:
+            findings.append("reopen_byte_amplification")
+        if elapsed >= baseline:
+            findings.append("no_reopen_latency_saving")
+    return proven
+
+
 def review_checkpoint_stages(receipts, arm, report):
     """Require both checkpoint kinds and isolate each planner's marginal benefit."""
     candidate, metrics = receipts[arm]
     findings = report["review"]
-    combined = arm == "checkpoint_stages"
+    logical = arm in ("logical_stages", "logical_reopen")
+    combined = logical or arm == "checkpoint_stages"
     exercised = True
     for label, (receipt, stats) in receipts.items():
+        if label == "logical_reopen" and arm != label:
+            continue
+        if not logical and label == "logical_stages":
+            continue
         if not combined and label not in ("shipping", arm):
             continue
         history = stats.get("checkpoint_work", {})
@@ -3138,8 +3199,22 @@ def review_checkpoint_stages(receipts, arm, report):
             if events.get(error):
                 findings.append(error + "_" + label)
                 exercised = False
-        delta = label in ("checkpoint_plan", "checkpoint_stages")
-        full = label in ("flatten_stages", "checkpoint_stages")
+        both = label in ("checkpoint_stages", "logical_stages", "logical_reopen")
+        delta = both or label == "checkpoint_plan"
+        full = both or label == "flatten_stages"
+        if logical:
+            wal = history.get("broad_eligible_layouts", {}).get("delta", {})
+            if label in ("logical_stages", "logical_reopen"):
+                if not wal.get("logical_wal"):
+                    findings.append(
+                        "missing_logical_wal_publication"
+                        if label == arm
+                        else "missing_logical_wal_control"
+                    )
+                    exercised = False
+            elif not wal.get("accelerated_wal") or wal.get("logical_wal"):
+                findings.append("missing_accelerated_wal_" + label)
+                exercised = False
         if bool(total("delta.page_plan_calls")) != delta:
             findings.append("unexpected_delta_activity_" + label)
             exercised = False
@@ -3181,14 +3256,32 @@ def review_checkpoint_stages(receipts, arm, report):
             report["review_vs_" + label] = comparison["review"]
             if comparison["review"]:
                 findings.append("review_vs_" + label)
-        for field in ("guest_reads_per_row", "reads_per_row_through_validation"):
-            if not 0 < metrics.get(field, 0) < stats.get(field, 0):
-                findings.append("no_saving_" + field + "_vs_" + label)
+        if arm == "logical_reopen" and label == "logical_stages":
+            # Reopen happens after consolidation and ingestion. Requiring
+            # savings in those earlier windows would select for noise.
+            exercised = review_reopen_plan(receipts, findings) and exercised
+            continue
+        if logical and label == "checkpoint_stages":
+            # This pair isolates scan deferral with both read plans active.
+            if (
+                not 0
+                < metrics["checkpoint_bytes_per_row"]
+                < stats["checkpoint_bytes_per_row"]
+            ):
+                findings.append("no_deferral_saving")
+            for field in ("guest_reads_per_row", "reads_per_row_through_validation"):
+                if not 0 < metrics.get(field, 0) < stats.get(field, 0) * 1.05:
+                    findings.append("read_amplification_" + field + "_vs_" + label)
+        else:
+            for field in ("guest_reads_per_row", "reads_per_row_through_validation"):
+                if not 0 < metrics.get(field, 0) < stats.get(field, 0):
+                    findings.append("no_saving_" + field + "_vs_" + label)
         for field in (
             "guest_write_bytes_per_row",
             "write_bytes_per_row_through_validation",
         ):
-            if not 0 < metrics.get(field, 0) < stats.get(field, 0) * 1.05:
+            limit = stats.get(field, 0) * (1 if logical else 1.05)
+            if not 0 < metrics.get(field, 0) < limit:
                 findings.append("write_amplification_" + field + "_vs_" + label)
     return exercised
 
@@ -3289,7 +3382,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     )
         if arm in POLICY_FLAGS:
             counters = m.get("checkpoint_work", {})
-            if policy == "checkpoint_stages":
+            if policy in ("checkpoint_stages", "logical_stages", "logical_reopen"):
                 triggered = review_checkpoint_stages(receipts, arm, report)
             elif arm == "logical_wal":
                 triggered = (
