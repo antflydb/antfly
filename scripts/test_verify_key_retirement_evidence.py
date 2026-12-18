@@ -3098,6 +3098,7 @@ def test_native_primary_binding_survives_archive_reencryption(
         "mirror",
         "manifest",
         "runs",
+        "run-order",
         "envelope-cipher",
     ],
 )
@@ -3177,6 +3178,12 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
         row["manifest_cipher"] = "xchacha20-poly1305"
     elif change == "runs":
         row["run_cipher_counts"]["aes256-gcm"] += 1
+    elif change == "run-order":
+        for replica in copies[-2:]:
+            replica["run_cipher_counts"]["aes256-gcm"] = 2
+            replica["run_ids"] = [7, 3]
+        assert reconcile()["status"] == evidence.CLEAR
+        row["run_ids"].reverse()
     elif change == "mirror":
         row["envelope_sha256"] = "fa" * 32
         if index:
@@ -7699,3 +7706,143 @@ def test_progress_binds_cross_scope_retirement_blockers(rolling_plan, tmp_path):
         reconcile(rotation_progress=True, resume_from=checkpoint)
     with pytest.raises(ValueError, match="checkpoint"):
         reconcile(resume_from=checkpoint)
+
+
+@pytest.mark.parametrize("index", [False, True])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "empty",
+        "manifest",
+        "replaced_after_hash",
+        "wrong_domain",
+        "run",
+        "order",
+        "omitted",
+        "extra",
+        "missing",
+        "duplicate",
+        "unexpected",
+        "envelope",
+    ],
+)
+def test_mounted_checkpoint_replays_native_commitment(
+    mounted_plan, mixed_snapshots, tmp_path, index, fault, monkeypatch
+):
+    plan, reports, receipts, reconcile = mixed_snapshots
+    row = next(r for r in receipts if r["scope_id"] == "compute")
+    scope = row["local_scope_id"]
+    entry = next(s for s in plan["scopes"] if s["id"] == scope)
+    inventory = tmp_path / entry["inventory"]
+    doc = json.loads(inventory.read_bytes())
+    audit = reports[scope]
+    original = audit["copies"][0]
+    root = tmp_path / scope
+    envelope = root / "directory.key"
+    cut = root / "index" if index else root
+    cut.mkdir(exist_ok=True)
+    manifest = cut / "manifest.bin"
+    manifest.write_bytes(b"sealed manifest")
+    (cut / "wal.lock").touch()
+    item = dict(
+        ref="checkpoint",
+        owner="voter",
+        path=str(cut.relative_to(tmp_path)),
+        format="directory_index_checkpoint"
+        if index
+        else "directory_primary_checkpoint",
+    )
+    proof = dict(
+        ref=item["ref"],
+        format=item["format"],
+        object_id=original["object_id"],
+        wrapping_key_id=original["wrapping_key_id"],
+        envelope_sha256=original["expected_sha256"],
+        manifest_cipher="aes256-gcm",
+        status="verified_other_key",
+    )
+    if index:
+        identity = dict(lsm_scope="graph_reverse", index_name="profiles")
+        item.update(
+            envelope=scope + "/directory.key",
+            envelope_sha256=original["expected_sha256"],
+            **identity,
+        )
+        proof.update(identity)
+        prefix = (
+            b"antfly/directory-index-checkpoint/digest/v1\0graph_reverse\0"
+            + hashlib.sha256(b"profiles").digest()
+        )
+    else:
+        prefix = b"antfly/directory-primary-checkpoint/digest/v1\0"
+    # Manifest order differs from both lexical and numeric traversal.
+    runs = (
+        {} if fault == "empty" else {31: b"sealed-31", 7: b"sealed-7", 18: b"sealed-18"}
+    )
+    commitment = (
+        prefix
+        + hashlib.sha256(envelope.read_bytes()).digest()
+        + hashlib.sha256(manifest.read_bytes()).digest()
+    )
+    for run, contents in runs.items():
+        (cut / "runs").mkdir(exist_ok=True)
+        (cut / "runs" / f"{run}.tbl").write_bytes(contents)
+        commitment += run.to_bytes(8, "little") + hashlib.sha256(contents).digest()
+    item["sha256"] = proof["expected_sha256"] = hashlib.sha256(commitment).hexdigest()
+    proof["run_ids"] = list(runs)
+    proof["run_cipher_counts"] = {"aes256-gcm": len(runs), "chacha20-poly1305": 0}
+    if fault == "replaced_after_hash":
+        original_digest = hashlib.file_digest
+
+        def replace_after_hash(stream, algorithm):
+            result = original_digest(stream, algorithm)
+            if result.digest() == hashlib.sha256(b"sealed-18").digest():
+                (cut / "runs" / "18.tbl").write_bytes(b"sealed-19")
+            return result
+
+        monkeypatch.setattr(hashlib, "file_digest", replace_after_hash)
+    elif fault == "wrong_domain":
+        if index:
+            item["lsm_scope"] = proof["lsm_scope"] = "graph_forward"
+        else:
+            item["sha256"] = proof["expected_sha256"] = hashlib.sha256(
+                commitment.replace(b"primary-checkpoint", b"index-checkpoint")
+            ).hexdigest()
+    elif fault == "order":
+        proof["run_ids"].reverse()
+    elif fault == "omitted":
+        del proof["run_ids"]
+    elif fault == "duplicate":
+        proof["run_ids"][1] = 31
+    elif fault == "manifest":
+        manifest.write_bytes(b"other manifest")
+    elif fault == "run":
+        (cut / "runs" / "18.tbl").write_bytes(b"other run")
+    elif fault == "extra":
+        (cut / "runs" / "100.tbl").touch()
+    elif fault == "missing":
+        (cut / "runs" / "31.tbl").unlink()
+    elif fault == "unexpected":
+        (cut / "unexpected").touch()
+    elif fault == "envelope":
+        envelope.write_bytes(b"other envelope")
+    doc["copies"].append(item)
+    audit["copies"].append(proof)
+    raw = json.dumps(doc).encode()
+    inventory.write_bytes(raw)
+    entry["inventory_sha256"] = audit["inventory_sha256"] = row[
+        "local_inventory_sha256"
+    ] = hashlib.sha256(raw).hexdigest()
+    result = reconcile()
+    if fault in (None, "empty"):
+        assert result["status"] == evidence.CLEAR, result
+        assert (
+            result["fleet"]["snapshot_recovery"]["mounted_files"][
+                "verified_checkpoints"
+            ]
+            == 1
+        )
+    else:
+        assert result["status"] == evidence.UNVERIFIED, result
+        assert "dependency_manifest" not in result

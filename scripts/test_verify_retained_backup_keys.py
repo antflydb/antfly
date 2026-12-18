@@ -901,6 +901,8 @@ def _directory_envelope_fields(mode):
         ("xchacha20-poly1305", "wrong_envelope_digest", 2, "unverified"),
         ("aes256-gcm", "complete", 1, "uses_retiring_archive_cipher"),
         ("aes256-gcm", "changed_run", 2, "unverified"),
+        ("aes256-gcm", "wrong_order_member", 2, "unverified"),
+        ("aes256-gcm", "boolean_run_id", 2, "unverified"),
         ("aes256-gcm", "missing_run_evidence", 2, "unverified"),
         ("aes256-gcm", "different_digest", 2, "unverified"),
     ],
@@ -968,6 +970,9 @@ def test_directory_checkpoint_audits_manifest_and_runs(
         if mode == "changed_run":
             run.write_bytes(b"different bytes")
         report = dict(
+            run_ids={"wrong_order_member": [2], "boolean_run_id": [True]}.get(
+                mode, [1]
+            ),
             format=checkpoint_format,
             manifest_cipher="aes256-gcm",
             size_bytes=30,
@@ -1001,6 +1006,7 @@ def test_directory_checkpoint_audits_manifest_and_runs(
         assert result["envelope_cipher"] == (
             "xchacha20-poly1305" if mode == "envelope_only" else "aes256-gcm"
         )
+        assert result["run_ids"] == [1]
         assert result["run_cipher_counts"] == {"aes256-gcm": 0, "chacha20-poly1305": 1}
         assert result["envelope_sha256"] == envelope_digest
         for field, value in identity.items():

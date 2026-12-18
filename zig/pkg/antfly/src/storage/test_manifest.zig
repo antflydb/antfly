@@ -687,6 +687,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_retirement_set_summary;
     _ = @import("antfly_local_sources").storage_db_root_signing_identity;
     _ = @import("antfly_local_sources").storage_db_source_artifact_batch;
+    _ = @import("antfly_local_sources").storage_db_source_artifact_file;
     _ = @import("antfly_local_sources").storage_db_source_proof_batch;
     _ = @import("antfly_local_sources").storage_projection_seal;
     _ = @import("antfly_local_sources").storage_retained_frame;

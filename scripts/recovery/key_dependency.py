@@ -78,6 +78,21 @@ PHYSICAL_LOCAL_ROLES = {
 }
 
 
+def checkpoint_run_ids(ids, counts):
+    """Keep the authenticated manifest order, including the empty checkpoint."""
+    if (
+        not isinstance(ids, list)
+        or not isinstance(counts, dict)
+        or counts.keys() != set(RUN_CIPHERS.values())
+        or any(type(v) is not int or v < 0 for v in counts.values())
+        or len(ids) != sum(counts.values())
+        or any(type(v) is not int or not 0 < v < 2**64 for v in ids)
+        or len(set(ids)) != len(ids)
+    ):
+        raise ValueError("invalid checkpoint run inventory")
+    return ids
+
+
 def valid_source_pin(pin):
     return (
         isinstance(pin, str)

@@ -1168,11 +1168,22 @@ to 2,097,152 files and directories in total. It rehashes each restored
 rehashes individually pinned payload files, including WAL and index files.
 For a native repository it checks the manifest and each referenced blob,
 rejecting unexpected members. File generations must still match at the end
-of the scan. Aggregate checkpoint and generation digests require their
-format-specific audit. Keep the independent recovery read in every drill.
+of the scan.
+
+For `directory_primary_checkpoint` and `directory_index_checkpoint`, run the
+local inventory audit with a CLI that reports `run_ids` in authenticated
+manifest order. The order can differ from numeric and filesystem order.
+Mounted verification streams the encrypted files and recomputes the
+checkpoint digest using the envelope, manifest, run IDs and run digests.
+An index checkpoint also binds the LSM scope and index name. Reaudit old
+reports missing `run_ids` before requesting mounted verification, even for
+a checkpoint with no runs. Offline reconciliation remains available for
+older reports. Aggregate generation roots still require their format-specific
+audit. Keep the independent recovery read in every drill.
 
 Check `fleet.snapshot_recovery.mounted_files` for `checked_entries`,
-`verified_envelopes` and `verified_payloads`. A failed scan blocks retirement and withholds the
+`verified_envelopes`, `verified_payloads` and, when checkpoints are present,
+`verified_checkpoints`. A failed scan blocks retirement and withholds the
 dependency manifest. A successful scan establishes local filesystem
 identity only. The operator must still verify the provider volume,
 attachment and snapshot provenance, including any storage shared beneath

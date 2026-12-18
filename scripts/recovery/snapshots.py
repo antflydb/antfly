@@ -24,7 +24,11 @@ from itertools import chain
 from pathlib import Path
 
 from recovery.archives import repository_member_digest
-from recovery.key_dependency import DIRECTORY_REPORTS, NATIVE_PRIMARY_AFE_FORMAT
+from recovery.key_dependency import (
+    DIRECTORY_REPORTS,
+    NATIVE_PRIMARY_AFE_FORMAT,
+    checkpoint_run_ids,
+)
 from recovery.evidence import enrollment_envelopes, file_generation, string_set
 
 GCP_DISK = "gcp-disk-retirement"
@@ -138,6 +142,76 @@ PAYLOAD_FILES = (
 ) | {"afe", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT, "aflite", "raft_snapshot"}
 
 
+class MountedCheckpoints:
+    """Reproduce the native checkpoint commitment without loading keys or run bodies."""
+
+    def __init__(self, checkpoints, max_entries):
+        self.cuts = checkpoints
+        self.members = {}
+        self.remaining_runs = {}
+        for root, (envelope, item, audit) in self.cuts.items():
+            ids = checkpoint_run_ids(
+                audit.get("run_ids"), audit.get("run_cipher_counts")
+            )
+            runs = root / "runs"
+            self.remaining_runs[runs] = len(ids)
+            self.members[envelope] = None
+            self.members[root / "manifest.bin"] = None
+            for run in ids:
+                if len(self.members) >= max_entries:
+                    raise ValueError("mounted snapshot scan limit exceeded")
+                self.members[runs / f"{run}.tbl"] = None
+
+    def check_layout(self, path, directory):
+        if path in self.cuts and not directory:
+            raise ValueError("expected mounted checkpoint directory")
+        if path.parent in self.remaining_runs:
+            if (
+                directory
+                or path not in self.members
+                or not self.remaining_runs[path.parent]
+            ):
+                raise ValueError("unexpected mounted checkpoint run")
+            self.remaining_runs[path.parent] -= 1
+        if path.parent in self.cuts:
+            _, item, _ = self.cuts[path.parent]
+            if directory:
+                allowed = path.name == "runs"
+            else:
+                allowed = path.name in {"manifest.bin", "writer.lock", "wal.lock"} or (
+                    path.name == "directory.key"
+                    and item["format"] == "directory_primary_checkpoint"
+                )
+            if not allowed:
+                raise ValueError("unexpected mounted checkpoint member")
+
+    def verify(self):
+        if any(self.remaining_runs.values()) or any(
+            digest is None for digest in self.members.values()
+        ):
+            raise ValueError("missing mounted checkpoint member")
+        for root, (envelope, item, audit) in self.cuts.items():
+            # Keep byte order and domain separators synchronized with
+            # managed_primary_transfer.verifyCheckpointWithAnchor.
+            digest = hashlib.sha256()
+            if item["format"] == "directory_index_checkpoint":
+                digest.update(b"antfly/directory-index-checkpoint/digest/v1\0")
+                digest.update(item["lsm_scope"].encode() + b"\0")
+                digest.update(hashlib.sha256(item["index_name"].encode()).digest())
+            else:
+                digest.update(b"antfly/directory-primary-checkpoint/digest/v1\0")
+            wrapped = self.members[envelope]
+            if wrapped.hex() != audit["envelope_sha256"]:
+                raise ValueError("mounted checkpoint envelope differs from audit")
+            digest.update(wrapped)
+            digest.update(self.members[root / "manifest.bin"])
+            for run in audit["run_ids"]:
+                digest.update(run.to_bytes(8, "little"))
+                digest.update(self.members[root / "runs" / f"{run}.tbl"])
+            if digest.hexdigest() != item["sha256"]:
+                raise ValueError("mounted checkpoint differs from inventory")
+
+
 class SnapshotPaths:
     """Collect mount ownership and exact file pins from one validated inventory."""
 
@@ -145,18 +219,32 @@ class SnapshotPaths:
         self.paths = set()
         self.payloads = {}
         self.namespaces = set()
+        self.checkpoints = {}
 
     def include(self, inventory):
         # check_mounts rejects shared paths before reading any mounted file.
         self.payloads.update(inventory.payloads)
         self.namespaces.update(inventory.namespaces)
+        self.checkpoints.update(inventory.checkpoints)
 
     def register(self, base, item, audit):
         path = base / item["path"]
         self.paths.add(path)
         if item["format"] in DIRECTORY_REPORTS and "envelope" in item:
             self.paths.add(base / item["envelope"])
-        if item["format"] == "native_repository":
+        if item["format"] in {
+            "directory_primary_checkpoint",
+            "directory_index_checkpoint",
+        }:
+            envelope = (
+                base / item["envelope"]
+                if item["format"] == "directory_index_checkpoint"
+                else path / "directory.key"
+            )
+            if path in self.checkpoints:
+                raise ValueError("duplicate snapshot checkpoint path")
+            self.checkpoints[path] = (envelope, item, audit)
+        elif item["format"] == "native_repository":
             manifests = path / "manifests"
             blobs = path / "blobs" / "sha256"
             self.namespaces.update((manifests, blobs))
@@ -222,6 +310,8 @@ def verify_mounted_files(
     links = Counter()
     inventory = inventory or SnapshotPaths()
     payloads = inventory.payloads
+    checkpoints = MountedCheckpoints(inventory.checkpoints, max_entries)
+    aggregate_only = object()
     checked = checked_payloads = 0
     while pending:
         path, scope = pending.pop()
@@ -234,6 +324,8 @@ def verify_mounted_files(
         directory = stat.S_ISDIR(info.st_mode)
         if not directory and not stat.S_ISREG(info.st_mode):
             raise ValueError("unexpected mounted snapshot member")
+        if checkpoints.cuts:
+            checkpoints.check_layout(path, directory)
         dependencies = enrollment_envelopes(path)
         if dependencies and (
             directory or any(key not in envelopes for key in dependencies)
@@ -282,15 +374,20 @@ def verify_mounted_files(
         elif path in payloads:
             expected = payloads[path]
             checked_payloads += 1
+        elif path in checkpoints.members:
+            expected = aggregate_only
         else:
             continue
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
-            if (
-                file_generation(os.fstat(fd)) != generation
-                or hashlib.file_digest(stream, "sha256").hexdigest() != expected
-            ):
+            if file_generation(os.fstat(fd)) != generation:
                 raise ValueError("mounted file differs from audit")
+            digest = hashlib.file_digest(stream, "sha256")
+            if expected is not aggregate_only and digest.hexdigest() != expected:
+                raise ValueError("mounted file differs from audit")
+            if path in checkpoints.members:
+                checkpoints.members[path] = digest.digest()
+    checkpoints.verify()
     if checked_payloads != len(payloads) or not inventory.namespaces <= observed.keys():
         raise ValueError("incomplete mounted payload coverage")
     if any(links.values()):
@@ -304,4 +401,5 @@ def verify_mounted_files(
         "checked_entries": len(observed),
         "verified_envelopes": checked,
         "verified_payloads": checked_payloads,
+        **({"verified_checkpoints": len(checkpoints.cuts)} if checkpoints.cuts else {}),
     }

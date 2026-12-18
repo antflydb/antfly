@@ -12290,9 +12290,15 @@ blocks clearance for all keys. On a single host with quiescent mounts,
 pin `snapshot_recovery.verify_mounted_files` to true to compare physical
 file identities, account for hard links and recheck filesystem generations.
 The scan rehashes restored directory keys, individually pinned payloads
-and native repository members. Aggregate checkpoint and generation
-digests still require format-specific verification. The default offline check uses only
-the inventory paths. Simulated fleet tests found an old wrapping key inside a restored directory despite current provider
+and native repository members. It also recomputes primary and index
+checkpoint digests in authenticated manifest order using the `run_ids`
+from [native checkpoint verification](pkg/antfly-embedded/src/storage/db/managed_primary_transfer.zig).
+The [mounted scan](../scripts/recovery/snapshots.py) hashes each ciphertext
+file once and retains its digest. Missing run order, unexpected members,
+changed files and mismatched index identities block retirement. Obtain
+fresh checkpoint reports before enabling this check on older inventories.
+Other aggregate generation digests still require format-specific verification.
+The default offline check uses only the inventory paths. Simulated fleet tests found an old wrapping key inside a restored directory despite current provider
 keys and successful reads from all three live voters. Real IAM, KMS and
 snapshot recovery drills remain deployment gates.
 [Snapshot recovery evidence](../docs/reference/s3-storage.md#reconciling-retirement-evidence-across-storage-scopes)

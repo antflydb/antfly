@@ -9819,6 +9819,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.online_vector_snapshot.",
             "storage.db.relational.",
             "storage.db.source_artifact_batch.",
+            "storage.db.source_artifact_file.",
             "storage.db.source_proof_batch.",
             "storage.db.backfill_state.",
             "storage.db.batcher.",

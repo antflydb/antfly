@@ -653,6 +653,7 @@ pub const storage_db_selected_root = @import("storage/db/selected_root.zig");
 pub const storage_db_snapshot_admission = @import("storage/db/snapshot_admission.zig");
 pub const storage_db_snapshot_staging = @import("storage/db/snapshot_staging.zig");
 pub const storage_db_source_artifact_batch = @import("storage/db/source_artifact_batch.zig");
+pub const storage_db_source_artifact_file = @import("storage/db/source_artifact_file.zig");
 pub const storage_db_source_artifact_transfer = @import("storage/db/source_artifact_transfer.zig");
 pub const storage_db_source_pin = @import("storage/db/source_pin.zig");
 pub const storage_db_source_pin_gc = @import("storage/db/source_pin_gc.zig");

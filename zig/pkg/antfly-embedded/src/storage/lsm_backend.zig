@@ -12454,6 +12454,9 @@ fn implementationTests() type {
                     try std.testing.expectEqualStrings(scope_name, parsed.value.object.get("index_name").?.string);
                     try std.testing.expectEqualStrings(manifest_suite, parsed.value.object.get("manifest_cipher").?.string);
                     try std.testing.expectEqual(@as(i64, @intCast(cut.run_ids.len)), parsed.value.object.get("aes256_gcm_runs").?.integer);
+                    const ordered = parsed.value.object.get("run_ids").?.array.items;
+                    try std.testing.expectEqual(cut.run_ids.len, ordered.len);
+                    for (ordered, cut.run_ids) |id, expected| try std.testing.expectEqual(@as(i64, @intCast(expected)), id.integer);
                     var wrong_identity = cut_identity;
                     wrong_identity.index_name = "another-index";
                     try std.testing.expectError(wrong_name_error, cuts.verifyIndexCheckpoint(a, io, path, managed, 128 * 1024, wrong_identity));

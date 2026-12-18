@@ -42,6 +42,7 @@ from recovery.archives import (
 )
 from recovery.evidence import enrollment_envelopes, file_generation, unique_fields
 from recovery.key_dependency import (
+    checkpoint_run_ids,
     source_artifact_cipher,
     valid_source_pin,
     ARCHIVE_CIPHERS,
@@ -1084,6 +1085,8 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             )
     else:
         if fmt in ("directory_primary_checkpoint", "directory_index_checkpoint"):
+            if "run_ids" in copy:
+                checkpoint_run_ids(copy["run_ids"], copy.get("run_cipher_counts"))
             suites = suite(copy.get("manifest_cipher")) | counts(
                 "run_cipher_counts", RUN_CIPHERS
             )
@@ -1763,6 +1766,12 @@ def verify_directory_checkpoint(
             return {"status": "unverified", "reason": "invalid_identity"}
         manifest_cipher = report["manifest_cipher"]
         counts = {suite: report[name] for name, suite in RUN_CIPHERS.items()}
+        order = {}
+        if "run_ids" in report:
+            ids = checkpoint_run_ids(report["run_ids"], counts)
+            if {f"{run}.tbl" for run in ids} != {path.name for path in paths[2:]}:
+                raise ValueError("checkpoint members differ from manifest")
+            order["run_ids"] = ids
         if manifest_cipher not in ARCHIVE_CIPHERS or any(
             type(count) is not int or count < 0 for count in counts.values()
         ):
@@ -1785,6 +1794,7 @@ def verify_directory_checkpoint(
             "object_id": object_id,
             "manifest_cipher": manifest_cipher,
             "run_cipher_counts": counts,
+            **order,
             **(
                 {
                     field: report[field]

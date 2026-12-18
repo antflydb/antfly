@@ -679,7 +679,7 @@ def retained_bindings(entry, report, scan):
         ):
             # The checkpoint digest covers both the manifest and all run
             # files, even when an audit requested only key dependencies.
-            for field in ("manifest_cipher", "run_cipher_counts"):
+            for field in ("manifest_cipher", "run_cipher_counts", "run_ids"):
                 if field in copy:
                     yield (field, copy["expected_sha256"]), copy[field]
             continue

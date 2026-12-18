@@ -388,7 +388,21 @@ fn inspectCipherInventory(a: Allocator, tree: AuditTree, encoded: []const u8, pr
     return result;
 }
 
+// The aggregate digest follows authenticated manifest order, which can
+// differ from both directory iteration and numeric run order. Stream only
+// the IDs into the report, without copying the decrypted manifest.
+const RunOrder = struct {
+    runs: []const manifest.BorrowedRunMeta,
+
+    pub fn jsonStringify(self: RunOrder, stream: anytype) @TypeOf(stream.*).Error!void {
+        try stream.beginArray();
+        for (self.runs) |run| try stream.write(run.id);
+        try stream.endArray();
+    }
+};
+
 const Verification = struct {
+    run_ids: RunOrder,
     format: []const u8 = "directory_primary_checkpoint",
     sha256: [64]u8,
     store_id: [32]u8,
@@ -463,6 +477,7 @@ fn verifyCheckpointWithAnchor(a: Allocator, io: std.Io, path: []const u8, manage
     var control_digest: [32]u8 = undefined;
     Sha256.hash(wrapped, &control_digest, .{});
     var result: Verification = .{
+        .run_ids = .{ .runs = parsed.runs },
         .sha256 = undefined,
         .store_id = std.fmt.bytesToHex(material.store_id, .lower),
         .envelope_sha256 = std.fmt.bytesToHex(control_digest, .lower),

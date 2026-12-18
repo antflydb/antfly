@@ -106842,6 +106842,13 @@ fn verifyManagedDirectoryCheckpointRecovery(include_text: bool, suite: @import("
             try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), parsed.value.object.get("envelope_sha256").?.string);
             try std.testing.expectEqualStrings("xchacha20-poly1305", parsed.value.object.get("envelope_cipher").?.string);
             try std.testing.expectEqualStrings("old", parsed.value.object.get("wrapping_key_id").?.string);
+            const run_ids = parsed.value.object.get("run_ids").?.array.items;
+            try std.testing.expect(run_ids.len != 0);
+            for (run_ids) |id| {
+                const run_path = try std.fmt.allocPrint(a, "{s}/runs/{d}.tbl", .{ sealed_path, id.integer });
+                defer a.free(run_path);
+                try std.Io.Dir.cwd().access(io, run_path, .{});
+            }
             try std.testing.expectEqualStrings(suite.name(), parsed.value.object.get("manifest_cipher").?.string);
         }
         try std.testing.expect(!std.mem.eql(u8, captured, db.core.primary_store_owner.lsmBackend().?.directory_key_envelope.?));
