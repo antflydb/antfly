@@ -3211,6 +3211,8 @@ pub const DocStore = struct {
     // ====================================================================
 
     pub const ScanOptions = struct {
+        /// The visitor consumes only keys. Skip both artifact and row-heap I/O.
+        keys_only: bool = false,
         physical_payloads: bool = false,
         /// Return true to skip this key (callback not invoked).
         skip_fn: ?*const fn (key: []const u8) bool = null,
@@ -3481,7 +3483,12 @@ pub const DocStore = struct {
         callback: ScanWithContextCallback,
     ) !void {
         _ = self;
-        var cur = if (options.physical_payloads) try txn.openPhysicalCursorAdapter() else try txn.openCursor();
+        var cur = if (options.keys_only)
+            try txn.openPhysicalKeyCursorAdapter()
+        else if (options.physical_payloads)
+            try txn.openPhysicalCursorAdapter()
+        else
+            try txn.openCursor();
         defer cur.close();
         if (!options.reverse) {
             cur.setUpperBound(if (upper.len > 0) upper else null);

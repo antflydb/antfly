@@ -6471,6 +6471,16 @@ compare shutdown only between like audit modes. Sample mode retains the
 historical witness checks and cannot prove complete recovery. These are
 clean-restart checks. Crash recovery requires separate fault injection.
 
+A document audit should not fetch the external embedding stored beside
+each primary row. The focused Zig test `primary scan skips external
+vectors unless explicitly projected` uses a counting payload resolver.
+Before the cursor change a title-only scan resolved the interleaved
+embedding once. Require zero resolutions for the title scan, document
+count and identity coverage, and one for an explicit embedding projection.
+The test checks logical fetches. Measure physical I/O separately on a cold
+snapshot. Keep the same binary and audit mode across checkpoint strategies
+so a faster audit cannot be mistaken for faster searchable convergence.
+
 ### Isolating source-vector open costs
 
 Build `install-source-vector-checkpoint-bench` on Linux. Set
