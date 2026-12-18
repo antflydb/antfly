@@ -191,7 +191,11 @@ fn runConfigured(init: std.process.Init, command: []const u8, args: *std.process
         header_storage[header_count] = .{ name, try std.fmt.bufPrint(&value_storage[i], "{d}", .{number}) };
         header_count += 1;
     };
+    // The server budget starts after delivery. Leave a second for the
+    // request and the final response, including server timeout diagnostics.
+    const sql_timeout = if (std.mem.eql(u8, command, "sql") and deadline_ms != null) deadline_ms.? + 1000 else null;
     var http = httpx.Client.initWithConfig(init.gpa, io, .{
+        .timeouts = if (sql_timeout) |ms| .{ .request_ms = ms, .read_ms = ms } else .{},
         .retry_policy = .{ .max_retries = 0 },
         .redirect_policy = .{ .follow_redirects = false },
         .default_headers = header_storage[0..header_count],

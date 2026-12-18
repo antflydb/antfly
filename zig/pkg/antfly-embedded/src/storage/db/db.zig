@@ -138600,6 +138600,19 @@ test "db text merge descriptor admission failures retry without quarantine" {
             try std.testing.expectEqual(@as(u64, 0), canceled_stats.in_flight_merges);
         }
     }
+    // A contended Lite publication must leave its sources eligible for
+    // the next turn, including when the failure arrives at finish.
+    for ([_]anyerror{ error.FileBusy, error.LiteRetirementBacklogExceeded, error.WouldBlock, error.WriterLocked }) |busy| {
+        text_merge_runtime_mod.test_task_failure_error = busy;
+        for ([_]*std.atomic.Value(u32){ &text_merge_runtime_mod.test_execute_admission_failures_remaining, &text_merge_runtime_mod.test_finish_admission_failures_remaining }) |counter| {
+            counter.store(1, .release);
+            try std.testing.expect(!try runtime.runOnce());
+            const busy_stats = runtime.stats();
+            try std.testing.expectEqual(@as(u64, 0), busy_stats.failed_merges);
+            try std.testing.expectEqual(@as(u64, 0), busy_stats.quarantined_merges);
+            try std.testing.expectEqual(@as(u64, 0), busy_stats.in_flight_merges);
+        }
+    }
     text_merge_runtime_mod.test_task_failure_error = error.PersistentDescriptorAdmissionExhausted;
 
     text_merge_runtime_mod.test_execute_admission_failures_remaining.store(1, .release);
@@ -143470,7 +143483,7 @@ test "db lookup hides expired documents when ttl schema is configured" {
     const path = path_tmp.path().ptr;
     defer cleanupTempDir(path);
 
-    var db = try DB.open(alloc, std.mem.span(path), .{});
+    var db = try DB.open(alloc, std.mem.span(path), .{ .ttl_cleanup = .{ .enabled = false } });
     defer db.close();
 
     try db.setSchema(.{
@@ -143489,6 +143502,13 @@ test "db lookup hides expired documents when ttl schema is configured" {
         .timestamp_ns = now_ns,
     });
 
+    const session = try db.openDocumentReadSession(alloc, "", "", .{ .limit = 2, .relational_query = .{ .fields = &.{} } });
+    defer session.deinit();
+    try std.testing.expectEqual(@as(?u64, null), try session.countRows());
+    var page = try session.next(alloc, 2);
+    defer page.deinit();
+    try std.testing.expectEqual(@as(usize, 1), page.rows.len);
+    try std.testing.expectEqualStrings("doc:new", page.rows[0].id);
     try std.testing.expect((try db.lookup(alloc, "doc:old", .{})) == null);
     var fresh = (try db.lookup(alloc, "doc:new", .{})).?;
     defer fresh.deinit(alloc);
@@ -153793,6 +153813,70 @@ test "db updateRange constrains index backfill" {
 
     const text_index = db.core.index_manager.textIndex("ft_range").?;
     try std.testing.expectEqual(@as(u32, 2), text_index.snapshot().liveDocCount());
+}
+
+test "db document SQL exact count requires the pinned owner range" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("document-range-count");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    const opts: types.ScanOptions = .{ .limit = 2, .relational_query = .{ .fields = &.{} } };
+    try db.batch(.{ .writes = &.{ .{ .key = "a", .value = "{}" }, .{ .key = "b", .value = "{}" } } });
+    const pinned = try db.openDocumentReadSession(a, "", "", opts);
+    defer pinned.deinit();
+    try db.updateRange(.{ .start = "b", .end = "" });
+    try std.testing.expectEqual(@as(?u64, 2), try pinned.countRows());
+    const current = try db.openDocumentReadSession(a, "", "", opts);
+    defer current.deinit();
+    try std.testing.expectEqual(@as(?u64, 1), try current.countRows());
+}
+
+test "db document SQL exact count uses the pinned unfiltered range only" {
+    const a = std.testing.allocator;
+    const lite = @import("../lite/backend.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/count-rows.aflite", .{tmp.sub_path});
+    defer a.free(path);
+    var handle = try lite.Handle.createWithOptions(a, path, .{ .no_sync = true, .io = std.testing.io, .reclamation = .{ .enabled = false } });
+    defer handle.deinit();
+    var open_options = OpenOptions{ .start_index_workers = false, .start_optional_runtimes = false, .ttl_cleanup = .{ .enabled = false } };
+    try handle.configureDbOpenOptions(&open_options);
+    var db = try DB.open(a, path, open_options);
+    defer db.close();
+    const opts: types.ScanOptions = .{ .limit = 1, .relational_query = .{ .fields = &.{} } };
+    {
+        const empty = try db.openDocumentReadSession(a, "", "", opts);
+        defer empty.deinit();
+        try std.testing.expectEqual(@as(?u64, 0), try empty.countRows());
+    }
+    try db.batch(.{ .writes = &.{ .{ .key = "a", .value = "{}" }, .{ .key = "b", .value = "{}" } } });
+    const pinned = try db.openDocumentReadSession(a, "", "", opts);
+    defer pinned.deinit();
+    try db.batch(.{ .deletes = &.{"b"} });
+    try std.testing.expectEqual(@as(?u64, 2), try pinned.countRows());
+    const fresh = try db.openDocumentReadSession(a, "", "", opts);
+    defer fresh.deinit();
+    try std.testing.expectEqual(@as(?u64, 1), try fresh.countRows());
+    const point = try db.openDocumentReadSession(a, "b", "", opts);
+    defer point.deinit();
+    try std.testing.expectEqual(@as(?u64, null), try point.countRows());
+    var filtered = opts;
+    filtered.filter_query_json = "{\"term\":{\"body\":\"absent\"}}";
+    const restricted = try db.openDocumentReadSession(a, "", "", filtered);
+    defer restricted.deinit();
+    try std.testing.expectEqual(@as(?u64, null), try restricted.countRows());
+
+    // A legacy store with documents and no counter must fall back to the
+    // same transaction without consuming its first row.
+    try db.core.store.delete(&internal_keys.range_document_count_key);
+    const legacy = try db.openDocumentReadSession(a, "", "", opts);
+    defer legacy.deinit();
+    try std.testing.expectEqual(@as(?u64, null), try legacy.countRows());
+    var page = try legacy.next(a, 1);
+    defer page.deinit();
+    try std.testing.expectEqualStrings("a", page.rows[0].id);
 }
 
 test "db range cardinality remains exact across mutations and reopen" {
@@ -168776,6 +168860,14 @@ test "privacy delayed SQL reader retains one prepared binding across row and pag
     try addPrivacyAbsentFieldProducer(a, &db, description);
     try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"ordinal\":1}" }}, .sync_level = .write });
     try db.runEnrichmentUntil(db.core.nextEnrichmentSequence());
+    {
+        const session = try db.openDocumentReadSession(a, "", "", .{
+            .limit = 1,
+            .relational_query = .{ .fields = &.{}, .schema_version = 1 },
+        });
+        defer session.deinit();
+        try std.testing.expectEqual(@as(?u64, null), try session.countRows());
+    }
     var lease = try db.beginQueryReadLease();
     defer lease.release();
     var budget = inference_work.BoundedInvocationAllocator.init(a, 16 * 1024 * 1024);

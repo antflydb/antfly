@@ -27727,7 +27727,7 @@ pub const IndexManager = struct {
                 // Replay owns this index right now. Keep its pending bit set
                 // and give another index a chance in this scheduler pass.
                 error.IndexApplyBusy => continue,
-                else => return err,
+                else => if (isTextMergeContention(err)) continue else return err,
             };
             if (maybe_task) |task| return task;
             // A null task can mean genuinely nothing left to merge, or a
@@ -27915,9 +27915,18 @@ pub const IndexManager = struct {
         };
     }
 
+    pub fn isTextMergeContention(err: anyerror) bool {
+        return switch (err) {
+            error.FileBusy, error.WouldBlock, error.WriterLocked, error.LiteRetirementBacklogExceeded => true,
+            else => false,
+        };
+    }
+
     fn logTextMergeFailure(comptime phase: []const u8, index_name: []const u8, err: anyerror) void {
         if (builtin.os.tag == .freestanding) return;
-        if (isTextMergeCancellation(err)) {
+        if (isTextMergeContention(err)) {
+            std.log.debug("scheduled text merge " ++ phase ++ " deferred index={s} error={s}", .{ index_name, @errorName(err) });
+        } else if (isTextMergeCancellation(err)) {
             std.log.debug("scheduled text merge " ++ phase ++ " canceled index={s}: {s}", .{ index_name, @errorName(err) });
         } else {
             std.log.err("scheduled text merge " ++ phase ++ " failed index={s}: {s}", .{ index_name, @errorName(err) });
@@ -53138,6 +53147,14 @@ test "text delete clears handed-off stale docs outside current range" {
     const zeta = try snapshot.search(alloc, "title", &.{"zeta"}, 10);
     defer alloc.free(zeta.hits);
     try std.testing.expectEqual(@as(usize, 0), zeta.hits.len);
+}
+
+test "text merge writer contention defers without a failure diagnostic" {
+    for ([_]anyerror{ error.FileBusy, error.WouldBlock, error.WriterLocked, error.LiteRetirementBacklogExceeded }) |err| {
+        try std.testing.expect(IndexManager.isTextMergeContention(err));
+        IndexManager.logTextMergeFailure("apply", "ft", err);
+    }
+    try std.testing.expect(!IndexManager.isTextMergeContention(error.InvalidChunk));
 }
 
 test "text merge failure quarantines source segments" {
