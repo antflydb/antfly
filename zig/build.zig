@@ -507,6 +507,23 @@ pub fn create(b: *std.Build) ?Artifacts {
     const run_lib_compress_tests = b.addRunArtifact(lib_compress_tests);
     b.step("lib-compress-test", "Run bounded native compression and differential decoder tests").dependOn(&run_lib_compress_tests.step);
 
+    const pressure = b.createModule(.{
+        .root_source_file = b.path("lib/vectorindex/posting_pressure.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    pressure.addImport("vectorindex", vectorindex_mod);
+    pressure.addImport("antfly_vector", vector_mod);
+    pressure.addImport("device", b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/storage/benchmark_device_io.zig"),
+        .target = target,
+        .optimize = optimize,
+    }));
+    const pressure_bench = b.addExecutable(.{ .name = "posting-pressure", .root_module = pressure });
+    b.step("install-posting-pressure", "Measure immutable posting cache eviction on Linux")
+        .dependOn(&b.addInstallArtifact(pressure_bench, .{}).step);
+
     const reuse_module = b.createModule(.{
         .root_source_file = b.path("lib/vectorindex/quantized_reuse.zig"),
         .target = target,

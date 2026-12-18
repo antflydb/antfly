@@ -4123,7 +4123,9 @@ zig build lib-vectorindex-test -Dtest-filter="hot posting"
 
 The protected cache shares one process budget across immutable row
 snapshots and classic directories. Only idle copies participate in
-replacement. Each attempt examines at most eight oldest idle entries.
+replacement. Each attempt scans up to eight oldest idle entries. It can also check
+the newest idle copy if it would avoid evicting a reused leaf. It can
+evict at most eight entries in total.
 Entries hit since the last sweep get a second chance. If those eight
 cannot fund the entire reservation, all stay resident. The tests exercise
 an oversized request, simultaneous borrowers and admissions, mixed
@@ -4131,6 +4133,51 @@ allocation sizes and generation retirement. They establish cache
 behavior under controlled pressure. They cannot establish that serving
 latency improves on the capped device. Use a matched server binary for
 the latter comparison and keep the budget opt-in until that run.
+
+For a Linux device comparison, build the same standalone fixture on both
+revisions. When testing the original cache at `629ca4f1ea`, copy only the
+new build step and `lib/vectorindex/posting_pressure.zig` into that
+checkout. Run from each Zig directory with an appropriate Linux target.
+
+```sh
+zig build install-posting-pressure -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast -Dstrip=true
+```
+
+From the candidate Zig directory, point `control` at the other executable.
+
+```sh
+bash ../scripts/bench/run_posting_pressure.sh "$control" zig-out/bin/posting-pressure /dev/vda 254:0 "$new_output"
+```
+
+The optional sixth argument reuses a previous output directory's control
+logs. Keep the same device and runtime settings. The runner checks the
+control binary hash, device cap, expected cases and ordered proof. The
+fixture uses one process per treatment to isolate eviction cooldowns. It
+warms 12 leaves of 76 rows each, introduces an optional competitor, drops
+the synced file's page cache and verifies eviction with mincore before
+each of three searches. Each query scores the same 912 rows with four-bit
+extended codes at 1,536 dimensions. Ordered IDs and float scores must
+match an uncached reference. It measures access to preselected leaves.
+It excludes routing, eligibility, exact reranking and document retrieval.
+
+On local Linux with 4 CPUs, 8 GiB, 300 read IOPS and a 1 MiB cache budget,
+the first search after eviction gave these read counts in both trials.
+The original control logs were reused for the final candidate.
+
+| Treatment | Random mapping, original | Random mapping, candidate | Normal read-ahead, original | Normal read-ahead, candidate |
+|---|---:|---:|---:|---:|
+| Cache disabled | 210 | 210 | 3 | 3 |
+| All 12 leaves retained | 1 | 0 | 3 | 0 |
+| One competing leaf | 241 | 21 | 3 | 3 |
+| Oversized request | 161 | 0 | 3 | 0 |
+
+One competing leaf left 11 resident entries on both binaries. With
+random access, restoring the missing entry required 86,016 bytes on
+the candidate versus 987,136 on the control. Normal Linux read-ahead
+fetched the entire small file in this case on both binaries. The
+oversized request left four entries on the original and all 12 on the
+candidate. The device can burst above the configured rate over short
+intervals. Do not extrapolate these timings to sustained searches.
 
 To isolate posting residency, use the same commands with just
 `shipping protected` or `timed_rotation timed_protected` as the two arms.

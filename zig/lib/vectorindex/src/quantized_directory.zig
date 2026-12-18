@@ -1840,10 +1840,20 @@ pub const VerifiedReader = struct {
     /// reads must neither populate the cache nor copy from it during rebuild.
     pub fn borrowResident(self: *VerifiedReader, index: usize, posting_id: u64, lease: *hbc_runtime.NativeLeafLease) !?View {
         if (!self.hotSearchReady(index)) return null;
-        if (self.reader.indexId(index) != posting_id) return error.InvalidQuantizedDirectory;
         if (self.verification[index].load(.acquire) == corrupt) return error.QuantizedDirectoryChecksumMismatch;
         const slots = self.hot.slots.load(.acquire) orelse return null;
-        return slots[index].borrow(lease);
+        const slot = &slots[index];
+        const view = slot.borrow(lease) orelse return null;
+        // decodeOwnedEntry authenticated this one-entry directory before
+        // publication. Check its own ID under the lease. Reading the source
+        // index here could fault pages before storage admission on every hit.
+        const encoded = slot.value.directory.encoded;
+        if (readU64(encoded, encoded.len - index_entry_size) != posting_id) {
+            lease.release();
+            lease.* = .{};
+            return error.InvalidQuantizedDirectory;
+        }
+        return view;
     }
 
     pub fn getSearchAt(self: *VerifiedReader, index: usize, posting_id: u64, lease: *hbc_runtime.NativeLeafLease) !View {
@@ -2054,6 +2064,22 @@ const HotLeaves = struct {
                         reclaimed += slot.value.charge();
                     }
                 }
+                // A single speculative promotion can push the oldest
+                // serving entry out and cause a cascade on the next scan.
+                // Check the idle tail once if it lies beyond our window.
+                // Only take it if it can replace the entire remaining set.
+                if (reclaimed < need and protected != 0 and next != null) {
+                    const newest = self.last.?;
+                    if (!newest.reused and newest.value.charge() >= need - reclaimed) {
+                        victims[count] = newest;
+                        count += 1;
+                        reclaimed += newest.value.charge();
+                    }
+                }
+                // If the entire window was hot and we have to evict
+                // from it, do not age the rest on mere inspection. Only
+                // consume second chances when they actually saved a leaf.
+                const spared_by_policy = reclaimed >= need;
                 for (spared[0..protected]) |slot| {
                     if (reclaimed >= need) break;
                     victims[count] = slot;
@@ -2066,11 +2092,14 @@ const HotLeaves = struct {
                 // A concurrent free-space reservation may change the plan.
                 const extra = charge -| reclaimed;
                 if (self.bytes.cmpxchgStrong(used_bytes, used_bytes + extra, .monotonic, .monotonic) != null) return false;
-                for (spared[0..protected]) |slot| slot.recent = false;
+                if (spared_by_policy) {
+                    for (spared[0..protected]) |slot| slot.recent = false;
+                }
                 for (victims[0..count], 0..) |slot, i| {
                     self.unlink(slot);
                     if (!slot.reused) self.bypass.store(retry_stride - 1, .monotonic);
                     slot.reused = false;
+                    slot.recent = false;
                     detached[i] = slot.value;
                     slot.phase.store(.seen, .release);
                 }
@@ -3359,6 +3388,12 @@ test "hot posting copies share a hard budget across generations and refuse corru
             const copied = try old.getSearchAt(0, 7, &copied_lease);
             defer copied_lease.release();
             try std.testing.expect(mapped.codes.ptr != copied.codes.ptr);
+            var identity_lease: hbc_runtime.NativeLeafLease = .{};
+            try std.testing.expectError(error.InvalidQuantizedDirectory, old.borrowResident(0, 8, &identity_lease));
+            try std.testing.expect(identity_lease.ctx == null);
+            const resident = (try old.borrowResident(0, 7, &identity_lease)).?;
+            try std.testing.expectEqual(copied.codes.ptr, resident.codes.ptr);
+            identity_lease.release();
             try std.testing.expectEqualSlices(u64, mapped.ex_codes, copied.ex_codes);
             try std.testing.expectEqualSlices(f32, mapped.ex_factors, copied.ex_factors);
             try std.testing.expectEqualSlices(u64, mapped.member_ids, copied.member_ids);
@@ -3503,6 +3538,33 @@ test "hot posting admission favors reused serving data over speculative copies" 
     // Without another hit the old entry loses protection on the next turn.
     try std.testing.expect(budget.replace(cache.limit, page));
     defer cache.release(page);
+    try std.testing.expectEqual(HotLeaves.Slot.Phase.seen, slots[0].phase.load(.acquire));
+}
+
+test "hot posting admission reclaims a speculative tail before cascading across serving leaves" {
+    const page = std.heap.pageSize();
+    var budget: HotLeaves.Counter = .{};
+    const count = 12;
+    var cache = HotLeaves{ .counter = &budget, .limit = HotLeaves.rounded(count * @sizeOf(HotLeaves.Slot)) + count * page };
+    defer cache.deinit(count);
+    const slots = try seedHotLeaves(&cache, count, page);
+    for (slots) |*slot| {
+        slot.recent = true;
+        slot.reused = true;
+    }
+    // One new promotion evicts slot zero. Recreate an unproven entry
+    // in the same slot and let the next scan reclaim it.
+    try std.testing.expect(cache.reserve(page, true));
+    try std.testing.expectEqual(HotLeaves.Slot.Phase.seen, slots[0].phase.load(.acquire));
+    const storage = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(entry_alignment), page);
+    slots[0].value = .{ .directory = .{ .alloc = std.heap.page_allocator, .encoded = storage, .view = undefined } };
+    slots[0].phase.store(.ready, .release);
+    slots[0].borrowers = 1;
+    var lease = slots[0].makeLease();
+    lease.release();
+    try std.testing.expect(cache.reserve(page, true));
+    defer cache.release(page);
+    for (slots[1..]) |*slot| try std.testing.expectEqual(HotLeaves.Slot.Phase.ready, slot.phase.load(.acquire));
     try std.testing.expectEqual(HotLeaves.Slot.Phase.seen, slots[0].phase.load(.acquire));
 }
 
