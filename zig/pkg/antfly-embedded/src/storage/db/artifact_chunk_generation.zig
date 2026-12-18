@@ -278,7 +278,9 @@ pub const PreparedAppend = struct {
     /// Pages are bounded; one oversized member may use the existing command cap.
     pub fn init(alloc: std.mem.Allocator, plan: *const Plan, previous: State, payloads: []const []const u8) !PreparedAppend {
         if (previous.retiring or !std.meta.eql(previous.spec, plan.spec) or payloads.len == 0 or payloads.len > 128 or payloads.len > plan.spec.output.count -| previous.progress.count) return error.InvalidBatchRequest;
-        _ = try State.decode(&previous.encode());
+        // The previous checkpoint comes from the append command. Reject an
+        // invalid claim without classifying it as corrupt durable state.
+        _ = State.decode(&previous.encode()) catch return error.InvalidBatchRequest;
         var bytes: usize = 0;
         const key_bytes = std.math.add(usize, plan.row_prefix.len, 4) catch return error.InvalidBatchRequest;
         for (payloads) |value| {

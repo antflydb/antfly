@@ -471,6 +471,15 @@ test "ordered artifact inventory staged extraction binds page order, producer an
     var activation = command;
     activation.mode = .activate;
     try publication.stageAuthority(&txn, activation);
+    var later = command;
+    later.mutations = effects[1..];
+    later.chunk_generation.?.previous = after_root;
+    later.publication_digest = later.digest();
+    var continuation = try prepareControl(a, &txn, later, catalogs);
+    defer continuation.deinit();
+    try std.testing.expectError(error.EnrichmentSourceChanged, continuation.stage(a, &txn));
+    later.chunk_generation.?.previous.?.payload_bytes = spec.output.payload_bytes + 1;
+    try std.testing.expectError(error.InvalidBatchRequest, Check.run(a, later, catalogs));
     command.publication_digest = command.digest();
     var prepared = try prepareControl(a, &txn, command, catalogs);
     defer prepared.deinit();

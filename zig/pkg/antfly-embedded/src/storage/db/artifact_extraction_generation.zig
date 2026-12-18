@@ -250,7 +250,9 @@ pub const PreparedAppend = struct {
         self.* = undefined;
     }
     pub fn stage(self: *const PreparedAppend, plan: *const Plan, txn: anytype) !bool {
-        const current = try plan.core.load(txn);
+        // An old continuation can arrive before its first page or after
+        // retirement. Match chunk staging's stale-generation rejection.
+        const current = plan.core.load(txn) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
         if (!std.meta.eql(try plan.directoryProgress(txn), current.progress)) return error.ArtifactCatalogCorrupt;
         const fresh = std.meta.eql(current, self.core.previous);
         for (self.entries) |entry| {
