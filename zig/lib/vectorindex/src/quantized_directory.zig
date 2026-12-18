@@ -1370,7 +1370,7 @@ pub const VerifiedReader = struct {
     fn residentRoutes(self: *const VerifiedReader) ?[]const HotLeaves.Route {
         if (self.hot.limit == 0) return null;
         const slots = self.hot.slots.load(.acquire) orelse return null;
-        const routes = slots[0].routes orelse return null;
+        const routes = slots[0].routes.load(.acquire) orelse return null;
         return routes[0..self.reader.posting_count];
     }
 
@@ -2149,9 +2149,11 @@ const HotLeaves = struct {
 
     const Slot = struct {
         const Phase = enum(u8) { cold, seen, copying, ready };
-        // Only slot zero owns the immutable admission table. It is published
-        // by the same CAS and retired with the last identical mapping.
-        routes: ?[*]Route = null,
+        // Only slot zero owns the immutable admission table. A later
+        // search can install it after a cold first touch. Successors share
+        // both the single-flight state and the last-owner release.
+        routes: std.atomic.Value(?[*]Route) = .init(null),
+        route_retry: std.atomic.Value(u8) = .init(0),
         owners: std.atomic.Value(usize) = .init(1), // only slot zero owns the array
         phase: std.atomic.Value(Phase) = .init(.cold),
         value: Payload = undefined,
@@ -2246,8 +2248,6 @@ const HotLeaves = struct {
         if (charge > self.limit / 16 or !self.reserve(charge, false)) return null;
         var published = false;
         defer if (!published) self.release(charge);
-        const routes = std.heap.page_allocator.alloc(Route, count) catch return null;
-        defer if (!published) std.heap.page_allocator.free(routes);
         const index_bytes = reader.data[reader.index_offset..];
         // On Linux skip cold indexes, including when residency is unknown.
         // Keep the original checksum to avoid fetching a separate header page.
@@ -2255,6 +2255,7 @@ const HotLeaves = struct {
             if (!(mappedResident(index_bytes) orelse false)) return null;
         }
         if (Crc32.hash(index_bytes) != reader.index_checksum) return null;
+        const routes = std.heap.page_allocator.alloc(Route, count) catch return null;
         for (routes, 0..) |*route, i| {
             route.* = .{ .id = reader.indexId(i), .cost = reader.indexScanBytes(i) };
         }
@@ -2263,13 +2264,17 @@ const HotLeaves = struct {
     }
 
     fn releaseRoutes(self: *HotLeaves, first: *Slot, count: usize) void {
-        const routes = first.routes orelse return;
+        const routes = first.routes.load(.acquire) orelse return;
         std.heap.page_allocator.free(routes[0..count]);
         self.release(rounded(count * @sizeOf(Route)));
     }
 
     fn ensureDirectorySlot(self: *HotLeaves, count: usize, index: usize, directory: ?Reader) ?*Slot {
-        if (self.slots.load(.acquire)) |ptr| return &ptr[index];
+        if (self.slots.load(.acquire)) |ptr| {
+            if (directory) |reader| if (count > 1 and ptr[index].phase.load(.monotonic) == .seen)
+                self.tryRoutes(&ptr[0], reader);
+            return &ptr[index];
+        }
         if (count > self.limit / @sizeOf(Slot)) return null;
         const charge = rounded(count * @sizeOf(Slot));
         // Remember the first denied leaf without allocating a slot table.
@@ -2286,14 +2291,30 @@ const HotLeaves = struct {
             return null;
         };
         for (slots) |*item| item.* = .{ .counter = self.counter };
-        if (directory) |reader| slots[0].routes = self.copyRoutes(reader);
         if (self.slots.cmpxchgStrong(null, slots.ptr, .acq_rel, .acquire)) |existing| {
-            self.releaseRoutes(&slots[0], count);
             std.heap.page_allocator.free(slots);
             self.release(charge);
             return &existing.?[index];
         }
+        if (directory) |reader| if (count > 1) self.tryRoutes(&slots[0], reader);
         return &slots[index];
+    }
+
+    // One claimant per pinned table. Retry on repeated leaf accesses only,
+    // at most once per 64 opportunities. Never delay a reader for a copy.
+    fn tryRoutes(self: *HotLeaves, first: *Slot, reader: Reader) void {
+        if (first.routes.load(.acquire) != null) return;
+        const busy = std.math.maxInt(u8);
+        const remaining = first.route_retry.load(.acquire);
+        if (remaining == busy) return;
+        if (remaining != 0) {
+            _ = first.route_retry.cmpxchgStrong(remaining, remaining - 1, .monotonic, .monotonic);
+            return;
+        }
+        if (first.route_retry.cmpxchgStrong(0, busy, .acq_rel, .acquire) != null) return;
+        defer first.route_retry.store(63, .release);
+        if (first.routes.load(.acquire) != null) return;
+        if (self.copyRoutes(reader)) |routes| first.routes.store(routes, .release);
     }
 
     fn deinit(self: *HotLeaves, count: usize) void {
@@ -2861,6 +2882,82 @@ test "hot posting admission routes share only a pinned mapping and preserve both
     defer alloc.free(encoded);
     var budget: HotLeaves.Counter = .{};
     const page = std.heap.pageSize();
+    {
+        var successor = try VerifiedReader.init(alloc, encoded);
+        defer successor.deinit();
+        successor.hot.counter = &budget;
+        successor.mapped_checksum_reads = true;
+        successor.enableHotLeaves(32 * page);
+        const slots_charge = HotLeaves.rounded(3 * @sizeOf(HotLeaves.Slot));
+        {
+            var old = try VerifiedReader.init(alloc, encoded);
+            defer old.deinit();
+            old.hot.counter = &budget;
+            old.mapped_checksum_reads = true;
+            old.enableHotLeaves(32 * page);
+            const pressure = old.hot.limit - slots_charge;
+            try std.testing.expect(old.hot.reserve(pressure, false));
+            var lease: hbc_runtime.NativeLeafLease = .{};
+            defer lease.release();
+            _ = try old.getSearchAt(1, 12, &lease);
+            try std.testing.expect(old.residentRoutes() == null);
+            try std.testing.expect(successor.inheritHotLeaves(&old));
+            old.hot.release(pressure);
+            // A reused slot can retry after pressure clears. A failed CRC
+            // must leave the original mapping and budget intact.
+            const last = encoded.len - 1;
+            encoded[last] ^= 1;
+            for (0..64) |_| _ = old.hot.ensureDirectorySlot(3, 1, old.reader);
+            encoded[last] ^= 1;
+            try std.testing.expect(old.residentRoutes() == null);
+            try std.testing.expectEqual(slots_charge, budget.bytes.load(.acquire));
+            try std.testing.expect(old.hot.reserve(pressure, false));
+            for (0..63) |_| {
+                _ = try successor.getSearchAt(1, 12, &lease);
+                try std.testing.expect(lease.ctx == null);
+            }
+            try std.testing.expect(successor.residentRoutes() == null);
+            old.hot.release(pressure);
+            const Race = struct {
+                start: std.Io.Event = .unset,
+                failed: std.atomic.Value(bool) = .init(false),
+
+                fn run(self: *@This(), reader: *VerifiedReader) void {
+                    self.start.waitUncancelable(std.testing.io);
+                    var pin: hbc_runtime.NativeLeafLease = .{};
+                    defer pin.release();
+                    _ = reader.getSearchAt(1, 12, &pin) catch {
+                        self.failed.store(true, .release);
+                        return;
+                    };
+                    // Both the mapped fallback and the newly installed
+                    // table must agree while another caller is publishing.
+                    if (reader.resolveIndex(12) != 1 or reader.resolveIndex(13) != null)
+                        self.failed.store(true, .release);
+                }
+            };
+            var race: Race = .{};
+            {
+                var threads: [8]std.Thread = undefined;
+                var started: usize = 0;
+                defer {
+                    race.start.set(std.testing.io);
+                    for (threads[0..started]) |thread| thread.join();
+                }
+                for (&threads, 0..) |*thread, i| {
+                    thread.* = try std.Thread.spawn(.{}, Race.run, .{ &race, if (i % 2 == 0) &old else &successor });
+                    started += 1;
+                }
+            }
+            try std.testing.expect(!race.failed.load(.acquire));
+            try std.testing.expect(successor.residentRoutes() != null);
+            try std.testing.expectEqual(successor.residentRoutes().?.ptr, old.residentRoutes().?.ptr);
+        }
+        const entry = try successor.reader.entryBytes(1);
+        try std.testing.expectEqual(slots_charge + page + HotLeaves.entryCharge(entry.len).?, budget.bytes.load(.acquire));
+        try std.testing.expectEqual(@as(?usize, 1), successor.resolveIndex(12));
+    }
+    try std.testing.expectEqual(0, budget.bytes.load(.acquire));
     {
         var successor = try VerifiedReader.init(alloc, encoded);
         defer successor.deinit();
