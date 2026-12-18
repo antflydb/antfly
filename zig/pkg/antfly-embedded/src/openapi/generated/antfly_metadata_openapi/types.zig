@@ -4685,6 +4685,8 @@ pub const DocumentArtifactTableReprocessRequest = struct {
     reasons: ?[]const []const u8 = null,
     /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
     selection: ?[]const u8 = null,
+    /// Restrict this pass to one nonempty source key. Cannot be combined with range bounds or shard cursors. A missing key scans zero rows.
+    exact_key: ?[]const u8 = null,
     /// Exclusive lower bound source document key. Use the prior response next_key to continue.
     from_key: ?[]const u8 = null,
     /// Inclusive upper bound source document key, or empty for the end of the table/range.
@@ -4699,6 +4701,7 @@ pub const DocumentArtifactTableReprocessRequest = struct {
         .{ "dry_run", "dry_run", true },
         .{ "reasons", "reasons", true },
         .{ "selection", "selection", true },
+        .{ "exact_key", "exact_key", true },
         .{ "from_key", "from_key", true },
         .{ "to_key", "to_key", true },
         .{ "limit", "limit", true },
@@ -4725,6 +4728,10 @@ pub const DocumentArtifactTableReprocessRequest = struct {
         }
         if (self.selection) |value| {
             try jw.objectField("selection");
+            try jw.write(value);
+        }
+        if (self.exact_key) |value| {
+            try jw.objectField("exact_key");
             try jw.write(value);
         }
         if (self.from_key) |value| {

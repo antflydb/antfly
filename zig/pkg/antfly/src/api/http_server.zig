@@ -8922,7 +8922,7 @@ pub const ApiHttpServer = struct {
     /// Transport-neutral readiness operation used by root probe adapters in
     /// both direct and independently linked runtimes.
     pub fn checkReady(self: *ApiHttpServer) !void {
-        _ = try self.source.status();
+        if ((try self.source.status()).local_manifest_unreadable) return error.InvalidManifest;
     }
 
     fn localTableRuntimeStatuses(

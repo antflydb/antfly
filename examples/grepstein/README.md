@@ -17,6 +17,9 @@ plus prepared PDF windows and any grep snapshots. Fetch defaults to a 10 GiB tot
 source budget (`--max-bytes`), with a 2 GiB ceiling for each original PDF. Published
 parts must fit 64 MiB so they stay below Antfly’s normal remote-content ceiling.
 
+See [Grepstein services](SURFACES.md) for public search, the GrepAF API,
+private IAP review and publication operations.
+
 ## Ownership
 
 1. The showcase tool inventories releases, downloads verified PDFs, splits PDF
@@ -1552,8 +1555,14 @@ up to 128 source rectangles when available. Rotation changes the map only.
 Reviewing a page is read-only by default. To allow decisions, create a private
 Antfly table for the journal in the same database and set
 `GREPSTEIN_REVIEW_TABLE` to its physical name. Keep the journal out of
-the collection list. Give the Explorer service account read and write access
-only to the participating corpus and journal tables. Serve over HTTPS and
+the collection list. Keep `ANTFLY_API_KEY` read-only and limit it to searchable
+collections. Mount a separate `GREPSTEIN_REVIEW_API_KEY` with explicit read
+and write grants on the participating PDF corpus and journal tables only.
+If omitted, the review endpoint inherits the CLI credential for local use.
+The browser sends the reviewer token in `X-Grepstein-Reviewer` so private
+Cloud Run can use Authorization independently. Only the server contacts the
+database with the writer credential. Page coordinates load on demand and
+are limited to the first 128 regions within a 100-page source window. Serve over HTTPS and
 set `GREPSTEIN_REVIEWERS` to a JSON object mapping each trusted reviewer's
 name to the lowercase SHA-256 hex digest of a distinct random bearer token
 (at least 32 characters). Reviewers have access to all configured PDF

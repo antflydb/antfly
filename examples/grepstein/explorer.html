@@ -59,6 +59,12 @@
       color: #205f49;
     }
     audio { display: block; width: 100%; margin: 1rem 0; }
+    #operations { border-top: 3px solid #205f49; padding-top: 1rem; }
+    #operations label, #operations button { display: inline-block; margin: .35rem .5rem .35rem 0; }
+    #operations summary { cursor: pointer; font-weight: 600; }
+    #operations input, textarea { max-width: 100%; box-sizing: border-box; }
+    textarea { width: 100%; }
+    #operations button:disabled { opacity: .6; }
     #status {
       min-height: 2rem;
       margin-top: 1rem;
@@ -76,7 +82,7 @@
   <form id="search">
     <select id="collection" aria-label="Record collection"><option value="all">All records</option></select>
     <input
-      id="query"
+      id="query" aria-describedby="syntax"
       aria-label="Search records"
       placeholder="Name, place, or phrase"
       maxlength="2048"
@@ -87,6 +93,7 @@
       <option value="graph">Graph evidence</option></select
     ><button>Search</button>
   </form>
+  <small id="syntax">By default, all words must occur in one passage. Use quotes for a phrase, OR for alternatives, and * for a word prefix.</small>
   <p id="status" role="status"></p>
   <main id="results"></main>
   <script src="/explorer.js"></script>

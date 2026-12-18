@@ -28,6 +28,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -35,6 +36,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -93,6 +95,7 @@ func TestLocalNativeGCSMigration(t *testing.T) {
 }
 
 type nativeCorpusSmokeOptions struct {
+	Search                                       bool
 	Migration                                    bool
 	Profile                                      string
 	OCR, HostedSTT, JPEG, FramedSTT, PolicyRetry bool
@@ -142,9 +145,21 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 	readerServer := nativeAppendReaderFixture(t, &ocrCalls, pictures)
 	digest := fmt.Sprintf("%x", sha256.Sum256(pdf))
 	key := "objects/sha256/" + digest + extension
+	objects := map[string][]byte{key: pdf, newKey: newPDF}
+	var searchKeys []string
+	if options.Search {
+		for _, title := range []string{"Eric Trump Palm Beach flights", "Trump called Eric Manhattan flight", "Eric Palm Beach", "Trump flight"} {
+			data := nativeTextPDF(title)
+			k := fmt.Sprintf("objects/sha256/%x.pdf", sha256.Sum256(data))
+			objects[k] = data
+			searchKeys = append(searchKeys, k)
+		}
+	}
 	var reads atomic.Int64
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "GET" || (r.URL.Path != "/storage/v1/b/e2e-originals/o/"+key && r.URL.Path != "/storage/v1/b/e2e-originals/o/"+newKey) || r.URL.Query().Get("alt") != "media" || r.Header.Get("Authorization") != "Bearer local-gcs-e2e-token" {
+		k, ok := strings.CutPrefix(r.URL.Path, "/storage/v1/b/e2e-originals/o/")
+		content := objects[k]
+		if r.Method != "GET" || !ok || content == nil || r.URL.Query().Get("alt") != "media" || r.Header.Get("Authorization") != "Bearer local-gcs-e2e-token" {
 			http.Error(w, "invalid scoped GCS request", 403)
 			return
 		}
@@ -156,10 +171,6 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 		reads.Add(1)
 		w.Header().Set("x-goog-generation", "123")
 		w.Header().Set("Content-Type", mime)
-		content := pdf
-		if strings.HasSuffix(r.URL.Path, newKey) {
-			content = newPDF
-		}
 		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
 		w.Write(content)
 	}))
@@ -277,16 +288,32 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 	record := corpusRecord{ID: "evidence", Document: document}
 	manifest, _ := json.Marshal(record)
 	manifest = append(manifest, '\n')
+	count := 1
+	if options.Search {
+		manifest = nil
+		count = len(searchKeys)
+		for i, k := range searchKeys {
+			doc := maps.Clone(document)
+			uri := "gs://e2e-originals/" + k + "?generation=123"
+			id := string(rune('A' + i))
+			doc["url"], doc["original_url"], doc["filename"], doc["version"] = uri, uri, id+".pdf", strings.TrimSuffix(filepath.Base(k), ".pdf")+":123"
+			raw, err := json.Marshal(corpusRecord{ID: id, Document: doc})
+			if err != nil {
+				t.Fatal(err)
+			}
+			manifest = append(append(manifest, raw...), '\n')
+		}
+	}
 	manifestHash := fmt.Sprintf("%x", sha256.Sum256(manifest))
 	if err := os.WriteFile(filepath.Join(root, "published.ndjson"), manifest, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := atomicCorpusJSON(filepath.Join(root, "publication.json"), map[string]any{"sha256": manifestHash, "records": 1}); err != nil {
+	if err := atomicCorpusJSON(filepath.Join(root, "publication.json"), map[string]any{"sha256": manifestHash, "records": count}); err != nil {
 		t.Fatal(err)
 	}
 	// Exercise the real table/configuration binding and durable load checkpoint,
 	// rather than inserting rows through a test-only shortcut.
-	if err := atomicCorpusJSON(filepath.Join(root, "prepare.json"), corpusProgress{Complete: true, Records: 1}); err != nil {
+	if err := atomicCorpusJSON(filepath.Join(root, "prepare.json"), corpusProgress{Complete: true, Records: count}); err != nil {
 		t.Fatal(err)
 	}
 	if err := atomicCorpusJSON(filepath.Join(root, "sources.json"), corpusConfig{Profile: profile, IndexedAt: indexedAt, PagesPerRecord: 25}); err != nil {
@@ -312,8 +339,12 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	if last != nil || !qualification.Complete || (profile == "pdf" && qualification.Pages != 1) || (speech && (qualification.AudioRecords != 1 || qualification.TranscriptSegments != 2)) || (pictures && (qualification.ImageRecords != 1 || qualification.GroundedBlocks != 2)) {
+	if last != nil || !qualification.Complete || (profile == "pdf" && int(qualification.Pages) != count) || (speech && (qualification.AudioRecords != 1 || qualification.TranscriptSegments != 2)) || (pictures && (qualification.ImageRecords != 1 || qualification.GroundedBlocks != 2)) {
 		t.Fatalf("native GCS qualification: %+v %v", qualification, last)
+	}
+	if options.Search {
+		checkPassageSearch(t, client, tableURL)
+		return
 	}
 	if options.Migration {
 		t.Setenv("GREPSTEIN_COLLECTIONS", "")
@@ -617,10 +648,11 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 	t.Log("owner-side bucket/prefix denials and generation mismatch are terminal and scoped")
 }
 
-func nativeGCSFixturePDF() []byte {
+func nativeGCSFixturePDF() []byte { return nativeTextPDF("Native GCS extraction evidence") }
+func nativeTextPDF(title string) []byte {
 	// A complete digital-text page must pass the default native-text quality
 	// policy. A short title alone intentionally needs OCR and cannot qualify.
-	content := "BT /F1 12 Tf 40 700 Td (Native GCS extraction evidence) Tj\n" +
+	content := "BT /F1 12 Tf 40 700 Td (" + title + ") Tj\n" +
 		"0 -18 Td (This digital document contains ordinary readable evidence text.) Tj\n" +
 		"0 -18 Td (Its native units and chunks retain the original source identity.) Tj ET\n"
 	objects := []string{"<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(content), content)}
@@ -714,4 +746,64 @@ func nativeAppendTranscriberFixture(t *testing.T, calls *atomic.Int64, hosted bo
 	}))
 	t.Cleanup(server.Close)
 	return server
+}
+
+func TestLocalNativePassageSearch(t *testing.T) {
+	testLocalNativeGCSExtraction(t, nativeCorpusSmokeOptions{Search: true})
+}
+
+func checkPassageSearch(t *testing.T, client *http.Client, tableURL string) {
+	cs := []explorerCollection{{ID: "pdf", Profile: "pdf", Table: "gcs_e2e", tableURL: tableURL}}
+	h, err := platformHandler(cs, client, explorerCollectionsHandler(cs, client, "", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := callSurface(h, "GET", "/v1/search?mode=text&collection=all&q=flight+OR", ""); w.Code != 400 || !strings.Contains(w.Body.String(), "after OR") {
+		t.Errorf("unfinished query: %d %s", w.Code, w.Body.String())
+	}
+	for _, tc := range []struct{ q, want string }{
+		{`"Eric Trump"`, "A"},
+		{"Eric Trump", "AB"},
+		{"Eric OR Trump", "ABCD"},
+		{`("Palm Beach" OR Manhattan) AND flight*`, "AB"},
+	} {
+		w := callSurface(h, "GET", "/v1/search?mode=text&collection=all&q="+url.QueryEscape(tc.q), "")
+		var result struct {
+			Responses []struct {
+				Hits struct {
+					Hits []struct {
+						ID        string `json:"_id"`
+						Hierarchy struct {
+							Matches []struct {
+								Hierarchy struct {
+									Ancestors struct {
+										Unit struct {
+											Provenance struct {
+												Page int `json:"page_number"`
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || len(result.Responses) != 1 {
+			t.Errorf("%s: %d %.300s", tc.q, w.Code, w.Body.String())
+			continue
+		}
+		var ids []string
+		for _, hit := range result.Responses[0].Hits.Hits {
+			ids = append(ids, hit.ID)
+			if len(hit.Hierarchy.Matches) != 1 || hit.Hierarchy.Matches[0].Hierarchy.Ancestors.Unit.Provenance.Page != 1 {
+				t.Errorf("missing page for %s: %.550s", hit.ID, w.Body.String())
+			}
+		}
+		sort.Strings(ids)
+		if strings.Join(ids, "") != tc.want {
+			t.Errorf("%s got %v want %s", tc.q, ids, tc.want)
+		}
+	}
 }

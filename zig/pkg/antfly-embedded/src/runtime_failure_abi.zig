@@ -1108,12 +1108,13 @@ pub const Status = enum(u32) {
     split_replication_sequence_gap = 1154,
     conflicting_split_transition = 1155,
     lite_retirement_backlog_exceeded = 1156,
-    missing_timeline_baseline = 1157,
-    incompatible_timeline = 1158,
-    invalid_timeline_owner = 1159,
-    invalid_timeline_position = 1160,
-    invalid_timeline_record = 1161,
-    invalid_timeline_baseline = 1162,
+    invalid_manifest = 1157,
+    missing_timeline_baseline = 1158,
+    incompatible_timeline = 1159,
+    invalid_timeline_owner = 1160,
+    invalid_timeline_position = 1161,
+    invalid_timeline_record = 1162,
+    invalid_timeline_baseline = 1163,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.
@@ -1223,4 +1224,10 @@ test "published main Status inventory remains stable after SQL integration" {
     }
     try @import("std").testing.expectEqual(@as(usize, 843), count);
     try @import("std").testing.expectEqual(@as(u64, 2838776682800552354), hash);
+}
+
+test "timeline failure identifiers agree across release branches" {
+    const testing = @import("std").testing;
+    try testing.expectEqual(@as(u32, 1158), @backingInt(Status.missing_timeline_baseline));
+    try testing.expectEqual(@as(u32, 1163), @backingInt(Status.invalid_timeline_baseline));
 }

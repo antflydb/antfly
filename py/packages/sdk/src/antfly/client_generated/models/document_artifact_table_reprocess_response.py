@@ -17,6 +17,9 @@ from ..types import UNSET, Unset
 if TYPE_CHECKING:
     from ..models.document_artifact_reprocess_failure import DocumentArtifactReprocessFailure
     from ..models.document_artifact_reprocess_shard_cursor import DocumentArtifactReprocessShardCursor
+    from ..models.document_artifact_table_reprocess_response_review_preview_type_0 import (
+        DocumentArtifactTableReprocessResponseReviewPreviewType0,
+    )
 
 
 T = TypeVar("T", bound="DocumentArtifactTableReprocessResponse")
@@ -26,7 +29,7 @@ T = TypeVar("T", bound="DocumentArtifactTableReprocessResponse")
 class DocumentArtifactTableReprocessResponse:
     """
     Attributes:
-        reprocess (DocumentArtifactTableReprocessResponseReprocess): Indicates that reprocessing was accepted.
+        reprocess (DocumentArtifactTableReprocessResponseReprocess): Indicates acceptance or a read-only estimate.
         reprocess_status (DocumentArtifactTableReprocessResponseReprocessStatus): Completion state for this bounded
             pass. `in_progress` means the caller should persist the returned cursor(s) and schedule another pass; `complete`
             means no continuation cursor remains.
@@ -42,6 +45,7 @@ class DocumentArtifactTableReprocessResponse:
         shard_cursors (list[DocumentArtifactReprocessShardCursor]): Per-shard continuation cursors for distributed
             repairs. Durable background repair jobs should persist and resume these independently instead of collapsing
             progress into a single global cursor.
+        review_preview (DocumentArtifactTableReprocessResponseReviewPreviewType0 | None | Unset):
         next_key (None | str | Unset): Source key cursor for the next bounded pass, when more rows may remain.
     """
 
@@ -56,10 +60,15 @@ class DocumentArtifactTableReprocessResponse:
     pending_shards: int
     failures: list[DocumentArtifactReprocessFailure]
     shard_cursors: list[DocumentArtifactReprocessShardCursor]
+    review_preview: DocumentArtifactTableReprocessResponseReviewPreviewType0 | None | Unset = UNSET
     next_key: None | str | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        from ..models.document_artifact_table_reprocess_response_review_preview_type_0 import (
+            DocumentArtifactTableReprocessResponseReviewPreviewType0,
+        )
+
         reprocess = self.reprocess.value
 
         reprocess_status = self.reprocess_status.value
@@ -88,6 +97,14 @@ class DocumentArtifactTableReprocessResponse:
             shard_cursors_item = shard_cursors_item_data.to_dict()
             shard_cursors.append(shard_cursors_item)
 
+        review_preview: dict[str, Any] | None | Unset
+        if isinstance(self.review_preview, Unset):
+            review_preview = UNSET
+        elif isinstance(self.review_preview, DocumentArtifactTableReprocessResponseReviewPreviewType0):
+            review_preview = self.review_preview.to_dict()
+        else:
+            review_preview = self.review_preview
+
         next_key: None | str | Unset
         if isinstance(self.next_key, Unset):
             next_key = UNSET
@@ -111,6 +128,8 @@ class DocumentArtifactTableReprocessResponse:
                 "shard_cursors": shard_cursors,
             }
         )
+        if review_preview is not UNSET:
+            field_dict["review_preview"] = review_preview
         if next_key is not UNSET:
             field_dict["next_key"] = next_key
 
@@ -120,6 +139,9 @@ class DocumentArtifactTableReprocessResponse:
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.document_artifact_reprocess_failure import DocumentArtifactReprocessFailure
         from ..models.document_artifact_reprocess_shard_cursor import DocumentArtifactReprocessShardCursor
+        from ..models.document_artifact_table_reprocess_response_review_preview_type_0 import (
+            DocumentArtifactTableReprocessResponseReviewPreviewType0,
+        )
 
         d = dict(src_dict)
         reprocess = DocumentArtifactTableReprocessResponseReprocess(d.pop("reprocess"))
@@ -154,6 +176,25 @@ class DocumentArtifactTableReprocessResponse:
 
             shard_cursors.append(shard_cursors_item)
 
+        def _parse_review_preview(
+            data: object,
+        ) -> DocumentArtifactTableReprocessResponseReviewPreviewType0 | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                review_preview_type_0 = DocumentArtifactTableReprocessResponseReviewPreviewType0.from_dict(data)
+
+                return review_preview_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(DocumentArtifactTableReprocessResponseReviewPreviewType0 | None | Unset, data)
+
+        review_preview = _parse_review_preview(d.pop("review_preview", UNSET))
+
         def _parse_next_key(data: object) -> None | str | Unset:
             if data is None:
                 return data
@@ -175,6 +216,7 @@ class DocumentArtifactTableReprocessResponse:
             pending_shards=pending_shards,
             failures=failures,
             shard_cursors=shard_cursors,
+            review_preview=review_preview,
             next_key=next_key,
         )
 
