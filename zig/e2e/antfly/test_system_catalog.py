@@ -3854,13 +3854,27 @@ def _assert_schema_validation(api, editor, reader, *, cluster=None):
 
 
 def test_catalog_concurrent_reads_follow_rename_and_deletion(stateful_api):
-    api = stateful_api
+    _assert_concurrent_catalog_reads(stateful_api)
+
+
+@both_replication_backends
+def test_distributed_concurrent_reads_follow_rename_and_deletion(
+    three_by_three_backup_cluster, replicated_api
+):
+    _assert_concurrent_catalog_reads(
+        replicated_api, cluster=three_by_three_backup_cluster
+    )
+
+
+def _assert_concurrent_catalog_reads(api, *, cluster=None):
     database = "peer_reads_" + uuid.uuid4().hex[:10]
     api.post(f"/databases/{database}", {})
     scope = f"/databases/{database}/namespaces/public/tables"
     path = scope + "/events"
     api.post(path, {})
     try:
+        if cluster is not None:
+            read_committed_document(api, path + "/documents/doc", 404)
         api.post(
             path + "/batch",
             {"inserts": {"doc": {"value": "retained"}}, "sync_level": "full_index"},
@@ -3869,22 +3883,27 @@ def test_catalog_concurrent_reads_follow_rename_and_deletion(stateful_api):
         def read_wave(path, present):
             barrier = threading.Barrier(8, timeout=30)
 
-            def reader(_):
+            def reader(index):
                 with requests.Session() as session:
+                    gateway = None
+                    if cluster is not None:
+                        urls = cluster.data_api_urls
+                        gateway = type(api)(session, urls[index % len(urls)], None)
+
+                    def read(key, status):
+                        url = f"{path}/documents/{key}"
+                        if gateway is not None:
+                            return read_committed_document(gateway, url, status)
+                        response = session.get(api.url + url, timeout=30)
+                        assert response.status_code == status, response.text
+                        return response.json() if status == 200 else None
+
                     barrier.wait()
                     for _ in range(5):
-                        response = session.get(
-                            api.url + path + "/documents/doc", timeout=30
-                        )
-                        assert response.status_code == (200 if present else 404), (
-                            response.text
-                        )
+                        row = read("doc", 200 if present else 404)
                         if present:
-                            assert response.json() == {"value": "retained"}
-                            missing = session.get(
-                                api.url + path + "/documents/missing", timeout=30
-                            )
-                            assert missing.status_code == 404, missing.text
+                            assert row == {"value": "retained"}
+                            read("missing", 404)
 
             with ThreadPoolExecutor(max_workers=8) as pool:
                 list(pool.map(reader, range(8)))
@@ -3898,9 +3917,10 @@ def test_catalog_concurrent_reads_follow_rename_and_deletion(stateful_api):
         api.delete(path)
         read_wave(path, False)
     finally:
-        cleanup = api._request("DELETE", path)
-        assert cleanup.status_code in (204, 404), cleanup.text
-        api.delete(f"/databases/{database}")
+        if cluster is None:
+            cleanup = api._request("DELETE", path)
+            assert cleanup.status_code in (204, 404), cleanup.text
+            api.delete(f"/databases/{database}")
 
 
 def _native_relation_boot(cluster, session, node, *, previous_generation=0):
