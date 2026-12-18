@@ -249,6 +249,8 @@ const Cursor = struct {
 test "remote transaction sessions share commits and reject stale read cuts" {
     const Fixture = struct {
         store: *erased.Store,
+        competitor: ?*erased.Store = null,
+        proposals: usize = 0,
         const identity: wire.Identity = .{ .group = 7, .incarnation = @splat('a') };
 
         fn call(ptr: *anyopaque, a: A, request: Context, input: catalog.Call) ![]u8 {
@@ -256,11 +258,25 @@ test "remote transaction sessions share commits and reject stale read cuts" {
             try std.testing.expect(request.setting_admin);
             switch (input) {
                 .transaction_session_read => |query| {
+                    if (self.competitor) |other| {
+                        if (query.selection == .get) {
+                            const key = try wire.decodeBytes(a, query.selection.get, 512);
+                            defer a.free(key);
+                            if (std.mem.startsWith(u8, key, "\x00\x00__api_txn_session_leases__:")) {
+                                self.competitor = null;
+                                var edit = try other.beginWrite();
+                                errdefer edit.abort();
+                                try edit.put("unrelated", "gateway two");
+                                try edit.commit();
+                            }
+                        }
+                    }
                     var txn = try self.store.beginRead();
                     defer txn.abort();
                     return wire.read(a, &txn, identity, query);
                 },
                 .transaction_session_compare => |compare_value| {
+                    self.proposals += 1;
                     try std.testing.expectEqualDeep(identity, compare_value.identity);
                     const bytes = try wire.decodeBytes(a, compare_value.frame, record.max_bytes);
                     defer a.free(bytes);
@@ -304,4 +320,18 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     defer ordered.close();
     try std.testing.expectEqualStrings("receipt", (try ordered.last()).?.key);
     try std.testing.expect((try ordered.prev()) == null);
+
+    // A second gateway changes an unrelated key after the first has read
+    // the session and before it reads the lease. Only the rebuilt edit may
+    // reach the compare endpoint. The SQL statement itself runs once.
+    var registry = sessions.SessionRegistry.initWithOptions(&first.durable, sessions.SessionLeaseStore.initFromDurable(&first.durable), 30 * std.time.ns_per_s, null, 8, null);
+    defer registry.deinit(a);
+    const id = sessions.newSessionTxnId(7);
+    _ = try registry.beginForPrincipalWithSettingsAndId(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 7, "alice", &.{}, null, id);
+    const guard = try registry.mutation(a, id, 7);
+    const proposals = fixture.proposals;
+    fixture.competitor = &second.store;
+    _ = (try registry.stageValidated(a, guard, &.{ .tables = &.{} }, null)).?;
+    try std.testing.expect(fixture.competitor == null);
+    try std.testing.expectEqual(proposals + 2, fixture.proposals);
 }

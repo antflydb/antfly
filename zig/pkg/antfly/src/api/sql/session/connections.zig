@@ -312,7 +312,7 @@ fn mutateMode(store: *transactions.DurableSessionStore, action: Action, principa
                 errdefer txn.abort();
                 const result = try mutateTxn(store, &txn, store.alloc, action, principal, owner_node_id, now_ms, fence, reconciliation);
                 txn.commit() catch |err| {
-                    if ((action == .begin or action == .bind) and transactions.DurableSessionStore.retryBeginCompare(err, attempt)) {
+                    if ((action == .begin or action == .bind) and transactions.DurableSessionStore.retrySessionCompare(err, attempt)) {
                         txn.abort();
                         continue;
                     }
@@ -1196,6 +1196,7 @@ test "HTTP connection recovers BEGIN count contention without replaying lost rep
     const Host = struct {
         physical: *local.storage_backend_erased.Store,
         competitor: ?*local.storage_backend_erased.Store = null,
+        reject_next: usize = 0,
         rejected: usize = 0,
         proposals: usize = 0,
         lose_reply: bool = false,
@@ -1209,6 +1210,10 @@ test "HTTP connection recovers BEGIN count contention without replaying lost rep
         fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool, _: local.api_operation.RequestContext) !bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.proposals += 1;
+            if (self.reject_next > 0) {
+                self.reject_next -= 1;
+                return false;
+            }
             submitted.* = true;
             if (self.competitor) |other| {
                 self.competitor = null;
@@ -1264,4 +1269,18 @@ test "HTTP connection recovers BEGIN count contention without replaying lost rep
     defer current.deinit();
     try std.testing.expectEqual(record.State.active, current.value.state);
     try std.testing.expectEqual(txn_id, current.value.active_txn.?);
+
+    host.lose_reply = false;
+    const guard = try registry.mutation(a, txn_id, 7);
+    const staged = host.proposals;
+    host.reject_next = 1;
+    _ = (try registry.stageValidated(a, guard, &.{ .tables = &.{} }, null)).?;
+    try std.testing.expectEqual(staged + 2, host.proposals);
+
+    // A rejected compare is definitive. A lost reply from that same
+    // persistence path may have published the edit and must stop immediately.
+    const published = host.proposals;
+    host.lose_reply = true;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, registry.stageValidated(a, guard, &.{ .tables = &.{} }, null));
+    try std.testing.expectEqual(published + 1, host.proposals);
 }

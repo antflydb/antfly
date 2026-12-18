@@ -3628,6 +3628,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "HTTP connection DISCARD",
         "HTTP connection directory",
         "HTTP connection recovers",
+        "remote transaction sessions share commits",
         "HTTP connection keeps",
         "HTTP connection reconciles",
         "HTTP connection publishes",

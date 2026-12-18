@@ -1910,15 +1910,31 @@ pub const DurableSessionStore = struct {
                 _ = try finishSessionWrite(&txn, result, options.creating and session.graph_receipt);
             },
             .runtime => |store| {
-                var txn = if (self.routing_access) |access| try access.write(store.allocator, options.context) else try store.beginWrite();
-                const result: anyerror!bool = if (putSessionAndExpiryTxn(self, &txn, key, value, session, options)) true else |err| err;
-                if (result) |_| {
-                    options.context.ensureActive() catch |err| {
-                        txn.abort();
+                // A remote read cut spans the whole session store. An unrelated
+                // update may invalidate it between loading the session and
+                // checking the lease. Only rebuild a guarded foreground edit.
+                // Keep its original version, tenure and encoded candidate fixed.
+                const guarded = options.expected != null and options.guard != null and
+                    options.guard.?.tenure != null and session.sql != null and
+                    !session.commit_execution_started and !session.graph_receipt and
+                    !options.external_progress and !options.creating;
+                var attempt: usize = 0;
+                while (true) : (attempt += 1) {
+                    try options.context.ensureActive();
+                    var txn = if (self.routing_access) |access| try access.write(store.allocator, options.context) else try store.beginWrite();
+                    const result: anyerror!bool = if (putSessionAndExpiryTxn(self, &txn, key, value, session, options)) true else |err| err;
+                    if (result) |_| {
+                        options.context.ensureActive() catch |err| {
+                            txn.abort();
+                            return err;
+                        };
+                    } else |_| {}
+                    _ = finishSessionWrite(&txn, result, options.creating and session.graph_receipt) catch |err| {
+                        if (guarded and retrySessionCompare(err, attempt)) continue;
                         return err;
                     };
-                } else |_| {}
-                _ = try finishSessionWrite(&txn, result, options.creating and session.graph_receipt);
+                    break;
+                }
             },
         }
         self.publishVolatileSession(session);
@@ -2066,7 +2082,7 @@ pub const DurableSessionStore = struct {
                     const changed = finishSessionWrite(&txn, result, session.graph_receipt and expected == null) catch |err| {
                         // Only a staged write can have failed its commit compare.
                         // Never retry an ownership error from building the change set.
-                        if (opening and (result catch false) and retryBeginCompare(err, attempt)) continue;
+                        if (opening and (result catch false) and retrySessionCompare(err, attempt)) continue;
                         return err;
                     };
                     if (changed) self.publishVolatileSession(session);
@@ -2078,9 +2094,9 @@ pub const DurableSessionStore = struct {
 
     // At commit the replicated adapter uses SessionLeaseLost only for a
     // definitive compare rejection. Concurrent session counts or command
-    // lease refreshes can invalidate a cut. Rebuild it with the same BEGIN
+    // lease refreshes can invalidate a cut. Rebuild with the original
     // identity and recheck every fence. A lost reply is never replayable.
-    pub fn retryBeginCompare(err: anyerror, attempt: usize) bool {
+    pub fn retrySessionCompare(err: anyerror, attempt: usize) bool {
         return err == error.SessionLeaseLost and attempt < 3;
     }
 
