@@ -117,7 +117,7 @@ fn sample(io: std.Io) !storage.Device {
     return (try storage.Device.sampleWithIo(io)) orelse error.MissingDevice;
 }
 
-const Mode = enum { mapped, retained, competing, oversized };
+const Mode = enum { mapped, retained, competing, oversized, successor };
 
 // This directory spans multiple metadata pages. A first sparse lookup
 // should not pull the entire index into the page cache for admission.
@@ -217,13 +217,35 @@ pub fn main(init: std.process.Init) !void {
                 _ = try reader.getSearchAt(i, i + 1, &lease);
             }
         }
+        // A checkpoint can retain the exact mapping while replacing its
+        // verification state. Exercise adjacent-read selection before any
+        // scoring lease is acquired, as the flat search planner does.
+        var successor: Reader = undefined;
+        if (mode == .successor) {
+            successor = try Reader.init(alloc, map);
+            errdefer successor.deinit();
+            successor.mapped_checksum_reads = true;
+            successor.enableHotLeaves(budget);
+            if (!successor.inheritHotLeaves(&reader)) return error.InheritanceFailed;
+        }
+        defer if (mode == .successor) successor.deinit();
+        const active = if (mode == .successor) &successor else &reader;
         var kept: usize = 0;
-        for (0..leaves) |i| kept += @intFromBool(reader.hotSearchReady(i));
+        for (0..leaves) |i| kept += @intFromBool(active.hotSearchReady(i));
         for (0..3) |round| {
             const pages = try storage.evictSyncedFixtureIo(alloc, io, file, map);
             const before = try sample(io);
             const start = now();
-            const result = try query(&reader, &vector);
+            if (mode == .successor) {
+                var selected = try std.DynamicBitSetUnmanaged.initEmpty(alloc, active.reader.posting_count);
+                defer selected.deinit(alloc);
+                for (0..leaves) |i| {
+                    const slot = active.resolveIndex(i + 1) orelse return error.MissingLeaf;
+                    if (active.canGroupColdEntry(slot)) selected.set(slot);
+                }
+                for (0..leaves) |i| _ = active.planAdjacentSpan(&selected, i);
+            }
+            const result = try query(active, &vector);
             const elapsed = now() - start;
             const cost = try (try sample(io)).difference(before);
             if (!std.mem.eql(u8, &proof, &result.digest())) return error.OrderMismatch;

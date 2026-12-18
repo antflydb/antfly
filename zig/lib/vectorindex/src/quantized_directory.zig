@@ -1756,7 +1756,12 @@ pub const VerifiedReader = struct {
     }
 
     pub fn canGroupColdEntry(self: *const VerifiedReader, index: usize) bool {
-        return self.mapped_checksum_reads and self.needsVerificationAt(index) and self.reader.projectionRange(index).len == 0;
+        // A published successor can inherit an authenticated scoring copy
+        // without inheriting verification of its mapping. Check the copy
+        // before touching even the projection offsets in the mapped index.
+        // This is only a hint. Eviction falls back to checked getAt.
+        return self.mapped_checksum_reads and self.needsVerificationAt(index) and
+            !self.hotSearchReady(index) and self.reader.projectionRange(index).len == 0;
     }
 
     // Verification survives file-cache eviction. Refill only a selected,
@@ -3546,6 +3551,9 @@ test "hot posting copies share a hard budget across generations and refuse corru
                 try std.testing.expect(!same.hotSearchReady(0));
                 try std.testing.expect(same.inheritHotLeaves(&old));
                 try std.testing.expect(same.hotSearchReady(0));
+                try std.testing.expect(same.needsVerificationAt(0));
+                try std.testing.expect(!same.canGroupColdEntry(0));
+                try std.testing.expect(!same.wantsOrderedRead(0));
                 var shared: hbc_runtime.NativeLeafLease = .{};
                 defer shared.release();
                 try std.testing.expectEqual(copied.codes.ptr, (try same.getSearchAt(0, 7, &shared)).codes.ptr);
@@ -3584,10 +3592,23 @@ test "hot posting copies share a hard budget across generations and refuse corru
         {
             var newer: HotLeaves = .{ .counter = &used, .limit = 2 * std.heap.pageSize() };
             defer newer.deinit(1);
+            var inherited = try VerifiedReader.init(alloc, next);
+            defer inherited.deinit();
+            inherited.hot.counter = &used;
+            inherited.mapped_checksum_reads = true;
+            inherited.enableHotLeaves(limit);
+            try std.testing.expect(inherited.inheritHotLeaves(&successor));
+            try std.testing.expect(!inherited.canGroupColdEntry(0));
             try std.testing.expect(newer.ensureSlot(1, 0) == null);
             try std.testing.expect(successor.hotSearchReady(0));
             try std.testing.expect(newer.ensureSlot(1, 0) != null);
             try std.testing.expect(!successor.hotSearchReady(0));
+            try std.testing.expect(inherited.canGroupColdEntry(0));
+            try std.testing.expect(inherited.wantsOrderedRead(0));
+            var expired: hbc_runtime.NativeLeafLease = .{};
+            try std.testing.expect((try inherited.borrowResident(0, 7, &expired)) == null);
+            try std.testing.expectEqual(100, (try inherited.getAt(0, 7)).member_ids[0]);
+            try std.testing.expect(!inherited.needsVerificationAt(0));
             try std.testing.expectEqual(newer.limit, used.bytes.load(.acquire));
             try std.testing.expectEqual(HotLeaves.Counter.retry_stride - 1, used.bypass.load(.monotonic));
             for (1..HotLeaves.Counter.retry_stride) |_| try std.testing.expect(!newer.reserve(std.heap.pageSize(), true));
