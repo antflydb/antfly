@@ -76,6 +76,7 @@ def node_trial(
     prefetch=False,
     start_profile=False,
     direct=False,
+    interruption=None,
 ):
     # Early standalone builds escaped the line ending on this marker.
     text = re.sub(r"(quick_evicted segment=\d+ pages=\d+ bytes=\d+)\\n", r"\1\n", text)
@@ -169,6 +170,19 @@ def node_trial(
             if not 0 < n <= size <= n * 1024**2:
                 raise ValueError("inactive or invalid checkpoint page plan")
             cycles[-1].update(plan_calls=n, plan_hint_bytes=size)
+            if interruption is not None:
+                trace = one(
+                    rows,
+                    rf"info: dense_checkpoint_hints sequence={end} interrupted=([1-9]\d*) resumed_calls=(\d+)",
+                )
+                stops, resumed = map(int, trace.groups())
+                if (
+                    interruption not in ("drop", "resume")
+                    or (resumed > 0) != (interruption == "resume")
+                    or resumed + stops > n
+                ):
+                    raise ValueError("invalid interrupted checkpoint planning")
+                cycles[-1].update(interrupted=stops, resumed_calls=resumed)
         if full:
             published = one(
                 rows,
@@ -417,6 +431,7 @@ def compare_sampling(
     coupled=None,
     direct=False,
     start_profile=False,
+    interrupted=False,
 ):
     read = verified_reader(folder)
     order = (
@@ -432,6 +447,10 @@ def compare_sampling(
         if direct or prefetch or coupled is not None:
             raise ValueError("dispatch profiling requires isolated trials")
         order = ["coupled", "coupled"]
+    if interrupted:
+        if direct or prefetch or coupled is not None or start_profile:
+            raise ValueError("interruption requires its own matched control")
+        order = ["drop", "resume", "resume", "drop"]
     if read("order").split() != order:
         raise ValueError("unexpected sampling order")
     trials = []
@@ -455,9 +474,10 @@ def compare_sampling(
             True,
             small_delta=True,
             localized=localized,
-            prefetch=arm in ("prefetch", "coupled", "direct"),
-            refill=arm in ("refill", "sampled", "coupled", "direct"),
-            sampled=arm in ("sampled", "coupled", "direct"),
+            interruption=arm if interrupted else None,
+            prefetch=interrupted or arm in ("prefetch", "coupled", "direct"),
+            refill=interrupted or arm in ("refill", "sampled", "coupled", "direct"),
+            sampled=interrupted or arm in ("sampled", "coupled", "direct"),
             direct=arm == "direct",
             start_profile=start_profile,
         )
@@ -656,6 +676,7 @@ if __name__ == "__main__":
             ["layouts-plan-refill"],
             ["layouts-direct"],
             ["layouts-start"],
+            ["layouts-interrupt"],
         ):
             sys.exit("expected a layout profile with --localized")
     if len(sys.argv) == 4 and sys.argv[1] == "layouts-plan-refill":
@@ -676,6 +697,7 @@ if __name__ == "__main__":
         "layouts-plan",
         "layouts-direct",
         "layouts-start",
+        "layouts-interrupt",
     ):
         print(
             json.dumps(
@@ -685,6 +707,7 @@ if __name__ == "__main__":
                     prefetch=sys.argv[1] == "layouts-plan",
                     direct=sys.argv[1] == "layouts-direct",
                     start_profile=sys.argv[1] == "layouts-start",
+                    interrupted=sys.argv[1] == "layouts-interrupt",
                 ),
                 indent=2,
             )

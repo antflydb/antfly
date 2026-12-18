@@ -5602,3 +5602,33 @@ Keep the scheduled probes intact. After the lane joins, record the rank
 and lexical match from the existing 100-hit replacement check separately
 as `post_drain_witness`. Require rank one there. This check cannot
 overwrite a failed probe or count toward visibility before consolidation.
+
+
+### Interrupted checkpoint plans
+
+Build the isolated Linux fixture with the public 1,536-dimensional sample
+and a 3,072-row suffix. Use the same device and limits as the layout trials.
+
+```sh
+bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/interrupt" /dev/vda 254:0 layouts-interrupt "$out/sample.f32"
+python3 -B scripts/bench/summarize_hbc_nodes.py layouts-interrupt "$out/interrupt"
+```
+
+The isolated binary interrupts each nontrivial planning window after
+its first successful hint. The outside two runs discard the remaining
+ranges. The middle two retain unissued ranges within the same 8 MiB
+window and skip consumed keys when resuming. Both use the same residency
+sampling and refill policy. The report checks interruption counters,
+ordered results, checkpoint boundaries and output sizes. Sum the three
+checkpoint intervals separately from ingestion and first search.
+This fault injection measures the cost of losing a plan. It cannot
+estimate how often foreground reads interrupt production checkpoints.
+
+On the broad Linux sample at `83f66cba59`, the three checkpoint
+intervals totaled 69.45–69.72 s and 20,849–20,854 reads when dropping
+the remaining plan. Resuming took 5.49–5.67 s and 1,675–1,677 reads.
+Including the first and repeated search on each publication gave
+71.98–72.08 s versus 8.02–8.22 s, respectively. Both transferred about
+176.8 MB over those stages. Ordered hashes matched across all four runs
+including reopen. This reduced read operations with unchanged checkpoint
+output sizes. Write amplification remains a separate measurement.
