@@ -1659,6 +1659,39 @@ test "lite coordinated data readers retain their coordinator after writer shutdo
     try std.testing.expectEqualStrings("retained", value);
 }
 
+test "lite allocator proof read window never serves a different thread" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "proof-owner.aflite");
+    defer a.free(path);
+    var file = try NativeFile.createWithIo(a, std.testing.io, path, .{ .indexed_reclamation = true, .no_sync = true });
+    defer file.close();
+    var window: NativeFile.AllocatorProofWindow = undefined;
+    window.initInto(&file);
+    defer window.deinit();
+    const page = try a.alloc(u8, file.header.page_size);
+    defer a.free(page);
+    try file.readBackingPages(page, 0);
+    file.test_backing_read_calls.store(0, .monotonic);
+
+    // No concurrent mutation is needed to expose sharing. Only the proof
+    // thread may service the hit without going back to the file.
+    const Other = struct {
+        fn read(f: *NativeFile, output: []u8, result: *anyerror!void) void {
+            result.* = f.readBackingPages(output, 0);
+        }
+    };
+    var result: anyerror!void = undefined;
+    const other = try std.Thread.spawn(.{}, Other.read, .{ &file, page, &result });
+    other.join();
+    try result;
+    try std.testing.expectEqual(@as(u64, 1), file.test_backing_read_calls.load(.monotonic));
+    try file.readBackingPages(page, 0);
+    try std.testing.expectEqual(@as(u64, 1), file.test_backing_read_calls.load(.monotonic));
+}
+
 test "lite allocator proof read window bounds amplification on scattered pages" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -6593,6 +6626,15 @@ pub const ChangeCapture = struct {
     // Set while a vacuum is copying the pinned source. Only the atomic
     // signal crosses threads. The map and overflow flag stay owner-locked.
     copy_cancel: ?*maintenance.CancelToken = null,
+
+    /// Move just the captured keys to catch-up. The live capture must
+    /// still be able to interrupt that work if a later writer overflows it.
+    pub fn takeChanges(self: *ChangeCapture) ChangeCapture {
+        var changes = self.*;
+        self.* = .{ .copy_cancel = changes.copy_cancel };
+        changes.copy_cancel = null;
+        return changes;
+    }
 
     pub fn abandon(self: *ChangeCapture) void {
         self.overflow = true;
@@ -14851,7 +14893,9 @@ pub const NativeFile = struct {
                 // reclamation folds it before touching the physical ledger.
                 if (round != 0 or !eligible or !try self.retirementNeedsService()) return;
                 _ = try self.reclaimPages(4096);
-                return;
+                // Traversal can enqueue more children and promotions than
+                // it removed. Recheck mandatory admission on the new ledger.
+                continue;
             }
             const collected = state.collected;
             if (!try self.retirementNeedsService()) return error.FileBusy;
@@ -35672,6 +35716,24 @@ test "lite native immutable value traversal needs no heap scratch for ordinary e
     std.debug.print("LITE_CURSOR_TRAVERSAL bytes=1048576 traversals=24 heap_allocations={d}\n", .{budget.alloc_calls});
 }
 
+test "lite vacuum capture keeps cancellation armed across catch-up rounds" {
+    const a = std.testing.allocator;
+    var token = maintenance.CancelToken{};
+    var capture = ChangeCapture{ .copy_cancel = &token };
+    defer capture.deinit(a);
+    for (0..2) |_| {
+        capture.record(a, .documents, "changed");
+        var changes = capture.takeChanges();
+        defer changes.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), changes.count);
+        try std.testing.expectEqual(@as(usize, 0), capture.count);
+        try std.testing.expect(changes.copy_cancel == null);
+        try token.check();
+    }
+    capture.abandon();
+    try std.testing.expectError(error.MaintenanceCanceled, token.check());
+}
+
 test "lite vacuum capture overflow signals the pinned copy immediately" {
     var token = maintenance.CancelToken{};
     var capture = ChangeCapture{ .copy_cancel = &token, .count = ChangeCapture.max_keys };
@@ -35682,6 +35744,14 @@ test "lite vacuum capture overflow signals the pinned copy immediately" {
 }
 
 test "lite sustained writers reclaim bounded retirement pressure before admission" {
+    try testWriterRetirementPressure(false);
+}
+
+test "lite sustained writers reclaim children discovered across the admission threshold" {
+    try testWriterRetirementPressure(true);
+}
+
+fn testWriterRetirementPressure(start_at_soft_limit: bool) !void {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -35722,10 +35792,19 @@ test "lite sustained writers reclaim bounded retirement pressure before admissio
     const old = (try file.getDocumentAtCheckpointAlloc(a, pinned, "item-0")).?;
     defer a.free(old);
     try std.testing.expectEqualSlices(u8, value, old);
+    if (start_at_soft_limit) {
+        // Advance recovery while the reader pins the old records. Once
+        // released, a soft pass can enqueue enough external value pages
+        // to cross the hard threshold during reclamation itself.
+        _ = try file.reclaimPages(1);
+        const ready = try file.loadLedger(file.activeCheckpoint());
+        ready.pending_limit = ready.pending.count() * 2;
+    }
     file.minimum_reader_sequence = null;
     try file.reclaimRetirementPressure();
     const after = try file.loadLedger(file.activeCheckpoint());
     try std.testing.expect(after.pending.count() <= after.pending_limit / 2);
+    try std.testing.expectEqual(@as(usize, 0), after.data_pending);
     const current = (try file.getDocumentAtCheckpointAlloc(a, file.activeCheckpoint(), "item-0")).?;
     defer a.free(current);
     try std.testing.expectEqualStrings("replacement", current);
