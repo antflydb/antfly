@@ -3166,25 +3166,40 @@ const ExperimentalPostingReadState = struct {
         return view;
     }
 
+    const ScanSource = struct {
+        directory: *vectorindex_quantized_directory.VerifiedReader,
+        // Only admitDeltaScans may establish this proof. It verified the
+        // sole entry's ID and captured both charges before publication.
+        singleton: ?*const vectorindex_quantized_directory.ScanBytes = null,
+
+        fn fromDelta(block: *DeltaScanBlock) ScanSource {
+            return .{ .directory = &block.directory, .singleton = &block.scan_bytes };
+        }
+    };
+
     fn resolveLeafScanDirectory(self: *ExperimentalPostingReadState, posting_id: u64, reason: *vectorindex_search_types.NativeLeafMiss) !?*vectorindex_quantized_directory.VerifiedReader {
+        return (try self.resolveScanSource(posting_id, reason) orelse return null).directory;
+    }
+
+    fn resolveScanSource(self: *ExperimentalPostingReadState, posting_id: u64, reason: *vectorindex_search_types.NativeLeafMiss) !?ScanSource {
         if (self.leaf_scan_shadows_ready) {
             if (self.walShadowsLeafScan(posting_id)) {
                 reason.* = .wal;
                 return null;
             }
-            if (self.delta_scan_blocks.getPtr(posting_id)) |block| return &block.directory;
+            if (self.delta_scan_blocks.getPtr(posting_id)) |block| return ScanSource.fromDelta(block);
             if (self.latest_leaf_delta.contains(posting_id)) {
                 reason.* = .delta;
                 return null;
             }
         } else {
-            if (try self.deltaScanBlockIfCurrent(posting_id)) |block| return &block.directory;
+            if (try self.deltaScanBlockIfCurrent(posting_id)) |block| return ScanSource.fromDelta(block);
             if (!try self.leafScanEntryUnmodified(posting_id)) {
                 reason.* = if (self.walShadowsLeafScan(posting_id)) .wal else if (self.quantized_directory == null) .no_directory else .delta;
                 return null;
             }
         }
-        if (self.quantized_directory) |*directory| return directory;
+        if (self.quantized_directory) |*directory| return .{ .directory = directory };
         reason.* = .no_directory;
         return null;
     }
@@ -5795,14 +5810,28 @@ const ExperimentalPostingReadGeneration = struct {
         return self.leafOwner(posting_id).directoryView(posting_id, reason);
     }
 
+    const ScanSelection = struct {
+        handle: vectorindex_search_types.NativeLeafScanHandle,
+        singleton: ?*const vectorindex_quantized_directory.ScanBytes,
+    };
+
     fn resolveLeafScanHandle(self: *ExperimentalPostingReadGeneration, posting_id: u64) !?vectorindex_search_types.NativeLeafScanHandle {
+        return (try self.selectLeafScan(posting_id) orelse return null).handle;
+    }
+
+    fn selectLeafScan(self: *ExperimentalPostingReadGeneration, posting_id: u64) !?ScanSelection {
         const owner = self.leafOwner(posting_id);
         if (owner.shadowed) return null;
         const state = owner.generation.root orelse return error.Corrupted;
         var reason: vectorindex_search_types.NativeLeafMiss = undefined;
-        const directory = (try state.resolveLeafScanDirectory(posting_id, &reason)) orelse return null;
-        // Keep the handle bound to the query tip, even for an inherited row.
-        return .{ .generation = self, .directory = directory, .entry_index = directory.resolveIndex(posting_id) orelse return null };
+        const source = try state.resolveScanSource(posting_id, &reason) orelse return null;
+        const index = if (source.singleton != null) 0 else source.directory.resolveIndex(posting_id) orelse return null;
+        // Only the directory and ordinal escape into the generation-bound
+        // handle. Scoring still checks the requested ID and payload.
+        return .{
+            .handle = .{ .generation = self, .directory = source.directory, .entry_index = index },
+            .singleton = source.singleton,
+        };
     }
 
     fn leafScanEntryUnmodified(self: *ExperimentalPostingReadGeneration, posting_id: u64) !bool {
@@ -23928,13 +23957,15 @@ pub const HBCIndex = struct {
     ) !u64 {
         if (builtin.is_test) probe.shared_hint = false;
         probe.adjacent_span = .{};
-        probe.native_scan_handle = try generation.resolveLeafScanHandle(probe.posting_id);
+        const selection = try generation.selectLeafScan(probe.posting_id);
+        probe.native_scan_handle = if (selection) |scan| scan.handle else null;
         probe.native_scan_resolved = true;
-        const exact = if (probe.native_scan_handle) |handle| blk: {
-            const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
-            break :blk directory.scanBytesAt(handle.entry_index, filtered);
-        } else try generation.leafScanBytes(probe.posting_id, filtered);
-        if (exact) |bytes| return bytes;
+        if (selection) |scan| {
+            if (scan.singleton) |cost| return if (filtered) cost.filtered else cost.unfiltered;
+            const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(scan.handle.directory));
+            return directory.scanBytesAt(scan.handle.entry_index, filtered);
+        }
+        if (try generation.leafScanBytes(probe.posting_id, filtered)) |bytes| return bytes;
         lease.fallback_scan_leaves +|= 1;
         return if (filtered)
             generation.scan_admission.max_filtered_scan_bytes
@@ -32502,6 +32533,25 @@ test "immutable posting delta embeds exact centroid replacements and checkpoint 
         const fold_root = try ExperimentalPostingReadGeneration.createRoot(alloc, fold_state);
         defer fold_root.release();
         try fold_state.loadDeltaScanBlocks(metadata.dims, metadata.metric);
+        {
+            // Neither tree nor flat admission may fault the singleton's
+            // mapped index again. Scoring still needs its original bytes.
+            const singleton = &fold_state.delta_scan_blocks.getPtr(id).?.directory;
+            const charges = [_]u64{ singleton.scanBytes(id, false).?, singleton.scanBytes(id, true).? };
+            const data = singleton.reader.data;
+            singleton.reader.data = data[0..0];
+            defer singleton.reader.data = data;
+            var lease: HBCIndex.SearchAdmissionLease = .{};
+            var probe: vectorindex_search_types.FlatCentroidProbe = .{ .posting_id = id, .distance = 0, .error_bound = 0 };
+            for (charges, 0..) |cost, i| {
+                try std.testing.expectEqual(cost, try HBCIndex.selectedLeafScanBytes(fold_root, &probe, i != 0, &lease));
+                const handle = probe.native_scan_handle.?;
+                try std.testing.expect(handle.generation == @as(*const anyopaque, fold_root));
+                try std.testing.expect(handle.directory == @as(*anyopaque, singleton));
+                try std.testing.expectEqual(0, handle.entry_index);
+            }
+            try std.testing.expectEqual(0, lease.fallback_scan_leaves);
+        }
         try std.testing.expectError(error.PostingSegmentChecksumMismatch, fold_state.segments[1].getValue(id, .quantized_directory));
         const overrides = try HBCIndex.experimentalPostingBaseOverrideIdsAlloc(alloc, fold_root);
         defer alloc.free(overrides);
