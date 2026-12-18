@@ -23,7 +23,7 @@ id=${4:?expected major:minor}
 profile=${5:-screen}
 [[ -x "$bin" && "$bin" = /* && "$dev" = /dev/* && "$id" =~ ^[0-9]+:[0-9]+$ ]] || exit 2
 case "$profile" in
-  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-quality-refill|layouts-quality-cold|layouts-quality-direct|layouts-direct|layouts-start|layouts-interrupt|layouts-charges|layouts-capture|layouts-prime|layouts-reserve|layouts-window|layouts-combined|layouts-sampling|layouts-plan-refill|layouts-plan|layouts-wal|layouts-wal-plan|layouts-wal-short)
+  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-quality-refill|layouts-quality-cold|layouts-quality-direct|layouts-direct|layouts-start|layouts-interrupt|layouts-charges|layouts-capture|layouts-prime|layouts-matrix|layouts-cut|layouts-reserve|layouts-window|layouts-combined|layouts-sampling|layouts-plan-refill|layouts-plan|layouts-wal|layouts-wal-plan|layouts-wal-short)
     sample=${6:?expected absolute public 1536-dimensional sample path}
     [[ "$sample" = /* && -f "$sample" ]] || exit 2
     [[ $(wc -c < "$sample") -eq 177733632 ]] || exit 2
@@ -40,6 +40,8 @@ if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
     printf '%s\n' drop resume resume drop >"$out/order"
   elif [[ "$profile" == layouts-reserve ]]; then
     printf '%s\n' first reserved reserved first >"$out/order"
+  elif [[ "$profile" == layouts-matrix ]]; then
+    printf '%s\n' natural matrix matrix natural >"$out/order"
   elif [[ "$profile" == layouts-prime ]]; then
     printf '%s\n' natural prime prime natural >"$out/order"
   elif [[ "$profile" == layouts-capture ]]; then
@@ -68,7 +70,7 @@ if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
     printf '%s\n' delta full >"$out/order"
   elif [[ "$profile" == layouts-window || "$profile" == layouts-combined ]]; then
     printf '%s\n' window window >"$out/order"
-  elif [[ "$profile" == layouts || "$profile" == layouts-refill ]]; then
+  elif [[ "$profile" == layouts || "$profile" == layouts-refill || "$profile" == layouts-cut ]]; then
     printf '%s\n' delta full full delta >"$out/order"
   else
     printf '%s\n' control budget cache cache budget control >"$out/order"
@@ -92,8 +94,9 @@ for arm in $(cat "$out/order"); do
   if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
     case "$arm" in
       control|delta|full) ;;
-      natural) [[ "$profile" == layouts-capture || "$profile" == layouts-prime ]] || exit 2 ;;
+      natural) [[ "$profile" == layouts-capture || "$profile" == layouts-prime || "$profile" == layouts-matrix ]] || exit 2 ;;
       evict) [[ "$profile" == layouts-capture ]] || exit 2 ;;
+      matrix) [[ "$profile" == layouts-matrix ]] || exit 2 ;;
       prime) [[ "$profile" == layouts-prime ]] || exit 2 ;;
       first|reserved) [[ "$profile" == layouts-reserve ]] || exit 2 ;;
       drop|resume) [[ "$profile" == layouts-interrupt ]] || exit 2 ;;
@@ -121,8 +124,9 @@ for arm in $(cat "$out/order"); do
     elif [[ "$profile" == layouts-quality* ]]; then
       extra+=(-e ANTFLY_BENCH_HBC_LIFECYCLE=1)
       if [[ "$profile" == layouts-quality-cold || "$profile" == layouts-quality-direct ]]; then extra+=(-e ANTFLY_BENCH_HBC_EVICT_BASES=1); fi
-    elif [[ "$profile" == layouts-capture || "$profile" == layouts-prime ]]; then
+    elif [[ "$profile" == layouts-capture || "$profile" == layouts-prime || "$profile" == layouts-matrix ]]; then
       extra+=(-e ANTFLY_BENCH_HBC_BATCH_TRACE=1 -e ANTFLY_EXPERIMENT_CAPTURE_STAGES=1 -e ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=1)
+      if [[ "$arm" == matrix ]]; then extra+=(-e ANTFLY_BENCH_HBC_MATRIX=1); fi
       if [[ "$arm" == prime ]]; then extra+=(-e ANTFLY_EXPERIMENT_CAPTURE_PAGE_PLAN=1); fi
       if [[ "$arm" == evict ]]; then extra+=(-e ANTFLY_BENCH_HBC_EVICT_BASES=1); fi
     elif [[ "$profile" != nodes ]]; then
@@ -146,6 +150,10 @@ for arm in $(cat "$out/order"); do
     fi
     if [[ "$profile" == layouts-start ]]; then
       extra+=(-e ANTFLY_EXPERIMENT_CHECKPOINT_START_TIMING=1)
+    fi
+    if [[ "$profile" == layouts-cut ]]; then
+      extra+=(-e ANTFLY_BENCH_HBC_MATRIX=1 -e ANTFLY_BENCH_HBC_BATCH_TRACE=1)
+      if [[ "$arm" == delta ]]; then extra+=(-e ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=1); fi
     fi
     if [[ "$arm" == prefetch || "$arm" == coupled || "$arm" == direct ]]; then
       extra+=(-e ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=1)
@@ -208,7 +216,7 @@ for arm in $(cat "$out/order"); do
       cat memory.events
     ' bench "$mode" "$samples" >"$log" 2>&1 || { tail -16 "$log";exit 1; }
   grep -qx 'oom_kill 0' "$log"
-  if [[ "$profile" == layouts-capture || "$profile" == layouts-prime ]]; then
+  if [[ "$profile" == layouts-capture || "$profile" == layouts-prime || "$profile" == layouts-matrix ]]; then
     test "$(grep -c '^quick_cycle end=' "$log")" = 3
     test "$(grep -c '^quick_batch batch=' "$log")" = 24
     test "$(grep -c '^quick_batch_phases batch=' "$log")" = 24

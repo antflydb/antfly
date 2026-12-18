@@ -585,6 +585,60 @@ def longest_builds(attempts, stages):
     return result
 
 
+def delta_threshold_coverage(attempts):
+    """Classify observed delta cost, without predicting full-rewrite time.
+
+    Restrict the cut sweep to the same triggers and WAL floor as the
+    policy. A lower cut may still be ineligible for other engine reasons.
+    Never use this diagnostic in place of the matched policy comparison.
+    """
+    result = {}
+    for (_, _, kind, attempt), events in attempts.items():
+        names = ("start", "worker", "published", "handoff")
+        if (
+            kind != "delta"
+            or not attempt
+            or any(len(events.get(n, ())) != 1 for n in names)
+        ):
+            continue
+        start, worker, pub, handoff = (events[n][0] for n in names)
+        fields = (
+            start.get("changed_scan_keys", ""),
+            start.get("node_count", ""),
+            start.get("wal_prefix_bytes", ""),
+            worker.get("build_wall_ns", ""),
+            pub.get("bytes", ""),
+        )
+        if (
+            start.get("trigger") not in ("wal", "idle_wal", "acceleration")
+            or worker.get("success") != "true"
+            or start.get("broad_rewrite") != "false"
+            or start.get("broad_eligible") not in ("true", "false")
+            or not all(v.isdecimal() for v in fields)
+            or pub.get("wal_prefix_bytes") != fields[2]
+            or handoff.get("written_bytes") != fields[4]
+        ):
+            continue
+        keys, nodes, prefix, wall, size = map(int, fields)
+        if nodes <= 1 or prefix < 128 * 2**20 or not wall or not size:
+            continue
+        bucket = (
+            ("eligible" if start["broad_eligible"] == "true" else "other_exclusion")
+            if 4 * keys >= 3 * nodes
+            else ("two_thirds_to_75" if 3 * keys >= 2 * nodes else "below_two_thirds")
+        )
+        if start["broad_eligible"] == "true" and bucket != "eligible":
+            continue
+        row = result.setdefault(
+            bucket, {"count": 0, "build_ns": 0, "written_bytes": 0, "prefix_bytes": 0}
+        )
+        row["count"] += 1
+        row["build_ns"] += wall
+        row["written_bytes"] += size
+        row["prefix_bytes"] += prefix
+    return result
+
+
 def published_patch_costs(attempts):
     """Join patch savings to the installed generation before dividing by cost."""
     result = {}
@@ -939,6 +993,7 @@ def checkpoint_work(path):
         ),
         "longest_builds_ns": longest_builds(attempts, events),
         "published_patch_costs": published_patch_costs(attempts),
+        "delta_threshold_coverage": delta_threshold_coverage(attempts),
         "matched_layouts": checkpoint_layouts(attempts),
         "resumed_layouts": checkpoint_layouts(attempts, resumed_only=True),
         "matched_row_layouts": checkpoint_layouts(

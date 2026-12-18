@@ -5785,6 +5785,90 @@ patch CPU-plus-wait time and read count. The spread in durable append
 times precludes a conclusion about throughput. This optimization does
 not reduce checkpoint write amplification. Keep it opt-in.
 
+### External vector loading during splits
+
+The database registers a transformed batch loader alongside the point
+loader. Use `layouts-matrix` in place of `layouts-capture` to compare
+the point fallback with the batch interface. Both read the same mapped
+float32 file. The callback validates each metadata ID and fills the
+requested matrix position using the index transform. This isolates HBC
+metadata and transformation costs. The fixture excludes the database
+artifact store and source replay session.
+
+With the engine at `3ea4ff091d`, both batch trials loaded 5,368 rows.
+Metadata resolution across all batches took 289–390 ms. Reading and
+transforming mapped values took 110 ms. In the first batch after the
+second checkpoint, split loading fell from 106–113 ms to 16–24 ms.
+The point runs spent 4.69–4.79 s in all 24 batches and the matrix runs
+spent 4.77–4.87 s. Lifecycle reads increased from 2,988–2,992 to
+3,010–3,028. All ordered results and checkpoint sizes matched. The
+faster split phase alone does not establish higher throughput.
+
+### Testing the broad rewrite threshold
+
+`checkpoint_work.delta_threshold_coverage` reports published deltas
+by changed scan keys divided by node count. It includes WAL, idle WAL
+and acceleration triggers with at least 128 MiB of WAL. It requires a
+unique start, successful worker, publication and handoff for the same
+attempt, with matching input and output sizes. The report separates
+otherwise excluded checkpoints above the threshold. It does not infer
+eligibility for a different storage format or predict rewrite costs.
+
+At the 1M + 250K diagnostic checkpoint through sequence 9625 on
+`e60fc83a19`, four eligible deltas accounted for 6,069 seconds of
+worker time. Two more between two-thirds and 75% accounted for
+3,137 seconds. One above 75% was ineligible and took 1,439 seconds.
+These durations are sums of worker intervals during a synchronous
+diagnostic. The last group includes an acceleration trigger on an
+older revision. Recompute the groups for each measured binary.
+
+Generate intermediate breadth by retaining 240 original rows in
+each 1,024-row increment and clustering the rest around 16 anchors.
+The original rows occupy deterministic positions. The measured key
+fraction depends on tree geometry. The fixture leaves queries unchanged.
+
+```sh
+uv run --with numpy python scripts/bench/hbc_locality.py "$out/sample.f32" "$out/mix240.f32" --original-per-round 240 --audit
+bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/mix240-cut" /dev/vda 254:0 layouts-cut "$out/mix240.f32"
+python3 -B scripts/bench/summarize_hbc_nodes.py layouts-cut "$out/mix240-cut"
+```
+
+Both layouts use the transformed matrix callback. The two outer
+trials run planned deltas and the inner two run full rewrites. Every
+checkpoint follows forced eviction and runs with a pinned reader.
+Compare the sealed WAL size, changed key count, writer loads, splits
+and ordered results at each publication. Include reader completion
+and the first post-publication query in lifecycle cost.
+
+On the public fixture with digest prefix `6c23dce54becee99`, the
+exhaustive audit found inserted rows in the top ten for 64 of 256
+queries, with no ties at the cutoff. The timing loop uses eight queries.
+The three rounds changed 158/240, 165/248 and 175/255 scan keys per node
+respectively. All three stayed below the current 75% threshold. The
+fixture forces the layout independently of the production WAL floor.
+
+| Measure across three rounds | Planned delta | Full rewrite |
+|---|---:|---:|
+| Time to install (s) | 10.94–11.64 | 14.13–14.23 |
+| Reader drain (s) | 2.18–2.19 | 0.13–0.44 |
+| Checkpoint output (MB) | 74.33 | 99.17 |
+| Checkpoint reads | 3,951–3,973 | 4,345–4,381 |
+| Ingestion reads | 1,263–1,278 | 860–862 |
+| Insert throughput excluding checkpoints (rows/s) | 580–613 | 738–835 |
+| Reopen and search (s) | 2.31–2.41 | 0.80–0.81 |
+| Lifecycle reads | 6,950–6,985 | 6,450–6,489 |
+| Lifecycle elapsed (s) | 42.13–42.69 | 40.34–40.49 |
+| Final warm p95 (ms) | 1.59–1.60 | 1.59–1.67 |
+
+The four runs matched all eight ordered top tens through reopen. Full
+rewrites wrote 33% more checkpoint bytes and delayed installation.
+Fewer later reads outweighed that delay in this fixture. Its lifecycle
+includes 2,048 warm queries per phase and a restart after three rounds.
+With two trials per layout, the numbers do not establish a steady-state
+latency regression or the best crossover point for sustained writes.
+The largest observed search during consolidation exceeded three seconds
+in every run. These trials do not qualify either layout for release.
+
 ### Competing for directory retention during checkpoint output
 
 The 1M trial at `e60fc83a19` spent 256.9 seconds preparing scan blocks

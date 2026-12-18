@@ -79,6 +79,7 @@ def node_trial(
     interruption=None,
     reserve=None,
     allow_idle_plan=False,
+    cut=False,
 ):
     # Early standalone builds escaped the line ending on this marker.
     text = re.sub(r"(quick_evicted segment=\d+ pages=\d+ bytes=\d+)\\n", r"\1\n", text)
@@ -150,7 +151,12 @@ def node_trial(
             )
             one([publication[0]], rf".*generation={start[1]} .*attempt={start[4]} .*")
             changed, nodes = int(start[2]), int(start[3])
-            if localized:
+            if cut:
+                if not changed or nodes <= 1:
+                    raise ValueError("missing changed keys for threshold comparison")
+                batches = batch_trace(section)
+                attach_matrix(section, batches, True)
+            elif localized:
                 if not 0 < changed < nodes - nodes // 4:
                     raise ValueError("not a localized checkpoint")
             elif changed < nodes - nodes // 4:
@@ -171,6 +177,11 @@ def node_trial(
         )
         if start_profile:
             cycles[-1]["start_ns"] = checkpoint_start(rows, end, start[4])
+        if cut:
+            cycles[-1]["coverage"] = changed / nodes
+            cycles[-1]["writer_work"] = [
+                (b["loads"], b["matrix_rows"], b["splits"]) for b in batches
+            ]
         if prefetch:
             plan = one(
                 rows,
@@ -310,7 +321,14 @@ def cycle_signature(metrics, *, include_output=False):
 
 
 def screen(
-    folder, cold, *, small_delta=False, layouts=False, localized=False, refill=False
+    folder,
+    cold,
+    *,
+    small_delta=False,
+    layouts=False,
+    localized=False,
+    refill=False,
+    cut=False,
 ):
     read = verified_reader(folder)
     order = ["delta", "full", "full", "delta"] if layouts else ORDER
@@ -327,6 +345,8 @@ def screen(
             small_delta=small_delta,
             localized=localized,
             refill=refill,
+            cut=cut,
+            prefetch=cut and arm == "delta",
         )
         for i, arm in enumerate(order, 1)
     ]
@@ -335,6 +355,17 @@ def screen(
     rows = [m for _, _, m in trials]
     if len({"reader drain ms" in row for row in rows}) != 1:
         raise ValueError("mixed publication readers")
+    if cut:
+        if any(
+            "reader drain ms" not in row or "lifecycle reads" not in row for row in rows
+        ):
+            raise ValueError("missing pinned reader or lifecycle accounting")
+        if any(
+            [c["writer_work"] for c in row["cycles"]]
+            != [c["writer_work"] for c in rows[0]["cycles"]]
+            for row in rows[1:]
+        ):
+            raise ValueError("writer work changed across layouts")
     if layouts and len({cycle_signature(m) for m in rows}) != 1:
         raise ValueError("different sealed WAL sizes or mutation breadth")
     if layouts and any(
@@ -357,7 +388,7 @@ def screen(
     return {
         "cold": cold,
         "refill": refill,
-        "localized": localized if layouts else None,
+        "localized": localized if layouts and not cut else None,
         "small_delta": small_delta,
         "binary_sha256": read("binary.sha256")[:64],
         "sample_sha256": sample[:64],
@@ -680,13 +711,36 @@ def capture_hints(section, planned):
     return total
 
 
-def compare_capture(folder, *, planned=False):
+def attach_matrix(section, batches, enabled):
+    rows = [line for line in section.splitlines() if line.startswith("quick_matrix ")]
+    if len(rows) != len(batches):
+        raise ValueError("incomplete matrix trace")
+    for i, (row, batch) in enumerate(zip(rows, batches, strict=True)):
+        fields = one(
+            [row],
+            rf"quick_matrix batch={i} rows=(\d+) metadata_ns=(\d+) external_ns=(\d+)",
+        )
+        n, meta, payload = map(int, fields.groups())
+        if (
+            n > batch["loads"]
+            or (not enabled and (n or meta or payload))
+            or meta + payload > batch["mutation_ns"]
+        ):
+            raise ValueError("unexpected matrix activity")
+        batch.update(matrix_rows=n, matrix_metadata_ns=meta, matrix_external_ns=payload)
+    if enabled and not any(b["matrix_rows"] for b in batches):
+        raise ValueError("inactive matrix path")
+
+
+def compare_capture(folder, *, planned=False, matrix=False):
     read = verified_reader(folder)
     order = (
         ["natural", "prime", "prime", "natural"]
         if planned
         else ["natural", "evict", "evict", "natural"]
     )
+    if matrix:
+        order = ["natural", "matrix", "matrix", "natural"]
     if read("order").split() != order:
         raise ValueError("unexpected capture schedule")
     signatures = set()
@@ -710,7 +764,9 @@ def compare_capture(folder, *, planned=False):
             batches = batch_trace(section)
             if ("capture_ns" in batches[0]) != ("quick_batch_phases " in text):
                 raise ValueError("missing phase cycle")
-            if planned and "capture_ns" not in batches[0]:
+            if matrix:
+                attach_matrix(section, batches, arm == "matrix")
+            if (planned or matrix) and "capture_ns" not in batches[0]:
                 raise ValueError("missing phase timings")
             cycle["capture hint bytes"] = capture_hints(section, arm == "prime")
             if "capture_ns" in batches[0]:
@@ -881,11 +937,27 @@ def compare_wal(folder, planned, *, short=False):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] in ("layouts-capture", "layouts-prime"):
+    if len(sys.argv) == 3 and sys.argv[1] == "layouts-cut":
+        print(
+            json.dumps(
+                screen(
+                    Path(sys.argv[2]), True, small_delta=True, layouts=True, cut=True
+                ),
+                indent=2,
+            )
+        )
+        sys.exit(0)
+    if len(sys.argv) == 3 and sys.argv[1] in (
+        "layouts-capture",
+        "layouts-prime",
+        "layouts-matrix",
+    ):
         print(
             json.dumps(
                 compare_capture(
-                    Path(sys.argv[2]), planned=sys.argv[1] == "layouts-prime"
+                    Path(sys.argv[2]),
+                    planned=sys.argv[1] == "layouts-prime",
+                    matrix=sys.argv[1] == "layouts-matrix",
                 ),
                 indent=2,
             )

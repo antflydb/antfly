@@ -27,6 +27,27 @@ const Order = [queries][k]u64;
 const Source = struct {
     threadlocal var caller_loads: u64 = 0;
     threadlocal var tracing = false;
+    threadlocal var matrix_rows: u64 = 0;
+
+    // Match the server's transformed batch callback, keeping the external
+    // payload fixture identical to the point-loader control.
+    fn loadMatrix(raw: *anyopaque, ids: []const u64, metadata: []const ?[]const u8, positions: []const usize, matrix: []f32, _: []f32, width: usize, index: *Index, transform: Index.ExternalVectorTransformFn) !void {
+        const self: *Source = @ptrCast(@alignCast(raw));
+        if (width != dims or metadata.len != ids.len or positions.len != ids.len) return error.InvalidMatrix;
+        const bytes = self.mapping orelse return error.MissingSource;
+        const rows: [*]const [dims]f32 = @ptrCast(bytes.ptr);
+        for (ids, metadata, positions) |id, value, pos| {
+            if (id == 0 or id > self.items.len or pos >= matrix.len / dims) return error.InvalidVector;
+            if (!std.mem.eql(u8, value orelse return error.MissingMetadata, std.mem.asBytes(&id))) return error.WrongMetadata;
+            _ = transform(index, &rows[id - 1], matrix[pos * dims ..][0..dims]);
+        }
+        _ = self.loads.fetchAdd(ids.len, .monotonic);
+        if (tracing) {
+            caller_loads +%= ids.len;
+            matrix_rows +%= ids.len;
+        }
+    }
+
     items: []hbc.BatchInsertItem,
     io: std.Io,
     file: ?std.Io.File = null,
@@ -385,6 +406,9 @@ const BatchTrace = struct {
     split_load_ns: u64 = 0,
     split_partition_ns: u64 = 0,
     split_finalize_ns: u64 = 0,
+    matrix_rows: u64 = 0,
+    matrix_metadata_ns: u64 = 0,
+    matrix_external_ns: u64 = 0,
 
     fn faults() u64 {
         if (comptime @import("builtin").os.tag != .linux) return 0;
@@ -393,6 +417,7 @@ const BatchTrace = struct {
 
     fn report(self: BatchTrace, batch: usize) void {
         std.debug.print("quick_batch batch={} ns={} mutation_ns={} persist_ns={} writer_loads={} writer_faults={} leaf_splits={}\n", .{ batch, self.wall_ns, self.mutation_ns, self.persist_ns, self.writer_loads, self.writer_faults, self.leaf_splits });
+        std.debug.print("quick_matrix batch={} rows={} metadata_ns={} external_ns={}\n", .{ batch, self.matrix_rows, self.matrix_metadata_ns, self.matrix_external_ns });
         // Profile counters can nest inside mutate_leaf_ns. Report them independently.
         std.debug.print("quick_batch_phases batch={} capture_ns={} capture_faults={} apply_faults={} persist_faults={} routing_ns={} mutate_leaf_ns={} split_ns={} refresh_ns={} split_load_ns={} split_partition_ns={} split_finalize_ns={}\n", .{ batch, self.capture_ns, self.capture_faults, self.apply_faults, self.persist_faults, self.routing_ns, self.mutate_leaf_ns, self.split_ns, self.refresh_ns, self.split_load_ns, self.split_partition_ns, self.split_finalize_ns });
     }
@@ -402,6 +427,7 @@ fn apply(idx: *Index, items: []const hbc.BatchInsertItem, through: usize, trace:
     defer Source.tracing = false;
     const initial = if (trace != null) BatchTrace.faults() else 0;
     const loads = Source.caller_loads;
+    const matrix_rows = Source.matrix_rows;
     const before = if (trace != null) idx.getWriteProfile() else undefined;
     const started = if (trace != null) now() else 0;
     try idx.beginExperimentalPostingMutationCapture();
@@ -421,6 +447,9 @@ fn apply(idx: *Index, items: []const hbc.BatchInsertItem, through: usize, trace:
             .mutation_ns = mutated - started,
             .persist_ns = done - mutated,
             .writer_loads = Source.caller_loads -% loads,
+            .matrix_rows = Source.matrix_rows -% matrix_rows,
+            .matrix_metadata_ns = after.matrix_metadata_lookup_ns -| before.matrix_metadata_lookup_ns,
+            .matrix_external_ns = after.matrix_external_load_ns -| before.matrix_external_load_ns,
             .writer_faults = final_faults - initial,
             .leaf_splits = after.split_leaf_calls -| before.split_leaf_calls,
             .capture_ns = captured - started,
@@ -628,6 +657,8 @@ pub fn main(init: std.process.Init) !void {
         resources.dense_scan_edges = value[0] == '1';
         std.debug.print("quick_edges seed={} delta={}\n", .{ resources.dense_scan_edges, normal_edges });
     }
+    const matrix_loader = if (std.c.getenv("ANTFLY_BENCH_HBC_MATRIX")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    if (matrix_loader and !mapped) return error.MissingSource;
     const recovery = std.c.getenv("ANTFLY_BENCH_HBC_WAL_RECOVERY") != null;
     if (recovery and (quality or !mapped or full_cycles or cycles != 3 or only_search)) return error.InvalidRecovery;
     var settled: Orders = undefined;
@@ -639,6 +670,7 @@ pub fn main(init: std.process.Init) !void {
         idx.setIo(init.io);
         idx.attachResourceManager(&resources);
         idx.setExternalVectorLoader(&src, Source.load);
+        if (matrix_loader) idx.setExternalVectorBatchTransformedMatrixLoader(&src, Source.loadMatrix);
         idx.setBypassExternalVectorCache(bypass);
         idx.setExperimentalPostingAuthorityTransitionPermitted(true);
         try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
@@ -805,6 +837,7 @@ pub fn main(init: std.process.Init) !void {
     idx.setIo(init.io);
     idx.attachResourceManager(&resources);
     idx.setExternalVectorLoader(&src, Source.load);
+    if (matrix_loader) idx.setExternalVectorBatchTransformedMatrixLoader(&src, Source.loadMatrix);
     idx.setBypassExternalVectorCache(bypass);
     try idx.activateExperimentalPostingReads(items.len);
     if (idx.experimentalPostingDurableAppliedSequence() != items.len) return error.WrongSequence;
