@@ -1328,6 +1328,7 @@ class ThreeByThreeBackupCluster:
         data_voters: int = 3,
         document_artifacts=None,
         inference_config=None,
+        native_secret_key=None,
     ):
         self.binary = binary
         self.metadata_command_prefix = (
@@ -1346,6 +1347,7 @@ class ThreeByThreeBackupCluster:
         self.default_shards_per_table = default_shards_per_table
         self.document_artifacts = document_artifacts
         self.inference_config = inference_config
+        self.native_secret_key = native_secret_key
         if auth_enabled is not None:
             self.auth_enabled = auth_enabled
         self.process_env = dict(os.environ)
@@ -1489,6 +1491,34 @@ class ThreeByThreeBackupCluster:
             )
             config["storage"] = artifact_config["storage"]
             config["connections"].update(artifact_config["connections"])
+        self.data_config_path = self.config_path
+        if self.native_secret_key:
+            keyring = self.root / "test-keyring.json"
+            keyring.write_text(
+                json.dumps(
+                    {
+                        "active": "one",
+                        "keys": [{"id": "one", "key": os.urandom(32).hex()}],
+                    }
+                )
+            )
+            credential = self.root / "test-reader.key"
+            credential.write_text(os.urandom(32).hex())
+            for path in (keyring, credential):
+                path.chmod(0o600)
+            reader = {"name": "data", "credential_path": str(credential)}
+            secrets = config.setdefault("secrets", {})
+            secrets["native"] = {
+                "backend": "distributed",
+                "reader": {**reader, "urls": self.metadata_admin_urls},
+            }
+            self.data_config_path = self.root / "antfly-data-cluster.json"
+            self.data_config_path.write_text(json.dumps(config), encoding="utf-8")
+            secrets["native"] = {
+                "backend": "distributed",
+                "keyring_path": str(keyring),
+                "grants": [{**reader, "keys": [self.native_secret_key]}],
+            }
         self.config_path.write_text(json.dumps(config), encoding="utf-8")
 
     def _metadata_command(self, node_id: int, *, recover=False) -> list[str]:
@@ -1563,7 +1593,7 @@ class ThreeByThreeBackupCluster:
         command = [
             *self.data_command_prefix,
             "--config",
-            str(self.config_path),
+            str(self.data_config_path),
             "--api-host",
             self.host,
             "--api-port",

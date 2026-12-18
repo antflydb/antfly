@@ -651,3 +651,43 @@ def test_distributed_inference_connection(
             assert denied.status_code == 403, denied.text
             assert denied.json() == {"error_code": "ChatGPTDisabled"}
     assert shared_inference.embed_authorizations() == [f"Bearer {API_KEY}"] * 2
+
+
+@_replication_backends(
+    inference_config_fixture="distributed_inference_config",
+    native_secret_key=SECRET_KEY,
+    metadata_auth_enabled=False,
+)
+def test_distributed_inference_secret_recovery(
+    three_by_three_backup_cluster, shared_inference
+):
+    cluster = three_by_three_backup_cluster
+    admin = cluster.metadata_admin_urls[0] + "/db/v1/secrets/" + SECRET_KEY
+    updated = requests.put(admin, json={"value": ROTATED_API_KEY}, timeout=15)
+    assert updated.status_code == 200, updated.text
+    assert ROTATED_API_KEY not in updated.text
+    revision = updated.json()["revision"]
+    cluster.restart_cold_majority(metadata=True)
+    listing = requests.get(cluster.data_api_urls[1] + "/secrets", timeout=15)
+    listing.raise_for_status()
+    assert ROTATED_API_KEY not in listing.text
+    entry = next(row for row in listing.json()["secrets"] if row["key"] == SECRET_KEY)
+    assert entry["revision"] == revision and entry["source"] == "native"
+    assert "value" not in entry
+    for index, value in enumerate((ROTATED_API_KEY, API_KEY)):
+        if index:
+            removed = requests.delete(
+                cluster.metadata_admin_urls[1] + "/db/v1/secrets/" + SECRET_KEY,
+                timeout=15,
+            )
+            assert removed.status_code == 204, removed.text
+            cluster.restart_cold_majority(metadata=True)
+        shared_inference.rotate(value)
+        result = requests.post(
+            cluster.data_api_urls[index]
+            + "/connections/cloudaf-antfly-inference/inference/embed",
+            json={"model": MODEL, "input": ["after recovery"]},
+            timeout=15,
+        )
+        assert result.status_code == 200, result.text
+        assert shared_inference.embed_authorizations() == [f"Bearer {value}"]
