@@ -283,6 +283,16 @@ def test_distributed_graph_and_saved_source_survive_cold_catalog(
         assert recovered["revision"] == "2"
         assert recovered["definition"]["labels"] == replacement["labels"]
         assert call(reader, "GET", source_path, accepted=(200,)) == saved
+
+        def listed(origin, collection, key, resource):
+            return [
+                row
+                for row in call(origin, "GET", collection, accepted=(200,))
+                if row[key] == resource[key]
+            ]
+
+        assert listed(reader, "/graphs", "graph_id", original) == [recovered]
+        assert listed(reader, "/sources", "source_id", saved) == [saved]
         queried = call(
             reader,
             "POST",
@@ -295,6 +305,8 @@ def test_distributed_graph_and_saved_source_survive_cold_catalog(
         call(reader, "DELETE", source_path, accepted=(204,))
         call(writer, "GET", graph_path, accepted=(404,))
         call(writer, "GET", source_path, accepted=(404,))
+        assert not listed(writer, "/graphs", "graph_id", original)
+        assert not listed(writer, "/sources", "source_id", saved)
 
 
 @both_replication_backends
@@ -2879,6 +2891,11 @@ def _assert_scoped_placement(api, *, replicas):
             },
         )
     api.put(root + "/tablespace", {"tablespace_name": database + "_db"})
+    bound = api.get(root)
+    assert bound["tablespace_name"] == database + "_db"
+    assert bound in api.get("/databases")
+    original = api.get("/tablespaces/" + database + "_ns")
+    assert json.loads(original["placement_policy_json"])["min_ranges"] == 3
     left = root + "/namespaces/left"
     right = root + "/namespaces/right"
     api.put(left + "/tablespace", {"tablespace_name": database + "_ns"})
@@ -2947,6 +2964,13 @@ def _assert_scoped_placement(api, *, replicas):
     assert api._request("GET", left_table + "/indexes/vectors").status_code == 404
     renamed_policy = database + "_renamed"
     api.post("/tablespaces/" + database + "_ns/rename", {"name": renamed_policy})
+    renamed = api.get("/tablespaces/" + renamed_policy)
+    assert renamed == {**original, "name": renamed_policy}
+    policies_after = api.get("/tablespaces")
+    assert [
+        p for p in policies_after if p["tablespace_id"] == original["tablespace_id"]
+    ] == [renamed]
+    assert api._request("GET", "/tablespaces/" + database + "_ns").status_code == 404
     assert (
         next(ns for ns in api.get(root + "/namespaces") if ns["name"] == "left")[
             "tablespace_name"
@@ -2957,12 +2981,18 @@ def _assert_scoped_placement(api, *, replicas):
     assert in_use.status_code == 409, in_use.text
     assert in_use.json()["code"] == "TablespaceInUse", in_use.text
     api.delete(left + "/tablespace")
-    inherited = api.post(left + "/tables/inherited", {})
+    inherited = create_scoped_table(left + "/tables/inherited", {})
     assert len(inherited["shards"]) == 2
     # Parent changes are defaults for future creation, not implicit resharding.
     assert len(api.get(left_table)["shards"]) == 3
     api.put(left_table + "/tablespace", {"tablespace_name": database + "_table"})
     api.delete(left_table + "/tablespace")
+    api.delete(root + "/tablespace")
+    unbound = api.get(root)
+    assert unbound["database_id"] == bound["database_id"]
+    assert unbound.get("tablespace_name") is None
+    assert unbound in api.get("/databases")
+    assert len(api.get(right_table)["shards"]) == 2
     for path in (
         left_table,
         right_table,
