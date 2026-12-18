@@ -374,6 +374,18 @@ const BatchTrace = struct {
     writer_faults: u64 = 0,
     leaf_splits: u64 = 0,
 
+    capture_ns: u64 = 0,
+    capture_faults: u64 = 0,
+    apply_faults: u64 = 0,
+    persist_faults: u64 = 0,
+    routing_ns: u64 = 0,
+    mutate_leaf_ns: u64 = 0,
+    split_ns: u64 = 0,
+    refresh_ns: u64 = 0,
+    split_load_ns: u64 = 0,
+    split_partition_ns: u64 = 0,
+    split_finalize_ns: u64 = 0,
+
     fn faults() u64 {
         if (comptime @import("builtin").os.tag != .linux) return 0;
         return @intCast(std.posix.getrusage(std.os.linux.rusage.THREAD).majflt);
@@ -381,6 +393,8 @@ const BatchTrace = struct {
 
     fn report(self: BatchTrace, batch: usize) void {
         std.debug.print("quick_batch batch={} ns={} mutation_ns={} persist_ns={} writer_loads={} writer_faults={} leaf_splits={}\n", .{ batch, self.wall_ns, self.mutation_ns, self.persist_ns, self.writer_loads, self.writer_faults, self.leaf_splits });
+        // Profile counters can nest inside mutate_leaf_ns. Report them independently.
+        std.debug.print("quick_batch_phases batch={} capture_ns={} capture_faults={} apply_faults={} persist_faults={} routing_ns={} mutate_leaf_ns={} split_ns={} refresh_ns={} split_load_ns={} split_partition_ns={} split_finalize_ns={}\n", .{ batch, self.capture_ns, self.capture_faults, self.apply_faults, self.persist_faults, self.routing_ns, self.mutate_leaf_ns, self.split_ns, self.refresh_ns, self.split_load_ns, self.split_partition_ns, self.split_finalize_ns });
     }
 };
 fn apply(idx: *Index, items: []const hbc.BatchInsertItem, through: usize, trace: ?*BatchTrace) !void {
@@ -388,16 +402,39 @@ fn apply(idx: *Index, items: []const hbc.BatchInsertItem, through: usize, trace:
     defer Source.tracing = false;
     const initial = if (trace != null) BatchTrace.faults() else 0;
     const loads = Source.caller_loads;
-    const splits = if (trace != null) idx.getWriteProfile().split_leaf_calls else 0;
+    const before = if (trace != null) idx.getWriteProfile() else undefined;
     const started = if (trace != null) now() else 0;
     try idx.beginExperimentalPostingMutationCapture();
     errdefer idx.cancelExperimentalPostingMutationCapture();
+    const captured = if (trace != null) now() else 0;
+    const captured_faults = if (trace != null) BatchTrace.faults() else 0;
     try idx.batchApplyOptions(items, &.{}, .{ .skip_vector_store = true, .assume_absent_ids = true });
     const mutated = if (trace != null) now() else 0;
+    const mutated_faults = if (trace != null) BatchTrace.faults() else 0;
     try idx.persistExperimentalPostingSidecarAtAppliedSequence(through, .{});
     if (trace) |t| {
         const done = now();
-        t.* = .{ .wall_ns = done - started, .mutation_ns = mutated - started, .persist_ns = done - mutated, .writer_loads = Source.caller_loads -% loads, .writer_faults = BatchTrace.faults() - initial, .leaf_splits = idx.getWriteProfile().split_leaf_calls -| splits };
+        const final_faults = BatchTrace.faults();
+        const after = idx.getWriteProfile();
+        t.* = .{
+            .wall_ns = done - started,
+            .mutation_ns = mutated - started,
+            .persist_ns = done - mutated,
+            .writer_loads = Source.caller_loads -% loads,
+            .writer_faults = final_faults - initial,
+            .leaf_splits = after.split_leaf_calls -| before.split_leaf_calls,
+            .capture_ns = captured - started,
+            .capture_faults = captured_faults - initial,
+            .apply_faults = mutated_faults - captured_faults,
+            .persist_faults = final_faults - mutated_faults,
+            .routing_ns = after.insert_find_leaf_ns -| before.insert_find_leaf_ns,
+            .mutate_leaf_ns = after.insert_mutate_leaf_ns -| before.insert_mutate_leaf_ns,
+            .split_ns = after.split_leaf_ns -| before.split_leaf_ns,
+            .refresh_ns = after.refresh_quantized_ns -| before.refresh_quantized_ns,
+            .split_load_ns = after.split_leaf_vector_load_ns -| before.split_leaf_vector_load_ns,
+            .split_partition_ns = after.split_leaf_partition_ns -| before.split_leaf_partition_ns,
+            .split_finalize_ns = after.split_leaf_finalize_ns -| before.split_leaf_finalize_ns,
+        };
     }
 }
 fn checkpoint(io: std.Io, idx: *Index, full: bool, expected: ?Order, times: []u64) !void {
