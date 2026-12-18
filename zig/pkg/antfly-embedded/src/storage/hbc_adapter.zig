@@ -14406,13 +14406,22 @@ pub const HBCIndex = struct {
         return self.claimPostingCheckpoint(.acceleration);
     }
 
-    const CheckpointClaim = enum { recovery, sweep, serving, acceleration };
+    /// Only mandatory replay distinguishes proven scheduling waits from
+    /// unsuccessful publication attempts. Maintenance keeps its three-way
+    /// completion protocol and does not see worker scheduling errors.
+    pub fn publishRequiredReplayCheckpoint(self: *HBCIndex) !void {
+        if (try self.claimPostingCheckpoint(.replay) == .deferred)
+            return error.PostingRowBackpressure;
+    }
+
+    const CheckpointClaim = enum { recovery, sweep, serving, acceleration, replay };
 
     fn claimPostingCheckpoint(self: *HBCIndex, claim: CheckpointClaim) !Completion {
         const opportunistic = claim != .recovery;
         if (opportunistic) {
             if (!self.experimental_posting_checkpoint_build_mu.tryLock()) {
                 _ = self.posting_publication_lock_deferrals.fetchAdd(1, .monotonic);
+                if (claim == .replay) return error.PostingPublicationFenceBusy;
                 return .deferred;
             }
         } else lockAtomic(&self.experimental_posting_checkpoint_build_mu);
@@ -14430,6 +14439,7 @@ pub const HBCIndex = struct {
             // Only a vacant slot admits a new serving/acceleration build.
             // A normal completion sweep has no work until notification.
             return switch (claim) {
+                .replay => return error.PostingCheckpointInFlight,
                 .acceleration, .serving => .deferred,
                 .sweep, .recovery => if (self.posting_wal_rejected.load(.acquire)) .deferred else .idle,
             };
@@ -14461,8 +14471,17 @@ pub const HBCIndex = struct {
             store.wal_generation == build.wal_generation and store.wal_committed_bytes > build.flattened_wal_bytes)
         {
             switch (self.replayCheckpointAction(store, build, true)) {
-                .prepare => |live| if (startReplayRebase(build, live, store)) return .deferred,
-                .busy => return .deferred,
+                .prepare => |live| if (startReplayRebase(build, live, store)) {
+                    // Record successful dispatch here. The worker can finish
+                    // before a second probe, hiding the reason for yielding.
+                    if (claim == .replay) return error.PostingCheckpointInFlight;
+                    return .deferred;
+                },
+                .busy => {
+                    _ = self.posting_publication_lock_deferrals.fetchAdd(1, .monotonic);
+                    if (claim == .replay) return error.PostingPublicationFenceBusy;
+                    return .deferred;
+                },
                 .skip, .publish => {},
             }
         }
@@ -14972,7 +14991,7 @@ pub const HBCIndex = struct {
 
     /// Called with index apply admission before a new replay window owns
     /// any mutations. Never wait here or gate the primary durability path.
-    pub fn postingReplayAdmission(self: *HBCIndex) enum { capture, retry, preparing, publish, publish_if_ready } {
+    pub fn postingReplayAdmission(self: *HBCIndex) enum { capture, fence_busy, preparing, publish, publish_if_ready } {
         const predictive = if (self.resource_manager) |manager| manager.dense_replay_headroom else false;
         const yield_ready = if (self.resource_manager) |manager| manager.dense_checkpoint_yield else false;
         const rejected = self.posting_wal_rejected.load(.acquire);
@@ -14980,7 +14999,11 @@ pub const HBCIndex = struct {
             !self.experimental_posting_sidecar_managed or !self.experimental_posting_wal_authoritative.load(.acquire)) return .capture;
         const store = if (self.experimental_posting_write_store) |*value| value else return .capture;
         if (store.poisoned or self.write_session_depth != 0 or self.experimental_posting_maintenance_capture_active) return .capture;
-        if (!self.experimental_posting_checkpoint_build_mu.tryLock()) return if (rejected) .retry else .capture;
+        if (!self.experimental_posting_checkpoint_build_mu.tryLock()) {
+            if (!rejected) return .capture;
+            _ = self.posting_publication_lock_deferrals.fetchAdd(1, .monotonic);
+            return .fence_busy;
+        }
         defer self.experimental_posting_checkpoint_build_mu.unlock();
         const build = self.experimental_posting_checkpoint_build orelse return .capture;
         // Recheck under ownership. The earlier signal may have belonged to
@@ -15007,9 +15030,9 @@ pub const HBCIndex = struct {
         }
         if (completed) return .publish;
         build.pacing.forced.store(true, .release);
-        // Only a verified unfinished builder is a scheduling dependency.
-        // Lock conflicts, failed builders and oversized records still use
-        // the ordinary finite failure policy.
+        // Only verified builder work and contended publication fences
+        // are scheduling dependencies. Failed builders and oversized
+        // records still use the ordinary failure policy.
         return .preparing;
     }
 
@@ -34595,7 +34618,7 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
                 {
                     try std.testing.expect(idx.experimental_posting_checkpoint_build_mu.tryLock());
                     defer idx.experimental_posting_checkpoint_build_mu.unlock();
-                    try std.testing.expect(idx.postingReplayAdmission() == .retry);
+                    try std.testing.expect(idx.postingReplayAdmission() == .fence_busy);
                 }
                 if (idx.postingReplayAdmission() != .preparing) return error.RepeatedCaptureAfterWalRejection;
                 try std.testing.expect(build.replay_deferred);
