@@ -104,7 +104,11 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 			return
 		}
 		children := map[string]any{"level": "unit", "parent": map[string]string{"level": "source", "id": id}}
-		if c.TextIndex == "" || c.TextIndex == corpusTextIndex {
+		admin := r.Context().Value(iapIdentity{}) == reviewerEmail
+		if suffix := q.Get("pipeline"); admin && (suffix == "v1" || suffix == "v2") {
+			p, _ := selectPipeline(suffix)
+			children["artifact"] = p.units
+		} else if c.TextIndex == "" || c.TextIndex == corpusTextIndex {
 			children["artifact"] = corpusUnits
 		} else {
 			children["index_alias"] = c.TextIndex
@@ -118,12 +122,15 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 			skip := local > 1 && !skipDone
 			body["limit"] = n
 			body["fields"] = []string{"provenance.page_number", "provenance.page_bbox", "provenance.text_regions"}
+			if admin {
+				body["fields"] = append(body["fields"].([]string), "text")
+			}
 			if skip {
 				body["fields"] = []string{"unit_id"}
 			}
 			raw, err := corpusRequestWithContext(r.Context(), client, "POST", c.tableURL+"/query", body)
 			var res struct {
-				Errors    bool
+				Errors    json.RawMessage
 				Responses []struct {
 					Status   int
 					Error    json.RawMessage
@@ -133,13 +140,14 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 							Hierarchy struct{ Artifact struct{ Name string } }
 							Sort      []string `json:"_sort"`
 							Source    struct {
+								Text     string
 								Geometry pageGeometry `json:"provenance"`
 							} `json:"_source"`
 						}
 					}
 				}
 			}
-			if err != nil || json.Unmarshal(raw, &res) != nil || res.Errors || len(res.Responses) != 1 {
+			if err != nil || json.Unmarshal(raw, &res) != nil || hasQueryErrors(res.Errors) || len(res.Responses) != 1 {
 				failed()
 				return
 			}
@@ -178,7 +186,11 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{"box": geometry.Box, "regions": geometry.Regions})
+			out := map[string]any{"box": geometry.Box, "regions": geometry.Regions}
+			if admin {
+				out["text"] = hit.Source.Text
+			}
+			json.NewEncoder(w).Encode(out)
 			return
 		}
 	}

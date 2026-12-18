@@ -104,6 +104,10 @@ func parseExplorerCollections(endpoint, table, raw string) ([]explorerCollection
 	}
 	return cs, nil
 }
+func hasQueryErrors(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	return len(b) > 0 && string(b) != "null" && string(b) != "[]" && string(b) != "false"
+}
 func explorerProvenanceFields(profile string) []string {
 	if profile == "transcription" {
 		return []string{"provenance.start_time_ms", "provenance.end_time_ms", "provenance.transcript_spans", "provenance.speaker"}
@@ -161,6 +165,11 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 					http.Error(w, err.Error(), 400)
 					return
 				}
+				if page, ok := r.Context().Value(publicPage{}).(int); ok {
+					payloads[i]["offset"] = page * (20 / len(selected))
+					payloads[i]["fields"] = []string{"title", "version", "metadata.page_start", "metadata.page_end", "metadata.original_pages"}
+					payloads[i]["timeout_ms"] = 15000
+				}
 				if payloads[i]["limit"].(int) > 20/len(selected) {
 					payloads[i]["limit"] = 20 / len(selected)
 				}
@@ -184,7 +193,7 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 					if response == nil {
 						return fmt.Errorf("invalid query response")
 					}
-					if failures := bytes.TrimSpace(response["errors"]); len(failures) > 0 && !bytes.Equal(failures, []byte("null")) && !bytes.Equal(failures, []byte("[]")) {
+					if hasQueryErrors(response["errors"]) {
 						return fmt.Errorf("native query failed")
 					}
 					groups := []map[string]json.RawMessage{response}
@@ -205,6 +214,14 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 						}
 						if _, ok := g["hits"]; !ok {
 							return fmt.Errorf("missing query hits")
+						}
+						if _, public := r.Context().Value(publicPage{}).(int); public {
+							clean, err := publicHits(g["hits"])
+							if err != nil {
+								return err
+							}
+							clear(g)
+							g["hits"] = clean
 						}
 						delete(g, "responses") // Native responses repeat the same hits per shard.
 						g["collection"], _ = json.Marshal(c.public())

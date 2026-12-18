@@ -392,10 +392,16 @@ func TestPageRegions(t *testing.T) {
 		if stale.Load() {
 			revision = "2"
 		}
-		fmt.Fprint(w, `{"responses":[{"status":200,"remote_snapshot":"pin","hits":{"hits":[{"hierarchy":{"artifact":{"name":"units"}},"_source":{"provenance":{"page_number":2,"page_bbox":[0,0,5,5],"text_regions":[{"bbox":[1,1,2,2],"text":"private"}]}}}]}}]}`)
+		fmt.Fprint(w, `{"responses":[{"status":200,"remote_snapshot":"pin","hits":{"hits":[{"hierarchy":{"artifact":{"name":"units"}},"_source":{"text":"private transcript","provenance":{"page_number":2,"page_bbox":[0,0,5,5],"text_regions":[{"bbox":[1,1,2,2],"text":"private"}]}}}]}}]}`)
 	}))
 	defer server.Close()
 	c := explorerCollection{Profile: "pdf", tableURL: server.URL, TextIndex: "document_search"}
+	adminRequest := httptest.NewRequest("GET", "/api/page-regions?id=x&page=11&artifact=units&version="+version, nil)
+	adminResult := httptest.NewRecorder()
+	c.handler(server.Client(), "", nil).ServeHTTP(adminResult, adminRequest.WithContext(context.WithValue(adminRequest.Context(), iapIdentity{}, reviewerEmail)))
+	if adminResult.Code != 200 || !strings.Contains(adminResult.Body.String(), "private transcript") {
+		t.Fatal(adminResult.Body.String())
+	}
 	for i, want := range []int{200, 409, 409} {
 		artifact := []string{"units", "old", "units"}[i]
 		w := httptest.NewRecorder()

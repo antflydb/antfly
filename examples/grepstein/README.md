@@ -17,6 +17,9 @@ plus prepared PDF windows and any grep snapshots. Fetch defaults to a 10 GiB tot
 source budget (`--max-bytes`), with a 2 GiB ceiling for each original PDF. Published
 parts must fit 64 MiB so they stay below Antfly’s normal remote-content ceiling.
 
+See [Grepstein services](SURFACES.md) for public search, the GrepAF API,
+private IAP review and publication operations.
+
 ## Ownership
 
 1. The showcase tool inventories releases, downloads verified PDFs, splits PDF

@@ -40,14 +40,33 @@ var explorerHTML string
 //go:embed explorer.js
 var explorerJS string
 
+//go:embed review.js
+var reviewJS string
+
 func exploreCmd(args []string) error {
 	f := flag.NewFlagSet("explore", flag.ContinueOnError)
 	endpoint := f.String("url", DefaultAntflyURL, "Antfly API")
 	table := f.String("table", "grepstein_corpus", "PDF corpus table")
 	collections := f.String("collections", os.Getenv("GREPSTEIN_COLLECTIONS"), "JSON array of named table/profile collections")
+	surface := f.String("surface", "local", "local, web, platform or admin")
 	listen := f.String("listen", ":"+envDefault("PORT", "3000"), "Listen address")
 	if err := f.Parse(args); err != nil {
 		return err
+	}
+	if *surface == "admin" && os.Getenv("GREPSTEIN_IAP_AUDIENCE") == "disabled" {
+		return serveSurface(*listen, http.NotFoundHandler())
+	}
+	if *surface == "web" {
+		return serveSurface(*listen, webHandler())
+	}
+	if *surface != "local" && *surface != "admin" && *surface != "platform" {
+		return fmt.Errorf("unknown surface")
+	}
+	if *surface != "local" && (os.Getenv("ANTFLY_API_KEY") == "" || os.Getenv("GREPSTEIN_BUCKET") == "" || *collections == "") {
+		return fmt.Errorf("configure collections, original bucket and scoped read key")
+	}
+	if *surface == "platform" && (os.Getenv("GREPSTEIN_REVIEW_API_KEY") != "" || os.Getenv("GREPSTEIN_REVIEWERS") != "" || os.Getenv("GREPSTEIN_REVIEW_TABLE") != "" || os.Getenv("GREPSTEIN_CLOUD_TOKEN") != "" || os.Getenv("GREPSTEIN_OPERATOR_KEY") != "") {
+		return fmt.Errorf("public platform cannot mount private review or operator settings")
 	}
 	// Ordinary exploration needs only table read access. Authenticated
 	// reviews opt into a fixed set of guarded journal and projection writes.
@@ -64,9 +83,29 @@ func exploreCmd(args []string) error {
 		}
 		storageClient = func(context.Context) (*http.Client, error) { return storage, nil }
 	}
-	handler := explorerCollectionsHandler(configured, &http.Client{Timeout: 45 * time.Second}, bucket, storageClient)
+	client := &http.Client{Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if os.Getenv("GREPSTEIN_PRIVATE_NETWORK") == "true" {
+		if !strings.HasPrefix(*endpoint, "https://") {
+			return fmt.Errorf("private CloudAF requires HTTPS")
+		}
+		client.Transport = privateTransport()
+	}
+
+	handler := explorerCollectionsHandler(configured, client, bucket, storageClient)
+	switch *surface {
+	case "platform":
+		handler, err = platformHandler(configured, client, handler)
+	case "admin":
+		handler, err = adminHandler(configured, client, handler)
+	}
+	if err != nil {
+		return err
+	}
 	fmt.Printf("Grepstein explorer listening on %s\n", *listen)
-	return (&http.Server{Addr: *listen, Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute}).ListenAndServe()
+	return serveSurface(*listen, handler)
+}
+func serveSurface(addr string, handler http.Handler) error {
+	return (&http.Server{Addr: addr, Handler: handler, ReadTimeout: 30 * time.Second, WriteTimeout: 125 * time.Second, MaxHeaderBytes: 64 << 10, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute}).ListenAndServe()
 }
 
 func envDefault(name, fallback string) string {
@@ -95,7 +134,7 @@ func (c explorerCollection) handler(client *http.Client, bucket string, storageC
 	mux.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		fmt.Fprint(w, explorerJS)
+		fmt.Fprint(w, explorerJS, "\n", reviewJS)
 	})
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
@@ -216,6 +255,9 @@ func (c explorerCollection) handler(client *http.Client, bucket string, storageC
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "private, max-age=300")
+		if r.Context().Value(cacheOriginal{}) == true && u.Scheme == "gs" && reviewVersion.MatchString(r.URL.Query().Get("version")) && response.StatusCode != 416 {
+			w.Header().Set("Cache-Control", "public, max-age=300, s-maxage=3600, immutable")
+		}
 		w.WriteHeader(response.StatusCode)
 		if r.Method != http.MethodHead && response.StatusCode != 416 {
 			io.Copy(w, response.Body)
