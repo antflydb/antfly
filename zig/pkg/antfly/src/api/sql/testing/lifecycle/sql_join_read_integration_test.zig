@@ -209,20 +209,15 @@ const Campaign = struct {
         try seed(ctx, "tenant_docs", schema, rows);
         const owner = try fixture.waitServingSchema(ctx, "tenant_docs", 0);
         try fixture.waitForDonorRoute(ctx.alloc, ctx.io, ctx.metadata, ctx.data, owner.table_id);
-        var admin = ctx.*;
-        admin.headers = ctx.admin_headers;
-        admin.base = ctx.metadata_uri;
+        const lifecycle = @import("sql_policy_lifecycle_integration_test.zig");
         for ([_][]const u8{
             "CREATE POLICY app_access ON tenant_docs AS PERMISSIVE FOR ALL TO PUBLIC USING (true) WITH CHECK (true)",
             "CREATE POLICY tenant_boundary ON tenant_docs AS RESTRICTIVE FOR ALL TO PUBLIC USING (tenant_id = auth_attribute('tenant_id')) WITH CHECK (tenant_id = auth_attribute('tenant_id'))",
             "ALTER TABLE tenant_docs ENABLE ROW LEVEL SECURITY",
         }) |ddl| {
-            var response = try client.execute(&admin, ddl, .write_admission);
-            defer response.deinit(ctx.alloc);
-            if (response.status != 200) std.debug.print("tenant policy DDL {s} returned {d} {s}\n", .{ ddl, response.status, response.body });
-            try std.testing.expectEqual(@as(u16, 200), response.status);
+            try lifecycle.command(ctx, ctx.admin_headers, ddl, null);
         }
-        _ = try @import("sql_policy_lifecycle_integration_test.zig").waitPublication(ctx, owner.table_id, .active, 0);
+        _ = try lifecycle.waitPublication(ctx, owner.table_id, .active, 0);
     }
 
     fn checkTenantPolicy(self: *@This(), ctx: *fixture.Context) !void {

@@ -308,7 +308,7 @@ pub const Gate = struct {
         if (state.row_policy_phase == .disabled or state.row_policy_phase == .active) {
             if (state.row_policy_phase == .active and
                 (state.row_policy_generation == 0 or state.row_policy_catalog_epoch == 0 or
-                    state.storage_mode != .relational or
+                    !state.mode_initialized or
                     state.row_policy_generation < self.generation.load(.acquire))) return error.RowPolicyCatalogChanged;
             if (state.row_policy_phase == .disabled and
                 (state.row_policy_generation < self.generation.load(.acquire) or
@@ -344,6 +344,14 @@ test "row-policy gate publishes native zero schema epochs but retains generation
     });
     try std.testing.expectEqual(@as(u32, 0), gate.schema_version.load(.acquire));
     try std.testing.expectError(error.RowPolicyAuthenticationRequired, gate.enterRaw());
+}
+
+test "row-policy gate admits a document generation and refuses raw readers" {
+    var gate = Gate.init(.{ .mode_initialized = true, .storage_mode = .document, .active_schema_version = 3 });
+    try gate.beginPreparing(.disabled);
+    try gate.publishCommitted(.{ .mode_initialized = true, .storage_mode = .document, .active_schema_version = 3, .row_policy_phase = .active, .row_policy_generation = 7, .row_policy_catalog_epoch = 8 });
+    try std.testing.expectError(error.RowPolicyAuthenticationRequired, gate.enterRawRead());
+    try std.testing.expectError(error.RowPolicyUnsupported, gate.enterUnsupportedSearch());
 }
 
 test "row-policy gate drains raw leases before publishing a generation" {

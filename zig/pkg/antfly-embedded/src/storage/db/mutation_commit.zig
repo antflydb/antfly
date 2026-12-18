@@ -5793,12 +5793,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const encoded_receipt = expected.encode();
             var receipt_key_buf: [128]u8 = undefined;
             const receipt_key = try expected.key(&receipt_key_buf);
-            var txn = try S.ownerField(self, "core").*.store.beginWriteTxn();
-            errdefer txn.abort();
-            try txn.put(receipt_key, &encoded_receipt);
-            try txn.put(table_catalog_mod.key, catalog_bytes.slice());
-            try txn.delete(row_policy_bundle_mod.pending_key);
-            try txn.commit();
+            // Limit abort cleanup to the lifetime of the write transaction.
+            // A subsequent publication failure must never abort a committed txn.
+            {
+                var txn = try S.ownerField(self, "core").*.store.beginWriteTxn();
+                errdefer txn.abort();
+                try txn.put(receipt_key, &encoded_receipt);
+                try txn.put(table_catalog_mod.key, catalog_bytes.slice());
+                try txn.delete(row_policy_bundle_mod.pending_key);
+                try txn.commit();
+            }
             S.ownerField(self, "core").*.table_catalog = next;
             if (next.row_policy_phase != .preparing) {
                 if (S.ownerField(self, "local_execution").*.row_policy_bundle) |*old| old.deinit();
