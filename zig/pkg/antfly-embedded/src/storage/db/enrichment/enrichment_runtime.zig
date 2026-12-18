@@ -18733,7 +18733,9 @@ test "prepared document cache prepares unrelated PDF keys concurrently" {
 /// The durable replay wake carries only the document. Resolve one fair child
 /// and an owned bounded job page from the root-local directory, then release
 /// both the physical read and compiled plan before any provider invocation.
-pub fn servicePendingArtifactUnitJobs(runtime: *EnrichmentRuntime, document: []const u8, guard: ForegroundCatchUpGuard) !void {
+/// Replay callers may supply an empty slot to receive a stale parent's
+/// name, owned by runtime.alloc. Other callers leave the wake pending.
+pub fn servicePendingArtifactUnitJobs(runtime: *EnrichmentRuntime, document: []const u8, guard: ForegroundCatchUpGuard, refresh: ?*?[]u8) !void {
     const store = runtime.artifact_store orelse return;
     if (runtime.config.root_incarnation == 0) return;
     const unit_jobs = @import("../artifact_unit_jobs.zig");
@@ -18750,6 +18752,7 @@ pub fn servicePendingArtifactUnitJobs(runtime: *EnrichmentRuntime, document: []c
         null;
     defer if (budget) |*tracked| tracked.deinit();
     const work_alloc = if (budget) |*tracked| tracked.allocator() else runtime.alloc;
+    var stale_parent = false;
     var document_turn: ?unit_jobs.DocumentTurn = null;
     var work: ?unit_jobs.WorkTurn = null;
     defer if (work) |*turn| turn.deinit();
@@ -18779,6 +18782,20 @@ pub fn servicePendingArtifactUnitJobs(runtime: *EnrichmentRuntime, document: []c
                 if (ordinal >= plan.plan().generated_templates.len) return error.ArtifactCatalogDrift;
                 var parent = plan.plan().generated_templates[ordinal];
                 parent.doc_key = document;
+                // Retirement needs a current accepted parent even to prove an
+                // old job obsolete. Let replay repair that parent if a write
+                // raced the receipt sweep. Never retire on stale evidence.
+                if (refresh != null) {
+                    const authority = (try ordered_publication.authority(&read)) orelse return error.ArtifactCatalogDrift;
+                    const Directory = @import("../artifact_producer_provenance.zig").AcceptedDirectory(@TypeOf(&read));
+                    if (Directory.open(work_alloc, &read, authority, document, requestArtifactName(parent))) |accepted| {
+                        var current = accepted;
+                        current.deinit();
+                    } else |err| switch (err) {
+                        error.EnrichmentSourceChanged, error.ArtifactPublicationPending => stale_parent = true,
+                        else => return err,
+                    }
+                }
                 parent_request = try enrichment_types.cloneGeneratedRequest(runtime.alloc, parent);
             }
         }
@@ -18787,6 +18804,7 @@ pub fn servicePendingArtifactUnitJobs(runtime: *EnrichmentRuntime, document: []c
     var first_error: ?anyerror = null;
     if (work) |*turn| {
         for (turn.page.items) |item| {
+            if (stale_parent) break;
             try guard.check();
             if (!std.mem.eql(u8, item.job.document, document) or
                 !std.mem.eql(u8, item.job.child, turn.page.items[0].job.child)) return error.ArtifactCatalogCorrupt;
@@ -18804,6 +18822,10 @@ pub fn servicePendingArtifactUnitJobs(runtime: *EnrichmentRuntime, document: []c
     const work_ptr: ?*const unit_jobs.WorkTurn = if (work) |*turn| turn else null;
     try commit.commit(commit.ptr, &document_turn.?, work_ptr);
     if (first_error) |err| return err;
+    if (stale_parent) {
+        refresh.?.* = try runtime.alloc.dupe(u8, requestArtifactName(parent_request.?));
+        return;
+    }
     // A wrapped or exhausted page still belongs to a nonempty durable outbox.
     // Only receipt-checked retirement removes its last directory entry.
     return error.ArtifactPublicationPending;
@@ -18851,7 +18873,9 @@ fn processPendingDocumentGroup(
     prepared_sources: *PreparedDocumentSourceCache,
 ) !void {
     try guard.check();
-    try servicePendingArtifactUnitJobs(runtime, pending.doc_key, guard);
+    var refresh: ?[]u8 = null;
+    try servicePendingArtifactUnitJobs(runtime, pending.doc_key, guard, &refresh);
+    defer if (refresh) |name| runtime.alloc.free(name);
     const templates = try getOrCreatePlannedRequests(runtime, pending.doc_key, request_plan_cache);
     const planned = try prepareDocumentRequests(runtime, pending, templates);
     defer runtime.alloc.free(planned);
@@ -18874,6 +18898,9 @@ fn processPendingDocumentGroup(
     var delayed_artifacts = std.StringHashMapUnmanaged(void).empty;
     defer delayed_artifacts.deinit(runtime.alloc);
     for (planned, 0..) |planned_request, request_index| {
+        if (refresh) |name| {
+            if (planned_request.kind != .asset or !std.mem.eql(u8, requestArtifactName(planned_request), name)) continue;
+        }
         shared_windows.current = request_index;
         try guard.check();
         var request = planned_request;
@@ -19007,6 +19034,8 @@ fn processPendingDocumentGroup(
             },
         }
     }
+    // Keep the replay wake until receiver-verified retirement drains the outbox.
+    if (refresh != null) return error.ArtifactPublicationPending;
 }
 
 /// The asset-producer (extraction, e.g. GLiNER2) execution lane. Owns a
@@ -46410,7 +46439,7 @@ test "enrichment point reads avoid mutable backlog snapshots and return owned cu
         try write.commit();
     }
     for (0..32) |_| {
-        try servicePendingArtifactUnitJobs(&runtime, "doc:0", .{});
+        try servicePendingArtifactUnitJobs(&runtime, "doc:0", .{}, null);
         const current = try reader.read("doc:0");
         defer alloc.free(current);
         try std.testing.expectEqualStrings("updated", current);

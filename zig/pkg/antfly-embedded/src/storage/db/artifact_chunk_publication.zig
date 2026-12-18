@@ -1971,6 +1971,30 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
         db.local_execution.artifact_publication_dispatcher = .{ .ptr = &dispatched, .enqueue = CaptureDispatch.enqueue };
         try db.reconfigureEnrichmentRuntimePaused(.{ .enable_without_producers = true });
         const runtime = db.enrichment_runtime orelse return error.TestUnexpectedResult;
+        // A primary update between child publication and receipt retirement
+        // prevents even obsolete-job resolution. Replay must request the
+        // parent without invoking a stale child or dropping the durable wake.
+        {
+            const revision_key = publication.inputRevisionKey(authority.namespace, "doc");
+            {
+                var advance_input = try db.core.store.beginWriteTxn();
+                errdefer advance_input.abort();
+                try advance_input.put(&revision_key, &try (publication.Position{ .raft = .{ .term = 1, .index = 16 } }).encode());
+                try advance_input.commit();
+            }
+            var refresh: ?[]u8 = null;
+            defer if (refresh) |name| runtime.alloc.free(name);
+            try @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}, &refresh);
+            try std.testing.expectEqualStrings("units", refresh orelse return error.TestUnexpectedResult);
+            try std.testing.expectEqual(@as(usize, 0), dispatched.calls);
+            var restore = try db.core.store.beginWriteTxn();
+            errdefer restore.abort();
+            _ = try restore.get(&wake_admission.jobs[0].key);
+            if (source[0].input_position) |prior_position| {
+                try restore.put(&revision_key, &try prior_position.encode());
+            } else try restore.delete(&revision_key);
+            try restore.commit();
+        }
         const before_worker = blk: {
             var reader = try db.core.store.beginReadTxn();
             defer reader.abort();
@@ -1980,13 +2004,13 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
             const original = runtime.artifact_publication_dispatcher;
             defer runtime.artifact_publication_dispatcher = original;
             runtime.artifact_publication_dispatcher = null;
-            try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}));
+            try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}, null));
         }
         {
             const original = runtime.artifact_unit_turn_commit;
             defer runtime.artifact_unit_turn_commit = original;
             runtime.artifact_unit_turn_commit = null;
-            try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}));
+            try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}, null));
         }
         {
             const original = runtime.artifact_unit_turn_commit;
@@ -1997,7 +2021,7 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
                 }
             };
             runtime.artifact_unit_turn_commit = .{ .ptr = &dispatched, .commit = Refuse.commit };
-            try std.testing.expectError(error.TestTurnCommitRefused, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}));
+            try std.testing.expectError(error.TestTurnCommitRefused, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}, null));
             var reader = try db.core.store.beginReadTxn();
             defer reader.abort();
             try std.testing.expectEqual(before_worker, (try unit_jobs.prepareDocumentTurn(&reader, db.root_incarnation, "doc")).?.expected_revision);
@@ -2006,7 +2030,7 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
         // The replay wake carries only the document. Obsolete generation jobs
         // are skipped without provider I/O, while the fair turn is durable and
         // the replay stays pending until receipt retirement removes the queue.
-        try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}));
+        try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}, null));
         try std.testing.expectEqual(@as(usize, 0), dispatched.calls);
         {
             var reader = try db.core.store.beginReadTxn();
@@ -2116,7 +2140,7 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
         };
         try std.testing.expect(try runtime.ownership.ensureLease(runtime.clock.nowRealtimeMs()));
         for (0..4) |_| {
-            try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}));
+            try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}, null));
             if (dispatched.calls != 0) break;
         }
         try std.testing.expect(dispatched.publish_calls != 0);
@@ -2133,7 +2157,7 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
         try std.testing.expectEqualStrings(unit_key, accepted_child.command.producer_scope_key);
         try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .artifact_publication = accepted_child.command }, .{ .term = 1, .index = 17 });
         const before_accepted_retry = dispatched.calls;
-        for (0..3) |_| try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}));
+        for (0..3) |_| try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}, null));
         try std.testing.expectEqual(before_accepted_retry, dispatched.calls);
         {
             var reader = try db.core.store.beginReadTxn();

@@ -522,7 +522,7 @@ def _assert_manifest_and_reprocess_job(stateful_api, cluster=None):
 
 
 def _region_window_pdf(
-    pages, inline_image=False, *, labeled_plate=False, footer="FOOTER"
+    pages, inline_image=False, *, labeled_plate=False, footer="FOOTER", page_labels=None
 ):
     kids = " ".join(f"{4 + n * 2} 0 R" for n in range(pages))
     objects = [
@@ -534,6 +534,8 @@ def _region_window_pdf(
     for n in range(1, pages + 1):
         resources = "/Font << /F1 3 0 R >>"
         text = {9: "MATCH", 17: "OMITTED TOKEN"}.get(n, f"CONTROL {n}")
+        if page_labels is not None:
+            text = page_labels[n - 1]
         grid = ""
         if pages == 1:
             # A dense color plate, a genuinely blank gutter, and one native footer.
@@ -1585,6 +1587,43 @@ def _assert_artifact_full_text_three_shards(stateful_api, cluster=None):
     ), (parents("newmark"), parents("midmark"))
     assert parents("leftmark") == {"0/parent-left"}
     assert parents("rightmark") == {"z/parent-right"}
+
+    # Removing a unit requires retiring its whole chunk scope. The missing
+    # page cannot appear in the replacement's desired-unit traversal.
+    pdf_key = "8/report"
+    for version, labels in enumerate(
+        (("keepmark", "nextmark", "lostmark"), ("keepmark", "nextmark")), 1
+    ):
+        pdf = _region_window_pdf(len(labels), page_labels=labels)
+        url = "data:application/pdf;base64," + base64.b64encode(pdf).decode()
+        write(
+            {
+                pdf_key: {
+                    "filename": "report.pdf",
+                    "mime_type": "application/pdf",
+                    "version": str(version),
+                    "url": url,
+                }
+            }
+        )
+        observed = wait_until(
+            lambda: _manifest_ready(stateful_api, table_name, pdf_key),
+            ready_when=lambda m, url=url: m is not None and m["source_url"] == url,
+            timeout_s=45,
+        )
+        if observed is None:
+            path = _document_artifact_path(table_name, pdf_key, DOCUMENT_UNITS_ARTIFACT)
+            _manifest_failure(stateful_api, path, cluster, "Missing PDF replacement")
+        assert observed["unit_count"] == len(labels)
+        expected = {pdf_key} if version == 1 else set()
+        assert wait_until(
+            lambda expected=expected: (
+                parents("lostmark") == expected
+                and parents("keepmark") == {pdf_key}
+                and parents("nextmark") == {pdf_key}
+            ),
+            timeout_s=45,
+        ), (parents("lostmark"), parents("keepmark"), parents("nextmark"))
 
 
 @pytest.mark.slow
