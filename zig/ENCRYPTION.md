@@ -11552,6 +11552,18 @@ can release its barrier only for the same fence and transitions.
 Metadata verifies the signed receipt against the current parent boot,
 owner binding and enrolled verification policy for every remote range.
 
+Decoder 356 handles a remote unlogged parent that also crashed. Upgrade
+all participating owners and metadata voters before using this path.
+For the next pending parent, the recovering child proposes the signed
+image digest, table ID, boot generation and claim digest. Metadata
+rechecks the private child reservation and the parent's locked table,
+ranges, enrolled identity, signed image and current registration in one
+transaction. Only a newer unclean boot in recovery on the same physical
+owner with a different process instance can fence that table's pending
+ranges. A timeout, clean restart or missing registration leaves the
+reservation intact. Creation status retains these decisions in
+`lost_parent_boots` alongside any signed receipts from surviving ranges.
+
 Terminal cancellation preserves the phase and existing owner receipts,
 releases the name and table locks and leaves a retirement tombstone. The native
 owner prepares a local retirement journal before proposing cancellation.
@@ -11600,8 +11612,21 @@ verified the complete receipt set, restarted a cold metadata majority
 and replayed the terminal cancellation. The surviving parent's signed
 image and row were unchanged. The replacement child accepted a valid
 reference. An orphan insert and deletion of the referenced parent both
-failed with SQLSTATE `23503`. Crashes before the private stamp, simultaneous
-loss of multiple owners and rolling upgrades still need qualification.
+failed with SQLSTATE `23503`.
+
+Stripped Debug CLI `099f9fc57236` passed eight encrypted owner recovery
+cases across Raft and QuePaxa. In the simultaneous-loss cases the test
+killed both processes, restarted the child twice with the parent down,
+and checked that the private directory and journal survived. After
+parent restart it checked the recorded claim against the new boot,
+replayed the terminal decision from a cold metadata majority, verified
+the parent was empty, and recreated and exercised the constraint.
+One earlier QuePaxa run completed cancellation but exceeded 60 seconds
+waiting for the parent reset during constraint validation retries.
+The matrix allowed 120 seconds for each owner. These runs establish
+correctness for the tested schedules without establishing a recovery
+time bound. Crashes before the private stamp, more than two lost owners
+and rolling upgrades still need qualification.
 
 At topology version 341, an enrolled Raft or native physical root must countersign
 new [relational index publication acknowledgments](pkg/antfly/src/metadata/relational_index/publication.zig)

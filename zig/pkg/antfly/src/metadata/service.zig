@@ -3858,7 +3858,9 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
             0,
         else => 0,
     };
-    const native_child_version: u16 = if (command == .apply_fk_initial_create and wire.requiresRemoteParentLoss(command.apply_fk_initial_create))
+    const native_child_version: u16 = if (command == .apply_fk_initial_create and wire.requiresParentBootLoss(command.apply_fk_initial_create))
+        metadata_topology_protocol.parent_boot_loss_version
+    else if (command == .apply_fk_initial_create and wire.requiresRemoteParentLoss(command.apply_fk_initial_create))
         metadata_topology_protocol.remote_parent_loss_version
     else if (command == .apply_fk_initial_create and wire.requiresLostInitialChild(command.apply_fk_initial_create))
         metadata_topology_protocol.lost_initial_child_version
@@ -4905,6 +4907,15 @@ test "FK generation proof decoder binds loss only to a private cancellation" {
     const mixed_loss = try std.json.Stringify.valueAlloc(a, command, .{});
     defer a.free(mixed_loss);
     try std.testing.expectEqual(metadata_topology_protocol.remote_parent_loss_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = mixed_loss }));
+    var parent_loss = command;
+    parent_loss.remote_parent_loss = false;
+    parent_loss.parent_boot_loss = .{ .table_id = 8, .generation = 5, .claim_digest = @splat(7), .image_digest = @splat(8) };
+    try std.testing.expectError(error.InvalidGenerationPublication, parent_loss.validateShape());
+    parent_loss.lost_native_boot = null;
+    try parent_loss.validateShape();
+    const parent_encoded = try std.json.Stringify.valueAlloc(a, parent_loss, .{});
+    defer a.free(parent_encoded);
+    try std.testing.expectEqual(metadata_topology_protocol.parent_boot_loss_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = parent_encoded }));
     command.remote_parent_loss = false;
     command.action = .publish_child;
     try std.testing.expectError(error.InvalidGenerationPublication, command.validateShape());

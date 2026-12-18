@@ -570,7 +570,9 @@ pub const managed_document_confirmation_version: u16 = 353;
 pub const native_reporter_pq_version: u16 = 354;
 /// Surviving FK parents must attest retirement before a lost private child is removed.
 pub const remote_parent_loss_version: u16 = 355;
-pub const current_version: u16 = remote_parent_loss_version;
+/// A registered unclean parent boot can fence its own unlogged FK work.
+pub const parent_boot_loss_version: u16 = 356;
+pub const current_version: u16 = parent_boot_loss_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 

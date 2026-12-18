@@ -11249,7 +11249,29 @@ pub const DataServer = struct {
                 job.plan.child_ranges[0].group_id != hidden.group or child.sql_persistence == null or !child.sql_persistence.?.eql(candidate.table.descriptor))
                 return error.SqlRelationOwnerChanged;
             if (boot.unclean_restart) {
-                if (job.lost_native_boot != null) return error.SqlRelationRecoveryIncomplete;
+                if (job.lost_native_boot != null) {
+                    const pending = error.SqlRelationRecoveryIncomplete;
+                    const work = (try job.nextWork()) orelse return pending;
+                    if (work.target != .parent or work.target.parent.action != .cancel) return pending;
+                    const parent = work.native_owner orelse return pending;
+                    const table = work.target.parent.table_id;
+                    const observed = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = parent.owner_node_id, .binding_table = table }, context.deadline_ns);
+                    const stamp = observed.record orelse return pending;
+                    const prior = observed.initialized orelse return pending;
+                    if (!observed.registration_current or stamp.phase != .recovering or !stamp.unclean_restart or stamp.generation <= prior.boot_generation or
+                        !prior.binding.descriptor.eql(parent) or !std.meta.eql(stamp.identity, prior.identity) or std.mem.eql(u8, &stamp.instance, &prior.binding.native_instance)) return pending;
+                    const command: @import("../metadata/fk_generation_publication.zig").InitialCommand = .{
+                        .action = .cancel,
+                        .catalog_coverage = job.plan.catalog_coverage,
+                        .plan_id = job.plan.id,
+                        .child_table_id = hidden.table,
+                        .expected_revision = job.revision,
+                        .parent_boot_loss = .{ .table_id = table, .generation = stamp.generation, .claim_digest = stamp.claim_digest, .image_digest = try prior.digest() },
+                    };
+                    const result = try self.status_source.systemCatalog(a, authority, .{ .fk_initial_create_mutate = &command });
+                    defer a.free(result);
+                    return;
+                }
                 if (!@import("../metadata/fk_generation_publication.zig").InitialLoss.eligible(job.phase)) return error.SqlRelationRecoveryIncomplete;
                 const command: @import("../metadata/fk_generation_publication.zig").InitialCommand = .{
                     .action = .cancel,

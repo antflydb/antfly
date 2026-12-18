@@ -34,7 +34,7 @@ pub const CatalogCoverage = @import("antfly_local_sources").schema_relational_de
 fn writeCoverageFields(value: anytype, writer: anytype) !void {
     try writer.beginObject();
     inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |field| {
-        const include = if (comptime std.mem.eql(u8, field, "remote_parent_loss")) value.remote_parent_loss else if (comptime std.mem.eql(u8, field, "lost_native_boot")) value.lost_native_boot != null else if (comptime std.mem.eql(u8, field, "document_source")) value.document_source else if (comptime std.mem.eql(u8, field, "sql_drop_control")) value.sql_drop_control else if (comptime std.mem.eql(u8, field, "catalog_coverage")) value.catalog_coverage != .legacy else if (comptime std.mem.eql(u8, field, "historical_reference_coverage")) value.historical_reference_coverage else if (comptime std.mem.eql(u8, field, "reference_coverage_ready")) value.reference_coverage_ready else if (comptime std.mem.eql(u8, field, "request_mldsa87")) value.request_mldsa87 else if (comptime std.mem.eql(u8, field, "native_owner")) value.native_owner != null else true;
+        const include = if (comptime std.mem.eql(u8, field, "parent_boot_loss")) value.parent_boot_loss != null else if (comptime std.mem.eql(u8, field, "remote_parent_loss")) value.remote_parent_loss else if (comptime std.mem.eql(u8, field, "lost_native_boot")) value.lost_native_boot != null else if (comptime std.mem.eql(u8, field, "document_source")) value.document_source else if (comptime std.mem.eql(u8, field, "sql_drop_control")) value.sql_drop_control else if (comptime std.mem.eql(u8, field, "catalog_coverage")) value.catalog_coverage != .legacy else if (comptime std.mem.eql(u8, field, "historical_reference_coverage")) value.historical_reference_coverage else if (comptime std.mem.eql(u8, field, "reference_coverage_ready")) value.reference_coverage_ready else if (comptime std.mem.eql(u8, field, "request_mldsa87")) value.request_mldsa87 else if (comptime std.mem.eql(u8, field, "native_owner")) value.native_owner != null else true;
         if (include) {
             try writer.objectField(field);
             try writer.write(@field(value, field));
@@ -1216,7 +1216,22 @@ pub const InitialLoss = struct {
     }
 };
 
+/// Reference to a registered unclean boot of a remote unlogged parent.
+/// Authority comes from the boot and lifetime rows in the apply transaction.
+pub const ParentBootLoss = struct {
+    table_id: u64,
+    generation: u64,
+    claim_digest: Digest,
+    image_digest: Digest,
+
+    fn validate(self: ParentBootLoss) !void {
+        if (self.table_id == 0 or self.generation == 0 or std.mem.allEqual(u8, &self.claim_digest, 0) or std.mem.allEqual(u8, &self.image_digest, 0))
+            return error.InvalidGenerationPublication;
+    }
+};
+
 pub const InitialCommand = struct {
+    parent_boot_loss: ?ParentBootLoss = null,
     remote_parent_loss: bool = false,
     lost_native_boot: ?InitialLoss = null,
     catalog_coverage: CatalogCoverage = .legacy,
@@ -1239,6 +1254,10 @@ pub const InitialCommand = struct {
     }
 
     pub fn validateShape(self: InitialCommand) !void {
+        if (self.parent_boot_loss) |loss| {
+            if (self.action != .cancel or self.lost_native_boot != null) return error.InvalidGenerationPublication;
+            try loss.validate();
+        }
         if (self.remote_parent_loss and self.lost_native_boot == null) return error.InvalidGenerationPublication;
         if (self.lost_native_boot) |loss| {
             if (self.action != .cancel or !InitialLoss.eligible(loss.phase) or loss.physical_root_incarnation == 0 or loss.generation == 0 or std.mem.allEqual(u8, &loss.claim_digest, 0) or
@@ -1259,6 +1278,7 @@ pub const InitialCommand = struct {
 };
 
 pub const InitialPublication = struct {
+    lost_parent_boots: []const ParentBootLoss = &.{},
     lost_native_boot: ?InitialLoss = null,
     // Stored with the hidden job until the public lifetime takes ownership.
     // The immutable plan and the work revision do not change on boot adoption.
@@ -1282,7 +1302,7 @@ pub const InitialPublication = struct {
     pub fn jsonStringify(self: InitialPublication, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(InitialPublication).@"struct".field_names) |field| {
-            const include = if (comptime std.mem.eql(u8, field, "lost_native_boot")) self.lost_native_boot != null else if (comptime std.mem.eql(u8, field, "native_initialized")) self.native_initialized != null else if (comptime std.mem.eql(u8, field, "partition_journal")) self.partition_journal != null else if (comptime std.mem.eql(u8, field, "partition_ready")) self.partition_ready else true;
+            const include = if (comptime std.mem.eql(u8, field, "lost_parent_boots")) self.lost_parent_boots.len != 0 else if (comptime std.mem.eql(u8, field, "lost_native_boot")) self.lost_native_boot != null else if (comptime std.mem.eql(u8, field, "native_initialized")) self.native_initialized != null else if (comptime std.mem.eql(u8, field, "partition_journal")) self.partition_journal != null else if (comptime std.mem.eql(u8, field, "partition_ready")) self.partition_ready else true;
             if (include) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
@@ -1357,9 +1377,14 @@ pub const InitialPublication = struct {
         return false;
     }
 
+    pub fn parentLost(self: InitialPublication, table_id: u64) bool {
+        for (self.lost_parent_boots) |loss| if (loss.table_id == table_id) return true;
+        return false;
+    }
+
     fn needsParentRetirement(self: InitialPublication) bool {
         for (self.plan.parents) |parent| {
-            if (!self.remoteParent(parent.table)) continue;
+            if (!self.remoteParent(parent.table) or self.parentLost(parent.table.table_id)) continue;
             for (parent.ranges) |range| if (!hasReceipt(self.parent_canceled, range.group_id)) return true;
         }
         return false;
@@ -1367,7 +1392,7 @@ pub const InitialPublication = struct {
 
     pub fn apply(self: InitialPublication, alloc: std.mem.Allocator, command: InitialCommand) !InitialPublication {
         try command.validateShape();
-        if (self.lost_native_boot != null and (self.phase != .canceling or command.action != .parent_canceled)) return error.GenerationPublicationChanged;
+        if (self.lost_native_boot != null and (self.phase != .canceling or (command.action != .parent_canceled and command.parent_boot_loss == null))) return error.GenerationPublicationChanged;
         if (command.catalog_coverage != self.plan.catalog_coverage or command.action == .begin or command.child_table_id != self.plan.child.table_id or
             !std.mem.eql(u8, &command.plan_id, &self.plan.id) or command.expected_revision != self.revision)
             return error.GenerationPublicationChanged;
@@ -1493,7 +1518,15 @@ pub const InitialPublication = struct {
             },
             .cancel => {
                 if (self.partition_journal != null) return error.GenerationPublicationChanged;
-                if (command.lost_native_boot) |loss| {
+                if (command.parent_boot_loss) |loss| {
+                    if (self.lost_native_boot == null or self.phase != .canceling) return error.GenerationPublicationChanged;
+                    const pending = self.nextParent(self.parent_canceled, .cancel) orelse return error.GenerationPublicationChanged;
+                    if (pending.parent.table_id != loss.table_id) return error.GenerationPublicationChanged;
+                    const losses = try alloc.alloc(ParentBootLoss, self.lost_parent_boots.len + 1);
+                    @memcpy(losses[0..self.lost_parent_boots.len], self.lost_parent_boots);
+                    losses[self.lost_parent_boots.len] = loss;
+                    next.lost_parent_boots = losses;
+                } else if (command.lost_native_boot) |loss| {
                     // The lost boot fences only its own generations. Keep the
                     // private reservation until surviving parents retire theirs.
                     if (command.remote_parent_loss != self.hasRemoteParent()) return error.GenerationPublicationChanged;
@@ -1557,6 +1590,20 @@ pub const InitialPublication = struct {
         try validateReceipts(parent_groups.items, self.parent_activated);
         try validateReceipts(parent_groups.items, self.parent_acknowledged);
         try validateReceipts(parent_groups.items, self.parent_canceled);
+        if (self.lost_parent_boots.len > self.plan.parents.len) return error.InvalidGenerationPublication;
+        for (self.lost_parent_boots, 0..) |loss, i| {
+            try loss.validate();
+            if (self.lost_native_boot == null) return error.InvalidGenerationPublication;
+            for (self.lost_parent_boots[0..i]) |earlier| if (earlier.table_id == loss.table_id) return error.InvalidGenerationPublication;
+            for (self.plan.parents) |parent| {
+                if (parent.table.table_id != loss.table_id) continue;
+                if (!self.remoteParent(parent.table) or parent.table.sql_persistence.?.kind != .unlogged) return error.InvalidGenerationPublication;
+                for (parent.ranges) |range| {
+                    if (!hasReceipt(self.parent_canceled, range.group_id)) break;
+                } else return error.InvalidGenerationPublication;
+                break;
+            } else return error.InvalidGenerationPublication;
+        }
         const receipt_phase = if (self.lost_native_boot) |loss| loss.phase else self.phase;
         if (receipt_phase != .canceling and receipt_phase != .canceled and (self.child_canceled.len != 0 or (self.parent_canceled.len != 0 and self.lost_native_boot == null))) return error.InvalidGenerationPublication;
         switch (receipt_phase) {
@@ -1626,7 +1673,7 @@ pub const InitialPublication = struct {
 
     fn nextParent(self: InitialPublication, receipts: []const Receipt, action: @import("../api/relational_fk_generation_publication.zig").Action) ?InitialWork.Target {
         for (self.plan.parents) |parent| for (parent.ranges) |range| {
-            if (self.lost_native_boot != null and !self.remoteParent(parent.table)) continue;
+            if (self.lost_native_boot != null and (!self.remoteParent(parent.table) or self.parentLost(parent.table.table_id))) continue;
             if (!hasReceipt(receipts, range.group_id)) return .{ .parent = .{
                 .table_name = parent.table.name,
                 .table_id = parent.table.table_id,
@@ -2307,6 +2354,23 @@ test "initial FK lost boot waits for every surviving parent range before retirin
         .phase = .canceling,
         .child_provisioned = &.{.{ .group_id = 13, .digest = @splat(1) }},
     };
+    var loss_command: InitialCommand = .{
+        .action = .cancel,
+        .expected_revision = job.revision,
+        .child_table_id = job.plan.child.table_id,
+        .plan_id = job.plan.id,
+        .parent_boot_loss = .{ .table_id = 100, .generation = 3, .claim_digest = @splat(10), .image_digest = @splat(11) },
+    };
+    try std.testing.expectError(error.GenerationPublicationChanged, job.apply(a, loss_command));
+    loss_command.parent_boot_loss.?.table_id = 101;
+    var ordinary = job;
+    ordinary.lost_native_boot = null;
+    try std.testing.expectError(error.GenerationPublicationChanged, ordinary.apply(a, loss_command));
+    var malformed = loss_command;
+    malformed.parent_boot_loss.?.image_digest = @splat(0);
+    try std.testing.expectError(error.InvalidGenerationPublication, job.apply(a, malformed));
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
     for (receipts, 0..) |receipt, index| {
         job.parent_canceled = receipts[0..index];
         try job.validateState(a);
@@ -2314,6 +2378,13 @@ test "initial FK lost boot waits for every surviving parent range before retirin
         try std.testing.expect(work.target.parent.action == .cancel);
         try std.testing.expectEqual(receipt.group_id, work.target.parent.group_id);
         try std.testing.expect(work.native_owner.?.eql(remote));
+        var retired = try job.apply(arena.allocator(), loss_command);
+        try std.testing.expect(retired.phase == .canceled and retired.parentLost(101));
+        try std.testing.expectEqual(index, retired.parent_canceled.len);
+        try std.testing.expect(try retired.nextWork() == null);
+        try std.testing.expectError(error.GenerationPublicationChanged, retired.apply(a, loss_command));
+        retired.lost_parent_boots = &.{ loss_command.parent_boot_loss.?, loss_command.parent_boot_loss.? };
+        try std.testing.expectError(error.InvalidGenerationPublication, retired.validateState(a));
         job.phase = .canceled;
         try std.testing.expectError(error.InvalidGenerationPublication, job.validateState(a));
         job.phase = .canceling;
