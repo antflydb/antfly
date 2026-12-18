@@ -114,6 +114,22 @@ class Revisions(unittest.TestCase):
             self.assertEqual(
                 report["async_over_sync"], {"rows_s": 2, "searchable_rows_s": 1}
             )
+            self.assertEqual(
+                report["seconds_saved"],
+                {"ingestion_s": 50, "catchup_s": -50, "elapsed_to_searchable_s": 0},
+            )
+            self.assertEqual(report["sync"]["probe_fraction_of_ingestion"], 0.4)
+            self.assertTrue(report["observed_write_overlap"])
+            independent = metrics(async_run, "independent_operations_s")
+            independent[1]["source_progress"]["driver_timing"]["vector_probe_writes"][
+                "writes_overlapping"
+            ] = 0
+            read.side_effect = [sync, independent]
+            self.assertFalse(compare()["observed_write_overlap"])
+            async_run["acknowledged"] -= 1
+            with self.assertRaisesRegex(ValueError, "partial probe"):
+                compare()
+            async_run["acknowledged"] += 1
             read.side_effect = [sync, metrics(async_run, "by_operation_s")]
             with self.assertRaisesRegex(ValueError, "probe timing"):
                 compare()
