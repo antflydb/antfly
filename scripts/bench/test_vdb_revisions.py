@@ -84,7 +84,11 @@ class Revisions(unittest.TestCase):
         def metrics(r, lane):
             timing = {
                 lane: {"vector_probe": 40},
-                "vector_probe_writes": {"writes_overlapping": int(r is async_run)},
+                "vector_probe_writes": {
+                    "writes_overlapping": int(r is async_run),
+                    "writes_fully_inside": 0,
+                    "writes_completed_by_probe_end": 0,
+                },
             }
             return (
                 r,
@@ -125,7 +129,21 @@ class Revisions(unittest.TestCase):
                 "writes_overlapping"
             ] = 0
             read.side_effect = [sync, independent]
-            self.assertFalse(compare()["observed_write_overlap"])
+            result = compare()
+            self.assertFalse(result["observed_write_overlap"])
+            self.assertEqual(result["async_write_progress"], "no_overlap")
+            self.assertEqual(
+                report["async_write_progress"], "overlap_without_completion"
+            )
+            overlap = independent[1]["source_progress"]["driver_timing"][
+                "vector_probe_writes"
+            ]
+            overlap.update(writes_overlapping=1, writes_completed_by_probe_end=1)
+            read.side_effect = [sync, independent]
+            self.assertEqual(compare()["async_write_progress"], "prior_write_completed")
+            overlap["writes_fully_inside"] = 1
+            read.side_effect = [sync, independent]
+            self.assertEqual(compare()["async_write_progress"], "completed_inside")
             self.assertTrue(report["ranking_match"])
             for before, after, reason in (
                 ("other", "other", "stable_in_both_but_different"),

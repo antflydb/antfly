@@ -136768,10 +136768,18 @@ test "append snapshot frees admission for writes while dense replay lags" {
     if ((try db.trySnapshotDenseSearch(a, req, query, true)) != null) return error.UnsafeUpdate;
     try db.batch(.{ .writes = &.{.{ .key = "later", .value = "{\"body\":\"example\",\"_embeddings\":{\"vec\":[0,1]}}" }}, .sync_level = .write });
     if ((try db.trySnapshotDenseSearch(a, req, query, true)) != null) return error.UnsafeLater;
+    try std.testing.expectEqual(db.core.nextDerivedSequence(), manager.dense_append_window.through);
+    try db.batch(.{ .writes = &.{.{ .key = "orphan", .value = "{\"_embeddings\":{\"vec\":[1,0]}}" }}, .sync_level = .write });
+    try std.testing.expectEqual(@as(u64, 0), manager.dense_append_window.through);
+    // The prior artifact-only write created no primary identity. Even a
+    // batch of entirely fresh identities can replace a stored vector.
+    try db.batch(.{ .writes = &.{
+        .{ .key = "fresh", .value = "{\"body\":\"fresh\",\"_embeddings\":{\"vec\":[1,0]}}" },
+        .{ .key = "orphan", .value = "{\"body\":\"now present\",\"_embeddings\":{\"vec\":[0,1]}}" },
+    }, .sync_level = .write });
+    try std.testing.expectEqual(@as(u64, 0), manager.dense_append_window.through);
     try db.batch(.{ .deletes = &.{"ready"}, .sync_level = .write });
     if ((try db.trySnapshotDenseSearch(a, req, query, true)) != null) return error.UnsafeDeletion;
-    try db.batch(.{ .writes = &.{.{ .key = "new", .value = "{\"_embeddings\":{\"vec\":[1,0]}}" }}, .sync_level = .write });
-    try std.testing.expectEqual(@as(u64, 0), manager.dense_append_window.through);
 }
 
 test "passage replacement distinguishes a prior primary acknowledgement from a searchable seed" {
