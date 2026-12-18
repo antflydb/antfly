@@ -3576,9 +3576,12 @@ def _assert_graph_metric_identity(api, *, cluster=None):
     api.post(f"/databases/{database}", {})
     tables = f"/databases/{database}/namespaces/public/tables"
     path = tables + "/documents"
-    created = api.post(path, {"num_shards": 1})
+    api.post(path, {"num_shards": 1})
     if cluster is not None:
         read_committed_document(api, path + "/documents/probe", 404)
+    # Asynchronous creation may return an admission receipt. Capture
+    # identity from the same catalog representation used after recovery.
+    original_id = api.get(path)["table_id"]
     api.post(
         path + "/indexes/graph_idx",
         {"type": "graph", "metrics": {"rank": {"kind": "pagerank"}}},
@@ -3608,7 +3611,7 @@ def _assert_graph_metric_identity(api, *, cluster=None):
         cluster.restart_cold_majority(metadata=False)
         api = type(api)(api.s, cluster.data_api_urls[1], None)
         read_committed_document(api, renamed + "/documents/probe", 404)
-    assert api.get(renamed)["table_id"] == created["table_id"]
+    assert api.get(renamed)["table_id"] == original_id
     assert api._request("POST", path + metric + ":resume", {}).status_code == 404
     recovered = wait_until(lambda: published(renamed), timeout_s=30)
     assert recovered and recovered["maintenance_paused"], recovered
