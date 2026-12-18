@@ -6686,7 +6686,7 @@ pub const DataServer = struct {
     stops_borrowed_context_on_shutdown: bool = false,
     read_source: antfly.public_api.ProvisionedTableReadSource,
     write_source: antfly.public_api.ProvisionedTableWriteSource,
-    routed_backup_source: ?antfly.public_api.table_writes.HostedProvisionedTableWriteSource = null,
+    routed_maintenance_source: ?antfly.public_api.table_writes.HostedProvisionedTableWriteSource = null,
     routed_index_activation: ?antfly.raft.hosted_shard_ops.HostedShardDbAdapter = null,
     replica_catalog_path: ?[]const u8 = null,
     /// Long-lived backing for the cross-shard entity-resolution candidate
@@ -10525,23 +10525,23 @@ pub const DataServer = struct {
             _ = self.kernel_owner_source.?.withContextHost(&self.context_host.?);
         }
         self.syncInferenceRuntimeConfig();
-        // Any distributed data server may resume a committed backup.
-        // Cleanup must reach its original capture node even when another
-        // replica wins the recovery race.
+        // Artifact replay follows the worker. Backup cleanup follows the
+        // original capture node. Both use the authenticated group transport.
         if (self.quepaxa_shards != null or (self.data_raft != null and self.remote_metadata != null)) {
             const router = self.dataReadGroupRouter();
             const executor = try self.distributedReadExecutor();
-            self.routed_backup_source = antfly.public_api.table_writes.HostedProvisionedTableWriteSource.init(
+            self.routed_maintenance_source = antfly.public_api.table_writes.HostedProvisionedTableWriteSource.init(
                 self.write_source.replica_root_dir,
                 self.write_source.catalog,
                 router,
                 executor,
             );
-            const backup = &self.routed_backup_source.?;
-            backup.backend_runtime = self.backend_runtime;
-            _ = backup.withInternalServiceAuth(api_server_cfg.internal_service_secret, api_server_cfg.internal_service_issuer);
+            const maintenance = &self.routed_maintenance_source.?;
+            _ = maintenance.withLocalWriteSource(self.write_source.source());
+            maintenance.backend_runtime = self.backend_runtime;
+            _ = maintenance.withInternalServiceAuth(api_server_cfg.internal_service_secret, api_server_cfg.internal_service_issuer);
             self.write_source.backup_local_node_id = if (self.store_registration) |registration| registration.node_id else router.localNodeId();
-            self.write_source.routed_backup_source = backup.source();
+            self.write_source.routed_maintenance_source = maintenance.source();
             if (self.quepaxa_shards != null) {
                 // A QuePaxa frontend may host none of a transaction's shards.
                 // Route phase messages to their voters through the participant
@@ -10567,8 +10567,8 @@ pub const DataServer = struct {
                 );
                 const activation = &self.routed_index_activation.?;
                 _ = activation.withInternalServiceAuth(api_server_cfg.internal_service_secret, api_server_cfg.internal_service_issuer);
-                _ = backup.withIndexActivationAdapter(activation.adapter());
-                self.write_source.routed_index_activation_source = backup.source();
+                _ = maintenance.withIndexActivationAdapter(activation.adapter());
+                self.write_source.routed_index_activation_source = maintenance.source();
                 self.liveRuntimeWriteSource().index_activation_ownership = .{
                     .ptr = self,
                     .vtable = &.{ .is_local_leader = ownsLocalIndexActivation },

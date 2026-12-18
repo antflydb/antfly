@@ -949,6 +949,12 @@ def _assert_retired_resolver(api, *, cluster=None):
         read_committed_document(api, f"/tables/{source}/documents/note", 404)
     api.post(f"/tables/{source}/batch", {"inserts": {"note": {"kg": extraction}}})
 
+    gateways = (
+        [api]
+        if cluster is None
+        else [type(api)(api.s, url, None) for url in cluster.data_api_urls]
+    )
+
     def wait_for_graph(prefix):
         traversal = {
             "index": "knowledge",
@@ -958,11 +964,6 @@ def _assert_retired_resolver(api, *, cluster=None):
                 "max_depth": 1,
             },
         }
-        gateways = (
-            [api]
-            if cluster is None
-            else [type(api)(api.s, url, None) for url in cluster.data_api_urls]
-        )
         expected = {
             prefix + "/juniper",
             ("entity" if prefix == "entity" else "product") + "/ledger",
@@ -1044,10 +1045,21 @@ def _assert_retired_resolver(api, *, cluster=None):
     assert all("decision" in item and "confidence" in item for item in records)
     raw = api.get(artifact + "?detail=raw")
     assert raw["resolution"]["entities"] == records
-    response = api._request(
-        "POST", f"/tables/{source}/artifacts/resolved/reprocess", {"limit": 10}
-    )
-    assert response.status_code == 202, (
-        response.text,
-        cluster.debug_logs() if cluster is not None else "",
-    )
+    # Acceptance alone can hide a per-document failure in the range result.
+    for gateway in gateways:
+        single = gateway._request("POST", f"{artifact}/reprocess", {})
+        assert single.status_code == 202, single.text
+        assert single.json()["reprocess"] == "triggered"
+        if cluster is not None:
+            assert single.json()["accepted_sequence"] > 0, single.text
+        response = gateway._request(
+            "POST", f"/tables/{source}/artifacts/resolved/reprocess", {"limit": 10}
+        )
+        assert response.status_code == 202, (
+            response.text,
+            cluster.debug_logs() if cluster is not None else "",
+        )
+        result = response.json()
+        assert result["scanned"] == result["reprocessed"] == 1, result
+        assert result["failed"] == 0 and not result["failures"], result
+    wait_for_graph("company")

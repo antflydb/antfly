@@ -7088,7 +7088,7 @@ pub const ProvisionedTableWriteSource = struct {
     write_cache: ?*ProvisionedTableWriteCache = null,
     startup_write_cache: ?*ProvisionedTableWriteCache = null,
     backend_runtime: ?*db_mod.background_runtime.BackendRuntime = null,
-    routed_backup_source: ?TableWriteSource = null,
+    routed_maintenance_source: ?TableWriteSource = null,
     backup_local_node_id: ?u64 = null,
     routed_index_activation_source: ?TableWriteSource = null,
     hosted_transaction_worker: ?distributed_txn.HostedParticipantWorker = null,
@@ -22757,7 +22757,7 @@ pub const ProvisionedTableWriteSource = struct {
         if (!control.owner_local_only and control.capture_node_id != null and
             control.capture_node_id != self.backup_local_node_id)
         {
-            if (self.routed_backup_source) |routed|
+            if (self.routed_maintenance_source) |routed|
                 return routed.backupPinControl(alloc, table_name, group_id, request, control);
         }
         if (comptime control_only_storage_sources) {
@@ -22796,7 +22796,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !?[]backups_api.ShardSnapshot {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         if (control.sealed_handles.len == 0) return null;
-        const routed = self.routed_backup_source orelse return null;
+        const routed = self.routed_maintenance_source orelse return null;
         return try routed.backupTableToLocation(alloc, table_name, backup_id, format, fence, location_uri, connection, location, control);
     }
 
@@ -25546,6 +25546,7 @@ pub const ProvisionedTableWriteSource = struct {
         artifact_name: []const u8,
     ) !?db_mod.types.DocumentArtifactReprocessAcceptance {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        if (self.routed_maintenance_source) |routed| return try routed.reprocessDocumentArtifact(alloc, table_name, doc_key, artifact_name);
         if (self.localWriteOwnerSource()) |owner| return try owner.reprocessDocumentArtifact(alloc, table_name, doc_key, artifact_name);
         const group_id = (try table_catalog.resolveGroupForKey(alloc, self.catalog, table_name, doc_key)) orelse return null;
         return try reprocessDocumentArtifactGroupLocal(ptr, alloc, group_id, table_name, doc_key, artifact_name);
@@ -25559,6 +25560,7 @@ pub const ProvisionedTableWriteSource = struct {
         req: db_mod.types.DocumentArtifactTableReprocessRequest,
     ) !?db_mod.types.DocumentArtifactTableReprocessResult {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        if (self.routed_maintenance_source) |routed| return try routed.reprocessDocumentArtifactRange(alloc, table_name, artifact_name, req);
         if (self.localWriteOwnerSource()) |owner| return try owner.reprocessDocumentArtifactRange(alloc, table_name, artifact_name, req);
         var result = db_mod.types.DocumentArtifactTableReprocessResult{};
         errdefer result.deinit(alloc);
@@ -28771,6 +28773,11 @@ pub const HostedProvisionedTableWriteSource = struct {
         return error.NotFound;
     }
 
+    fn artifactReplayRoute(self: *HostedProvisionedTableWriteSource, alloc: std.mem.Allocator, group_id: u64) !?table_router.GroupRoute {
+        if (try self.router.projectionWorkRoute(alloc, group_id)) |worker| return worker;
+        return table_router.resolveGroupRoute(alloc, self.catalog, self.router, group_id, .prefer_leader);
+    }
+
     pub fn reprocessDocumentArtifact(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -28780,17 +28787,14 @@ pub const HostedProvisionedTableWriteSource = struct {
     ) !?db_mod.types.DocumentArtifactReprocessAcceptance {
         const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         const group_id = (try table_catalog.resolveGroupForKey(alloc, self.catalog, table_name, doc_key)) orelse return null;
-        var resolved_route = try table_router.resolveGroupRoute(alloc, self.catalog, self.router, group_id, .prefer_leader);
+        var resolved_route = try self.artifactReplayRoute(alloc, group_id);
         if (resolved_route) |*route| {
             defer route.deinit(alloc);
             return switch (route.*) {
                 .local => try reprocessDocumentArtifactGroupLocal(ptr, alloc, group_id, table_name, doc_key, artifact_name),
                 .remote => |remote| blk: {
                     var client = self.httpClient(alloc);
-                    var response = client.fetchGroupDocumentArtifactReprocess(remote.base_uri, group_id, table_name, doc_key, artifact_name) catch |err| switch (err) {
-                        error.NotFound, error.UnexpectedHttpStatus => break :blk null,
-                        else => return err,
-                    };
+                    var response = try client.fetchGroupDocumentArtifactReprocess(remote.base_uri, group_id, table_name, doc_key, artifact_name);
                     defer response.deinit(alloc);
                     const parsed = try std.json.parseFromSlice(struct { accepted_sequence: ?u64 = null }, alloc, response.body, .{ .ignore_unknown_fields = true });
                     defer parsed.deinit();
@@ -28848,17 +28852,14 @@ pub const HostedProvisionedTableWriteSource = struct {
             const body = try std.json.Stringify.valueAlloc(alloc, group_req, .{});
             defer alloc.free(body);
 
-            var resolved_route = try table_router.resolveGroupRoute(alloc, self.catalog, self.router, group_id, .prefer_leader);
+            var resolved_route = try self.artifactReplayRoute(alloc, group_id);
             if (resolved_route) |*route| {
                 defer route.deinit(alloc);
                 var group_result = switch (route.*) {
-                    .local => (try reprocessDocumentArtifactRangeGroupLocal(ptr, alloc, group_id, table_name, artifact_name, group_req)) orelse continue,
+                    .local => (try reprocessDocumentArtifactRangeGroupLocal(ptr, alloc, group_id, table_name, artifact_name, group_req)) orelse return error.NotFound,
                     .remote => |remote| blk: {
                         var client = self.httpClient(alloc);
-                        var response = client.fetchGroupDocumentArtifactRangeReprocess(remote.base_uri, group_id, table_name, artifact_name, body) catch |err| switch (err) {
-                            error.NotFound, error.UnexpectedHttpStatus => continue,
-                            else => return err,
-                        };
+                        var response = try client.fetchGroupDocumentArtifactRangeReprocess(remote.base_uri, group_id, table_name, artifact_name, body);
                         defer response.deinit(alloc);
                         break :blk try parseStorageKernelDocumentArtifactTableReprocessResult(alloc, response.body);
                     },
@@ -28868,7 +28869,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
                 continue;
             }
-            var group_result = (try reprocessDocumentArtifactRangeGroupLocal(ptr, alloc, group_id, table_name, artifact_name, group_req)) orelse continue;
+            var group_result = (try reprocessDocumentArtifactRangeGroupLocal(ptr, alloc, group_id, table_name, artifact_name, group_req)) orelse return error.NotFound;
             defer group_result.deinit(alloc);
             handled_any = true;
             try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);

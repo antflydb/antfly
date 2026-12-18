@@ -16136,6 +16136,28 @@ pub const DB = struct {
         var producer = try asset_producer_mod.parseProducerConfig(alloc, cfg.producer_json);
         defer producer.deinit(alloc);
         if (only_incomplete and producer.type != .document_extraction) return error.InvalidArgument;
+        // On replicated stores, rewriting a source document locally would
+        // bypass ordered input capture and could overwrite a concurrent edit.
+        // Schedule only the named producer through the same durable replay
+        // journal as an index backfill. Its output still requires ordered
+        // publication against the current source and producer catalog.
+        if (!wait_for_completion and producer.type != .document_extraction and try self.maintenanceRequiresOrderedApply()) {
+            const runtime = self.enrichment_runtime orelse return error.ArtifactPublicationPending;
+            if (self.local_execution.artifact_publication_dispatcher == null) return error.ArtifactPublicationPending;
+            var extracted = try mapper.extractWrite(alloc, doc_key, value);
+            defer extracted.deinit(alloc);
+            var pending = derived_types.DerivedBatch{};
+            defer derived_types.deinitDerivedBatch(self.alloc, &pending);
+            try appendGeneratedEnrichments(self, &pending, .{ .writes = &writes, .sync_level = .write }, &.{extracted}, &force_artifacts, false);
+            if (pending.generated_enrichment_refs.len == 0) return false;
+            try requireProducerRequestsOnly(pending);
+            const sequence = try appendDerivedBatchRecord(self, pending);
+            self.executor.notifySequence(sequence);
+            runtime.notifySequence(sequence);
+            self.notifyResolverReplayRuntimes(sequence);
+            if (sequence_out) |out| out.* = sequence;
+            return true;
+        }
         // Document extraction persists a config-fenced target generation with
         // this source mutation. Replay owns provider work, including cold starts
         // and retries; accepting it must never wait for remote OCR. Other asset
