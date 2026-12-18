@@ -45552,6 +45552,7 @@ pub const DB = struct {
         var plan = try self.core.index_manager.acquireWritePlanSnapshot();
         defer plan.release();
         const readiness_progress = try self.advanceArtifactProducerReadiness(scratch, plan.plan());
+        var durable_round: ?u64 = null;
         const obligations = @import("artifact_producer_obligations.zig");
         var page = blk: {
             var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
@@ -45570,6 +45571,9 @@ pub const DB = struct {
             if (state.sealed_attempt != null) return false;
             const catalogs = try @import("artifact_inventory.zig").catalogs(&read);
             if (!plan.plan().matchesArtifactInventory(catalogs) or !std.mem.eql(u8, &catalogs.digest(), &authority.catalog_digest)) return error.ArtifactCatalogDrift;
+            if (plan.plan().generated_templates.len != 0) {
+                if (try obligations.retryRoundState(&read, authority)) |round| durable_round = round.number;
+            }
             const cursor = self.artifact_producer_scheduler.cursorForAuthority(self.alloc, authority);
             break :blk try obligations.scanWork(scratch, &read, authority, cursor);
         };
@@ -45596,6 +45600,7 @@ pub const DB = struct {
             try txn.commit();
             self.artifact_producer_scheduler.startRound(page.authority, round);
         }
+        const replayed = if (self.enrichment_runtime) |runtime| runtime.stats().applied_sequence else 0;
         var refs: dispatch.Buffer = undefined;
         const deadline = platform_time.monotonicNs() +| @import("artifact_producer_scheduler.zig").Scheduler.quantum_ns;
         var processed: usize = 0;
@@ -45625,7 +45630,7 @@ pub const DB = struct {
                 });
                 more_dispatch = more_dispatch or !requests.progress.complete;
             }
-            if (self.artifact_producer_scheduler.retryPage(item, plan.plan().generated_templates.len != 0)) |round| {
+            if (self.artifact_producer_scheduler.retryPage(item, durable_round, replayed)) |round| {
                 const requests = blk: {
                     var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
                     defer read.abort();
@@ -45647,6 +45652,7 @@ pub const DB = struct {
                     try txn.commit();
                 }
                 self.artifact_producer_scheduler.noteRetryProgress(requests.progress.complete);
+                more_dispatch = more_dispatch or !requests.progress.complete;
             }
             self.artifact_producer_scheduler.commitCursor(self.alloc, page.authority, next);
             processed += 1;

@@ -90,10 +90,18 @@ pub const Scheduler = struct {
         return self.producer_retry_after_ns == null;
     }
     pub const RetryPage = struct { number: u64, first_template: u32 };
-    pub fn retryPage(self: *const Scheduler, item: obligations.WorkPage.Item, has_templates: bool) ?RetryPage {
-        const round = self.retry_round orelse return null;
-        if (!item.dispatch_complete or !has_templates or (item.retry_round == round.number and item.retry_next_template == 0)) return null;
-        return .{ .number = round.number, .first_template = if (item.retry_round == round.number) item.retry_next_template else 0 };
+    /// Initial dispatch can finish after the sweep passed this document.
+    /// Once replay consumed that dispatch, let the document join the durable
+    /// round exactly once. This also resumes interrupted pages after restart.
+    /// stageRetry checks the round and work revision in the append transaction.
+    pub fn retryPage(self: *const Scheduler, item: obligations.WorkPage.Item, durable_round: ?u64, replayed: u64) ?RetryPage {
+        if (!item.dispatch_complete) return null;
+        const number = if (self.retry_round) |round| round.number else blk: {
+            if (replayed < item.dispatch_sequence) return null;
+            break :blk durable_round orelse return null;
+        };
+        if (item.retry_round == number and item.retry_next_template == 0) return null;
+        return .{ .number = number, .first_template = if (item.retry_round == number) item.retry_next_template else 0 };
     }
     pub fn noteRetryProgress(self: *Scheduler, complete: bool) void {
         if (self.retry_round) |*round| round.more = round.more or !complete;
@@ -275,4 +283,21 @@ test "producer scheduler coverage makes progress without spinning on unresolved 
     scheduler.retry_round = null;
     scheduler.completeReadinessPage(std.testing.allocator, false, false, 20);
     try std.testing.expect(!scheduler.active(20 + Scheduler.poll_interval_ns));
+}
+
+test "ordered artifact inventory late dispatch joins a completed retry sweep once after replay" {
+    const scheduler: Scheduler = .{};
+    var item: obligations.WorkPage.Item = .{ .document = "late", .position = null, .revision = 2, .dispatch_sequence = 15 };
+    try std.testing.expect(scheduler.retryPage(item, 7, 15) == null);
+    item.dispatch_complete = true;
+    try std.testing.expect(scheduler.retryPage(item, null, 15) == null);
+    try std.testing.expect(scheduler.retryPage(item, 7, 14) == null);
+    const first = scheduler.retryPage(item, 7, 15).?;
+    try std.testing.expectEqual(@as(u64, 7), first.number);
+    try std.testing.expectEqual(@as(u32, 0), first.first_template);
+    item.retry_round = first.number;
+    item.retry_next_template = 5;
+    try std.testing.expectEqual(@as(u32, 5), scheduler.retryPage(item, 7, 15).?.first_template);
+    item.retry_next_template = 0;
+    try std.testing.expect(scheduler.retryPage(item, 7, 16) == null);
 }
