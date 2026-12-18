@@ -3093,8 +3093,10 @@ def test_requested_split_preserves_rows_on_both_ranges(
     _assert_docs_readable(cluster, table, original | updated, consistency="read_index")
 
 
+@pytest.mark.parametrize("queued", [False, True], ids=["single", "queued-cold"])
 def test_reallocation_waits_for_each_voter_to_observe_request(
     forced_scan_cluster: MultiNodeScalingCluster,
+    queued: bool,
 ) -> None:
     cluster = forced_scan_cluster
     table = f"forced_scan_{time.time_ns()}"
@@ -3110,23 +3112,56 @@ def test_reallocation_waits_for_each_voter_to_observe_request(
     try:
         cluster.trigger_reallocate()
 
-        def two_reports() -> str | None:
-            snapshot = cluster.metadata_snapshot()
-            request = snapshot.get("reallocation_request")
-            if not request:
+        def two_reports(previous: str | None = None) -> str | None:
+            snapshots = _all_metadata_snapshots(cluster)
+            if not snapshots:
                 return None
-            generation = str(request["request_id"])
-            reporters = {
-                store["store_id"]
-                for store in snapshot["stores"]
-                for status in store.get("group_statuses", [])
-                if int(status["group_id"]) == group
-                and str(status.get("observed_reallocation_request_id")) == generation
-            }
-            return generation if len(reporters) == 2 else None
+            generation = None
+            for snapshot in snapshots:
+                request = snapshot.get("reallocation_request")
+                if not request:
+                    return None
+                current = str(request["request_id"])
+                if current == previous or generation not in (None, current):
+                    return None
+                generation = current
+                reporters = {
+                    store["store_id"]
+                    for store in snapshot["stores"]
+                    for status in store.get("group_statuses", [])
+                    if int(status["group_id"]) == group
+                    and str(status.get("observed_reallocation_request_id"))
+                    == generation
+                }
+                if len(reporters) != 2:
+                    return None
+            return generation
 
         generation = wait_until(two_reports, timeout_s=45, interval_s=0.5)
         assert generation, cluster.metadata_snapshot_diagnostic()
+        if queued:
+            # The second request must remain private until every voter has
+            # reported for the first, even across loss of all catalog processes.
+            cluster.trigger_reallocate()
+            assert two_reports() == generation
+            for process in cluster.metadata_procs:
+                process.kill()
+            for process in cluster.metadata_procs:
+                process.wait(timeout=10)
+            cluster.recover_metadata_nodes(tuple(range(len(cluster.metadata_procs))))
+            recovered = wait_until(two_reports, timeout_s=45, interval_s=0.5)
+            assert recovered == generation, cluster.metadata_snapshot_diagnostic()
+
+            # Hold back a different voter. Its first report must count for the
+            # old request but cannot acknowledge the promoted generation.
+            other = cluster.data_procs[0]
+            other.send_signal(signal.SIGSTOP)
+            paused.send_signal(signal.SIGCONT)
+            paused = other
+            generation = wait_until(
+                lambda: two_reports(recovered), timeout_s=60, interval_s=0.5
+            )
+            assert generation, cluster.metadata_snapshot_diagnostic()
         assert two_reports() == generation
     finally:
         paused.send_signal(signal.SIGCONT)
