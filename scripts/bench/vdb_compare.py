@@ -724,6 +724,8 @@ def checkpoint_layouts(
             if kind != "full" or not debt.isdecimal() or int(debt) < 64 * 2**20:
                 continue
         if resumed_only:
+            if broad_only and (kind != "full" or start.get("chain_deltas") != "0"):
+                continue
             resumes = events.get("resumed", ())
             publications = events.get("published", ())
             if (
@@ -2208,6 +2210,9 @@ def checkpoint_work(path, *, cuts=None):
         ),
         "layouts_by_trigger_depth": checkpoint_layouts(attempts, by_trigger=True),
         "broad_eligible_layouts": checkpoint_layouts(attempts, broad_only=True),
+        "resumed_broad_layouts": checkpoint_layouts(
+            attempts, broad_only=True, resumed_only=True
+        ),
         "flat_base_layouts": checkpoint_layouts(attempts, flat_only=True),
         "work": {
             k: dict(samples=len(v), total=sum(v), **summary(v)) for k, v in work.items()
@@ -4743,6 +4748,7 @@ POLICY_PARENT = {
     "flatten_window": "flatten_defer",
     "broad_flatten": "broad",
     "flat_base": "broad",
+    "coalesce_broad": "broad",
     "broad_directory": "broad_flatten",
     "broad_refill": "broad_directory",
     "reserve_scan_edges": "scan_edges",
@@ -5809,6 +5815,43 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 triggered = review_checkpoint_stages(receipts, arm, report)
             elif arm == "logical_wal":
                 triggered = review_logical_wal(arm, base, control, r, m, report)
+            elif arm == "coalesce_broad":
+                prior, stats = receipts["broad"]
+                before = stats.get("checkpoint_work", {})
+                if before.get("resumed_broad_layouts"):
+                    report["review"].append("contaminated_broad_burst_control")
+                if (
+                    not before.get("broad_eligible_layouts", {})
+                    .get("full", {})
+                    .get("count")
+                ):
+                    report["review"].append("missing_broad_rewrite_control")
+                triggered = (
+                    counters.get("resumed_broad_layouts", {})
+                    .get("advanced", {})
+                    .get("full_cost_advances", 0)
+                )
+                if not prior.get("_ranking_proof") or prior["_ranking_proof"] != r.get(
+                    "_ranking_proof"
+                ):
+                    report["review"].append("missing_or_different_order_vs_broad")
+                if (
+                    m["rows_per_s_through_catchup"]
+                    <= stats["rows_per_s_through_catchup"]
+                ):
+                    report["review"].append("no_faster_convergence_vs_broad")
+                for field in (
+                    "checkpoint_bytes_per_row",
+                    "write_bytes_per_row_through_validation",
+                ):
+                    if not 0 < (m.get(field) or 0) < (stats.get(field) or 0):
+                        report["review"].append("no_saving_" + field + "_vs_broad")
+                if (
+                    not 0
+                    < m.get("checkpoints", {}).get("count", 0)
+                    < stats.get("checkpoints", {}).get("count", 0)
+                ):
+                    report["review"].append("no_fewer_checkpoints_vs_broad")
             elif arm == "flat_base":
                 candidate = counters.get("flat_base_layouts", {})
                 triggered = candidate.get("full", {}).get("count", 0)
@@ -6969,6 +7012,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 "checkpoint_plan",
                 "broad",
                 "flat_base",
+                "coalesce_broad",
                 "defer_wide",
                 "broad_defer",
                 "broad_plan",

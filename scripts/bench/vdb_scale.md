@@ -8854,3 +8854,37 @@ threshold and 512 MiB format limit. Neither counter proves a rejected append.
 For WAL-triggered work, `additional_promotions_at_fixed_tail` counts builds
 below promotion whose unchanged tail plus a 192 MiB prefix would reach it.
 This sensitivity check cannot predict tail growth under a different schedule.
+
+### Coalescing consecutive broad rewrites
+
+Run the opt-in `coalesce_broad` arm with matching `shipping` and `broad`
+receipts, then use `vdb_compare.py --policy coalesce_broad` in that order.
+Use the same build, driver, seed, async witness and device limits for all
+three. Compare the result to each control. Historical binaries cannot
+establish the effect of this policy.
+
+`ANTFLY_EXPERIMENT_COALESCE_BROAD=1` requires
+`ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE=1`. After a full publication
+leaves a nonempty WAL tail, the next automatic full rewrite of a flat
+base with at least 75% changed scan keys can wait for a larger prefix.
+The first of 192 MiB, five seconds of source inactivity, or 30 seconds
+since the first deferral ends the hold on the next scheduling attempt.
+The previous tail estimates writes during construction. Require at least
+128 MiB or two recent batches of spare capacity beyond that tail and the
+192 MiB target. This estimate cannot guarantee that a future burst fits.
+Readiness, explicit seals, repair debt and capacity work bypass the hold.
+
+Require successful publication of a larger WAL prefix at a later sequence,
+fewer checkpoints and lower published and physical write volume per row
+through validation, faster convergence and identical rankings. Inspect
+promotion counts and WAL pressure alongside serving, restart and shutdown.
+A changed schedule that delays work past the measurement window cannot
+establish a reduction in total work.
+
+Run the scheduling model from `zig/` with
+`zig test pkg/antfly-embedded/src/storage/posting_rewrite_window.zig`.
+It offers 2 MiB/s for 1,024 seconds and accounts for the final seal.
+The 75-second worker case models fewer builds at higher peak WAL occupancy.
+The 115-second case checks immediate fallback. The 140-second overload
+control must exceed the format limit for both schedules. These are
+deterministic timing assumptions, not measured server latencies.

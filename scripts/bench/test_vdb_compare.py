@@ -2969,6 +2969,59 @@ class CompareTests(unittest.TestCase):
                 },
             )
 
+    def test_broad_burst_needs_growing_flat_publication_and_less_total_work(self):
+        arm = "coalesce_broad"
+        arms = comparison_arms(False, arm)
+        self.assertEqual(arms, ("shipping", "broad", arm))
+        self.assertEqual(
+            arm_args(arm),
+            [*arm_args("broad"), "-e", "ANTFLY_EXPERIMENT_COALESCE_BROAD=1"],
+        )
+        trials = {k: fixture(k) for k in arms}
+
+        def issues():
+            return compare(trials, policy=arm)["arms"][arm]["review"]
+
+        prior, stats = trials["broad"][1], trials[arm][1]
+        prior.update(
+            checkpoints={"count": 14},
+            checkpoint_work={"broad_eligible_layouts": {"full": {"count": 11}}},
+            write_bytes_per_row_through_validation=600,
+        )
+        stats.update(
+            rows_per_s_through_catchup=105,
+            checkpoint_bytes_per_row=400,
+            write_bytes_per_row_through_validation=500,
+            checkpoints={"count": 12},
+        )
+        key = "generation=45 sequence=8600 kind=full attempt=20_1"
+        lines = (
+            f"dense posting checkpoint resumed {key} deferred_prefix=150000000 deferred_sequence=8500 growth_window_ns=0 held_above_delta=150000000 held_sequence=8500\n"
+            f"dense posting checkpoint build started {key} wal_prefix_bytes=202000000 broad_rewrite=true broad_eligible=true trigger=wal node_count=9697 changed_scan_keys=8000 chain_deltas=0\n"
+            f"dense checkpoint worker {key} success=true build_wall_ns=123\n"
+            f"dense posting checkpoint published {key} bytes=400 wal_prefix_bytes=202000000\n"
+            f"dense checkpoint handoff {key} completed_wait_ns=7 written_bytes=400\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            for old, new in (
+                ("chain_deltas=0", "chain_deltas=1"),
+                ("held_sequence=8500", "held_sequence=8600"),
+                ("bytes=400 wal", "bytes=401 wal"),
+                ("8000", "7200"),
+                ("success=true", "success=false"),
+            ):
+                path.write_text(lines.replace(old, new))
+                stats["checkpoint_work"] = checkpoint_work(path)
+                self.assertIn("checkpoint_policy_not_exercised", issues())
+            path.write_text(lines)
+            stats["checkpoint_work"] = checkpoint_work(path)
+            self.assertEqual([], issues())
+            stats["checkpoints"]["count"] = 14
+            self.assertIn("no_fewer_checkpoints_vs_broad", issues())
+            prior["checkpoint_work"] = stats["checkpoint_work"]
+            self.assertIn("contaminated_broad_burst_control", issues())
+
     def test_flat_base_requires_matched_published_transition(self):
         trials = {a: fixture(a) for a in ("shipping", "broad", "flat_base")}
         self.assertEqual(
