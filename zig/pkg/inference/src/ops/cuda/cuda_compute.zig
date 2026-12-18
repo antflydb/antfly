@@ -29613,6 +29613,14 @@ fn cudaKQuantQ8_1Enabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_KQUANT_Q8_1", true);
 }
 
+/// Routed K-quant experts take the F32 row GEMV unless asked: on Qwen4 the
+/// q8_1 integer dots decode 15.6 against 13.4 tok/s but change the greedy
+/// text ("Paris." against llama.cpp's "**Paris**."), which the F32 path
+/// reproduces. ANTFLY_INFERENCE_CUDA_ROUTED_KQUANT_Q8_1=1 opts in.
+fn cudaRoutedKQuantQ8_1Enabled() bool {
+    return cudaKQuantQ8_1Enabled() and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_ROUTED_KQUANT_Q8_1");
+}
+
 fn kQuantQ8_1RowForced() bool {
     return std.mem.eql(u8, platform.env.getenv("ANTFLY_INFERENCE_CUDA_KQUANT_Q8_1") orelse "", "1");
 }
@@ -30146,7 +30154,7 @@ fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsReque
         // K-quants take the q8_1 integer dots over a quantized copy of the
         // input rows; Q4_0 the F32 routed row GEMV.
         fn run(compute: *CudaCompute, format: kernels_mod.KernelModule.RoutedRowFormat, dst: buffer_mod.DeviceBuffer, x: buffer_mod.DeviceBuffer, x_rows: usize, w: *const CudaTensor, route_ids: buffer_mod.DeviceBuffer, route_count: usize, per_input: usize, in_dim: usize, out_dim: usize, experts: usize) !bool {
-            if (format != .q4_0 and in_dim % 256 == 0 and cudaKQuantQ8_1Enabled() and compute.kernels.q4_k_q8_1_routed_gemv != null) q8: {
+            if (format != .q4_0 and in_dim % 256 == 0 and cudaRoutedKQuantQ8_1Enabled() and compute.kernels.q4_k_q8_1_routed_gemv != null) q8: {
                 var quantized = try allocDeviceBuffer(compute, try checkedMul(x_rows, (in_dim / 32) * 36));
                 defer releaseDeviceBuffer(compute, &quantized);
                 compute.kernels.launchQuantizeF32Q8_1Rows(&compute.ctx, quantized, x, x_rows, in_dim) catch |err| switch (err) {
