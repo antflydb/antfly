@@ -5156,3 +5156,81 @@ last two rows use patch windows. Compare both installation and reader
 drain, then inspect per-cycle search counts, maxima, device operations
 and warm latency. Treat identical ordered results and checkpoint boundaries
 as prerequisites for interpreting timing differences.
+
+### Refill costs and sampling
+
+The combined trial above reduced checkpoint-interval reads to
+1,700–1,807 and raised throughput including reader drain to 274–287
+inserts/s. Plain localized deltas reached 95–96 inserts/s. Combined
+runs read 84.08–85.14 MB versus 35.72–35.79 MB. They completed 8 and
+117 searches versus 3 in each control, so the byte counts describe the
+entire concurrent interval. The slowest reader in each combined run
+took 1.81–2.32 s versus 9.91 s in the controls. The separate near-cluster
+quality pair found 2,465 of 2,560 exhaustive top-ten hits (96.29%) in
+both layouts, with the same ordered results after publication, maintenance
+and reopen.
+
+The refill path can pay for a residency syscall in both planning and
+scoring. Test `ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY=1` together
+with `ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1` to sample the first
+four eligible probes in each pass and one in sixteen thereafter. A
+detected eviction restores per-entry checks for that pass. Missed hints
+can increase demand faults. Verification, scoring and visibility stay
+on the ordinary read path.
+
+```bash
+bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/sampling" \
+  /dev/vda 254:0 layouts-sampling "$out/hot.f32"
+python3 -B scripts/bench/summarize_hbc_nodes.py layouts-sampling \
+  --localized "$out/sampling"
+```
+
+The six delta trials used a single executable and the order control,
+refill, sampled, sampled, refill, control. Each pair preserved all
+ordered probes. Throughput includes checkpoint and reader drain.
+The warm column is the final 2,048-query phase in each trial.
+
+| Policy | Reads | MB read | Inserts/s | Warm p95 (ms) |
+|---|---:|---:|---:|---:|
+| Control | 8,640–8,655 | 35.7–35.8 | 95.1–95.4 | 1.673–1.880 |
+| Refill | 4,084–4,182 | 88.2–88.6 | 174.3–177.0 | 2.115–2.755 |
+| Sampled refill | 3,944–4,326 | 87.6–89.2 | 178.1–179.8 | 1.771–2.090 |
+
+Two trials per policy cannot establish the 5% steady-state gate.
+Keep these optional pending a larger paired comparison.
+
+### Checking WAL replay independently
+
+The per-entry trial read exactly 33,673,216 bytes on the broad input
+and 3,579,904 on the localized input in every run. It took 3.716 s
+versus 3.709–3.715 s for broad controls and 0.303–0.305 s versus
+0.303–0.307 s for localized controls. There was no repeatable win.
+The cross-worker alternative, `ANTFLY_EXPERIMENT_WAL_PAGE_PLAN=1`,
+orders page hints by immutable segment and offset before workers start.
+Each wave can plan up to 32,768 ranges, with 1 MiB per hint and 64 MiB
+of requested page coverage. A process admits only one speculative wave
+at a time. Other callers continue demand replay. Singleton pages use
+demand reads. Compare each experimental arm
+with its own same-binary control.
+
+```bash
+for profile in layouts-wal layouts-wal-plan; do
+  bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/$profile" \
+    /dev/vda 254:0 "$profile" "$out/sample.f32"
+  python3 -B scripts/bench/summarize_hbc_nodes.py "$profile" "$out/$profile"
+done
+```
+
+The recovery report checks the input, immutable segment sequence and
+eviction receipts, the active optimization after eviction, and the
+post-reopen ordered digest. It separates measured device reads from
+hinted byte counts. Each executable compares all returned IDs with
+the in-process pre-interruption result before emitting that digest.
+
+The initial single-wave planner at `754a1eabe3` retained the same byte
+counts and ordered IDs on both inputs. Broad recovery took 268–272 ms
+with 83 device reads versus 3,714–3,719 ms with 1,124–1,128 reads.
+Localized recovery took 206–212 ms and 69 reads versus 310 ms and
+115 reads. These are HBC reopen measurements. They exclude the server,
+transaction recovery and query execution. Large-log wave boundaries
+and the effect of simultaneous recovery still require device testing.
