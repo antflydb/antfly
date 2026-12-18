@@ -9,6 +9,7 @@ test_context_sources.py::test_hosted_context_maintenance_rebuilds_from_another_s
 test_distributed_artifact_replay.py::test_distributed_manifest_and_job[{engine}]
 test_distributed_artifact_replay.py::test_distributed_repair_clears_artifact_debt[{engine}]
 test_distributed_privacy.py::test_distributed_privacy_scan_survives_cold_majorities[monitor-{engine}]
+test_distributed_privacy.py::test_distributed_privacy_scan_survives_cold_majorities[redact_for_search_and_ai-{engine}]
 test_index_alias_qualification.py::test_index_alias_cutovers_during_ingestion_and_metadata_failover[{engine}]
 test_linear_merge.py::test_distributed_linear_merge[{engine}]
 test_metadata_mutation_discovery.py::test_sequence_receipt_recovers_lost_reply_on_cold_metadata_quorum[sequence_reply-{engine}]
