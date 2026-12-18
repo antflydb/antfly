@@ -1387,6 +1387,7 @@ def installed_worker_windows(attempts, observed, cuts):
 def checkpoint_work(path, *, cuts=None):
     """Summarize worker attempts independently of published byte totals."""
     replay_pressure = []
+    query_gap = []
     worker_failures = Counter()
     direct_outputs = []
     observed = Counter()
@@ -1622,6 +1623,12 @@ def checkpoint_work(path, *, cuts=None):
                 )
                 if match:
                     replay_pressure.append(int(match[1]))
+                gap = re.search(
+                    r"dense replay helpers query_gap_limit=1 available=[23] at_ns=([1-9]\d*)(?=\s|$)",
+                    line,
+                )
+                if gap:
+                    query_gap.append(int(gap[1]))
             if re.search(r"dense split capture prefix rows=[1-9]\d*(?=\s|$)", line):
                 counts["capture_prefix_reports"] = (
                     counts.get("capture_prefix_reports", 0) + 1
@@ -2040,6 +2047,7 @@ def checkpoint_work(path, *, cuts=None):
         "segment_output": segment_output(attempts, direct_outputs, observed),
         "installed_worker_windows": installed_worker_windows(attempts, observed, cuts),
         "replay_pressure_ns": replay_pressure,
+        "query_gap_ns": query_gap,
         "derived_worker_failures": dict(worker_failures),
         "watchdog_exits": shutdown_timeouts,
         "close_phases_ms": {
@@ -3010,7 +3018,17 @@ def worker_windows(
     if exposure:
         saturation["vector_probe"] = exposure[0]
         saturation["probe_by_prior_success"] = exposure[2]
-    if saturation["counts"] or exposure:
+    if ingestion_s is not None:
+        # Only guest observations entirely within the timed inserts can
+        # establish a policy effect. Exclude startup, drain and validation.
+        cuts_ns = [
+            t
+            for lo, hi, t in zip(lower, upper, guest, strict=True)
+            if 0 <= lo <= hi <= ingestion_s
+        ]
+        if len(cuts_ns) >= 2:
+            saturation["ingest_guest_ns"] = [cuts_ns[0], cuts_ns[-1]]
+    if saturation["counts"] or exposure or "ingest_guest_ns" in saturation:
         groups["saturation"] = saturation
     return groups
 
@@ -4414,6 +4432,7 @@ def grouped_reads(work):
 
 
 POLICY_PARENT = {
+    "query_scope": "storage_io",
     "flatten_scans": "flatten_defer",
     "flatten_stages": "flatten_scans",
     "flatten_inputs": "flatten_stages",
@@ -6035,6 +6054,29 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         report["review"].append("no_saving_" + field)
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
                     report["review"].append("missing_ordered_comparison")
+            elif arm == "query_scope":
+                bounds = (
+                    (m.get("worker_windows") or {})
+                    .get("saturation", {})
+                    .get("ingest_guest_ns")
+                )
+                triggered = bool(
+                    bounds
+                    and any(
+                        bounds[0] < t < bounds[1]
+                        for t in counters.get("query_gap_ns", ())
+                    )
+                )
+                for prior in ("shipping", "storage_io"):
+                    reference, stats = receipts[prior]
+                    if stats.get("checkpoint_work", {}).get("query_gap_ns"):
+                        report["review"].append("unexpected_query_gap_" + prior)
+                    if "_ranking_proof" not in reference or "_ranking_proof" not in r:
+                        report["review"].append(
+                            "missing_ordered_comparison_vs_" + prior
+                        )
+                    elif reference["_ranking_proof"] != r["_ranking_proof"]:
+                        report["review"].append("ordered_change_vs_" + prior)
             elif arm == "storage_io":
                 # An observation during seeding or reopen cannot establish
                 # contention while the insertion schedule was active.

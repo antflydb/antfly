@@ -8543,3 +8543,23 @@ skipped. Of 50 distinct saturated sets only one finished within one slot.
 The workload and replay phase vary across intervals. These observations
 justify tracing the files faulted outside builds before attributing all
 misses to checkpoints or enabling a rewrite policy by default.
+
+### Replay workers between interactive reads
+
+Compare `shipping`, `storage_io`, and `query_scope` on the same build and
+snapshot with asynchronous witnesses. Use `vdb_compare.py --policy query_scope`
+with all three receipts. The second arm bounds replay helpers when an
+interactive device request is active or queued. The third adds
+`ANTFLY_EXPERIMENT_REPLAY_QUERY_SCOPE=1` to that scheduler. An active query
+can suppress speculative replay workers between device requests. An already
+claimed vector finishes, and the replay caller continues processing the batch.
+The last query exit restores normal fan-out at the next dispatch.
+
+Require a logged reduction from two or three available participants to one
+strictly inside the guest-clock bounds for ingestion. The event is sampled
+at most once per second per resource manager. It measures dispatch capacity,
+not physical reads saved. A quiet workload, missing clock bounds or a log
+from recovery alone cannot qualify this policy. Compare ordered rankings,
+search skips, foreground latency and time through searchable convergence
+against both controls. A lower skip count bought by starving replay would
+fail the release criteria. The policy is disabled by default.

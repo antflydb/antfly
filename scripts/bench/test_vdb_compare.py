@@ -2152,6 +2152,41 @@ class CompareTests(unittest.TestCase):
                 compare(trials, policy="row_paired")["arms"]["row_paired"]["review"],
             )
 
+    def test_query_scope_requires_suppressed_helpers_inside_ingestion(self):
+        arms = comparison_arms(False, "query_scope")
+        self.assertEqual(arms, ("shipping", "storage_io", "query_scope"))
+        trials = {a: fixture(a) for a in arms}
+        ctrl, stats = trials["storage_io"]
+        ctrl.update(
+            baseline={"monotonic_ns": 100}, before_restart={"monotonic_ns": 600}
+        )
+        stats["checkpoint_work"] = {"replay_pressure_ns": [200]}
+        r, m = trials["query_scope"]
+
+        def issues():
+            return compare(trials, policy="query_scope")["arms"]["query_scope"][
+                "review"
+            ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            path.write_text(
+                "dense replay helpers query_gap_limit=1 available=3 at_ns=500\n"
+                "dense replay helpers query_gap_limit=1 available=1 at_ns=320\n"
+            )
+            m["checkpoint_work"] = checkpoint_work(path)
+            m["worker_windows"] = {"saturation": {"ingest_guest_ns": [200, 400]}}
+            self.assertIn("checkpoint_policy_not_exercised", issues())
+            path.write_text(
+                "dense replay helpers query_gap_limit=1 available=2 at_ns=350\n"
+            )
+            m["checkpoint_work"] = checkpoint_work(path)
+            self.assertEqual([], issues())
+            stats["checkpoint_work"]["query_gap_ns"] = [301]
+            self.assertIn("unexpected_query_gap_storage_io", issues())
+            ctrl["_ranking_proof"]["before"].reverse()
+            self.assertIn("ordered_change_vs_storage_io", issues())
+
     def test_replay_helpers_require_foreground_overlap_before_validation(self):
         trials = {arm: fixture(arm) for arm in ("shipping", "storage_io")}
         self.assertEqual(
@@ -4127,6 +4162,8 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(
                 result["building"]["write_interval"]["request_ms"]["max"], 1250
             )
+            bounds = worker_windows(root, "x", samples, ingestion_s=3.05)
+            self.assertEqual(bounds["saturation"]["ingest_guest_ns"], [100, 120])
             self.assertEqual(result["building"]["arrivals"], 2)
             self.assertEqual(result["building"]["errors"], 1)
             self.assertEqual(result["building"]["skips"], 1)
