@@ -2353,6 +2353,11 @@ class CompareTests(unittest.TestCase):
         from vdb_compare import replay_probe_series
 
         pair = deepcopy(trials)
+        pair[1][0].update(arm="coalesce_reopen", flags=arm_args("coalesce_reopen"))
+        self.assertIn(
+            "unmatched_recovered_prefix",
+            replay_probe_comparison(pair, "253:16")["review"],
+        )
         pair[1][0].update(arm="append_snapshot", flags=arm_args("append_snapshot"))
         review = replay_probe_comparison(pair, "253:16")["review"]
         self.assertIn("no_append_snapshot_during_ingestion", review)
@@ -4636,6 +4641,66 @@ class CompareTests(unittest.TestCase):
             self.assertNotIn("no_checkpoint_amplification_saving", issues())
             trials["shipping"][1]["checkpoint_work"] = checkpoint_work(path)
             self.assertIn("contaminated_wide_control", issues())
+
+    def test_reopen_delay_requires_verified_recovered_breadth_and_prefix_growth(self):
+        policy = "coalesce_reopen"
+        self.assertEqual(
+            arm_args(policy), ["-e", "ANTFLY_EXPERIMENT_COALESCE_REOPEN=1"]
+        )
+        trials = {a: fixture(a) for a in ("shipping", policy)}
+        for i, (_, m) in enumerate(trials.values()):
+            m.update(
+                checkpoint_bytes_per_row=500 - i,
+                completed_segment_bytes_per_row=510 - i,
+                rows_per_s_through_catchup=100 + i,
+                reads_per_row_through_validation=100 - i,
+                write_bytes_per_row_through_validation=600 - i,
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            seed = "generation=40 sequence=7819 kind=delta attempt=2_1"
+            log.write_text(
+                "\n".join(
+                    [
+                        f"dense posting checkpoint build started {seed} trigger=acceleration wal_prefix_bytes=52269102",
+                        f"dense checkpoint worker {seed} success=true build_wall_ns=1000",
+                        f"dense checkpoint handoff {seed} written_bytes=500 completed_wait_ns=40",
+                        f"dense posting checkpoint published {seed} bytes=500 wal_prefix_bytes=52269102",
+                    ]
+                )
+            )
+            trials["shipping"][1]["checkpoint_work"] = checkpoint_work(log)
+            tag = "generation=40 sequence=7825 kind=delta attempt=9_1"
+
+            def review(keys=4429, prior=52269102, seq=7819, written=500):
+                log.write_text(
+                    "\n".join(
+                        [
+                            f"dense posting checkpoint resumed {tag} deferred_prefix={prior} deferred_sequence={seq} recovered_keys={keys} recovered_nodes=8839",
+                            f"dense posting checkpoint build started {tag} wal_prefix_bytes=66269102",
+                            f"dense checkpoint worker {tag} success=true build_wall_ns=1000",
+                            f"dense checkpoint handoff {tag} written_bytes=500 completed_wait_ns=40",
+                            f"dense posting checkpoint published {tag} bytes={written} wal_prefix_bytes=66269102",
+                        ]
+                    )
+                )
+                m["checkpoint_work"] = checkpoint_work(log)
+                return compare(trials, policy=policy)["arms"][policy]["review"]
+
+            self.assertEqual(review(), [])
+            self.assertEqual(m["checkpoint_work"]["resumed_layouts"], {})
+            self.assertIn("unmatched_recovered_prefix", review(prior=52269103))
+            for kwargs in (
+                dict(keys=2946),
+                dict(keys="bad"),
+                dict(seq=7825),
+                dict(prior=1),
+                dict(prior=66269102),
+                dict(written=499),
+            ):
+                self.assertIn("checkpoint_policy_not_exercised", review(**kwargs))
+            m["reads_per_row_through_validation"] = 100
+            self.assertIn("no_saving_reads_per_row_through_validation", review())
 
     def test_defer_obsolete_requires_full_publication_of_a_larger_tail(self):
         self.assertEqual(

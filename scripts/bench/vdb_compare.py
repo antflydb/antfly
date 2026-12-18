@@ -586,6 +586,73 @@ def source_progress(
     return out
 
 
+def recovered_checkpoint_prefixes(attempts):
+    """Identify the sealed control prefix and the same prefix before deferral."""
+    prefixes = {"control": [], "held": []}
+    for (generation, sequence, kind, attempt), events in attempts.items():
+        if not attempt or any(
+            len(events.get(k, ())) != 1
+            for k in ("start", "worker", "handoff", "published")
+        ):
+            continue
+        start, worker, handoff, pub = (
+            events[k][0] for k in ("start", "worker", "handoff", "published")
+        )
+        if (
+            worker.get("success") != "true"
+            or not handoff.get("written_bytes", "").isdecimal()
+            or int(handoff["written_bytes"]) <= 0
+            or handoff["written_bytes"] != pub.get("bytes")
+            or start.get("wal_prefix_bytes") != pub.get("wal_prefix_bytes")
+        ):
+            continue
+        resumed = events.get("resumed", ())
+        if not resumed and kind == "delta" and start.get("trigger") == "acceleration":
+            label, seq, prefix = (
+                "control",
+                str(sequence),
+                start.get("wal_prefix_bytes", ""),
+            )
+        elif len(resumed) == 1 and resumed[0].get("recovered_keys", "0") != "0":
+            label, seq, prefix = (
+                "held",
+                resumed[0].get("deferred_sequence", ""),
+                resumed[0].get("deferred_prefix", ""),
+            )
+        else:
+            continue
+        if (
+            generation.isdecimal()
+            and sequence.isdecimal()
+            and seq.isdecimal()
+            and prefix.isdecimal()
+            and 32 * 2**20 <= int(prefix) < 64 * 2**20
+        ):
+            prefixes[label].append([int(generation), int(seq), int(prefix)])
+    return prefixes
+
+
+def reopen_effect(control, trial, findings):
+    counters = trial.get("checkpoint_work", {})
+    resumed = counters.get("reopened_layouts", {})
+    prior = control.get("checkpoint_work", {})
+    if prior.get("events", {}).get("wide_resumed"):
+        findings.append("contaminated_reopen_control")
+    count = sum(row["count"] for row in resumed.values())
+    if count != counters.get("events", {}).get("wide_resumed", 0):
+        findings.append("unmatched_deferred_checkpoint")
+    held = counters.get("recovered_prefixes", {}).get("held", [])
+    baseline = prior.get("recovered_prefixes", {}).get("control", [])
+    if (
+        not held
+        or len(held) != count
+        or len({tuple(prefix) for prefix in held}) != len(held)
+        or any(baseline.count(prefix) != 1 for prefix in held)
+    ):
+        findings.append("unmatched_recovered_prefix")
+    return resumed.get("advanced", {}).get("count", 0)
+
+
 def checkpoint_layouts(
     attempts,
     *,
@@ -594,6 +661,7 @@ def checkpoint_layouts(
     by_trigger=False,
     rows_only=False,
     resumed_only=False,
+    reopened_only=False,
     obsolete_only=False,
 ):
     """Account only for unambiguous, successful positive-prefix publications."""
@@ -673,6 +741,22 @@ def checkpoint_layouts(
                 continue
             held = int(held)
             held_seq = resumes[0].get("held_sequence", "")
+            recovered = resumes[0].get("recovered_keys", "0")
+            nodes = resumes[0].get("recovered_nodes", "0")
+            if not recovered.isdecimal() or not nodes.isdecimal():
+                continue
+            if reopened_only:
+                if (
+                    int(nodes) < 2
+                    or int(recovered) * 3 < int(nodes)
+                    or held
+                    or int(growth)
+                    or not build
+                    or kind not in ("full", "delta")
+                ):
+                    continue
+            elif int(recovered) or int(nodes):
+                continue
             prior = resumes[0].get("deferred_prefix", "")
             seq = resumes[0].get("deferred_sequence", "")
             current = start.get("sequence", "")
@@ -680,7 +764,9 @@ def checkpoint_layouts(
                 not prior.isdecimal()
                 or not seq.isdecimal()
                 or not current.isdecimal()
-                or not 64 * 2**20 <= int(prior) < (192 if held else 128) * 2**20
+                or not (32 if reopened_only else 64) * 2**20
+                <= int(prior)
+                < (64 if reopened_only else 192 if held else 128) * 2**20
                 or (
                     held
                     and (
@@ -2096,7 +2182,11 @@ def checkpoint_work(path, *, cuts=None):
         "published_patch_costs": published_patch_costs(attempts),
         "delta_threshold_coverage": delta_threshold_coverage(attempts),
         "matched_layouts": checkpoint_layouts(attempts),
+        "recovered_prefixes": recovered_checkpoint_prefixes(attempts),
         "resumed_layouts": checkpoint_layouts(attempts, resumed_only=True),
+        "reopened_layouts": checkpoint_layouts(
+            attempts, resumed_only=True, reopened_only=True
+        ),
         "resumed_obsolete_layouts": checkpoint_layouts(
             attempts, resumed_only=True, obsolete_only=True
         ),
@@ -4471,6 +4561,9 @@ def replay_probe_comparison(trials, device):
     issues = []
     if any(changes.values()):
         issues.append("changed_replacement_rankings")
+    if candidate["arm"] == "coalesce_reopen" and not quiet:
+        if not reopen_effect(control, trial, issues):
+            issues.append("checkpoint_policy_not_exercised")
     if candidate["arm"] == "append_snapshot" and not quiet:
         issues.extend(append_snapshot_issues(base, control, candidate, trial))
         if not replay_effect(trial, "append_snapshot"):
@@ -6301,6 +6394,16 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                                 report["review"].append(
                                     f"write_amplification_{field}_vs_{baseline}"
                                 )
+            elif arm == "coalesce_reopen":
+                resumed = counters.get("reopened_layouts", {})
+                report["reopened_layouts"] = resumed
+                triggered = reopen_effect(control, m, report["review"])
+                for field in (
+                    "write_bytes_per_row_through_validation",
+                    "reads_per_row_through_validation",
+                ):
+                    if not 0 < (m.get(field) or 0) < (control.get(field) or 0):
+                        report["review"].append("no_saving_" + field)
             elif arm in PLANNED_REWRITES:
                 triggered = planned_rewrite_effect(arm, receipts, report["review"])
             elif arm in (
@@ -6753,6 +6856,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             and policy
             in (
                 *PLANNED_REWRITES,
+                "coalesce_reopen",
                 "checkpoint_plan",
                 "broad",
                 "flat_base",

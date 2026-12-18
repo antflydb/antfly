@@ -166,3 +166,51 @@ test "checkpoint patch window full cost absorbs terminal suffix without delaying
     try std.testing.expectEqual(Mode.off, arm(.growing, t, 9, limit_bytes, 300 * sec).mode);
     try std.testing.expectEqual(0, full.deadline(9, full_bytes - 1, t + 120 * sec, t + 120 * sec));
 }
+
+// A fresh process can inherit a broad, searchable WAL below the idle
+// checkpoint floor. Give the first optional scan build one opportunity
+// to absorb source writes. The builder mutex owns this state. No timer
+// runs and no caller sleeps. An expired decision cannot be rearmed.
+pub const Reopen = struct {
+    started: ?u64 = null,
+    generation: u64 = 0,
+    expired: bool = false,
+
+    pub fn hold(self: *@This(), generation: u64, bytes: u64, recovered: u64, nodes: u64, last_commit: u64, now: u64) bool {
+        if (self.expired) return false;
+        if (self.started == null) {
+            if (bytes < min_bytes / 2 or bytes >= min_bytes or nodes < 2 or recovered < nodes / 3 + @intFromBool(nodes % 3 != 0)) return false;
+            self.generation = generation;
+            self.started = now;
+        }
+        const start = self.started.?;
+        if (self.generation != generation or bytes >= limit_bytes or now < start or last_commit > now or
+            now - start >= 30 * sec or now - @max(start, last_commit) >= 5 * sec)
+        {
+            self.expired = true;
+            return false;
+        }
+        return true;
+    }
+};
+
+test "checkpoint patch window coalesces recovered scan work once and bounds quiet and busy delay" {
+    const t = 120 * sec;
+    const bytes = 52_269_102;
+    var idle = Reopen{};
+    try std.testing.expect(!idle.hold(1, bytes, 2946, 8839, 0, t));
+    try std.testing.expect(!idle.hold(1, min_bytes, 4429, 8839, 0, t));
+    try std.testing.expect(!idle.hold(1, 0, 4429, 8839, 0, t));
+    try std.testing.expect(idle.hold(1, bytes, 4429, 8839, 0, t));
+    var busy = idle;
+    var switched = idle;
+    var pressure = idle;
+    try std.testing.expect(!idle.hold(1, bytes, 4429, 8839, 0, t + 5 * sec));
+    try std.testing.expect(!idle.hold(1, bytes, 4429, 8839, t + 6 * sec, t + 6 * sec));
+    try std.testing.expect(!switched.hold(2, bytes, 4429, 8839, t, t + sec));
+    try std.testing.expect(!pressure.hold(1, limit_bytes, 4429, 8839, t, t + sec));
+    for (1..31) |i| {
+        const at = t + i * sec;
+        try std.testing.expectEqual(i < 30, busy.hold(1, bytes + i * 1024 * 1024, 4429, 8839, at, at));
+    }
+}

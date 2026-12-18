@@ -4672,6 +4672,13 @@ const RowCheckpointSchedule = struct {
     rewrite_wal_generation: AtomicU64 = .init(0),
     rewrite_limit_bytes: AtomicU64 = .init(RewriteWindow.limit_bytes),
     rewrite: RewriteWindow = .{},
+    reopen: RewriteWindow.Reopen = .{},
+
+    fn deferRecoveredScan(self: *@This(), trigger: HBCIndex.CheckpointTrigger, generation: u64, wal: u64, recovered: u64, nodes: u64, at: u64) bool {
+        if (trigger != .acceleration and trigger != .idle_wal) return false;
+        if (self.last_checkpoint_activity.load(.acquire) != 0) return false;
+        return self.reopen.hold(generation, wal, recovered, nodes, self.last_commit.load(.acquire), at);
+    }
 
     fn armRewrite(self: *@This(), installed: u64, generation: u64, tail: u64, mode: RewriteWindow.Mode) void {
         // Let the first actual optional request record its deferred prefix.
@@ -9104,6 +9111,8 @@ pub const HBCIndex = struct {
     row_checkpoint_schedule: RowCheckpointSchedule = .{},
     // Serialized by experimental_posting_checkpoint_build_mu.
     wide_maintenance_deferred: ?struct {
+        recovered_keys: u64 = 0,
+        recovered_nodes: u64 = 0,
         held_above_delta: u64 = 0,
         held_sequence: u64 = 0,
         wal_generation: u64,
@@ -13601,11 +13610,21 @@ pub const HBCIndex = struct {
             source_generation.release();
             return error.PostingCheckpointSourceBoundaryMismatch;
         }
+        // Only already searchable recovered bases qualify. Never hold an
+        // explicit seal, a new base, a repair, or a WAL-driven checkpoint.
+        const delay_reopen = kind_override == null and !compact_obsolete_scans and
+            checkpoint.delta_segment_count < managedPostingMaxDeltaSegments and
+            posting_store.wal_committed_bytes < managedPostingDeltaCheckpointWalBytes and
+            root != null and root.?.recovered_scan_keys != 0 and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_COALESCE_REOPEN") and
+            root.?.vector_directory != null and root.?.vector_directory.?.entryCount() != 0 and
+            !self.generationRepairPending() and !self.treeLinkRepairPending() and
+            self.row_checkpoint_schedule.deferRecoveredScan(trigger, source_wal_generation, source_wal_bytes, root.?.recovered_scan_keys, source_generation.search_view.node_count, nowNs());
         const delay_rewrite = compact_obsolete_scans and kind_override == null and
             posting_store.wal_committed_bytes < managedPostingFullCheckpointWalBytes and
             self.row_checkpoint_schedule.rewrite.mode != .off and
             self.row_checkpoint_schedule.deferRewriteLocked(source_wal_generation, source_wal_bytes, trigger, nowNs());
-        if (delay_rewrite or (!compact_obsolete_scans and kind_override == null and
+        if (delay_reopen or delay_rewrite or (!compact_obsolete_scans and kind_override == null and
             (trigger == .idle_wal or trigger == .acceleration) and
             @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DEFER_WIDE_MAINTENANCE") and
             deferWideMaintenance(&self.row_checkpoint_schedule, trigger, source_wal_bytes, checkpoint.delta_segment_count, source_generation.search_view.node_count, source_generation.changed_scan_keys, nowNs())))
@@ -13614,6 +13633,8 @@ pub const HBCIndex = struct {
             // coalesced writes from the same work simply running later.
             if (self.wide_maintenance_deferred == null or self.wide_maintenance_deferred.?.wal_generation != source_wal_generation)
                 self.wide_maintenance_deferred = .{
+                    .recovered_keys = if (delay_reopen) root.?.recovered_scan_keys else 0,
+                    .recovered_nodes = if (delay_reopen) source_generation.search_view.node_count else 0,
                     .wal_generation = source_wal_generation,
                     .prefix = source_wal_bytes,
                     .sequence = source_sequence,
@@ -13798,8 +13819,8 @@ pub const HBCIndex = struct {
         if (self.wide_maintenance_deferred) |pending| {
             self.wide_maintenance_deferred = null;
             if (pending.wal_generation == source_wal_generation and pending.prefix <= build.flattened_wal_bytes and pending.sequence <= build.covered_source_sequence)
-                std.log.info("dense posting checkpoint resumed generation={} sequence={} kind={s} attempt={}_{} deferred_prefix={} deferred_sequence={} growth_window_ns={} held_above_delta={} held_sequence={}", .{
-                    build.segment_generation, build.covered_source_sequence, @tagName(build.kind), build.queued_ns, build.attempt, pending.prefix, pending.sequence, self.row_checkpoint_schedule.rewrite.extension_ns, pending.held_above_delta, pending.held_sequence,
+                std.log.info("dense posting checkpoint resumed generation={} sequence={} kind={s} attempt={}_{} deferred_prefix={} deferred_sequence={} growth_window_ns={} held_above_delta={} held_sequence={} recovered_keys={} recovered_nodes={}", .{
+                    build.segment_generation, build.covered_source_sequence, @tagName(build.kind), build.queued_ns, build.attempt, pending.prefix, pending.sequence, self.row_checkpoint_schedule.rewrite.extension_ns, pending.held_above_delta, pending.held_sequence, pending.recovered_keys, pending.recovered_nodes,
                 });
         }
         std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s} broad_rewrite={} broad_eligible={} changed_scan_keys={} node_count={} attempt={}_{} flat_eligible={}", .{
@@ -35541,6 +35562,22 @@ test "checkpoint patch window broad layout accepts sustained WAL inherited by ma
     }
     for ([_]HBCIndex.CheckpointTrigger{ .explicit, .row_ingest, .row_idle, .row_burst, .row_space, .obsolete, .readiness, .capacity }) |trigger|
         try std.testing.expect(!broadCheckpointPrefix(trigger, 175963095));
+}
+
+test "checkpoint patch window only delays first optional recovered scan" {
+    const sec = std.time.ns_per_s;
+    const start = 900 * sec;
+    var schedule = RowCheckpointSchedule{};
+    for ([_]HBCIndex.CheckpointTrigger{ .wal, .readiness, .capacity, .explicit, .obsolete, .row_ingest, .row_idle, .row_burst, .row_space }) |trigger|
+        try std.testing.expect(!schedule.deferRecoveredScan(trigger, 40, 52269102, 4429, 8839, start));
+    try std.testing.expect(schedule.reopen.started == null);
+    try std.testing.expect(schedule.deferRecoveredScan(.acceleration, 40, 52269102, 4429, 8839, start));
+    schedule.recordCommit(start + 4 * sec, false);
+    try std.testing.expect(schedule.deferRecoveredScan(.idle_wal, 40, 80 * 1024 * 1024, 4429, 8839, start + 7 * sec));
+    try std.testing.expect(!schedule.deferRecoveredScan(.idle_wal, 40, 80 * 1024 * 1024, 4429, 8839, start + 9 * sec));
+    var published = RowCheckpointSchedule{};
+    published.recordPublication(start, start + sec, 0);
+    try std.testing.expect(!published.deferRecoveredScan(.acceleration, 41, 52269102, 4429, 8839, start + 2 * sec));
 }
 
 test "checkpoint patch window counts recovered WAL shadows once across overlay and immutable root" {
