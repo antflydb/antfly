@@ -8315,25 +8315,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         down_bytes: usize,
     };
 
-    fn qualifiedMoeSlotLayout(request: *const ops.RunMoeBlockRequest) ?MoeSlotLayout {
-        if (request.hidden_size % 32 != 0 or request.inter_size % 32 != 0) return null;
-        const gate_row_bytes = std.math.mul(usize, request.hidden_size / 32, 18) catch return null;
-        const down_row_bytes = std.math.mul(usize, request.inter_size / 32, 18) catch return null;
-        const gate_bytes = std.math.mul(usize, request.inter_size, gate_row_bytes) catch return null;
-        const down_bytes = std.math.mul(usize, request.hidden_size, down_row_bytes) catch return null;
-        const twice_gate = std.math.mul(usize, gate_bytes, 2) catch return null;
-        const encoded_bytes = std.math.add(usize, twice_gate, down_bytes) catch return null;
-        const stride = std.mem.alignForward(usize, encoded_bytes, backend_contracts.A4bInferenceConfig.expert_arena_alignment);
-        return .{
-            .gate_offset = 0,
-            .up_offset = gate_bytes,
-            .down_offset = twice_gate,
-            .expert_stride = stride,
-            .gate_bytes = gate_bytes,
-            .down_bytes = down_bytes,
-        };
-    }
-
     fn packedMoeQ4Storage(tensor: CT, expert_count: usize) ?*const QuantizedStorage {
         const buf = toBuf(tensor);
         const storage = buf.quantized_storage orelse buf.runtime_quantized_storage orelse return null;
@@ -8561,27 +8542,26 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         );
     }
 
-    fn groupedQ4RoutedPrefill(self: *MetalCompute, request: *const ops.RunMoeBlockRequest) !?CT {
-        if (request.total < 2 or request.hidden_size != 2816 or
+    /// The tuned A4B grouped prefill schedule over routes chosen by the
+    /// generic selector (bound in place of its route slots), or null when the
+    /// geometry, formats or route binding do not fit it.
+    fn groupedQ4RoutedExperts(self: *MetalCompute, request: *const ops.MoeRoutedExpertsRequest) !?CT {
+        if (!moeTunedSchedulesEnabled() or request.total < 2 or request.hidden_size != 2816 or
             request.inter_size != 704 or request.num_experts != 128 or request.top_k != 8 or
             request.activation != .gelu_new) return null;
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
-        const streamed_request = if (self.data.a4b_inference) |config|
-            config.residency_mode == .streamed
-        else
-            false;
+        const streamed_request = if (self.data.a4b_inference) |config| config.residency_mode == .streamed else false;
         if (metal_runtime.antfly_metal_use_grouped_q4_routed_prefill(runtime, request.total, streamed_request) == 0) return null;
         if (metal_runtime.antfly_metal_supports_grouped_q4_routed_prefill(runtime) == 0) return null;
         const expert_scale = request.expert_scale orelse return null;
-        const trace_host = getenvBool("ANTFLY_INFERENCE_METAL_TRACE_ROUTED_PREFILL_HOST");
-        const start = if (trace_host) monotonicNowNs() else 0;
         const gate = (try self.ensurePackedMoeLinearDescriptor(request.w1, 2816, 704)) orelse return null;
         const up = (try self.ensurePackedMoeLinearDescriptor(request.w3, 2816, 704)) orelse return null;
         const down = (try self.ensurePackedMoeLinearDescriptor(request.w2, 704, 2816)) orelse return null;
-        const descriptors_ready = if (trace_host) monotonicNowNs() else 0;
         if (gate.format != .q4_0 or up.format != .q4_0 or down.format != .q4_0) return null;
-        const logits = toBuf(request.router_logits).metal_tensor orelse return null;
-        if (!logits.isDevice()) return null;
+        const ids = toBuf(request.route_ids).metal_tensor orelse return null;
+        const weights = toBuf(request.route_weights).metal_tensor orelse return null;
+        const route_count = request.total * request.top_k;
+        if (!ids.isDevice() or !weights.isDevice() or ids.elemCount() != route_count or weights.elemCount() != route_count) return null;
         const cb = self.computeBackend();
         var frame = try @import("../execution/submission.zig").Scope.begin(&cb);
         defer frame.deinit();
@@ -8590,15 +8570,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer self.retireTemporaryWorkspaceValue(&input);
         var scale = try self.ownedDeviceMetalTensorFromCt(expert_scale);
         defer self.retireTemporaryWorkspaceValue(&scale);
-        const inputs_ready = if (trace_host) monotonicNowNs() else 0;
-        if (!metal_runtime.decoderRuntimeSelectMoeRoutesBufferedDevice(self.provider_impl, request.layer_index, logits, request.total, 128, 8, request.router_logit_scale)) return error.A4bMetalRouteUnavailable;
-        const routes_encoded = if (trace_host) monotonicNowNs() else 0;
+        try ids.retainForActiveFrame();
+        try weights.retainForActiveFrame();
+        if (!metal_runtime.bindMoeRoutes(self.provider_impl, ids, weights, route_count)) return null;
+        defer metal_runtime.restoreMoeRoutes(self.provider_impl);
         var out = try metal_runtime.groupedQ4RoutedFfn(self.provider_impl, .{ gate, up, down }, request.total, request.activation, input, scale);
         errdefer self.retireFailedWorkspaceTensor(&out);
-        if (trace_host) std.debug.print(
-            "metal_routed_prefill_host: layer={d} rows={d} descriptors_ns={d} inputs_ns={d} route_encode_ns={d} ffn_encode_ns={d}\n",
-            .{ request.layer_index, request.total, descriptors_ready -| start, inputs_ready -| descriptors_ready, routes_encoded -| inputs_ready, monotonicNowNs() -| routes_encoded },
-        );
         try frame.finish();
         return try self.ctFromOwnedMetalTensor(out);
     }
@@ -8606,6 +8583,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// The resident mapped route for one token of a qualified A4B model, or
     /// null: the device-route ops serve only that contract.
     fn deviceRoutedA4bConfig(self: *MetalCompute, layer_index: usize, total: usize, num_experts: usize, top_k: usize) ?backend_contracts.A4bInferenceConfig {
+        if (!moeTunedSchedulesEnabled()) return null;
         const config = self.data.a4b_inference orelse return null;
         if (total != 1 or layer_index >= config.geometry.moe_layer_count or
             num_experts != config.geometry.expert_count or top_k != config.geometry.top_k) return null;
@@ -8617,6 +8595,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const route = resolveA4bMappedMoeRoute(config, layer_index, false, resident) catch return null;
         if (route != .resident) return null;
         return config;
+    }
+
+    /// ANTFLY_INFERENCE_MOE_TUNED_SCHEDULES=0 runs every MoE through the
+    /// generic routed experts (to measure a model's tuned schedule).
+    fn moeTunedSchedulesEnabled() bool {
+        return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_MOE_TUNED_SCHEDULES", true);
     }
 
     fn deviceRouteDecline(comptime op: []const u8, comptime reason: []const u8) void {
@@ -8690,8 +8674,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     /// Routes for any MoE without the resident A4B bundle (`lib/tile`
-    /// `route_select`): softmax or biased-sigmoid scoring, any expert count,
-    /// the per-expert scale folded into the weights.
+    /// `route_select`): softmax or biased-sigmoid scoring, any expert count.
     fn selectRoutesTensorPlain(self: *MetalCompute, request: *const ops.MoeSelectRoutesTensorRequest) !?ops.MoeRoutes {
         if (request.top_k == 0 or request.top_k > 8 or request.top_k > request.num_experts or
             (request.scoring == .biased_sigmoid and request.route_bias == null))
@@ -8711,9 +8694,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var bias: ?MetalTensor = null;
         defer if (bias) |*value| self.retireTemporaryWorkspaceValue(value);
         if (request.route_bias) |bias_ct| bias = try self.ownedDeviceMetalTensorFromCt(bias_ct);
-        var scale: ?MetalTensor = null;
-        defer if (scale) |*value| self.retireTemporaryWorkspaceValue(value);
-        if (request.expert_scale) |scale_ct| scale = try self.ownedDeviceMetalTensorFromCt(scale_ct);
+        // Metal applies a per-expert scale in the routed experts' reduction
+        // (the order its tuned schedules use), not in the weights.
         const route_count = request.total * request.top_k;
         const dims = [_]i32{ @intCast(request.total), @intCast(request.top_k) };
         var ids = try MetalTensor.deviceAllocatePhysicalWithAllocator(self.allocator, @ptrCast(runtime), route_count * @sizeOf(u32), .private, &dims, false);
@@ -8724,7 +8706,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var weights_live = true;
         defer if (weights_live) self.retireTemporaryWorkspaceValue(&weights);
         const frame_owned = try self.beginDeviceRouteFrame();
-        const selected = metal_runtime.decoderRuntimeRouteSelectDevice(self.provider_impl, request.scoring, logits, bias, scale, ids, weights, request.total, request.num_experts, request.top_k, request.router_logit_scale, request.route_scale);
+        const selected = metal_runtime.decoderRuntimeRouteSelectDevice(self.provider_impl, request.scoring, logits, bias, null, ids, weights, request.total, request.num_experts, request.top_k, request.router_logit_scale, request.route_scale);
         try self.endDeviceRouteFrame(frame_owned);
         if (!selected) {
             deviceRouteDecline("select", "plain-selector");
@@ -8741,8 +8723,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// The routed experts of any packed Q4_0/Q4_K/Q6_K MoE, the routes read
     /// on the device: gate and up through the routed row GEMV (each token's
     /// routes against its own input row), the gated activation, down per
-    /// route, then each token's route-weighted sum (the weights carry any
-    /// per-expert scale).
+    /// route, then each token's route-weighted sum with the optional
+    /// per-expert scale.
     const grouped_routed_min_tokens = 16;
 
     fn routedExpertsPlain(self: *MetalCompute, request: *const ops.MoeRoutedExpertsRequest) !?CT {
@@ -8803,15 +8785,22 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer self.retireTemporaryWorkspaceValue(&activated);
         var down_out = (try project(self, grouped, down, activated, ids, route_count, .per_route, request.inter_size, request.hidden_size)) orelse return null;
         defer self.retireTemporaryWorkspaceValue(&down_out);
-        // The selector folded any per-expert scale into the weights.
-        const summed = (try metal_runtime.decoderRuntimeMoeRouteReduceDevice(self.provider_impl, down_out, weights, request.total, k, request.hidden_size)) orelse return null;
+        var scale: ?MetalTensor = null;
+        defer if (scale) |*value| self.retireTemporaryWorkspaceValue(value);
+        if (request.expert_scale) |scale_ct| scale = try self.ownedDeviceMetalTensorFromCt(scale_ct);
+        const summed = (try metal_runtime.decoderRuntimeMoeRouteReduceDevice(self.provider_impl, down_out, weights, ids, scale, request.num_experts, request.total, k, request.hidden_size)) orelse return null;
         return self.takeTensor(summed);
     }
 
     fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const config = self.deviceRoutedA4bConfig(request.layer_index, request.total, request.num_experts, request.top_k) orelse
+        // Schedules: the tuned A4B mapped decode (one token, resident
+        // contract), the tuned A4B grouped prefill (its geometry), otherwise
+        // the generic routed experts.
+        const config = self.deviceRoutedA4bConfig(request.layer_index, request.total, request.num_experts, request.top_k) orelse {
+            if (request.total > 1) if (try self.groupedQ4RoutedExperts(request)) |out| return out;
             return self.routedExpertsPlain(request);
+        };
         if (request.activation != .gelu_new or request.hidden_size != config.geometry.hidden_size or
             request.inter_size != config.geometry.expert_intermediate_size)
         {
@@ -8874,502 +8863,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             deviceRouteDecline("experts", "mapped-forward");
             return null;
         };
-        return self.takeTensor(output);
-    }
-
-    fn runMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) anyerror!?CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (request.total > 1)
-            return self.groupedQ4RoutedPrefill(request);
-        const config = self.data.a4b_inference orelse return null;
-        const mapped_layer0 = getenvBool("ANTFLY_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_MOE");
-        const resident_mapped_requested = residentExpertsFeatureEnabled(
-            self,
-            "ANTFLY_METAL_ENABLE_A4B_RESIDENT_MAPPED_MOE",
-            "ANTFLY_METAL_DISABLE_A4B_RESIDENT_MAPPED_MOE",
-        );
-        const selected_page_mapped = getenvBool("ANTFLY_METAL_ENABLE_A4B_SELECTED_EXPERT_PAGE_MOE") and
-            !getenvBool("ANTFLY_METAL_DISABLE_A4B_SELECTED_EXPERT_PAGE_MOE");
-        const slot_arena = a4bExpertSlotArenaEnabled();
-        const contract_qualified = request.total == 1 and request.activation == .gelu_new and
-            request.layer_index < config.geometry.moe_layer_count and
-            request.hidden_size == config.geometry.hidden_size and
-            request.inter_size == config.geometry.expert_intermediate_size and
-            request.num_experts == config.geometry.expert_count and
-            request.top_k == config.geometry.top_k;
-        if (!contract_qualified) return null;
-        const mapped_route = try resolveA4bMappedMoeRoute(
-            config,
-            request.layer_index,
-            mapped_layer0,
-            resident_mapped_requested,
-        );
-        if (mapped_route == null and !selected_page_mapped and !slot_arena) return null;
-        const layout = qualifiedMoeSlotLayout(request) orelse return null;
-        if (layout.gate_bytes * 2 + layout.down_bytes != config.geometry.encoded_expert_bytes) return null;
-        const gate_storage = packedMoeQ4Storage(request.w1, request.num_experts) orelse return null;
-        const up_storage = packedMoeQ4Storage(request.w3, request.num_experts) orelse return null;
-        const down_storage = packedMoeQ4Storage(request.w2, request.num_experts) orelse return null;
-        const logits_buf = toBuf(request.router_logits);
-        const logits = logits_buf.metal_tensor orelse return null;
-        if (!logits.isDevice()) return null;
-
-        if (selected_page_mapped) {
-            self.timing_stats.a4b_moe_selected_page_attempts +|= 1;
-            const gate_source = metal_runtime.mappedMoeProjectionSource(
-                gate_storage,
-                request.hidden_size,
-                request.inter_size,
-                request.num_experts,
-            ) orelse {
-                self.timing_stats.a4b_moe_selected_page_failures +|= 1;
-                return error.A4bMetalRouteUnavailable;
-            };
-            const up_source = metal_runtime.mappedMoeProjectionSource(
-                up_storage,
-                request.hidden_size,
-                request.inter_size,
-                request.num_experts,
-            ) orelse {
-                self.timing_stats.a4b_moe_selected_page_failures +|= 1;
-                return error.A4bMetalRouteUnavailable;
-            };
-            const down_source = metal_runtime.mappedMoeProjectionSource(
-                down_storage,
-                request.inter_size,
-                request.hidden_size,
-                request.num_experts,
-            ) orelse {
-                self.timing_stats.a4b_moe_selected_page_failures +|= 1;
-                return error.A4bMetalRouteUnavailable;
-            };
-            const routes = (try moeSelectRoutesOp(
-                self,
-                request.layer_index,
-                request.router_logits,
-                request.total,
-                request.num_experts,
-                request.top_k,
-                request.router_logit_scale,
-                self.allocator,
-            )) orelse {
-                self.timing_stats.a4b_moe_selected_page_failures +|= 1;
-                return error.A4bMetalRouteUnavailable;
-            };
-            defer self.allocator.free(routes.expert_ids);
-            defer self.allocator.free(routes.route_weights);
-
-            var input = try self.ownedDeviceMetalTensorFromCt(request.input);
-            defer self.retireTemporaryWorkspaceValue(&input);
-            var scale: ?MetalTensor = null;
-            defer if (scale) |*value| value.deinit();
-            if (request.expert_scale) |scale_ct| scale = try self.ownedDeviceMetalTensorFromCt(scale_ct);
-            const fuse_gate_up = metal_runtime.mappedMoeProjectionSourcesCanFuse(
-                gate_source,
-                up_source,
-                request.inter_size,
-            );
-            const result = (try metal_runtime.decoderRuntimeMoeForwardQ4_0SelectedPagesDevice(
-                self.provider_impl,
-                request.layer_index,
-                gate_source,
-                up_source,
-                down_source,
-                routes.expert_ids,
-                input,
-                request.total,
-                request.hidden_size,
-                request.inter_size,
-                request.num_experts,
-                request.top_k,
-                request.activation,
-                fuse_gate_up,
-                scale,
-            )) orelse {
-                self.timing_stats.a4b_moe_selected_page_failures +|= 1;
-                return error.A4bMetalRouteDispatchFailed;
-            };
-            self.timing_stats.a4b_moe_selected_page_successes +|= 1;
-            self.timing_stats.a4b_moe_selected_page_logical_bytes +|= result.logical_weight_bytes;
-            self.timing_stats.a4b_moe_selected_page_mapped_bytes +|= result.mapped_page_bytes;
-            self.timing_stats.a4b_moe_selected_page_allocations +|= result.allocation_count;
-            return self.takeTensor(result.output);
-        }
-
-        if (mapped_route) |route| {
-            const gate_descriptor = (try self.ensurePackedMoeLinearDescriptor(
-                request.w1,
-                request.hidden_size,
-                request.inter_size,
-            )) orelse return error.A4bMetalRouteUnavailable;
-            const up_descriptor = (try self.ensurePackedMoeLinearDescriptor(
-                request.w3,
-                request.hidden_size,
-                request.inter_size,
-            )) orelse return error.A4bMetalRouteUnavailable;
-            const down_descriptor = (try self.ensurePackedMoeLinearDescriptor(
-                request.w2,
-                request.inter_size,
-                request.hidden_size,
-            )) orelse return error.A4bMetalRouteUnavailable;
-            const fuse_requested = switch (route) {
-                .resident => residentExpertsFeatureEnabled(
-                    self,
-                    "ANTFLY_METAL_ENABLE_A4B_FUSED_GATE_UP",
-                    "ANTFLY_METAL_DISABLE_A4B_FUSED_GATE_UP",
-                ),
-                .layer0 => false,
-            };
-            const fuse_gate_up = fuse_requested and mappedMoeGateUpCanFuse(
-                gate_descriptor,
-                up_descriptor,
-                request.inter_size,
-            );
-            self.noteA4bMappedMoeAttempt(route, fuse_gate_up);
-
-            self.timing_stats.a4b_moe_route_select_attempts += 1;
-            if (!metal_runtime.decoderRuntimeSelectMoeRoutesBufferedDevice(
-                self.provider_impl,
-                request.layer_index,
-                logits,
-                request.total,
-                request.num_experts,
-                request.top_k,
-                request.router_logit_scale,
-            )) {
-                self.timing_stats.a4b_moe_route_select_fallbacks += 1;
-                self.noteA4bMappedMoeFailure(route, fuse_gate_up);
-                return error.A4bMetalRouteUnavailable;
-            }
-            self.timing_stats.a4b_moe_route_select_successes += 1;
-
-            var input = try self.ownedDeviceMetalTensorFromCt(request.input);
-            defer self.retireTemporaryWorkspaceValue(&input);
-            var scale: ?MetalTensor = null;
-            defer if (scale) |*value| value.deinit();
-            if (request.expert_scale) |scale_ct| scale = try self.ownedDeviceMetalTensorFromCt(scale_ct);
-            const selected_expert_prefetch = route == .layer0 and
-                getenvBool("ANTFLY_METAL_ENABLE_A4B_LAYER0_SELECTED_EXPERT_PREFETCH");
-            if (selected_expert_prefetch) {
-                self.timing_stats.a4b_moe_mapped_layer0_selected_prefetch_attempts +|= 1;
-            }
-            const output = (try metal_runtime.decoderRuntimeMoeForwardQ4_0MappedDevice(
-                self.provider_impl,
-                request.layer_index,
-                gate_descriptor,
-                up_descriptor,
-                down_descriptor,
-                input,
-                request.total,
-                request.hidden_size,
-                request.inter_size,
-                request.num_experts,
-                request.top_k,
-                request.activation,
-                selected_expert_prefetch,
-                route.residencyPolicy(),
-                fuse_gate_up,
-                scale,
-            )) orelse {
-                if (selected_expert_prefetch) {
-                    self.timing_stats.a4b_moe_mapped_layer0_selected_prefetch_failures +|= 1;
-                }
-                self.noteA4bMappedMoeFailure(route, fuse_gate_up);
-                return error.A4bMetalRouteDispatchFailed;
-            };
-            if (selected_expert_prefetch) {
-                const selected_routes: u64 = @intCast(request.total * request.top_k);
-                self.timing_stats.a4b_moe_mapped_layer0_selected_prefetch_successes +|= 1;
-                self.timing_stats.a4b_moe_mapped_layer0_selected_prefetch_logical_bytes +|=
-                    selected_routes *| config.geometry.encoded_expert_bytes;
-            }
-            self.noteA4bMappedMoeSuccess(route, fuse_gate_up);
-            return self.takeTensor(output);
-        }
-        if (!slot_arena) return null;
-
-        self.timing_stats.a4b_moe_slot_arena_attempts += 1;
-        if (self.a4b_moe_checkpoint_active and !self.a4b_moe_synchronized_replay) {
-            self.timing_stats.a4b_moe_route_select_attempts += 1;
-            if (!metal_runtime.decoderRuntimeSelectMoeRoutesOptimisticDevice(
-                self.provider_impl,
-                request.layer_index,
-                logits,
-                request.total,
-                request.num_experts,
-                request.top_k,
-                request.router_logit_scale,
-            )) {
-                self.timing_stats.a4b_moe_route_select_fallbacks += 1;
-                self.timing_stats.a4b_moe_slot_arena_failures += 1;
-                return error.A4bMetalRouteUnavailable;
-            }
-            self.timing_stats.a4b_moe_route_select_successes += 1;
-            var input = try self.ownedDeviceMetalTensorFromCt(request.input);
-            defer self.retireTemporaryWorkspaceValue(&input);
-            var scale: ?MetalTensor = null;
-            defer if (scale) |*value| value.deinit();
-            if (request.expert_scale) |scale_ct| scale = try self.ownedDeviceMetalTensorFromCt(scale_ct);
-            const output = (try metal_runtime.decoderRuntimeMoeForwardQ4_0SlotsDevice(
-                self.provider_impl,
-                request.layer_index,
-                input,
-                request.total,
-                request.hidden_size,
-                request.inter_size,
-                request.num_experts,
-                request.top_k,
-                request.activation,
-                scale,
-            )) orelse {
-                self.timing_stats.a4b_moe_slot_arena_failures += 1;
-                return error.A4bMetalRouteDispatchFailed;
-            };
-            self.timing_stats.a4b_moe_slot_arena_successes += 1;
-            return self.takeTensor(output);
-        }
-        const trace_staging = getenvBool("ANTFLY_INFERENCE_METAL_TRACE_SLOT_STAGING");
-        const route_started = if (trace_staging) monotonicNowNs() else 0;
-        const routes = (try moeSelectRoutesOp(
-            self,
-            request.layer_index,
-            request.router_logits,
-            request.total,
-            request.num_experts,
-            request.top_k,
-            request.router_logit_scale,
-            self.allocator,
-        )) orelse {
-            self.timing_stats.a4b_moe_slot_arena_failures += 1;
-            return error.A4bMetalRouteUnavailable;
-        };
-        defer self.allocator.free(routes.expert_ids);
-        defer self.allocator.free(routes.route_weights);
-
-        const route_ready = if (trace_staging) monotonicNowNs() else 0;
-        if (!metal_runtime.decoderRuntimePrepareMoeQ4_0SlotArena(
-            self.provider_impl,
-            request.layer_index,
-            config.expert_cache_slots,
-            layout.expert_stride,
-            layout.gate_offset,
-            layout.up_offset,
-            layout.down_offset,
-            request.hidden_size,
-            request.inter_size,
-        )) {
-            self.timing_stats.a4b_moe_slot_arena_failures += 1;
-            return error.A4bMetalRouteUnavailable;
-        }
-        if (self.a4b_expert_slot_arena == null) {
-            self.a4b_expert_slot_arena = runtime_root.moe.expert_slot_arena.ExpertSlotArena.init(config.expert_cache_slots) catch {
-                self.timing_stats.a4b_moe_slot_arena_failures += 1;
-                return error.A4bMetalRouteUnavailable;
-            };
-        }
-        const arena = &self.a4b_expert_slot_arena.?;
-        const prior_layer = arena.snapshotLayer(request.layer_index) catch {
-            self.timing_stats.a4b_moe_slot_arena_failures += 1;
-            return error.A4bMetalRouteUnavailable;
-        };
-        const observation = arena.observeRoute(
-            request.layer_index,
-            request.num_experts,
-            routes.expert_ids[0..request.top_k],
-        ) catch {
-            self.timing_stats.a4b_moe_slot_arena_failures += 1;
-            return error.A4bMetalRouteUnavailable;
-        };
-
-        var misses: [runtime_root.moe.expert_slot_arena.max_route_width]MoeSlotMiss = undefined;
-        var miss_count: usize = 0;
-        for (routes.expert_ids[0..request.top_k], 0..) |expert, route_index| {
-            if (!observation.repaired[route_index]) continue;
-            misses[miss_count] = .{ .expert = expert, .slot = observation.route_slots[route_index] };
-            miss_count += 1;
-        }
-        std.debug.assert(miss_count == observation.miss_count);
-        const selected_misses = misses[0..miss_count];
-        const ordered_staging = getenvBool("ANTFLY_INFERENCE_METAL_ORDERED_SLOT_STAGING");
-        if (ordered_staging) std.sort.insertion(MoeSlotMiss, selected_misses, {}, MoeSlotMiss.lessThan);
-
-        var repaired_slots: [runtime_root.moe.expert_slot_arena.max_route_width]u32 = undefined;
-        const repaired_count = selected_misses.len;
-        const upload_len = std.math.mul(usize, repaired_count, layout.expert_stride) catch {
-            arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-            return error.OutOfMemory;
-        };
-        const staging_started = if (trace_staging) monotonicNowNs() else 0;
-        const direct_staging = getenvBool("ANTFLY_INFERENCE_METAL_DIRECT_SLOT_STAGING");
-        const wide_range_staging = getenvBool("ANTFLY_INFERENCE_METAL_WIDE_EXPERT_RANGE_FILE_SLOT_STAGING");
-        const expert_range_staging = wide_range_staging or getenvBool("ANTFLY_INFERENCE_METAL_EXPERT_RANGE_FILE_SLOT_STAGING");
-        const expert_range_reader_limit: usize = if (wide_range_staging and repaired_count >= 4) 4 else 2;
-        var file_source: ?MoeStagingFile = blk: {
-            if (upload_len == 0 or (!expert_range_staging and !getenvBool("ANTFLY_INFERENCE_METAL_FILE_SLOT_STAGING"))) break :blk null;
-            const store = self.data.tensor_store orelse break :blk null;
-            const file = store.primaryGgufMapping() orelse break :blk null;
-            break :blk .{ .bytes = file.bytes, .fd = file.fd };
-        };
-        const staging_file = if (file_source) |*file| file else null;
-        const runtime = self.provider_impl.raw_decode_runtime.?;
-        const staging = if (direct_staging and upload_len != 0)
-            metal_runtime.antfly_metal_buffer_alloc_fresh(runtime, upload_len, 0)
-        else
-            null;
-        defer if (staging) |handle| metal_runtime.antfly_metal_buffer_release(handle);
-        const mapped = if (staging) |handle| metal_runtime.antfly_metal_buffer_contents(handle) else null;
-        const host = if (mapped == null and upload_len != 0)
-            self.allocator.alloc(u8, upload_len) catch |err| {
-                arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-                return err;
-            }
-        else
-            null;
-        defer if (host) |bytes| self.allocator.free(bytes);
-        const upload: []u8 = if (mapped) |ptr|
-            @as([*]u8, @ptrCast(ptr))[0..upload_len]
-        else
-            host orelse &.{};
-        const parallel_staging = blk: {
-            if (repaired_count < 2 or (!expert_range_staging and !getenvBool("ANTFLY_INFERENCE_METAL_PARALLEL_FILE_SLOT_STAGING"))) break :blk false;
-            const file = staging_file orelse break :blk false;
-            const io = self.io orelse break :blk false;
-            const batch = MoeSlotPackBatch{
-                .layout = layout,
-                .hidden_size = request.hidden_size,
-                .inter_size = request.inter_size,
-                .misses = selected_misses,
-                .upload = upload,
-                .gate = gate_storage,
-                .up = up_storage,
-                .down = down_storage,
-            };
-            const filled = if (expert_range_staging)
-                batch.fillByExpertRange(file, io, expert_range_reader_limit)
-            else
-                batch.fillParallel(file, io);
-            break :blk filled catch |err| {
-                arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-                return err;
-            };
-        };
-        if (!parallel_staging) {
-            for (selected_misses, 0..) |miss, index| {
-                const expert = miss.expert;
-                const base = index * layout.expert_stride;
-                copyPackedMoeQ4Projection(
-                    gate_storage,
-                    expert,
-                    request.hidden_size,
-                    request.inter_size,
-                    upload[base + layout.gate_offset ..][0..layout.gate_bytes],
-                    direct_staging or ordered_staging,
-                    staging_file,
-                ) catch |err| {
-                    arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-                    return err;
-                };
-                copyPackedMoeQ4Projection(
-                    up_storage,
-                    expert,
-                    request.hidden_size,
-                    request.inter_size,
-                    upload[base + layout.up_offset ..][0..layout.gate_bytes],
-                    direct_staging or ordered_staging,
-                    staging_file,
-                ) catch |err| {
-                    arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-                    return err;
-                };
-                copyPackedMoeQ4Projection(
-                    down_storage,
-                    expert,
-                    request.inter_size,
-                    request.hidden_size,
-                    upload[base + layout.down_offset ..][0..layout.down_bytes],
-                    direct_staging or ordered_staging,
-                    staging_file,
-                ) catch |err| {
-                    arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-                    return err;
-                };
-                @memset(upload[base + layout.down_offset + layout.down_bytes .. base + layout.expert_stride], 0);
-            }
-        }
-        for (selected_misses, 0..) |miss, index| repaired_slots[index] = miss.slot;
-        const staging_packed = if (trace_staging) monotonicNowNs() else 0;
-        if (trace_staging) {
-            if (parallel_staging) {
-                std.debug.print("metal_slot_file_parallel: layer={d} misses={d}\n", .{ request.layer_index, repaired_count });
-                if (expert_range_staging) std.debug.print(
-                    "metal_slot_file_expert_ranges: layer={d} misses={d} reader_limit={d}\n",
-                    .{ request.layer_index, repaired_count, expert_range_reader_limit },
-                );
-            }
-            if (staging_file) |file| std.debug.print(
-                "metal_slot_file_staging: layer={d} bytes_read={d}\n",
-                .{ request.layer_index, file.bytes_read },
-            );
-        }
-        if (shouldPublishMoeSlotDirectory(
-            repaired_count,
-            self.a4b_moe_slot_directory_published[request.layer_index],
-        )) {
-            if (!self.publishMoeSlotDirectory(arena, request.layer_index, request.num_experts)) {
-                arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-                self.a4b_moe_slot_directory_published[request.layer_index] = false;
-                self.timing_stats.a4b_moe_slot_map_publish_failures += 1;
-                self.timing_stats.a4b_moe_slot_arena_failures += 1;
-                return error.A4bMetalRouteUnavailable;
-            }
-            self.a4b_moe_slot_directory_published[request.layer_index] = true;
-            self.timing_stats.a4b_moe_slot_map_publications += 1;
-        }
-        const directory_ready = if (trace_staging) monotonicNowNs() else 0;
-        if (repaired_count != 0 and !metal_runtime.decoderRuntimeUploadMoeQ4_0Slots(
-            self.provider_impl,
-            request.layer_index,
-            repaired_slots[0..repaired_count],
-            upload,
-            layout.expert_stride,
-            if (mapped != null) staging else null,
-        )) {
-            arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-            self.a4b_moe_slot_directory_published[request.layer_index] =
-                self.publishMoeSlotDirectory(arena, request.layer_index, request.num_experts);
-            self.timing_stats.a4b_moe_slot_arena_failures += 1;
-            return error.A4bMetalRouteDispatchFailed;
-        }
-        if (repaired_count != 0) self.timing_stats.a4b_moe_slot_upload_batches += 1;
-        self.timing_stats.a4b_moe_slot_uploads += repaired_count;
-        self.timing_stats.a4b_moe_slot_upload_bytes += upload.len;
-
-        if (trace_staging) std.debug.print(
-            "metal_slot_staging: layer={d} hits={d} misses={d} bytes={d} direct={} pack_ns={d} directory_ns={d} upload_ns={d} ordered={} route_select_ns={d} slot_prepare_ns={d}\n",
-            .{ request.layer_index, request.top_k - repaired_count, repaired_count, upload.len, mapped != null, staging_packed -| staging_started, directory_ready -| staging_packed, monotonicNowNs() -| directory_ready, ordered_staging, route_ready -| route_started, staging_started -| route_ready },
-        );
-
-        var input = try self.ownedDeviceMetalTensorFromCt(request.input);
-        defer self.retireTemporaryWorkspaceValue(&input);
-        var scale: ?MetalTensor = null;
-        defer if (scale) |*value| value.deinit();
-        if (request.expert_scale) |scale_ct| scale = try self.ownedDeviceMetalTensorFromCt(scale_ct);
-        const output = (try metal_runtime.decoderRuntimeMoeForwardQ4_0SlotsDevice(
-            self.provider_impl,
-            request.layer_index,
-            input,
-            request.total,
-            request.hidden_size,
-            request.inter_size,
-            request.num_experts,
-            request.top_k,
-            request.activation,
-            scale,
-        )) orelse {
-            self.timing_stats.a4b_moe_slot_arena_failures += 1;
-            return error.A4bMetalRouteDispatchFailed;
-        };
-        self.timing_stats.a4b_moe_slot_arena_successes += 1;
         return self.takeTensor(output);
     }
 
@@ -42193,7 +41686,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.moeLinearNoBiasPair = moeLinearNoBiasPairOp;
         vt.moeScatterAdd = moeScatterAddOp;
         vt.moeSelectRoutes = moeSelectRoutesOp;
-        vt.runMoeBlock = runMoeBlockOp;
         vt.moeSelectRoutesTensor = moeSelectRoutesTensorOp;
         vt.moeRoutedExperts = moeRoutedExpertsOp;
         vt.prewarmA4bMappedLayer0 = prewarmA4bMappedLayer0Op;
@@ -51038,22 +50530,6 @@ test "metal_compute: primitive tanh saturates large finite inputs" {
         try std.testing.expect(std.math.isFinite(actual_value));
         try std.testing.expectApproxEqAbs(expected_value, actual_value, 1e-5);
     }
-}
-
-test "metal_compute: qualified A4B slot layout is bounded and page aligned" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-
-    var request: ops.RunMoeBlockRequest = undefined;
-    request.hidden_size = 2816;
-    request.inter_size = 704;
-    const layout = MetalCompute.qualifiedMoeSlotLayout(&request) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(usize, 0), layout.gate_offset);
-    try std.testing.expectEqual(@as(usize, 1_115_136), layout.gate_bytes);
-    try std.testing.expectEqual(@as(usize, 2_230_272), layout.down_offset);
-    try std.testing.expectEqual(@as(usize, 1_115_136), layout.down_bytes);
-    try std.testing.expectEqual(@as(usize, 3_358_720), layout.expert_stride);
-    try std.testing.expectEqual(@as(usize, 0), layout.expert_stride % (16 * 1024));
-    try std.testing.expectEqual(@as(usize, 806_092_800), layout.expert_stride * 8 * 30);
 }
 
 test "metal_compute: streamed A4B policy rejects implicit mapped residency" {

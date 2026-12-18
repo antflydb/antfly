@@ -1885,14 +1885,6 @@ fn launchA4bTopK(self: *CudaCompute, ids: buffer_mod.DeviceBuffer, weights: buff
     try self.kernels.launchMoeTopKRowsF32(&self.ctx, ids, weights, router_logits.buffer, try expertScaleBuffer(expert_scale_ct, num_experts), total, num_experts, top_k, logit_scale);
 }
 
-pub fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) anyerror!?CT {
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    const shape: A4bRequestShape = .{ .layer_index = request.layer_index, .total = request.total, .hidden_size = request.hidden_size, .inter_size = request.inter_size, .num_experts = request.num_experts, .top_k = request.top_k, .activation = request.activation };
-    const runtime = (try a4bRuntimeFor(self, shape)) orelse return null;
-    try launchA4bTopK(self, runtime.scratch.ids, runtime.scratch.weights, request.router_logits, request.expert_scale, request.total, request.num_experts, request.top_k, request.router_logit_scale);
-    return try a4bRoutedExperts(self, runtime, shape, request.input, runtime.scratch.ids, runtime.scratch.weights);
-}
-
 /// Device route selection under the qualified A4B schedule, or null.
 pub fn a4bScheduleSelectRoutes(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));

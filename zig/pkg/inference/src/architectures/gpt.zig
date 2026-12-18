@@ -12948,7 +12948,7 @@ fn moeFeedForwardInner(
     // Backends own the exact activation/geometry qualification for this
     // optional whole-MoE contract. In particular, qualified Gemma A4B uses
     // gelu_new rather than SiLU.
-    if (cb.kind() != .graph and cb.vtable.runMoeBlock != null) {
+    if (cb.kind() != .graph and cb.vtable.moeRoutedExperts != null) {
         const trace_moe_weights = total > 1 and cb.kind() == .metal and getenvBool("ANTFLY_INFERENCE_METAL_TRACE_ROUTED_PREFILL_HOST");
         const weights_start = if (trace_moe_weights) monotonicNowNs() else 0;
         const w1 = try optionalMoeExpertWeight(cb, config, layer, 0, "w1", name_buf);
@@ -12989,28 +12989,11 @@ fn moeFeedForwardInner(
                 if (skip_shared_expert) return routed_output;
                 return maybeAddSharedExpert(cb, allocator, config, input, routed_output, total, layer, name_buf);
             }
-            if (try cb.runMoeBlock(&.{
-                .layer_index = layer,
-                .input = input,
-                .router_logits = router_logits_ct,
-                .w1 = w1.?,
-                .w3 = w3.?,
-                .w2 = w2.?,
-                .expert_scale = expert_scale_ct,
-                .total = total,
-                .hidden_size = hidden_size,
-                .inter_size = inter_size,
-                .num_experts = num_experts,
-                .top_k = top_k,
-                .router_logit_scale = router_logit_scale,
-                .activation = decoderRuntimeActivationKind(config.activation),
-            })) |routed_output| {
-                if (skip_shared_expert) return routed_output;
-                return maybeAddSharedExpert(cb, allocator, config, input, routed_output, total, layer, name_buf);
-            }
-            // No tuned schedule: the generic device-routed experts (any
-            // packed Q4_0/Q4_K/Q6_K geometry; grouped tiles for prompts).
-            // ANTFLY_GPT_HOST_MOE_ROUTES=1 keeps host routing.
+            // Device-routed experts: the backend picks a model's tuned
+            // schedule (A4B's mapped decode and grouped prefill) or the
+            // generic routed experts (any packed Q4_0/Q4_K/Q6_K geometry,
+            // grouped tiles for prompts). ANTFLY_GPT_HOST_MOE_ROUTES=1 keeps
+            // host routing.
             if (!platform.env.getenvBool("ANTFLY_GPT_HOST_MOE_ROUTES")) {
                 if (try cb.moeDeviceRouted(&moe_request)) |routed_output| {
                     if (skip_shared_expert) return routed_output;
@@ -15721,7 +15704,6 @@ test "host grouped MoE result is accumulated once with and without request routi
     var compute = native_compute_mod.NativeCompute.init(allocator, &store, null);
     defer compute.deinit();
     var table = native_compute_mod.vtable_impl;
-    table.runMoeBlock = null;
     table.moeScatterAdd = null;
     table.moeLinearNoBiasPair = null;
     table.moeLinearNoBias = struct {

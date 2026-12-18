@@ -74,6 +74,15 @@ const SelectionQueryEntry = struct {
     }
 };
 
+var next_batch_identity = std.atomic.Value(u64).init(1);
+
+/// A decode state's process-unique identity, assigned on first use.
+pub fn batchIdentity(state: *const NativeDecodeState) u64 {
+    const mutable = @constCast(state);
+    if (mutable.batch_identity == 0) mutable.batch_identity = next_batch_identity.fetchAdd(1, .monotonic);
+    return mutable.batch_identity;
+}
+
 pub const NativeDecodeState = struct {
     /// Synchronous borrow from this PAGE's primary host admission.
     packed_host_credit: ?@import("packed_host_loan.zig").PageCredit = null,
@@ -119,6 +128,9 @@ pub const NativeDecodeState = struct {
     qwen3vl_decode_positions: [3]u32 = .{ 0, 0, 0 },
     qwen3vl_text_only: bool = false,
     selection_capture_enabled: bool = false,
+    /// Process-unique identity for caches that outlive one request (the
+    /// shared planned batch); assigned on first use, never reused.
+    batch_identity: u64 = 0,
     selection_queries: std.ArrayListUnmanaged(SelectionQueryEntry) = .empty,
     selection_protected_spans: []const runtime.kv.selection.ProtectedSpan = &.{},
 

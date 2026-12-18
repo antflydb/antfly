@@ -12433,13 +12433,16 @@ template<bool BiasedSigmoid> static __device__ __forceinline__ void antfly_route
         weights[(unsigned long long)row * top_k + slot] = w[slot] * norm * (expert_scale ? expert_scale[e] : 1.0f);
     }
 }
-static __device__ __forceinline__ void antfly_route_reduce_value(const float *route_output, const float *weights, float *output, unsigned int rows, unsigned int top_k, unsigned int dim, unsigned int index) {
+// With `expert_scale`, each route output is first scaled by its expert's
+// scale: ((out * scale) * weight), the order the A4B schedules use.
+static __device__ __forceinline__ void antfly_route_reduce_value(const float *route_output, const float *weights, const unsigned int *ids, const float *expert_scale, float *output, unsigned int rows, unsigned int top_k, unsigned int dim, unsigned int index) {
     if (index >= rows * dim) return;
     const unsigned int row = index / dim; const unsigned int col = index - row * dim;
     float value = 0.0f;
     for (unsigned int j = 0u; j < top_k; ++j) {
         const unsigned int route = row * top_k + j;
-        value += route_output[(unsigned long long)route * dim + col] * weights[route];
+        const float out = route_output[(unsigned long long)route * dim + col];
+        value += (expert_scale ? out * expert_scale[ids[route]] : out) * weights[route];
     }
     output[index] = value;
 }
@@ -12454,7 +12457,7 @@ extern "C" __global__ void antfly_route_select_biased_sigmoid(const float *logit
     antfly_route_select_row<true>(logits, bias, expert_scale, ids, weights, blockIdx.x, experts, top_k, logit_scale, route_scale, threadIdx.x & 31u);
 }
 extern "C" __global__ void antfly_route_reduce(const float *route_output, const float *weights, float *output, unsigned int rows, unsigned int top_k, unsigned int dim) {
-    antfly_route_reduce_value(route_output, weights, output, rows, top_k, dim, blockIdx.x * blockDim.x + threadIdx.x);
+    antfly_route_reduce_value(route_output, weights, nullptr, nullptr, output, rows, top_k, dim, blockIdx.x * blockDim.x + threadIdx.x);
 }
 // tile-codegen:end routing.route_select family
 // tile-codegen:begin projection.quant_matmul family (do not edit; run: zig build tile-kernel-codegen -- --write)

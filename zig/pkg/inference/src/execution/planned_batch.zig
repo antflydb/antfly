@@ -40,7 +40,9 @@ pub const PlannedBatch = struct {
     plan: *plan_mod.PlanCompute,
     caches: std.AutoHashMapUnmanaged(Key, *gpt_arch.PlainKvCache) = .empty,
 
-    const Key = struct { manager: usize, sequence: runtime.kv.manager.SequenceId };
+    /// A decode state's process-unique identity: manager addresses and
+    /// sequence ids recur across requests.
+    const Key = u64;
 
     pub fn create(allocator: std.mem.Allocator, cb: ComputeBackend) !*PlannedBatch {
         const self = try allocator.create(PlannedBatch);
@@ -79,7 +81,7 @@ pub const PlannedBatch = struct {
 
     fn cacheFor(self: *PlannedBatch, config: *const gpt_mod.Config, state: anytype) !*gpt_arch.PlainKvCache {
         const manager = state.kv_manager.?;
-        const key: Key = .{ .manager = @intFromPtr(manager), .sequence = state.sequence_id.? };
+        const key: Key = @import("decode_state_runtime.zig").batchIdentity(state);
         if (self.caches.get(key)) |cache| return cache;
         const cache = try self.allocator.create(gpt_arch.PlainKvCache);
         errdefer self.allocator.destroy(cache);

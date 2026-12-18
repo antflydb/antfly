@@ -55,7 +55,6 @@ const gemma4MtpMaskedSelectFromHidden = gemma4_family.gemma4MtpMaskedSelectFromH
 const gemma4MtpMaskedArgmax = gemma4_family.gemma4MtpMaskedArgmax;
 const gemma4MtpVerifyCommitDeviceResult = gemma4_family.gemma4MtpVerifyCommitDeviceResult;
 const gemma4VisionNormRope = gemma4_family.gemma4VisionNormRope;
-const runA4bMoeBlockOp = gemma4_family.runA4bMoeBlockOp;
 const glideGatedFfnNoBias = glide_family.glideGatedFfnNoBias;
 const glideEncoderSegmentAttention = glide_family.glideEncoderSegmentAttention;
 const glideSegmentAttentionGrouped = glide_family.glideSegmentAttentionGrouped;
@@ -29638,7 +29637,7 @@ fn launchKQuantQ8_1Row(self: *CudaCompute, q6: bool, dst: buffer_mod.DeviceBuffe
 /// otherwise `lib/tile` `route_select` (softmax or biased-sigmoid scoring,
 /// the per-expert scale folded into the route weights).
 fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
-    if (try gemma4_family.a4bScheduleSelectRoutes(ctx, request)) |routes| return routes;
+    if (moeTunedSchedulesEnabled()) if (try gemma4_family.a4bScheduleSelectRoutes(ctx, request)) |routes| return routes;
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (request.total == 0 or request.top_k == 0 or request.top_k > 8 or request.top_k > request.num_experts or
         (request.scoring == .biased_sigmoid and request.route_bias == null)) return null;
@@ -29676,6 +29675,12 @@ fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesT
 }
 
 const grouped_routed_min_tokens = 16;
+
+/// ANTFLY_INFERENCE_MOE_TUNED_SCHEDULES=0 runs every MoE through the generic
+/// routed experts (to measure a model's tuned schedule).
+fn moeTunedSchedulesEnabled() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_MOE_TUNED_SCHEDULES", true);
+}
 
 /// Prompt-sized Q4_K/Q6_K projections through the WMMA tiles
 /// (`quant_matmul`) instead of the per-value tile kernels.
@@ -29758,7 +29763,7 @@ fn routedRowFormat(tensor: *const CudaTensor) ?kernels_mod.KernelModule.RoutedRo
 /// per route and the weighted route sum. Route weights already carry any
 /// per-expert scale.
 fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
-    if (try gemma4_family.a4bScheduleRoutedExperts(ctx, request)) |output| return output;
+    if (moeTunedSchedulesEnabled()) if (try gemma4_family.a4bScheduleRoutedExperts(ctx, request)) |output| return output;
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const k = request.top_k;
     const routes = try checkedMul(request.total, k);
@@ -36624,7 +36629,6 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .linearTriple = &linearTriple,
     .runGatedFfnResidual = &runGatedFfnResidualOp,
     .runGatedDecoderBlock = &runGatedDecoderBlockOp,
-    .runMoeBlock = &runA4bMoeBlockOp,
     .moeSelectRoutesTensor = &moeSelectRoutesTensorOp,
     .moeRoutedExperts = &moeRoutedExpertsOp,
     .runAttentionOutputResidual = &runAttentionOutputResidualOp,

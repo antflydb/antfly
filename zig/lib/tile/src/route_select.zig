@@ -102,13 +102,16 @@ fn body(comptime lang: Lang) []const u8 {
         \\        weights[({{ulong}})row * top_k + slot] = w[slot] * norm * (expert_scale ? expert_scale[e] : 1.0f);
         \\    }
         \\}
-        \\{{inl}} void antfly_route_reduce_value({{dev}}const float *route_output, {{dev}}const float *weights, {{dev}}float *output, {{uint}} rows, {{uint}} top_k, {{uint}} dim, {{uint}} index) {
+        \\// With `expert_scale`, each route output is first scaled by its expert's
+        \\// scale: ((out * scale) * weight), the order the A4B schedules use.
+        \\{{inl}} void antfly_route_reduce_value({{dev}}const float *route_output, {{dev}}const float *weights, {{dev}}const {{uint}} *ids, {{dev}}const float *expert_scale, {{dev}}float *output, {{uint}} rows, {{uint}} top_k, {{uint}} dim, {{uint}} index) {
         \\    if (index >= rows * dim) return;
         \\    const {{uint}} row = index / dim; const {{uint}} col = index - row * dim;
         \\    float value = 0.0f;
         \\    for ({{uint}} j = 0u; j < top_k; ++j) {
         \\        const {{uint}} route = row * top_k + j;
-        \\        value += route_output[({{ulong}})route * dim + col] * weights[route];
+        \\        const float out = route_output[({{ulong}})route * dim + col];
+        \\        value += (expert_scale ? out * expert_scale[ids[route]] : out) * weights[route];
         \\    }
         \\    output[index] = value;
         \\}
@@ -128,7 +131,7 @@ pub fn renderHelpers(comptime lang: Lang) []const u8 {
     comptime {
         const params = if (lang == .metal)
             "struct antfly_route_select_params { uint rows, experts, top_k; float logit_scale, route_scale; uint has_scale; };\n" ++
-                "struct antfly_route_reduce_params { uint rows, top_k, dim; };\n"
+                "struct antfly_route_reduce_params { uint rows, top_k, dim, has_scale; };\n"
         else
             "";
         // Metal references are `thread T &`; CUDA plain references.
@@ -160,14 +163,14 @@ pub fn renderSelect(comptime desc: Select, comptime lang: Lang) []const u8 {
 pub fn renderReduce(comptime name: []const u8, comptime lang: Lang) []const u8 {
     return switch (lang) {
         .metal => fmt(
-            \\kernel void {0s}(device const float *route_output [[buffer(0)]], device const float *weights [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_route_reduce_params &p [[buffer(3)]], uint index [[thread_position_in_grid]]) {{
-            \\    antfly_route_reduce_value(route_output, weights, output, p.rows, p.top_k, p.dim, index);
+            \\kernel void {0s}(device const float *route_output [[buffer(0)]], device const float *weights [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_route_reduce_params &p [[buffer(3)]], device const uint *ids [[buffer(4)]], device const float *expert_scale [[buffer(5)]], uint index [[thread_position_in_grid]]) {{
+            \\    antfly_route_reduce_value(route_output, weights, ids, p.has_scale != 0u ? expert_scale : nullptr, output, p.rows, p.top_k, p.dim, index);
             \\}}
             \\
         , .{name}),
         .cuda => fmt(
             \\extern "C" __global__ void {0s}(const float *route_output, const float *weights, float *output, unsigned int rows, unsigned int top_k, unsigned int dim) {{
-            \\    antfly_route_reduce_value(route_output, weights, output, rows, top_k, dim, blockIdx.x * blockDim.x + threadIdx.x);
+            \\    antfly_route_reduce_value(route_output, weights, nullptr, nullptr, output, rows, top_k, dim, blockIdx.x * blockDim.x + threadIdx.x);
             \\}}
             \\
         , .{name}),

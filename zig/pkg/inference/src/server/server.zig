@@ -16083,6 +16083,30 @@ pub const Node = struct {
         return coordinator.acquire(admission);
     }
 
+    /// Concurrent requests of a planned-step model: up to this many share a
+    /// decode step.
+    const planned_batch_max_requests = 4;
+
+    fn acquirePlannedBatchGenerateLease(
+        self: *const Node,
+        coordinator: *runtime.scheduler.native_generate.NativeGenerateCoordinator,
+        admission: runtime.scheduler.native_generate.Admission,
+    ) !runtime.scheduler.native_generate.Lease {
+        var policy = self.config.generation_batching.schedulerPolicy();
+        policy.allow_mixed_sequence_lengths = true;
+        policy.max_step_items = planned_batch_max_requests;
+        policy.max_active_requests_for_batching = planned_batch_max_requests;
+        policy.max_decode_wait_us = @max(self.config.generation_batching.max_decode_wait_us, 200);
+        policy.max_step_prefill_items = 1;
+        policy.decode_coalesce_rows = policy.max_step_items;
+        policy.decode_coalesce_ready_only = true;
+        policy.decode_coalesce_after_turn = true;
+        policy.event_waits = true;
+        policy.contention_wait_us = 100;
+        coordinator.setPolicy(policy);
+        return coordinator.acquire(admission);
+    }
+
     fn acquireCooperativeGenerateLease(
         self: *const Node,
         coordinator: *runtime.scheduler.native_generate.NativeGenerateCoordinator,
@@ -19150,6 +19174,18 @@ pub const Node = struct {
                 config.prompt_cache_enabled,
                 generateMessagesHaveMedia(effective_messages),
             );
+        // Models a planned decode step serves batch concurrent requests on
+        // Metal and CUDA: admission is shared, setup, steps and cleanup take
+        // the model's step lane, and the scheduler hands decode steps of
+        // several sequences to one planned forward (`planned_batch.zig`).
+        // ANTFLY_INFERENCE_PLANNED_BATCH=0 keeps exclusive requests.
+        const planned_cooperative = !cooperative_cuda and native_transfer == null and !selected_kv and backend_kind != .native and
+            effective_compiled_partition_backend == null and !backend_selection.graph_mode_requested and !graphModeEnabled() and
+            effective_draft_model_name == null and auto_draft_sibling == null and !config.speculation_requested and
+            !config.prompt_cache_enabled and !generateMessagesHaveMedia(effective_messages) and
+            @import("../architectures/gpt.zig").plainKvServes(&gpt_config) and
+            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLANNED_BATCH", true);
+        const cooperative = cooperative_cuda or planned_cooperative;
         if (cooperative_cuda and self.config.generation_batching.mode == .on and self.config.generation_batching.max_step_items > model.session.executionCapabilities().max_batch_rows)
             return ctx.status(400).json(.{ .@"error" = "UNQUALIFIED_COOPERATIVE_BATCH", .message = "Requested row count exceeds the backend cooperative decode-batching capability" });
         const native_isolated = native_transfer == null and canIsolateGeneration(backend_kind, effective_compiled_partition_backend != null, effective_draft_model_name != null or auto_draft_sibling != null, config.prompt_cache_enabled, want_stream);
@@ -19161,10 +19197,10 @@ pub const Node = struct {
             0;
         const generation_slot = model.generation_admission.acquireWithWork(
             execution_control,
-            !cooperative_cuda and !native_isolated,
+            !cooperative and !native_isolated,
             runtime.scheduler.generation_admission.Limits.forRequests(
                 self.config.max_concurrent_requests,
-                if (cooperative_cuda) self.config.cooperative_execution.max_active_requests else null,
+                if (cooperative_cuda) self.config.cooperative_execution.max_active_requests else if (planned_cooperative) planned_batch_max_requests else null,
             ),
             .{ .prefill_tokens = prompt_tokens - queued_cached_tokens, .decode_tokens = @intCast(configured_max_tokens) },
         ) catch |err| {
@@ -19186,6 +19222,8 @@ pub const Node = struct {
             };
             native_generate_lease = (if (cooperative_cuda)
                 self.acquireCooperativeGenerateLease(coordinator, admission, model.session.executionCapabilities())
+            else if (planned_cooperative)
+                self.acquirePlannedBatchGenerateLease(coordinator, admission)
             else
                 self.acquireNativeGenerateLease(coordinator, admission)) catch |err| blk: {
                 // A discovered drafter is an optimization: give back its extra
@@ -19512,7 +19550,7 @@ pub const Node = struct {
             };
             budget_component_count = 2;
         }
-        const isolated_generation = cooperative_cuda or (native_transfer == null and canIsolateGeneration(backend_kind, effective_compiled_partition_backend != null, draft_model_for_generation != null, config.prompt_cache_enabled, want_stream));
+        const isolated_generation = cooperative or (native_transfer == null and canIsolateGeneration(backend_kind, effective_compiled_partition_backend != null, draft_model_for_generation != null, config.prompt_cache_enabled, want_stream));
         var admission_prefill_ceiling = generationPrefillAdmissionCeiling(
             prompt_tokens,
             config.prefill_chunk_size,
@@ -19521,7 +19559,7 @@ pub const Node = struct {
             else
                 self.config.generation_batching.schedulerPolicy().max_idle_prefill_chunk_size,
             if (native_generate_lease) |lease| lease.prefill_chunk_size else null,
-            isolated_generation and !cooperative_cuda,
+            isolated_generation and !cooperative,
         );
         if (selected_kv) admission_prefill_ceiling = @min(admission_prefill_ceiling, runtime.kv.selection.defaults.prefill_chunk_rows);
         const speculative_budget_bonus: usize = if (draft_model_for_generation != null and
@@ -19779,7 +19817,7 @@ pub const Node = struct {
         const ExecutionScope = @import("../ops/execution_scope.zig").Scope;
         var setup_scope: ?ExecutionScope = null;
         defer if (setup_scope) |*scope| scope.deinit();
-        if (cooperative_cuda) {
+        if (cooperative) {
             setup_scope = ExecutionScope.acquire(execution_control, .{
                 .mutex = model.nativeGenerationMutex(),
                 .lane = &model.native_generation_step_lane,
@@ -19821,7 +19859,7 @@ pub const Node = struct {
         defer if (draft_kv_manager) |*manager| manager.deinit();
 
         var cb = (blk: {
-            if (comptime build_options.enable_cuda) if (cooperative_cuda) break :blk session_factory.getCoordinatedCudaComputeBackend(model.session, &run_budget, generation_slot.owner_id);
+            if (comptime build_options.enable_cuda) if (cooperative and backend_kind == .cuda) break :blk session_factory.getCoordinatedCudaComputeBackend(model.session, &run_budget, generation_slot.owner_id);
             if (comptime build_options.enable_cuda) if (prepared_generation) |prepared| break :blk prepared.acquireBackend(0, execution_allocator, &run_budget);
             if (publication_cleanup) |*owner| break :blk @import("../execution/architecture_session.zig").getComputeBackendWithBudgetAndCleanup(model.session, execution_allocator, &run_budget, .{ .boundary = owner.epoch() });
             break :blk session_factory.getComputeBackendWithBudget(model.session, execution_allocator, &run_budget);
@@ -19833,7 +19871,7 @@ pub const Node = struct {
         };
         var cb_live = true;
         defer if (cb_live) {
-            var cleanup_scope: ?ExecutionScope = if (cooperative_cuda and setup_scope == null)
+            var cleanup_scope: ?ExecutionScope = if (cooperative and setup_scope == null)
                 ExecutionScope.acquireCleanup(ctx.io, .{ .mutex = model.nativeGenerationMutex(), .lane = &model.native_generation_step_lane, .interactive = true })
             else
                 null;
@@ -19927,7 +19965,7 @@ pub const Node = struct {
         else
             null;
         defer if (kv_storage) |*storage| {
-            var cleanup_scope: ?ExecutionScope = if (cooperative_cuda and setup_scope == null)
+            var cleanup_scope: ?ExecutionScope = if (cooperative and setup_scope == null)
                 ExecutionScope.acquireCleanup(ctx.io, .{ .mutex = model.nativeGenerationMutex(), .lane = &model.native_generation_step_lane, .interactive = true })
             else
                 null;
@@ -19948,7 +19986,7 @@ pub const Node = struct {
         // GPU writes, cache lookup/publication and cleanup additionally own the
         // model execution scope: lock order is model execution, then cache KV.
         if (prompt_cache) |cache| decode_state.kv_lock = &cache.mutex;
-        if (cooperative_cuda) {
+        if (cooperative) {
             decode_state.execution_backend = cb;
             decode_state.execution_control = execution_control;
         }
@@ -19959,7 +19997,7 @@ pub const Node = struct {
         }
         var decode_state_live = true;
         defer if (decode_state_live) {
-            var cleanup_scope: ?ExecutionScope = if (cooperative_cuda and setup_scope == null)
+            var cleanup_scope: ?ExecutionScope = if (cooperative and setup_scope == null)
                 ExecutionScope.acquireCleanup(ctx.io, .{ .mutex = model.nativeGenerationMutex(), .lane = &model.native_generation_step_lane, .interactive = true })
             else
                 null;
@@ -20096,8 +20134,8 @@ pub const Node = struct {
             .execution_lock = if (isolated_generation) model.nativeGenerationMutex() else null,
             .generation_admission = &model.generation_admission,
             .request_started_ns = generation_request_started_ns,
-            .execution_gate = if (cooperative_cuda) &model.native_generation_step_lane else null,
-            .execution_contention_wait_ns = if (cooperative_cuda) 100 * std.time.ns_per_us else 0,
+            .execution_gate = if (cooperative) &model.native_generation_step_lane else null,
+            .execution_contention_wait_ns = if (cooperative) 100 * std.time.ns_per_us else 0,
             .draft_cb = if (draft_cb) |cb_value| cb_value else null,
             .draft_diagnostics_binding = if (draft_model_for_generation) |draft| draft.session.invocation_diagnostics else null,
             .draft_gpt_config = draft_gpt_config,

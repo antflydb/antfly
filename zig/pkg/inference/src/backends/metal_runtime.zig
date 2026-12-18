@@ -14232,9 +14232,9 @@ test "metal Q6_K high-row matrix route is shape-gated, rollback-gated, and count
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "kernel void antfly_q6_k_high_row_mm_matrix_m64_n64"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_Q6_K_HIGH_ROW_MM"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_Q6_K_HIGH_ROW_MM"));
-    // Q6 keeps F32 tiles; Q4 stages the 32x32 simdgroup tiles in F16.
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_q6_k_mm_sg32(input, weight"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "inline void antfly_q6_k_mm_sg32("));
+    // Dense Q6 keeps F32 tiles of the `quant_matmul` description.
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_qmm_tile<antfly_qmm_q6_k, float, false>(input, weight_q6_k"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "typedef antfly_qmm_q6_k_tile<float> antfly_qmm_q6_k;"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime->q6_k_high_row_mm_matrix_dispatches += 1"));
 }
 
@@ -22570,6 +22570,11 @@ pub extern fn antfly_metal_decode_runtime_moe_route_reduce_device(
     updates_offset: usize,
     weights_handle: ?*anyopaque,
     weights_offset: usize,
+    ids_handle: ?*anyopaque,
+    ids_offset: usize,
+    scale_handle: ?*anyopaque,
+    scale_offset: usize,
+    expert_count: usize,
     rows: usize,
     top_k: usize,
     dim: usize,
@@ -27671,12 +27676,16 @@ pub fn decoderRuntimeApplyPackedMoeLinearGrouped(
     return finishDeviceOutput(&output, rc);
 }
 
-/// Each of `rows` tokens' `top_k` route outputs times its route weight,
-/// summed in route order into one row per token.
+/// Each of `rows` tokens' `top_k` route outputs times its route weight (and
+/// first its expert's `expert_scale[ids[r]]` when given), summed in route
+/// order into one row per token.
 pub fn decoderRuntimeMoeRouteReduceDevice(
     self: anytype,
     updates: MetalTensor,
     weights: MetalTensor,
+    ids: MetalTensor,
+    expert_scale: ?MetalTensor,
+    expert_count: usize,
     rows: usize,
     top_k: usize,
     dim: usize,
@@ -27694,6 +27703,11 @@ pub fn decoderRuntimeMoeRouteReduceDevice(
         updates.deviceByteOffset(),
         weights.deviceHandle(),
         weights.deviceByteOffset(),
+        ids.deviceHandle(),
+        ids.deviceByteOffset(),
+        if (expert_scale) |sc| sc.deviceHandle() else null,
+        if (expert_scale) |sc| sc.deviceByteOffset() else 0,
+        expert_count,
         rows,
         top_k,
         dim,

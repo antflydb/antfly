@@ -1963,6 +1963,8 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> prefill_attention_sg8_hd64_pipeline;
     id<MTLComputePipelineState> prefill_attention_sg8_hd128_pipeline;
     id<MTLComputePipelineState> prefill_attention_sg8_hd96_pipeline;
+    id<MTLComputePipelineState> prefill_attention_dsplit_hd256_pipeline;
+    id<MTLComputePipelineState> prefill_attention_dsplit_hd512_pipeline;
     id<MTLComputePipelineState> prefill_ordered_query_pair_pipeline;
     BOOL prefill_ordered_query_pair_requested;
     BOOL prefill_ordered_query_pair_reported;
@@ -19156,7 +19158,7 @@ static NSString *antfly_metal_shader_source(void) {
            // tile-codegen:end quant_metal.row_gemv family
            // tile-codegen:begin routing.route_select family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "struct antfly_route_select_params { uint rows, experts, top_k; float logit_scale, route_scale; uint has_scale; };\n"
-           "struct antfly_route_reduce_params { uint rows, top_k, dim; };\n"
+           "struct antfly_route_reduce_params { uint rows, top_k, dim, has_scale; };\n"
            "#define thread_float thread float\n"
            "#define thread_uint thread uint\n"
            "// Best of (score, id) across the 32 lanes; ties to the lower id.\n"
@@ -19194,13 +19196,16 @@ static NSString *antfly_metal_shader_source(void) {
            "        weights[(ulong)row * top_k + slot] = w[slot] * norm * (expert_scale ? expert_scale[e] : 1.0f);\n"
            "    }\n"
            "}\n"
-           "__attribute__((always_inline)) inline void antfly_route_reduce_value(device const float *route_output, device const float *weights, device float *output, uint rows, uint top_k, uint dim, uint index) {\n"
+           "// With `expert_scale`, each route output is first scaled by its expert's\n"
+           "// scale: ((out * scale) * weight), the order the A4B schedules use.\n"
+           "__attribute__((always_inline)) inline void antfly_route_reduce_value(device const float *route_output, device const float *weights, device const uint *ids, device const float *expert_scale, device float *output, uint rows, uint top_k, uint dim, uint index) {\n"
            "    if (index >= rows * dim) return;\n"
            "    const uint row = index / dim; const uint col = index - row * dim;\n"
            "    float value = 0.0f;\n"
            "    for (uint j = 0u; j < top_k; ++j) {\n"
            "        const uint route = row * top_k + j;\n"
-           "        value += route_output[(ulong)route * dim + col] * weights[route];\n"
+           "        const float out = route_output[(ulong)route * dim + col];\n"
+           "        value += (expert_scale ? out * expert_scale[ids[route]] : out) * weights[route];\n"
            "    }\n"
            "    output[index] = value;\n"
            "}\n"
@@ -19214,8 +19219,8 @@ static NSString *antfly_metal_shader_source(void) {
            "    if (row >= p.rows || p.top_k == 0u || p.top_k > 8u || p.top_k > p.experts) return;\n"
            "    antfly_route_select_row<true>(logits, bias, p.has_scale != 0u ? expert_scale : nullptr, ids, weights, row, p.experts, p.top_k, p.logit_scale, p.route_scale, uint(lane));\n"
            "}\n"
-           "kernel void antfly_route_reduce(device const float *route_output [[buffer(0)]], device const float *weights [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_route_reduce_params &p [[buffer(3)]], uint index [[thread_position_in_grid]]) {\n"
-           "    antfly_route_reduce_value(route_output, weights, output, p.rows, p.top_k, p.dim, index);\n"
+           "kernel void antfly_route_reduce(device const float *route_output [[buffer(0)]], device const float *weights [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_route_reduce_params &p [[buffer(3)]], device const uint *ids [[buffer(4)]], device const float *expert_scale [[buffer(5)]], uint index [[thread_position_in_grid]]) {\n"
+           "    antfly_route_reduce_value(route_output, weights, ids, p.has_scale != 0u ? expert_scale : nullptr, output, p.rows, p.top_k, p.dim, index);\n"
            "}\n"
            // tile-codegen:end routing.route_select family
            "// q6_k mmv with TWO input rows sharing one weight stream (the MTP verify\n"
@@ -24162,6 +24167,110 @@ static NSString *antfly_metal_shader_source(void) {
            "    if ((lane % 4u) == 0u) sl[row] = l;\n"
            "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    for (uint i = lane; i < 8u * HD; i += 32u) { const uint r = i / HD; const uint d = i - r * HD; if (q0 + r < p.q_len) { const float lr = sl[r]; output[(q0 + r) * q_stride + h * HD + d] = lr > 0.0f ? ss[i] / lr : 0.0f; } }\n"
+           "}// Split-head-dim causal flash prefill (head_dim 256/512): a threadgroup takes\n"
+           "// 8 query rows of one head; simdgroup s owns head-dim slice [s*HD/4, ...).\n"
+           "// Per 32-key chunk each simdgroup scores its slice, the four partial score\n"
+           "// tiles sum through threadgroup memory, every simdgroup runs the same online\n"
+           "// softmax on the sum and accumulates P*V over its own slice.\n"
+           "template<uint HD>\n"
+           "inline void antfly_prefill_attention_dsplit(device const float *q, device const uchar *encoded_key, device const uchar *v_bytes, device const uint *block_table, device float *output, constant antfly_metal_paged_attention_params &p, threadgroup float *scratch, ushort lane, ushort sg, uint2 tg) {\n"
+           "    constexpr uint SLICE = HD / 4u;\n"
+           "    constexpr uint DT = SLICE / 8u;\n"
+           "    const uint h = tg.y; const uint q0 = tg.x * 8u;\n"
+           "    if (q0 >= p.q_len || h >= p.num_heads) return;\n"
+           "    const uint kvh = h / (p.num_heads / p.num_kv_heads);\n"
+           "    const uint q_stride = p.num_heads * HD;\n"
+           "    const uint k_row = p.key_row_bytes / 2u; const uint v_row = p.v_row_stride;\n"
+           "    const float scale = rsqrt(float(HD));\n"
+           "    const uint d0 = uint(sg) * SLICE;\n"
+           "    // Layout: partial scores [4][8*32] f32, then per simdgroup: P [8*32] half,\n"
+           "    // diag [64] f32, staging [8*SLICE] half (Q slice, then K/V tails).\n"
+           "    threadgroup float *partial = scratch;\n"
+           "    threadgroup float *own = scratch + 4u * 256u + uint(sg) * (128u + 64u + 4u * SLICE);\n"
+           "    threadgroup half *sp = (threadgroup half *)own;\n"
+           "    threadgroup float *sd = own + 128u;\n"
+           "    threadgroup half *stage = (threadgroup half *)(own + 192u);\n"
+           "    for (uint i = lane; i < 8u * SLICE; i += 32u) { uint r = i / SLICE; uint d = i - r * SLICE; stage[i] = q0 + r < p.q_len ? half(q[(q0 + r) * q_stride + h * HD + d0 + d]) : half(0.0h); }\n"
+           "    for (uint i = lane; i < 64u; i += 32u) sd[i] = 0.0f;\n"
+           "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    simdgroup_half8x8 mq[DT];\n"
+           "    for (uint d = 0u; d < DT; ++d) simdgroup_load(mq[d], stage + d * 8u, SLICE);\n"
+           "    simdgroup_float8x8 mo[DT];\n"
+           "    for (uint d = 0u; d < DT; ++d) mo[d] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "    const uint row = lane / 4u; const uint col0 = (lane % 4u) * 8u;\n"
+           "    const uint qpos = p.query_position_offset + min(q0 + row, p.q_len - 1u);\n"
+           "    float m = -INFINITY; float l = 0.0f;\n"
+           "    const uint last_pos = p.query_position_offset + min(q0 + 7u, p.q_len - 1u);\n"
+           "    const uint kv_visible = last_pos >= p.kv_position_offset ? min(p.kv_tokens, last_pos - p.kv_position_offset + 1u) : 0u;\n"
+           "    const uint first_pos = p.query_position_offset + q0;\n"
+           "    uint kc_start = 0u;\n"
+           "    if (p.sliding_window != 0u && first_pos >= p.kv_position_offset + p.sliding_window) kc_start = ((first_pos - p.kv_position_offset - p.sliding_window + 1u) / 32u) * 32u;\n"
+           "    const device half *kb = reinterpret_cast<const device half *>(encoded_key) + kvh * HD + d0;\n"
+           "    const device half *vb = reinterpret_cast<const device half *>(v_bytes) + kvh * HD + d0;\n"
+           "    for (uint kc = kc_start; kc < kv_visible; kc += 32u) {\n"
+           "        for (uint j = 0u; j < 4u; ++j) {\n"
+           "            simdgroup_float8x8 s = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "            const uint b = kc + j * 8u;\n"
+           "            if (b < p.kv_tokens) {\n"
+           "                if (b + 8u <= p.kv_tokens) {\n"
+           "                    const device half *kr = kb + ulong(antfly_attention_page_token(block_table, p, b)) * k_row;\n"
+           "                    for (uint d = 0u; d < DT; ++d) { simdgroup_half8x8 mk; simdgroup_load(mk, kr + d * 8u, k_row, 0, true); simdgroup_multiply_accumulate(s, mq[d], mk, s); }\n"
+           "                } else {\n"
+           "                    for (uint i = lane; i < 8u * SLICE; i += 32u) { uint r = i / SLICE; uint d = i - r * SLICE; stage[i] = b + r < p.kv_tokens ? kb[ulong(antfly_attention_page_token(block_table, p, b + r)) * k_row + d] : half(0.0h); }\n"
+           "                    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "                    for (uint d = 0u; d < DT; ++d) { simdgroup_half8x8 mk; simdgroup_load(mk, stage + d * 8u, SLICE, 0, true); simdgroup_multiply_accumulate(s, mq[d], mk, s); }\n"
+           "                    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "                }\n"
+           "            }\n"
+           "            simdgroup_store(s, partial + uint(sg) * 256u + j * 8u, 32u);\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        float e[8]; float mx = -INFINITY;\n"
+           "        for (uint c = 0u; c < 8u; ++c) {\n"
+           "            const uint col = col0 + c; const uint ki = kc + col;\n"
+           "            const uint kpos = p.kv_position_offset + ki;\n"
+           "            const bool ok = ki < p.kv_tokens && kpos <= qpos && (p.sliding_window == 0u || qpos - kpos < p.sliding_window);\n"
+           "            const uint at = row * 32u + col;\n"
+           "            const float sc = ((partial[at] + partial[256u + at]) + partial[512u + at]) + partial[768u + at];\n"
+           "            e[c] = ok ? sc * scale : -INFINITY; mx = max(mx, e[c]);\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        mx = max(mx, simd_shuffle_xor(mx, 1)); mx = max(mx, simd_shuffle_xor(mx, 2));\n"
+           "        const float mn = max(m, mx); const float corr = m == -INFINITY ? 0.0f : exp(m - mn); float sum = 0.0f;\n"
+           "        for (uint c = 0u; c < 8u; ++c) { const float pe = e[c] == -INFINITY ? 0.0f : exp(e[c] - mn); sum += pe; sp[row * 32u + col0 + c] = half(pe); }\n"
+           "        sum += simd_shuffle_xor(sum, 1); sum += simd_shuffle_xor(sum, 2);\n"
+           "        l = l * corr + sum; m = mn;\n"
+           "        if ((lane % 4u) == 0u) sd[row * 9u] = corr;\n"
+           "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        simdgroup_float8x8 md; simdgroup_load(md, sd, 8u);\n"
+           "        for (uint d = 0u; d < DT; ++d) simdgroup_multiply(mo[d], md, mo[d]);\n"
+           "        for (uint j = 0u; j < 4u; ++j) {\n"
+           "            const uint b = kc + j * 8u;\n"
+           "            if (b >= p.kv_tokens) continue;\n"
+           "            simdgroup_half8x8 mp; simdgroup_load(mp, sp + j * 8u, 32u);\n"
+           "            if (b + 8u <= p.kv_tokens) {\n"
+           "                const device half *vr = vb + ulong(antfly_attention_page_token(block_table, p, b)) * v_row;\n"
+           "                for (uint d = 0u; d < DT; ++d) { simdgroup_half8x8 mv; simdgroup_load(mv, vr + d * 8u, v_row); simdgroup_multiply_accumulate(mo[d], mp, mv, mo[d]); }\n"
+           "            } else {\n"
+           "                for (uint i = lane; i < 8u * SLICE; i += 32u) { uint r = i / SLICE; uint d = i - r * SLICE; stage[i] = b + r < p.kv_tokens ? vb[ulong(antfly_attention_page_token(block_table, p, b + r)) * v_row + d] : half(0.0h); }\n"
+           "                simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "                for (uint d = 0u; d < DT; ++d) { simdgroup_half8x8 mv; simdgroup_load(mv, stage + d * 8u, SLICE); simdgroup_multiply_accumulate(mo[d], mp, mv, mo[d]); }\n"
+           "                simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "            }\n"
+           "        }\n"
+           "    }\n"
+           "    // Output through the partial-score area, one simdgroup at a time.\n"
+           "    for (uint s2 = 0u; s2 < 4u; ++s2) {\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        if (uint(sg) == s2) {\n"
+           "            threadgroup float *so = partial;\n"
+           "            for (uint d = 0u; d < DT; ++d) simdgroup_store(mo[d], so + d * 8u, SLICE);\n"
+           "            threadgroup float *sl = sd + 8u;\n"
+           "            if ((lane % 4u) == 0u) sl[row] = l;\n"
+           "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "            for (uint i = lane; i < 8u * SLICE; i += 32u) { const uint r = i / SLICE; const uint d = i - r * SLICE; if (q0 + r < p.q_len) { const float lr = sl[r]; output[(q0 + r) * q_stride + h * HD + d0 + d] = lr > 0.0f ? so[i] / lr : 0.0f; } }\n"
+           "        }\n"
+           "    }\n"
            "}kernel void antfly_prefill_attention_sg8_hd64(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
            "    antfly_prefill_attention_sg8<64u>(q, encoded_key, v_bytes, block_table, output, p, shmem, lane, sgitg, tg);\n"
            "}\n"
@@ -24170,6 +24279,12 @@ static NSString *antfly_metal_shader_source(void) {
            "}\n"
            "kernel void antfly_prefill_attention_sg8_hd128(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
            "    antfly_prefill_attention_sg8<128u>(q, encoded_key, v_bytes, block_table, output, p, shmem, lane, sgitg, tg);\n"
+           "}\n"
+           "kernel void antfly_prefill_attention_dsplit_hd256(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
+           "    antfly_prefill_attention_dsplit<256u>(q, encoded_key, v_bytes, block_table, output, p, shmem, lane, sgitg, tg);\n"
+           "}\n"
+           "kernel void antfly_prefill_attention_dsplit_hd512(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
+           "    antfly_prefill_attention_dsplit<512u>(q, encoded_key, v_bytes, block_table, output, p, shmem, lane, sgitg, tg);\n"
            "}\n"
            // tile-codegen:end attention.prefill_sg8 family
            // quant-kernel-codegen:begin compatibility Metal attention (do not edit; run: zig build quant-kernel-codegen -- --write)
@@ -36291,21 +36406,30 @@ static id<MTLComputePipelineState> antfly_metal_prefill_sg8_pipeline(
 ) {
     if (params->format != 3u || (params->contiguous_blocks == 0u && (params->page_size == 0u || params->page_size % 8u != 0u)) ||
         softcap != 0.0f || sinks != NULL || params->num_kv_heads == 0u || params->num_heads % params->num_kv_heads != 0u ||
-        (params->head_dim != 64u && params->head_dim != 96u && params->head_dim != 128u)) return nil;
+        (params->head_dim != 64u && params->head_dim != 96u && params->head_dim != 128u &&
+         params->head_dim != 256u && params->head_dim != 512u)) return nil;
     static int disabled = -1;
     if (disabled < 0) disabled = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_PREFILL_SG8")) ? 1 : 0;
     if (disabled) return nil;
     const uint32_t hd = params->head_dim;
     id<MTLComputePipelineState> __strong *slot = hd == 64u ? &runtime->prefill_attention_sg8_hd64_pipeline
-        : hd == 96u ? &runtime->prefill_attention_sg8_hd96_pipeline : &runtime->prefill_attention_sg8_hd128_pipeline;
+        : hd == 96u ? &runtime->prefill_attention_sg8_hd96_pipeline : hd == 128u ? &runtime->prefill_attention_sg8_hd128_pipeline
+        : hd == 256u ? &runtime->prefill_attention_dsplit_hd256_pipeline : &runtime->prefill_attention_dsplit_hd512_pipeline;
     if (*slot == nil) *slot = antfly_metal_make_pipeline(runtime->device, runtime->precise_library,
-        hd == 64u ? @"antfly_prefill_attention_sg8_hd64" : hd == 96u ? @"antfly_prefill_attention_sg8_hd96" : @"antfly_prefill_attention_sg8_hd128");
+        hd == 64u ? @"antfly_prefill_attention_sg8_hd64" : hd == 96u ? @"antfly_prefill_attention_sg8_hd96" : hd == 128u ? @"antfly_prefill_attention_sg8_hd128"
+        : hd == 256u ? @"antfly_prefill_attention_dsplit_hd256" : @"antfly_prefill_attention_dsplit_hd512");
     return *slot;
 }
 
 static size_t antfly_metal_prefill_sg8_memory_bytes(size_t head_dim) {
+    if (head_dim > 128u) return (4u * 256u + 4u * (192u + head_dim)) * sizeof(float);
     const size_t per_sg = 8u * head_dim > 448u + 4u * head_dim ? 8u * head_dim : 448u + 4u * head_dim;
     return (4u * per_sg + 32u) * sizeof(float);
+}
+
+// Query rows a threadgroup of the description covers.
+static size_t antfly_metal_prefill_sg8_rows(size_t head_dim) {
+    return head_dim > 128u ? 8u : 32u;
 }
 
 static bool antfly_metal_handwritten_flash_prefill_eligible(
@@ -37636,7 +37760,10 @@ static int antfly_metal_encode_paged_attention_slot_on_encoder(
         params.contiguous_base_token = block_table[0];
         params.contiguous_blocks = 1u;
     }
-    id<MTLComputePipelineState> prefill_sg8_pipeline = use_prefill_sg && !generated_prefill_sg
+    // The prefill-attention description serves every head width it covers,
+    // ahead of the generated flash kernels and the compat kernel.
+    id<MTLComputePipelineState> prefill_sg8_pipeline = (use_prefill_sg || use_prefill_hd512 || q_len >= 8u) &&
+        !use_decode_gqa_split && !use_ordered_query_pair && !use_lightonocr3_prefill
         ? antfly_metal_prefill_sg8_pipeline(runtime, &params, softcap, sinks) : nil;
     if (prefill_sg8_pipeline != nil) prefill_sg_pipeline = prefill_sg8_pipeline;
     const bool decode_1x_shape = !use_decode_gqa_split && !use_prefill_hd512 && !use_prefill_sg &&
@@ -37664,7 +37791,7 @@ static int antfly_metal_encode_paged_attention_slot_on_encoder(
     // of the kernel body — the model-token acceptance gate for the generated route.
     // Prefer generated flash only when its model-shape and device gates pass;
     // otherwise preserve the independently eligible hand-written flash route.
-    antfly_metal_set_compute_pipeline(encoder, (use_ordered_query_pair ? runtime->prefill_ordered_query_pair_pipeline : use_lightonocr3_prefill ? antfly_metal_lightonocr3_prefill_attention_pipeline(runtime, q_len, page_size) : (use_decode_gqa_split ? antfly_metal_split_stage_pipeline(runtime, &split_launch) : (use_prefill_hd512 ? prefill_hd512_pipeline : (use_prefill_sg ? prefill_sg_pipeline : (use_decode_1x ? decode_1x_pipeline : runtime->attention_paged_pipeline))))));
+    antfly_metal_set_compute_pipeline(encoder, (use_ordered_query_pair ? runtime->prefill_ordered_query_pair_pipeline : use_lightonocr3_prefill ? antfly_metal_lightonocr3_prefill_attention_pipeline(runtime, q_len, page_size) : (use_decode_gqa_split ? antfly_metal_split_stage_pipeline(runtime, &split_launch) : (prefill_sg8_pipeline != nil ? prefill_sg8_pipeline : use_prefill_hd512 ? prefill_hd512_pipeline : (use_prefill_sg ? prefill_sg_pipeline : (use_decode_1x ? decode_1x_pipeline : runtime->attention_paged_pipeline))))));
     antfly_metal_bind_three_buffers_only(encoder, q_buffer, q_offset, runtime->attention_span_encoded_key_buffers[slot], 0, runtime->attention_span_v_buffers[slot], 0);
     if (block_table_bytes <= 4096u) {
         [encoder setBytes:block_table length:block_table_bytes atIndex:3];
@@ -37703,7 +37830,7 @@ static int antfly_metal_encode_paged_attention_slot_on_encoder(
                 failure_code) != 0) return failure_code;
     } else if (use_ordered_query_pair) {
         antfly_metal_dispatch_prefill_ordered_query_pair(runtime, encoder, &params);
-    } else if (use_prefill_hd512) {
+    } else if (use_prefill_hd512 && prefill_sg8_pipeline == nil) {
         runtime->generated_attention_flash_prefill_hd512_calls += 1;
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
         [encoder setThreadgroupMemoryLength:(use_prefill_hd512_paired
@@ -37711,10 +37838,11 @@ static int antfly_metal_encode_paged_attention_slot_on_encoder(
         antfly_metal_dispatch_threadgroups(encoder,
             MTLSizeMake((q_len + 7u) / 8u, use_prefill_hd512_paired ? num_heads / 2 : num_heads, 1),
             MTLSizeMake(ANTFLY_METAL_GENERATED_FLASH_HD512_THREADS, 1, 1));
-    } else if (use_prefill_sg && prefill_sg8_pipeline != nil) {
+    } else if (prefill_sg8_pipeline != nil) {
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
         [encoder setThreadgroupMemoryLength:antfly_metal_threadgroup_memory_16(antfly_metal_prefill_sg8_memory_bytes(head_dim)) atIndex:0];
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + 31u) / 32u, num_heads, 1), MTLSizeMake(128u, 1, 1));
+        const size_t rows_per_group = antfly_metal_prefill_sg8_rows(head_dim);
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + rows_per_group - 1u) / rows_per_group, num_heads, 1), MTLSizeMake(128u, 1, 1));
     } else if (use_prefill_sg) {
         if (generated_prefill_sg) runtime->generated_attention_flash_prefill_calls += 1;
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
@@ -55338,7 +55466,7 @@ int antfly_metal_decode_runtime_moe_scatter_add_device(
 }
 
 typedef struct { uint32_t rows, experts, top_k; float logit_scale, route_scale; uint32_t has_scale; } antfly_metal_route_select_params;
-typedef struct { uint32_t rows, top_k, dim; } antfly_metal_route_reduce_params;
+typedef struct { uint32_t rows, top_k, dim, has_scale; } antfly_metal_route_reduce_params;
 
 static id<MTLComputePipelineState> antfly_metal_routing_pipeline(antfly_metal_decode_runtime *runtime, id<MTLComputePipelineState> __strong *slot, NSString *name) {
     if (*slot == nil && runtime->device != nil && runtime->library != nil) *slot = antfly_metal_make_pipeline(runtime->device, runtime->library, name);
@@ -55514,10 +55642,12 @@ int antfly_metal_decode_runtime_grouped_routed_projection(
 // the sum over its top_k routes, in route order, of updates times weight.
 int antfly_metal_decode_runtime_moe_route_reduce_device(
     antfly_metal_decode_runtime *runtime, void *updates_handle, size_t updates_offset,
-    void *weights_handle, size_t weights_offset, size_t rows, size_t top_k, size_t dim,
+    void *weights_handle, size_t weights_offset, void *ids_handle, size_t ids_offset, void *scale_handle, size_t scale_offset,
+    size_t expert_count, size_t rows, size_t top_k, size_t dim,
     void *output_handle, size_t output_offset
 ) {
     if (runtime == NULL || updates_handle == NULL || weights_handle == NULL || output_handle == NULL) return -1;
+    if (scale_handle != NULL && ids_handle == NULL) return -1;
     if (rows == 0 || top_k == 0 || dim == 0 || rows > UINT32_MAX || top_k > UINT32_MAX || dim > UINT32_MAX ||
         rows > SIZE_MAX / top_k || rows * top_k > SIZE_MAX / dim / sizeof(float) || rows * dim > UINT32_MAX) return -3;
     id<MTLComputePipelineState> pipeline = antfly_metal_routing_pipeline(runtime, &runtime->route_reduce_pipeline, @"antfly_route_reduce");
@@ -55543,12 +55673,20 @@ int antfly_metal_decode_runtime_moe_route_reduce_device(
             antfly_metal_planned_range_make(weights, weights_offset, route_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[1], -7) != 0 ||
             antfly_metal_planned_range_make(output, output_offset, output_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[2], -7) != 0 ||
             antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 3, -7) != 0) return -7;
-        const antfly_metal_route_reduce_params params = { .rows = (uint32_t)rows, .top_k = (uint32_t)top_k, .dim = (uint32_t)dim };
+        id<MTLBuffer> ids = ids_handle != NULL ? (__bridge id<MTLBuffer>)ids_handle : weights;
+        id<MTLBuffer> scale = scale_handle != NULL ? (__bridge id<MTLBuffer>)scale_handle : weights;
+        if (scale_handle != NULL && (ids_offset > ids.length || route_bytes > ids.length - ids_offset ||
+            scale_offset > scale.length || expert_count * sizeof(float) > scale.length - scale_offset)) return -4;
+        if (scale_handle != NULL && !frame_owned && (antfly_metal_decode_runtime_retain_frame_resource(runtime, ids) != 0 ||
+            antfly_metal_decode_runtime_retain_frame_resource(runtime, scale) != 0)) return -5;
+        const antfly_metal_route_reduce_params params = { .rows = (uint32_t)rows, .top_k = (uint32_t)top_k, .dim = (uint32_t)dim, .has_scale = scale_handle != NULL ? 1u : 0u };
         antfly_metal_set_compute_pipeline(encoder, pipeline);
         [encoder setBuffer:updates offset:updates_offset atIndex:0];
         [encoder setBuffer:weights offset:weights_offset atIndex:1];
         [encoder setBuffer:output offset:output_offset atIndex:2];
         [encoder setBytes:&params length:sizeof(params) atIndex:3];
+        [encoder setBuffer:ids offset:(ids_handle != NULL ? ids_offset : weights_offset) atIndex:4];
+        [encoder setBuffer:scale offset:(scale_handle != NULL ? scale_offset : weights_offset) atIndex:5];
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(rows * dim, 1u, 1u), MTLSizeMake(antfly_metal_thread_width(pipeline, rows * dim), 1u, 1u));
         if (planned_encoder) return 0;
         [encoder endEncoding];
@@ -77205,7 +77343,10 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
         params.contiguous_base_token = block_table[0];
         params.contiguous_blocks = 1u;
     }
-    id<MTLComputePipelineState> prefill_sg8_pipeline = use_prefill_sg && !generated_prefill_sg
+    // The prefill-attention description serves every head width it covers,
+    // ahead of the generated flash kernels and the compat kernel.
+    id<MTLComputePipelineState> prefill_sg8_pipeline = (use_prefill_sg || use_prefill_hd512 || q_len >= 8u) &&
+        !use_decode_gqa_split && !use_ordered_query_pair && !use_lightonocr3_prefill
         ? antfly_metal_prefill_sg8_pipeline(runtime, &params, softcap, sinks) : nil;
     if (prefill_sg8_pipeline != nil) prefill_sg_pipeline = prefill_sg8_pipeline;
     const bool decode_1x_shape = !has_explicit_positions && !use_decode_gqa_split && !use_prefill_hd512 && !use_prefill_sg &&
@@ -77234,7 +77375,7 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
     // of the kernel body — the model-token acceptance gate for the generated route.
     // Prefer generated flash only when its model-shape and device gates pass;
     // otherwise preserve the independently eligible hand-written flash route.
-    antfly_metal_set_compute_pipeline(encoder, (use_ordered_query_pair ? runtime->prefill_ordered_query_pair_pipeline : use_lightonocr3_prefill ? antfly_metal_lightonocr3_prefill_attention_pipeline(runtime, q_len, page_size) : (use_decode_gqa_split ? antfly_metal_split_stage_pipeline(runtime, &split_launch) : (use_prefill_hd512 ? prefill_hd512_pipeline : (use_prefill_sg ? prefill_sg_pipeline : (use_decode_1x ? decode_1x_pipeline : runtime->attention_paged_pipeline))))));
+    antfly_metal_set_compute_pipeline(encoder, (use_ordered_query_pair ? runtime->prefill_ordered_query_pair_pipeline : use_lightonocr3_prefill ? antfly_metal_lightonocr3_prefill_attention_pipeline(runtime, q_len, page_size) : (use_decode_gqa_split ? antfly_metal_split_stage_pipeline(runtime, &split_launch) : (prefill_sg8_pipeline != nil ? prefill_sg8_pipeline : use_prefill_hd512 ? prefill_hd512_pipeline : (use_prefill_sg ? prefill_sg_pipeline : (use_decode_1x ? decode_1x_pipeline : runtime->attention_paged_pipeline))))));
     antfly_metal_bind_three_buffers_only(encoder, q_buffer, q_offset, runtime->attention_span_encoded_key_buffers[slot], 0, runtime->attention_span_v_buffers[slot], 0);
     if (block_table_buffer != nil) {
         [encoder setBuffer:block_table_buffer offset:0 atIndex:3];
@@ -77271,7 +77412,7 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
                 -15) != 0) return -15;
     } else if (use_ordered_query_pair) {
         antfly_metal_dispatch_prefill_ordered_query_pair(runtime, encoder, &params);
-    } else if (use_prefill_hd512) {
+    } else if (use_prefill_hd512 && prefill_sg8_pipeline == nil) {
         runtime->generated_attention_flash_prefill_hd512_calls += 1;
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
         [encoder setThreadgroupMemoryLength:(use_prefill_hd512_paired
@@ -77279,10 +77420,11 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
         antfly_metal_dispatch_threadgroups(encoder,
             MTLSizeMake((q_len + 7u) / 8u, use_prefill_hd512_paired ? num_heads / 2 : num_heads, 1),
             MTLSizeMake(ANTFLY_METAL_GENERATED_FLASH_HD512_THREADS, 1, 1));
-    } else if (use_prefill_sg && prefill_sg8_pipeline != nil) {
+    } else if (prefill_sg8_pipeline != nil) {
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
         [encoder setThreadgroupMemoryLength:antfly_metal_threadgroup_memory_16(antfly_metal_prefill_sg8_memory_bytes(head_dim)) atIndex:0];
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + 31u) / 32u, num_heads, 1), MTLSizeMake(128u, 1, 1));
+        const size_t rows_per_group = antfly_metal_prefill_sg8_rows(head_dim);
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + rows_per_group - 1u) / rows_per_group, num_heads, 1), MTLSizeMake(128u, 1, 1));
     } else if (use_prefill_sg) {
         if (generated_prefill_sg) runtime->generated_attention_flash_prefill_calls += 1;
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);

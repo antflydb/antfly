@@ -3598,7 +3598,9 @@ pub const NativeGenerationPipeline = struct {
             .allow_default = gemma4DefaultReplayConfigEligible(config, false) and
                 (!self.gpt_config.usesMoe() or (!has_images and !has_audio and video_bytes == null)),
         }, prompt_token_count, max_tokens);
-        decode_state.kv_reserve_ahead_tokens = if (self.plainKvEnabled())
+        // Batched planned steps write rows at each sequence's own position
+        // too, so scheduled requests reserve ahead like a lone planned step.
+        decode_state.kv_reserve_ahead_tokens = if (self.plainKvEnabled() or (self.plannedStepServes() and self.execution_lock != null and self.scheduler_lease != null))
             platform.env.getenvUsize("ANTFLY_INFERENCE_PLANNED_STEP_RESERVE_TOKENS") orelse self.cb.traits().planned_step_reserve_tokens
         else
             0;

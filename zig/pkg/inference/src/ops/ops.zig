@@ -1081,8 +1081,6 @@ pub const MoeForwardFusedRequest = struct {
     route_scale: f32 = 1.0,
 };
 
-pub const RunMoeBlockRequest = MoeForwardFusedRequest;
-
 /// One token's routes as device tensors: `ids` holds `total * top_k` expert
 /// indices (32-bit), `weights` their router weights, in route order.
 pub const MoeRoutes = struct {
@@ -1100,8 +1098,8 @@ pub const MoeSelectRoutesTensorRequest = struct {
     top_k: usize,
     router_logit_scale: f32 = 1.0,
     /// Per-expert output scale. Both halves receive it and a backend applies
-    /// it exactly once: the generic selector folds it into the route weights;
-    /// a model's own schedule may apply it in its routed sum instead.
+    /// it exactly once: CUDA folds it into the route weights, Metal applies
+    /// it in the routed sum.
     expert_scale: ?CT = null,
     scoring: RouteScoring = .softmax,
     route_bias: ?CT = null,
@@ -3815,7 +3813,6 @@ pub const ComputeBackend = struct {
         /// Execute a routed-expert decoder block. This is the MoE analogue of
         /// the dense/gated decoder-block contracts and should only exist where
         /// routed-expert execution is structurally distinct.
-        runMoeBlock: ?*const fn (ctx: *anyopaque, request: *const RunMoeBlockRequest) anyerror!?CT = null,
         /// Device-only routing for plans: `moeSelectRoutesTensor` then
         /// `moeRoutedExperts`, with the routes as explicit tensors.
         moeSelectRoutesTensor: ?*const fn (ctx: *anyopaque, request: *const MoeSelectRoutesTensorRequest) anyerror!?MoeRoutes = null,
@@ -8014,13 +8011,6 @@ pub const ComputeBackend = struct {
             .top_k = request.top_k,
             .activation = request.activation,
         });
-    }
-
-    pub fn runMoeBlock(self: *const ComputeBackend, request: *const RunMoeBlockRequest) !?CT {
-        if (self.vtable.runMoeBlock) |op| {
-            return op(self.ptr, request);
-        }
-        return null;
     }
 
     pub fn prewarmA4bMappedLayer0(
