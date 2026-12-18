@@ -156,3 +156,127 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
     )
     assert row["matched"] == jobs + reads
     assert row["matched_by_role"] == {"metadata": jobs, "data": reads}
+
+
+def test_release_matrix_requires_one_candidate_and_all_matched_cases():
+    import replication_matrix as matrix
+
+    cases = matrix.scenarios()
+    nodes = list(matrix.node_ids(cases))
+    assert len(nodes) == 2 * len(cases)
+    assert len(nodes) == len(set(nodes))
+    build = {
+        "metadata_sha256": "candidate",
+        "data_sha256": "candidate",
+        "cli_sha256": "candidate",
+        "tests": list(nodes),
+    }
+    routes = {
+        operation: {
+            "observed": {},
+            "matched": [],
+            "matched_rejections": [
+                {"role": "data", "status": status, "test": cases[0]}
+            ],
+        }
+        for operation, status in matrix.REJECTIONS.items()
+    }
+    routes[DOCUMENT] = {"matched": list(cases)}
+    report = {"routes": routes, "builds": [build], "excluded_binary_changes": []}
+
+    def errors():
+        return list(matrix.failures(report, cases, "candidate"))
+
+    assert errors() == []
+    report["excluded_binary_changes"].append(nodes[0])
+    assert errors()
+    report["excluded_binary_changes"].clear()
+    report["builds"].append(dict(build))
+    assert errors()
+    report["builds"].pop()
+    for role in ("metadata_sha256", "data_sha256", "cli_sha256"):
+        build[role] = "other"
+        assert errors()
+        build[role] = "candidate"
+    build["tests"].pop()
+    assert errors()
+    build["tests"].append(nodes[-1])
+    routes[DOCUMENT]["matched"].pop()
+    assert errors()
+    routes[DOCUMENT]["matched"].append(cases[-1])
+    assert not errors()
+    routes["GET /db/v1/new"] = {"matched": [], "matched_rejections": [{"status": 403}]}
+    assert errors()
+    del routes["GET /db/v1/new"]
+    operation = next(iter(matrix.REJECTIONS))
+    entry = routes[operation]["matched_rejections"][0]
+    entry["role"] = "metadata"
+    assert errors()
+    entry["role"] = "data"
+    entry["status"] = 404
+    assert errors()
+    entry["status"] = matrix.REJECTIONS[operation]
+    routes[operation]["observed"]["raft/raft"] = [cases[0]]
+    assert errors()
+    del routes[operation]
+    assert errors()
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, 4])
+def test_matrix_runner_pins_roles_and_requires_fresh_evidence(
+    monkeypatch, tmp_path, exit_code
+):
+    import hashlib
+    from pathlib import Path
+
+    import replication_matrix as matrix
+
+    binary = tmp_path / "antfly"
+    binary.write_bytes(b"candidate")
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    output = tmp_path / "report.json"
+    output.write_text('{"matrix": {"passed": true}}')
+    case = "test_read.py::test_get[{engine}]"
+    monkeypatch.setattr(matrix, "scenarios", lambda: [case])
+    monkeypatch.setattr(matrix, "REJECTIONS", {})
+    monkeypatch.setattr(
+        matrix.sys,
+        "argv",
+        ["matrix", "--binary", str(binary), "--report", str(output)],
+    )
+    overrides = {"ANTFLY_E2E_DATA_BIN", "ANTFLY_E2E_METADATA_BIN", "ANTFLY_CLI_BIN"}
+    for name in overrides:
+        monkeypatch.setenv(name, "unrelated")
+
+    def run(command, *, env, cwd, check):
+        assert cwd == matrix.ROOT and not check
+        assert env["ANTFLY_BIN"] == str(binary)
+        assert env["ANTFLY_E2E_QUEPAXA"] == "1"
+        assert overrides.isdisjoint(env)
+        nodes = list(matrix.node_ids([case]))
+        assert command[-2:] == nodes
+        path = Path(command[-3].split("=", 1)[1])
+        assert path != output and not path.read_bytes()
+        if exit_code != 4:
+            coverage = Coverage({DOCUMENT: {"get": {}}})
+            for engine in ("raft", "quepaxa"):
+                coverage.record(
+                    case,
+                    f"{engine}/{engine}",
+                    {("data", f"GET {DOCUMENT}")},
+                    (digest,) * 3,
+                    set(),
+                )
+            report = coverage.report()
+            build = {f"{role}_sha256": digest for role in ("metadata", "data", "cli")}
+            report.update(builds=[dict(build, tests=nodes)], excluded_binary_changes=[])
+            path.write_text(json.dumps(report))
+        return SimpleNamespace(returncode=exit_code)
+
+    monkeypatch.setattr(matrix.subprocess, "run", run)
+    assert matrix.main() == exit_code
+    verdict = json.loads(output.read_text())["matrix"]
+    assert verdict["passed"] == (exit_code == 0)
+    assert verdict["binary_sha256"] == digest
+    assert bool(verdict["failures"]) == (exit_code == 4)
+    assert set(tmp_path.iterdir()) == {binary, output}

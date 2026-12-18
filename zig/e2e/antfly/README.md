@@ -239,6 +239,29 @@ enroll its root before requesting a proof from it.
 
 ## Matched public route observations
 
+To check all public database routes on a single candidate, build the combined
+server and run the [paired matrix](replication_matrix.txt) from the repository
+root. The runner launches fresh Raft/Raft and QuePaxa/QuePaxa clusters for
+each scenario. Keep the selected executable unchanged throughout the run.
+
+```bash
+(cd zig && zig build antfly -Doptimize=ReleaseFast -Dstrip=true)
+cd zig/e2e/antfly
+uv run --with PyYAML python replication_matrix.py \
+  --binary ../../zig-out/bin/antfly --report ../../.zig-cache/replication-matrix.json
+```
+
+The runner overrides per-role binary settings and checks the candidate's
+SHA-256 digest against all three roles. It fails on skipped scenarios, missing
+pairs, or any route without a paired success, except for the eight explicit
+data gateway rejections in [the checker](replication_matrix.py). These require
+a paired assertion of the expected error and must have no successful response.
+Every scenario must contribute a common operation on the same role.
+The report records the verdict under `matrix` alongside the raw observations.
+Add new scenarios using pytest node IDs with `{engine}` in place of the
+fixture's `raft` or `quepaxa` parameter. A passing inventory still needs the
+separate fault, SQL semantics and durability suites.
+
 The optional `replication_coverage` pytest plugin lists the database operations
 in the root `openapi.yaml`. It records successful HTTP requests through the
 three-by-three fixture's data gateways and metadata endpoints during passing
