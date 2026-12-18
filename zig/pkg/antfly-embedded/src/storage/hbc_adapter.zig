@@ -6582,7 +6582,14 @@ const CheckpointPagePlan = struct {
     ) !void {
         const end = @min(keys.len, self.through +| 512);
         if (!PostingPagePlan.tryBegin(root)) {
-            self.through = end;
+            // A single demand fault can outlast the pressure that prevented
+            // planning. Skip only the current key and cheap metadata before
+            // the next possible patch. Never queue or revisit a consumed key.
+            self.through = @min(end, self.through +| 1);
+            while (self.through < end) : (self.through += 1) {
+                const kind = try experimentalPostingValueKeyKind(keys[self.through]);
+                if (experimentalPostingSegmentPatchKind(kind) != null) break;
+            }
             return;
         }
         defer PostingPagePlan.active.unlock();
@@ -30364,9 +30371,26 @@ test "checkpoint patch window planner ignores deletes and repacked rows and yiel
         defer PostingPagePlan.active.unlock();
         pages.through = 0;
         try pages.advance(state, &keys, &latest, &repacked, &scan);
-        try std.testing.expectEqual(2, pages.through);
+        try std.testing.expectEqual(1, pages.through);
         try std.testing.expectEqual(0, pages.plan.ranges.items.len);
     }
+    // A metadata prefix must not hide the first cold node after a
+    // contended miss. No payload is required to step over metadata.
+    const interrupted = [_]u128{
+        experimentalPostingValueKey(0, .vector_metadata),
+        experimentalPostingValueKey(0, .vector_leaf),
+        keys[0],
+    };
+    {
+        try std.testing.expect(PostingPagePlan.active.tryLock());
+        defer PostingPagePlan.active.unlock();
+        pages.through = 0;
+        try pages.advance(state, &interrupted, &latest, &repacked, &scan);
+        try std.testing.expectEqual(2, pages.through);
+    }
+    try pages.advance(state, &interrupted, &latest, &repacked, &scan);
+    try std.testing.expectEqual(3, pages.through);
+    try std.testing.expectEqual(1, pages.plan.ranges.items.len);
     pages.through = 0;
     try pages.advance(state, &keys, &latest, &repacked, &scan);
     try std.testing.expectEqual(1, pages.plan.ranges.items.len);
