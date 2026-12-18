@@ -2144,13 +2144,19 @@ class CompareTests(unittest.TestCase):
             log = Path(tmp) / "server.log"
             log.write_text(
                 "dense posting checkpoint staging sequence=0 topology_ns=1000000\n"
-                "dense posting checkpoint staging sequence=6 topology_ns=314000000000 deferred_patches=17\n"
+                "dense posting checkpoint staging sequence=6 topology_ns=314000000000 deferred_patches=17 centroid_ns=6000000 centroid_calls=2\n"
                 "dense posting checkpoint published kind=delta bytes=82 patched_value_bytes=100 encoded_patch_bytes=14 wal_prefix_bytes=38\n"
                 "dense posting checkpoint published kind=full bytes=800 patched_value_bytes=0 encoded_patch_bytes=0\n"
                 "dense checkpoint delta scan changed_leaves=19 written_rows=7 retained_manifests=12\n"
             )
             result = checkpoint_work(log)
         self.assertEqual(result["stages_ms"]["staging.topology"]["total"], 314000)
+        self.assertEqual(result["stages_ms"]["staging.centroid"]["total"], 6)
+        self.assertEqual(
+            result["stages_ms"]["staging.topology_excluding_centroid"]["total"], 313994
+        )
+        self.assertNotIn("staging.sequence_zero.centroid", result["stages_ms"])
+        self.assertEqual(result["work"]["staging.centroid_calls"]["total"], 2)
         work = result["work"]
         self.assertEqual(work["published.delta.patched_value_bytes"]["total"], 100)
         self.assertEqual(work["published.delta.encoded_patch_bytes"]["total"], 14)
@@ -3603,6 +3609,55 @@ class CompareTests(unittest.TestCase):
         self.assertIn("no_saving_guest_reads_per_row_vs_flatten_stages", issues())
         del trials[policy][1]["checkpoint_work"]["events"]["scan_input_plans"]
         self.assertIn("unexpected_scan_inputs_flatten_inputs", issues())
+
+    def test_centroid_plan_requires_cold_hints_on_the_same_full_publication(self):
+        policy = "flatten_centroids"
+        arms = ("shipping", "flatten_stages", "flatten_inputs", policy)
+        self.assertEqual(arms, comparison_arms(False, policy))
+        self.assertEqual(
+            arm_args(policy),
+            arm_args("flatten_inputs")
+            + ["-e", "ANTFLY_EXPERIMENT_FLATTEN_CENTROID_PLAN=1"],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            trials = {}
+            for n, arm in enumerate(arms):
+                line = "dense posting checkpoint published kind=delta bytes=42\ndense posting checkpoint published kind=full bytes=80"
+                if n:
+                    line += " deferred_patches=2 scan_plan_calls=1 scan_plan_bytes=8192 page_plan_calls=1 page_plan_bytes=8192 directory_plan_calls=1 directory_plan_bytes=8192"
+                if n >= 2:
+                    line += " scan_input_ranges=7"
+                path.write_text(line)
+                trials[arm] = fixture(arm)
+                trials[arm][1].update(
+                    checkpoint_work=checkpoint_work(path),
+                    guest_reads_per_row=5 - n,
+                    reads_per_row_through_validation=5 - n,
+                    guest_write_bytes_per_row=100,
+                    write_bytes_per_row_through_validation=100,
+                )
+
+            def review(extra):
+                path.write_text(line + extra)
+                trials[policy][1]["checkpoint_work"] = checkpoint_work(path)
+                return compare(trials, policy=policy)["arms"][policy]["review"]
+
+            hints = " centroid_ranges=4 centroid_calls=1 centroid_hint_bytes=8192"
+            self.assertEqual([], review(hints))
+            for invalid in (
+                "",
+                hints.replace("8192", "8193"),
+                hints.replace("calls=1", "calls=0").replace("8192", "0"),
+                "\ndense posting checkpoint published kind=full bytes=1" + hints,
+            ):
+                self.assertIn(
+                    "unexpected_centroid_plan_flatten_centroids", review(invalid)
+                )
+            trials[policy][1]["guest_reads_per_row"] = 3
+            self.assertIn(
+                "no_saving_guest_reads_per_row_vs_flatten_inputs", review(hints)
+            )
 
     def test_checkpoint_stages_requires_independent_published_controls(self):
         policy = "checkpoint_stages"

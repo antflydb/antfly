@@ -41,8 +41,10 @@ def phase_costs(text, cold):
     return costs
 
 
-def refault_proof(text, cold, flat, evicted):
-    markers = re.findall(r"^checkpoint_scan_refault .*", text, re.MULTILINE)
+def refault_proof(text, cold, flat, evicted, phase="scan"):
+    markers = re.findall(
+        r"^checkpoint_(?:scan|centroid)_refault .*", text, re.MULTILINE
+    )
     pages = sum(
         int(v)
         for v in re.findall(
@@ -50,11 +52,11 @@ def refault_proof(text, cold, flat, evicted):
         )
     )
     if not pages or markers != (
-        [f"checkpoint_scan_refault through={cold['through']} pages={pages}"]
+        [f"checkpoint_{phase}_refault through={cold['through']} pages={pages}"]
         if evicted
         else []
     ):
-        raise ValueError("unexpected scan eviction")
+        raise ValueError(f"unexpected {phase} eviction")
     hashes = re.findall(r"^checkpoint_flatten_hash .*", text, re.MULTILINE)
     if len(hashes) != 1 or not re.fullmatch(
         rf"checkpoint_flatten_hash through={cold['through']} bytes={flat['written']} sha256=[0-9a-f]{{64}}",
@@ -64,7 +66,26 @@ def refault_proof(text, cold, flat, evicted):
     return hashes[0]
 
 
-def read_run(path, *, evicted=None):
+def centroid_costs(record, cold, enabled):
+    data = {k: int(v) for k, v in record.items()}
+    topology = cold["phases"]["topology"]
+    if (
+        data["through"] != cold["through"]
+        or data["enabled"] != int(enabled)
+        or data["ranges"] < data["calls"]
+        or not (
+            0 <= data["calls"] * 8192 <= data["hint_bytes"] <= data["calls"] * 1048576
+        )
+        or data["hint_bytes"] % 4096
+        or (not enabled and data["ranges"])
+        or not (0 < data["wall_ns"] <= cold["wall_ns"])
+        or any(not 0 <= data[key] <= topology[key] for key in ("reads", "read_bytes"))
+    ):
+        raise ValueError("invalid centroid subphase")
+    return data
+
+
+def read_run(path, *, evicted=None, centroid_plan=None):
     text = path.read_text()
 
     def one(tag):
@@ -134,7 +155,14 @@ def read_run(path, *, evicted=None):
         cold.update(advice, phases=phase_costs(text, cold))
     proof = (fixture, order, final["recall_hits"], flat["wal"], flat["written"])
     if evicted is not None:
-        proof += (refault_proof(text, cold, flat, evicted),)
+        phase = "scan" if centroid_plan is None else "centroid"
+        proof += (refault_proof(text, cold, flat, evicted, phase),)
+    if centroid_plan is not None:
+        cold["centroid"] = centroid_costs(
+            one("checkpoint_centroid"), cold, centroid_plan
+        )
+    elif "checkpoint_centroid " in text:
+        centroid_costs(one("checkpoint_centroid"), cold, False)
     return proof, dict(cold, **{k: v for k, v in flat.items() if k != "through"})
 
 
@@ -151,10 +179,11 @@ def summarize(folder):
         if (folder / "profile").exists()
         else None
     )
-    if profile not in (None, "stages", "refault"):
+    if profile not in (None, "stages", "refault", "centroids"):
         raise ValueError("unknown rewrite profile")
     stages = profile is not None
-    refault = profile == "refault"
+    centroids = profile == "centroids"
+    refault = centroids or profile == "refault"
     arms = (
         ("retained", "retainedinputs", "evicted", "evictedinputs")
         if refault
@@ -165,7 +194,9 @@ def summarize(folder):
         for n in (1, 2):
             path = folder / f"{n}-{arm}.log"
             proof, m = read_run(
-                path, evicted=arm.startswith("evicted") if refault else None
+                path,
+                evicted=arm.startswith("evicted") if refault else None,
+                centroid_plan=arm.endswith("inputs") if centroids else None,
             )
             if reference is None:
                 reference = proof
@@ -194,14 +225,17 @@ def summarize(folder):
                     raise ValueError(f"{path}: unexpected {metric}")
                 if expected and not m[metric]:
                     missing.append(path.name + ":" + metric)
+            if centroids and arm.endswith("inputs"):
+                if not m["centroid"]["ranges"]:
+                    missing.append(path.name + ":centroid_ranges")
+                if arm.startswith("evicted") and not m["centroid"]["calls"]:
+                    missing.append(path.name + ":centroid_calls")
             trials[arm].append(m)
     screens = {}
     if refault:
         for base in ("retained", "evicted"):
             tests, controls = trials[base + "inputs"], trials[base]
             screens[base] = {
-                "scan_reads": max(x["phases"]["scans"]["reads"] for x in tests)
-                < min(x["phases"]["scans"]["reads"] for x in controls),
                 "total_reads": max(x["reads"] for x in tests)
                 < min(x["reads"] for x in controls),
                 "no_extra_bytes": max(x["read_bytes"] for x in tests)
@@ -209,6 +243,17 @@ def summarize(folder):
                 "wall_ns": max(x["wall_ns"] for x in tests)
                 < min(x["wall_ns"] for x in controls),
             }
+
+            def phase_reads(x):
+                return (
+                    x["centroid"]["reads"]
+                    if centroids
+                    else x["phases"]["scans"]["reads"]
+                )
+
+            screens[base]["centroid_reads" if centroids else "scan_reads"] = max(
+                map(phase_reads, tests)
+            ) < min(map(phase_reads, controls))
     for arm in () if refault else arms[1:]:
         controls = trials["shipping"] + ([] if arm == "defer" else trials["defer"])
         if arm == "combined":

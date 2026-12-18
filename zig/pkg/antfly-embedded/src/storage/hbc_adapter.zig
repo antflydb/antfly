@@ -6951,6 +6951,7 @@ const FlattenPagePlan = struct {
     origin: u64 = 0,
     // Non-null selects the scan pass. The root has no scan entry.
     scan_root: ?u64 = null,
+    centroids_only: bool = false,
     scan_inputs: bool = false,
     input_ranges: usize = 0,
     plan: PostingPagePlan,
@@ -6994,6 +6995,13 @@ const FlattenPagePlan = struct {
             const before = self.plan.ranges.items.len;
             defer {
                 for (self.plan.ranges.items[before..]) |*span| span.needed = @intCast(off);
+            }
+            // Centroid construction visits every node, including the root,
+            // but consumes neither posting state nor quantized rows.
+            if (self.centroids_only) {
+                try self.scanInput(root, latest, patches, id, .base);
+                self.input_ranges += self.plan.ranges.items.len - before;
+                continue;
             }
             if (self.scan_root) |root_id| {
                 if (id == root_id) continue;
@@ -7439,6 +7447,9 @@ const CheckpointPatchStats = struct {
     delta_prime_bytes: usize = 0,
     delta_group_calls: usize = 0,
     member_hints: u64 = 0,
+    centroid_ranges: usize = 0,
+    centroid_calls: usize = 0,
+    centroid_hint_bytes: usize = 0,
     scan_input_ranges: usize = 0,
     scan_plan_calls: usize = 0,
     scan_plan_bytes: usize = 0,
@@ -7479,6 +7490,7 @@ const CheckpointPatchStats = struct {
         if (self.deferred_scan_build) try w.writeAll(" deferred_scan_build=1");
         if (self.retained_row_base_bytes != 0) try w.print(" retained_row_base_bytes={}", .{self.retained_row_base_bytes});
         if (self.member_hints != 0) try w.print(" member_hints={}", .{self.member_hints});
+        if (self.centroid_ranges != 0) try w.print(" centroid_ranges={} centroid_calls={} centroid_hint_bytes={}", .{ self.centroid_ranges, self.centroid_calls, self.centroid_hint_bytes });
         if (self.scan_input_ranges != 0) try w.print(" scan_input_ranges={}", .{self.scan_input_ranges});
         if (self.scan_plan_calls != 0) try w.print(" scan_plan_calls={} scan_plan_bytes={}", .{ self.scan_plan_calls, self.scan_plan_bytes });
         if (self.node_reuse_peak_bytes != 0 or self.deferred_patches != 0) {
@@ -15220,6 +15232,24 @@ pub const HBCIndex = struct {
         try appendRowCheckpointValue(writer, sink, posting_id, .quantized_checkpoint, sequence, normalized);
     }
 
+    // Fault injection only on the final synthetic three-delta rewrite.
+    fn evictFlattenInputs(alloc: Allocator, root: *ExperimentalPostingReadState, posting_store: *posting_segment_store_mod.Store, covered_source_sequence: u64, comptime phase: []const u8) !void {
+        if (!builtin.is_test or !platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN") or root.retained_segments.len != 4) return;
+        const checkpoint = root.peer_checkpoint orelse return error.WrongCheckpointBoundary;
+        if (checkpoint.segmentCount() != root.retained_segments.len) return error.WrongCheckpointBoundary;
+        var pages_dropped: usize = 0;
+        for (root.retained_segments, 0..) |segment, i| {
+            const path = try posting_segment_store_mod.checkpointSegmentPathAlloc(alloc, posting_store.root_dir, checkpoint.segment(i).generation);
+            defer alloc.free(path);
+            const file = try std.Io.Dir.cwd().openFile(std.testing.io, path, .{});
+            defer file.close(std.testing.io);
+            const mapping = segment.mappedBytes() orelse return error.MissingMappedBase;
+            try file.sync(std.testing.io);
+            pages_dropped += try @import("benchmark_device_io.zig").evictSyncedFixture(alloc, file, mapping);
+        }
+        std.debug.print("checkpoint_" ++ phase ++ "_refault through={} pages={}\n", .{ covered_source_sequence, pages_dropped });
+    }
+
     fn stageExperimentalPostingCheckpointFromGeneration(
         alloc: Allocator,
         generation: *ExperimentalPostingReadGeneration,
@@ -15403,6 +15433,15 @@ pub const HBCIndex = struct {
         }
         base_reclaimer.reclaimObserved();
 
+        if (builtin.is_test and builtin.os.tag == .linux and platform.env.getenvBool("ANTFLY_BENCH_REFAULT_CENTROIDS"))
+            try evictFlattenInputs(alloc, root, posting_store, covered_source_sequence, "centroid");
+        const sample_centroids = builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN") and root.retained_segments.len == 4;
+        const centroid_io = if (sample_centroids) try PostingCheckpointPacing.Device.sample() else null;
+        const centroid_start = nowNs();
+        const plan_centroids = builtin.os.tag == .linux and root.retained_segments.len == root.segments.len and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_CENTROID_PLAN");
+        var centroid_pages = FlattenPagePlan{ .plan = .{ .worker_alloc = alloc }, .centroids_only = true };
+        defer centroid_pages.plan.ranges.deinit(alloc);
         {
             if (builtin.is_test and use_lookup and row_leaves.count() != 0)
                 std.debug.print("checkpoint_row_lookup generation={} leaves={} hits={} base_reads={}\n", .{ segment_generation, row_leaves.count(), row_lookup.hits, row_lookup.base_reads });
@@ -15421,6 +15460,7 @@ pub const HBCIndex = struct {
                     if (check) |active| try active(context.?);
                 }
                 if (pacing != null or node_id % 256 == 0) try yieldExperimentalCheckpointForForeground(foreground_manager, pacing);
+                if (plan_centroids) centroid_pages.prime(root, &latest, &deferred_patches, node_id, metadata.node_count, &scan);
                 var resolved = (try nodes.resolve(alloc, root, node_id, false)) orelse continue;
                 defer resolved.deinit(alloc);
                 const node = try vectorindex_hbc.decodePackedNodeValue(resolved.bytes);
@@ -15439,29 +15479,19 @@ pub const HBCIndex = struct {
             try writer.appendWrittenValueAt(sink, 0, .centroid_directory, covered_source_sequence, finish.offset, finish.len, finish.checksum);
         }
 
+        const centroid_ns = nowNs() -| centroid_start;
+        if (centroid_io) |first| {
+            const last = try PostingCheckpointPacing.Device.sample() orelse return error.MissingBenchmarkDevice;
+            const delta = try last.difference(first);
+            std.debug.print("checkpoint_centroid through={} enabled={} ranges={} calls={} hint_bytes={} reads={} read_bytes={} wall_ns={}\n", .{
+                covered_source_sequence, @intFromBool(plan_centroids), centroid_pages.input_ranges, centroid_pages.hints.calls, centroid_pages.hints.bytes, delta.reads, delta.bytes, centroid_ns,
+            });
+        }
         // The nested directory begins on the same 64-byte boundary required by
         // mmap readers. Its header is patched in place before the enclosing
         // index is finalized, all still inside the unpublished temp file.
-        if (builtin.is_test and builtin.os.tag == .linux and
-            platform.env.getenvBool("ANTFLY_BENCH_REFAULT_SCANS") and
-            platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN") and root.retained_segments.len == 4)
-        {
-            // Stress only the synthetic final three-delta flatten. The
-            // regular fixture fits in cache between topology and scanning.
-            const checkpoint = root.peer_checkpoint orelse return error.WrongCheckpointBoundary;
-            if (checkpoint.segmentCount() != root.retained_segments.len) return error.WrongCheckpointBoundary;
-            var pages_dropped: usize = 0;
-            for (root.retained_segments, 0..) |segment, i| {
-                const path = try posting_segment_store_mod.checkpointSegmentPathAlloc(alloc, posting_store.root_dir, checkpoint.segment(i).generation);
-                defer alloc.free(path);
-                const file = try std.Io.Dir.cwd().openFile(std.testing.io, path, .{});
-                defer file.close(std.testing.io);
-                const mapping = segment.mappedBytes() orelse return error.MissingMappedBase;
-                try file.sync(std.testing.io);
-                pages_dropped += try @import("benchmark_device_io.zig").evictSyncedFixture(alloc, file, mapping);
-            }
-            std.debug.print("checkpoint_scan_refault through={} pages={}\n", .{ covered_source_sequence, pages_dropped });
-        }
+        if (builtin.is_test and builtin.os.tag == .linux and platform.env.getenvBool("ANTFLY_BENCH_REFAULT_SCANS"))
+            try evictFlattenInputs(alloc, root, posting_store, covered_source_sequence, "scan");
         const topology_finished_ns = nowNs();
         if (builtin.is_test) if (pacing) |worker| worker.sampleFlattenPhase(1);
         const reuse_rows = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_REUSE_POSTING_ROWS");
@@ -15792,13 +15822,15 @@ pub const HBCIndex = struct {
             });
         }
         if (plan_topology) std.log.info("dense_flatten_plan sequence={} calls={} hint_bytes={}", .{ covered_source_sequence, pages.hints.calls, pages.hints.bytes });
-        std.log.info("dense posting checkpoint staging sequence={} bytes={} overlay_ns={} topology_ns={} scans_ns={} directory_ns={} sync_ns={} total_ns={} deferred_patches={} node_reuse_hits={} node_reuse_peak_bytes={}", .{
+        std.log.info("dense posting checkpoint staging sequence={} bytes={} overlay_ns={} topology_ns={} scans_ns={} directory_ns={} sync_ns={} total_ns={} deferred_patches={} node_reuse_hits={} node_reuse_peak_bytes={} centroid_ns={} centroid_ranges={} centroid_calls={} centroid_hint_bytes={}", .{
             covered_source_sequence,                   staged.bytes,
             overlay_finished_ns -| stage_started_ns,   topology_finished_ns -| overlay_finished_ns,
             scans_finished_ns -| topology_finished_ns, directory_finished_ns -| scans_finished_ns,
             nowNs() -| directory_finished_ns,          elapsedSince(stage_started_ns),
             deferred_count,                            nodes.hits,
-            nodes.peak,
+            nodes.peak,                                centroid_ns,
+            centroid_pages.input_ranges,               centroid_pages.hints.calls,
+            centroid_pages.hints.bytes,
         });
         return .{
             .result = .{
@@ -15813,6 +15845,9 @@ pub const HBCIndex = struct {
                     .window_entries = if (scan_window) |w| w.used else 0,
                     .window_bytes = if (scan_window) |w| w.requested else 0,
                     .window_warm = if (scan_window) |w| w.warm_skips else 0,
+                    .centroid_ranges = centroid_pages.input_ranges,
+                    .centroid_calls = centroid_pages.hints.calls,
+                    .centroid_hint_bytes = centroid_pages.hints.bytes,
                     .scan_input_ranges = scan_pages.input_ranges,
                     .scan_plan_calls = scan_pages.hints.calls,
                     .scan_plan_bytes = scan_pages.hints.bytes,
@@ -34234,6 +34269,39 @@ test "checkpoint patch window bounds full rewrite after a slow delta with a reba
     try std.testing.expect(!schedule.delayObsoleteRewrite(42, tail, .obsolete, installed + 6 * sec));
     schedule.armRewriteDelay(installed + 5 * sec, 42, 0, true);
     try std.testing.expect(!schedule.delayObsoleteRewrite(42, tail, .obsolete, installed + 5 * sec));
+}
+
+test "checkpoint patch window centroid plan follows the winning node without code reads" {
+    const alloc = std.testing.allocator;
+    const base = try buildTestExperimentalPostingSegment(alloc, 1, .base, 1, "root");
+    defer alloc.free(base);
+    const delta = try buildTestExperimentalPostingSegment(alloc, 1, .base, 2, "replacement");
+    defer alloc.free(delta);
+    const state = try createTestExperimentalPostingReadState(alloc, &.{ base, delta });
+    defer {
+        state.deinit();
+        alloc.destroy(state);
+    }
+    var plan = FlattenPagePlan{ .plan = .{ .worker_alloc = alloc }, .centroids_only = true };
+    defer plan.plan.ranges.deinit(alloc);
+    var latest = ExperimentalPostingLatestValues.empty;
+    defer latest.deinit(alloc);
+    const key = experimentalPostingValueKey(1, .base);
+    const mapped = (try state.segments[1].getValue(1, .base)).?;
+    // A code extent even on another ID must never enter this phase.
+    try latest.put(alloc, experimentalPostingValueKey(2, .quantized_checkpoint), mapped);
+    try latest.put(alloc, key, mapped);
+    var progress: PostingCheckpointScan = .{};
+    try plan.collect(state, &latest, &.empty, 1, 2, &progress);
+    try std.testing.expectEqual(1, plan.plan.ranges.items.len);
+    try std.testing.expectEqual(1, plan.plan.ranges.items[0].segment);
+    try std.testing.expectEqual(0, plan.plan.ranges.items[0].needed);
+    try latest.put(alloc, key, null);
+    try plan.collect(state, &latest, &.empty, 1, 2, &progress);
+    try std.testing.expectEqual(0, plan.plan.ranges.items.len);
+    try latest.put(alloc, key, "resident");
+    try plan.collect(state, &latest, &.empty, 1, 2, &progress);
+    try std.testing.expectEqual(0, plan.plan.ranges.items.len);
 }
 
 test "checkpoint patch window replans only live immutable scan inputs after eviction" {

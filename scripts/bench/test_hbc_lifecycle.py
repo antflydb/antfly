@@ -330,6 +330,48 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaises(ValueError):
             proof(text + marker + digest, False)
 
+        centroid = marker.replace("scan", "centroid")
+        self.assertEqual(
+            proof(text + digest, False),
+            refault_proof(
+                text + centroid + digest,
+                {"through": 42},
+                {"written": 128},
+                True,
+                "centroid",
+            ),
+        )
+        with self.assertRaises(ValueError):
+            proof(text + marker + centroid + digest)
+
+    def test_centroid_costs_are_nested_in_topology(self):
+        from hbc_flatten import centroid_costs
+
+        cold = dict(
+            through=42, wall_ns=12, phases={"topology": dict(reads=5, read_bytes=20480)}
+        )
+        row = dict(
+            through=42,
+            enabled=1,
+            ranges=4,
+            calls=1,
+            hint_bytes=8192,
+            reads=4,
+            read_bytes=16384,
+            wall_ns=10,
+        )
+        self.assertEqual(row, centroid_costs(row, cold, True))
+        for change in (
+            dict(through=41),
+            dict(enabled=0),
+            dict(reads=6),
+            dict(read_bytes=24576),
+            dict(hint_bytes=1),
+            dict(wall_ns=14),
+        ):
+            with self.assertRaises(ValueError):
+                centroid_costs(row | change, cold, True)
+
     def test_rewrite_phases_must_balance_and_match_the_boundary(self):
         from hbc_flatten import phase_costs
 

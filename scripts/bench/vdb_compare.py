@@ -949,7 +949,12 @@ def checkpoint_work(path):
             "reader_prior_rows",
             "reader_hint_bytes",
         ),
-        "staging": ("deferred_patches",),
+        "staging": (
+            "deferred_patches",
+            "centroid_ranges",
+            "centroid_calls",
+            "centroid_hint_bytes",
+        ),
         "completion blockers": (
             "lock_deferrals",
             "during_source_capture",
@@ -1163,6 +1168,24 @@ def checkpoint_work(path):
                     counts["invalid_delta_prime"] = (
                         counts.get("invalid_delta_prime", 0) + 1
                     )
+            centroid_fields = (
+                "centroid_ranges",
+                "centroid_calls",
+                "centroid_hint_bytes",
+            )
+            if name == "published" and any(k in fields for k in centroid_fields):
+                counts["centroid_attempts"] = counts.get("centroid_attempts", 0) + 1
+                ranges, calls, size = (fields.get(k, "") for k in centroid_fields)
+                if not (
+                    fields.get("kind") == "full"
+                    and all(x.isdecimal() for x in (ranges, calls, size))
+                    and int(ranges) >= max(1, int(calls))
+                    and int(calls) * 8192 <= int(size) <= int(calls) * 1048576
+                    and int(size) % 4096 == 0
+                ):
+                    counts["invalid_centroid_plan"] = (
+                        counts.get("invalid_centroid_plan", 0) + 1
+                    )
             if name == "published" and fields.get("kind") == "full":
                 if all(
                     fields.get(k, "").isdecimal() and int(fields[k]) > 0
@@ -1183,6 +1206,13 @@ def checkpoint_work(path):
                         counts["scan_input_plans"] = (
                             counts.get("scan_input_plans", 0) + 1
                         )
+                        if (
+                            fields.get("centroid_calls", "").isdecimal()
+                            and int(fields["centroid_calls"]) > 0
+                        ):
+                            counts["centroid_plans"] = (
+                                counts.get("centroid_plans", 0) + 1
+                            )
                 values = [
                     fields.get("window_" + key, "0")
                     for key in ("calls", "entries", "bytes")
@@ -1300,6 +1330,18 @@ def checkpoint_work(path):
                 value = fields.get(field, "")
                 if value.isdecimal():
                     work.setdefault(name_key + "." + field, []).append(int(value))
+            # The existing topology interval includes the centroid writer.
+            # Split only when both endpoints belong to this staging record.
+            if name == "staging" and "centroid_ns" in fields:
+                total, part = fields.get("topology_ns", ""), fields["centroid_ns"]
+                check(
+                    total.isdecimal() and part.isdecimal() and int(part) <= int(total),
+                    "invalid centroid interval",
+                )
+                stages.setdefault(name_key + ".centroid", []).append(int(part) / 1e6)
+                stages.setdefault(name_key + ".topology_excluding_centroid", []).append(
+                    (int(total) - int(part)) / 1e6
+                )
             for stage in events.get(name, ()):
                 value = fields.get(stage + "_ns", "")
                 if value.isdecimal():
@@ -3082,6 +3124,7 @@ POLICY_PARENT = {
     "flatten_scans": "flatten_defer",
     "flatten_stages": "flatten_scans",
     "flatten_inputs": "flatten_stages",
+    "flatten_centroids": "flatten_inputs",
     "flatten_window": "flatten_defer",
     "broad_flatten": "broad",
     "broad_directory": "broad_flatten",
@@ -3159,6 +3202,7 @@ def comparison_arms(checkpoint_policies, policy):
         if policy in (
             "broad_directory",
             "broad_refill",
+            "flatten_centroids",
             "flatten_stages",
             "delta_paired",
             "planned_paired",
@@ -3502,7 +3546,13 @@ def review_checkpoint_stages(receipts, arm, report):
             continue
         if not logical and label == "logical_stages":
             continue
-        if not combined and arm != "flatten_inputs" and label not in ("shipping", arm):
+        if (
+            not combined
+            and arm not in ("flatten_inputs", "flatten_centroids")
+            and label not in ("shipping", arm)
+        ):
+            continue
+        if arm == "flatten_inputs" and label == "flatten_centroids":
             continue
         history = stats.get("checkpoint_work", {})
         events = history.get("events", {})
@@ -3522,8 +3572,16 @@ def review_checkpoint_stages(receipts, arm, report):
                 exercised = False
         both = label in ("checkpoint_stages", "logical_stages", "logical_reopen")
         delta = both or label == "checkpoint_plan"
-        full = both or label in ("flatten_stages", "flatten_inputs")
-        if bool(events.get("scan_input_plans")) != (label == "flatten_inputs"):
+        inputs = label in ("flatten_inputs", "flatten_centroids")
+        full = both or label == "flatten_stages" or inputs
+        if (
+            events.get("invalid_centroid_plan")
+            or bool(events.get("centroid_plans")) != (label == "flatten_centroids")
+            or (label != "flatten_centroids" and events.get("centroid_attempts"))
+        ):
+            findings.append("unexpected_centroid_plan_" + label)
+            exercised = False
+        if bool(events.get("scan_input_plans")) != inputs:
             findings.append("unexpected_scan_inputs_" + label)
             exercised = False
         if logical:
@@ -3574,7 +3632,7 @@ def review_checkpoint_stages(receipts, arm, report):
                 <= stats["rows_per_s_through_catchup"]
             ):
                 findings.append("no_faster_searchable_convergence")
-        if label != "shipping" and arm != "flatten_inputs":
+        if label != "shipping" and arm not in ("flatten_inputs", "flatten_centroids"):
             comparison = review(candidate, metrics, stats)
             report["percent_vs_" + label] = comparison["percent_vs_shipping"]
             report["review_vs_" + label] = comparison["review"]
@@ -3713,6 +3771,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 "logical_stages",
                 "logical_reopen",
                 "flatten_inputs",
+                "flatten_centroids",
             ):
                 triggered = review_checkpoint_stages(receipts, arm, report)
             elif arm == "logical_wal":
