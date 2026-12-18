@@ -4965,7 +4965,14 @@ fn searchHitHierarchyOpenApiValue(
                 if (!std.mem.eql(u8, field.field, "text")) continue;
                 // Bind evidence to the final projection even after remote
                 // hydration, redaction or mixed-version shard responses.
-                for (field.fragments) |fragment| {
+                fragments: for (field.fragments) |fragment| {
+                    if (fragment.spans.len == 0) break;
+                    var end: u32 = 0;
+                    for (fragment.spans) |span| {
+                        if (span.start < end or span.start >= span.end or span.end > fragment.text.len or
+                            (fragment.text[span.start] & 0xc0) == 0x80 or (span.end < fragment.text.len and (fragment.text[span.end] & 0xc0) == 0x80)) break :fragments;
+                        end = span.end;
+                    }
                     if (fragment.item != null or fragment.offset > text.string.len or
                         !std.mem.startsWith(u8, text.string[fragment.offset..], fragment.text)) break;
                 } else out._highlights = try highlightsJsonValue(alloc, chunk.highlights);
@@ -21575,4 +21582,8 @@ test "api query contract grouped passage highlight survives shard round trip and
     chunks[0].stored_data = @constCast("{\"text\":\"redacted\"}");
     const redacted = (try searchHitHierarchyOpenApiValue(a, request.req, hit)).?;
     try std.testing.expect(redacted.matches.?[0]._highlights == null);
+    chunks[0].stored_data = @constCast("{\"text\":\"🦊bird\"}");
+    fragments[0].text = @constCast("🦊bird");
+    const partial = (try searchHitHierarchyOpenApiValue(a, request.req, hit)).?;
+    try std.testing.expect(partial.matches.?[0]._highlights == null);
 }
