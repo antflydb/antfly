@@ -1303,7 +1303,11 @@ Each fault suppresses the reply and fences the local replica for both
 ordinary and windowed requests.
 Cold recovery preserves the acknowledged prefix. After the fault clears, the
 same request succeeds and a second crash preserves the new decision, vote,
-and payload. A data voter fenced by a full WAL filesystem can reopen in
+and payload. The same three faults interrupt catch-up from a compacted donor
+after the recipient has copied its first history page. After modeled power
+loss the partial WAL still contains records, but recovery rejects it as an
+incomplete voter. The original voter recovers its acknowledged receipt and
+retries into a fresh generation. A second power loss preserves all 35 receipts. A data voter fenced by a full WAL filesystem can reopen in
 the running server after space returns. The host checks current catalog
 placement, drains the old routes, and releases the fenced WAL owner
 without flushing its in-memory state. It replays the selected generation

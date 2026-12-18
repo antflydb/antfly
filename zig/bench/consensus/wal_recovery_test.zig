@@ -181,6 +181,18 @@ test "QuePaxa compacted voter WAL preserves records across modeled power loss" {
 }
 
 test "QuePaxa batches compacted decisions during checkpoint rewrites and donor recovery" {
+    try checkCompactedCatchUp(null, true);
+}
+
+const CatchUpFault = enum { device_full, torn_write, sync_failure };
+
+test "QuePaxa partial snapshot catch-up cannot displace a durable recipient after power loss" {
+    for (std.enums.values(CatchUpFault)) |fault| {
+        for ([_]bool{ false, true }) |no_sync| try checkCompactedCatchUp(fault, no_sync);
+    }
+}
+
+fn checkCompactedCatchUp(fault: ?CatchUpFault, no_sync: bool) !void {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(3, WAL);
     const donor_config: Log.Config = .{ .group = 7, .node = 1, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
@@ -188,7 +200,7 @@ test "QuePaxa batches compacted decisions during checkpoint rewrites and donor r
     recipient_config.node = 2;
     var device = @import("wal").storage_sim.ModeledDevice.init(a);
     defer device.deinit();
-    const options: @import("wal").WalOptions = .{ .backend = .lsm, .storage = device.storage(), .no_sync = true };
+    const options: @import("wal").WalOptions = .{ .backend = .lsm, .storage = device.storage(), .no_sync = no_sync };
 
     const Fingerprints = struct {
         fn absent(_: []const u8) !?Log.RequestFingerprint {
@@ -200,6 +212,8 @@ test "QuePaxa batches compacted decisions during checkpoint rewrites and donor r
         }
     };
     const count = 35;
+    const original_path = "/quepaxa/batched/recipient-original";
+    const donor_path = "/quepaxa/batched/donor-replacement";
     const path = "/quepaxa/batched/recipient-replacement";
     var compaction: Log.Compaction = undefined;
     {
@@ -216,7 +230,7 @@ test "QuePaxa batches compacted decisions during checkpoint rewrites and donor r
             .key = @splat(36),
             .fingerprint = Fingerprints.absent,
         };
-        var archive = try WAL.open("/quepaxa/batched/donor-replacement", options);
+        var archive = try WAL.open(donor_path, options);
         defer archive.abandonAfterCrash();
         const cut = try source.writeCompactedVoter(a, &archive, compaction);
         // Three groups of compacted receipts and the full boundary command.
@@ -225,14 +239,69 @@ test "QuePaxa batches compacted decisions during checkpoint rewrites and donor r
         defer donor.deinit();
         try donor.confirmCompactedApplication(cut);
 
-        var old_wal = try WAL.open("/quepaxa/batched/recipient-original", options);
+        var old_wal = try WAL.open(original_path, options);
         defer old_wal.abandonAfterCrash();
         var recipient = try Log.create(a, &old_wal, recipient_config);
         defer recipient.deinit();
+        if (fault) |failure| {
+            try recipient.catchUp(1, try recipient.slot(1), Log.digest(1, "data"), 1, "data");
+            const Interrupted = struct {
+                source: *Log,
+                storage: *@TypeOf(device),
+                failure: CatchUpFault,
+
+                pub fn voterHistoryConfig(self: *@This()) !Log.Config {
+                    return self.source.voterHistoryConfig();
+                }
+
+                pub fn compactedVoterHistoryEntry(self: *@This(), alloc: std.mem.Allocator, index: u64) !Log.CompactedHistoryEntry {
+                    // The first page is durable. Interrupt the following append.
+                    if (index == 18) switch (self.failure) {
+                        .device_full => self.storage.setCapacityBytes(self.storage.usedBytes()),
+                        .torn_write => self.storage.injectPartialWrite(11),
+                        .sync_failure => self.storage.injectSyncFailure(),
+                    };
+                    return self.source.compactedVoterHistoryEntry(alloc, index);
+                }
+            };
+            var interrupted = Interrupted{ .source = &donor, .storage = &device, .failure = failure };
+            var partial = try WAL.open("/quepaxa/batched/interrupted", options);
+            defer partial.abandonAfterCrash();
+            const expected = switch (failure) {
+                .device_full => error.InjectedDeviceFull,
+                .torn_write => error.InjectedPartialWriteFault,
+                .sync_failure => error.InjectedSyncFault,
+            };
+            try std.testing.expectError(expected, recipient.writeCaughtUpVoter(a, &partial, &interrupted, compaction));
+            try std.testing.expect(partial.lastLsn() > 1);
+        } else {
+            var replacement = try WAL.open(path, options);
+            defer replacement.abandonAfterCrash();
+            try recipient.writeCaughtUpVoter(a, &replacement, &donor, compaction);
+            try std.testing.expectEqual(@as(u64, 3), replacement.statsSnapshot().append_batch_calls);
+        }
+        try device.device().crash();
+    }
+    if (fault != null) {
+        device.setCapacityBytes(null);
+        var partial = try WAL.open("/quepaxa/batched/interrupted", options);
+        defer partial.abandonAfterCrash();
+        try std.testing.expect(partial.lastLsn() > 1);
+        try std.testing.expectError(error.IncompleteVoterCompaction, Log.recoverCompactedVoter(a, &partial, recipient_config, compaction.snapshot, compaction));
+
+        var original = try WAL.open(original_path, options);
+        defer original.abandonAfterCrash();
+        var recipient = try Log.recover(a, &original, recipient_config);
+        defer recipient.deinit();
+        try std.testing.expectEqual(@as(?u64, 1), try recipient.receipt(1, Log.digest(1, "data")));
+        var archive = try WAL.open(donor_path, options);
+        defer archive.abandonAfterCrash();
+        var donor = try Log.recoverCompactedVoter(a, &archive, donor_config, compaction.snapshot, compaction);
+        defer donor.deinit();
+        try donor.confirmCompactedApplication(compaction.snapshot);
         var replacement = try WAL.open(path, options);
         defer replacement.abandonAfterCrash();
         try recipient.writeCaughtUpVoter(a, &replacement, &donor, compaction);
-        try std.testing.expectEqual(@as(u64, 3), replacement.statsSnapshot().append_batch_calls);
         try device.device().crash();
     }
     var wal = try WAL.open(path, options);
