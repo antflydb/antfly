@@ -101,6 +101,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data runtime retries storage ownership invalidation before publishing fingerprint",
         "data store registration rejects same-process physical root replacement",
         "unconfirmed hidden initial placement cannot retire admitted ordinary replica",
+        "cold omitted initial child quarantines only its own root",
         "data descriptor factory separates bootstrap voters from transport peers",
         "data descriptor factory restores persisted voters before metadata peer discovery",
         "data runtime remote admin snapshot clone owns parser-backed slices",

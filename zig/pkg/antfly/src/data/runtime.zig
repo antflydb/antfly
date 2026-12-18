@@ -461,8 +461,6 @@ const IndexOwnerPermission = struct {
 const DataRaftBatchRoute = struct {
     local_write: ?*LocalWriteObservation = null,
     admission_deadline_ns: ?u64 = null,
-    /// Local structural commands must not be forwarded into a successor term.
-    required_local_term: ?u64 = null,
     /// Captured before local background work reads or plans an effect.
     required_local_work: ?RaftLocalWork = null,
     allow_remote_forward: bool = true,
@@ -16371,7 +16369,7 @@ pub const DataServer = struct {
             }
         else
             null;
-        const local_term: ?u64 = blk: {
+        const local_work: ?RaftLocalWork = blk: {
             if (quepaxa != null) {
                 if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
                 captured = try recoverRestoreDescriptorWithProgress(self, alloc, group_id, table_name, input.scope.digest(), input.scope.plan_id, restoreOwnerDescriptorUse(input.action), context, &captured_progress);
@@ -16382,9 +16380,8 @@ pub const DataServer = struct {
                 lockAtomic(&self.data_raft_mutex);
                 defer self.data_raft_mutex.unlock();
                 if (self.data_raft) |raft| {
-                    if (raft.host.http_host.host.raftStatus(group_id)) |status| {
-                        if (!raft.host.http_host.host.isLocalLeader(group_id)) return error.GroupLeaderUnavailable;
-                        break :blk status.hard.current_term;
+                    if (raft.host.http_host.host.raftStatus(group_id) != null) {
+                        break :blk self.localRaftWorkLocked(group_id) orelse return error.GroupLeaderUnavailable;
                     }
                 } else break :blk null;
             }
@@ -16397,10 +16394,10 @@ pub const DataServer = struct {
             if (input.native_execution) |hint| if (!hint.eql(native)) return error.SqlRelationOwnerChanged;
             break :blk null;
         };
-        if (local_term != null) try self.waitDataReadSafeWithCancellation(group_id, "restore-owner", 30_000, context.cancellation);
+        if (local_work != null) try self.waitDataReadSafeWithCancellation(group_id, "restore-owner", 30_000, context.cancellation);
         try context.ensureActive();
         if (input.action == .publish) try self.requirePublishedRestorePosition(alloc, table_name, group_id, input.scope.target_namespace, null, null, context);
-        if (comptime linked_storage) return self.restoreOwnerControlCompiled(alloc, table_name, group_id, input, context, local_term, quepaxa, if (captured) |*value| value.descriptor else null, captured_progress);
+        if (comptime linked_storage) return self.restoreOwnerControlCompiled(alloc, table_name, group_id, input, context, local_work, quepaxa, if (captured) |*value| value.descriptor else null, captured_progress);
         var lease = try self.liveRuntimeWriteSource().leaseRestoreStagingOwner(alloc, table_name, group_id, input.scope.digest(), true);
         defer lease.release(alloc);
         const Proposal = struct {
@@ -16408,7 +16405,7 @@ pub const DataServer = struct {
             alloc: std.mem.Allocator,
             table_name: []const u8,
             group_id: u64,
-            term: ?u64,
+            work: ?RaftLocalWork,
             target: *antfly.db.DB,
             scope: [32]u8,
             fn propose(ctx: *anyopaque, request: antfly.db.types.BatchRequest, operation_context: antfly.public_api.operation.RequestContext) !void {
@@ -16416,12 +16413,8 @@ pub const DataServer = struct {
                 var batch = request;
                 batch.restore_staging_scope = proposal.scope;
                 try operation_context.ensureActive();
-                if (proposal.term) |term| {
-                    try proposal.server.proposeRaftBatchGroup(proposal.alloc, proposal.group_id, proposal.table_name, batch, .{
-                        .discovery = .cached,
-                        .required_local_term = term,
-                        .visibility_cancellation = operation_context.cancellation,
-                    });
+                if (proposal.work) |work| {
+                    try proposal.server.proposeRaftBatchGroup(proposal.alloc, proposal.group_id, proposal.table_name, batch, try proposal.server.raftMaintenanceRoute(work, operation_context));
                 } else {
                     // Standalone shares the same scoped native transaction and
                     // HA outbox. It has no Raft log and must not pretend to be
@@ -16431,7 +16424,7 @@ pub const DataServer = struct {
                 try operation_context.ensureActive();
             }
         };
-        var proposal: Proposal = .{ .server = self, .alloc = alloc, .table_name = table_name, .group_id = group_id, .term = local_term, .target = lease.db, .scope = input.scope.digest() };
+        var proposal: Proposal = .{ .server = self, .alloc = alloc, .table_name = table_name, .group_id = group_id, .work = local_work, .target = lease.db, .scope = input.scope.digest() };
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
         const cache_path = try std.fmt.allocPrint(alloc, "{s}.restore-source-{s}", .{ lease.db.core.path, std.fmt.bytesToHex(input.scope.digest(), .lower) });
@@ -17404,15 +17397,13 @@ pub const DataServer = struct {
             quepaxa_host.?.localMountGeneration(group_id) orelse return error.GenerationAdmissionPending
         else
             0;
-        const leader_term: ?u64 = if (quepaxa != null) null else blk: {
+        const local_work: ?RaftLocalWork = if (quepaxa != null) null else blk: {
             lockAtomic(&self.data_raft_mutex);
             defer self.data_raft_mutex.unlock();
-            const raft = self.data_raft orelse break :blk null;
-            if (!raft.host.http_host.host.isLocalLeader(group_id)) return error.GroupLeaderUnavailable;
-            const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
-            break :blk status.hard.current_term;
+            if (self.data_raft == null) break :blk null;
+            break :blk self.localRaftWorkLocked(group_id) orelse return error.GroupLeaderUnavailable;
         };
-        if (leader_term != null) {
+        if (local_work != null) {
             try self.waitDataReadSafeWithCancellation(group_id, "FK-initial-child", 30_000, context.cancellation);
         } else if (quepaxa == null) {
             if (comptime !control_only_storage_sources) return error.GroupLeaderUnavailable;
@@ -17428,7 +17419,12 @@ pub const DataServer = struct {
         // A hidden standalone group has no public topology route or data
         // Raft read index. Its one local compiled owner is authoritative for
         // this private control read after metadata's exact decision check.
-        const owner_consistency: @import("../raft/read_gate.zig").ReadConsistency = if (leader_term == null) .stale else .read_index;
+        const child_route: ?DataRaftBatchRoute = if (local_work) |work| blk: {
+            var route = try self.raftMaintenanceRoute(work, context);
+            route.initial_child_bootstrap = private_bootstrap;
+            break :blk route;
+        } else null;
+        const owner_consistency: @import("../raft/read_gate.zig").ReadConsistency = if (local_work == null) .stale else .read_index;
         const predecessor = if (quepaxa) |mounted|
             try mounted.initialChild(scratch, group_id, table_name, decision.metadata_incarnation, private_bootstrap, context, null)
         else
@@ -17486,8 +17482,8 @@ pub const DataServer = struct {
                     } } };
                     if (quepaxa) |mounted|
                         _ = try mounted.initialChild(scratch, group_id, table_name, decision.metadata_incarnation, private_bootstrap, context, .{ .predecessor = predecessor, .command = batch.relational_topology.? })
-                    else if (leader_term) |term|
-                        try self.proposeRaftBatchGroup(alloc, group_id, table_name, batch, .{ .discovery = .cached, .required_local_term = term, .initial_child_bootstrap = private_bootstrap })
+                    else if (child_route) |route|
+                        try self.proposeRaftBatchGroup(alloc, group_id, table_name, batch, route)
                     else
                         try (try self.ensureKernelOwnerSource()).applyInitialChildNative(scratch, group_id, table_name, private_bootstrap, batch, 1);
                 },
@@ -17508,14 +17504,14 @@ pub const DataServer = struct {
                     } };
                     if (quepaxa) |mounted|
                         _ = try mounted.initialChild(scratch, group_id, table_name, decision.metadata_incarnation, private_bootstrap, context, .{ .predecessor = predecessor, .command = batch.relational_topology.? })
-                    else if (leader_term) |term|
-                        try self.proposeRaftBatchGroup(alloc, group_id, table_name, batch, .{ .discovery = .cached, .required_local_term = term, .initial_child_bootstrap = private_bootstrap })
+                    else if (child_route) |route|
+                        try self.proposeRaftBatchGroup(alloc, group_id, table_name, batch, route)
                     else
                         try (try self.ensureKernelOwnerSource()).applyInitialChildNative(scratch, group_id, table_name, private_bootstrap, batch, if (request.action == .release) 2 else 3);
                 },
             }
         }
-        if (leader_term != null)
+        if (local_work != null)
             try self.waitDataReadSafeWithCancellation(group_id, "FK-initial-child-publication", 30_000, context.cancellation);
         var status_response = (try (try self.ensureKernelOwnerSource()).lookupInitialChildPrivate(
             scratch,
@@ -17548,7 +17544,7 @@ pub const DataServer = struct {
             .applied_term = if (request.action == .provision) status.provision_term else status.phase_term,
             .applied_index = if (request.action == .provision) status.provision_index else status.phase_index,
         };
-        if (leader_term != null or quepaxa != null) {
+        if (local_work != null or quepaxa != null) {
             const registration = self.store_registration orelse return error.StoreRegistrationUnavailable;
             const runtime = try self.ensureBackendRuntime();
             const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
@@ -17560,9 +17556,7 @@ pub const DataServer = struct {
                 lockAtomic(&self.data_raft_mutex);
                 defer self.data_raft_mutex.unlock();
                 const raft = self.data_raft orelse return error.GroupLeaderUnavailable;
-                if (!raft.host.http_host.host.isLocalLeader(group_id)) return error.GroupLeaderUnavailable;
-                const current = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
-                if (current.hard.current_term != leader_term.?) return error.GroupLeaderUnavailable;
+                try local_work.?.requireCurrent(self.localRaftWorkLocked(group_id));
                 var point = (try raft.host.http_host.host.readReplicaCatalogRecord(scratch, group_id)) orelse return error.ReplicaCatalogUnavailable;
                 defer point.deinit(scratch);
                 const record = point.record orelse return error.ReplicaCatalogUnavailable;
@@ -18452,13 +18446,11 @@ pub const DataServer = struct {
             .unavailable => return error.GroupLeaderUnavailable,
             .mounted => |mount| mount,
         } else null;
-        const leader = if (quepaxa == null) blk: {
+        const leader: ?RaftLocalWork = if (quepaxa == null) blk: {
             lockAtomic(&self.data_raft_mutex);
             defer self.data_raft_mutex.unlock();
-            const raft = self.data_raft orelse break :blk null;
-            if (!raft.host.http_host.host.isLocalLeader(group_id)) return error.GroupLeaderUnavailable;
-            const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
-            break :blk @as(?u64, status.hard.current_term);
+            if (self.data_raft == null) break :blk null;
+            break :blk self.localRaftWorkLocked(group_id) orelse return error.GroupLeaderUnavailable;
         } else null;
         if (quepaxa) |mount| {
             try mount.readSafetyBarrier().waitReadSafeControlled(group_id, "row-policy-install", .{
@@ -18554,11 +18546,8 @@ pub const DataServer = struct {
                 .row_policy_publication = request,
                 .row_policy_install_bundle = snapshot,
             }, context.cancellation);
-        } else if (leader) |term| {
-            try self.proposeRaftBatchGroup(alloc, group_id, table_name, .{ .row_policy_publication = request, .row_policy_install_bundle = snapshot }, .{
-                .discovery = .cached,
-                .required_local_term = term,
-            });
+        } else if (leader) |work| {
+            try self.proposeRaftBatchGroup(alloc, group_id, table_name, .{ .row_policy_publication = request, .row_policy_install_bundle = snapshot }, try self.raftMaintenanceRoute(work, context));
         } else {
             // Standalone's metadata phase journal and owner LSM are separate
             // durable stores. The same exact metadata-read-index bytes must
@@ -18777,7 +18766,7 @@ pub const DataServer = struct {
         std.debug.print("restore owner failed boundary={s} job={} phase={s} owner={} action={s} error={s}\n", .{ boundary, std.mem.readInt(u64, input.scope.plan_id[0..8], .little), if (phase) |value| @tagName(value) else "unobserved", group, @tagName(input.action), @errorName(err) });
     }
 
-    fn restoreOwnerControlCompiled(self: *DataServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, input: antfly.public_api.restore_owner.Request, context: antfly.public_api.operation.RequestContext, local_term: ?u64, quepaxa: ?*@import("quepaxa_table.zig").TableHost, captured_descriptor: ?@import("../storage/kernel_owner_descriptor.zig").Descriptor, captured_progress: ?@import("../metadata/restore_staging.zig").Progress) !antfly.public_api.restore_owner.Response {
+    fn restoreOwnerControlCompiled(self: *DataServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, input: antfly.public_api.restore_owner.Request, context: antfly.public_api.operation.RequestContext, local_work: ?RaftLocalWork, quepaxa: ?*@import("quepaxa_table.zig").TableHost, captured_descriptor: ?@import("../storage/kernel_owner_descriptor.zig").Descriptor, captured_progress: ?@import("../metadata/restore_staging.zig").Progress) !antfly.public_api.restore_owner.Response {
         const metadata_staging = @import("../metadata/restore_staging.zig");
         const owner = try self.ensureKernelOwnerSource();
         // Only a compact authority read is needed on the steady-state path.
@@ -18803,11 +18792,11 @@ pub const DataServer = struct {
         var initialized_descriptor: ?antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor = null;
         defer if (initialized_descriptor) |*value| value.deinit(alloc);
         if (input.native_empty_identity) {
-            if (local_term != null or (progress.state != .importing and progress.state != .validating)) return error.RestoreStagingScopeChanged;
+            if (local_work != null or (progress.state != .importing and progress.state != .validating)) return error.RestoreStagingScopeChanged;
             initialized_descriptor = try recoverRestoreDescriptor(self, alloc, group_id, table_name, input.scope.digest(), input.scope.plan_id, .read, context);
             descriptor = initialized_descriptor.?.descriptor;
         }
-        if (!input.native_empty_identity and descriptor.sql_persistence != null and local_term == null and progress.state != .published and
+        if (!input.native_empty_identity and descriptor.sql_persistence != null and local_work == null and progress.state != .published and
             (input.scope.empty_generation or input.scope.population != null) and
             input.action != .publish and input.action != .cancel and !descriptor.restore_cancel_recovery)
         {
@@ -18837,7 +18826,7 @@ pub const DataServer = struct {
             alloc: std.mem.Allocator,
             table_name: []const u8,
             group_id: u64,
-            term: u64,
+            work: ?RaftLocalWork,
             scope: [32]u8,
             plan_id: [16]u8,
             descriptor: kernel_owner_descriptor.Descriptor,
@@ -18855,7 +18844,7 @@ pub const DataServer = struct {
                     _ = try host.restore(proposal.alloc, proposal.group_id, proposal.table_name, .{ .batch = admitted, .predecessor = proposal.predecessor }, proposal.descriptor, request);
                     return;
                 }
-                try proposal.server.proposeRaftBatchGroup(proposal.alloc, proposal.group_id, proposal.table_name, batch, .{ .discovery = .cached, .required_local_term = proposal.term, .visibility_cancellation = request.cancellation });
+                try proposal.server.proposeRaftBatchGroup(proposal.alloc, proposal.group_id, proposal.table_name, batch, try proposal.server.raftMaintenanceRoute(proposal.work orelse return error.GroupLeaderUnavailable, request));
             }
         };
         const predecessor = if (quepaxa) |host|
@@ -18874,18 +18863,18 @@ pub const DataServer = struct {
             }
         else
             0;
-        var proposal: Proposal = .{ .server = self, .alloc = alloc, .table_name = table_name, .group_id = group_id, .term = local_term orelse 0, .scope = input.scope.digest(), .plan_id = input.scope.plan_id, .descriptor = descriptor, .quepaxa = quepaxa, .predecessor = predecessor };
+        var proposal: Proposal = .{ .server = self, .alloc = alloc, .table_name = table_name, .group_id = group_id, .work = local_work, .scope = input.scope.digest(), .plan_id = input.scope.plan_id, .descriptor = descriptor, .quepaxa = quepaxa, .predecessor = predecessor };
         const options: antfly.public_api.ProvisionedKernelOwnerSource.RestoreOwnerOptions = .{
             .secret_store = self.api_server_cfg.secret_store,
             .node_config = self.api_server_cfg.node_config,
             .population_boot = if (population_boot) |*captured| captured else null,
         };
-        var result = owner.restoreOwnerControl(alloc, group_id, table_name, descriptor, input, if (local_term != null or quepaxa != null) .{ .ptr = &proposal, .propose = Proposal.propose } else null, options, context) catch |err| {
+        var result = owner.restoreOwnerControl(alloc, group_id, table_name, descriptor, input, if (local_work != null or quepaxa != null) .{ .ptr = &proposal, .propose = Proposal.propose } else null, options, context) catch |err| {
             reportRestoreOwnerFailure("effect", group_id, input, progress.state, err);
             return err;
         };
         if (input.action == .install_native_empty) {
-            if (local_term != null or descriptor.sql_persistence == null) return error.InvalidSqlRelationPersistence;
+            if (local_work != null or descriptor.sql_persistence == null) return error.InvalidSqlRelationPersistence;
             const runtime = try self.ensureBackendRuntime();
             const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
             const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
@@ -23612,7 +23601,7 @@ pub const DataServer = struct {
         }
         if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
             .mounted => |mounted| {
-                if (route.required_local_term != null or route.required_local_work != null or route.local_write != null or route.local_proposal != null) return error.UnsupportedTableCommand;
+                if (route.required_local_work != null or route.local_write != null or route.local_proposal != null) return error.UnsupportedTableCommand;
                 const source = self.write_source.catalog;
                 var budget = source.budget(null);
                 const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
@@ -24094,12 +24083,6 @@ pub const DataServer = struct {
                 }
                 if (dag_source_admission) |admission| {
                     try admission.authority.requireCurrent(self.localRaftWorkLocked(group_id));
-                }
-                if (route.required_local_term) |expected| {
-                    const status = raft.host.http_host.host.raftStatus(group_id) orelse
-                        return error.GroupLeaderUnavailable;
-                    if (!raft.host.http_host.host.isLocalLeader(group_id) or status.hard.current_term != expected)
-                        return error.GroupLeaderUnavailable;
                 }
                 if (raft.host.http_host.host.isLocalLeader(group_id)) {
                     if (!preflighted_local_leader) {
@@ -28831,8 +28814,9 @@ pub const DataServer = struct {
         receiver_group_id: u64,
         kind: antfly.db.types.MergeSourceTransitionMutation.Kind,
         table_name: []const u8,
-        required_local_term: ?u64,
+        authority: RaftLocalWork,
     ) !void {
+        const route = try self.raftMaintenanceRoute(authority, .{});
         try self.proposeRaftBatchGroup(self.alloc, donor_group_id, table_name, .{
             .sync_level = .write,
             .merge_source_transition = .{
@@ -28840,7 +28824,7 @@ pub const DataServer = struct {
                 .transition_id = transition_id,
                 .receiver_group_id = receiver_group_id,
             },
-        }, .{ .discovery = .cached, .required_local_term = required_local_term });
+        }, route);
     }
 
     fn mergeTransitionRange(
@@ -29096,11 +29080,11 @@ pub const DataServer = struct {
             defer source_receipt.deinit();
             if (!source_receipt.value.row_derived_document or !source_receipt.value.namespace.eql(identityNamespaceFromTransitionContract(table_contract, .source)) or
                 !std.mem.eql(u8, source_receipt.value.range.start, donor_range.start) or !std.mem.eql(u8, source_receipt.value.range.end, donor_range.end)) break :reuse;
-            const donor_term = try self.currentMergeCopyTerm(donor_group_id);
+            const donor_work = try self.currentMergeCopyWork(donor_group_id);
 
-            if (guardedMergeCopyReceiptMatches(receipt.value, transition_id, donor_group_id, receiver_group_id, donor_range, watermark.last_entry_index, donor_term, receiver_state.?.copy_attempt, allow_doc_identity_reassignment, table_contract)) {
+            if (guardedMergeCopyReceiptMatches(receipt.value, transition_id, donor_group_id, receiver_group_id, donor_range, watermark.last_entry_index, donor_work.term, receiver_state.?.copy_attempt, allow_doc_identity_reassignment, table_contract)) {
                 const prior_attempt = receipt.value.state.?.copy_attempt;
-                if (try self.currentMergeCopyTerm(donor_group_id) != donor_term) return error.GroupLeaderUnavailable;
+                try donor_work.requireCurrent(try self.currentMergeCopyWork(donor_group_id));
                 return prior_attempt;
             }
         }
@@ -29215,13 +29199,10 @@ pub const DataServer = struct {
             std.mem.eql(u8, receipt.range.start, merged.start) and std.mem.eql(u8, receipt.range.end, merged.end);
     }
 
-    fn currentMergeCopyTerm(self: *DataServer, donor_group_id: u64) !u64 {
+    fn currentMergeCopyWork(self: *DataServer, donor_group_id: u64) !RaftLocalWork {
         lockAtomic(&self.data_raft_mutex);
         defer self.data_raft_mutex.unlock();
-        const raft = self.data_raft orelse return error.UnsupportedOperation;
-        if (!raft.host.http_host.host.isLocalLeader(donor_group_id)) return error.GroupLeaderUnavailable;
-        const status = raft.host.http_host.host.raftStatus(donor_group_id) orelse return error.GroupLeaderUnavailable;
-        return status.hard.current_term;
+        return self.localRaftWorkLocked(donor_group_id) orelse error.GroupLeaderUnavailable;
     }
 
     fn replicateMergeIntegrityHandoff(
@@ -29597,6 +29578,7 @@ pub const DataServer = struct {
         );
         if (self.data_raft != null) {
             try self.requireLocalDataRaftLeader(op.donor_group_id);
+            const authority = try self.currentMergeCopyWork(op.donor_group_id);
             var lane = self.replicated_transition_action_lanes.tryAcquire(op.donor_group_id) orelse
                 return error.TransitionOperationBusy;
             defer lane.deinit();
@@ -29641,7 +29623,7 @@ pub const DataServer = struct {
                 op.receiver_group_id,
                 .prepare,
                 op.table_contract.table_name,
-                null,
+                authority,
             );
             const donor_range = try store.currentRange(self.alloc, op.donor_group_id);
             defer range_state_mod.freeRange(self.alloc, donor_range);
@@ -29869,6 +29851,7 @@ pub const DataServer = struct {
         );
         if (self.data_raft != null) {
             try self.requireLocalDataRaftLeader(op.donor_group_id);
+            const authority = try self.currentMergeCopyWork(op.donor_group_id);
             var lane: ?TransitionActionLanes.Lease = self.replicated_transition_action_lanes.tryAcquire(op.donor_group_id) orelse
                 return error.TransitionOperationBusy;
             defer if (lane) |*lease| lease.deinit();
@@ -29912,13 +29895,14 @@ pub const DataServer = struct {
                 .transition_id = op.transition_id,
                 .receiver_group_id = op.receiver_group_id,
             });
+            if (authority.term != attempt.donor_term) return error.GroupLeaderUnavailable;
             try self.replicateMergeSourceTransition(
                 op.transition_id,
                 op.donor_group_id,
                 op.receiver_group_id,
                 .finalize,
                 op.table_contract.table_name,
-                attempt.donor_term,
+                authority,
             );
             const store = self.localTransitionApplyStore() orelse
                 return error.MissingMergeSourceStore;
@@ -30014,17 +29998,19 @@ pub const DataServer = struct {
         );
         if (self.data_raft != null) {
             try self.requireLocalDataRaftLeader(op.donor_group_id);
+            const authority = try self.currentMergeCopyWork(op.donor_group_id);
             var lane = self.replicated_transition_action_lanes.tryAcquire(op.donor_group_id) orelse
                 return error.TransitionOperationBusy;
             defer lane.deinit();
             const attempt = try self.nextMergeCopyAttempt(op.donor_group_id);
+            if (authority.term != attempt.donor_term) return error.GroupLeaderUnavailable;
             try self.replicateMergeSourceTransition(
                 op.transition_id,
                 op.donor_group_id,
                 op.receiver_group_id,
                 .rollback,
                 op.table_contract.table_name,
-                attempt.donor_term,
+                authority,
             );
             const store = self.localTransitionApplyStore() orelse
                 return error.MissingMergeSourceStore;
@@ -62587,10 +62573,9 @@ fn consumerTests() type {
             for ([_]antfly.db.types.BatchRequest{ request, mixed }) |batch_request| {
                 try std.testing.expectError(error.UnsupportedNativeIndexOwner, server.proposeRaftBatchGroupWithLeaderWait(std.testing.allocator, 11, "docs", batch_request, .{ .discovery = .cached }, 0));
             }
-            // A term alone cannot distinguish a replacement replica.
+            // A local route still requires replica-scoped authority.
             try std.testing.expectError(error.InvalidGenerationPublication, DataServer.validateIndexOwnerProposal(std.testing.allocator, 11, "docs", request, .{
                 .discovery = .cached,
-                .required_local_term = 1,
                 .allow_remote_forward = false,
                 .index_owner_permission = .{ .decision = undefined, .request = .{ .table_id = 101, .group_id = 11, .id = @splat(1), .operation = .fence }, .root_generation = 1, .context = .{} },
             }));
@@ -62599,7 +62584,7 @@ fn consumerTests() type {
                 const expected = if (context.deadline_ns != null) error.DeadlineExceeded else error.Canceled;
                 // Even a local permit must not decode metadata/manifests or
                 // consult a host after its request has expired.
-                try std.testing.expectError(expected, server.proposeRaftBatchGroupWithLeaderWait(std.testing.allocator, 11, "docs", request, .{ .discovery = .cached, .required_local_term = 1, .allow_remote_forward = false, .index_owner_permission = .{ .decision = undefined, .request = .{ .table_id = 101, .group_id = 11, .id = @splat(1), .operation = .fence }, .root_generation = 1, .context = context } }, 0));
+                try std.testing.expectError(expected, server.proposeRaftBatchGroupWithLeaderWait(std.testing.allocator, 11, "docs", request, .{ .discovery = .cached, .allow_remote_forward = false, .index_owner_permission = .{ .decision = undefined, .request = .{ .table_id = 101, .group_id = 11, .id = @splat(1), .operation = .fence }, .root_generation = 1, .context = context } }, 0));
             }
         }
 
@@ -77740,13 +77725,14 @@ fn implementationTests() type {
                         if (std.mem.eql(u8, row.key, "doc:b")) found = true;
                     }
                     try std.testing.expect(found);
+                    const authority = try self.server.currentMergeCopyWork(copy_record.donor_group_id);
                     try std.testing.expectError(error.GroupLeaderUnavailable, self.server.replicateMergeSourceTransition(
                         copy_record.transition_id,
                         copy_record.donor_group_id,
                         copy_record.receiver_group_id,
                         .finalize,
                         copy_record.table_contract.table_name,
-                        current.copy_attempt.donor_term + 1,
+                        .{ .term = authority.term, .replica_epoch = authority.replica_epoch + 1 },
                     ));
                 }
 
