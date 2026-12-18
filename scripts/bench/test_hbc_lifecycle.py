@@ -245,6 +245,39 @@ class Lifecycle(unittest.TestCase):
         digest = "\ncheckpoint_flatten_hash through=20 bytes=30 sha256=" + "cd" * 32
         hashed = suffix_costs(b + restart + cold + digest, True)
         self.assertNotEqual(measured["identity"], hashed["identity"])
+        from hbc_compose import lifecycle_trial
+
+        chain = (
+            (b + restart + cold + digest)
+            .replace("rows=20", "rows=4096 dims=1536 db_policy=true")
+            .replace("kind=base bytes=30", "kind=base entries=1 bytes=30")
+            .replace(
+                "written=30 build_ns",
+                "patches=1 patch_attempts=0 wal=20 readers_ns=3 written=30 build_ns",
+            )
+            .replace(
+                "checkpoint_flatten through=20 patches=1 patch_attempts=0 wal=20",
+                "checkpoint_flatten through=20 wal=30",
+            )
+        )
+        for n, cut in enumerate((14, 16, 18, 20)):
+            chain += f"\ncheckpoint_reader through={cut} open_ns=0 blocks_ns=1 scan_ns=2 debt_ns=0"
+            if n < 3:
+                chain += f"\ncheckpoint_patch_audit through={cut} verified=1 full=1\ncheckpoint_delta_advice through={cut} page_plan_calls=0 page_plan_bytes=0\ncheckpoint_composed through={cut} wal=20 nodes=0 quantized=1 direct=1"
+            chain = chain.replace(f"through={cut} ", f"through={3904 + n * 64} ")
+        total = lifecycle_trial(chain, "direct-logical")["checkpoint_restart_search"]
+        self.assertEqual(total, dict(ns=83, reads=15, read_bytes=61440))
+        for old, new in (
+            ("scan_ns=2 debt_ns=0", "scan_ns=4 debt_ns=0"),
+            ("wal=90", "wal=91"),
+            ("verified=1", "verified=0"),
+            ("full=1", "full=2"),
+            ("direct=1", "direct=2"),
+            ("pending=true", "pending=false"),
+        ):
+            with self.assertRaises(ValueError):
+                lifecycle_trial(chain.replace(old, new, 1), "direct-logical")
+
         with self.assertRaises(ValueError):
             suffix_costs(
                 b + restart + cold + digest.replace("bytes=30", "bytes=31"), True

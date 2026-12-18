@@ -7587,3 +7587,57 @@ inside full obsolete-scan cleanup. An additional 153 of 1,224 were
 skipped in drain windows inside WAL-triggered delta workers. Across the
 entire run 590 skips fell outside checkpoint workers. These are timing
 associations. Worker activity alone cannot explain all missed arrivals.
+
+### Checkpoint strategy selection under concurrent load
+
+Keep the synchronous witness comparison separate from the asynchronous
+1M + 250K trials. Reuse sealed controls with the same snapshot, executable,
+witness mode, workload and device limits. Measure wall time from first
+insertion until both indexes are searchable, including drain. Report
+consolidation and restart separately.
+
+On PR revision `37e6297d2a` the initial asynchronous measurements were
+
+| Policy | Insert seconds | Drain seconds | Total seconds | Skips / arrivals |
+|---|---:|---:|---:|---:|
+| PR defaults | 3,264.7 | 707.0 | 3,971.7 | 1,023 / 7,944 |
+| Planned checkpoint reads | 2,065.0 | 3,643.6 | 5,708.6 | 1,530 / 11,418 |
+
+Both runs missed arrivals. These single-run measurements cover load and
+drain only. The planned run saved time during writes but lost more during
+catch-up. The independent controls for adaptive full rewriting and
+deferring optional wide work are `broad` and `defer_wide`. If both warrant
+combination, run `broad_defer` and use `vdb_compare.py --policy broad_defer`
+with shipping, broad, defer_wide and broad_defer in that order. Check for
+actual full publications, deferred work resuming with a larger prefix,
+matching rankings, faster convergence and lower amplification against
+each individual setting. Deferring wide work excludes obsolete-scan
+rewrites. Investigate the latter separately with `defer_obsolete`.
+A matched diagnostic cannot authorize a default change. Retain the
+cross-branch, consolidation, latency and exhaustive recovery gates.
+
+### Cold checkpoint, restart and consolidation interaction
+
+Set `ANTFLY_BENCH_WAL_LIFECYCLE=1` when running `run_hbc_compose.sh`
+with the 1,536-dimensional fixture. Start at 3,840 synthetic vectors,
+publish three deltas of 64 inserts each, reopen cold, append 64 more and
+consolidate. The fixture evicts pages again after the independent patch
+audit. Each run checks eight ordered queries at five boundaries, WAL
+coverage, zero device reads on warm repeats and the final segment digest.
+
+Two reverse-order passes on local Linux ARM64 Debug with four CPUs,
+8 GiB and 300 read IOPS produced the following results.
+
+| Patch source | Scan directories | Segment bytes | Reads | Measured seconds |
+|---|---|---:|---:|---:|
+| Planned base reads | Immediate | 17,075,850 | 859 | 3.41–3.46 |
+| Direct sealed WAL | Immediate | 17,075,850 | 792 | 3.26–3.27 |
+| Planned base reads | Deferred | 7,188,159 | 555 | 2.39–2.45 |
+| Direct sealed WAL | Deferred | 7,188,159 | 844 | 3.35–3.36 |
+
+The totals sum checkpoint build and publication, cold reopen and cold
+query waves. They exclude ingestion, audits and warm repetitions.
+Direct WAL reuse with deferred scans spent 1.53–1.54 s preparing scan
+admission metadata for delta readers versus 0.31–0.32 s with planned
+reads. Reducing base lookups in the writer can shift work into reader
+preparation. These are fixture measurements only.

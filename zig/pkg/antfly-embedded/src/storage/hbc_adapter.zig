@@ -45898,10 +45898,15 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             if (collapse and idx.experimental_posting_write_store.?.deltaSegmentCount() != 3) return error.MissingDeltaChain;
             const kind: ExperimentalPostingCheckpointKind = if (layout == .full) .full else .delta;
             const cold_chain = layout == .delta and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN");
-            idx.compose_checkpoint_test = cold_chain and platform.env.getenvBool("ANTFLY_BENCH_WAL_COMPOSE");
-            defer idx.compose_checkpoint_test = false;
             const transition = layout == .rows and platform.env.getenvBool("ANTFLY_BENCH_ROW_TRANSITION") and idx.experimental_posting_write_store.?.deltaSegmentCount() == 3;
             const cold_suffix = layout == .delta and platform.env.getenvBool("ANTFLY_BENCH_COLD_SUFFIX");
+            // Auditing faults old pages after publication. Require a second
+            // eviction before measuring the first search on the successor.
+            const audit = (cold_chain or cold_suffix) and
+                (platform.env.getenvBool("ANTFLY_BENCH_WAL_CONTROL") or platform.env.getenvBool("ANTFLY_BENCH_WAL_COMPOSE"));
+            if (audit and cold_suffix and !platform.env.getenvBool("ANTFLY_BENCH_EVICT_SUFFIX")) return error.InvalidColdSuffixProfile;
+            idx.compose_checkpoint_test = audit and platform.env.getenvBool("ANTFLY_BENCH_WAL_COMPOSE");
+            defer idx.compose_checkpoint_test = false;
             const initial = if (cold_chain or transition or cold_suffix or (collapse and platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN")))
                 try coldBase(idx, through, true)
             else if ((layout == .delta or (layout == .rows and idx.test_row_promotion_limit != null)) and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE"))
@@ -45929,7 +45934,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             const append = build.delta_append_ns;
             const broad = broadPostingOverlay(build.source_generation);
             if (build.covered_source_sequence != through or wal == 0) return error.WrongCheckpointBoundary;
-            const audit_source = if (idx.compose_checkpoint_test or (cold_chain and platform.env.getenvBool("ANTFLY_BENCH_WAL_CONTROL"))) build.source_generation else null;
+            const audit_source = if (audit) build.source_generation else null;
             const composed = build.pacing.composed[0] + build.pacing.composed[1];
             if (idx.compose_checkpoint_test and composed == 0) return error.NoComposedPatches;
             if (audit_source) |source| source.retain();
