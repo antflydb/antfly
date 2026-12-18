@@ -1772,27 +1772,32 @@ def test_backup_recovers_lost_owner_reply(
                 (index,) = owner_link_fault.observed()
                 assert not owner_link_fault.seals
                 assert not list(cluster.root.rglob("cohort-pin-*"))
-                api = cluster.data_api_urls[0]
-                batch = f"{api}/tables/{table}/batch"
                 doc = {"title": "after cancellation"}
                 mutation = {"inserts": {"doc:2": doc}, "sync_level": "write"}
+                responses = {}
 
-                def frozen_write_rejected():
-                    # The killed coordinator may also be the metadata leader.
-                    # Wait through election without mistaking it for a freeze.
-                    blocked = session.post(batch, json=mutation, timeout=15)
-                    if (
-                        blocked.status_code == 503
-                        and blocked.text.strip() == "write unavailable"
-                    ):
-                        return False
-                    assert blocked.status_code == 409, blocked.text
-                    assert blocked.json()["code"] == "integrity_topology_busy"
-                    return True
+                def frozen_gateway():
+                    # A gateway without a usable route during failover can
+                    # reject before admission. Require an explicit freeze
+                    # and retry the write on the same gateway after cleanup.
+                    for api in cluster.data_api_urls:
+                        blocked = session.post(
+                            f"{api}/tables/{table}/batch", json=mutation, timeout=15
+                        )
+                        responses[api] = (blocked.status_code, blocked.text)
+                        if (
+                            blocked.status_code == 503
+                            and blocked.text.strip() == "write unavailable"
+                        ):
+                            continue
+                        assert blocked.status_code == 409, responses
+                        assert blocked.json()["code"] == "integrity_topology_busy"
+                        return api
+                    return None
 
-                assert wait_until(frozen_write_rejected, timeout_s=30), (
-                    cluster.debug_logs()
-                )
+                api = wait_until(frozen_gateway, timeout_s=30)
+                assert api, (responses, cluster.debug_logs())
+                batch = f"{api}/tables/{table}/batch"
                 owner_link_fault.heal()
                 expire(reservation)
                 node_id = cluster.data_node_ids[index]
