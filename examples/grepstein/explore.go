@@ -85,6 +85,9 @@ func explorerHandlerWithStorage(tableURL string, client *http.Client, bucket str
 func (c explorerCollection) handler(client *http.Client, bucket string, storageClient func(context.Context) (*http.Client, error)) http.Handler {
 	tableURL, profile := c.tableURL, c.Profile
 	mux := http.NewServeMux()
+	if profile == "pdf" {
+		mux.HandleFunc("GET /api/page-regions", c.pageRegions(client))
+	}
 	if handler := reviewHandler(tableURL, client); profile == "pdf" && handler != nil {
 		mux.HandleFunc("GET /api/reviews", handler)
 		mux.HandleFunc("POST /api/reviews", handler)

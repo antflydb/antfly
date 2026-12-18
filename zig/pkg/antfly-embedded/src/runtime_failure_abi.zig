@@ -882,12 +882,13 @@ pub const Status = enum(u32) {
     commit_requirement_failed = 922,
     replay_document_not_visible = 923,
     lite_retirement_backlog_exceeded = 1156,
-    missing_timeline_baseline = 1157,
-    incompatible_timeline = 1158,
-    invalid_timeline_owner = 1159,
-    invalid_timeline_position = 1160,
-    invalid_timeline_record = 1161,
-    invalid_timeline_baseline = 1162,
+    // Reserve 1157 for main's InvalidManifest.
+    missing_timeline_baseline = 1158,
+    incompatible_timeline = 1159,
+    invalid_timeline_owner = 1160,
+    invalid_timeline_position = 1161,
+    invalid_timeline_record = 1162,
+    invalid_timeline_baseline = 1163,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.
@@ -961,4 +962,10 @@ test "Cypher statuses append after published upstream statuses" {
     try testing.expectEqual(@as(u32, 848), @backingInt(Status.raft_apply_writer_unavailable));
     try testing.expectEqual(@as(u32, 849), @backingInt(Status.cypher_aggregate_scope));
     try testing.expectEqual(@as(u32, 912), @backingInt(Status.cypher_invalid_regex));
+}
+
+test "timeline failure identifiers agree across release branches" {
+    const testing = @import("std").testing;
+    try testing.expectEqual(@as(u32, 1158), @backingInt(Status.missing_timeline_baseline));
+    try testing.expectEqual(@as(u32, 1163), @backingInt(Status.invalid_timeline_baseline));
 }
