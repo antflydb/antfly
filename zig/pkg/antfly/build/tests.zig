@@ -2432,10 +2432,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const statement_worker_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[1],
-        .filters = &.{ "statement frontier worker", "metadata table topology protocol requires" },
+        .filters = &.{ "statement frontier legacy replay", "metadata table topology protocol requires" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    b.step("antfly-statement-frontier-worker-test", "Verify background publication against a live metadata voter")
+    b.step("antfly-statement-frontier-worker-test", "Verify legacy replay and stable frontiers against a live metadata voter")
         .dependOn(&addFilteredTestRunArtifact(b, statement_worker_tests).step);
     const statement_frontier_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[8],

@@ -4034,7 +4034,6 @@ fn ensureRelationMutationActivation(service: anytype, context: api_operation.Req
 }
 
 const CoordinatedDecoderAdmission = struct {
-    published_incarnation: ?[32]u8 = null,
     readiness: ?TableTopologyProtocolReadiness = null,
     source_mutation: bool,
 };
@@ -4113,12 +4112,6 @@ fn validateCoordinatedDecoderAdmissionLocked(service: anytype, expected: Coordin
     // Tracking may have been adopted after off-lock admission. Recheck the
     // monotonic floor under the same runtime lock as membership and append.
     try validateRelationSourceDecoderFloor(service, expected);
-    if (expected.published_incarnation) |incarnation| {
-        const store = service.projectedStore() orelse return error.MissingMetadataStore;
-        const current = try store.statementProtocol(service.metadata_group_id, .{});
-        if (!current.activated or !std.meta.eql(current.incarnation, @as(?[32]u8, incarnation)) or expected.readiness == null)
-            return error.TableTopologyProtocolUpgradeRequired;
-    }
     const proof = expected.readiness orelse return;
     const is_http = @TypeOf(service.*) == MetadataHttpService;
     const host = if (is_http) service.raft.host.http_host.host else service.raft.host.host;
@@ -9062,7 +9055,6 @@ pub const MetadataHttpService = struct {
     // Feature probes always require fresh responses. They may neither
     // invalidate a cached numeric admission nor block its fast path.
     statement_frontier_probe: TableTopologyProtocolProbeCoordinator = .{},
-    statement_pending: @import("storage/statement_frontier.zig").Pending = .{},
     lifecycle_signal: LifecycleSignal,
     lifecycle_reconcile_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     lifecycle_reconcile_hook: ?LifecycleReconcileHook = null,
@@ -9229,7 +9221,6 @@ pub const MetadataHttpService = struct {
         if (self.owned_backend_runtime) |*runtime| runtime.deinit();
         self.owned_backend_runtime = null;
         self.backend_runtime = null;
-        self.statement_pending.deinit(self.alloc);
         self.* = undefined;
     }
 
@@ -9659,7 +9650,7 @@ pub const MetadataHttpService = struct {
             return error.MetadataTopologyCommandTooLarge;
         // Reserve proof storage before Raft accepts the entry. This keeps the
         // accepted-but-untrackable state impossible under allocator pressure.
-        if (decoder.published_incarnation == null) try self.raft.host.http_host.host.prepareProposalReceiptTracking(self.metadata_group_id);
+        try self.raft.host.http_host.host.prepareProposalReceiptTracking(self.metadata_group_id);
         var accepted_index: ?u64 = null;
         var dispatch_error: ?anyerror = null;
         self.raft.host.http_host.proposeWithReceipt(self.metadata_group_id, encoded, &accepted_index) catch |err| {
@@ -9669,7 +9660,7 @@ pub const MetadataHttpService = struct {
             observed.* = true;
         };
         const index = try acceptedMetadataProposalIndex(accepted_index, dispatch_error);
-        if (decoder.published_incarnation == null) try self.raft.host.http_host.host.trackProposalReceipt(
+        try self.raft.host.http_host.host.trackProposalReceipt(
             self.metadata_group_id,
             raft_status.hard.current_term,
             index,
@@ -11523,7 +11514,6 @@ pub const MetadataHttpService = struct {
             return;
         }
         self.refreshProbeReady();
-        _ = self.publishPendingStatement() catch false;
         if (raft_diagnostics_snapshot.last_runtime_round) |round| logMetadataRaftRoundDiagnostics(round);
         try runRelationReconciliationRound(self);
         try runResolverNamespaceRound(self);
@@ -11630,7 +11620,6 @@ pub const MetadataHttpService = struct {
             return;
         }
         self.refreshProbeReady();
-        _ = self.publishPendingStatement() catch false;
         try runRelationReconciliationRound(self);
         try runResolverNamespaceRound(self);
         if (!self.observe_local_replica_root) return;
@@ -13820,25 +13809,6 @@ pub const MetadataHttpService = struct {
 
     pub fn statusProjectedReconcileLease(self: *MetadataHttpService, now_ms: u64) !?metadata_reconcile_lease.ReconcileLeaseRecord {
         return try self.getCachedProjectedReconcileLease(now_ms, self.raft.host.http_host.host.isLocalLeader(self.metadata_group_id));
-    }
-
-    // At most one optional proposal per background turn. Never wait for
-    // apply, hold query pins, or activate a protocol from a read request.
-    fn publishPendingStatement(self: *MetadataHttpService) !bool {
-        const bytes = self.statement_pending.take() orelse return false;
-        defer self.alloc.free(bytes);
-        const store = self.projectedStore() orelse return false;
-        const protocol = try store.statementProtocol(self.metadata_group_id, .{});
-        if (!protocol.activated) return false;
-        var parsed = try @import("storage/statement_frontier.zig").decode(self.alloc, bytes);
-        defer parsed.deinit();
-        if (parsed.value.metadata_group != self.metadata_group_id or
-            !std.meta.eql(protocol.incarnation, @as(?[32]u8, parsed.value.incarnation))) return false;
-        const cmd = metadata_storage.TransitionCommand{ .publish_statement_frontier = bytes };
-        var admission = try prepareCoordinatedDecoderAdmission(self, &.{cmd});
-        admission.published_incarnation = parsed.value.incarnation;
-        _ = try self.proposeTransitionCommandWithReceiptInExpectedTerm(cmd, null, admission, null);
-        return true;
     }
 
     fn runLifecycleReconcileHookIfRequested(self: *MetadataHttpService) !void {
@@ -19692,7 +19662,7 @@ test "relation reconciliation worker HTTP capability observation does not append
     try checkMetadataPublication(false);
 }
 
-test "statement frontier worker never activates a group and rechecks pending incarnation" {
+test "statement frontier legacy replay requires explicit commands and preserves the head across service rounds" {
     try checkMetadataPublication(true);
 }
 
@@ -19753,9 +19723,9 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         };
         const bytes = try std.json.Stringify.valueAlloc(a, head, .{});
         defer a.free(bytes);
-        svc.statement_pending.offer(a, head.table, bytes);
-        try std.testing.expect(!try svc.publishPendingStatement());
-        try std.testing.expectEqual(before, svc.raft.host.http_host.host.raftStatus(group).?.applied_index);
+        // A background round must never synthesize a witness.
+        for (0..8) |_| try svc.runRound();
+        try std.testing.expect(!try store.hasStatementFrontier(group, head.table));
         try std.testing.expect(!(try store.statementProtocol(group, .{})).activated);
         // Simulate an explicit operator activation on this isolated voter.
         // No table 99 exists, so even the well-formed vector must lose CAS.
@@ -19766,15 +19736,12 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         stale.incarnation[0] = if (incarnation[0] == 'a') 'b' else 'a';
         const wrong = try std.json.Stringify.valueAlloc(a, stale, .{});
         defer a.free(wrong);
-        svc.statement_pending.offer(a, head.table, wrong);
-        try std.testing.expect(!try svc.publishPendingStatement());
-        try std.testing.expectEqual(active.checkpoint, (try store.statementProtocol(group, .{})).checkpoint);
-        svc.statement_pending.offer(a, head.table, bytes);
-        try std.testing.expect(try svc.publishPendingStatement());
-        for (0..8) |_| try svc.runRound();
+        _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .publish_statement_frontier = wrong });
+        try std.testing.expect(!try store.hasStatementFrontier(group, head.table));
+        _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .publish_statement_frontier = bytes });
         try std.testing.expect((try store.statementProtocol(group, .{})).checkpoint.? > active.checkpoint.?);
         try std.testing.expect(!try store.hasStatementFrontier(group, head.table));
-        // Publish a complete enrolled route via the actual lifecycle drain.
+        // Retain replay compatibility with previously committed records.
         _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .apply_table_topology = .{ .create = .{
             .expected_transition_generation = 0,
             .table = .{ .table_id = head.table, .name = "docs", .min_ranges = 1 },
@@ -19807,14 +19774,15 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         current.participants = &.{participant};
         const candidate = try std.json.Stringify.valueAlloc(a, current, .{});
         defer a.free(candidate);
-        svc.statement_pending.offer(a, head.table, candidate);
+        _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .publish_statement_frontier = candidate });
+        // Other maintenance can advance the same metadata Raft log.
+        // Compare the table's actual predecessor on both sides of the rounds.
+        var initial_route: [1]durable.Base.Range = undefined;
+        const initial = (try store.statementBase(group, incarnation, head.table, &.{100}, &initial_route, .{})) orelse return error.MissingStatementRoute;
+        try std.testing.expectEqual(durable.digest(candidate), initial.predecessor orelse return error.MissingStatementHead);
         for (0..8) |_| try svc.runRound();
-        try std.testing.expectEqual(0, svc.statement_pending.count);
         const published = (try store.statementBase(group, incarnation, head.table, &.{100}, &route, .{})) orelse return error.MissingStatementRoute;
         try std.testing.expectEqual(durable.digest(candidate), published.predecessor orelse return error.MissingStatementHead);
-        // Teardown must dispose an unprocessed publication.
-        svc.statement_pending.offer(a, head.table, bytes);
-        try std.testing.expectEqual(1, svc.statement_pending.count);
         return;
     }
     const observed = try svc.observeTableTopologyProtocolReadyWithContext(.{}, metadata_topology_protocol.relation_publication_version);

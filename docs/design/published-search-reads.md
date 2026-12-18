@@ -36,6 +36,12 @@ results apply only to the tested revision. **Activation is disabled.**
 
 ## Release evidence and remaining cases
 
+- Removed the unused metadata candidate queue on both branches. Test
+  explicit legacy replay and stability of the table predecessor across
+  service rounds with `zig build antfly-statement-frontier-worker-test
+  antfly-api-ranked-cohort-test -Dstrip=true -j1`. This does not certify
+  the activated write path or eliminate the legacy read fallback.
+
 - Starting at main `0eada8d679` and v0.3.x `2451924531`, routed row
   admission passed the preflight and contention filters below (four
   main and three v0.3.x executions). Independent range capture passed
@@ -780,7 +786,7 @@ reranker regression and remaining retention cases are tracked above.
   three-owner handoff and an injected placement transport loss. A lost
   attestation discards the historical proof. A replacement reader must
   match the original fenced revision, identity, domain and bounds.
-  Optional publication samples run only after the last mandatory
+  **Superseded queue design.** Optional publication samples ran only after the last mandatory
   validation, before releasing readers. A late RPC cannot contend with
   scoring on the same lease. Per-table sampling shares a 64-table
   admission limit per second. The queue retains at most 16 candidates,

@@ -438,6 +438,18 @@ retries. Only an entirely legacy cohort may align to physical fences or
 use previously witnessed cuts. The logical instant stays internal until the write protocol
 and every participating operator negotiate the same timeline.
 
+### Retirement of query-driven publication
+
+Metadata service rounds no longer drain a candidate queue. There is no
+background writer for shard combinations. Existing Raft commands still
+decode and replay against their original incarnation, route and predecessor.
+An explicit legacy publication may advance that head. Ordinary rounds
+may advance the shared Raft checkpoint for unrelated maintenance, so the
+regression compares the table predecessor and protocol activation directly.
+Legacy fallback remains isolated from timeline admission. Once activated,
+an owner with no compatible interval must release its pins and wait within
+budget. A historical proof cannot fill a gap in transaction visibility.
+
 ## Migration and failure tests
 
 Negotiate timeline support explicitly. At the #2180 and #2181 bases,
