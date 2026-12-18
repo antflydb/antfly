@@ -3868,6 +3868,37 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(report["occupied_requests"]["request_ms"]["max"], 9999)
         self.assertIsNone(report["occupied_requests"]["scan"])
 
+    def test_repeat_probe_exposure_follows_actual_dispatch_and_ack_boundary(self):
+        def probe(start, end, row, **result):
+            return {
+                "witness_s": {"vector_probe": [start, end]},
+                "probe": {"row": row, **result},
+            }
+
+        records = [
+            probe(0, 1, 1, rank=1, term=False),
+            probe(1, 2, 1, rank=1, term=True),
+            probe(2, 4, 1, rank=None, term=False),
+            probe(4, 5, 2, rank=1, term=True),
+            probe(5, 6, 1, vector_error="timeout", text_error="timeout"),
+        ]
+        slots = [{"i": i, "skip": True} for i in range(13)]
+        report, _, prior = witness_exposure(records, slots, 3.25)
+        load = prior["ingestion"]
+        drain = prior["drain"]
+        self.assertEqual(load["unconfirmed"]["started"], 2)
+        self.assertEqual(load["repeat"]["missing_from_top_ten"], 1)
+        self.assertEqual(load["repeat"]["lexical_misses"], 1)
+        self.assertEqual(load["repeat"]["vector_seconds"], 1.25)
+        self.assertEqual(load["repeat"]["skips"], 3)
+        self.assertEqual(drain["repeat"]["vector_seconds"], 1.75)
+        self.assertEqual(drain["repeat"]["skips"], 3)
+        self.assertEqual(drain["repeat"]["vector_errors"], 1)
+        self.assertEqual(drain["repeat"]["text_errors"], 1)
+        self.assertEqual(drain["repeat"]["missing_from_top_ten"], 0)
+        self.assertEqual(drain["unconfirmed"]["rank_one"], 1)
+        self.assertEqual(report["drain"]["outside"]["skips"], 1)
+
     def test_vector_witness_overlap_uses_all_occupied_slots(self):
         slots = [{"i": i, "dispatch_ms": 0, "ms": 10000} for i in range(8)]
         slots.append(dict(i=8, skip=True, reason="client_limit", pending=8, lag_ms=100))
@@ -3880,7 +3911,7 @@ class CompareTests(unittest.TestCase):
             ([4.11, 6], "no_overlap"),
         ]:
             records[0]["witness_s"]["vector_probe"] = bounds
-            phases, observe = witness_exposure(records, slots, 4)
+            phases, observe, _ = witness_exposure(records, slots, 4)
             saturated_slots(slots, lambda a, b: ("outside", 0, 1), observe)
             self.assertEqual(phases["drain"]["occupied"]["outside"], {label: 1})
             group = "during" if bounds[0] <= 4 < bounds[1] else "outside"
