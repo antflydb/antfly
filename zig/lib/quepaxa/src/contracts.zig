@@ -2355,31 +2355,37 @@ test "an ordered imported prefix survives successor installation and cold reopen
 }
 
 test "cold successor majorities preserve receipts and fence delayed votes across reused rosters" {
+    try checkColdSuccessors(3, &.{ .{ 1, 2, 3 }, .{ 2, 3, 4 }, .{ 5, 6, 7 }, .{ 7, 1, 8 } });
+    try checkColdSuccessors(5, &.{ .{ 1, 2, 3, 4, 5 }, .{ 3, 4, 5, 6, 7 }, .{ 8, 9, 10, 11, 12 }, .{ 12, 1, 8, 13, 14 } });
+}
+
+fn checkColdSuccessors(comptime voters: usize, rosters: []const [voters]u64) !void {
     const a = std.testing.allocator;
-    const Log = qp.ReplicaLog(3, TestWal);
-    const rosters = [_][3]u64{ .{ 1, 2, 3 }, .{ 2, 3, 4 }, .{ 5, 6, 7 }, .{ 7, 1, 8 } };
-    const generations = 16;
-    var wals: [generations][2]TestWal = @splat(@splat(.{ .allocator = a }));
-    defer for (&wals) |*pair| {
-        for (pair) |*wal| wal.deinit();
+    const Log = qp.ReplicaLog(voters, TestWal);
+    const quorum = voters / 2 + 1;
+    const generations = 32;
+    var wals: [generations][quorum]TestWal = @splat(@splat(.{ .allocator = a }));
+    defer for (&wals) |*majority| {
+        for (majority) |*wal| wal.deinit();
     };
-    var configs: [generations][2]Log.Config = undefined;
-    var delayed: [rosters.len]Log.Request = undefined;
+    var configs: [generations][quorum]Log.Config = undefined;
+    var delayed: [generations][quorum]Log.Request = undefined;
+    var replies: [generations][quorum]Log.Reply = undefined;
     var rng = std.Random.DefaultPrng.init(443);
     for (0..generations) |i| {
         const roster = i % rosters.len;
         const members = rosters[roster];
-        var pair: [2]Log = undefined;
+        var majority: [quorum]Log = undefined;
         var opened: usize = 0;
-        defer for (pair[0..opened]) |*replica| replica.deinit();
-        for (&pair, 0..) |*replica, k| {
+        defer for (majority[0..opened]) |*replica| replica.deinit();
+        for (&majority, 0..) |*replica, k| {
             const wal = &wals[i][k];
             replica.* = if (i == 0)
                 try Log.create(a, wal, .{ .group = 19, .node = members[k], .members = members, .epoch = 1, .ordered_membership = true })
             else blk: {
-                // The two successors use different cold donors. No live
-                // proposer or third voter participates in the transfer.
-                const d = (i + k) % 2;
+                // Each successor uses a different cold donor. No live
+                // proposer or spare voter participates in the transfer.
+                const d = (i + k) % quorum;
                 var donor = try Log.recover(a, &wals[i - 1][d], configs[i - 1][d]);
                 defer donor.deinit();
                 try std.testing.expectError(error.ConfigurationSealed, donor.propose(2 * i + 1, Log.digest(i + 1, "edit")));
@@ -2394,10 +2400,13 @@ test "cold successor majorities preserve receipts and fence delayed votes across
                 try std.testing.expectError(error.RequestConflict, replica.receipt(request_id, Log.digest(request_id, "changed")));
             }
         }
-        if (i >= rosters.len) {
-            const before = wals[i][1].rows.items.len;
-            try std.testing.expectError(error.WrongSlot, pair[1].record(delayed[roster]));
-            try std.testing.expectEqual(before, wals[i][1].rows.items.len);
+        for (&majority, 0..) |*replica, k| {
+            const before = wals[i][k].rows.items.len;
+            var prior = roster;
+            while (prior < i) : (prior += rosters.len) {
+                try std.testing.expectError(error.WrongSlot, replica.record(delayed[prior][k]));
+            }
+            try std.testing.expectEqual(before, wals[i][k].rows.items.len);
         }
         const stop = try qp.membership.encode(a, i + 2, &rosters[(roster + 1) % rosters.len]);
         defer a.free(stop);
@@ -2405,20 +2414,33 @@ test "cold successor majorities preserve receipts and fence delayed votes across
             const index = 2 * i + 1 + offset;
             const request = if (offset == 0) i + 1 else 0;
             const value = if (offset == 0) Log.digest(request, data) else Log.sealDigest(data);
-            for (&pair) |*replica| try replica.retain(value, request, data);
-            var proposer = try pair[0].propose(index, value);
-            for (&pair, 0..) |*replica, k| {
-                const vote = try proposer.request(replica.local, rng.random());
-                if (k == 1 and offset == 0) delayed[roster] = vote;
-                const reply = try replica.record(vote);
-                const action = try pair[0].receive(&proposer, replica.config.node, reply);
-                if (k == 0) try std.testing.expect(action == .wait) else try std.testing.expectEqual(value, action.decide);
+            for (&majority) |*replica| try replica.retain(value, request, data);
+            var proposer = try majority[0].propose(index, value);
+            if (offset == 0) {
+                const before = wals[i][0].rows.items.len;
+                var prior = roster;
+                while (prior < i) : (prior += rosters.len) {
+                    for (replies[prior], 0..) |reply, k| {
+                        try std.testing.expectError(error.WrongSlot, majority[0].receive(&proposer, members[k], reply));
+                    }
+                }
+                try std.testing.expectEqual(before, wals[i][0].rows.items.len);
             }
-            try pair[1].catchUp(members[0], try pair[1].slot(index), value, request, data);
-            try std.testing.expectEqual(pair[0].prefix_hash, pair[1].prefix_hash);
+            for (&majority, 0..) |*replica, k| {
+                const vote = try proposer.request(replica.local, rng.random());
+                if (offset == 0) delayed[i][k] = vote;
+                const reply = try replica.record(vote);
+                if (offset == 0) replies[i][k] = reply;
+                const action = try majority[0].receive(&proposer, replica.config.node, reply);
+                if (k + 1 < quorum) try std.testing.expect(action == .wait) else try std.testing.expectEqual(value, action.decide);
+            }
+            for (majority[1..]) |*follower| {
+                try follower.catchUp(members[0], try follower.slot(index), value, request, data);
+                try std.testing.expectEqual(majority[0].prefix_hash, follower.prefix_hash);
+            }
         }
     }
-    for (0..2) |k| {
+    for (0..quorum) |k| {
         var recovered = try Log.recover(a, &wals[generations - 1][k], configs[generations - 1][k]);
         defer recovered.deinit();
         for (0..2 * generations) |i| {
