@@ -6770,6 +6770,7 @@ def mounted_plan(mixed_snapshots, tmp_path):
         "changed",
         "extra",
         "missing_live",
+        "extra_artifact",
         "missing_session_key",
         "missing_table_keys",
     ],
@@ -6799,6 +6800,8 @@ def test_verify_physical_snapshot_mounts(mounted_plan, tmp_path, fault):
         (root / "nested" / "directory.key").write_bytes(b"extra")
     elif fault == "missing_live":
         (tmp_path / "daily.afe").unlink()
+    elif fault == "extra_artifact":
+        (root / "artifact.key").write_bytes(b"unknown")
     elif fault == "missing_session_key":
         (root / "api-transaction-sessions").mkdir()
         (root / "api-transaction-sessions" / "wal.protection").touch()
@@ -7846,3 +7849,148 @@ def test_mounted_checkpoint_replays_native_commitment(
     else:
         assert result["status"] == evidence.UNVERIFIED, result
         assert "dependency_manifest" not in result
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_BIN"), reason="requires the packaged CLI"
+)
+@pytest.mark.parametrize("fmt", ["artifact_root", "pgwire_spool"])
+def test_mounted_native_artifact_inventory(tmp_path, fmt):
+    import struct
+    import subprocess
+
+    def storage(*args):
+        return subprocess.check_output(
+            [os.environ["ANTFLY_BIN"], "storage", *args], timeout=30
+        )
+
+    base = tmp_path.resolve()
+    ring = base / "ring"
+    ring.touch(mode=0o600)
+    ring.write_text(
+        json.dumps(
+            dict(active="current", keys=[dict(id="current", key=os.urandom(32).hex())])
+        )
+    )
+    root = base / "restored"
+    if fmt == "pgwire_spool":
+        namespace = (
+            storage("provision-pgwire-spool", root, "--keyring", ring).decode().strip()
+        )
+        audit = json.loads(storage("verify-pgwire-spool", root, namespace, ring))
+    else:
+        source = base / "plaintext"
+        relative = "buckets/docs/objects/segments/body"
+        obj = source / relative
+        obj.parent.mkdir(parents=True)
+        payload = os.urandom(300001)
+        mime = b"application/private-index"
+        obj.write_bytes(
+            b"AFOBJ001"
+            + struct.pack("<QI", len(payload), len(mime))
+            + hashlib.sha256(payload).hexdigest().encode()
+            + mime
+            + payload
+        )
+        audit = json.loads(storage("encrypt-artifacts", source, root, ring))
+    item = dict(
+        path=root.name,
+        format=fmt,
+        sha256=audit["sha256"],
+        envelope_sha256=audit["envelope_sha256"],
+    )
+    pins = evidence.SnapshotPaths()
+    pins.register(base, item, audit)
+    inventory = evidence.SnapshotPaths()
+    inventory.include(pins)
+
+    def verify():
+        return evidence.verify_mounted_files(
+            {root: "restored"}, {"restored"}, {}, inventory=inventory
+        )
+
+    assert verify()["verified_artifact_roots"] == 1
+    target = root / ("artifact.key" if fmt == "pgwire_spool" else relative)
+    original = target.read_bytes()
+    target.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    with pytest.raises(ValueError, match="mounted artifact .* differs"):
+        verify()
+    target.write_bytes(original)
+    moved = target.rename(target.with_name("moved"))
+    with pytest.raises(ValueError, match="mounted artifact"):
+        verify()
+    moved.rename(target)
+    (root / "unlisted").touch()
+    with pytest.raises(ValueError, match="mounted artifact"):
+        verify()
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "payload", "lock", "envelope", "count", "size"]
+)
+def test_snapshot_mount_rechecks_artifact(
+    mounted_plan, mixed_snapshots, tmp_path, fault
+):
+    plan, reports, receipts, reconcile = mixed_snapshots
+    scope = "restored-compute-4"
+    row = next(r for r in receipts if r["local_scope_id"] == scope)
+    entry = next(s for s in plan["scopes"] if s["id"] == scope)
+    inventory = tmp_path / entry["inventory"]
+    doc = json.loads(inventory.read_bytes())
+    audit = reports[scope]
+    root = tmp_path / scope / "artifacts"
+    root.mkdir()
+    files = {
+        "artifact.key": b"key",
+        "artifact.key.lock": b"lock" if fault == "lock" else b"",
+        "body": b"payload",
+    }
+    leaves = []
+    for name, content in files.items():
+        (root / name).write_bytes(content)
+        leaves.append(
+            hashlib.sha256(name.encode() + hashlib.sha256(content).digest()).digest()
+        )
+    digest = hashlib.sha256(
+        b"antfly/artifact-inventory/v1\0" + b"".join(sorted(leaves))
+    ).hexdigest()
+    fields = dict(
+        format="artifact_root",
+        ref="artifacts",
+        namespace="ab" * 32,
+        envelope_sha256=hashlib.sha256(
+            b"bad" if fault == "envelope" else b"key"
+        ).hexdigest(),
+    )
+    doc["copies"].append(dict(**fields, path=scope + "/artifacts", sha256=digest))
+    audit["copies"].append(
+        dict(
+            **fields,
+            expected_sha256=digest,
+            status="verified_other_key",
+            wrapping_key_id="new",
+            envelope_cipher="aes256-gcm",
+            data_key_id="artifact-data:v1:" + "ab" * 32,
+            object_cipher_counts={"aes256-gcm": 1, "chacha20-poly1305": 0},
+            verified_object_count=1,
+            file_count=3 + (fault == "count"),
+            logical_bytes=1,
+            physical_bytes=sum(map(len, files.values())) + (fault == "size"),
+        )
+    )
+    raw = json.dumps(doc).encode()
+    inventory.write_bytes(raw)
+    pin = hashlib.sha256(raw).hexdigest()
+    entry["inventory_sha256"] = audit["inventory_sha256"] = row[
+        "local_inventory_sha256"
+    ] = pin
+    if fault == "payload":
+        (root / "body").write_bytes(b"changed")
+    result = reconcile()
+    outcome = result["fleet"]["snapshot_recovery"]
+    if fault:
+        assert result["status"] == outcome["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+    else:
+        assert result["status"] == evidence.CLEAR, outcome
+        assert outcome["mounted_files"]["verified_artifact_roots"] == 1

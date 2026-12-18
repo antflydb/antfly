@@ -12297,6 +12297,10 @@ The [mounted scan](../scripts/recovery/snapshots.py) hashes each ciphertext
 file once and retains its digest. Missing run order, unexpected members,
 changed files and mismatched index identities block retirement. Obtain
 fresh checkpoint reports before enabling this check on older inventories.
+For filesystem artifact roots and pgwire spools the same walk recomputes
+the [native inventory](pkg/antfly/src/serverless/artifacts/root_audit.zig)
+from path-bound file digests, retaining one leaf per file. Packaged CLI
+tests cover both formats, including renames and same-size changes.
 Other aggregate generation digests still require format-specific verification.
 The default offline check uses only the inventory paths. Simulated fleet tests found an old wrapping key inside a restored directory despite current provider
 keys and successful reads from all three live voters. Real IAM, KMS and

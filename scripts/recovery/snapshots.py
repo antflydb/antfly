@@ -27,6 +27,7 @@ from recovery.archives import repository_member_digest
 from recovery.key_dependency import (
     DIRECTORY_REPORTS,
     NATIVE_PRIMARY_AFE_FORMAT,
+    ROOT_MEMBERS,
     checkpoint_run_ids,
 )
 from recovery.evidence import enrollment_envelopes, file_generation, string_set
@@ -212,6 +213,50 @@ class MountedCheckpoints:
                 raise ValueError("mounted checkpoint differs from inventory")
 
 
+class MountedArtifact:
+    """Replay root_audit.zig using only path-bound digests from the mount walk."""
+
+    def __init__(self, root, item, audit):
+        self.root = root
+        self.expected = item["sha256"]
+        self.envelope = item["envelope_sha256"]
+        self.count = audit["file_count"]
+        self.remaining = audit["physical_bytes"]
+        self.leaves = []
+        self.key_seen = self.lock_seen = False
+
+    def observe(self, path, size, digest):
+        self.remaining -= size
+        if self.remaining < 0 or len(self.leaves) >= self.count:
+            raise ValueError("mounted artifact exceeds audited inventory")
+        name = os.fsencode(path.relative_to(self.root))
+        if name == b"artifact.key":
+            if digest.hex() != self.envelope:
+                raise ValueError("mounted artifact envelope differs from audit")
+            self.key_seen = True
+        elif name == b"artifact.key.lock":
+            if size:
+                raise ValueError("invalid mounted artifact lock")
+            self.lock_seen = True
+        leaf = hashlib.sha256(name)
+        leaf.update(digest)
+        self.leaves.append(leaf.digest())
+
+    def verify(self):
+        if (
+            not (self.key_seen and self.lock_seen)
+            or self.remaining
+            or len(self.leaves) != self.count
+        ):
+            raise ValueError("incomplete mounted artifact inventory")
+        self.leaves.sort()
+        tree = hashlib.sha256(b"antfly/artifact-inventory/v1\0")
+        for leaf in self.leaves:
+            tree.update(leaf)
+        if tree.hexdigest() != self.expected:
+            raise ValueError("mounted artifact inventory differs from audit")
+
+
 class SnapshotPaths:
     """Collect mount ownership and exact file pins from one validated inventory."""
 
@@ -220,12 +265,14 @@ class SnapshotPaths:
         self.payloads = {}
         self.namespaces = set()
         self.checkpoints = {}
+        self.artifacts = {}
 
     def include(self, inventory):
         # check_mounts rejects shared paths before reading any mounted file.
         self.payloads.update(inventory.payloads)
         self.namespaces.update(inventory.namespaces)
         self.checkpoints.update(inventory.checkpoints)
+        self.artifacts.update(inventory.artifacts)
 
     def register(self, base, item, audit):
         path = base / item["path"]
@@ -244,6 +291,10 @@ class SnapshotPaths:
             if path in self.checkpoints:
                 raise ValueError("duplicate snapshot checkpoint path")
             self.checkpoints[path] = (envelope, item, audit)
+        elif item["format"] in ROOT_MEMBERS:
+            if path in self.artifacts:
+                raise ValueError("duplicate snapshot artifact root")
+            self.artifacts[path] = (item, audit)
         elif item["format"] == "native_repository":
             manifests = path / "manifests"
             blobs = path / "blobs" / "sha256"
@@ -292,13 +343,13 @@ def verify_mounted_files(
 ):
     """Verify quiescent local copies on one host, including unlisted children."""
     pending = [
-        (path, owner)
+        (path, owner, None)
         for path, owner in owners.items()
         if not any(parent in owners for parent in path.parents)
     ]
     if len(pending) > max_entries:
         raise ValueError("mounted snapshot scan limit exceeded")
-    for path, _ in pending:
+    for path, _, _ in pending:
         try:
             resolved = path.resolve(strict=True)
         except RuntimeError as error:
@@ -311,10 +362,13 @@ def verify_mounted_files(
     inventory = inventory or SnapshotPaths()
     payloads = inventory.payloads
     checkpoints = MountedCheckpoints(inventory.checkpoints, max_entries)
+    artifacts = {
+        path: MountedArtifact(path, *pins) for path, pins in inventory.artifacts.items()
+    }
     aggregate_only = object()
     checked = checked_payloads = 0
     while pending:
-        path, scope = pending.pop()
+        path, scope, artifact = pending.pop()
         if len(observed) >= max_entries:
             raise ValueError("mounted snapshot scan limit exceeded")
         info = path.lstat()
@@ -324,6 +378,16 @@ def verify_mounted_files(
         directory = stat.S_ISDIR(info.st_mode)
         if not directory and not stat.S_ISREG(info.st_mode):
             raise ValueError("unexpected mounted snapshot member")
+        if (
+            scope in restored
+            and artifact is None
+            and path.name in {"artifact.key", "artifact.key.lock"}
+        ):
+            raise ValueError("unlisted mounted artifact key")
+        if path in artifacts:
+            if artifact is not None or not directory:
+                raise ValueError("invalid mounted artifact root")
+            artifact = artifacts[path]
         if checkpoints.cuts:
             checkpoints.check_layout(path, directory)
         dependencies = enrollment_envelopes(path)
@@ -355,7 +419,7 @@ def verify_mounted_files(
                     for entry in entries:
                         if len(observed) + len(pending) >= max_entries:
                             raise ValueError("mounted snapshot scan limit exceeded")
-                        pending.append((path / entry.name, scope))
+                        pending.append((path / entry.name, scope, artifact))
             finally:
                 os.close(fd)
             continue
@@ -374,7 +438,7 @@ def verify_mounted_files(
         elif path in payloads:
             expected = payloads[path]
             checked_payloads += 1
-        elif path in checkpoints.members:
+        elif path in checkpoints.members or artifact is not None:
             expected = aggregate_only
         else:
             continue
@@ -387,7 +451,11 @@ def verify_mounted_files(
                 raise ValueError("mounted file differs from audit")
             if path in checkpoints.members:
                 checkpoints.members[path] = digest.digest()
+            if artifact is not None:
+                artifact.observe(path, info.st_size, digest.digest())
     checkpoints.verify()
+    for artifact in artifacts.values():
+        artifact.verify()
     if checked_payloads != len(payloads) or not inventory.namespaces <= observed.keys():
         raise ValueError("incomplete mounted payload coverage")
     if any(links.values()):
@@ -401,5 +469,6 @@ def verify_mounted_files(
         "checked_entries": len(observed),
         "verified_envelopes": checked,
         "verified_payloads": checked_payloads,
+        **({"verified_artifact_roots": len(artifacts)} if artifacts else {}),
         **({"verified_checkpoints": len(checkpoints.cuts)} if checkpoints.cuts else {}),
     }

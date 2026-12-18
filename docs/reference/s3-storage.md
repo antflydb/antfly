@@ -1178,12 +1178,19 @@ checkpoint digest using the envelope, manifest, run IDs and run digests.
 An index checkpoint also binds the LSM scope and index name. Reaudit old
 reports missing `run_ids` before requesting mounted verification, even for
 a checkpoint with no runs. Offline reconciliation remains available for
-older reports. Aggregate generation roots still require their format-specific
-audit. Keep the independent recovery read in every drill.
+older reports.
+
+For `artifact_root` and `pgwire_spool`, the scan recomputes the native
+inventory digest over relative paths and ciphertext digests, including
+the envelope, empty lock and operational metadata. It checks the pinned
+envelope digest, file count and total physical bytes. Include every root
+under a restored tree in the local inventory. Unlisted artifact keys
+block retirement. Keep the independent recovery read in every drill.
 
 Check `fleet.snapshot_recovery.mounted_files` for `checked_entries`,
-`verified_envelopes`, `verified_payloads` and, when checkpoints are present,
-`verified_checkpoints`. A failed scan blocks retirement and withholds the
+`verified_envelopes` and `verified_payloads`. The report also includes
+`verified_checkpoints` and `verified_artifact_roots` when present.
+A failed scan blocks retirement and withholds the
 dependency manifest. A successful scan establishes local filesystem
 identity only. The operator must still verify the provider volume,
 attachment and snapshot provenance, including any storage shared beneath
