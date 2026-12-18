@@ -7600,6 +7600,11 @@ const PatchReadWindow = struct {
     warm_skips: usize = 0,
     check_residency: bool = true,
 
+    // A full rewrite consumes both patched and untouched directory rows.
+    // The window owns only compact input bytes, never a logical patch result.
+    mixed_rows: bool = false,
+    plain_entries: usize = 0,
+    crossed: usize = 0,
     prime_deltas: bool = false,
     group_deltas: bool = false,
     direct_nodes: ?*const NodePatchBudget = null,
@@ -7751,7 +7756,12 @@ const PatchReadWindow = struct {
                 var next = id;
                 while (next < f.last_id and next - id < 128) {
                     next += 1;
-                    if (next == f.root_id or !f.patches.contains(experimentalPostingValueKey(next, .quantized_checkpoint))) break;
+                    if (next == f.root_id) break;
+                    const codes = experimentalPostingValueKey(next, .quantized_checkpoint);
+                    const patched = f.patches.contains(codes);
+                    // Unchanged rows use this directory only when no newer
+                    // node or code record can override them.
+                    if (!patched and (!self.mixed_rows or self.latest.contains(codes) or self.latest.contains(experimentalPostingValueKey(next, .base)))) break;
                     const node = experimentalPostingValueKey(next, .base);
                     if (!f.patches.contains(node)) {
                         if (self.latest.get(node)) |v| if (v == null) break;
@@ -7789,6 +7799,11 @@ const PatchReadWindow = struct {
         // This private read must be authenticated even after a warm search.
         const result = try dir.decodeBorrowedEntry(id, @alignCast(self.scratch[start - self.offset ..][0..location.len]));
         self.used += 1;
+        if (self.mixed_rows) {
+            const patched = self.flatten.?.patches.contains(experimentalPostingValueKey(id, .quantized_checkpoint));
+            if (!patched) self.plain_entries += 1;
+            if (start != self.offset and id > 0 and patched != self.flatten.?.patches.contains(experimentalPostingValueKey(id - 1, .quantized_checkpoint))) self.crossed += 1;
+        }
         return result;
     }
 };
@@ -8199,9 +8214,7 @@ const ExperimentalPostingCheckpointBuild = struct {
     /// opportunistic build to mandatory progress so foreground queries cannot
     /// indefinitely hold durability/shutdown behind the soft-priority gate.
     pacing: PostingCheckpointPacing = .{},
-    // Protected by checkpoint build mutex. Record the hard rejection
-    // separately so a blocked replay is counted only if it actually arrives.
-    wal_rejected: bool = false,
+    // Protected by checkpoint build mutex. Count only actual deferrals.
     replay_deferred: bool = false,
     future: ?std.Io.Future(void) = null,
     completed: std.atomic.Value(bool) = .init(false),
@@ -9068,6 +9081,9 @@ pub const HBCIndex = struct {
     /// Write, idle-maintenance, and recovery lanes can all observe one
     /// completed build; only one may detach and destroy it.
     experimental_posting_checkpoint_build_mu: std.atomic.Mutex = .unlocked,
+    // Set and cleared under the build mutex. Replay may observe the bit
+    // without borrowing the builder, including during publication contention.
+    posting_wal_rejected: std.atomic.Value(bool) = .init(false),
     native_acceleration_retry: NativeAccelerationRetry = .{},
     row_repack_retry: NativeAccelerationRetry = .{},
     experimental_posting_overlay_collapsed_wal_bytes: u64 = 0,
@@ -13423,6 +13439,7 @@ pub const HBCIndex = struct {
         defer self.experimental_posting_checkpoint_build_mu.unlock();
         const build = self.experimental_posting_checkpoint_build orelse return;
         self.experimental_posting_checkpoint_build = null;
+        self.posting_wal_rejected.store(false, .release);
         // Invalidation and quarantine will never publish this candidate.
         // Signal before joining, including when a sibling owns the I/O lane.
         build.pacing.stop.store(true, .release);
@@ -13491,9 +13508,8 @@ pub const HBCIndex = struct {
             .wal_rejected => {
                 // Even when the last batch was tiny or the writer just
                 // reopened, we now know replay ran out of space. Keep that
-                // evidence on this builder only. Admission still checks
-                // the opt-in, WAL identity and reclaimable prefix.
-                build.wal_rejected = true;
+                // evidence until this builder is published or discarded.
+                self.posting_wal_rejected.store(true, .release);
             },
         }
         return true;
@@ -13844,6 +13860,7 @@ pub const HBCIndex = struct {
             return false;
         }
         self.experimental_posting_checkpoint_build = null;
+        self.posting_wal_rejected.store(false, .release);
         defer build.deinit();
         if (build.build_error) |err| {
             std.log.warn("dense posting checkpoint background build failed generation={} sequence={} err={s}", .{
@@ -14903,31 +14920,34 @@ pub const HBCIndex = struct {
     /// Called with index apply admission before a new replay window owns
     /// any mutations. Never wait here or gate the primary durability path.
     pub fn postingReplayAdmission(self: *HBCIndex) enum { capture, retry, publish, publish_if_ready } {
-        const manager = self.resource_manager orelse return .capture;
-        if ((!manager.dense_replay_headroom and !manager.dense_checkpoint_yield) or self.experimental_posting_capture_enabled or
-            !self.experimental_posting_wal_authoritative.load(.acquire)) return .capture;
+        const predictive = if (self.resource_manager) |manager| manager.dense_replay_headroom else false;
+        const yield_ready = if (self.resource_manager) |manager| manager.dense_checkpoint_yield else false;
+        const rejected = self.posting_wal_rejected.load(.acquire);
+        if ((!rejected and !predictive and !yield_ready) or self.experimental_posting_capture_enabled or
+            !self.experimental_posting_sidecar_managed or !self.experimental_posting_wal_authoritative.load(.acquire)) return .capture;
         const store = if (self.experimental_posting_write_store) |*value| value else return .capture;
         if (store.poisoned or self.write_session_depth != 0 or self.experimental_posting_maintenance_capture_active) return .capture;
-        if (!self.experimental_posting_checkpoint_build_mu.tryLock()) return .capture;
+        if (!self.experimental_posting_checkpoint_build_mu.tryLock()) return if (rejected) .retry else .capture;
         defer self.experimental_posting_checkpoint_build_mu.unlock();
         const build = self.experimental_posting_checkpoint_build orelse return .capture;
-        // A completed build still owns its WAL prefix until CURRENT changes.
-        // Keep a deferral attached to this builder across coverage-only
-        // commits. A scan-only or obsolete build cannot free this WAL.
-        if (build.wal_generation != store.wal_generation or build.flattened_wal_bytes == 0) return .capture;
+        // Recheck under ownership. The earlier signal may have belonged to
+        // a different generation. Even an empty-prefix build has to vacate
+        // the slot before capacity recovery can start a full checkpoint.
+        const hard = self.posting_wal_rejected.load(.acquire);
+        if (build.wal_generation != store.wal_generation or (!hard and build.flattened_wal_bytes == 0)) return .capture;
         const completed = build.completed.load(.acquire);
-        if (completed and (build.build_error != null or build.staged == null)) return .capture;
-        if (!manager.dense_replay_headroom or
-            (!build.replay_deferred and !build.wal_rejected and !store.replayNeedsHeadroom()))
-        {
-            if (manager.dense_checkpoint_yield and completed and
+        // Consume a failed mandatory builder via normal publication so its
+        // error is visible and it cannot occupy the slot forever.
+        if (completed and !hard and (build.build_error != null or build.staged == null)) return .capture;
+        if (!hard and (!predictive or (!build.replay_deferred and !store.replayNeedsHeadroom()))) {
+            if (yield_ready and completed and
                 self.replayCheckpointAction(store, build, false) != .skip) return .publish_if_ready;
             return .capture;
         }
         if (!build.replay_deferred) {
             build.replay_deferred = true;
             std.log.info("dense checkpoint replay headroom sequence={} wal_bytes={} last_batch_bytes={} rejected={} completed={}", .{
-                build.covered_source_sequence, store.wal_committed_bytes, store.last_state_batch_bytes, build.wal_rejected, completed,
+                build.covered_source_sequence, store.wal_committed_bytes, store.last_state_batch_bytes, hard, completed,
             });
         }
         if (completed) return .publish;
@@ -16127,6 +16147,7 @@ pub const HBCIndex = struct {
                     .latest = &latest,
                     .repacked = &row_leaves,
                     .flatten = .{ .patches = &deferred_patches, .root_id = metadata.root_node, .last_id = metadata.node_count },
+                    .mixed_rows = builtin.is_test and !reuse_rows and cold_base_reader != null and platform.env.getenvBool("ANTFLY_BENCH_MIXED_SCAN_WINDOW"),
                 };
             }
         }
@@ -16253,11 +16274,20 @@ pub const HBCIndex = struct {
             {
                 const directory = if (root.quantized_directory) |*value| value else return error.Corrupted;
                 const location = directory.entryLocation(node_id) orelse continue;
-                var entry = try cold_rows.read(alloc, &cold_base_reader.?, directory, node_id, location);
-                defer entry.deinit(alloc);
-                var owned_view = try directory.decodeOwnedEntry(alloc, node_id, entry.bytes);
-                defer owned_view.deinit();
-                var canonical = try owned_view.view.canonical(alloc);
+                // Only after the generation proves this entry unmodified.
+                // Consume the borrowed view before the next window refill.
+                var owned_view: ?PatchReadWindow.Directory.OwnedView = null;
+                defer if (owned_view) |*owned| owned.deinit();
+                const view = window: {
+                    if (scan_window) |*w| if (w.mixed_rows) {
+                        if (try w.read(root, directory, node_id)) |borrowed| break :window borrowed;
+                    };
+                    var entry = try cold_rows.read(alloc, &cold_base_reader.?, directory, node_id, location);
+                    defer entry.deinit(alloc);
+                    owned_view = try directory.decodeOwnedEntry(alloc, node_id, entry.bytes);
+                    break :window owned_view.?.view;
+                };
+                var canonical = try view.canonical(alloc);
                 defer canonical.deinit(alloc);
                 const borrowed_quantized = canonical.value;
                 try appendExperimentalLeafDirectory(
@@ -16315,6 +16345,9 @@ pub const HBCIndex = struct {
         nodes.release(alloc);
         if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN") and root.retained_segments.len == 4)
             std.debug.print("checkpoint_cold_rows through={} enabled={} scalar={} batches={} hits={} bytes={}\n", .{ covered_source_sequence, @intFromBool(cold_rows.enabled), cold_rows.scalar, cold_rows.calls, cold_rows.hits, cold_rows.bytes });
+        if (builtin.is_test and root.retained_segments.len == 4 and platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN")) {
+            if (scan_window) |w| std.debug.print("checkpoint_mixed through={} enabled={} calls={} used={} plain={} crossed={} bytes={}\n", .{ covered_source_sequence, @intFromBool(w.mixed_rows), w.calls, w.used, w.plain_entries, w.crossed, w.requested });
+        }
         const scans_finished_ns = nowNs();
         const pause_scans = if (pacing) |worker| worker.waited_ns else 0;
         if (builtin.is_test) if (pacing) |worker| worker.sampleFlattenPhase(2);
@@ -32706,6 +32739,30 @@ test "checkpoint patch window coalesces adjacent bases and authenticates every p
     try std.testing.expectEqualSlices(u8, middle, partial.bytes);
     try std.testing.expectEqual(1, replay.calls);
     try std.testing.expectEqual(2, replay.used);
+    // Patched row 1, untouched row 2, patched row 3. The old window
+    // splits the run at row 2. Both readers must reproduce the chain.
+    try std.testing.expect(patches.remove(keys[1]));
+    try std.testing.expect(latest.remove(keys[1]));
+    replay.len = 0;
+    const directory = &chain.quantized_directory.?;
+    try std.testing.expect(try replay.read(chain, directory, 1) == null);
+    replay.mixed_rows = true;
+    const calls_before = replay.calls;
+    var mixed = (try chain.resolveSegmentWindow(alloc, 3, 1, .quantized_checkpoint, &replay)).?;
+    defer mixed.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, canonical.bytes, mixed.bytes);
+    const plain = (try replay.read(chain, directory, 2)).?;
+    try std.testing.expectEqual(@as(u64, 2), plain.member_ids[0]);
+    try std.testing.expect((try replay.read(chain, directory, 3)) != null);
+    try std.testing.expectEqual(calls_before + 1, replay.calls);
+    try std.testing.expectEqual(1, replay.plain_entries);
+    try std.testing.expectEqual(2, replay.crossed);
+    replay.scratch[@intCast(directory.entryLocation(2).?.offset - directory.entryLocation(1).?.offset)] ^= 1;
+    try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, replay.read(chain, directory, 2));
+    replay.len = 0;
+    try latest.put(alloc, keys[1], null);
+    try std.testing.expect(try replay.read(chain, directory, 1) == null);
+    try patches.put(alloc, keys[1], {});
     window.len = 0;
     device.corrupt = true;
     try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, window.read(state, dir, 1));
@@ -34471,8 +34528,12 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
                 ));
                 try std.testing.expect(!build.replay_deferred);
                 resources.dense_replay_headroom = false;
-                try std.testing.expect(idx.postingReplayAdmission() == .capture);
-                resources.dense_replay_headroom = true;
+                try std.testing.expect(idx.posting_wal_rejected.load(.acquire));
+                {
+                    try std.testing.expect(idx.experimental_posting_checkpoint_build_mu.tryLock());
+                    defer idx.experimental_posting_checkpoint_build_mu.unlock();
+                    try std.testing.expect(idx.postingReplayAdmission() == .retry);
+                }
                 if (idx.postingReplayAdmission() != .retry) return error.RepeatedCaptureAfterWalRejection;
                 try std.testing.expect(build.replay_deferred);
                 build.completed.store(true, .release);
@@ -34490,6 +34551,8 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
                 try std.testing.expect(failing.has_induced_failure and build.staged_readers == null);
             }
             try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
+            try std.testing.expect(!idx.posting_wal_rejected.load(.acquire));
+            try std.testing.expect(idx.postingReplayAdmission() == .capture);
         }
     };
     const options: HBCConfig = .{

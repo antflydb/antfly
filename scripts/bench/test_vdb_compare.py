@@ -2095,8 +2095,15 @@ class CompareTests(unittest.TestCase):
             "checkpoint_policy_not_exercised", result["arms"]["headroom"]["review"]
         )
         inputs["headroom"][1]["checkpoint_work"] = {
-            "events": {"headroom_blocked_builds": 1}
+            "events": {"headroom_blocked_builds": 1, "headroom_rejected": 1}
         }
+        result = compare(inputs, checkpoint_policies=True)
+        self.assertIn(
+            "checkpoint_policy_not_exercised", result["arms"]["headroom"]["review"]
+        )
+        inputs["headroom"][1]["checkpoint_work"]["events"].update(
+            headroom_blocked_builds=2, headroom_predictive=1
+        )
         result = compare(inputs, checkpoint_policies=True)
         self.assertNotIn(
             "checkpoint_policy_not_exercised", result["arms"]["headroom"]["review"]
@@ -2126,6 +2133,7 @@ class CompareTests(unittest.TestCase):
                     "broad_rewrite_started": 1,
                     "headroom_blocked_builds": 3,
                     "headroom_rejected": 1,
+                    "headroom_predictive": 1,
                     "headroom_completed": 1,
                     "wal_capacity_rejection": 1,
                 },

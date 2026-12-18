@@ -143,6 +143,7 @@ def read_run(
     compact=False,
     scan_refault=False,
     private_plan=None,
+    mixed=None,
     inserted=256,
 ):
     text = path.read_text()
@@ -191,12 +192,35 @@ def read_run(
     )
     require(flat["node_reuse_hits"] == flat["node_reuse_peak_bytes"] == 0)
     calls = flat["window_calls"]
+    plain = 0
+    if mixed is not None:
+        counters = {k: int(v) for k, v in one("checkpoint_mixed").items()}
+        plain = counters["plain"]
+        require(
+            counters["enabled"] == int(mixed) and counters["through"] == cold["through"]
+        )
+        require(
+            counters["calls"] == calls
+            and counters["bytes"] == flat["window_bytes"]
+            and counters["used"] == flat["window_entries"]
+        )
+        require(
+            0 <= plain <= counters["used"]
+            and 0 <= counters["crossed"] <= counters["used"] - calls
+        )
+        require(counters["crossed"] <= 2 * min(plain, counters["used"] - plain))
+        require(
+            not flat["scan_plan_calls"]
+            and not flat["scan_plan_bytes"]
+            and (mixed or not plain)
+        )
+        cold["mixed"] = counters
     hints = flat["scan_plan_calls"]
     require(
         0
         <= calls
         <= flat["window_entries"]
-        <= min(129 * calls, flat["deferred_patches"])
+        <= min(129 * calls, flat["deferred_patches"] + plain)
     )
     require(flat["window_entries"] <= flat["window_bytes"] <= 1048576 * calls)
     require(0 <= 8192 * hints <= flat["scan_plan_bytes"] <= 1048576 * hints)
@@ -221,6 +245,13 @@ def read_run(
     if private_plan is not None or "checkpoint_cold_rows " in text:
         cold["private"] = private_reads(
             one("checkpoint_cold_rows"), cold["through"], bool(private_plan)
+        )
+    if mixed is not None:
+        require("phases" in cold and flat["deferred_patches"] > 0)
+        proof += (
+            cold["private"]["entries"] + plain,
+            flat["deferred_patches"],
+            refault_proof(text, cold, flat, False),
         )
     if private_plan is not None:
         require(
@@ -266,16 +297,22 @@ def summarize(folder):
         if (folder / "profile").exists()
         else None
     )
-    if profile == "private":
+    if profile in ("private", "mixed"):
         prefix = int((folder / "prefix").read_text())
-        if prefix not in (3840, 3968, 4092):
+        if prefix not in (3840, 3968, 4092) and not (
+            profile == "mixed" and prefix == 4064
+        ):
             raise ValueError("invalid private prefix")
-        for arm in ("scalar", "batched"):
+        pair = ("scalar", "batched") if profile == "private" else ("separate", "mixed")
+        for arm in pair:
             trials[arm] = []
             for n in (1, 2):
                 path = folder / f"{n}-{arm}.log"
                 proof, m = read_run(
-                    path, private_plan=arm == "batched", inserted=4096 - prefix
+                    path,
+                    private_plan=arm == "batched" if profile == "private" else None,
+                    mixed=arm == "mixed" if profile == "mixed" else None,
+                    inserted=4096 - prefix,
                 )
                 if reference is None:
                     reference = proof
@@ -283,10 +320,12 @@ def summarize(folder):
                     raise ValueError(
                         f"{path}: private rewrite changed output or workload"
                     )
+                if arm == "mixed" and not m["mixed"]["crossed"]:
+                    missing.append(path.name + ":no_crossing")
                 if arm == "batched" and not m["private"]["hits"]:
                     missing.append(path.name + ":private_hits")
                 trials[arm].append(m)
-        a, b = trials["scalar"], trials["batched"]
+        a, b = (trials[label] for label in pair)
         return dict(
             binary_sha256=digest,
             prefix=prefix,

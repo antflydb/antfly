@@ -1475,6 +1475,15 @@ def checkpoint_work(path):
                 counts["headroom_blocked_builds"] = (
                     counts.get("headroom_blocked_builds", 0) + 1
                 )
+                # Hard rejection recovery is mandatory in both arms.
+                # Legacy events without the marker cannot prove prediction.
+                if (
+                    "rejected=false" in line.split()
+                    and "rejected=true" not in line.split()
+                ):
+                    counts["headroom_predictive"] = (
+                        counts.get("headroom_predictive", 0) + 1
+                    )
                 for key in ("rejected", "completed"):
                     if f"{key}=true" in line.split():
                         event = "headroom_" + key
@@ -6014,7 +6023,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 effect = {
                     "apply": "apply_yields",
                     "slices": "sliced_calls",
-                    "headroom": "headroom_blocked_builds",
+                    "headroom": "headroom_predictive",
                 }[arm]
                 triggered = counters.get("events", {}).get(effect, 0)
             if triggered <= 0:

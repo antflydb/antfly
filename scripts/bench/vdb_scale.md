@@ -3190,11 +3190,15 @@ Each experimental arm changes one setting from shipping.
 * **headroom** enables `ANTFLY_EXPERIMENT_REPLAY_HEADROOM`. Before a fresh
   replay window, defer to an in-flight checkpoint of the same WAL when
   less than twice the last committed state batch remains free. The reserve
-  is capped at 64 MiB. The estimate resets on open. A hard WAL rejection
-  also defers replay even if there is no estimate. After a deferral, publish
-  the completed checkpoint before another replay window. If a backup
-  owns the publication fence, retry without opening a mutation capture.
-  The 512 MiB append limit remains authoritative.
+  is capped at 64 MiB. The estimate resets on open. Require an explicit
+  `rejected=false` observation (`headroom_predictive`) to show this policy
+  ran. A capacity rejection alone cannot establish predictive deferral.
+
+  Both arms now defer replay after a hard rejection while the same WAL
+  builder owns the checkpoint slot. Publish the completed checkpoint before
+  another replay window. If a backup owns the publication fence, retry
+  without opening a mutation capture. Discarding or consuming the builder
+  clears the rejection. The 512 MiB append limit remains authoritative.
 * **broad** enables `ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE`. Compare a
   full native rewrite with patch reconstruction when distinct scan keys
   changed across the uncheckpointed prefix reach three quarters of the
@@ -8096,6 +8100,43 @@ Compare against the immediate parent and shipping. Keep the same
 ordered-result, convergence, consolidation and recovery gates. A lower
 publication count alone cannot establish improved throughput or lower
 write amplification.
+
+### Reading patched and unchanged base rows together
+
+A full rewrite walks quantized entries by node ID. The patch window
+previously stopped at an unchanged row, which a separate reader fetched.
+The test-only mixed window can include adjacent unmodified rows in the
+same bounded request. Each patch still runs against its authenticated
+base, including dependent patches. Each unchanged row must independently
+pass the generation visibility check and private entry verification.
+Lookahead stops at a root, an override, a missing base or a physical gap.
+
+From `zig/`, use the Linux fixture below with a fresh output directory.
+
+```sh
+ANTFLY_BENCH_MIXED_PREFIX=4064 ANTFLY_BENCH_SYNTHETIC_DIMS=1536 \
+  bash ../scripts/bench/run_hbc_flatten.sh zig-out/bin/checkpoint-layout-bench \
+  /dev/vda 254:0 .zig-cache/mixed-4064
+```
+
+Run separate, mixed, mixed, separate. Compare the hash of the installed
+segment and ordered results at all five boundaries. Sum scalar and window
+reads of unchanged entries to verify equal coverage. Require a single
+window to cross between patched and unchanged rows in both treatments.
+Exit 2 signals missing exposure.
+
+Local Linux Debug runs used four CPUs, 8 GiB and a 300 read-IOPS cap,
+with 32 inserts onto 4,064 synthetic rows.
+
+| Branch | Dimensions | Scan reads, separate → mixed | Full rewrite reads | Full rewrite wall ms |
+| --- | ---: | ---: | ---: | ---: |
+| main | 384 | 32 → 8 | 63 → 39 | 56–67 → 25–27 |
+| v0.3.x | 1,536 | 32 → 10 | 160 → 138 | 413–533 → 309–326 |
+
+Both repetitions matched the listed read counts. On main with 128 inserts
+onto 3,968 rows at 384 dimensions the mixed window crossed zero boundaries.
+Keep this as a screening experiment. The independent 1M + 250K run must
+establish the actual mix of rows before changing production reads.
 
 ### Testing cold reader preparation independently
 
