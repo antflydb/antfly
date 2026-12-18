@@ -53,6 +53,14 @@ ROOT_MEMBERS = {
 }
 
 
+RAFT_CAPTURE_FILES = (
+    "rotation.json",
+    "cohort.manifest",
+    "projection.afe",
+    "primary.afe",
+)
+
+
 RAFT_COHORT_COMPONENTS = {
     "raft_cohort_snapshot": ("snapshot", "manifest", "projection", "primary"),
     "raft_cohort_selection": ("selection",),
@@ -64,6 +72,7 @@ RAFT_COHORT_ROLES = RAFT_COHORT_COMPONENTS["raft_cohort_snapshot"]
 RAFT_RETENTION_ARTIFACTS = tuple(RAFT_COHORT_COMPONENTS)
 PHYSICAL_FORMAT = "raft_physical_generation"
 ORDINARY_STATE_FORMAT = "raft_ordinary_state"
+ORDINARY_STATE_TREES = ("raft-log", "managed-apply", "snapshots")
 RAFT_DIRECTORY_FORMATS = (PHYSICAL_FORMAT, ORDINARY_STATE_FORMAT)
 MANAGED_PRIMARY_FORMAT = "raft_managed_primary"
 RAFT_STATE_LOCAL_ROLES = {
@@ -145,6 +154,10 @@ def validate_wal_owner(owner, *, group=None):
     return match
 
 
+def apply_group_key_path(group):
+    return f"managed-apply/data-apply-groups/group-{group}/directory.key"
+
+
 def physical_wrapper_locations(descriptor, *, ordinary=False):
     if not isinstance(descriptor, dict):
         raise ValueError("expected physical generation descriptor")
@@ -197,7 +210,7 @@ def physical_wrapper_locations(descriptor, *, ordinary=False):
     local_roles = RAFT_STATE_LOCAL_ROLES if ordinary else PHYSICAL_LOCAL_ROLES
     return {
         *local_roles.items(),
-        ("apply_group", f"managed-apply/data-apply-groups/group-{group}/directory.key"),
+        ("apply_group", apply_group_key_path(group)),
         *((role, path) for path in paths for role in RAFT_COHORT_ROLES),
     }
 

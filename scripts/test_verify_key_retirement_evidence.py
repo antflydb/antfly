@@ -7994,3 +7994,159 @@ def test_snapshot_mount_rechecks_artifact(
     else:
         assert result["status"] == evidence.CLEAR, outcome
         assert outcome["mounted_files"]["verified_artifact_roots"] == 1
+
+
+@pytest.mark.parametrize("ordinary", [True, False])
+@pytest.mark.parametrize(
+    "fault",
+    [None, "changed", "moved", "missing", "unlisted_lock", "missing_tree", "domain"],
+)
+def test_mounted_raft_generation(tmp_path, ordinary, fault):
+    import struct
+
+    root = tmp_path.resolve() / "node"
+    contents = {
+        "raft-log/state-wal/directory.key": b"log",
+        "managed-apply/data-apply-store/directory.key": b"apply",
+        "managed-apply/data-apply-groups/group-7/directory.key": b"group",
+        "raft-log/state-wal/wal/1": b"first",
+        "managed-apply/data-apply-store/manifest.bin": b"second",
+    }
+    (root / "snapshots").mkdir(parents=True)
+    if ordinary:
+        # Independently audited primary is outside the three voter trees.
+        (root / "primary.aflite").write_bytes(b"primary")
+    else:
+        contents.update({"primary.aflite": b"primary", "cohort.manifest": b"cohort"})
+        (root / "primary.aflite.aflite-lock").touch()
+    domain = (
+        b"ordinary-state" if ordinary != (fault == "domain") else b"physical-generation"
+    )
+    tree = hashlib.sha256(b"antfly/raft/retained-" + domain + b"/v1\0")
+    envelopes = {}
+    for relative, content in sorted(contents.items()):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        digest = hashlib.sha256(content).digest()
+        if path.name == "directory.key":
+            envelopes[path] = digest.hex()
+        tree.update(
+            struct.pack(">IQ", len(relative), len(content)) + relative.encode() + digest
+        )
+    (root / "raft-log/state-wal/writer.lock").touch()
+    target = root / "raft-log/state-wal/wal/1"
+    if fault == "changed":
+        target.write_bytes(b"other")
+    elif fault == "moved":
+        target.rename(target.with_name("2"))
+    elif fault == "missing":
+        target.unlink()
+    elif fault == "unlisted_lock":
+        (target.parent / "writer.lock").touch()
+    elif fault == "missing_tree":
+        (root / "snapshots").rmdir()
+    pins = evidence.SnapshotPaths()
+    pins.register(
+        root.parent,
+        dict(
+            path=root.name,
+            format="raft_ordinary_state" if ordinary else "raft_physical_generation",
+            sha256=tree.hexdigest(),
+            descriptor=dict(group=7),
+        ),
+        dict(files=len(contents)),
+    )
+    args = ({root: "restored"}, {"restored"}, envelopes)
+    # An empty directory contributes no member to a physical generation.
+    if fault and (ordinary or fault != "missing_tree"):
+        with pytest.raises(ValueError, match="mounted"):
+            evidence.verify_mounted_files(*args, inventory=pins)
+    else:
+        result = evidence.verify_mounted_files(*args, inventory=pins)
+        assert result["verified_raft_generations"] == 1
+
+
+def test_mounted_inventory_requires_a_verifier_for_every_retained_format(tmp_path):
+    from recovery.key_dependency import RETAINED_FORMATS
+
+    for fmt in RETAINED_FORMATS:
+        pins = evidence.SnapshotPaths()
+        pins.register(
+            tmp_path,
+            dict(format=fmt, path="copy", envelope="key", sha256="ab" * 32),
+            dict(wrappers=[]),
+        )
+        assert fmt == "directory_key" or any(
+            (pins.checkpoints, pins.payloads, pins.trees)
+        ), fmt
+    with pytest.raises(ValueError, match="missing mounted verification"):
+        evidence.SnapshotPaths().register(
+            tmp_path, dict(format="unknown", path="copy"), {}
+        )
+
+
+@pytest.mark.parametrize("fault", [None, "missing", "swapped", "extra"])
+def test_mounted_rotation_capture(tmp_path, fault):
+    root = tmp_path.resolve() / "capture"
+    root.mkdir()
+    tree = hashlib.sha256(b"antfly/raft/retained-rotation-capture/v1\0")
+    for name in ("rotation.json", "cohort.manifest", "projection.afe", "primary.afe"):
+        body = name.encode()
+        tree.update(hashlib.sha256(body).digest())
+        (root / name).write_bytes(body)
+    if fault == "missing":
+        (root / "rotation.json").unlink()
+    elif fault == "swapped":
+        (root / "primary.afe").write_bytes(b"projection.afe")
+        (root / "projection.afe").write_bytes(b"primary.afe")
+    elif fault == "extra":
+        (root / "unexpected").touch()
+    pins = evidence.SnapshotPaths()
+    pins.register(
+        root.parent,
+        dict(format="raft_rotation_capture", path=root.name, sha256=tree.hexdigest()),
+        {},
+    )
+    args = ({root: "restored"}, {"restored"}, {})
+    if fault:
+        with pytest.raises(ValueError, match="mounted rotation capture"):
+            evidence.verify_mounted_files(*args, inventory=pins)
+    else:
+        result = evidence.verify_mounted_files(*args, inventory=pins)
+        assert result["verified_rotation_captures"] == 1
+
+
+@pytest.mark.parametrize(
+    "fmt",
+    [
+        "raft_managed_primary",
+        "raft_cohort_snapshot",
+        "raft_cohort_selection",
+        "lake_cache_key",
+    ],
+)
+def test_mounted_retained_file_digest(tmp_path, fmt):
+    root = tmp_path.resolve()
+    path = root / "retained"
+    target = path
+    if fmt == "lake_cache_key":
+        target = path / "encrypted-v1/lake-range.key"
+        target.parent.mkdir(parents=True)
+    target.write_bytes(b"pinned")
+    pins = evidence.SnapshotPaths()
+    args = ({root: "restored"}, {"restored"}, {})
+    if fmt == "lake_cache_key":
+        with pytest.raises(ValueError, match="unlisted mounted lake cache key"):
+            evidence.verify_mounted_files(*args, inventory=pins)
+    pins.register(
+        root,
+        dict(format=fmt, path=path.name, sha256=hashlib.sha256(b"pinned").hexdigest()),
+        {},
+    )
+    assert (
+        evidence.verify_mounted_files(*args, inventory=pins)["verified_payloads"] == 1
+    )
+    target.write_bytes(b"edited")
+    with pytest.raises(ValueError, match="mounted file differs"):
+        evidence.verify_mounted_files(*args, inventory=pins)

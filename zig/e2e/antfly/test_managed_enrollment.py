@@ -4230,6 +4230,37 @@ def _retained_record_key(path):
     return data[pos : pos + key_size].decode("ascii")
 
 
+def _verify_mounted_raft(root, audit):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
+        from recovery.snapshots import (
+            ORDINARY_STATE_TREES,
+            SnapshotPaths,
+            verify_mounted_files,
+        )
+
+    root = root.resolve()
+    pins = SnapshotPaths()
+    pins.register(root.parent, dict(audit, path=root.name), audit)
+    trees = (
+        [root / name for name in ORDINARY_STATE_TREES]
+        if audit["format"] == "raft_ordinary_state"
+        else [root]
+    )
+    envelopes = {
+        path: hashlib.sha256(path.read_bytes()).hexdigest()
+        for tree in trees
+        for path in tree.rglob("directory.key")
+    }
+    result = verify_mounted_files(
+        dict.fromkeys(trees, "restore"), {"restore"}, envelopes, inventory=pins
+    )
+    if audit["format"] == "raft_rotation_capture":
+        assert result["verified_rotation_captures"] == 1
+    else:
+        assert result["verified_raft_generations"] == 1
+
+
 def _retained_tree_pin(root, members, domain):
     digest = hashlib.sha256(domain + b"\x00")
     files = [
@@ -4387,6 +4418,7 @@ def _audit_ordinary_checkpoint(cluster, route, artifact, donor, *, retain_copy=F
     assert report.returncode == 0, report.stderr.decode(errors="replace")
     observed = json.loads(report.stdout)
     assert observed["descriptor"] == descriptor
+    _verify_mounted_raft(retained, observed)
     pinned_files, pinned_digest = _retained_tree_pin(
         retained,
         retained.rglob("*"),
@@ -4569,6 +4601,7 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         "1",
     )
 
+    _verify_mounted_raft(capture, captured)
     (primary,) = (replica / "cohort-rotation").glob("rotation-1-*/primary.aflite")
     generation = primary.parent
     wal_owner = record_key(generation / "raft-log/state-wal/directory.key")
@@ -4614,6 +4647,7 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
     assert not list(generation.rglob("*.lock"))
     assert not list(generation.rglob("*.aflite-lock"))
     assert physical["descriptor"] == descriptor
+    _verify_mounted_raft(generation, physical)
     assert {item["role"]: item["wrapping_key_id"] for item in physical["wrappers"]} == {
         "consensus_wal": "disk-next",
         "apply_sentinel": "disk-next",
@@ -4733,6 +4767,7 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
     )
     ordinary_state = verify(*ordinary_command, descriptor=ordinary_descriptor)
     assert ordinary_state["descriptor"] == ordinary_descriptor
+    _verify_mounted_raft(replica, ordinary_state)
     assert (ordinary_state["files"], ordinary_state["sha256"]) == _retained_tree_pin(
         replica,
         (

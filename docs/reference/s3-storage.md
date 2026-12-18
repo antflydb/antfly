@@ -1187,11 +1187,21 @@ envelope digest, file count and total physical bytes. Include every root
 under a restored tree in the local inventory. Unlisted artifact keys
 block retirement. Keep the independent recovery read in every drill.
 
+An ordinary Raft audit covers `raft-log`, `managed-apply` and `snapshots`.
+Inventory the primary, rotation captures and physical generations separately.
+Mounted verification replays the native generation digest in byte order
+by relative path, including member sizes and file digests. It excludes
+only the operational lock paths excluded by the native audit. Rotation
+captures bind `rotation.json`, `cohort.manifest`, `projection.afe` and
+`primary.afe` in that order. The scan also rehashes individual managed
+primaries, cohort snapshots, selections and lake cache envelopes.
+An unlisted `encrypted-v1/lake-range.key` blocks clearance.
+
 Check `fleet.snapshot_recovery.mounted_files` for `checked_entries`,
 `verified_envelopes` and `verified_payloads`. The report also includes
-`verified_checkpoints` and `verified_artifact_roots` when present.
-A failed scan blocks retirement and withholds the
-dependency manifest. A successful scan establishes local filesystem
+`verified_checkpoints`, `verified_artifact_roots`, `verified_raft_generations`
+and `verified_rotation_captures` for the corresponding inventories.
+A failed scan blocks retirement and withholds the dependency manifest. A successful scan establishes local filesystem
 identity only. The operator must still verify the provider volume,
 attachment and snapshot provenance, including any storage shared beneath
 the filesystem.

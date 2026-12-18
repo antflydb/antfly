@@ -19,6 +19,7 @@
 import hashlib
 import os
 import stat
+import struct
 from collections import Counter
 from itertools import chain
 from pathlib import Path
@@ -26,8 +27,15 @@ from pathlib import Path
 from recovery.archives import repository_member_digest
 from recovery.key_dependency import (
     DIRECTORY_REPORTS,
+    MANAGED_PRIMARY_FORMAT,
     NATIVE_PRIMARY_AFE_FORMAT,
+    ORDINARY_STATE_FORMAT,
+    ORDINARY_STATE_TREES,
+    RAFT_CAPTURE_FILES,
+    PHYSICAL_FORMAT,
+    RAFT_STATE_LOCAL_ROLES,
     ROOT_MEMBERS,
+    apply_group_key_path,
     checkpoint_run_ids,
 )
 from recovery.evidence import enrollment_envelopes, file_generation, string_set
@@ -140,7 +148,16 @@ def check_shared_contents(mounts):
 PAYLOAD_FILES = (
     DIRECTORY_REPORTS
     - {"directory_key", "directory_primary_checkpoint", "directory_index_checkpoint"}
-) | {"afe", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT, "aflite", "raft_snapshot"}
+) | {
+    "afe",
+    "managed_afe",
+    NATIVE_PRIMARY_AFE_FORMAT,
+    "aflite",
+    "raft_snapshot",
+    MANAGED_PRIMARY_FORMAT,
+    "raft_cohort_snapshot",
+    "raft_cohort_selection",
+}
 
 
 class MountedCheckpoints:
@@ -216,8 +233,11 @@ class MountedCheckpoints:
 class MountedArtifact:
     """Replay root_audit.zig using only path-bound digests from the mount walk."""
 
+    counter = "verified_artifact_roots"
+
     def __init__(self, root, item, audit):
         self.root = root
+        self.trees = (root,)
         self.expected = item["sha256"]
         self.envelope = item["envelope_sha256"]
         self.count = audit["file_count"]
@@ -257,6 +277,92 @@ class MountedArtifact:
             raise ValueError("mounted artifact inventory differs from audit")
 
 
+class MountedCapture:
+    """Rotation input commits the intent, manifest and two streams in wire order."""
+
+    counter = "verified_rotation_captures"
+
+    def __init__(self, root, item, audit):
+        self.root = root
+        self.trees = (root,)
+        self.expected = item["sha256"]
+        self.members = {}
+
+    def observe(self, path, size, digest):
+        if path.parent != self.root or path.name not in RAFT_CAPTURE_FILES:
+            raise ValueError("unexpected mounted rotation capture member")
+        self.members[path.name] = digest
+
+    def verify(self):
+        tree = hashlib.sha256(b"antfly/raft/retained-rotation-capture/v1\0")
+        for name in RAFT_CAPTURE_FILES:
+            if name not in self.members:
+                raise ValueError("incomplete mounted rotation capture")
+            tree.update(self.members[name])
+        if tree.hexdigest() != self.expected:
+            raise ValueError("mounted rotation capture differs from audit")
+
+
+class MountedRaft:
+    """Replay retained_physical_generation.zig's scoped, byte-sorted inventory."""
+
+    counter = "verified_raft_generations"
+
+    def __init__(self, root, item, audit):
+        self.root = root
+        self.expected = item["sha256"]
+        self.count = audit["files"]
+        self.members = []
+        group = item["descriptor"]["group"]
+        owners = {root / name for name in RAFT_STATE_LOCAL_ROLES.values()}
+        owners.add(root / apply_group_key_path(group))
+        self.locks = {
+            key.with_name(name)
+            for key in owners
+            for name in ("wal.lock", "writer.lock")
+        }
+        if item["format"] == ORDINARY_STATE_FORMAT:
+            self.domain = b"antfly/raft/retained-ordinary-state/v1\0"
+            self.trees = [root / name for name in ORDINARY_STATE_TREES]
+        else:
+            self.domain = b"antfly/raft/retained-physical-generation/v1\0"
+            self.trees = [root]
+            self.locks.update(
+                root / name
+                for name in (
+                    ".aflite-lease-publication.lock",
+                    "primary.aflite.aflite-lock",
+                    "primary.aflite.lock",
+                )
+            )
+
+    def observe(self, path, size, digest):
+        if len(self.members) >= self.count:
+            raise ValueError("unexpected mounted Raft member")
+        self.members.append((os.fsencode(path.relative_to(self.root)), size, digest))
+
+    def verify(self):
+        if len(self.members) != self.count:
+            raise ValueError("incomplete mounted Raft generation")
+        tree = hashlib.sha256(self.domain)
+        self.members.sort()
+        for name, size, digest in self.members:
+            tree.update(struct.pack(">IQ", len(name), size))
+            tree.update(name)
+            tree.update(digest)
+        if tree.hexdigest() != self.expected:
+            raise ValueError("mounted Raft generation differs from audit")
+
+
+# Each scan creates fresh state even when a caller reuses a validated inventory.
+MOUNTED_TREES = {
+    **dict.fromkeys(ROOT_MEMBERS, MountedArtifact),
+    PHYSICAL_FORMAT: MountedRaft,
+    ORDINARY_STATE_FORMAT: MountedRaft,
+    "raft_rotation_capture": MountedCapture,
+}
+
+
 class SnapshotPaths:
     """Collect mount ownership and exact file pins from one validated inventory."""
 
@@ -265,14 +371,14 @@ class SnapshotPaths:
         self.payloads = {}
         self.namespaces = set()
         self.checkpoints = {}
-        self.artifacts = {}
+        self.trees = {}
 
     def include(self, inventory):
         # check_mounts rejects shared paths before reading any mounted file.
         self.payloads.update(inventory.payloads)
         self.namespaces.update(inventory.namespaces)
         self.checkpoints.update(inventory.checkpoints)
-        self.artifacts.update(inventory.artifacts)
+        self.trees.update(inventory.trees)
 
     def register(self, base, item, audit):
         path = base / item["path"]
@@ -291,10 +397,10 @@ class SnapshotPaths:
             if path in self.checkpoints:
                 raise ValueError("duplicate snapshot checkpoint path")
             self.checkpoints[path] = (envelope, item, audit)
-        elif item["format"] in ROOT_MEMBERS:
-            if path in self.artifacts:
-                raise ValueError("duplicate snapshot artifact root")
-            self.artifacts[path] = (item, audit)
+        elif item["format"] in MOUNTED_TREES:
+            if path in self.trees:
+                raise ValueError("duplicate snapshot generation root")
+            self.trees[path] = (MOUNTED_TREES[item["format"]], item, audit)
         elif item["format"] == "native_repository":
             manifests = path / "manifests"
             blobs = path / "blobs" / "sha256"
@@ -303,10 +409,14 @@ class SnapshotPaths:
             for wrapper in audit["wrappers"]:
                 digest = wrapper["content_sha256"]
                 self.payloads[blobs / digest] = digest
-        elif item["format"] in PAYLOAD_FILES:
+        elif item["format"] in PAYLOAD_FILES or item["format"] == "lake_cache_key":
+            if item["format"] == "lake_cache_key":
+                path = path / "encrypted-v1" / "lake-range.key"
             digest = item["sha256"]
             if self.payloads.setdefault(path, digest) != digest:
                 raise ValueError("conflicting snapshot payload digests")
+        elif item["format"] != "directory_key":
+            raise ValueError("missing mounted verification for retained format")
 
 
 def check_mounts(local_scopes, restored):
@@ -362,13 +472,19 @@ def verify_mounted_files(
     inventory = inventory or SnapshotPaths()
     payloads = inventory.payloads
     checkpoints = MountedCheckpoints(inventory.checkpoints, max_entries)
-    artifacts = {
-        path: MountedArtifact(path, *pins) for path, pins in inventory.artifacts.items()
-    }
+    aggregates = []
+    trees = {}
+    for path, (verifier, item, audit) in inventory.trees.items():
+        aggregate = verifier(path, item, audit)
+        aggregates.append(aggregate)
+        for root in aggregate.trees:
+            if root in trees:
+                raise ValueError("duplicate mounted inventory tree")
+            trees[root] = aggregate
     aggregate_only = object()
     checked = checked_payloads = 0
     while pending:
-        path, scope, artifact = pending.pop()
+        path, scope, aggregate = pending.pop()
         if len(observed) >= max_entries:
             raise ValueError("mounted snapshot scan limit exceeded")
         info = path.lstat()
@@ -380,14 +496,14 @@ def verify_mounted_files(
             raise ValueError("unexpected mounted snapshot member")
         if (
             scope in restored
-            and artifact is None
+            and not isinstance(aggregate, MountedArtifact)
             and path.name in {"artifact.key", "artifact.key.lock"}
         ):
             raise ValueError("unlisted mounted artifact key")
-        if path in artifacts:
-            if artifact is not None or not directory:
-                raise ValueError("invalid mounted artifact root")
-            artifact = artifacts[path]
+        if path in trees:
+            if aggregate is not None or not directory:
+                raise ValueError("invalid mounted inventory root")
+            aggregate = trees[path]
         if checkpoints.cuts:
             checkpoints.check_layout(path, directory)
         dependencies = enrollment_envelopes(path)
@@ -419,7 +535,7 @@ def verify_mounted_files(
                     for entry in entries:
                         if len(observed) + len(pending) >= max_entries:
                             raise ValueError("mounted snapshot scan limit exceeded")
-                        pending.append((path / entry.name, scope, artifact))
+                        pending.append((path / entry.name, scope, aggregate))
             finally:
                 os.close(fd)
             continue
@@ -430,15 +546,24 @@ def verify_mounted_files(
         if info.st_nlink > 1:
             links.setdefault(identity, info.st_nlink)
             links[identity] -= 1
+        # Native Raft commitments exclude only these specific operational locks.
+        if isinstance(aggregate, MountedRaft) and path in aggregate.locks:
+            aggregate = None
         if path.name == "directory.key":
             if path not in envelopes:
                 raise ValueError("unlisted mounted directory key")
             expected = envelopes[path]
             checked += 1
+        elif (
+            path.name == "lake-range.key"
+            and path.parent.name == "encrypted-v1"
+            and path not in payloads
+        ):
+            raise ValueError("unlisted mounted lake cache key")
         elif path in payloads:
             expected = payloads[path]
             checked_payloads += 1
-        elif path in checkpoints.members or artifact is not None:
+        elif path in checkpoints.members or aggregate is not None:
             expected = aggregate_only
         else:
             continue
@@ -451,11 +576,13 @@ def verify_mounted_files(
                 raise ValueError("mounted file differs from audit")
             if path in checkpoints.members:
                 checkpoints.members[path] = digest.digest()
-            if artifact is not None:
-                artifact.observe(path, info.st_size, digest.digest())
+            if aggregate is not None:
+                aggregate.observe(path, info.st_size, digest.digest())
     checkpoints.verify()
-    for artifact in artifacts.values():
-        artifact.verify()
+    if not trees.keys() <= observed.keys():
+        raise ValueError("incomplete mounted inventory trees")
+    for aggregate in aggregates:
+        aggregate.verify()
     if checked_payloads != len(payloads) or not inventory.namespaces <= observed.keys():
         raise ValueError("incomplete mounted payload coverage")
     if any(links.values()):
@@ -469,6 +596,6 @@ def verify_mounted_files(
         "checked_entries": len(observed),
         "verified_envelopes": checked,
         "verified_payloads": checked_payloads,
-        **({"verified_artifact_roots": len(artifacts)} if artifacts else {}),
+        **Counter(aggregate.counter for aggregate in aggregates),
         **({"verified_checkpoints": len(checkpoints.cuts)} if checkpoints.cuts else {}),
     }

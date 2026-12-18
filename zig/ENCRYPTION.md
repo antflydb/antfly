@@ -12301,7 +12301,14 @@ For filesystem artifact roots and pgwire spools the same walk recomputes
 the [native inventory](pkg/antfly/src/serverless/artifacts/root_audit.zig)
 from path-bound file digests, retaining one leaf per file. Packaged CLI
 tests cover both formats, including renames and same-size changes.
-Other aggregate generation digests still require format-specific verification.
+The same registry covers [ordinary and physical Raft generations](pkg/antfly/src/raft/storage/retained_physical_generation.zig)
+and [rotation captures](pkg/antfly/src/raft/storage/retained_cohort_evidence.zig).
+It checks each generation's native member count and digest, including
+relative paths and sizes. Ordinary state spans the three voter subtrees.
+List primaries and retained generations outside them independently.
+A regression test requires every retained format to register a mounted
+verification path. This covers listed copies and does not establish
+completeness of the operator's inventory.
 The default offline check uses only the inventory paths. Simulated fleet tests found an old wrapping key inside a restored directory despite current provider
 keys and successful reads from all three live voters. Real IAM, KMS and
 snapshot recovery drills remain deployment gates.

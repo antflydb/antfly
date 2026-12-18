@@ -62,9 +62,11 @@ from recovery.key_dependency import (
     physical_wrapper_locations,
     evidence_rows,
     RAFT_COHORT_ROLES as RAFT_COHORT_ROLES,
+    RAFT_CAPTURE_FILES,
     RAFT_RETENTION_ARTIFACTS,
     PHYSICAL_FORMAT,
     ORDINARY_STATE_FORMAT,
+    ORDINARY_STATE_TREES,
     RAFT_DIRECTORY_FORMATS,
     MANAGED_PRIMARY_FORMAT,
     EnvelopeDependency,
@@ -122,14 +124,6 @@ RAFT_DIRECTORY_SCANS = {
     "manifest_ciphers": "--audit-manifest-ciphers",
     "run_ciphers": "--audit-run-ciphers",
 }
-ORDINARY_STATE_TREES = ("raft-log", "managed-apply", "snapshots")
-RAFT_CAPTURE_FILES = (
-    "rotation.json",
-    "cohort.manifest",
-    "projection.afe",
-    "primary.afe",
-)
-
 
 LAKE_CACHE_FORMAT = "lake_cache_key"
 LAKE_CACHE_EVIDENCE = (
