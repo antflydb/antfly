@@ -255,6 +255,16 @@ pub const Owner = struct {
         return encoded;
     }
 
+    fn reductionFields(a: std.mem.Allocator, fields: *std.StringArrayHashMapUnmanaged(void), requests: anytype) error{OutOfMemory}!void {
+        for (requests) |request| {
+            if (request.field.len != 0) try fields.put(a, request.field, {});
+            for (request.fields) |field| if (field.len != 0) {
+                try fields.put(a, field, {});
+            };
+            try reductionFields(a, fields, request.aggregations);
+        }
+    }
+
     pub fn rankedSearch(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, a: std.mem.Allocator, lists: []const Native.RankedRead.Stats) ![]u8 {
         var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
         defer lease.deinit();
@@ -267,10 +277,23 @@ pub const Owner = struct {
         // encoder. Report the lease failure before serializing any hits.
         try lease.validate(time.monotonicNs());
         const req = value.query.req;
-        const wire = if (lists.len == 0 and req.dense_queries.len == 0 and req.limit == 0 and req.aggregations_json.len != 0)
+        var wire = if (lists.len == 0 and req.dense_queries.len == 0 and req.limit == 0 and req.aggregations_json.len != 0)
             @import("antfly_local_sources").api_aggregation_plan.statementScanPage(req)
         else
             req;
+        var projection = std.heap.ArenaAllocator.init(a);
+        defer projection.deinit();
+        if (req.hierarchy_grouped_matches and req.aggregations_json.len != 0) {
+            // The reducer also needs fields outside the public projection.
+            // Keep large unrelated source and child fields off the wire.
+            const scratch = projection.allocator();
+            var fields: std.StringArrayHashMapUnmanaged(void) = .empty;
+            for (req.fields) |field| try fields.put(scratch, field, {});
+            try reductionFields(scratch, &fields, try Query.parseAggregationRequestsJson(scratch, req.aggregations_json));
+            wire.fields = fields.keys();
+            wire.include_all_fields = false;
+            wire.include_stored = true;
+        }
         var encoded = try Query.encodeQueryResponses(a, value.table, wire, .{}, page);
         errdefer encoded.deinit(a);
         try lease.validate(time.monotonicNs());

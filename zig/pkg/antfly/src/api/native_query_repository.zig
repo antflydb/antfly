@@ -352,6 +352,7 @@ pub const Repository = struct {
             // Chunk upload downgrades the ledger under this same lock before
             // releasing it. Never reclaim a possible out-of-lock upload.
             const ledger = try self.budgetStore(a);
+            var fenced = false;
             for (try ledger.snapshot(a, cancellation)) |entry| {
                 if (entry.expires_ms != request.expires_ms or !namespace.eql(entry.namespace) or !std.mem.eql(u8, request.id, &entry.id)) continue;
                 if (!entry.linked) return;
@@ -359,10 +360,13 @@ pub const Repository = struct {
                 try std.Io.Dir.cwd().deleteTree(io, try std.fmt.allocPrint(a, "{s}.staging", .{root}));
                 try fs.syncDirPortable(io, dir);
                 try ledger.release(self.a, entry, cancellation);
+                fenced = true;
                 break;
             }
+            // The publisher may still be waiting for linkedLock before
+            // its first reservation. Fence it even with an empty ledger.
+            if (!fenced) _ = try local.storage_db_native_backup.writeFileDurable(io, try std.fmt.allocPrint(a, "{s}.abandoned", .{root}), "");
             try std.Io.Dir.cwd().deleteFile(io, marker);
-            std.Io.Dir.cwd().deleteDir(io, dir) catch {};
             return;
         }
         // Fence delayed linked retries under the same lock as admission.
@@ -3033,6 +3037,12 @@ test "external lake native failed first page rolls back an unlinked reservation 
     const scratch = arena.allocator();
     const ns: Namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 };
     const first: cut.Request = .{ .id = &@as([64]u8, @splat('a')), .table_id = 7, .expires_ms = cut.nowMs() + 300000, .create = true, .cover = &.{.{ .group_id = 1, .namespace = ns, .start_key = "" }}, .recipe = .{ .schema_json = "{}", .read_schema_json = "{}", .indexes_json = "{}" } };
+    var delayed = first;
+    delayed.id = &@as([64]u8, @splat('c'));
+    try repository.beginFirstPage(delayed, .none);
+    repository.finishFirstPage(delayed, false);
+    try std.testing.expectError(error.CatalogGenerationChanged, repository.lockGeneration(scratch, io, try delayed.forGroup(1), ns, try repository.linkedNamespace(scratch, ns), .none));
+
     try repository.beginFirstPage(first, .none);
     const bound = try first.forGroup(1);
     const ledger = try repository.budgetStore(scratch);

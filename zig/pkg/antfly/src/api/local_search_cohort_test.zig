@@ -191,17 +191,17 @@ pub fn rankedAggregation(comptime Owner: type) !void {
     try hybridOwners(Owner, false);
     try hybridOwners(Owner, true);
     for ([_]ParentReduction{ .none, .labels, .sum }) |mode| {
-        try groupedParents(false, mode);
-        try groupedParents(true, mode);
+        try groupedParents(Owner, false, mode);
+        try groupedParents(Owner, true, mode);
     }
-    try groupedParents(true, .unit);
-    try groupedParents(true, .all_units);
-    try groupedParents(true, .overlap);
-    try groupedParents(true, .split);
-    try groupedParents(true, .unit_total);
-    try groupedParents(true, .unit_numeric);
-    try groupedParents(true, .unit_rows);
-    try groupedParents(true, .unit_keys);
+    try groupedParents(Owner, true, .unit);
+    try groupedParents(Owner, true, .all_units);
+    try groupedParents(Owner, true, .overlap);
+    try groupedParents(Owner, true, .split);
+    try groupedParents(Owner, true, .unit_total);
+    try groupedParents(Owner, true, .unit_numeric);
+    try groupedParents(Owner, true, .unit_rows);
+    try groupedParents(Owner, true, .unit_keys);
     try checkOwnerPair(Owner, false, false);
     try checkOwnerPair(Owner, true, false);
     try checkOwnerPair(Owner, false, true);
@@ -1286,7 +1286,7 @@ fn namedTextLists() !void {
 
 const ParentReduction = enum { none, labels, sum, unit, all_units, overlap, split, unit_total, unit_numeric, unit_rows, unit_keys };
 
-fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
+fn groupedParents(comptime Owner: type, comptime chunks: bool, mode: ParentReduction) !void {
     errdefer std.debug.print("groupedParents chunks={} mode={s}\n", .{ chunks, @tagName(mode) });
     const aggregate = mode == .labels or mode == .sum;
     const bare = mode == .unit_rows or mode == .unit_keys;
@@ -1367,6 +1367,29 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
         \\{"labels":{"type":"significant_terms","field":"label"}}
     ;
     const shard = (try routes.rankedShardRequest(a, req)) orelse return error.MissingParentPlan;
+    // Retain a second physical owner over the RPC path while both
+    // shards change after admission and before the first search.
+    var registry = try WirePeer.registry.Registry.init(a, std.testing.io, 42, 5, 5, 30 * std.time.ns_per_s);
+    defer registry.deinit();
+    var peer = WirePeer{ .lifetime = &registry, .db = &right };
+    var local_peer = WirePeer{ .lifetime = &registry, .db = &left };
+    var coordinator = @import("table_reads.zig").ProvisionedTableReadSource{
+        .replica_root_dir = "",
+        .catalog = .{ .ptr = &peer, .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined } },
+        .distributed_router = .{ .ptr = &peer, .vtable = &.{ .local_node_id = WirePeer.localNode, .local_status = WirePeer.status, .group_leader_node_id = WirePeer.leader, .node_base_uri = WirePeer.endpoint } },
+        .read_safety_barrier = undefined,
+        .local_read_source = local_peer.source(),
+        .distributed_executor = .{ .ptr = &peer, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = WirePeer.execute } },
+    };
+    var stage: []const u8 = "prepare owner plan";
+    errdefer std.debug.print("grouped owner stage={s}\n", .{stage});
+    var held: ?Owner.Pins = if (!unit and chunks) blk: {
+        const plan = (try routes.ownerRankedShardRequest(a, req)) orelse return error.MissingParentPlan;
+        stage = "acquire routed pins";
+        break :blk try Owner.acquire(&coordinator, a, plan, false);
+    } else null;
+    stage = "local control";
+    defer if (held) |*pinned| pinned.deinit();
     const ids = [_]u64{ 21, 34 };
     var l = Group{ .db = &left, .request = &shard, .group_id = 21, .table_id = 7, .topology_epoch = 5 };
     var r = Group{ .db = &right, .request = &shard, .group_id = 34, .table_id = 7, .topology_epoch = 5 };
@@ -1454,6 +1477,22 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
         return;
     }
     const winner = result.hits[0];
+    if (held) |*pinned| {
+        var observed: query_api.QueryResponseMeta = .{};
+        defer observed.deinit(a);
+        stage = "routed reduction";
+        var routed_page = try routes.executeRankedCohort(a, &ids, req, pinned, &observed);
+        defer routed_page.deinit();
+        try std.testing.expectEqual(result.total_hits, routed_page.total_hits);
+        try std.testing.expectEqual(1, routed_page.hits.len);
+        const hit = routed_page.hits[0];
+        try std.testing.expectEqualStrings(winner.id, hit.id);
+        try std.testing.expectEqualStrings(winner.stored_data.?, hit.stored_data.?);
+        try std.testing.expectEqual(winner.chunk_hits.len, hit.chunk_hits.len);
+        for (winner.chunk_hits, hit.chunk_hits) |expected, actual| try std.testing.expectEqualStrings(expected.id, actual.id);
+        try std.testing.expectEqual(meta.aggregation_results.len, observed.aggregation_results.len);
+        if (mode == .sum) try std.testing.expectEqualStrings("9", observed.aggregation_results[0].value_json.?);
+    }
     try std.testing.expect(std.mem.indexOf(u8, winner.stored_data.?, if (unit) "launch" else "amber") != null);
     if (unit and winner.chunk_hits.len != 2) return error.UnexpectedPassageCount;
     if (unit and std.mem.eql(u8, winner.chunk_hits[0].id, winner.chunk_hits[1].id)) return error.DuplicatePassage;
