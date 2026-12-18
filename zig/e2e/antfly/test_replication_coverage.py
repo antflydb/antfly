@@ -1,0 +1,93 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Checks for the optional matched public API report."""
+
+from types import SimpleNamespace
+
+import pytest
+import requests
+from replication_coverage import Coverage, Recorder
+
+DOCUMENT = "/db/v1/tables/{name}/documents/{key}"
+MERGE = "/db/v1/tables/{name}/documents/{key}:merge"
+
+
+def test_public_route_match_preserves_encoded_keys_and_action_suffixes():
+    coverage = Coverage(
+        {
+            DOCUMENT: {"get": {}, "parameters": []},
+            MERGE: {"post": {}},
+            "/db/v1/tables/{name}/documents/count": {"post": {}},
+            "/internal/v1/owners": {"get": {}},
+        }
+    )
+    assert coverage.report()["operations"] == 3
+    assert coverage.match("GET", "/db/v1/tables/t/documents/a%2Fb") == f"GET {DOCUMENT}"
+    assert (
+        coverage.match("POST", "/db/v1/tables/t/documents/a:merge") == f"POST {MERGE}"
+    )
+    assert coverage.match("GET", "/db/v1/tables/t/documents/count") is None
+    assert coverage.match("GET", "/internal/v1/owners") is None
+
+
+@pytest.mark.parametrize("failure", [None, "call", "teardown"])
+def test_replication_report_pairs_only_successful_same_scenario_requests(
+    monkeypatch, tmp_path, failure
+):
+    recorder = Recorder(tmp_path / "report.json", Coverage({DOCUMENT: {"get": {}}}))
+
+    def send(session, request, **kwargs):
+        return SimpleNamespace(history=[], status_code=kwargs["status"])
+
+    monkeypatch.setattr(requests.Session, "send", send)
+
+    def exercise(metadata, data, mode, *, fail=None, status=200, origin="gateway"):
+        nodeid = f"test_replication.py::test_read[{mode}-{metadata}]"
+        cluster = SimpleNamespace(
+            backend=metadata,
+            data_backend=data,
+            data_urls=["http://gateway"],
+            host="localhost",
+            additional_data_ports={7: (8001, 8002)},
+        )
+        item = SimpleNamespace(
+            nodeid=nodeid, funcargs={"three_by_three_backup_cluster": cluster}
+        )
+        hook = recorder.pytest_runtest_call(item)
+        next(hook)
+        request = requests.Request(
+            "GET", f"http://{origin}/db/v1/tables/private/documents/secret?token=hidden"
+        ).prepare()
+        with requests.Session() as client:
+            client.send(request, status=status)
+        with pytest.raises(StopIteration):
+            next(hook)
+        for phase in ("call", "teardown"):
+            recorder.pytest_runtest_logreport(
+                SimpleNamespace(nodeid=nodeid, when=phase, passed=phase != fail)
+            )
+
+    exercise("raft", "raft", "strong")
+    exercise("quepaxa", "raft", "strong")
+    exercise("quepaxa", "quepaxa", "weak")
+    exercise("quepaxa", "quepaxa", "strong", status=503)
+    exercise("quepaxa", "quepaxa", "strong", origin="external")
+    assert recorder.coverage.report()["matched"] == 0
+    exercise("quepaxa", "quepaxa", "strong", fail=failure, origin="localhost:8001")
+    assert recorder.coverage.report()["matched"] == int(failure is None)
+    recorder.pytest_sessionfinish()
+    report = recorder.output.read_text()
+    assert all(word not in report for word in ("private", "secret", "hidden"))

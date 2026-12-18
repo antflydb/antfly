@@ -228,6 +228,36 @@ the same invariant and fault boundary. Poll observations, not deterministic
 requests after an explicit visibility barrier; replay mutations only after a
 known pre-commit rejection, never after an unknown transaction outcome.
 
+## Matched public route observations
+
+The optional `replication_coverage` pytest plugin lists the database operations
+in the root `openapi.yaml`. It records successful HTTP requests through the
+three-by-three fixture's data gateways during passing tests. From
+`zig/e2e/antfly`, use the dedicated executable variables above with absolute
+paths, or set `ANTFLY_BIN` to a combined server executable.
+
+```bash
+ANTFLY_E2E_QUEPAXA=1 uv run --with PyYAML python -m pytest -n0 \
+  -p replication_coverage --replication-report=replication-report.json \
+  test_context_sources.py test_transactions.py \
+  -k 'hosted_enrichment_rejects or replicated_occ_cross_table_commit'
+```
+
+Each row lists the test IDs observed per metadata/data backend pair. A match
+requires the same scenario and other parameter IDs on Raft/Raft and
+QuePaxa/QuePaxa. Mixed deployments appear separately. The report retains
+contract templates and test IDs, omitting actual URLs, headers and payloads.
+Only the selected run contributes observations. An empty row can indicate
+an unselected workload, another client or an untested route.
+
+Use this inventory to find missing workloads. A 2xx response establishes
+route reachability. The scenario assertions establish the promised result,
+durability and failure behavior. SQL statements share a route and need
+individual scenario checks. The plugin observes Python `requests` calls
+during test execution and excludes setup, teardown, CLI, pgwire, direct
+internal requests and clients outside the fixture. Additional data frontends
+started by the fixture count toward their cluster’s observations.
+
 ## Objectstore Integration
 
 `test_backup_restore.py` includes real remote-backend coverage behind the

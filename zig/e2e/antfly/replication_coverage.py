@@ -1,0 +1,168 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Optional pytest plugin for matched distributed HTTP workloads.
+
+Run from this directory with -p replication_coverage --replication-report=FILE.
+Requires PyYAML only when collecting a report. Use one pytest process so
+the report covers the entire selected suite.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import defaultdict
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import pytest
+import requests
+
+_METHODS = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
+_PARAMETER = re.compile(r"\{[^{}]+\}")
+
+
+class Coverage:
+    def __init__(self, paths):
+        self.routes = []
+        self.operations = {}
+        for path, entry in paths.items():
+            if not path.startswith("/db/v1/"):
+                continue
+            methods = {key.upper() for key in entry if key in _METHODS}
+            literals = _PARAMETER.split(path)
+            pattern = "[^/]+".join(map(re.escape, literals))
+            self.routes.append(
+                (sum(map(len, literals)), re.compile(pattern), path, methods)
+            )
+            for method in methods:
+                self.operations[f"{method} {path}"] = defaultdict(set)
+        # Match concrete paths before parameters, including action suffixes.
+        self.routes.sort(key=lambda route: route[0], reverse=True)
+        if not self.operations:
+            raise ValueError("No database operations found in the public contract")
+
+    def match(self, method, path):
+        for _, pattern, template, methods in self.routes:
+            if pattern.fullmatch(path):
+                return f"{method} {template}" if method in methods else None
+        return None
+
+    def record(self, scenario, backend, operations):
+        for operation in operations:
+            self.operations[operation][backend].add(scenario)
+
+    def report(self):
+        rows = {}
+        for operation, observed in sorted(self.operations.items()):
+            shared = observed.get("raft/raft", set()) & observed.get(
+                "quepaxa/quepaxa", set()
+            )
+            rows[operation] = {
+                "matched": sorted(shared),
+                "observed": {
+                    name: sorted(tests) for name, tests in sorted(observed.items())
+                },
+            }
+        return {
+            "operations": len(rows),
+            "matched": sum(bool(row["matched"]) for row in rows.values()),
+            "routes": rows,
+        }
+
+
+def pytest_addoption(parser):
+    parser.addoption(
+        "--replication-report",
+        type=Path,
+        help="Write matched 3x3 public route observations",
+    )
+
+
+def pytest_configure(config):
+    output = config.getoption("--replication-report")
+    if not output:
+        return
+    if config.getoption("numprocesses", default=0):
+        raise pytest.UsageError("--replication-report requires -n0")
+    try:
+        import yaml
+    except ImportError as exc:
+        raise pytest.UsageError("--replication-report requires PyYAML") from exc
+    contract = Path(__file__).resolve().parents[3] / "openapi.yaml"
+    document = yaml.safe_load(contract.read_text(encoding="utf-8"))
+    config.pluginmanager.register(Recorder(output, Coverage(document["paths"])))
+
+
+class Recorder:
+    def __init__(self, output, coverage):
+        self.output = output
+        self.coverage = coverage
+        self.pending = {}
+
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_call(self, item):
+        cluster = item.funcargs.get("three_by_three_backup_cluster")
+        if cluster is None:
+            yield
+            return
+        backend = f"{cluster.backend}/{cluster.data_backend}"
+        # Preserve the other fixture IDs. Two workloads with different
+        # durability options must not qualify as the same scenario.
+        scenario = re.sub(
+            r"(?<=[\[-])" + re.escape(cluster.backend) + r"(?=[\]-])",
+            "{engine}",
+            item.nodeid,
+            count=1,
+        )
+        origins = {urlsplit(url).netloc for url in cluster.data_urls}
+        hits = set()
+        send = requests.Session.send
+
+        def observe(session, request, **kwargs):
+            response = send(session, request, **kwargs)
+            url = urlsplit(request.url)
+            # Extra gateways are started after placement to force remote
+            # participant writes. Their API ports are reserved by the fixture.
+            hosted = url.netloc in origins or any(
+                url.netloc == f"{cluster.host}:{ports[0]}"
+                for ports in cluster.additional_data_ports.copy().values()
+            )
+            if hosted and not response.history and 200 <= response.status_code < 300:
+                operation = self.coverage.match(request.method, url.path)
+                if operation:
+                    hits.add(operation)
+            return response
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(requests.Session, "send", observe)
+            yield
+        self.pending[item.nodeid] = (scenario, backend, hits)
+
+    def pytest_runtest_logreport(self, report):
+        if report.when == "setup":
+            return
+        if not report.passed or hasattr(report, "wasxfail"):
+            self.pending.pop(report.nodeid, None)
+        elif report.when == "teardown":
+            result = self.pending.pop(report.nodeid, None)
+            if result:
+                self.coverage.record(*result)
+
+    def pytest_sessionfinish(self):
+        self.output.write_text(
+            json.dumps(self.coverage.report(), indent=2) + "\n", encoding="utf-8"
+        )
