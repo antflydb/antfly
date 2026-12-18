@@ -17,6 +17,7 @@
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -24,7 +25,7 @@ import sys
 from pathlib import Path
 
 
-def fingerprint(root):
+def fingerprint(root, *, release_pages=False):
     """Bind each regular file to its path, length and content."""
     h = hashlib.sha256()
     size = 0
@@ -40,10 +41,25 @@ def fingerprint(root):
         with item.open("rb") as f:
             while chunk := f.read(1024 * 1024):
                 h.update(chunk)
+            if release_pages:
+                # The helper runs on Linux against a stopped, read-only
+                # Docker volume. Flush before requesting clean-page eviction.
+                # DONTNEED is advisory, so this is a repeatability check,
+                # not proof that the host or device cache was bypassed.
+                os.fsync(f.fileno())
+                os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
         size += length
     if not size:
         raise ValueError("empty snapshot")
     return {"bytes": size, "sha256": h.hexdigest()}
+
+
+def verify_seed(root):
+    first = fingerprint(root, release_pages=True)
+    second = fingerprint(root)
+    if first != second:
+        raise ValueError(f"unstable snapshot source first={first} second={second}")
+    return first
 
 
 def clone(source, destination, expected):
@@ -78,7 +94,9 @@ def volume(container, state):
     return mount["Name"]
 
 
-def helper(source, target=None, expected=None):
+def helper(source, target=None, expected=None, *, verify=False):
+    if verify and (target or expected is not None):
+        raise ValueError("seed verification requires a read-only source")
     args = [
         "docker",
         "run",
@@ -93,7 +111,15 @@ def helper(source, target=None, expected=None):
         if source == target:
             raise ValueError("snapshot aliases destination")
         args.extend(["--mount", f"type=volume,src={target},dst=/target"])
-    args.extend(["python:3.12-alpine", "python", "-B", "-", json.dumps(expected)])
+    args.extend(
+        [
+            "python:3.12-alpine",
+            "python",
+            "-B",
+            "-",
+            json.dumps("verify" if verify else expected),
+        ]
+    )
     result = subprocess.check_output(
         args, input=Path(__file__).read_bytes(), timeout=3600
     )
@@ -121,7 +147,7 @@ def create_seed(root, receipt, witness, last):
     seed.update(
         version=1,
         volume=source,
-        contents=helper(source),
+        contents=helper(source, verify=True),
         serve_witness=witness,
         last_id=last,
         ids_sha256=digest(root / "ids.bin"),
@@ -163,7 +189,9 @@ def restore_seed(root, seed, container, size):
 
 if __name__ == "__main__":
     expected = json.loads(sys.argv[1])
-    if expected is None:
+    if expected == "verify":
+        print(json.dumps(verify_seed(Path("/source"))))
+    elif expected is None:
         print(json.dumps(fingerprint(Path("/source"))))
     else:
         clone(Path("/source"), Path("/target"), expected)

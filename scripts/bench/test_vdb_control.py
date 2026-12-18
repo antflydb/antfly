@@ -68,6 +68,11 @@ class ControlTests(unittest.TestCase):
     def save(self):
         self.summary.write_text(json.dumps(self.r))
 
+    def test_preflight_failure_cannot_be_a_control(self):
+        del self.r["read_cap"]
+        with self.assertRaisesRegex(ValueError, "preflight incomplete"):
+            c.check_control(self.r)
+
     def test_frozen_control_preserves_skips_and_checks_candidate(self):
         c.capture(self.root, self.trial)
         self.r["arm"] = "row_lifecycle"

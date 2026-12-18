@@ -44,6 +44,31 @@ class SnapshotTests(unittest.TestCase):
         self.space.start()
         self.addCleanup(self.space.stop)
 
+    def test_verify_seed_detects_same_size_drift(self):
+        from vdb_snapshot import verify_seed
+
+        def corrupt(*args):
+            self.file.write_bytes(b"changed")
+
+        with (
+            patch("vdb_snapshot.os.fsync") as flush,
+            patch("vdb_snapshot.os.POSIX_FADV_DONTNEED", 4, create=True),
+            patch("vdb_snapshot.os.posix_fadvise", side_effect=corrupt, create=True),
+            self.assertRaisesRegex(ValueError, "unstable snapshot source"),
+        ):
+            verify_seed(self.src)
+        flush.assert_called_once()
+
+    def test_verify_seed_preserves_identity(self):
+        from vdb_snapshot import verify_seed
+
+        with (
+            patch("vdb_snapshot.os.POSIX_FADV_DONTNEED", 4, create=True),
+            patch("vdb_snapshot.os.posix_fadvise", create=True) as release,
+        ):
+            self.assertEqual(verify_seed(self.src), fingerprint(self.src))
+        release.assert_called_once()
+
     def test_independent_copy(self):
         expected = fingerprint(self.src)
         clone(self.src, self.dst, expected)

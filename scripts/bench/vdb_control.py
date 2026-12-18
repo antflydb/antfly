@@ -62,7 +62,8 @@ def load(path):
 
 def key(receipt):
     inserted(receipt)
-    cap = receipt["read_cap"]["initial"]
+    cap = receipt.get("read_cap", {}).get("initial")
+    check(isinstance(cap, dict), "preflight incomplete, no verified read cap")
     check(
         cap.get("riops") == 300
         and cap.get("device")
