@@ -934,6 +934,10 @@ POLICY_FLAGS["row_reserved"] = (*POLICY_FLAGS["row_lifecycle"], "RESERVE_SCAN_ED
 POLICY_FLAGS["row_paired"] = (*POLICY_FLAGS["row_reserved"], "PAIR_SCAN_EDGES")
 POLICY_FLAGS["delta_paired"] = (*POLICY_FLAGS["delta_reserved"], "PAIR_SCAN_EDGES")
 POLICY_FLAGS["planned_paired"] = (*POLICY_FLAGS["planned_reserved"], "PAIR_SCAN_EDGES")
+POLICY_FLAGS["planned_elastic"] = (
+    *POLICY_FLAGS["planned_paired"],
+    "ELASTIC_SCAN_EDGES",
+)
 POLICY_FLAGS["paired_members"] = (*POLICY_FLAGS["delta_paired"], "DELTA_MEMBER_HINT")
 POLICY_FLAGS["row_io"] = (*POLICY_FLAGS["row_edges"], "PATCH_WINDOW")
 

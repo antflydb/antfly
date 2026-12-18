@@ -1193,6 +1193,36 @@ class CompareTests(unittest.TestCase):
                     "published.delta.scan_padding_bytes"
                 ] = {"total": padding, "samples": 1}
             self.assertEqual([], padded_review())
+            self.assertEqual(
+                arm_args("planned_elastic"),
+                arm_args("planned_paired")
+                + ["-e", "ANTFLY_EXPERIMENT_ELASTIC_SCAN_EDGES=1"],
+            )
+            elastic = fixture("planned_elastic")
+            elastic[1].update(deepcopy(padded[1]))
+            elastic[1].update(
+                guest_reads_per_row=0.5, reads_per_row_through_validation=0.5
+            )
+            estats = elastic[1]["checkpoint_work"]
+            for field in ("reader_latest", "reader_blocks"):
+                estats["stages_ms"]["worker.delta.true." + field]["total"] /= 2
+
+            def elastic_review():
+                return compare(
+                    {**planned, "planned_paired": padded, "planned_elastic": elastic},
+                    policy="planned_elastic",
+                )["arms"]["planned_elastic"]["review"]
+
+            self.assertIn("missing_or_unmatched_extended_edges", elastic_review())
+            stats["work"]["published.delta.scan_edge_bytes"]["max"] = 4096
+            estats["work"]["published.delta.scan_edge_bytes"].update(
+                max=34783232, total=34783232
+            )
+            estats["work"]["published.delta.edge_hint_bytes"]["total"] = 34783232
+            estats["events"]["extended_delta_edges"] = 1
+            self.assertEqual([], elastic_review())
+            estats["work"]["published.delta.scan_edge_bytes"]["max"] = 41 * 1024**2
+            self.assertIn("invalid_edge_peak", elastic_review())
             stats["work"]["published.delta.page_plan_calls"]["total"] = 0
             self.assertIn("missing_planned_publications", padded_review())
             planned["planned_reserved"][1]["guest_write_bytes_per_row"] = 105
@@ -2138,6 +2168,23 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(stages["install.sequence_zero.readers"]["max"], 9)
         self.assertEqual(stages["install.readers"]["total"], 4)
         self.assertEqual(stages["handoff.install"]["total"], 5)
+
+    def test_extended_delta_advice_requires_one_planned_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            line = "dense posting checkpoint published kind=delta edge_hint_bytes=34783232 scan_edge_bytes=34783232 page_plan_calls=2 page_plan_bytes=16384"
+            path.write_text(line)
+            self.assertEqual(checkpoint_work(path)["events"]["extended_delta_edges"], 1)
+            path.write_text(line.replace("34783232", "44040192"))
+            self.assertEqual(
+                checkpoint_work(path)["events"]["invalid_extended_edges"], 1
+            )
+            path.write_text(
+                line.replace("page_plan_calls=2", "page_plan_calls=0")
+                + "\n"
+                + line.replace("34783232", "33554432")
+            )
+            self.assertNotIn("extended_delta_edges", checkpoint_work(path)["events"])
 
     def test_checkpoint_patch_and_full_rewrite_costs_are_independent(self):
         with tempfile.TemporaryDirectory() as tmp:

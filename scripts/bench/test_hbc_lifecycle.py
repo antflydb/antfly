@@ -344,6 +344,28 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaises(ValueError):
             proof(text + marker + centroid + digest)
 
+    def test_stream_proves_extra_advice_and_counts_output_io(self):
+        from hbc_stream import measure
+
+        log = (
+            "1/1 test...checkpoint_device arm=paired phase=output reads=4 writes=1 read_bytes=16384 write_bytes=12288\n"
+            "checkpoint_device arm=paired phase=stage reads=2 writes=0 read_bytes=8192 write_bytes=0\n"
+            "checkpoint_stream arm=paired count=8491 variants=64 padding=128 bytes=900000000 node_advice=0 scan_advice=34783232 output_ns=60 stage_ns=40 admitted=80000\n"
+            "checkpoint_stream_credit elastic=true bytes=2314240\n"
+            "1 passed; 0 skipped; 0 failed; 0 leaked.\n"
+        )
+        row = measure(log, True, True)
+        self.assertEqual((6, 100), (row["total_reads"], row["total_ns"]))
+        for bad in (
+            log.replace("34783232", "33554432"),
+            log.replace("2314240", "0"),
+            log.replace("variants=64", "variants=1"),
+            log.replace("phase=output", "phase=other"),
+            log + log,
+        ):
+            with self.assertRaises(ValueError):
+                measure(bad, True, True)
+
     def test_centroid_costs_are_nested_in_topology(self):
         from hbc_flatten import centroid_costs
 

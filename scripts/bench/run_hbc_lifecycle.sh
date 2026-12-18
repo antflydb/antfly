@@ -44,7 +44,10 @@ digest=$(cut -d ' ' -f 1 "$out/sha256")
 # Separate device diagnostic. Exclude these synthetic staging measurements
 # from the four search gates and never mix them into lifecycle reports.
 discovery=${ANTFLY_BENCH_MEMBER_DISCOVERY:-0}
-if [[ ${ANTFLY_BENCH_DIRECTORY_STREAM:-0} == 1 || $discovery == 1 ]]; then
+overflow=${ANTFLY_BENCH_OVERFLOW_STREAM:-0}
+[[ "$overflow" == 0 || "$overflow" == 1 ]] || exit 2
+[[ "$overflow" == 0 || "$discovery" == 0 ]] || exit 2
+if [[ ${ANTFLY_BENCH_DIRECTORY_STREAM:-0} == 1 || $discovery == 1 || $overflow == 1 ]]; then
     for mixed in 0 1; do
         for turn in 0 1 2 3; do
             pair=0
@@ -52,6 +55,12 @@ if [[ ${ANTFLY_BENCH_DIRECTORY_STREAM:-0} == 1 || $discovery == 1 ]]; then
             log="$out/stream-$mixed-$turn.log"
             policy=(-e ANTFLY_EXPERIMENT_SCAN_EDGES=1 -e ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES=1
                     -e "ANTFLY_EXPERIMENT_PAIR_SCAN_EDGES=$pair")
+            if [[ $overflow == 1 ]]; then
+                log="$out/overflow-$mixed-$turn.log"
+                policy=(-e ANTFLY_EXPERIMENT_SCAN_EDGES=1 -e ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES=1
+                        -e ANTFLY_EXPERIMENT_PAIR_SCAN_EDGES=1 -e ANTFLY_BENCH_OVERFLOW_STREAM=1
+                        -e "ANTFLY_EXPERIMENT_ELASTIC_SCAN_EDGES=$pair")
+            fi
             if [[ $discovery == 1 ]]; then
                 log="$out/discovery-$mixed-$turn.log"
                 policy=(-e ANTFLY_BENCH_MEMBER_DISCOVERY=1 -e ANTFLY_BENCH_SMALL_STREAM=1
@@ -80,6 +89,11 @@ if [[ ${ANTFLY_BENCH_DIRECTORY_STREAM:-0} == 1 || $discovery == 1 ]]; then
             grep -q '^1 passed;' "$log"
             grep '^checkpoint_device .*phase=stage ' "$log"
             grep '^checkpoint_stream ' "$log"
+            if [[ $overflow == 1 ]]; then
+                expected=false
+                if [[ $pair == 1 ]]; then expected=true; fi
+                grep "^checkpoint_stream_credit elastic=$expected " "$log"
+            fi
             if [[ $discovery == 1 ]]; then
                 expected=false
                 if [[ $pair == 1 ]]; then expected=true; fi
@@ -87,6 +101,9 @@ if [[ ${ANTFLY_BENCH_DIRECTORY_STREAM:-0} == 1 || $discovery == 1 ]]; then
             fi
         done
     done
+    if [[ $overflow == 1 ]]; then
+        python3 "$(dirname "$0")/hbc_stream.py" "$out" >"$out/summary.json"
+    fi
     exit 0
 fi
 cat >"$out/profile.env" <<'EOF'

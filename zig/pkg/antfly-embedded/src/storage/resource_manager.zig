@@ -3086,12 +3086,27 @@ pub const ResourceManager = struct {
         };
     }
 
+    /// Optional cache advice must not wait behind foreground accounting,
+    /// reclaim other owners, or race another builder across a soft limit.
+    pub fn tryReserveOptional(self: *ResourceManager, slice: Slice, bytes: u64) ?Reservation {
+        if (bytes == 0 or !self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        const state = &self.slices[sliceIndex(slice)];
+        if (pressureFor(state.budget, state.used_bytes +| bytes) != .normal or
+            pressureFor(self.memory.budget, self.memory.used_bytes +| bytes) != .normal) return null;
+        return self.reserveOnceLocked(slice, bytes) catch null;
+    }
+
     fn reserveOnce(self: *ResourceManager, slice: Slice, bytes: u64) !Reservation {
         if (bytes == 0) return .{ .manager = self, .identity = 0, .slice = slice, .bytes = 0 };
 
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
 
+        return self.reserveOnceLocked(slice, bytes);
+    }
+
+    fn reserveOnceLocked(self: *ResourceManager, slice: Slice, bytes: u64) !Reservation {
         const idx = sliceIndex(slice);
         const state = &self.slices[idx];
         const next = std.math.add(u64, state.used_bytes, bytes) catch {

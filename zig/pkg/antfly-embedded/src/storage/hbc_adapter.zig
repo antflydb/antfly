@@ -7668,6 +7668,63 @@ test "checkpoint patch window pairs directory edges without splitting an existin
     }
 }
 
+// Paired singleton directories normally share a page at each boundary.
+// Allow one extra page per 32 boundaries for unpairable alignments. Only
+// the excess over the per-file allowance competes for compaction credits.
+const ScanEdgeCredit = struct {
+    const base = lsm_backend.storage_io.AtomicWriteSink.stream_edge_budget;
+    held: ?resource_manager_mod.Reservation = null,
+
+    fn acquire(self: *@This(), manager: *resource_manager_mod.ResourceManager, count: usize, page: usize) usize {
+        const bytes = @min(base / 4, ((count +| (count / 32) +| 1) *| page) -| base);
+        if (bytes == 0 or self.held != null or manager.physical_maintenance_stopping.load(.acquire)) return 0;
+        self.held = manager.tryReserveOptional(.lsm_compaction_work, bytes) orelse return 0;
+        return bytes;
+    }
+
+    fn apply(self: *@This(), manager: *resource_manager_mod.ResourceManager, sink: *lsm_backend.storage_io.AtomicWriteSink, count: usize) void {
+        const bytes = self.acquire(manager, count, std.heap.pageSize());
+        if (bytes != 0 and !sink.extendStreamEdges(bytes)) self.release();
+    }
+
+    fn release(self: *@This()) void {
+        if (self.held) |*credit| credit.release();
+        self.held = null;
+    }
+};
+
+test "checkpoint patch window charges excess singleton pages until staging completes and yields to pressure" {
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    budgets[@backingInt(resource_manager_mod.Slice.lsm_compaction_work)] = .{
+        .soft_limit_bytes = 9 * 1024 * 1024,
+        .hard_limit_bytes = 16 * 1024 * 1024,
+    };
+    var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+    defer manager.deinit(std.testing.allocator);
+    var a = ScanEdgeCredit{};
+    defer a.release();
+    var b = ScanEdgeCredit{};
+    defer b.release();
+    try std.testing.expectEqual(0, a.acquire(&manager, 7470, 4096));
+    {
+        try std.testing.expect(manager.mutex.tryLock());
+        defer manager.mutex.unlock();
+        try std.testing.expectEqual(0, a.acquire(&manager, 8491, 4096));
+    }
+    var constrained = resource_manager_mod.ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 1024 * 1024 } });
+    defer constrained.deinit(std.testing.allocator);
+    try std.testing.expectEqual(0, a.acquire(&constrained, 8491, 4096));
+    try std.testing.expectEqual(565 * 4096, a.acquire(&manager, 8491, 4096));
+    try std.testing.expectEqual(0, a.acquire(&manager, 8491, 4096));
+    try std.testing.expectEqual(0, b.acquire(&manager, std.math.maxInt(usize), 4096));
+    a.release();
+    try std.testing.expectEqual(8 * 1024 * 1024, b.acquire(&manager, std.math.maxInt(usize), 4096));
+    b.release();
+    try std.testing.expectEqual(0, manager.sliceStats(.lsm_compaction_work).used_bytes);
+    manager.physical_maintenance_stopping.store(true, .release);
+    try std.testing.expectEqual(0, a.acquire(&manager, 8491, 4096));
+}
+
 const StreamingPostingWriter = struct {
     // Charge only newly repacked serving chunks. Their source runs and
     // redirects can be much larger and are primarily recovery inputs.
@@ -7675,6 +7732,7 @@ const StreamingPostingWriter = struct {
     compact_hints: usize = 0,
     retain_edges: bool,
     pair_scan_edges: bool,
+    edge_credit: ?*ScanEdgeCredit = null,
     scan_padding_bytes: usize = 0,
     alloc: Allocator,
     sink: *lsm_backend.storage_io.AtomicWriteSink,
@@ -7827,6 +7885,7 @@ const ExperimentalPostingCheckpointBuild = struct {
     reader_open_ns: ?u64 = null,
     reader_blocks_start_ns: ?u64 = null,
     reader_blocks_ns: ?u64 = null,
+    edge_credit: ScanEdgeCredit = .{},
     reader_latest_ns: u64 = 0,
     reader_prior_ns: u64 = 0,
     reader_latest_rows: usize = 0,
@@ -7912,6 +7971,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             return;
         };
         defer builder_slot.release();
+        defer self.edge_credit.release();
         if (self.resource_manager) |manager| if (manager.physical_maintenance_stopping.load(.acquire)) {
             self.build_error = error.Canceled;
             return;
@@ -8123,6 +8183,10 @@ const ExperimentalPostingCheckpointBuild = struct {
         // concurrent publications never change each other's cache advice.
         if (builtin.os.tag == .linux and self.kind == .delta and !writer.retain_edges)
             writer.retain_edges = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DELTA_SCAN_EDGES");
+        if (self.kind == .delta and writer.retain_edges and writer.pair_scan_edges and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES") and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_ELASTIC_SCAN_EDGES"))
+            writer.edge_credit = &self.edge_credit;
         defer writer.writer.deinit();
         if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_TIGHT_SCAN_EDGES") and
             (platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE") or platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN")) and !platform.env.getenvBool("ANTFLY_BENCH_SEARCH_LIFECYCLE"))
@@ -16248,6 +16312,9 @@ pub const HBCIndex = struct {
             .discovery_ns = elapsedSince(discovery_start),
         };
         if (changed.count() == 0) return scan_stats;
+        if (@TypeOf(writer) == *StreamingPostingWriter) {
+            if (writer.edge_credit) |credit| if (manager) |rm| credit.apply(rm, writer.sink, changed.count());
+        }
         var source = projection_source;
         var source_started = false;
         if (source) |value| if (value.begin) |begin| {
@@ -45939,7 +46006,10 @@ test "checkpoint patch window stages a mapped singleton stream under node pressu
     const bench = @import("segmented_hbc_bench.zig");
     const alloc = std.testing.allocator;
     const small = platform.env.getenvBool("ANTFLY_BENCH_SMALL_STREAM");
-    const count: usize = if (small) 512 else 7470;
+    const overflow = platform.env.getenvBool("ANTFLY_BENCH_OVERFLOW_STREAM");
+    const elastic = platform.env.getenvBool("ANTFLY_EXPERIMENT_ELASTIC_SCAN_EDGES");
+    if (overflow and small) return error.InvalidStreamConfiguration;
+    const count: usize = if (small) 512 else if (overflow) 8491 else 7470;
     const reserve = platform.env.getenvBool("ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES");
     const edges = platform.env.getenvBool("ANTFLY_EXPERIMENT_SCAN_EDGES");
     if (reserve and !edges) return error.MissingScanEdges;
@@ -46004,6 +46074,15 @@ test "checkpoint patch window stages a mapped singleton stream under node pressu
     defer alloc.free(offsets);
     const prior = sink.retainedEdgeBytes();
     sink.reserveStreamEdges(0);
+    var edge_manager = resource_manager_mod.ResourceManager.init(.{});
+    defer edge_manager.deinit(alloc);
+    var credit = ScanEdgeCredit{};
+    defer credit.release();
+    if (elastic) {
+        if (!overflow or !pair) return error.InvalidStreamConfiguration;
+        credit.apply(&edge_manager, &sink, count);
+        if (credit.held == null) return error.NoStreamEdgeCredit;
+    }
     for (offsets, choices) |*offset, choice| {
         const bytes = encoded[choice];
         const stride = std.mem.alignForward(usize, bytes.len, 64);
@@ -46049,7 +46128,9 @@ test "checkpoint patch window stages a mapped singleton stream under node pressu
     std.debug.print("checkpoint_stream arm={s} count={} variants={} padding={} bytes={} node_advice={} scan_advice={} output_ns={} stage_ns={} admitted={}\n", .{ label, count, variants, padding, mapped.bytes.len, prior, advised - prior, write_ns, stage_ns, admitted });
     try std.testing.expectEqual(expected, admitted);
     try std.testing.expect(admitted > 0);
-    try std.testing.expect(advised <= (if (small) @as(usize, 2) else 32) * 1024 * 1024);
+    const extra = if (credit.held) |reservation| reservation.reservedBytes() else 0;
+    try std.testing.expect(advised <= (if (small) @as(usize, 2) else 32) * 1024 * 1024 + extra);
+    if (overflow) std.debug.print("checkpoint_stream_credit elastic={} bytes={}\n", .{ elastic, extra });
     if (!discovery) return;
 
     const device = @import("benchmark_device_io.zig");
