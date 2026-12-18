@@ -356,19 +356,39 @@ def indexing_intervals(records, kind):
     }
 
 
-def longest_dense_stall(records, arrivals, *, replay=False):
+def longest_dense_stall(records, arrivals, *, position="searchable"):
     """Bound an unchanged sampled sequence while the target is ahead."""
+    check(
+        position in ("searchable", "replay", "applied", "idle_debt"),
+        "unknown dense position",
+    )
     best = start = previous_end = previous_sequence = previous_target = None
+    previous_updates = None
     for record in records:
         dense = record["dense"]
-        if replay:
-            catchup = (dense.get("async_indexing") or {}).get("dense_catch_up") or {}
+        catchup = (dense.get("async_indexing") or {}).get("dense_catch_up") or {}
+        updates = None
+        if position == "replay":
             seq = (
                 catchup.get("current_sequence")
                 if catchup.get("phase") == "replay"
                 else None
             )
             target = catchup.get("current_target_sequence")
+        elif position in ("applied", "idle_debt"):
+            # The last cursor can outlive a failed window. Only the index
+            # watermark describes its committed position after an abort.
+            seq = dense.get("dense_replay_applied_sequence")
+            target = dense.get("dense_replay_target_sequence")
+            if position == "idle_debt":
+                updates = catchup.get("progress_updates")
+                if (
+                    catchup.get("phase") != "idle"
+                    or catchup.get("active") is not False
+                    or type(updates) is not int
+                    or updates < 0
+                ):
+                    seq = None
         else:
             seq = (dense.get("dense_posting_frontier") or {}).get("searchable")
             target = dense.get("dense_replay_target_sequence")
@@ -390,12 +410,16 @@ def longest_dense_stall(records, arrivals, *, replay=False):
         if (
             start is None
             or previous_sequence != seq
+            or previous_updates != updates
             or previous_target > target
             or previous_end > begin
         ):
             start = end
         elif begin > start and (best is None or begin - start > best["duration_s"]):
             best = dict(begin_s=start, end_s=begin, duration_s=begin - start)
+            if position in ("applied", "idle_debt"):
+                best.update(applied_sequence=seq, end_target=target)
+        previous_updates = updates
         previous_sequence, previous_target, previous_end = seq, target, end
     if best is not None and arrivals is not None:
         slots = [s for s in arrivals if best["begin_s"] <= s["i"] * 0.5 < best["end_s"]]
@@ -526,8 +550,8 @@ def source_progress(
         ]
     records = loading + draining
     out["dense_stalls"] = {
-        "searchable": longest_dense_stall(records, arrivals),
-        "replay": longest_dense_stall(records, arrivals, replay=True),
+        position: longest_dense_stall(records, arrivals, position=position)
+        for position in ("searchable", "replay", "applied", "idle_debt")
     }
     out["indexing"] = {
         phase: {k: indexing_intervals(samples, k) for k in ("dense", "text")}

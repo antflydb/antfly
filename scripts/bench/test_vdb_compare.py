@@ -1320,10 +1320,62 @@ class CompareTests(unittest.TestCase):
         ]
         self.assertIsNone(longest_dense_stall(records, None))
         self.assertEqual(
-            longest_dense_stall(records, None, replay=True)["duration_s"], 59
+            longest_dense_stall(records, None, position="replay")["duration_s"], 59
         )
         records[1]["dense"]["async_indexing"]["dense_catch_up"]["phase"] = "ready"
-        self.assertIsNone(longest_dense_stall(records, None, replay=True))
+        self.assertIsNone(longest_dense_stall(records, None, position="replay"))
+
+    def test_aborted_replay_keeps_applied_debt_distinct_from_stale_cursor(self):
+        from vdb_compare import longest_dense_stall
+
+        def sample(t, **kw):
+            return dict(
+                observation_s={"dense": [t, t + 1]},
+                dense=dict(
+                    dense_replay_applied_sequence=8314,
+                    dense_replay_target_sequence=9774,
+                    async_indexing={
+                        "dense_catch_up": dict(
+                            {
+                                "current_sequence": 8411,
+                                "current_target_sequence": 9774,
+                                "active": False,
+                                "phase": "idle",
+                                "progress_updates": 126,
+                            },
+                            **kw,
+                        )
+                    },
+                ),
+            )
+
+        records = [
+            sample(0, active=True, phase="replay"),
+            sample(30),
+            sample(60),
+            sample(90),
+        ]
+        self.assertIsNone(longest_dense_stall(records, None))
+        self.assertIsNone(longest_dense_stall(records, None, position="replay"))
+        full = longest_dense_stall(records, None, position="applied")
+        self.assertEqual(full["duration_s"], 89)
+        self.assertEqual(full["applied_sequence"], 8314)
+        idle = longest_dense_stall(
+            records,
+            [{"i": 60, "skip": True}, {"i": 62}, {"i": 179, "skip": True}],
+            position="idle_debt",
+        )
+        self.assertEqual(
+            (idle["duration_s"], idle["scheduled"], idle["skips"]), (59, 2, 1)
+        )
+        for middle in (
+            sample(60, active=True),
+            sample(60, phase="bulk_finish"),
+            sample(60, progress_updates=127),
+            sample(60, progress_updates=None),
+        ):
+            records[2] = middle
+            self.assertIsNone(longest_dense_stall(records, None, position="idle_debt"))
 
     def test_flat_count_may_hide_progress_and_slow_sampling(self):
         from vdb_compare import indexing_intervals
