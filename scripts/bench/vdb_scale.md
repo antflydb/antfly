@@ -8514,3 +8514,32 @@ The ordinary path now remembers when opening an immutable root proved
 that no row-chunk cursor existed. Overlay writes still check their own
 state. Quantized cache accounting includes the extended code and factor
 arrays until the last outstanding borrower releases the entry.
+
+### Distinguishing checkpoint pressure from concurrent serving stalls
+
+Use `worker_windows` on the original timed samples. Within each trigger,
+divide a pressure counter's delta by its own covered time. Missing counters
+contribute neither faults nor time. The `oldest_to_newest_dispatch` breakdown
+groups client-limit misses by the checkpoint state bracketing the oldest and
+newest dispatch among eight known occupants. Count a set once even if it
+blocks multiple arrivals. A dispatch crossing an uncertain clock boundary
+stays unclassified. A set whose requests finish within one 500 ms slot is a
+candidate for investigating shared blocking. Completion times alone do not
+identify a lock.
+
+On the 37e6297d2a adaptive 1M + 250K run, the following intervals were
+observed before restart. Arrival attribution uses schedule time. Pressure
+and refaults cover the entire container.
+
+| Checkpoint interval | Skips / arrivals | Full I/O pressure | File refaults/s |
+| --- | ---: | ---: | ---: |
+| WAL full | 0 / 790 | 55.4% | 76 |
+| WAL delta | 119 / 470 | 72.3% | 187 |
+| Outside build | 138 / 570 | 72.0% | 465 |
+| Transition | 49 / 1,294 | 54.8% | 120 |
+
+The remaining 120 arrivals fell outside the clock brackets and none were
+skipped. Of 50 distinct saturated sets only one finished within one slot.
+The workload and replay phase vary across intervals. These observations
+justify tracing the files faulted outside builds before attributing all
+misses to checkpoints or enabling a rewrite policy by default.
