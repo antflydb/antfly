@@ -3379,6 +3379,79 @@ and catch-up times, serving order and recovered identities in
 The injected delay is outside the server and cannot predict large-scale
 throughput.
 
+### Deferring scan directories during broad WAL checkpoints
+
+The opt-in `logical_wal` arm sets `ANTFLY_EXPERIMENT_LOGICAL_WAL_DELTAS=1`.
+The ordinary WAL delta persists node, membership, posting state, centroid
+and quantization changes. It omits the redundant scan directories when the
+existing broad-rewrite predicate holds, the checkpoint is WAL-triggered
+and no required projection or native row manifest depends on the build.
+Newer mutations shadow obsolete directory entries. Search can resolve
+logical values until idle acceleration or a full checkpoint rebuilds the
+directories. Disabling the switch restores ordinary publication. It does
+not immediately accelerate previously published logical deltas.
+
+Run the sustained comparison with `--policy logical_wal` against shipping.
+To attribute a change, require evidence from the same worker attempt,
+including a broad WAL prefix, successful handoff and a matching publication.
+The control must have written scan rows, and the treatment must explicitly
+report deferral and zero rows. Check checkpoint bytes and guest device
+traffic through validation. A matching consolidated sequence establishes
+WAL coverage. It cannot prove that every optional scan has been rebuilt.
+
+For fast iteration, use the full-rewrite fixture below on an isolated
+Linux volume with `ANTFLY_BENCH_DENSE_IO_DEVICE` set to the capped device.
+Use 4,096 rows, 1,536 dimensions and a 3,584-row prefix. Set
+`ANTFLY_BENCH_DB_POLICY=1`, `ANTFLY_BENCH_FLATTEN_CHAIN=1`,
+`ANTFLY_BENCH_COLD_FLATTEN=1` and `ANTFLY_BENCH_COLD_SUFFIX=1`.
+Run both processes with the same flags except for
+`ANTFLY_BENCH_LOGICAL_DELTAS=1` in the candidate. This forces the
+representation on a small prefix below the production WAL threshold.
+Compare with `python3 hbc_lifecycle.py control.log --logical-suffix candidate.log`.
+Add `ANTFLY_BENCH_EVICT_SUFFIX=1` to both arms to evict immutable files
+before post-publication search, followed by four warm rounds. Add
+`ANTFLY_BENCH_REOPEN_SUFFIX=1` to reopen both the full reference and
+the delta chain after the third delta, then append again. Keep the two
+restart schedules separate. A fresh split after restart may differ from
+one in an uninterrupted process. Each schedule requires identical ordered
+IDs at every boundary and after the final reopen.
+
+Local Debug measurements used four CPUs, 8 GiB and 300 read IOPS. Both
+arms enabled CHECKPOINT_PAGE_PLAN, DELTA_SCAN_EDGES, RESERVE_SCAN_EDGES,
+PAIR_SCAN_EDGES, DELTA_MEMBER_HINT and INHERIT_DELTA_SCANS under
+`ANTFLY_EXPERIMENT_`. Each pair ran twice in reversed order.
+The device counters cover the four checkpoint windows and the following
+eight-query waves separately. They exclude fixture setup, eviction,
+ingestion and reopening.
+
+| Measurement | With scan directories | Logical deltas |
+| --- | ---: | ---: |
+| Segment bytes including final rewrite, uninterrupted | 19,768,672 | 8,068,465 |
+| Device write bytes during those checkpoints | 19,808,256 | 8,110,080 |
+| Search reads over four waves after eviction, uninterrupted | 349 | 322 |
+| Search reads in the first wave after pre-rewrite reopen | 324 | 442 |
+| First wave after pre-rewrite reopen | 1.14–1.16 s | 1.49–1.51 s |
+| Warm p95 at that same boundary | 29.6–29.8 ms | 29.8–30.5 ms |
+| Checkpoint reads across all four windows with reopen | 171 | 211 |
+
+The write saving survives consolidation. The reopen penalty warrants a
+separate cold-read experiment. The small fixture cannot establish the
+sustained throughput or the timing of background acceleration at scale.
+
+A discarded per-leaf read-ahead experiment issued hints for the logical
+patch dependencies of each missing scan row. The first post-restart
+wave still needed 442 device reads. The first two waves rose from
+78 and 86 reads to 137 and 184. Some immutable inputs were already
+available through application caches, and prefetching them added I/O.
+
+A separate four-delta screen tested NODE_PATCH_BUDGET with the same six
+switches and no restart between deltas. Two runs in each arm matched
+on ordered results. Direct node emission cut cumulative node lookup from
+46–47 ms to about 5 ms, but increased quantized lookup from 84–85 ms
+to 289–292 ms. Total checkpoint reads rose from 96–97 to 120. Total
+checkpoint time rose from 0.97–0.99 s to 1.12 s. A faster individual
+lookup does not justify enabling the combined policy.
+
 ### Isolating a full rewrite after three deltas
 
 Run from `zig/` with the experimental switches initially unset.

@@ -1901,6 +1901,57 @@ class CompareTests(unittest.TestCase):
             trials["broad"][0].pop("_ranking_proof")
             self.assertIn("missing_or_different_order_vs_broad", issues())
 
+    def test_logical_wal_requires_broad_published_deferral_and_recovery_savings(self):
+        self.assertEqual(
+            arm_args("logical_wal"), ["-e", "ANTFLY_EXPERIMENT_LOGICAL_WAL_DELTAS=1"]
+        )
+        trials = {a: fixture(a) for a in ("shipping", "logical_wal")}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+
+            def record(arm, trigger="wal", written=None):
+                treatment = arm == "logical_wal"
+                key = "generation=3 sequence=9 kind=delta attempt=20_1"
+                extra = "deferred_scan_build=1" if treatment else ""
+                rows = written if written is not None else (0 if treatment else 6)
+                path.write_text(
+                    f"dense posting checkpoint build started {key} wal_prefix_bytes=134217728 broad_rewrite=false broad_eligible=true trigger={trigger} node_count=9 changed_scan_keys=7\n"
+                    f"dense checkpoint worker {key} success=true build_wall_ns=123\n"
+                    f"dense checkpoint delta scan {key} written_rows={rows} captured_wal_bytes=134217728\n"
+                    f"dense posting checkpoint published {key} bytes=400 wal_prefix_bytes=134217728 {extra}\n"
+                    f"dense checkpoint handoff {key} completed_wait_ns=7 written_bytes=400\n"
+                )
+                r, m = trials[arm]
+                r["_ranking_proof"] = {"before": [1], "after": [1]}
+                cost = 90 if treatment else 100
+                m.update(
+                    checkpoint_work=checkpoint_work(path),
+                    checkpoint_bytes_per_row=cost,
+                    guest_write_bytes_per_row=cost,
+                    write_bytes_per_row_through_validation=cost,
+                    guest_reads_per_row=100,
+                    reads_per_row_through_validation=100,
+                )
+
+            def issues():
+                return compare(trials, policy="logical_wal")["arms"]["logical_wal"][
+                    "review"
+                ]
+
+            record("shipping")
+            record("logical_wal")
+            self.assertEqual([], issues())
+            trials["logical_wal"][1]["reads_per_row_through_validation"] = 105
+            self.assertIn(
+                "read_amplification_reads_per_row_through_validation", issues()
+            )
+            record("logical_wal", "idle_wal")
+            self.assertIn("checkpoint_policy_not_exercised", issues())
+            record("logical_wal", written=1)
+            self.assertIn("checkpoint_policy_not_exercised", issues())
+            record("shipping", written=0)
+            self.assertIn("missing_accelerated_wal_control", issues())
+
     def test_broad_policy_requires_eligible_publications_in_both_arms(self):
         inputs = {arm: fixture(arm) for arm in ("shipping", "broad")}
 

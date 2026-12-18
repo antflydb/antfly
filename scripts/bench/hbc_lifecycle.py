@@ -568,6 +568,161 @@ def compare_transition(control, candidate):
     }
 
 
+def suffix_costs(log, logical):
+    """Bound acceleration savings through the next full rewrite and first searches."""
+    require(
+        log.count("1 passed; 0 skipped; 0 failed; 0 leaked.") == 1, "incomplete suffix"
+    )
+    records = checkpoint_records(log)
+
+    def select(tag, **fields):
+        return [
+            r
+            for k, r in records
+            if k == tag and all(r.get(f) == v for f, v in fields.items())
+        ]
+
+    (fixture,) = select("fixture")
+    (order,) = select("order")
+    (summary,) = select("suffix", arm="delta")
+    (full,) = select("flatten")
+    queries = int(order["queries"])
+    require(
+        queries > 0
+        and int(order["boundaries"]) == 5
+        and len(bytes.fromhex(order["sha256"])) == 32,
+        "missing ranking proof",
+    )
+    builds = select("cold")
+    waves = select("after_publish")
+    cuts = [r["through"] for r in builds]
+    require(
+        len(cuts) == len(waves) == 4
+        and list(map(int, cuts)) == sorted(set(map(int, cuts)))
+        and cuts[-1] == full["through"] == fixture["rows"]
+        and [r["through"] for r in select("layout", layout="delta")] == cuts[:-1],
+        "invalid suffix boundaries",
+    )
+    require(len(select("evicted")) == 10, "incomplete eviction")
+    stages = []
+    restarts = select("suffix_restart")
+    if restarts:
+        (restart,) = restarts
+        require(
+            restart["through"] == cuts[-2]
+            and int(restart["ns"]) > 0
+            and restart["pending"] == str(logical).lower(),
+            "invalid pre-consolidation restart",
+        )
+    warm = select("suffix_warm")
+    reruns = select("device", arm="delta", phase="suffix_warm")
+    require(
+        (len(warm), len(reruns), len(select("search_evicted")))
+        in ((0, 0, 0), (4, 4, 10)),
+        "incomplete warm comparison",
+    )
+    for i, (build, wave) in enumerate(zip(builds, waves, strict=True)):
+        cut = cuts[i]
+        last = i == 3
+        require(
+            wave["through"] == cut
+            and int(wave["queries"]) == queries
+            and wave["collapsed"] == str(last).lower()
+            and wave["logical_only"] == str(logical and not last).lower(),
+            "unmatched search wave",
+        )
+        evicted = select("evicted", through=cut)
+        require(
+            [int(r["segment"]) for r in evicted] == list(range(i + 1))
+            and all(int(r["pages"]) > 0 for r in evicted),
+            "incomplete eviction",
+        )
+        layout = full if last else select("layout", layout="delta", through=cut)[0]
+        size = int(layout["written"])
+        require(
+            size > 0
+            and int(build["wall_ns"])
+            == int(layout["build_ns"]) + int(layout["publish_ns"]),
+            "unbalanced checkpoint",
+        )
+        if not last:
+            parts = select("component", layout="delta", through=cut)
+            require(
+                sum(int(r["bytes"]) for r in parts) == size
+                and any(
+                    r["kind"] == "quantized_directory" and int(r["bytes"]) > 0
+                    for r in parts
+                )
+                != logical,
+                "unproven acceleration layout",
+            )
+        if warm:
+            retired = select("search_evicted", through=cut)
+            require(
+                [int(r["segment"]) for r in retired]
+                == list(range(1 if last else i + 2))
+                and all(int(r["pages"]) > 0 for r in retired),
+                "incomplete post-publication eviction",
+            )
+            require(
+                warm[i]["through"] == cut
+                and int(warm[i]["queries"]) == 4 * queries
+                and int(warm[i]["p95_ns"]) > 0,
+                "invalid warm sample",
+            )
+        stage = {
+            "segment_bytes": size,
+            "checkpoint_write_bytes": int(build["write_bytes"]),
+            "checkpoint_ns": int(build["wall_ns"]),
+            "checkpoint_reads": int(build["reads"]),
+            "checkpoint_read_bytes": int(build["read_bytes"]),
+            "search_ns": int(wave["ns"]),
+            "search_reads": int(wave["reads"]),
+            "search_read_bytes": int(wave["read_bytes"]),
+        }
+        if warm:
+            stage.update(
+                warm_reads=int(reruns[i]["reads"]),
+                warm_read_bytes=int(reruns[i]["read_bytes"]),
+            )
+        require(
+            min(stage.values()) >= 0
+            and min(stage["search_ns"], stage["checkpoint_ns"]) > 0,
+            "invalid phase measurements",
+        )
+        stages.append(stage)
+    totals = {field: sum(r[field] for r in stages) for field in stages[0]}
+    require(
+        totals["segment_bytes"] == int(summary["written"])
+        and totals["checkpoint_ns"]
+        == int(summary["build_ns"]) + int(summary["publish_ns"]),
+        "unbalanced suffix",
+    )
+    require(
+        0 <= int(summary["recall_hits"]) <= int(summary["recall_total"])
+        and int(summary["recall_total"]) > 0,
+        "invalid recall",
+    )
+    return {
+        "identity": [
+            fixture,
+            order,
+            cuts,
+            summary["recall_hits"],
+            summary["recall_total"],
+            bool(warm),
+            bool(restarts),
+        ],
+        "suffix_restart_ns": int(restart["ns"]) if restarts else None,
+        "warm_p95_ns": [int(r["p95_ns"]) for r in warm],
+        "totals": totals,
+        "stages": stages,
+        "wal_bytes": int(summary["wal"]),
+        "apply_ns": int(summary["apply_ns"]),
+        "reopen_ns": int(summary["reopen_ns"]),
+    }
+
+
 def cold_chain(log):
     """Validate four classic deltas on a cold, growing immutable chain."""
     require(
@@ -2045,7 +2200,21 @@ if __name__ == "__main__":
     parser.add_argument(
         "--member-chain", type=Path, nargs=2, metavar=("PAIRED", "HINTED")
     )
+    parser.add_argument(
+        "--logical-suffix",
+        type=Path,
+        metavar="CANDIDATE",
+        help="Measure three logical deltas and the following full rewrite",
+    )
     args = parser.parse_args()
+    if args.logical_suffix:
+        if any(v for k, v in vars(args).items() if k not in ("log", "logical_suffix")):
+            parser.error("suffix diagnostics cannot qualify a layout")
+        control = suffix_costs(args.log.read_text(), False)
+        candidate = suffix_costs(args.logical_suffix.read_text(), True)
+        require(control["identity"] == candidate["identity"], "unmatched suffix trials")
+        print(json.dumps({"control": control, "candidate": candidate}, indent=2))
+        raise SystemExit(0)
     if args.member_chain:
         if any(v for k, v in vars(args).items() if k not in ("log", "member_chain")):
             parser.error("membership diagnostics require three standalone logs")

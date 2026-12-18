@@ -602,6 +602,32 @@ def checkpoint_layouts(
             )
         if broad_only:
             installed = events.get("published", ())
+            if (
+                kind == "delta"
+                and start.get("trigger") == "wal"
+                and attempt
+                and len(installed) == 1
+                and written
+            ):
+                pub = installed[0]
+                scans = events.get("delta scan", ())
+                if (
+                    pub.get("bytes") == str(written)
+                    and pub.get("wal_prefix_bytes") == str(prefix)
+                    and len(scans) == 1
+                    and scans[0].get("captured_wal_bytes") == str(prefix)
+                    and scans[0].get("written_rows", "").isdecimal()
+                ):
+                    if (
+                        pub.get("deferred_scan_build") == "1"
+                        and scans[0]["written_rows"] == "0"
+                    ):
+                        row["logical_wal"] = row.get("logical_wal", 0) + 1
+                    elif (
+                        "deferred_scan_build" not in pub
+                        and int(scans[0]["written_rows"]) > 0
+                    ):
+                        row["accelerated_wal"] = row.get("accelerated_wal", 0) + 1
             if kind == "full" and attempt and len(installed) == 1 and written:
                 pub = installed[0]
                 calls, size = (
@@ -954,6 +980,7 @@ def checkpoint_work(path):
             "trimmed_row_bytes",
             "repacked_leaves",
             "retained_row_base_bytes",
+            "deferred_scan_build",
             "deferred_append_repack",
             "wal_prefix_bytes",
             "row_manifests",
@@ -3180,7 +3207,35 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     )
         if arm in POLICY_FLAGS:
             counters = m.get("checkpoint_work", {})
-            if arm in ("broad", "broad_flatten"):
+            if arm == "logical_wal":
+                triggered = (
+                    counters.get("broad_eligible_layouts", {})
+                    .get("delta", {})
+                    .get("logical_wal", 0)
+                )
+                prior = (
+                    control.get("checkpoint_work", {})
+                    .get("broad_eligible_layouts", {})
+                    .get("delta", {})
+                )
+                if not prior.get("accelerated_wal") or prior.get("logical_wal"):
+                    report["review"].append("missing_accelerated_wal_control")
+                if not base.get("_ranking_proof") or not r.get("_ranking_proof"):
+                    report["review"].append("missing_ordered_comparison")
+                for field in (
+                    "checkpoint_bytes_per_row",
+                    "guest_write_bytes_per_row",
+                    "write_bytes_per_row_through_validation",
+                ):
+                    if not 0 < m.get(field, 0) < control.get(field, 0):
+                        report["review"].append("no_saving_" + field)
+                for field in (
+                    "guest_reads_per_row",
+                    "reads_per_row_through_validation",
+                ):
+                    if not 0 < m.get(field, 0) < control.get(field, 0) * 1.05:
+                        report["review"].append("read_amplification_" + field)
+            elif arm in ("broad", "broad_flatten"):
                 # A launch alone gives no evidence of publication. Compare
                 # only WALs where shipping would have picked a classic delta.
                 triggered = (

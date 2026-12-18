@@ -959,6 +959,13 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     var live_ok = true;
     var ingest_ns: [2]u64 = .{ 0, 0 };
     const flatten_chain = platform.env.getenvBool("ANTFLY_BENCH_FLATTEN_CHAIN");
+    const cold_suffix = platform.env.getenvBool("ANTFLY_BENCH_COLD_SUFFIX");
+    const logical_only = platform.env.getenvBool("ANTFLY_BENCH_LOGICAL_DELTAS");
+    const evict_suffix = platform.env.getenvBool("ANTFLY_BENCH_EVICT_SUFFIX");
+    const reopen_suffix = platform.env.getenvBool("ANTFLY_BENCH_REOPEN_SUFFIX");
+    if (reopen_suffix and !cold_suffix) return error.InvalidLogicalDeltaProfile;
+    if ((logical_only or evict_suffix) and !cold_suffix) return error.InvalidLogicalDeltaProfile;
+    if (cold_suffix and (!flatten_chain or !platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN"))) return error.InvalidColdSuffixProfile;
     if (platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN") and !flatten_chain) return error.InvalidFlattenProfile;
     const cold_rows = platform.env.getenvBool("ANTFLY_BENCH_COLD_ROW_CHAIN");
     const transition = platform.env.getenvBool("ANTFLY_BENCH_ROW_TRANSITION");
@@ -1173,9 +1180,44 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                         if (slot.payload) |*payload| try payload.measure(alloc, &probe, idx, label, window + 1, "published");
                         continue;
                     }
+                    const track_suffix = cold_suffix and layout == .delta and round != 0;
+                    // Reopen the full reference at the same boundary. Subsequent
+                    // splits must have the same lifetime of in-memory state.
+                    if (reopen_suffix and round + 1 == rounds) {
+                        // Reopen before consolidation can hide a missing or stale
+                        // delta. The last batch must also append to this view.
+                        slot.index.close();
+                        slot.opened = false;
+                        const reopen_start = now();
+                        const restored = try slot.open(alloc, config, runtime.io(), batch);
+                        restored.manual_checkpoint_test = true;
+                        restored.setExperimentalPostingAuthorityTransitionPermitted(true);
+                        try restored.activateExperimentalPostingReads(through);
+                        if (restored != idx or restored.stats().active_count != through) return error.IncompleteReopen;
+                        const reopen_duration = now() - reopen_start;
+                        const pending_scans = restored.nativePostingAccelerationPending();
+                        if (track_suffix and logical_only and !pending_scans) return error.MissingScanDebt;
+                        if (track_suffix) std.debug.print("checkpoint_suffix_restart through={} ns={} pending={}\n", .{ through, reopen_duration, pending_scans });
+                    }
+                    if (track_suffix and evict_suffix) _ = try Driver.evictFiles(idx, through, true, "search_evicted");
+                    const first_io = if (track_suffix) try IoStart.capture() else null;
+                    const search_start = if (track_suffix) now() else 0;
                     for (0..count) |q| {
                         const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5, k);
                         try std.testing.expectEqualSlices(u64, &reference[round][q], &hits);
+                    }
+                    if (first_io) |search_io| {
+                        const search_ns = now() - search_start;
+                        const device_start = search_io.device orelse return error.MissingBenchmarkDevice;
+                        const search_cost = try ((try IoStart.Device.sample()) orelse return error.MissingBenchmarkDevice).difference(device_start);
+                        std.debug.print("checkpoint_after_publish through={} logical_only={} collapsed={} queries={} ns={} reads={} read_bytes={}\n", .{ through, logical_only and !collapse, collapse, count, search_ns, search_cost.reads, search_cost.bytes });
+                        if (evict_suffix) {
+                            var warm_probe = ServingProbe{ .data = &data, .expected = reference[round][0..count], .pin_request = pin_request };
+                            const warm_io = try IoStart.capture();
+                            try warm_probe.wave(idx, label, "suffix_warm", 4, null);
+                            try reportIo(label, "suffix_warm", warm_io);
+                            std.debug.print("checkpoint_suffix_warm through={} queries={} p95_ns={}\n", .{ through, count * 4, warm_probe.last_p95_ns orelse return error.InsufficientWorkerSamples });
+                        }
                     }
                 }
                 if (measure_idle and (row_arm or lifecycle)) {
