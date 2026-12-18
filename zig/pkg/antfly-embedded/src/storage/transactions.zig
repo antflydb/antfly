@@ -696,8 +696,15 @@ pub const CoordinatorDecision = struct {
     id: TxnId,
     status: TxnStatus,
     version: u64,
+    finalized_at: u64,
     logical: ?VisibilityTime,
     participants: [][]u8,
+
+    // Aborts have no commit version. Reuse the durable finalization
+    // timestamp on every delivery, including after coordinator restart.
+    pub fn resolutionTimestamp(self: CoordinatorDecision) u64 {
+        return if (self.status == .committed) self.version else self.finalized_at;
+    }
 
     pub fn deinit(self: CoordinatorDecision, alloc: Allocator) void {
         freeParticipantList(alloc, self.participants);
@@ -714,11 +721,12 @@ pub const CoordinatorDecision = struct {
         const members = try decodeParticipantList(alloc, try txn.get(&makeSidecarKey(participants_prefix, id)));
         errdefer freeParticipantList(alloc, members);
         if (members.len == 0) return error.IncompletePrepare;
-        return .{ .id = id, .status = record.status, .version = record.commit_version, .logical = evidence.commit, .participants = members };
+        return .{ .id = id, .status = record.status, .version = record.commit_version, .finalized_at = record.finalized_at, .logical = evidence.commit, .participants = members };
     }
 };
 
 const TimelineEffect = struct {
+    prepare_roster: ?[]const []const u8 = null,
     votes: []const TimelineVote = &.{},
     entry: range_visibility.Entry,
     command: range_visibility.Command,
@@ -743,6 +751,9 @@ const TimelineEffect = struct {
                 const record = try decodeRecord(try batch.get(&makeRecordKey(id)));
                 const roster = try decodeParticipantList(alloc, try batch.get(&roster_key));
                 defer freeParticipantList(alloc, roster);
+                if (self.prepare_roster) |expected| {
+                    if (!participantListsEqual(roster, expected)) return error.InvalidTimelineVote;
+                }
                 if (index >= roster.len or roster[index].len == 0 or !record.coordinator_known or
                     record.coordinator != (index == 0)) return error.InvalidTimelineVote;
             }
@@ -773,7 +784,7 @@ pub fn verifyDecisionReplay(store: *DocStore, id: TxnId, version: u64, decision:
     const evidence = try range_visibility.outcome(&read, id) orelse return error.MissingTimelineDecision;
     if (!std.meta.eql(evidence.commit, decision.commit)) return error.InvalidTimelineDecision;
     const record = try decodeRecord(try read.get(&makeRecordKey(id)));
-    if (!record.intents_resolved_known or !record.intents_resolved or
+    if (version == 0 or record.finalized_at != version or !record.intents_resolved_known or !record.intents_resolved or
         (if (decision.commit != null) record.status != .committed or record.commit_version != version else record.status != .aborted))
         return error.InvalidTimelineDecision;
 }
@@ -914,6 +925,7 @@ pub const ReplicationAcknowledgement = struct {
 };
 
 pub const TimelinePrepare = struct {
+    roster: ?[]const []const u8 = null,
     ordinal: ?u32 = null,
     entry: range_visibility.Entry,
     assignment: range_visibility.Assignment,
@@ -1916,7 +1928,7 @@ pub const TxnManager = struct {
             if (resolved.len != 0) return error.InvalidTimelineVote;
         }
         const timeline_effect: ?TimelineEffect = if (extra_batch.timeline_vote) |vote|
-            .{ .entry = vote.entry, .command = .{ .prepare = .{ .id = txn_id, .vote = vote.assignment, .ordinal = vote.ordinal } } }
+            .{ .entry = vote.entry, .prepare_roster = vote.roster, .command = .{ .prepare = .{ .id = txn_id, .vote = vote.assignment, .ordinal = vote.ordinal } } }
         else
             null;
         const source_input_key = makeSidecarKey(dag_source_input_prefix, txn_id);
@@ -2853,9 +2865,10 @@ pub const TxnManager = struct {
         }
         const was_terminal = record.status != .pending;
         const timeline_effect: ?TimelineEffect = if (extra_batch.timeline_decision) |decision| blk: {
-            if (status == .pending or (status == .committed) != (decision.commit != null)) return error.InvalidTimelineDecision;
+            if (timestamp == 0 or status == .pending or (status == .committed) != (decision.commit != null)) return error.InvalidTimelineDecision;
             if (was_terminal and record.intents_resolved_known and record.intents_resolved) {
-                if (record.status != status or (status == .committed and record.commit_version != timestamp))
+                if (record.status != status or record.finalized_at != timestamp or
+                    (status == .committed and record.commit_version != timestamp))
                     return error.InvalidTimelineDecision;
                 break :blk .{ .entry = decision.entry, .command = .{ .confirm = .{ .id = txn_id, .commit = decision.commit } } };
             }
@@ -3979,6 +3992,7 @@ pub const TxnManager = struct {
         const decision = try CoordinatorDecision.read(alloc, &read, item.txn_id);
         errdefer decision.deinit(alloc);
         if (decision.status != item.status or decision.version != item.commit_version or
+            decision.finalized_at != item.finalized_at or decision.resolutionTimestamp() == 0 or
             decision.logical != expected.logical or decision.participants[0].len == 0) return error.InvalidTimelineDecision;
         return decision;
     }
@@ -9576,6 +9590,12 @@ test "docstore statement timeline abort recovers before prepare without consumin
     defer store.close();
     var mgr = try TxnManager.init(a, &store);
     defer mgr.deinit();
+    const delivery = TimelineDecision{ .entry = entry(3), .commit = null };
+    try verifyDecisionReplay(&store, id, 200, delivery);
+    try std.testing.expectError(error.InvalidTimelineDecision, verifyDecisionReplay(&store, id, 201, delivery));
+    try std.testing.expectError(error.InvalidTimelineDecision, mgr.resolveIntentsWithExtraBatch(id, .aborted, 201, .{
+        .timeline_decision = .{ .entry = entry(4), .commit = null },
+    }));
     const retry = try mgr.resolveIntentsWithExtraBatch(id, .aborted, 200, .{
         .timeline_decision = .{ .entry = entry(4), .commit = null },
     });
@@ -9585,6 +9605,13 @@ test "docstore statement timeline abort recovers before prepare without consumin
     try std.testing.expectEqual(2, page.items.len);
     try std.testing.expect(page.items[0].timeline_recovery == .decision);
     try std.testing.expect(page.items[0].timeline_recovery.decision.logical == null);
+    var stale = page.items[0];
+    stale.finalized_at += 1;
+    try std.testing.expectError(error.InvalidTimelineDecision, mgr.readRecoveryDecision(a, stale));
+    const recovered = try mgr.readRecoveryDecision(a, page.items[0]);
+    defer recovered.deinit(a);
+    try std.testing.expectEqual(@as(u64, 0), recovered.version);
+    try std.testing.expectEqual(@as(u64, 200), recovered.resolutionTimestamp());
     try std.testing.expect(page.items[1].timeline_recovery == .pending);
     try std.testing.expectError(error.InvalidTimelineDecision, mgr.readRecoveryDecision(a, page.items[1]));
     var read = try store.beginReadTxn();

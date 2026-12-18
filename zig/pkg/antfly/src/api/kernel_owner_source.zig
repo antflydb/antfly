@@ -3819,9 +3819,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer alloc.free(fence);
         const rows = if (decoded.rows) |r| try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(alloc, r.req) else null;
         defer if (rows) |body| alloc.free(body);
-        var lease = try self.acquireOrderedApplyLease(alloc, group_id, target.table, target.descriptor, rows != null, position);
+        var lease = try self.acquireOrderedApplyLease(alloc, group_id, target.table, target.descriptor, rows != null or decoded.participant_body != null, position);
         defer lease.deinit();
-        lease.owner().statementAtRaftEntry(target.table, fence, decoded.stamp, rows orelse "", position.term, position.index) catch |err| {
+        lease.owner().statementAtRaftEntry(target.table, fence, decoded.stamp, decoded.participant_body orelse rows orelse "", position.term, position.index) catch |err| {
             if (decoded.rows) |r| {
                 if (err == error.HistoryFull or terminal_failure(err, r.req)) lease.entry.apply_handoff_until_ns.store(0, .release);
             }

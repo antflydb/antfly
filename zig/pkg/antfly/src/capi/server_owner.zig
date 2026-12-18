@@ -6190,6 +6190,12 @@ pub fn storageOwnerStatementAtRaftEntry(owner: ?*anyopaque, request: *const kern
     const fence = &expected.value;
     if (fence.route.group_id != handle.storage_owner_group_id) return .invalid_argument;
     const payload = Stamp.decode(&request.stamp, fence) catch |err| return storageOwnerStatusFromError(err);
+    if (payload == .participant) {
+        ordered.applyParticipant(handle.alloc, &handle.db, entry.table_name.slice(), fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, entry.request_json.slice()) catch |err| {
+            return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));
+        };
+        return .ok;
+    }
     var rows = ordered.decodeRows(handle.alloc, payload, if (entry.request_json.len == 0) null else entry.request_json.slice()) catch |err| return storageOwnerStatusFromError(err);
     defer if (rows) |*r| r.deinit(handle.alloc);
     Stamp.apply(&handle.db, fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, if (rows) |r| r.req else null, true) catch |err| {

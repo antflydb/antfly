@@ -215,6 +215,24 @@ transaction. Reject a discontinuity. The protocol must authenticate
 remote completion before accepting an ACK and fence stale retries after
 metadata retirement.
 
+### Ordered participant entries
+
+BEGIN and PREPARE use the same fenced log position and owner as a row
+commit. A participant command binds an ordered roster of unique Raft
+groups to the table, the transaction and the operation. Derive participant
+names from that roster on the receiver. Before proposing a reservation,
+validate current-term leadership and the mounted owner, drain the log
+suffix and check the assignment against durable progress. A follower
+must reject a changed roster before staging the reservation or intents.
+
+Keep private command bytes separate from the committed batch projection.
+Raw split replay may run before native apply. It must never treat a vote
+as a row. A commit needs an authoritative resolved image for projection,
+including retries after native apply. Do not independently reconstruct
+postimages from the proposal or replay a second ordinary write. On roots
+with producer enforcement, replicated BEGIN and PREPARE must agree on
+ordinary producer identity.
+
 ### Cold recovery and coverage
 
 In the participant-coordinator protocol the durable BEGIN roster fixes
@@ -238,7 +256,10 @@ A recovery page distinguishes legacy rows, pending work, participants,
 valid decisions and inconsistent evidence. Bind a terminal decision to
 its owner, transaction ID, status, version, logical instant and ordered
 roster. Recheck them under one native read before delivery. A terminal
-abort has an explicit outcome with no commit time. An absent outcome
+abort has an explicit outcome with no commit time. Carry its durable
+finalization timestamp separately from its zero commit version. Validate
+the timestamp on page reread, duplicate replay and confirmation at a
+later position so a retry cannot reset the retention clock. An absent outcome
 cannot substitute for an abort. Follow the original authenticated
 decision path through acknowledgment and retirement. Defer delivery
 if the receiving executor cannot process logical decisions.

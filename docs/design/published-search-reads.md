@@ -36,6 +36,14 @@ results apply only to the tested revision. **Activation is disabled.**
 
 ## Release evidence and remaining cases
 
+- Private BEGIN and PREPARE replay, roster mismatch, corrupt participant
+  payload, duplicate receipt, restart and abort finalization. From `zig/`
+  run `zig build antfly-api-ranked-cohort-test antfly-statement-apply-test statement-recovery-test -Dstrip=true -j1`.
+  Both branches passed 53 checks without skips or leaks. This exercises
+  native owners and command encoding. Live proposal routing, durable
+  decision dispatch and split projection remain activation gates.
+- b76e3acf2f / 52a8c61b26 passed all 46 ranked cohort checks per branch.
+
 - Ranked fences and durable roster ordinals. From `zig/`, run
   `zig build antfly-api-retained-snapshot-test opaque-read-session-abi-integration-test -Dstrip=true -j1`.
   Main passed 41 retained and 7 compiled cases. v0.3.x passed 44 and 7.

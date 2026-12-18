@@ -34112,10 +34112,13 @@ pub const DB = struct {
         const probe = try self.probeTimeline(vote.entry.owner.lineage) orelse return error.RaftApplyWriterUnavailable;
         if (!std.meta.eql(probe.progress.owner, vote.entry.owner)) return error.InvalidTimelineOwner;
         if (try orderedApplyDisposition(probe.progress.position, identity) == .already_applied) return;
-        const req: types.TransactionIntentRequest = if (comptime @hasField(types.TransactionIntentRequest, "timestamp_ns"))
+        var req: types.TransactionIntentRequest = if (comptime @hasField(types.TransactionIntentRequest, "timestamp_ns"))
             .{ .writes = writes, .deletes = deletes, .timestamp_ns = vote.assignment.physical }
         else
             .{ .writes = writes, .deletes = deletes };
+        // Only private participant entries carry the replicated roster.
+        // Their PREPARE must match the ordinary producer at BEGIN.
+        req.completion_ordinary_producer = vote.roster != null;
         const ticket = try self.writeTransactionInternalMode(txn_id, req, identity, null, vote);
         try ticket.wait();
     }
