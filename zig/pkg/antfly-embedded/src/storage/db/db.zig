@@ -130157,15 +130157,10 @@ test "db thin replay addresses entity-sourced edge mutations by owner key" {
     try std.testing.expectEqualStrings(write_key, decoded.record.changed_artifact_keys[0]);
     try std.testing.expectEqualStrings(delete_key, decoded.record.changed_artifact_keys[1]);
 
-    // The deletion's changed-doc classification follows the owner, whose
-    // graph projection holds the row, not the entity source key.
-    var saw_owner = false;
-    for (decoded.record.changed_doc_keys) |key| {
-        if (std.mem.eql(u8, key, "doc:a")) saw_owner = true;
-        try std.testing.expect(!std.mem.eql(u8, key, "event/first_program"));
-        try std.testing.expect(!std.mem.eql(u8, key, "person/ada_lovelace"));
-    }
-    try std.testing.expect(saw_owner);
+    // The owner is encoded in both artifact keys. Neither edge mutation
+    // implies a primary row exists or that replay should remove one.
+    try std.testing.expectEqual(@as(usize, 0), decoded.record.changed_doc_keys.len);
+    try std.testing.expectEqual(@as(usize, 0), decoded.record.deleted_doc_keys.len);
 }
 
 test "db thin replay marks document deletes for managed index replay" {
@@ -173806,13 +173801,16 @@ test "lite bounded reader integration publishes full text mappings through db" {
         });
         const snapshot = entry.persistent.acquireSnapshot();
         defer snapshot.release();
-        // `.native_catalog` segments publish as owned heap buffers inline
-        // through the catalog sink (see `indexSegmentOwned`'s
-        // `segment_files == null` branch) -- `SegmentData.native` names a
-        // different, file-backed representation entirely (built from a
-        // finished atomic-write source; see `fromNative`/`finishSource` in
-        // `indexSegmentFromSinkBuilder`), so it never applies here.
-        for (snapshot.segments) |segment| try std.testing.expect(segment.data == .heap);
+        // The catalog copies small records and pins larger immutable
+        // records. Neither representation may retain a file-backed lease.
+        var saw_pin = false;
+        for (snapshot.segments) |segment| {
+            try std.testing.expect(!segment.data.isFileBacked());
+            const pinned = segment.data.bytes().len >= @import("../mem_ordered.zig").min_lease_bytes;
+            try std.testing.expectEqual(pinned, segment.data == .owned_view);
+            saw_pin = saw_pin or pinned;
+        }
+        try std.testing.expect(saw_pin);
         try std.testing.expectEqual(@as(u64, 0), (try handle.native_docstore.?.reclamationStatus()).artifact_file_bytes);
     }
     try std.testing.expectEqual(@as(u64, 0), (try handle.native_docstore.?.reclamationStatus()).artifact_file_bytes);

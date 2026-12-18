@@ -1470,12 +1470,12 @@ test "snapshot sources run a full bound QueryRequest through the host query engi
     defer r.deinit(alloc);
     try testing.expect(r.snapshot);
     try testing.expectEqualStrings("{\"hybrid\":{\"count\":1,\"members\":[{\"key\":\"n1\",\"rank\":1,\"value\":{\"title\":\"a solar\"}}],\"tracking\":\"snapshot\"}}", r.rendered.json);
-    // A remote reader offers audience capture for generated inputs. A ranked
-    // snapshot with ordinary projections must keep its original fingerprint
-    // and must not attach the unresolved generated-input audience marker.
+    // A ranked snapshot negotiates corpus attestation. Without a proven
+    // primary table on the returned page, preserve the legacy fingerprint
+    // without fetching generated values or recording a partial audience.
     const Capture = struct {
         fn ready(_: *anyopaque, _: Allocator) anyerror!bool {
-            return error.TestUnexpectedResult;
+            return true;
         }
         fn read(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const []const u8) anyerror!CapturedArtifactInputs {
             return error.TestUnexpectedResult;

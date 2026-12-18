@@ -52870,7 +52870,15 @@ test "text merge refresh failures back off exponentially up to a second" {
     try std.testing.expectEqual(IndexManager.text_merge_refresh_max_backoff_ns, IndexManager.textMergeRefreshFailureBackoffNs(40));
 }
 
-test "text merge file provenance resolves deletion races off lock and retries read failures" {
+test "text merge file provenance rejects retries after authentication failure" {
+    try exerciseTextMergeFileProvenance(true);
+}
+
+test "text merge file provenance resolves deletion races off lock" {
+    try exerciseTextMergeFileProvenance(false);
+}
+
+fn exerciseTextMergeFileProvenance(corrupt: bool) !void {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -52930,14 +52938,22 @@ test "text merge file provenance resolves deletion races off lock and retries re
     const end = mapping.len();
     try mapping.appendSlice(&padding);
     try mapping.seal(end);
-    const file = mapping.scratch.fileForTest();
-    const io = std.testing.io;
-    var original: [1]u8 = undefined;
-    try std.testing.expectEqual(original.len, try file.readPositionalAll(io, &original, 0));
-    try file.writePositionalAll(io, &.{original[0] ^ 1}, 0);
-    try std.testing.expectError(error.AuthenticationFailed, IndexManager.prepareTextMergeTaskPublicationLookup(&task, &result));
-    try std.testing.expectEqual(@as(usize, 0), result.prepared_delta_counts.len);
-    try file.writePositionalAll(io, &original, 0);
+    if (corrupt) {
+        const file = mapping.scratch.fileForTest();
+        const io = std.testing.io;
+        var original: [1]u8 = undefined;
+        try std.testing.expectEqual(original.len, try file.readPositionalAll(io, &original, 0));
+        try file.writePositionalAll(io, &.{original[0] ^ 1}, 0);
+        try std.testing.expectError(error.AuthenticationFailed, IndexManager.prepareTextMergeTaskPublicationLookup(&task, &result));
+        try std.testing.expectEqual(@as(usize, 0), result.prepared_delta_counts.len);
+        try file.writePositionalAll(io, &original, 0);
+        // Authentication failure permanently disqualifies this scratch file.
+        // Restoring its bytes cannot make the failed merge publishable.
+        try std.testing.expectError(error.AuthenticationFailed, IndexManager.prepareTextMergeTaskPublicationLookup(&task, &result));
+        try std.testing.expectEqual(@as(usize, 0), result.prepared_delta_counts.len);
+        try std.testing.expectError(error.TextMergePublicationLookupRequired, manager.finishTextMergeTask(&task, &result));
+        return;
+    }
     try IndexManager.prepareTextMergeTaskPublicationLookup(&task, &result);
     try std.testing.expectEqual(@as(usize, 1), result.prepared_output_deletes[0].?.cardinality());
 
