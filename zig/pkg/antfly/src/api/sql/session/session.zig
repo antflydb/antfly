@@ -343,8 +343,13 @@ pub const Coordinator = struct {
         const outcome = (source.commitTransactionAttempt(alloc, id, info.begin_timestamp, execution_tables, frozen.sync_level, plan.firstAttempt(), self.context.cancellation) catch |err| {
             const rejection = transactions.classifyCommitRejection(plan.firstAttempt(), err);
             if (rejection == .fresh or rejection == .confirmed) {
-                _ = (server.txn_sessions.recordSqlAttemptAbort(alloc, id, if (rejection == .fresh) plan.publication else null, transactions.SqlAbortAcknowledgement.fromCause(transactions.abortCause(err))) catch return .{ .outcome = .unknown, .reconciliation_id = id }) orelse return .{ .outcome = .unknown, .reconciliation_id = id };
-                return .{ .outcome = .aborted, .abort_cause = transactions.abortCause(err), .reconciliation_id = id };
+                // A range that moved under the statement's reads refuses the
+                // first dispatch: nothing applied and the plan cannot rebind.
+                // That is availability, not a data conflict; report it as a
+                // definite not-applied refusal the client may retry.
+                const cause: ?error{ RowPolicyDenied, StorageReadTemporarilyUnavailable } = transactions.abortCause(err) orelse if (err == error.TopologyChanged) error.StorageReadTemporarilyUnavailable else null;
+                _ = (server.txn_sessions.recordSqlAttemptAbort(alloc, id, if (rejection == .fresh) plan.publication else null, transactions.SqlAbortAcknowledgement.fromCause(cause)) catch return .{ .outcome = .unknown, .reconciliation_id = id }) orelse return .{ .outcome = .unknown, .reconciliation_id = id };
+                return .{ .outcome = .aborted, .abort_cause = cause, .reconciliation_id = id };
             }
             if (err == error.EnrichmentWorkerFailed) {
                 // Persist terminal repair debt before exposing it. The legacy

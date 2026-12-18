@@ -88,6 +88,53 @@ fn definiteDdlNonadmission(diagnostic: Diagnostic) bool {
         diagnostic.mutation_outcome == null and diagnostic.admission_outcome == null and diagnostic.status == null and diagnostic.ddl_receipt == null and diagnostic.catalog_receipt == null;
 }
 
+/// An implicit mutation refused before anything applied, for example while a
+/// range it read moved. The diagnostic itself invites the complete statement.
+fn definiteMutationNonadmission(diagnostic: Diagnostic) bool {
+    return diagnostic.retryable and std.mem.eql(u8, diagnostic.code, "55P03") and
+        std.mem.startsWith(u8, diagnostic.message, "The database was busy with competing work; the statement was not applied.") and
+        std.mem.eql(u8, diagnostic.transaction_status, "idle") and diagnostic.transaction_id == null and
+        diagnostic.mutation_outcome == null and diagnostic.admission_outcome == null and diagnostic.status == null and diagnostic.ddl_receipt == null and diagnostic.catalog_receipt == null;
+}
+
+/// A statement planned against a definition that changed (for example the
+/// table generation TRUNCATE replaces) is refused before applying anything
+/// and the diagnostic asks for the statement to be prepared again.
+fn definiteDefinitionChange(diagnostic: Diagnostic) bool {
+    return diagnostic.retryable and std.mem.eql(u8, diagnostic.code, "40001") and
+        std.mem.startsWith(u8, diagnostic.message, "The table or policy definition changed before the statement could complete.") and
+        std.mem.eql(u8, diagnostic.transaction_status, "idle") and diagnostic.transaction_id == null and
+        diagnostic.mutation_outcome == null and diagnostic.admission_outcome == null and diagnostic.status == null and diagnostic.ddl_receipt == null and diagnostic.catalog_receipt == null;
+}
+
+test "SQL write admission retries only definite idle not-applied mutations" {
+    const safe: Diagnostic = .{ .code = "55P03", .message = "The database was busy with competing work; the statement was not applied.", .retryable = true, .transaction_status = "idle" };
+    try std.testing.expect(definiteMutationNonadmission(safe));
+    var changed = safe;
+    changed.transaction_status = "in_transaction";
+    try std.testing.expect(!definiteMutationNonadmission(changed));
+    changed = safe;
+    changed.transaction_id = "00000000000000000000000000000001";
+    try std.testing.expect(!definiteMutationNonadmission(changed));
+    changed = safe;
+    changed.mutation_outcome = "unknown";
+    try std.testing.expect(!definiteMutationNonadmission(changed));
+    changed = safe;
+    changed.retryable = false;
+    try std.testing.expect(!definiteMutationNonadmission(changed));
+    changed = safe;
+    changed.message = "The sequence allocator remained busy within the statement budget.";
+    try std.testing.expect(!definiteMutationNonadmission(changed));
+    const definition: Diagnostic = .{ .code = "40001", .message = "The table or policy definition changed before the statement could complete. Prepare the statement again against the current schema and policies.", .retryable = true, .transaction_status = "idle" };
+    try std.testing.expect(definiteDefinitionChange(definition));
+    changed = definition;
+    changed.message = "The mutation conflicted with a concurrent change and was not committed.";
+    try std.testing.expect(!definiteDefinitionChange(changed));
+    changed = definition;
+    changed.transaction_status = "in_transaction";
+    try std.testing.expect(!definiteDefinitionChange(changed));
+}
+
 fn sessionObservationCapacity(diagnostic: Diagnostic) bool {
     return diagnostic.retryable and std.mem.eql(u8, diagnostic.code, "53300") and
         std.mem.startsWith(u8, diagnostic.message, "SQL execution capacity is temporarily exhausted.") and
@@ -331,9 +378,19 @@ pub fn executeBody(ctx: *fixture.Context, connection: ?[]const u8, body: []const
             };
             defer diagnostic.deinit();
             if (definiteReadAdmission(diagnostic.value) or
-                (retry == .write_admission and definiteDdlNonadmission(diagnostic.value)) or
+                (retry == .write_admission and (definiteDdlNonadmission(diagnostic.value) or definiteMutationNonadmission(diagnostic.value))) or
                 (retry == .session_observation and connection != null and sessionObservationCapacity(diagnostic.value)))
             {
+                response.deinit(ctx.alloc);
+                try ctx.io.sleep(.fromMilliseconds(20), .awake);
+                continue;
+            }
+        }
+        if (retry == .write_admission and response.status == 409) {
+            // Conflicts are not always JSON; anything unparsed is returned as is.
+            var diagnostic = std.json.parseFromSlice(Diagnostic, ctx.alloc, response.body, .{ .ignore_unknown_fields = true }) catch return response;
+            defer diagnostic.deinit();
+            if (definiteDefinitionChange(diagnostic.value)) {
                 response.deinit(ctx.alloc);
                 try ctx.io.sleep(.fromMilliseconds(20), .awake);
                 continue;
