@@ -49530,8 +49530,8 @@ pub const DB = struct {
             .profiled = .{ .result = captured.result, .profile = captured.dense_profile.? },
         };
         const search_access = self.beginDenseSearchAccess(req);
-        defer self.endDenseSearchAccess(search_access);
         var external_work = DenseExternalWork.init(self, search_access, accounting);
+        defer external_work.endGuardedSearchAccess();
         external_work.activate();
         defer external_work.deinit();
         // Publication can begin after the optimistic retry above. Validate
@@ -50593,10 +50593,8 @@ pub const DB = struct {
                     pin.deinit();
                 },
                 .guarded => |*guard| {
-                    const db = guard.work.db;
-                    const access = guard.work.access;
                     guard.work.deinit();
-                    db.endDenseSearchAccess(access);
+                    guard.work.endGuardedSearchAccess();
                 },
             }
             read.* = undefined;
@@ -50814,8 +50812,32 @@ pub const DB = struct {
         catalog_generation: u64 = 0,
         changed: bool = false,
 
+        // Track each contiguous apply lease separately. Inference drops
+        // the lease and cannot be counted as a shared reader during that gap.
+        shared_started: u64,
+
         fn init(db: *DB, access: DenseSearchAccess, accounting: *QueryRecoveryAccounting) @This() {
-            return .{ .db = db, .access = access, .accounting = accounting };
+            return .{
+                .db = db,
+                .access = access,
+                .accounting = accounting,
+                .shared_started = if (access == .apply_shared) db.core.apply_mutex.sharedTraceStart() else 0,
+            };
+        }
+
+        fn releaseSearchReader(self: *@This()) void {
+            if (self.shared_started != 0) {
+                self.db.core.apply_mutex.unlockSharedTraced(self.shared_started, @src());
+                self.shared_started = 0;
+            } else self.db.core.unlockApplyShared();
+        }
+
+        // Query leases own their final release separately.
+        fn endGuardedSearchAccess(self: *@This()) void {
+            switch (self.access) {
+                .published => self.db.endPublishedDenseSearch(),
+                .apply_shared => self.releaseSearchReader(),
+            }
         }
 
         fn activate(self: *@This()) void {
@@ -50864,7 +50886,7 @@ pub const DB = struct {
             if (self.access == .apply_shared) {
                 if (!self.db.beginPublishedDenseSearch()) return error.IndexRebuilding;
                 self.catalog = true;
-                self.db.core.unlockApplyShared();
+                self.releaseSearchReader();
             }
         }
 
@@ -50872,6 +50894,7 @@ pub const DB = struct {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (self.catalog) {
                 self.db.core.lockApplyShared();
+                self.shared_started = self.db.core.apply_mutex.sharedTraceStart();
                 self.db.endPublishedDenseSearch();
                 self.catalog = false;
             }
@@ -81130,6 +81153,35 @@ test "db query capture retains settled terminal repair debt without acknowledgin
     // Capturing reads must neither clear the debt nor turn a later write
     // visibility acknowledgement into success.
     try std.testing.expectError(error.EnrichmentWorkerFailed, runtime.catchUpUntilForDrain(sequence));
+}
+
+test "db guarded search traces separate reader leases across inference" {
+    var tmp = try TestDirectory.init("db");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(std.testing.allocator, std.mem.span(path), .{ .start_optional_runtimes = false });
+    defer db.close();
+
+    var accounting: DB.QueryRecoveryAccounting = .{};
+    const mutex = db.core.apply_mutex;
+    db.core.lockApplyShared();
+    var work = DB.DenseExternalWork.init(&db, .apply_shared, &accounting);
+    {
+        defer work.endGuardedSearchAccess();
+        try std.testing.expectEqual(types.write_stall_trace.enabled(), work.shared_started != 0);
+        try DB.DenseExternalWork.beforeInference(&work);
+        {
+            defer DB.DenseExternalWork.afterInference(&work);
+            try std.testing.expectEqual(@as(u64, 0), work.shared_started);
+            try std.testing.expect(mutex.tryLockExclusive());
+            mutex.unlockExclusive();
+        }
+        try std.testing.expectEqual(types.write_stall_trace.enabled(), work.shared_started != 0);
+        try std.testing.expect(!mutex.tryLockExclusive());
+    }
+    try std.testing.expect(mutex.tryLockExclusive());
+    mutex.unlockExclusive();
 }
 
 test "db published dense admission cannot overflow into catalog closure" {
