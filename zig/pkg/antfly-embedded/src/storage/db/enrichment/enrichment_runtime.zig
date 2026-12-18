@@ -36215,6 +36215,11 @@ fn processOrderedChunkVectorWithAllocator(runtime: *EnrichmentRuntime, alloc: Al
 fn processOrderedChunkVectorTracked(runtime: *EnrichmentRuntime, alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, dense: ?embedder_mod.DenseEmbedder, sparse: ?embedder_mod.SparseEmbedder, consumers: []const []const u8, shared: ?*OrderedDenseTextBatch) !bool {
     if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return freestandingOrderedUnavailable(runtime);
     const owner = logicalRequestFingerprint(request);
+    // A tracked publication can finish without submitting the same vector
+    // again. Avoid re-running the provider while its receipt is outstanding.
+    // Legacy dispatchers without observations still need resubmission.
+    if (try runtime.publication_flights.reconcile(runtime, owner) and
+        !runtime.publication_flights.ownsUnobserved(runtime, owner)) return error.ArtifactPublicationPending;
     const submission: ProducerPublicationOptions = .{
         .budget_error = error.PublicationEncoderAdmissionDenied,
         .flight_owner = owner,
@@ -50641,6 +50646,9 @@ fn testOrderedChunkVectorCarryWithStorage(dense: bool, batching: ChunkVectorBatc
                 witness.digest = command.publication_digest;
                 witness.dispatch = .{};
                 try runtime.publication_flights.submit(runtime, dispatcher, witness, "attempt A", null);
+                // No provider is needed to park a retry of this request.
+                try std.testing.expectError(error.ArtifactPublicationPending, processOrderedChunkVectorTracked(runtime, alloc, requests[healthy], null, null, &.{"vector"}, null));
+                try std.testing.expectEqual(@as(usize, 1), dispatch.submitted);
                 const rejected_index = index + 10;
                 dispatch.observations[0] = .{ .state = .ordered, .index = rejected_index, .term = 1 };
                 try std.testing.expectError(error.ArtifactPublicationPending, runtime.publication_flights.submit(runtime, dispatcher, witness, "early retry", null));
