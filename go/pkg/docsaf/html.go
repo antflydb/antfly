@@ -185,6 +185,20 @@ func (hp *HTMLProcessor) extractSections(doc *goquery.Document, path, baseURL st
 		return []DocumentSection{hp.createFullDocSection(doc, path, baseURL, docMetadata)}
 	}
 
+	// Reserve explicit IDs before generating slugs so links to authored headings
+	// keep their original fragments. The first heading owns a repeated ID.
+	firstHeadingByID := make(map[string]int)
+	headings.Each(func(i int, heading *goquery.Selection) {
+		id := heading.AttrOr("id", "")
+		if id == "" {
+			return
+		}
+		if _, exists := firstHeadingByID[id]; !exists {
+			firstHeadingByID[id] = i
+			slugs.used[id] = struct{}{}
+		}
+	})
+
 	// Track heading hierarchy for section_path
 	var headingStack []headingStackEntry
 
@@ -211,9 +225,10 @@ func (hp *HTMLProcessor) extractSections(doc *goquery.Document, path, baseURL st
 
 		slug := headingID
 		if slug == "" {
-			slug = generateSlug(headingText)
+			slug = slugs.unique(generateSlug(headingText))
+		} else if firstHeadingByID[headingID] != i {
+			slug = slugs.unique(headingID)
 		}
-		slug = slugs.unique(slug)
 
 		content := hp.extractSectionContent(heading)
 
@@ -342,9 +357,7 @@ func transformHTMLPath(path string) string {
 	return path
 }
 
-// slugCounter tracks slug usage to handle duplicate heading slugs.
-// It records every slug it has returned so an appended suffix such as
-// "setup-1" never collides with a literal "setup-1" heading.
+// slugCounter allocates slugs without reusing reserved or previously returned slugs.
 type slugCounter struct {
 	counts map[string]int
 	used   map[string]struct{}

@@ -309,25 +309,43 @@ func TestSlugCounter_Unique_Collisions(t *testing.T) {
 
 func TestHTMLProcessor_Process_SlugSuffixCollision(t *testing.T) {
 	hp := &HTMLProcessor{}
-	htmlContent := []byte(`<html><body>
-<h2>Setup</h2><p>a</p>
-<h2>Setup</h2><p>b</p>
-<h2 id="setup-1">Other</h2><p>c</p>
-</body></html>`)
-
-	sections, err := hp.Process("c.html", "", "https://example.com", htmlContent)
-	if err != nil {
-		t.Fatalf("Process failed: %v", err)
+	tests := []struct {
+		name string
+		html string
+		want []string
+	}{
+		{
+			name: "generated suffix precedes explicit ID",
+			html: `<h2>Setup</h2><p>a</p><h2>Setup</h2><p>b</p><h2 id="setup-1">Other</h2><p>c</p>`,
+			want: []string{"setup", "setup-2", "setup-1"},
+		},
+		{
+			name: "generated base precedes explicit ID",
+			html: `<h2>Setup</h2><p>a</p><h2 id="setup">Other</h2><p>b</p>`,
+			want: []string{"setup-1", "setup"},
+		},
+		{
+			name: "duplicate explicit IDs skip reserved suffix",
+			html: `<h2 id="setup">First</h2><p>a</p><h2 id="setup">Second</h2><p>b</p><h2 id="setup-1">Other</h2><p>c</p>`,
+			want: []string{"setup", "setup-2", "setup-1"},
+		},
 	}
-	if len(sections) != 3 {
-		t.Fatalf("Expected 3 sections, got %d", len(sections))
-	}
-	seen := map[string]bool{}
-	for i, s := range sections {
-		if seen[s.URL] {
-			t.Errorf("section %d has duplicate URL %q", i, s.URL)
-		}
-		seen[s.URL] = true
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sections, err := hp.Process("c.html", "", "https://example.com", []byte(tt.html))
+			if err != nil {
+				t.Fatalf("Process failed: %v", err)
+			}
+			if len(sections) != len(tt.want) {
+				t.Fatalf("got %d sections, want %d", len(sections), len(tt.want))
+			}
+			for i, fragment := range tt.want {
+				want := "https://example.com/c#" + fragment
+				if got := sections[i].URL; got != want {
+					t.Errorf("section %d URL = %q, want %q", i, got, want)
+				}
+			}
+		})
 	}
 }
 
