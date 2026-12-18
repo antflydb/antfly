@@ -627,7 +627,19 @@ pub fn main(init: std.process.Init) !void {
                 while (offset < through) : (offset += 128)
                     try apply(&idx, items[offset..][0..128], offset + 128, null);
                 const fragmented = try collect(&idx, through);
+                const evict = std.c.getenv("ANTFLY_BENCH_HBC_EVICT_BASES");
+                if (evict) |raw| {
+                    if (!std.mem.eql(u8, std.mem.span(raw), "1") or !mapped or full_cycles) return error.InvalidEviction;
+                    try hbc.quickEvictCheckpoint(&idx, init.io, cycle + 1);
+                }
                 try checkpoint(init.io, &idx, full_cycles, null, times);
+                // Prime verification first. A newly opened reader can only
+                // exercise verified-page refill after its first search.
+                if (evict != null) {
+                    const warm = try collect(&idx, through);
+                    if (!std.meta.eql(fragmented, warm)) return error.ChangedOrder;
+                    try hbc.quickEvictCheckpoint(&idx, init.io, cycle + 2);
+                }
                 const published = try collect(&idx, through);
                 if (!std.meta.eql(fragmented, published)) return error.ChangedOrder;
                 std.debug.print("quick_quality through={} ordered_hash={x}\n", .{ through, std.hash.Wyhash.hash(0, std.mem.asBytes(&published)) });

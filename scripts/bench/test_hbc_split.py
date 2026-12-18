@@ -19,14 +19,14 @@ from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from check_hbc_split import compare_lifecycle, lifecycle, verify_checkpoint_quality
 from summarize_hbc_edges import (
-    validate_trial,
-    paired_interval,
-    paired_order,
     Decision,
     classify,
+    paired_interval,
+    paired_order,
+    validate_trial,
 )
-from check_hbc_split import compare_lifecycle, lifecycle
 
 
 def receipt(arm=0, overlap=2, hits=8):
@@ -61,6 +61,33 @@ def log(text):
 
 
 class LifecycleRecall(unittest.TestCase):
+    def test_checkpoint_quality_requires_full_convergence_and_stable_hits(self):
+        data = "\n".join(
+            [
+                f"quick_quality through={rows} ordered_hash=abc"
+                for rows in (26624, 27648, 28672)
+            ]
+            + [
+                line.replace("8192", "28672")
+                for line in receipt().splitlines()
+                if line.startswith("life_debt ")
+                or any(
+                    "phase=" + p + " " in line
+                    for p in ("published", "settled", "reopened")
+                )
+            ]
+        )
+        scores, digest = verify_checkpoint_quality("fixture", data)
+        self.assertEqual((sum(scores), digest), (2048, "abc"))
+        for before, after in (
+            ("dirty=0", "dirty=1"),
+            ("through=26624", "through=26625"),
+            ("phase=settled query=0 hits=8", "phase=settled query=0 hits=7"),
+            ("through=28672 ordered_hash=abc", "through=28672 ordered_hash=def"),
+        ):
+            with self.subTest(before=before), self.assertRaises(ValueError):
+                verify_checkpoint_quality("fixture", data.replace(before, after))
+
     def test_steady_regression_budget(self):
         for low, high, expected in (
             (-0.03, 0.049, Decision.PASS),
