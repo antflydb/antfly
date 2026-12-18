@@ -5829,7 +5829,7 @@ pub const AntflyApiHandler = struct {
         defer params.deinit(ctx.allocator);
         try operationContext(ctx, null).ensureActive();
         const body = (try ctx.body()) orelse "";
-        const json = self.api_server.executeResolverOperation(ctx.allocator, params.table_name, params.group_id, body, operationContext(ctx, null)) catch |err| return textResponse(ctx, @import("resolvers.zig").failureStatus(err), @errorName(err));
+        const json = self.api_server.receiveResolverOperation(ctx.allocator, params.table_name, params.group_id, body, operationContext(ctx, null)) catch |err| return textResponse(ctx, @import("resolvers.zig").failureStatus(err), @errorName(err));
         defer ctx.allocator.free(json);
         return jsonResponse(ctx, 200, json);
     }

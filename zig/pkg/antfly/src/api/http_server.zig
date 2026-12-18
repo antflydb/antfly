@@ -23978,7 +23978,7 @@ pub const ApiHttpServer = struct {
     const RestoreDonorFence = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence;
     const ShardWork = @import("../metadata/quepaxa_shard_work.zig");
 
-    fn rewriteDataClient(self: *ApiHttpServer, alloc: std.mem.Allocator) !@import("http_client.zig").ApiHttpClient {
+    fn internalDataClient(self: *ApiHttpServer, alloc: std.mem.Allocator) !@import("http_client.zig").ApiHttpClient {
         var client = @import("http_client.zig").ApiHttpClient.init(alloc, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
         _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);
         return client;
@@ -23990,7 +23990,7 @@ pub const ApiHttpServer = struct {
         defer self.source.freeAdminSnapshot(&snapshot);
         for (snapshot.placement_intents) |intent| {
             if (intent.record.group_id == fence.owner_group_id and intent.record.bootstrap_mode == .quepaxa_genesis) {
-                var client = try self.rewriteDataClient(alloc);
+                var client = try self.internalDataClient(alloc);
                 return ShardWork.resolvePublicOwner(alloc, &snapshot, fence.namespace.table_id, fence.owner_group_id, &client, context);
             }
         }
@@ -24009,7 +24009,7 @@ pub const ApiHttpServer = struct {
             const worker = context.restore_work orelse return error.RestoreJobFenced;
             const body = try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(self.alloc, request);
             defer self.alloc.free(body);
-            var client = try self.rewriteDataClient(self.alloc);
+            var client = try self.internalDataClient(self.alloc);
             return client.submitOnlineMergeWrite(route.uri, fence.owner_group_id, table, .{
                 .owner = route.work,
                 .rewrite = .{ .scope = scope, .replacement_fence = if (scope == null) fence else null, .worker = worker },
@@ -24049,7 +24049,7 @@ pub const ApiHttpServer = struct {
         if (self.cfg.deployment_mode == .standalone) return (self.cfg.online_merge_io orelse return error.RestoreValidationPending).execute(alloc, group, table, request, context);
         if (try self.resolveRewriteShardWork(alloc, request.scope.fence, context)) |route| {
             defer alloc.free(route.uri);
-            var client = try self.rewriteDataClient(alloc);
+            var client = try self.internalDataClient(alloc);
             var cancellation = http_common.RequestCancellation.fromToken(context.cancellation);
             const remaining_ms = (try context.remainingTimeoutMs()) orelse 30_000;
             const response = client.fetchGroupOnlineMergeIoWithWork(route.uri, group, table, request, @min(remaining_ms, 30_000), &cancellation, route.work) catch |err| switch (err) {
@@ -25302,9 +25302,42 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn executeResolverOperation(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, body: []const u8, input_context: api_operation.RequestContext) ![]u8 {
+        return self.dispatchResolverOperation(alloc, table_name, group_id, body, input_context, true);
+    }
+
+    // The receiving server rechecks ownership and cannot forward again.
+    pub fn receiveResolverOperation(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, body: []const u8, input_context: api_operation.RequestContext) ![]u8 {
+        return self.dispatchResolverOperation(alloc, table_name, group_id, body, input_context, false);
+    }
+
+    fn dispatchResolverOperation(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, body: []const u8, input_context: api_operation.RequestContext, allow_forward: bool) ![]u8 {
         const context = try input_context.platformDeadline();
         try context.ensureActive();
         if (self.cfg.deployment_mode == .standalone) return (try (self.table_writes orelse return error.UnsupportedOperation).resolverOperationGroupLocal(alloc, group_id, table_name, body)) orelse return error.UnknownGroup;
+        // Resolver replay and review queues belong to one worker. A local
+        // quorum-capable voter may have no replay worker for this group.
+        if (self.cfg.shard_work_routing != null) {
+            if (try self.resolveResolverWorker(alloc, table_name, group_id, context)) |owner| {
+                defer alloc.free(owner.uri);
+                if (!allow_forward and owner.work.placement.node != self.localSessionNodeId()) return error.GroupLeaderUnavailable;
+                // A review decision has its own replicated compare predicate.
+                // Only observations can be discarded after a handoff.
+                const curation = @import("antfly_local_sources").storage_db_resolver_curation;
+                const parsed = try std.json.parseFromSlice(curation.ReviewRequest, alloc, body, .{});
+                defer parsed.deinit();
+                const result = if (owner.work.placement.node == self.localSessionNodeId())
+                    try self.executeResolverOperationLocal(alloc, table_name, group_id, body, context)
+                else
+                    try self.fetchResolverOperation(alloc, owner.uri, table_name, group_id, body, context);
+                errdefer alloc.free(result);
+                if (parsed.value.operation != .review) {
+                    var client = try self.internalDataClient(alloc);
+                    const current = try client.fetchShardWorkOwner(owner.uri, group_id, owner.work.placement, context);
+                    if (!std.mem.eql(u8, &current.encode(), &owner.work.token)) return error.GroupLeaderUnavailable;
+                }
+                return result;
+            }
+        }
         var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
         const router = (self.cfg.session_router orelse fallback.router()).withBudget(.{ .clock = .{ .deadline_ns = context.deadline_ns }, .cancellation = context.cancellation });
         var route = (table_router.resolveGroupRoute(alloc, self.catalogSource(), router, group_id, .prefer_leader) catch |err| {
@@ -25318,21 +25351,36 @@ pub const ApiHttpServer = struct {
         try context.ensureActive();
         switch (route) {
             .local => return self.executeResolverOperationLocal(alloc, table_name, group_id, body, context),
-            .remote => |remote| {
-                var client = @import("http_client.zig").ApiHttpClient.init(alloc, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
-                _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);
-                var cancellation = http_common.RequestCancellation.fromToken(context.cancellation);
-                var reply = client.fetchGroupResolverOperationWithControl(remote.base_uri, group_id, table_name, body, try context.remainingTimeoutMs(), &cancellation) catch |err| {
-                    // Classify an exhausted request budget separately from an
-                    // unrelated transport timeout, including after acceptance.
-                    try context.ensureActive();
-                    return err;
-                };
-                defer reply.deinit(alloc);
-                try context.ensureActive();
-                return alloc.dupe(u8, reply.body);
-            },
+            .remote => |remote| return if (allow_forward) self.fetchResolverOperation(alloc, remote.base_uri, table_name, group_id, body, context) else error.GroupLeaderUnavailable,
         }
+    }
+
+    fn resolveResolverWorker(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, context: api_operation.RequestContext) !?ShardWork.Route {
+        var snapshot = (try self.source.linearizableSnapshot(context)) orelse return error.MetadataSnapshotUnavailable;
+        defer self.source.freeAdminSnapshot(&snapshot);
+        for (snapshot.placement_intents) |intent| {
+            if (intent.record.group_id == group_id and intent.record.bootstrap_mode == .quepaxa_genesis) break;
+        } else return null;
+        const table_id = for (snapshot.tables) |table| {
+            if (std.mem.eql(u8, table.name, table_name)) break table.table_id;
+        } else return error.TableNotFound;
+        for (snapshot.ranges) |range| {
+            if (range.group_id == group_id and range.table_id == table_id) break;
+        } else return error.UnknownGroup;
+        var client = try self.internalDataClient(alloc);
+        return ShardWork.resolvePublicOwner(alloc, &snapshot, table_id, group_id, &client, context);
+    }
+
+    fn fetchResolverOperation(self: *ApiHttpServer, alloc: std.mem.Allocator, uri: []const u8, table_name: []const u8, group_id: u64, body: []const u8, context: api_operation.RequestContext) ![]u8 {
+        var client = try self.internalDataClient(alloc);
+        var cancellation = http_common.RequestCancellation.fromToken(context.cancellation);
+        var reply = client.fetchGroupResolverOperationWithControl(uri, group_id, table_name, body, try context.remainingTimeoutMs(), &cancellation) catch |err| {
+            try context.ensureActive();
+            return err;
+        };
+        defer reply.deinit(alloc);
+        try context.ensureActive();
+        return alloc.dupe(u8, reply.body);
     }
 
     fn executeResolverOperationLocal(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, body: []const u8, context: api_operation.RequestContext) ![]u8 {
@@ -67098,6 +67146,58 @@ test "resolver curation HTTP source reads reverse bind logical names in fenced b
     try std.testing.expectError(error.Forbidden, server.authorizeTableReads(arena.allocator(), .{}, &names));
 }
 
+test "resolver curation HTTP discards a replay observation after a worker handoff" {
+    const wire = @import("../replication/shard_work_routing.zig");
+    const Fixture = struct {
+        tables: [1]metadata_table_manager.TableRecord = .{.{ .table_id = 3, .name = "source" }},
+        ranges: [1]metadata_table_manager.RangeRecord = .{.{ .table_id = 3, .group_id = 7, .start_key = "" }},
+        stores: [1]metadata_table_manager.StoreRecord = .{.{ .store_id = 2, .node_id = 2, .api_url = "http://worker" }},
+        placements: [1]raft_reconciler.PlacementIntent = .{.{ .store_id = 2, .record = .{ .group_id = 7, .replica_id = 2, .local_node_id = 2, .bootstrap_mode = .quepaxa_genesis, .metadata_version = 1 } }},
+        generation: u64 = 1,
+        handoff: bool = false,
+        probes: usize = 0,
+        reads: usize = 0,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metadata_incarnation = @splat(1), .metrics = .{} };
+        }
+        fn snapshot(ptr: *anyopaque, _: api_operation.RequestContext) !?metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return .{ .status = try status(ptr), .tables = &self.tables, .ranges = &self.ranges, .stores = &self.stores, .placement_intents = &self.placements, .split_transitions = &.{}, .merge_transitions = &.{} };
+        }
+        fn local(_: *anyopaque, _: u64, _: wire.Request, _: api_operation.RequestContext) !wire.Token.Encoded {
+            return error.GroupLeaderUnavailable;
+        }
+        fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(std.mem.startsWith(u8, request.uri, "http://worker/"));
+            if (std.mem.endsWith(u8, request.uri, wire.suffix)) {
+                self.probes += 1;
+                const token: wire.Token = .{ .group = 7, .application = 3, .incarnation = @splat(1), .configuration = 1, .node = 2, .generation = self.generation, .decision = 1 };
+                return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(a, token.encode(), .{}) };
+            }
+            self.reads += 1;
+            if (self.handoff) self.generation += 1;
+            return .{ .status = 200, .body = try a.dupe(u8, "{\"resolvers\":[]}") };
+        }
+    };
+    var fixture: Fixture = .{};
+    const a = std.testing.allocator;
+    var server = ApiHttpServer.init(a, .{
+        .shard_work_routing = .{ .ptr = &fixture, .resolve = Fixture.local },
+        .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } },
+    }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .linearizable_snapshot = Fixture.snapshot } }, null, null);
+    defer server.deinit();
+    const body = "{\"operation\":\"progress\"}";
+    const response = try server.executeResolverOperation(a, "source", 7, body, .{});
+    defer a.free(response);
+    try std.testing.expectEqualStrings("{\"resolvers\":[]}", response);
+    fixture.handoff = true;
+    try std.testing.expectError(error.GroupLeaderUnavailable, server.executeResolverOperation(a, "source", 7, body, .{}));
+    try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+    try std.testing.expectEqual(@as(usize, 4), fixture.probes);
+}
+
 test "resolver curation HTTP remote owner calls retain deadlines and cancellation" {
     const Fixture = struct {
         calls: usize = 0,
@@ -67141,6 +67241,8 @@ test "resolver curation HTTP remote owner calls retain deadlines and cancellatio
     const body = "{\"operation\":\"progress\"}";
     const response = try server.executeResolverOperation(std.testing.allocator, "source", 7, body, .{ .deadline_ns = clock.monotonicNs() + std.time.ns_per_s });
     std.testing.allocator.free(response);
+    try std.testing.expectError(error.GroupLeaderUnavailable, server.receiveResolverOperation(std.testing.allocator, "source", 7, body, .{}));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     fixture.timeout = true;
     try std.testing.expectError(error.DeadlineExceeded, server.executeResolverOperation(std.testing.allocator, "source", 7, body, .{ .deadline_ns = clock.monotonicNs() + 5 * std.time.ns_per_ms }));
     try std.testing.expectError(error.DeadlineExceeded, server.executeResolverOperation(std.testing.allocator, "source", 7, body, .{ .deadline_ns = 0 }));
