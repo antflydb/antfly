@@ -412,6 +412,7 @@ jobs:
             scripts/kind_encrypted_voters.py \
             scripts/kind_encrypted_data.py \
             scripts/test_kind_recovery.py \
+            scripts/test_kind_receipts.py \
             scripts/kind_encrypted_volumes.py \
             scripts/test_kind_volumes.py \
             scripts/test_rolling_recovery.py \
@@ -2309,6 +2310,7 @@ jobs:
           scripts/bench/test_embedded_volume_recovery.py
           scripts/test_key_dependency.py
           scripts/test_kind_recovery.py
+          scripts/test_kind_receipts.py
           scripts/test_kind_volumes.py
           scripts/test_rolling_recovery.py
           scripts/test_transport.py

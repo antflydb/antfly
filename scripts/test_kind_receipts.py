@@ -1,0 +1,140 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import pytest
+
+from recovery.kind_receipts import catalog_targets, data_targets, verify_receipts
+
+
+def add_receipts(report):
+    incarnation = "ab".encode().hex() * 16
+    sequence = 0
+
+    def receipts(voters, targets):
+        nonlocal sequence
+        rows = []
+        for node in voters:
+            for role, path, owner in targets(node):
+                sequence += 1
+                key = f"{node}-{role}-2"
+                rows.append(
+                    dict(
+                        voter=node,
+                        store=path,
+                        store_id=f"{sequence:032x}",
+                        envelope_sha256=f"{sequence:064x}",
+                        wrapping_key_id=key,
+                        old_key_rejected=True,
+                        key_dependency=dict(
+                            version=1,
+                            role="directory",
+                            scope="antfly/directory-primary-key/v1",
+                            member=owner,
+                            revision=1,
+                            key_reference=key,
+                            key_version=None,
+                            cipher="xchacha20-poly1305",
+                            recovery="cold_reopen_and_read",
+                        ),
+                    )
+                )
+        return rows
+
+    catalog = receipts(range(1, 4), lambda n: catalog_targets(n, incarnation))
+    if report["audit"] == "kind-catalog-rotation":
+        report["rotations"] = catalog
+    else:
+        report["catalog_rotations"] = catalog
+        report["rotations"] = receipts(
+            range(4, 7),
+            lambda n: data_targets(n, incarnation, 17, report["group"], f"{n:032x}"),
+        )
+    return report
+
+
+@pytest.mark.parametrize(
+    "audit", ["kind-catalog-rotation", "kind-data-rotation", "kind-volume-recovery"]
+)
+def test_every_rotation_is_required_and_owner_bound(audit):
+    report = add_receipts(dict(audit=audit, group=91))
+    for field in ("rotations", "catalog_rotations"):
+        if field not in report:
+            continue
+        rows = report[field]
+        rows.reverse()
+        verify_receipts(report)
+        with pytest.raises(ValueError):
+            verify_receipts(dict(report, **{field: rows[1:]}))
+        for row in rows:
+            dep = row["key_dependency"]
+            old = dep["member"]
+            dep["member"] += "/other"
+            with pytest.raises(ValueError):
+                verify_receipts(report)
+            dep["member"] = old
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("old_key_rejected", 1),
+        ("voter", 4.0),
+        ("store", "api-transaction-sessions"),
+        ("store_id", "0" * 32),
+        ("store_id", f"{1:032x}"),
+        ("envelope_sha256", f"{1:064x}"),
+        ("wrapping_key_id", "4-wal-1"),
+        ("envelope_cipher", "aes256-gcm"),
+        ("key_dependency", None),
+    ],
+)
+def test_invalid_or_cross_inventory_receipt(field, value):
+    report = add_receipts(dict(audit="kind-data-rotation", group=91))
+    report["rotations"][0][field] = value
+    with pytest.raises(ValueError):
+        verify_receipts(report)
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("cipher", "aes256-gcm"),
+        ("revision", True),
+        ("recovery", "disposable"),
+        ("key_reference", "1-wal-2"),
+        ("key_version", "1"),
+    ],
+)
+def test_wrong_successor_dependency(field, value):
+    report = add_receipts(dict(audit="kind-volume-recovery", group=91))
+    report["rotations"][0]["key_dependency"][field] = value
+    with pytest.raises(ValueError):
+        verify_receipts(report)
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("group", True),
+        ("group", 92),
+        ("group", 2**64),
+        ("audit", "kind-catalog-rotation"),
+    ],
+)
+def test_unrelated_receipt_group(field, value):
+    report = add_receipts(dict(audit="kind-data-rotation", group=91))
+    report[field] = value
+    with pytest.raises(ValueError):
+        verify_receipts(report)

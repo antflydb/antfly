@@ -17,7 +17,6 @@
 """Exercise encrypted data recovery and rolling rewrap on a local kind cluster."""
 
 import base64
-import hashlib
 import json
 import secrets
 import sys
@@ -27,6 +26,7 @@ from urllib.parse import quote
 
 from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run
 from recovery.kind import main, rotation_scripts
+from recovery.kind_receipts import data_targets
 
 DATA = (4, 5, 6)
 ROLES = ("wal", "primary", "data")
@@ -303,28 +303,7 @@ class DataDrill(Drill):
             raise RuntimeError("inconsistent WAL application")
         self.application = app
         local = identity[12:28].hex()
-        primary = hashlib.sha256(
-            b"antfly/embedded/directory-table-owner/v1\0"
-            + f"antfly/quepaxa/table-root/v1/{local}".encode()
-            + group.to_bytes(8, "little")
-        ).hexdigest()
-        journal = hashlib.sha256(
-            b"antfly/quepaxa/change-journal/v1\0" + primary.encode()
-        ).hexdigest()
-        owner = f"antfly/data-raft/apply/v1/{local}"
-        table = f"group-{group}/table-db"
-        return [
-            (
-                "wal",
-                wal + "/wal",
-                f"quepaxa-wal/{self.incarnation.encode().hex()}/{app}/{group}/1/{node}",
-            ),
-            ("data", "data-apply-store", owner + "/root"),
-            ("data", f"data-apply-groups/group-{group}", owner + f"/group-{group}"),
-            ("primary", "api-transaction-sessions", f"antfly/data-sessions/v1/{local}"),
-            ("primary", table, primary),
-            ("primary", table + "/change_journal", journal),
-        ]
+        return data_targets(node, self.incarnation.encode().hex(), app, group, local)
 
     def rotation(self, node):
         if node in NODES:

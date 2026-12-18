@@ -18,12 +18,97 @@ import subprocess
 
 import pytest
 
-from recovery.kind import qualify_report, rotation_evidence, rotation_scripts
+from test_kind_receipts import add_receipts
+
+from recovery.kind import replay, qualify_report, rotation_evidence, rotation_scripts
+
+
+def lite_report():
+    def protection(role, key, member, scope, recovery):
+        return dict(
+            cipher="xchacha20-poly1305",
+            envelope_cipher="xchacha20-poly1305",
+            wrapping_key_id=key,
+            key_dependency=dict(
+                version=1,
+                revision=1,
+                key_reference=key,
+                key_version=None,
+                member=member,
+                scope=scope,
+                role=role,
+                cipher="xchacha20-poly1305",
+                recovery=recovery,
+            ),
+        )
+
+    archive = dict(
+        protection(
+            "backup_stream",
+            "replacement",
+            "a" * 32,
+            "antfly/backup-stream-key/v1",
+            "restore_and_read",
+        ),
+        stream_id="a" * 32,
+        sha256="b" * 64,
+        size_bytes=100,
+        payload_format="other",
+    )
+    file = dict(
+        protection(
+            "file",
+            "destination",
+            "c" * 32,
+            "antfly/lite-file-key/v1",
+            "cold_reopen_and_read",
+        ),
+        file_id="c" * 32,
+        documents=1,
+        sha256="d" * 64,
+    )
+    return dict(
+        status="verified",
+        audit="kind-lite-recovery",
+        binary_sha256="ab" * 32,
+        file_protection=file,
+        archive=archive,
+        archive_sha256=archive["sha256"],
+        document_sha256="e" * 64,
+        lite_restore=dict(
+            file_key_required=True,
+            file_protection=file.copy(),
+            document_sha256="e" * 64,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "section,field,value",
+    [
+        (None, "audit", None),
+        (None, "audit", "unknown"),
+        (None, "archive_sha256", "1" * 64),
+        ("lite_restore", "file_key_required", 1),
+        ("lite_restore", "file_protection", {}),
+        ("lite_restore", "document_sha256", "2" * 64),
+        ("archive", "size_bytes", True),
+        ("archive", "wrapping_key_id", "original"),
+        ("archive", "key_dependency", {}),
+        ("file_protection", "documents", True),
+        ("file_protection", "key_dependency", None),
+    ],
+)
+def test_lite_requires_complete_recovery(section, field, value):
+    row = lite_report()
+    (row[section] if section else row)[field] = value
+    with pytest.raises(ValueError):
+        qualify_report(row, None)
 
 
 def test_kind_drill_requires_candidate_digest_when_pinned():
     digest = "ab" * 32
-    report = {"status": "verified", "binary_sha256": digest}
+    report = lite_report()
     qualify_report(report, digest)
     qualify_report(report, None)
     with pytest.raises(ValueError, match="different Antfly binary"):
@@ -415,6 +500,10 @@ def test_reopened_envelopes_match_rotation_inventory(monkeypatch):
     digest = "2" * 64
     monkeypatch.setattr(voters, "run", lambda cmd: f"{digest}  {path}\n")
     assert drill.verify_envelopes(3, targets) == 1
+    with pytest.raises(ValueError):
+        drill.verify_envelopes(3, [("wal", "wal", "unexpected-owner")])
+    with pytest.raises(ValueError):
+        drill.verify_envelopes(3, [("primary", "wal", "journal")])
     with pytest.raises(RuntimeError, match="inventory"):
         drill.verify_envelopes(3, targets + [("data", "other", "apply")])
     for output in [f"{'1' * 64}  {path}", f"{digest}  {path}.old", ""]:
@@ -746,16 +835,9 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
     assert len(restart["checkpoint_sha256"]) == 64
 
 
-@pytest.mark.parametrize(
-    "audit,count",
-    [
-        ("kind-catalog-rotation", 3),
-        ("kind-data-rotation", 6),
-        ("kind-volume-recovery", 6),
-    ],
-)
-def test_restart_report_covers_rolling_inventory(audit, count):
-    voters = range(1, count + 1)
+def fleet_report(audit="kind-volume-recovery"):
+    catalog = audit == "kind-catalog-rotation"
+    voters = [1, 2, 3] if catalog else [4, 5, 6, 1, 2, 3]
     claims = {node: f"pvc-{node}" for node in voters}
     report = dict(
         status="verified",
@@ -774,6 +856,97 @@ def test_restart_report_covers_rolling_inventory(audit, count):
             for node in voters
         ],
     )
+    report["offline_writes"] = 3
+    report["cold_catalog"] = dict(
+        pvc_uids=[claims[n] for n in (1, 2, 3)], tables=7 if catalog else 1
+    )
+    for index, check in enumerate(report["rolling_checks"]):
+        rows = [3, 5, 7, 7, 7, 7][index]
+        check["tables"] = rows if catalog else 1
+        if not catalog:
+            check.update(group=17, local_rows_per_voter=rows)
+    if catalog:
+        report.update(backend="quepaxa-catalog", catalog_writes=8)
+    else:
+        report.update(
+            group=17,
+            writes=8,
+            post_recovery_writes=1,
+            isolated_reopens=[
+                dict(voter=n, pvc_uid=claims[n], local_rows=7) for n in (4, 5, 6)
+            ],
+        )
+    if audit == "kind-volume-recovery":
+        report.update(
+            writes=9,
+            post_restore_writes=1,
+            restored_envelopes=24,
+            volumes=[
+                dict(
+                    voter=n,
+                    source_uid=claims[n],
+                    source_volume=f"source-{n}",
+                    restored_uid=f"new-{n}",
+                    restored_volume=f"restored-{n}",
+                    sha256=str(n) * 64,
+                    archive_bytes=100,
+                )
+                for n in range(1, 7)
+            ],
+        )
+    return add_receipts(report)
+
+
+@pytest.mark.parametrize(
+    "section,field,value",
+    [
+        (None, "volumes", []),
+        (None, "restored_envelopes", 23),
+        (None, "post_restore_writes", True),
+        (None, "writes", 8),
+        (None, "post_recovery_writes", 0),
+        (None, "offline_writes", 0),
+        (None, "rotations", []),
+        (None, "catalog_rotations", []),
+        (None, "isolated_reopens", []),
+        ("cold_catalog", "tables", True),
+        ("cold_catalog", "pvc_uids", []),
+        ("rolling_checks", "group", 18),
+        ("rolling_checks", "local_rows_per_voter", 2),
+        ("isolated_reopens", "pvc_uid", "pvc-5"),
+        ("isolated_reopens", "local_rows", 6),
+        ("volumes", "source_volume", "source-2"),
+        ("volumes", "restored_volume", "source-6"),
+        ("volumes", "source_uid", "pvc-2"),
+        ("volumes", "restored_uid", "pvc-3"),
+        ("volumes", "archive_bytes", 28),
+        ("volumes", "archive_bytes", 2**40),
+        ("volumes", "sha256", "0" * 64),
+        ("volumes", "sha256", "2" * 64),
+        ("volumes", "voter", True),
+        ("volumes", "voter", 2),
+    ],
+)
+def test_reject_inconsistent_volume_recovery(section, field, value):
+    row = fleet_report()
+    target = row[section] if section else row
+    if isinstance(target, list):
+        target = target[0]
+    target[field] = value
+    with pytest.raises(ValueError):
+        qualify_report(row, None)
+
+
+@pytest.mark.parametrize(
+    "audit",
+    [
+        "kind-catalog-rotation",
+        "kind-data-rotation",
+        "kind-volume-recovery",
+    ],
+)
+def test_restart_report_covers_rolling_inventory(audit):
+    report = fleet_report(audit)
     qualify_report(report, None)
     qualify_report(json.loads(json.dumps(report)), None)
     for field, value in (
@@ -796,3 +969,38 @@ def test_restart_report_covers_rolling_inventory(audit, count):
     report["rolling_checks"][-1]["pvc_uids"][1] = "unexpected"
     with pytest.raises(ValueError, match="inventory changed"):
         qualify_report(report, None)
+
+
+def test_replay_requires_expected_build_drill_and_kind_context(tmp_path, capsys):
+    report = dict(
+        fleet_report(),
+        environment="kind",
+        started_at="2026-12-18T10:20:00Z",
+        completed_at="2026-12-18T10:25:00Z",
+    )
+    path = tmp_path / "report.json"
+    args = [
+        str(path),
+        "--audit",
+        report["audit"],
+        "--binary-sha256",
+        report["binary_sha256"],
+    ]
+    path.write_text(json.dumps(report))
+    replay(args)
+    assert json.loads(capsys.readouterr().out)["status"] == "consistent"
+    for changes in [
+        dict(environment="hosted"),
+        dict(started_at="2026-12-18T10:26:00Z"),
+        dict(completed_at=None),
+        dict(binary_sha256="1" * 64),
+    ]:
+        path.write_text(json.dumps(dict(report, **changes)))
+        with pytest.raises(SystemExit, match="2"):
+            replay(args)
+    path.write_text(json.dumps(report))
+    with pytest.raises(SystemExit, match="2"):
+        replay([*args, "--audit", "kind-data-rotation"])
+    path.write_text('{"status":"failed",' + json.dumps(report)[1:])
+    with pytest.raises(SystemExit, match="2"):
+        replay(args)

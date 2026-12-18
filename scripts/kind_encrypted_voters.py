@@ -32,6 +32,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from recovery.kind import main, rotation_evidence, rotation_scripts
+from recovery.kind_receipts import (
+    CATALOG_GROUP,
+    CATALOG_STORES,
+    catalog_targets,
+    verify_reopened,
+)
 from recovery.kind_rotation import Rotation
 
 ZIG = Path(__file__).resolve().parents[1] / "zig"
@@ -39,10 +45,7 @@ sys.path.insert(0, str(ZIG / "bench/consensus"))
 from hosted_catalog_recovery import request  # noqa: E402
 
 NODES = (1, 2, 3)
-GROUP = (1 << 63) | 1
-APP = int.from_bytes(b"AFMCATL1", "big")
 CLI = "/usr/local/bin/antfly"
-STORES = {"wal": "wal", "metadata": "metadata/metadata-apply-store"}
 
 
 def run(args, payload=None):
@@ -162,23 +165,23 @@ class Drill:
                 },
             )
             for generation, mode in enumerate(("provision", "recover"), 1):
-                keys = {role: keyring(f"{node}-{role}-{generation}") for role in STORES}
+                keys = {
+                    role: keyring(f"{node}-{role}-{generation}")
+                    for role in CATALOG_STORES
+                }
                 keys["profile"] = json.dumps(
-                    {"group": GROUP, "incarnation": self.incarnation, "mode": mode}
+                    {
+                        "group": CATALOG_GROUP,
+                        "incarnation": self.incarnation,
+                        "mode": mode,
+                    }
                 )
                 self.create("Secret", f"{name}-{generation}", stringData=keys)
         for node in NODES:
             self.launch(node, 1)
 
     def catalog_stores(self, node):
-        return [
-            (
-                role,
-                suffix,
-                f"quepaxa-{role}/{self.incarnation.encode().hex()}/{APP}/{GROUP}/1/{node}",
-            )
-            for role, suffix in STORES.items()
-        ]
+        return catalog_targets(node, self.incarnation.encode().hex())
 
     def rotation(self, node):
         return rotation_scripts(CLI, self.catalog_stores(node), require_marker=True)
@@ -254,7 +257,7 @@ class Drill:
                             "name": f"ANTFLY_QUEPAXA_{role.upper()}_KEYRING",
                             "value": f"/current/{role}",
                         }
-                        for role in STORES
+                        for role in CATALOG_STORES
                     ],
                 }
             ],
@@ -401,6 +404,7 @@ class Drill:
         }
         if not expected or len(rows) != len(targets) or digests.keys() != expected:
             raise RuntimeError("incomplete envelope inventory")
+        verify_reopened(rows, node, targets)
         output = run(
             self.kube + ["exec", f"voter-{node}", "--", "sha256sum", *sorted(expected)]
         )
@@ -487,7 +491,7 @@ class Drill:
                 self.commit(node)
             self.complete_rotation(node, receipts)
 
-        expected = len(NODES) * len(STORES)
+        expected = len(NODES) * len(CATALOG_STORES)
         catalog = [item for item in self.evidence if item["voter"] in NODES]
         if len(catalog) != expected:
             raise RuntimeError("incomplete catalog rotation")

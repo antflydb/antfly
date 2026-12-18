@@ -18,20 +18,20 @@
 
 import hashlib
 import json
+import os
 import secrets
+import selectors
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from kind_encrypted_data import DATA, DataDrill
 from kind_encrypted_voters import NODES, run, voter_scheduling
-from recovery.kind import main
-
-# This is a small synthetic fixture, never a general-purpose backup format.
-LIMIT = 128 * 1024 * 1024
+from recovery.kind import VOLUME_LIMIT as LIMIT, VOLUME_OVERHEAD, delete_resource, main
 
 
 def binding(incarnation, node, uid):
@@ -42,17 +42,60 @@ def seal(cipher, path, data, identity):
     if not data or len(data) > LIMIT:
         raise ValueError("invalid fixture size")
     nonce = secrets.token_bytes(12)
+    ciphertext = cipher.encrypt(nonce, data, identity)
+    digest = hashlib.sha256(nonce)
+    digest.update(ciphertext)
     with path.open("xb") as out:
         out.write(nonce)
-        out.write(cipher.encrypt(nonce, data, identity))
+        out.write(ciphertext)
+    return len(nonce) + len(ciphertext), digest.hexdigest()
 
 
-def unseal(cipher, path, identity):
+def unseal(cipher, path, identity, receipt=None):
     with path.open("rb") as source:
-        blob = source.read(LIMIT + 29)
-    if not 28 < len(blob) <= LIMIT + 28:
-        raise ValueError("invalid sealed fixture size")
-    return cipher.decrypt(blob[:12], blob[12:], identity)
+        # BufferedReader.read reserves the requested length up front. Size
+        # against the open descriptor so a tiny archive never reserves LIMIT.
+        size = os.fstat(source.fileno()).st_size
+        if not VOLUME_OVERHEAD < size <= LIMIT + VOLUME_OVERHEAD:
+            raise ValueError("invalid sealed fixture size")
+        blob = source.read(size + 1)
+        if len(blob) != size:
+            raise RuntimeError("physical archive changed")
+    if receipt is not None and (
+        len(blob) != receipt["archive_bytes"]
+        or hashlib.sha256(blob).hexdigest() != receipt["sha256"]
+    ):
+        raise RuntimeError("physical archive changed")
+    return cipher.decrypt(blob[:12], memoryview(blob)[12:], identity)
+
+
+def capture_archive(command, timeout=90):
+    # A timeout on wait alone cannot stop a blocked read from kubectl.
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    chunk = process.stdout.read1(
+                        min(1024 * 1024, LIMIT + 1 - len(data))
+                    )
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    if len(data) > LIMIT:
+                        raise ValueError("physical fixture exceeds size limit")
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+            if process.returncode:
+                raise RuntimeError("physical volume capture failed")
+            return data
+        finally:
+            if process.poll() is None:
+                process.kill()
 
 
 class VolumeDrill(DataDrill):
@@ -110,16 +153,28 @@ class VolumeDrill(DataDrill):
 
     def bound_volumes(self):
         claims = json.loads(run(self.kube + ["get", "pvc", "-o", "json"]))["items"]
-        result = {
-            item["metadata"]["uid"]: item["spec"]["volumeName"] for item in claims
+        names = {f"voter-{node}": node for node in self.diagnostic_nodes}
+        bindings = {}
+        for item in claims:
+            meta = item["metadata"]
+            node = names.get(meta.get("name"))
+            if node is None or node in bindings or meta.get("deletionTimestamp"):
+                raise RuntimeError("unexpected or deleting voter PVC")
+            bindings[node] = (meta["uid"], item["spec"]["volumeName"])
+        for values in zip(*bindings.values()):
+            if not all(values) or len(set(values)) != len(names):
+                raise RuntimeError("expected six distinct bound volumes")
+        if bindings.keys() != set(self.diagnostic_nodes):
+            raise RuntimeError("incomplete voter PVC inventory")
+        return bindings
+
+    def check_bindings(self, evidence, phase):
+        expected = {
+            item["voter"]: (item[phase + "_uid"], item[phase + "_volume"])
+            for item in evidence
         }
-        if (
-            len(result) != len(self.diagnostic_nodes)
-            or not all(result.values())
-            or len(set(result.values())) != len(result)
-        ):
-            raise RuntimeError("expected six distinct bound volumes")
-        return result
+        if self.bound_volumes() != expected:
+            raise RuntimeError(f"{phase} volume bindings changed")
 
     def archive(self, node):
         # Limit bytes on the producer as well as when opening a retained copy.
@@ -134,17 +189,7 @@ class VolumeDrill(DataDrill):
             "-",
             ".",
         ]
-        with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
-            try:
-                data = process.stdout.read(LIMIT + 1)
-                if len(data) > LIMIT:
-                    raise ValueError("physical fixture exceeds size limit")
-                if process.wait(timeout=30):
-                    raise RuntimeError(f"capture failed for voter {node}")
-                return data
-            finally:
-                if process.poll() is None:
-                    process.kill()
+        return capture_archive(command)
 
     def replace_volumes(self, directory):
         cipher = AESGCM(AESGCM.generate_key(bit_length=256))
@@ -160,28 +205,48 @@ class VolumeDrill(DataDrill):
         evidence = []
         for node in nodes:
             print(f"Backing up voter {node}", file=sys.stderr, flush=True)
-            uid = self.pvc_uid(node)
+            uid, volume = sources[node]
             if uid != self.claims[node]:
                 raise RuntimeError("unexpected source PVC")
             identity = binding(self.incarnation, node, uid)
             path = directory / str(node)
             data = self.archive(node)
-            seal(cipher, path, data, identity)
-            if unseal(cipher, path, identity) != data:
-                raise RuntimeError("backup verification failed")
+            original = hashlib.sha256(data).digest()
+            size, digest = seal(cipher, path, data, identity)
             del data
+            if hashlib.sha256(unseal(cipher, path, identity)).digest() != original:
+                raise RuntimeError("backup verification failed")
             evidence.append(
                 dict(
                     voter=node,
                     source_uid=uid,
-                    source_volume=sources[uid],
-                    archive_bytes=path.stat().st_size,
-                    sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                    source_volume=volume,
+                    archive_bytes=size,
+                    sha256=digest,
                 )
             )
         run(self.kube + ["delete", "pod", *copies, "--wait=true"])
         # Only these six synthetic claims in the drill's own namespace.
-        run(self.kube + ["delete", "pvc", *names, "--wait=true"])
+        # Recheck the complete set after the last capture and before deleting
+        # even one claim. The API also checks the UID on each deletion.
+        for item in evidence:
+            path = directory / str(item["voter"])
+            with path.open("rb") as source:
+                if (
+                    path.stat().st_size != item["archive_bytes"]
+                    or hashlib.file_digest(source, "sha256").hexdigest()
+                    != item["sha256"]
+                ):
+                    raise RuntimeError("physical archive changed")
+        self.check_bindings(evidence, "source")
+        for node in nodes:
+            delete_resource(
+                run,
+                self.kube,
+                "persistentvolumeclaims",
+                f"voter-{node}",
+                self.claims[node],
+            )
         for node in nodes:
             self.create(
                 "PersistentVolumeClaim",
@@ -196,20 +261,23 @@ class VolumeDrill(DataDrill):
             )
         copies = self.helpers(capture=False)
         restored = self.bound_volumes()
-        if set(sources.values()).intersection(restored.values()):
+        if {pv for _, pv in sources.values()}.intersection(
+            pv for _, pv in restored.values()
+        ):
             raise RuntimeError("reused source volume")
+        if set(self.claims.values()).intersection(uid for uid, _ in restored.values()):
+            raise RuntimeError("reused original PVC")
         for item in evidence:
             node = item["voter"]
             print(f"Restoring voter {node}", file=sys.stderr, flush=True)
-            uid = self.pvc_uid(node)
-            if uid in self.claims.values():
-                raise RuntimeError("reused original PVC")
+            uid, volume = restored[node]
             item["restored_uid"] = uid
-            item["restored_volume"] = restored[uid]
+            item["restored_volume"] = volume
             data = unseal(
                 cipher,
                 directory / str(node),
                 binding(self.incarnation, node, self.claims[node]),
+                item,
             )
             for mode in ("-xzf", "-dzf"):
                 subprocess.run(
@@ -252,11 +320,13 @@ class VolumeDrill(DataDrill):
             self.connect(node)
             verified += self.verify_envelopes(node, self.stores(node))
             self.check_rows(node, local=True)
+        self.check_bindings(volumes, "restored")
         self.write(DATA[0])
         for node in DATA:
             self.check_rows(node, local=True)
         if self.placement() != self.group:
             raise RuntimeError("placement changed after volume restore")
+        self.check_bindings(volumes, "restored")
         report.update(
             audit="kind-volume-recovery",
             volumes=volumes,

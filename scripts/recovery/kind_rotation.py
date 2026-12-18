@@ -19,11 +19,10 @@
 import json
 import multiprocessing
 import os
-import time
 from dataclasses import dataclass
 from typing import Callable
 
-from recovery.kind import rotation_inventory
+from recovery.kind import delete_resource, rotation_inventory
 from recovery.rolling import digest
 from verify_retained_backup_keys import unique_fields
 
@@ -128,20 +127,6 @@ class Rotation:
                 if observed.get(field) != expected.get(field):
                     raise RuntimeError(f"unexpected {group} {field}")
 
-    def delete_pod(self, uid):
-        # kubectl delete by name can race another worker's replacement.
-        namespace = self.kube[self.kube.index("-n") + 1]
-        path = f"/api/v1/namespaces/{namespace}/pods/{self.name}"
-        self.run(
-            self.kube + ["delete", "--raw", path, "-f", "-"],
-            dict(apiVersion="v1", kind="DeleteOptions", preconditions=dict(uid=uid)),
-        )
-        deadline = time.monotonic() + 75
-        while (current := self.get("pod", self.name)) is not None:
-            if current["metadata"]["uid"] != uid or time.monotonic() >= deadline:
-                raise RuntimeError("unexpected pod during rotation deletion")
-            time.sleep(0.25)
-
     def predecessor(self, pod):
         self.check_manifest(pod, self.preparation)
         uid = self.check_pod(pod, "prepare-rotation", 77)
@@ -219,7 +204,7 @@ class Rotation:
         if pod and pod["metadata"]["uid"] == prepared:
             self.check_manifest(pod, self.preparation)
             self.check_pod(pod, "prepare-rotation", 77)
-            self.delete_pod(prepared)
+            delete_resource(self.run, self.kube, "pods", self.name, prepared)
             boundary("deleted")
             pod = None
         if pod and pod["spec"]["initContainers"][0]["name"] == "interrupt-rotation":
@@ -230,7 +215,7 @@ class Rotation:
             )
             if not output.rstrip().endswith("rotation-interrupted"):
                 raise RuntimeError("missing interruption marker")
-            self.delete_pod(uid)
+            delete_resource(self.run, self.kube, "pods", self.name, uid)
             pod = None
         if pod is None:
             self.check_claim(binding)

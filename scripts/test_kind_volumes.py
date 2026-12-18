@@ -14,6 +14,8 @@
 # limitations under the License.
 
 import json
+import subprocess
+import sys
 
 import pytest
 
@@ -53,7 +55,10 @@ def test_reject_mismatched_physical_copy(tmp_path, change):
         volumes.unseal(cipher, path, volumes.binding(*args))
 
 
-def test_keep_all_claims_if_last_copy_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "fault", ["empty", "tampered", "truncate", "uid", "volume", "conflict"]
+)
+def test_keep_all_claims_if_last_copy_fails(tmp_path, monkeypatch, fault):
     drill = volumes.VolumeDrill("unused", "fixture", "fixture")
     drill.claims = {node: str(node) for node in drill.diagnostic_nodes}
     commands = []
@@ -66,15 +71,45 @@ def test_keep_all_claims_if_last_copy_fails(tmp_path, monkeypatch):
         return ""
 
     monkeypatch.setattr(volumes, "run", run)
-    monkeypatch.setattr(
-        drill, "bound_volumes", lambda: {str(n): str(n) for n in drill.diagnostic_nodes}
-    )
+    bindings = {n: (str(n), f"pv-{n}") for n in drill.diagnostic_nodes}
+    deletions = []
+
+    def archive(node):
+        if node == 6:
+            if fault == "empty":
+                return b""
+            if fault in ("tampered", "truncate"):
+                path = tmp_path / "1"
+                path.write_bytes(
+                    b"x" * (path.stat().st_size if fault == "tampered" else 1)
+                )
+            if fault == "volume":
+                bindings[1] = ("1", "another")
+            if fault == "uid":
+                bindings[1] = ("another", "pv-1")
+        return bytearray(b"copy")
+
+    def reject_delete(runner, kube, kind, name, uid):
+        assert runner is run and kube == drill.kube
+        deletions.append((kind, name, uid))
+        raise RuntimeError("conflict")
+
+    monkeypatch.setattr(volumes, "delete_resource", reject_delete)
+    monkeypatch.setattr(drill, "bound_volumes", lambda: bindings.copy())
     monkeypatch.setattr(drill, "helpers", lambda capture: [])
     monkeypatch.setattr(drill, "disconnect", lambda node: None)
-    monkeypatch.setattr(drill, "pvc_uid", lambda node: drill.claims[node])
-    monkeypatch.setattr(drill, "archive", lambda node: b"copy" if node != 6 else b"")
-    with pytest.raises(ValueError, match="fixture size"):
+    monkeypatch.setattr(drill, "archive", archive)
+    expected = {
+        "empty": "fixture size",
+        "tampered": "archive changed",
+        "truncate": "archive changed",
+        "conflict": "conflict",
+    }.get(fault, "bindings changed")
+    with pytest.raises((ValueError, RuntimeError), match=expected):
         drill.replace_volumes(tmp_path)
+    assert deletions == (
+        [("persistentvolumeclaims", "voter-1", "1")] if fault == "conflict" else []
+    )
     assert not any(command[:2] == ["delete", "pvc"] for command in commands)
 
 
@@ -121,9 +156,142 @@ def test_copy_helpers_bind_volumes_to_voter_topology(monkeypatch, capture):
 def test_reject_duplicate_physical_volumes(monkeypatch):
     drill = volumes.VolumeDrill("unused", "fixture", "fixture")
     claims = [
-        {"metadata": {"uid": str(n)}, "spec": {"volumeName": "same"}}
+        {
+            "metadata": {"uid": str(n), "name": f"voter-{n}"},
+            "spec": {"volumeName": "same"},
+        }
         for n in drill.diagnostic_nodes
     ]
     monkeypatch.setattr(volumes, "run", lambda args: json.dumps({"items": claims}))
     with pytest.raises(RuntimeError, match="distinct bound volumes"):
         drill.bound_volumes()
+
+
+def test_capture_deadline_and_limit(monkeypatch):
+    monkeypatch.setattr(volumes, "LIMIT", 4)
+    assert volumes.capture_archive([sys.executable, "-c", "print('abc')"]) == b"abc\n"
+    with pytest.raises(ValueError, match="size limit"):
+        volumes.capture_archive([sys.executable, "-c", "print('abcd')"])
+    with pytest.raises(subprocess.TimeoutExpired):
+        volumes.capture_archive(
+            [sys.executable, "-c", "import time;time.sleep(5)"], timeout=0.1
+        )
+    with pytest.raises(RuntimeError, match="capture failed"):
+        volumes.capture_archive([sys.executable, "-c", "raise SystemExit(1)"])
+
+
+def test_decryption_rechecks_retained_digest(tmp_path):
+    path = tmp_path / "archive"
+    cipher = AESGCM(AESGCM.generate_key(bit_length=256))
+    size, digest = volumes.seal(cipher, path, bytearray(b"original"), b"same")
+    receipt = dict(archive_bytes=size, sha256=digest)
+    assert volumes.unseal(cipher, path, b"same", receipt) == b"original"
+    path.unlink()
+    volumes.seal(cipher, path, bytearray(b"replaced"), b"same")
+    with pytest.raises(RuntimeError, match="archive changed"):
+        volumes.unseal(cipher, path, b"same", receipt)
+
+
+@pytest.mark.parametrize("changed_at", ["cold", "post-write", None])
+def test_restored_bindings_checked_across_write(monkeypatch, changed_at):
+    drill = volumes.VolumeDrill("unused", "fixture", "fixture")
+    drill.group = 7
+    drill.docs = {}
+    evidence = [
+        dict(voter=n, restored_uid=f"uid-{n}", restored_volume=f"pv-{n}")
+        for n in drill.diagnostic_nodes
+    ]
+    events = []
+
+    def bindings():
+        phase = "post-write" if "write" in events else "cold"
+        events.append(phase)
+        result = {n: (f"uid-{n}", f"pv-{n}") for n in drill.diagnostic_nodes}
+        if phase == changed_at:
+            result[1], result[2] = result[2], result[1]
+        return result
+
+    monkeypatch.setattr(volumes.DataDrill, "exercise", lambda self: {})
+    monkeypatch.setattr(drill, "replace_volumes", lambda path: evidence)
+    monkeypatch.setattr(drill, "bound_volumes", bindings)
+    monkeypatch.setattr(drill, "placement", lambda: drill.group)
+    monkeypatch.setattr(drill, "write", lambda node: events.append("write"))
+    monkeypatch.setattr(drill, "verify_envelopes", lambda node, targets: 1)
+    for method in (
+        "launch",
+        "connect",
+        "catalog_stores",
+        "stores",
+        "check",
+        "check_rows",
+    ):
+        monkeypatch.setattr(drill, method, lambda *args, **kwargs: None)
+    if changed_at:
+        with pytest.raises(RuntimeError, match="restored volume bindings changed"):
+            drill.exercise()
+    else:
+        assert drill.exercise()["post_restore_writes"] == 1
+    assert events == (
+        ["cold"] if changed_at == "cold" else ["cold", "write", "post-write"]
+    )
+
+
+@pytest.mark.parametrize("delta", [-1, 1])
+def test_archive_size_changed_during_read(tmp_path, monkeypatch, delta):
+    from types import SimpleNamespace
+
+    cipher = AESGCM(AESGCM.generate_key(bit_length=256))
+    path = tmp_path / "archive"
+    size, _ = volumes.seal(cipher, path, b"test", b"identity")
+    monkeypatch.setattr(
+        volumes,
+        "os",
+        SimpleNamespace(fstat=lambda fd: SimpleNamespace(st_size=size + delta)),
+    )
+    with pytest.raises(RuntimeError, match="archive changed"):
+        volumes.unseal(cipher, path, b"identity")
+
+
+def test_small_volume_read_scales_with_file_size(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    cipher = AESGCM(AESGCM.generate_key(bit_length=256))
+    path = tmp_path / "archive"
+    size, _ = volumes.seal(cipher, path, b"test", b"identity")
+    reader = MagicMock()
+    with path.open("rb") as source:
+        reader.open.return_value.__enter__.return_value = MagicMock(wraps=source)
+        assert volumes.unseal(cipher, reader, b"identity") == b"test"
+        reader.open.return_value.__enter__.return_value.read.assert_called_once_with(
+            size + 1
+        )
+    monkeypatch.setattr(volumes, "LIMIT", 3)
+    with pytest.raises(ValueError, match="fixture size"):
+        volumes.unseal(cipher, path, b"identity")
+
+
+def test_deleted_claim_replaced_while_waiting():
+    kube = ["kubectl", "-n", "fixture"]
+    calls = []
+
+    def run(args, payload=None):
+        calls.append(args[len(kube) :])
+        if len(calls) == 1:
+            assert payload["preconditions"] == {"uid": "inspected"}
+            return ""
+        return json.dumps({"metadata": {"uid": "replacement"}})
+
+    with pytest.raises(RuntimeError, match="unexpected pvc"):
+        volumes.delete_resource(
+            run, kube, "persistentvolumeclaims", "voter-1", "inspected"
+        )
+    assert calls == [
+        [
+            "delete",
+            "--raw",
+            "/api/v1/namespaces/fixture/persistentvolumeclaims/voter-1",
+            "-f",
+            "-",
+        ],
+        ["get", "pvc", "voter-1", "--ignore-not-found", "-o", "json"],
+    ]

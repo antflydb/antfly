@@ -22,10 +22,42 @@ import re
 import shlex
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
-from recovery.key_dependency import EnvelopeDependency
-from verify_retained_backup_keys import audit_timestamp, unique_fields
+from recovery.archives import PLAIN_AFE_PAYLOADS, valid_lite_recovery
+from recovery.evidence import string_set, timestamp
+from recovery.key_dependency import EnvelopeDependency, valid_source_pin
+from recovery.kind_receipts import verify_receipts
+from verify_retained_backup_keys import archive_ciphers, audit_timestamp, unique_fields
+
+
+# Local synthetic fixtures only. Each sealed copy has a 12-byte nonce and 16-byte tag.
+VOLUME_LIMIT = 128 * 1024 * 1024
+VOLUME_OVERHEAD = 28
+
+
+def delete_resource(run, kube, kind, name, uid):
+    """Delete only the inspected object, never a replacement with the same name."""
+    resource = {"pods": "pod", "persistentvolumeclaims": "pvc"}[kind]
+    namespace = kube[kube.index("-n") + 1]
+    if not uid or not all(
+        re.fullmatch("[a-z0-9][-a-z0-9]*", part) for part in (namespace, name)
+    ):
+        raise ValueError("invalid deletion target")
+    path = f"/api/v1/namespaces/{namespace}/{kind}/{name}"
+    run(
+        kube + ["delete", "--raw", path, "-f", "-"],
+        dict(apiVersion="v1", kind="DeleteOptions", preconditions=dict(uid=uid)),
+    )
+    deadline = time.monotonic() + 75
+    while True:
+        raw = run(kube + ["get", resource, name, "--ignore-not-found", "-o", "json"])
+        if not raw.strip():
+            return
+        if json.loads(raw)["metadata"]["uid"] != uid or time.monotonic() >= deadline:
+            raise RuntimeError(f"unexpected {resource} during deletion")
+        time.sleep(0.25)
 
 
 def rotation_scripts(cli, targets, *, require_marker):
@@ -136,6 +168,7 @@ def rotation_evidence(before_log, after_log, node, targets):
                 store=path,
                 store_id=new["store_id"],
                 envelope_sha256=new["sha256"],
+                envelope_cipher=new["envelope_cipher"],
                 wrapping_key_id=new["wrapping_key_id"],
                 old_key_rejected=True,
                 key_dependency=new["key_dependency"],
@@ -168,11 +201,7 @@ def verify_restarts(report, voters):
             raise ValueError("invalid restart PVC inventory")
         claims[voter] = claim
         binding = restart.get("checkpoint_sha256")
-        if (
-            not isinstance(binding, str)
-            or not re.fullmatch("[0-9a-f]{64}", binding)
-            or binding in bindings
-        ):
+        if not valid_source_pin(binding) or binding in bindings:
             raise ValueError("invalid rotation checkpoint binding")
         bindings.add(binding)
         for field in ("inventory_pod_uid", "interrupted_pod_uid", "resumed_pod_uid"):
@@ -189,26 +218,136 @@ def verify_restarts(report, voters):
             or {str(k): v for k, v in observed.items()} != expected
         ):
             raise ValueError("restart PVC inventory changed")
+    return claims
 
 
 def binary_digest(value):
-    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
-        raise ValueError("expected a lowercase SHA-256 binary digest")
+    if not valid_source_pin(value):
+        raise ValueError("expected a nonzero lowercase SHA-256 digest")
     return value
 
 
+def _count(row, field, expected):
+    if type(row.get(field)) is not int or row[field] != expected:
+        raise ValueError(f"unexpected kind {field}")
+
+
+def _verify_lite(report):
+    archive = report["archive"]
+    file = report["file_protection"]
+    restore = report["lite_restore"]
+    EnvelopeDependency.read(archive, "afe", required=True)
+    EnvelopeDependency.read(file, "aflite", required=True)
+    if (
+        archive["payload_format"] not in PLAIN_AFE_PAYLOADS
+        or archive_ciphers(archive) is None
+        or type(archive["size_bytes"]) is not int
+        or archive["size_bytes"] <= 0
+        or archive["wrapping_key_id"] != "replacement"
+        or binary_digest(archive["sha256"]) != report["archive_sha256"]
+        or not valid_lite_recovery(file)
+        or file["documents"] != 1
+        or file["wrapping_key_id"] != "destination"
+        or restore["file_key_required"] is not True
+        or not valid_lite_recovery(restore["file_protection"])
+        or restore["file_protection"] != file
+        or binary_digest(restore["document_sha256"]) != report["document_sha256"]
+    ):
+        raise ValueError("inconsistent kind Lite recovery")
+
+
+def _verify_volumes(report, claims):
+    copies = report["volumes"]
+    if not isinstance(copies, list) or len(copies) != len(claims):
+        raise ValueError("incomplete volume recovery")
+    # A replacement must be distinct from every source, including the
+    # sources of other voters. Check physical volumes independently of PVCs.
+    string_set([row[k] for row in copies for k in ("source_uid", "restored_uid")])
+    string_set([row[k] for row in copies for k in ("source_volume", "restored_volume")])
+    string_set([binary_digest(row["sha256"]) for row in copies])
+    for row in copies:
+        voter = row["voter"]
+        if type(voter) is not int or claims.get(voter) != row["source_uid"]:
+            raise ValueError("volume source differs from rotation PVC")
+        if (
+            type(row.get("archive_bytes")) is not int
+            or not VOLUME_OVERHEAD
+            < row["archive_bytes"]
+            <= VOLUME_LIMIT + VOLUME_OVERHEAD
+        ):
+            raise ValueError("incomplete sealed volume")
+    _count(
+        report,
+        "restored_envelopes",
+        len(report["rotations"]) + len(report["catalog_rotations"]),
+    )
+    _count(report, "post_restore_writes", 1)
+
+
+def _verify_fleet(report, audit):
+    catalog = audit == "kind-catalog-rotation"
+    volumes = audit == "kind-volume-recovery"
+    order = [1, 2, 3] if catalog else [4, 5, 6, 1, 2, 3]
+    claims = verify_restarts(report, order)
+    verify_receipts(report)
+    cold = report["cold_catalog"]
+    if cold["pvc_uids"] != [claims[n] for n in (1, 2, 3)]:
+        raise ValueError("cold catalog PVC inventory changed")
+    _count(report, "offline_writes", 3)
+    # The fixture commits once before rotation and twice per data voter
+    # (catalog voter for the catalog-only drill), then once after recovery.
+    for index, (check, voter) in enumerate(
+        zip(report["rolling_checks"], order, strict=True)
+    ):
+        _count(check, "voter", voter)
+        committed = 1 + 2 * min(index + 1, 3)
+        _count(check, "tables", committed if catalog else 1)
+        if not catalog:
+            _count(check, "group", report["group"])
+            _count(check, "local_rows_per_voter", committed)
+    _count(cold, "tables", 7 if catalog else 1)
+    if catalog:
+        if report["backend"] != "quepaxa-catalog":
+            raise ValueError("unexpected catalog backend")
+        _count(report, "catalog_writes", 8)
+        return
+    for row, voter in zip(report["isolated_reopens"], (4, 5, 6), strict=True):
+        _count(row, "voter", voter)
+        _count(row, "local_rows", 7)
+        if row["pvc_uid"] != claims[voter]:
+            raise ValueError("isolated recovery PVC changed")
+    _count(report, "post_recovery_writes", 1)
+    _count(report, "writes", 9 if volumes else 8)
+    if volumes:
+        _verify_volumes(report, claims)
+    elif any(
+        field in report
+        for field in ("volumes", "post_restore_writes", "restored_envelopes")
+    ):
+        raise ValueError("unexpected volume recovery evidence")
+
+
 def qualify_report(report, expected):
-    """Require the observed pod binary to match the external build pin."""
-    if report.get("status") != "verified":
+    """Validate the observed build and reconcile each stage of the local drill."""
+    if not isinstance(report, dict) or report.get("status") != "verified":
         raise ValueError("incomplete kind recovery drill")
-    audit = report.get("audit")
-    if audit == "kind-catalog-rotation":
-        verify_restarts(report, range(1, 4))
-    elif audit in ("kind-data-rotation", "kind-volume-recovery"):
-        verify_restarts(report, range(1, 7))
     observed = binary_digest(report.get("binary_sha256"))
     if expected is not None and observed != binary_digest(expected):
         raise ValueError("kind recovery ran against a different Antfly binary")
+    audit = report.get("audit")
+    try:
+        if audit == "kind-lite-recovery":
+            _verify_lite(report)
+        elif audit in (
+            "kind-catalog-rotation",
+            "kind-data-rotation",
+            "kind-volume-recovery",
+        ):
+            _verify_fleet(report, audit)
+        else:
+            raise ValueError("unknown kind recovery drill")
+    except (KeyError, TypeError, AttributeError, IndexError) as exc:
+        raise ValueError("malformed kind recovery report") from exc
 
 
 def main(drill):
@@ -237,3 +376,39 @@ def main(drill):
             started_at=started, completed_at=audit_timestamp(), environment="kind"
         )
         print(json.dumps(report, sort_keys=True))
+
+
+def replay(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Reconcile a saved local kind report against its expected drill and build."
+    )
+    parser.add_argument("report", type=Path)
+    parser.add_argument("--binary-sha256", required=True, type=binary_digest)
+    parser.add_argument("--audit", required=True)
+    args = parser.parse_args(argv)
+    try:
+        with args.report.open() as source:
+            report = json.load(source, object_pairs_hook=unique_fields)
+        qualify_report(report, args.binary_sha256)
+        if (
+            report["audit"] != args.audit
+            or report.get("environment") != "kind"
+            or timestamp(report.get("started_at"))
+            > timestamp(report.get("completed_at"))
+        ):
+            raise ValueError("unexpected kind drill or time interval")
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    print(
+        json.dumps(
+            {
+                "audit": args.audit,
+                "binary_sha256": args.binary_sha256,
+                "status": "consistent",
+            }
+        )
+    )
+
+
+if __name__ == "__main__":
+    replay()

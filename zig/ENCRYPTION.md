@@ -11634,8 +11634,30 @@ uv run --no-project --python 3.12 python scripts/kind_encrypted_recovery.py --cl
 uv run --no-project --python 3.12 python scripts/kind_encrypted_voters.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256"
 uv run --no-project --python 3.12 python scripts/kind_encrypted_data.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256"
 uv run --no-project --python 3.12 --with cryptography python scripts/kind_encrypted_volumes.py \
-  --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256"
+  --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256" >kind-volumes.json
+PYTHONPATH=scripts uv run --no-project --python 3.12 python -m recovery.kind \
+  kind-volumes.json --audit kind-volume-recovery --binary-sha256 "$binary_sha256"
 ```
+
+Save stdout separately from progress messages on stderr. The last command
+rechecks a single JSON report offline against the separately supplied build
+digest and drill name. It also accepts `kind-lite-recovery`,
+`kind-catalog-rotation` and `kind-data-rotation` for the corresponding
+drills. It rejects duplicate fields and mismatched recovery stages. A
+`consistent` result establishes internal agreement only. Preserve reports
+in a trusted location and authenticate their provenance separately. The
+verifier cannot establish freshness, independently identify a deployed
+cluster or authorize key retirement from this evidence.
+
+[Rotation receipt verification](../scripts/recovery/kind_receipts.py)
+reconstructs the expected store paths and owners for each voter. It checks
+the shared WAL incarnation, application and group, the per-voter root,
+the successor key references and the old-key rejection results. It rejects
+duplicates across the catalog and data inventory. At cold reopen the drill
+derives each data root from its on-disk checkpoint and compares the owner
+and envelope hash with the rotation receipt. The volume report also
+links every source PVC to the rolling inventory and requires distinct
+replacement claims, physical volumes and sealed archive digests.
 
 The stripped Debug Linux arm64 binary with SHA-256 prefix
 `ac7a6f05c90b` passed the Lite drill on a three-node kind cluster with
@@ -11783,15 +11805,19 @@ read-only mounts in helper pods without database keys to capture the
 offline files with GNU tar and gzip. The local runner seals each copy
 with AES-256-GCM before writing it to a temporary directory outside
 Kubernetes. It binds the cluster incarnation, voter and source PVC UID
-to each copy. It authenticates and compares all six copies before
-deleting the synthetic claims. Each new PVC must have a new UID and
+to each copy. Capture has a 90-second deadline covering both reads and
+producer exit. The runner releases each compressed input before reopening
+the sealed copy and compares plaintext digests. Before deleting any
+claim, it rechecks all six archive lengths and digests and the complete
+PVC-to-volume mapping. Each deletion carries a UID precondition. Each new PVC must have a new UID and
 bind to a different physical volume from every source. Restore helpers
 follow the same per-role pod anti-affinity as the database processes.
 This puts the three catalog volumes on distinct nodes and does the
 same for the three data volumes when using local-path storage.
 The drill verifies the extracted files against the authenticated copy
 before launching the catalog and then the data voters. It checks local
-reads and requires another write to reach all three projections.
+reads and requires another write to reach all three projections. It
+checks all restored PVC and volume bindings before and after that write.
 
 These physical copies are disposable test fixtures bounded to 128 MiB
 compressed per voter. The archive key lives only in the running test.
@@ -11799,6 +11825,16 @@ The drill retains the namespace, services, identity Secrets and current
 keyrings. It tests loss of all six database volumes within that cluster.
 Portable backup compatibility, long-term key escrow and recovery in a
 new Kubernetes cluster require separate evidence.
+
+The local helper sizes its read from the open archive and checks for
+truncation and growth. On Python 3.12 with cryptography 51.0.1,
+`tracemalloc` around `unseal` and a plaintext digest measured peak
+Python allocations of 2, 32, 128 and 256 MiB for synthetic payloads
+of 1, 16, 64 and 128 MiB respectively. Requesting the full fixture
+limit on every read had reserved 128 MiB even for a 1 MiB payload.
+This measurement excludes subprocesses, native library allocations
+and the database engine. The helper still holds a complete ciphertext
+and plaintext during decryption.
 
 Stripped Linux arm64 Debug package `615c5863fcb1` passed the Lite drill
 and both rolling drills. The six catalog and fifteen data stores
