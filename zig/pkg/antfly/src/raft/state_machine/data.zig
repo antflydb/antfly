@@ -88,7 +88,7 @@ pub const DataStateMachine = struct {
         }
         if (!apply_owned_projection and committed_entries.len > 0) {
             if (self.snapshot_builder) |snapshot_builder| {
-                const payload = try mod.encodeCommittedEntries(self.alloc, committed_entries);
+                const payload = try @import("entries.zig").encodeCommittedEntries(self.alloc, committed_entries);
                 defer self.alloc.free(payload);
                 snapshot_builder.applyBatch(.{
                     .group_id = group_id,

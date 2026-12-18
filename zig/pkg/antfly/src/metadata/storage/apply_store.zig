@@ -77680,7 +77680,7 @@ const MetadataReplayTest = struct {
     const incarnation = "11111111111111111111111111111111".*;
 
     fn apply(store: *ApplyStore, group: u64, entries: []const raft_engine.core.Entry) !CommittedApplyOutcome {
-        const encoded = try replication_apply.encodeCommittedEntries(alloc, entries);
+        const encoded = try @import("../../raft/state_machine/entries.zig").encodeCommittedEntries(alloc, entries);
         defer alloc.free(encoded);
         return try store.applyCommittedBatch(group, entries[entries.len - 1].index, encoded);
     }
@@ -86820,7 +86820,7 @@ test "SQL GIN invalid incoming schema is a deterministic refusal without blockin
                 .{ .upsert_table = bad },
                 .{ .upsert_table = .{ .table_id = 999, .name = "disjoint" } },
             };
-            var entries: [commands.len]@import("raft_engine").core.Entry = undefined;
+            var entries: [commands.len]replication_apply.DecodedCommittedEntry = undefined;
             for (commands, &entries, 0..) |command, *entry, i| entry.* = .{ .term = 1, .index = 1 + i, .entry_type = .normal, .data = try encodeTransitionCommand(scratch, command) };
             try store.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = commands.len, .entries_bytes = try replication_apply.encodeCommittedEntries(scratch, &entries) });
         }

@@ -2865,7 +2865,7 @@ pub const RaftTableApplyStateMachine = struct {
     fn projectOrdinaryEntry(self: *RaftTableApplyStateMachine, group_id: u64, entry: raft_engine.core.Entry) !void {
         if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
         const projection = self.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
-        const entries = try @import("../replication/application.zig").encodeCommittedEntries(self.alloc, &.{entry});
+        const entries = try @import("../raft/state_machine/entries.zig").encodeCommittedEntries(self.alloc, &.{entry});
         defer self.alloc.free(entries);
         projection.applyBatch(group_id, entry.index, entries) catch |err| return QuePaxaResults.normalizeProjectionRetry(err);
     }

@@ -3922,6 +3922,27 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     var full_cluster_vopr_consumer_mod_copies: std.AutoHashMap(*std.Build.Module, *std.Build.Module) = .init(b.allocator);
     const full_cluster_vopr_consumer_mod = @import("../../../build_support/antfly/test_partitions.zig").cloneModule(b, antfly_test_mod, &full_cluster_vopr_consumer_mod_copies);
     @import("../../../build_support/embedded/source_owner.zig").adopt(full_cluster_vopr_consumer_mod);
+    const frame_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/replication_application_test_root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = options.strip,
+    });
+    frame_mod.addImport("raft_engine", raft_engine_mod);
+    frame_mod.addImport("replication_checkpoint", antfly_imports.replication_checkpoint);
+    const frame_filters = [_][]const u8{
+        "single committed commands preserve the Ready batch frame",
+        "committed frames reject unknown entry kinds and truncated payloads",
+        "committed frames preserve every Raft Ready tag and byte offset",
+    };
+    const frame_tests = b.addTest(.{
+        .name = "replication-application-frame-tests",
+        .root_module = frame_mod,
+        .filters = &frame_filters,
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const frame_run = @import("../../../build_support/antfly/test_support.zig").addCuratedTestRunArtifact(b, frame_tests, &frame_filters);
+    b.step("replication-application-frame-test", "Verify shared command framing and Raft byte compatibility").dependOn(&frame_run.step);
     const raft_unit_default_filters = [_][]const u8{ "raft.", "trace files preserve overlapping producers" };
     const raft_unit_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -7444,6 +7465,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-standalone-staged-restore-test", "Run shared standalone restore authority and mixed import regressions").dependOn(&run_standalone_restore_tests.step);
 
     const raft_test_step = b.step("antfly-raft-test", "Run raft integration unit tests");
+    raft_test_step.dependOn(&frame_run.step);
     raft_test_step.dependOn(&run_raft_unit_tests.step);
     raft_test_step.dependOn(&run_raft_read_gate_tests.step);
     raft_test_step.dependOn(&run_raft_runtime_tests.step);

@@ -33,6 +33,7 @@ const resource_manager_mod = @import("antfly_local_sources").storage_resource_ma
 const raft_storage_mod = @import("../../raft/storage/mod.zig");
 const wal_replica_state_mod = @import("../../raft/storage/wal_replica_state.zig");
 const shard_mod = @import("antfly_local_sources").storage_shard;
+const raft_entries = @import("../../raft/state_machine/entries.zig");
 const replication_apply = @import("../../replication/application.zig");
 const consensus_handoff = @import("../../replication/handoff.zig");
 const shard_state_store = @import("shard_state_store.zig");
@@ -2172,12 +2173,7 @@ pub const ApplyStore = struct {
         const progress = (try self.ensureLoaded(shard, group_id)) orelse return error.MissingHandoffOrigin;
         const owner = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingHandoffOrigin;
         if (progress.commit_index >= entry.index) {
-            const resolved = try self.readResolvedRowOutcome(&owner.store, group_id, .{
-                .term = entry.term,
-                .index = entry.index,
-                .entry_type = entry.entry_type,
-                .data = entry.data,
-            });
+            const resolved = try self.readResolvedRowOutcome(&owner.store, group_id, raft_entries.project(entry));
             const result = if (resolved.rejection()) |encoded| blk: {
                 if (encoded.len != @sizeOf(@FieldType(return_outcome.RowResult, "bytes"))) return error.ConflictingDataApplyBatch;
                 break :blk return_outcome.RowResult{ .bytes = encoded[0..5].* };
@@ -2260,7 +2256,7 @@ pub const ApplyStore = struct {
         if (group_id == 0 or entry.index == 0 or entry.term == 0 or entry.entry_type != .normal or !self.native_source_delegate or self.no_sync)
             return error.InvalidResolvedRowProjection;
         if (outcome.bytes[0] == 0 or outcome.bytes[0] > outcome.bytes.len) return error.InvalidResolvedRowProjection;
-        const bytes = try replication_apply.encodeCommittedEntries(self.alloc, &.{entry});
+        const bytes = try replication_apply.encodeSingleCommand(self.alloc, entry.term, entry.index, entry.data);
         defer self.alloc.free(bytes);
         try self.writeBatchWithRowOutcome(group_id, entry.index, bytes, outcome, receipt);
     }
@@ -2297,12 +2293,7 @@ pub const ApplyStore = struct {
             return null;
         }
         const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.ConflictingDataApplyBatch;
-        return try self.readResolvedRowOutcome(&group_store.store, group_id, .{
-            .term = entry.term,
-            .index = entry.index,
-            .entry_type = entry.entry_type,
-            .data = entry.data,
-        });
+        return try self.readResolvedRowOutcome(&group_store.store, group_id, raft_entries.project(entry));
     }
 
     fn validateRowsBeforeNative(self: *ApplyStore, store: *docstore.DocStore, group_id: u64, rows: db_types.BatchRequest) !void {
@@ -2760,7 +2751,7 @@ pub const ApplyStore = struct {
     const AppliedEntryIdentity = struct {
         term: u64,
         index: u64,
-        entry_type: raft_engine.core.types.EntryType,
+        entry_type: replication_apply.EntryKind,
         data: []const u8,
     };
 
@@ -3815,7 +3806,7 @@ test "data raft fresh return receipt survives reopen and cannot disappear from s
         const previous = try store.snapshotBuilder().buildSnapshot(a, group);
         errdefer a.free(previous);
 
-        const plain = try replication_apply.encodeCommittedEntries(a, &.{entry});
+        const plain = try raft_entries.encodeCommittedEntries(a, &.{entry});
         defer a.free(plain);
         try std.testing.expectError(error.InvalidReplicatedBatch, store.writeBatch(group, entry.index, plain));
         try std.testing.expectEqual(@as(u64, 1), (try store.latestBatch(group)).?.commit_index);
@@ -3907,7 +3898,7 @@ test "data raft resolved row projection records rejects with the original positi
     try std.testing.expectEqualStrings("retained", rows[0].key);
 
     const legacy_group = group + 1;
-    const ordinary = try replication_apply.encodeCommittedEntries(a, &.{first});
+    const ordinary = try raft_entries.encodeCommittedEntries(a, &.{first});
     defer a.free(ordinary);
     try store.writeBatch(legacy_group, first.index, ordinary);
     try std.testing.expectError(error.ConflictingDataApplyBatch, store.resolvedRowOutcome(legacy_group, first));
@@ -6071,7 +6062,7 @@ test "data raft split cursors are stable across apply batching and acknowledge s
     });
     defer std.testing.allocator.free(acknowledgement);
 
-    const entries = [_]raft_engine.core.Entry{
+    const entries = [_]replication_apply.DecodedCommittedEntry{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range:doc:a:doc:z") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = prepare },
         .{ .term = 1, .index = 3, .entry_type = .normal, .data = start },
@@ -6126,13 +6117,13 @@ test "data raft apply store recovers exact split replay after injected projectio
         },
     });
     defer std.testing.allocator.free(prepare);
-    const range_entry = raft_engine.core.Entry{
+    const range_entry = replication_apply.DecodedCommittedEntry{
         .term = 1,
         .index = 1,
         .entry_type = .normal,
         .data = @constCast("range:doc:a:doc:z"),
     };
-    const prepare_entry = raft_engine.core.Entry{
+    const prepare_entry = replication_apply.DecodedCommittedEntry{
         .term = 1,
         .index = 2,
         .entry_type = .normal,
