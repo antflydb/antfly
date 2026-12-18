@@ -860,7 +860,10 @@ test "public graph metric borrowed wire bounded projection writer response memor
     const opts: types.LookupOptions = .{ .fields = &.{"values"}, .include_all_fields = false };
     var previous_retained: usize = 0;
     for (0..2) |mode| {
-        var counted: Counter = .{ .backing = a, .limit = 8 * 1024 * 1024 };
+        // Arena nodes grow in place only when the backing layout allows,
+        // which varies by platform; refusing resizes keeps modes comparable.
+        var no_resize = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+        var counted: Counter = .{ .backing = no_resize.allocator(), .limit = 8 * 1024 * 1024 };
         var output = std.heap.ArenaAllocator.init(counted.allocator());
         var scratch = std.heap.ArenaAllocator.init(a);
         var body_bytes: usize = 0;
@@ -905,7 +908,10 @@ test "public graph metric borrowed wire bounded native projection scratch respon
     const row = try ProbeCodec.ordinalRowViewTrusted(encoded, table, &layout);
     var previous_retained: usize = 0;
     for (0..2) |mode| {
-        var counted: Counter = .{ .backing = a, .limit = 8 * 1024 * 1024 };
+        // Arena nodes grow in place only when the backing layout allows,
+        // which varies by platform; refusing resizes keeps modes comparable.
+        var no_resize = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+        var counted: Counter = .{ .backing = no_resize.allocator(), .limit = 8 * 1024 * 1024 };
         var output = std.heap.ArenaAllocator.init(counted.allocator());
         var scratch = std.heap.ArenaAllocator.init(a);
         var body_bytes: usize = 0;
@@ -1179,5 +1185,8 @@ test "api query contract public selector strips private roots with one array pro
         }
     };
     try Fixture.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+    // Growing writers resize in place only when the backing layout allows,
+    // which varies by build mode; refusing resizes keeps counts exact.
+    var no_resize = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(no_resize.allocator(), Fixture.run, .{});
 }

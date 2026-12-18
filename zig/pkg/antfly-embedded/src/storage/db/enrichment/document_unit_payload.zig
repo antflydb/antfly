@@ -537,7 +537,10 @@ test "ordered artifact inventory typed unit payload owns fields and authenticate
             try std.testing.expectEqualDeep(original, result.unit);
         }
     };
-    try std.testing.checkAllAllocationFailures(alloc, Check.run, .{ unit, identity });
+    // Refuse in-place resizes: whether they succeed depends on the backing
+    // layout, which varies by build mode, and would change the counts.
+    var no_resize = std.testing.FailingAllocator.init(alloc, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(no_resize.allocator(), Check.run, .{ unit, identity });
     var wrong = identity;
     wrong.document = "other";
     try std.testing.expectError(error.InvalidDocumentExtractionManifest, decodeAlloc(alloc, raw, wrong));
