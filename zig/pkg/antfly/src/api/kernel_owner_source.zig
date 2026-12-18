@@ -1568,6 +1568,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     row_policy_authority_issuer: ?[]const u8 = null,
     group_visible_root_generation: ?table_reads.GroupVisibleRootGenerationSource = null,
     transaction_recovery_source: ?transaction_recovery_source.Source = null,
+    timeline_recovery: ?TimelineRecovery = null,
     restore_descriptor_recovery: ?RestoreDescriptorRecovery = null,
     document_child_range_dispatch_source: ?table_write_source.TableWriteSource = null,
     resolution_candidate_source: ?runtime_callbacks.CandidateSource = null,
@@ -2134,6 +2135,37 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) *ProvisionedKernelOwnerSource {
         self.read_safety_barrier = read_safety_barrier;
         return self;
+    }
+
+    /// Install before opening any owners. Never resolve routes, issue RPCs
+    /// or wait for queue space under the recovery lease. Copy the table name
+    /// before returning and revalidate the leader and decision on dequeue.
+    pub const TimelineRecovery = struct {
+        ptr: *anyopaque,
+        submit: *const fn (*anyopaque, []const u8, [16]u8, [16]u8, [16]u8, abi.StatementParticipantResult, u64) anyerror!void,
+        cancelled: ?*const std.atomic.Value(bool) = null,
+    };
+
+    pub fn withTimelineRecovery(self: *ProvisionedKernelOwnerSource, port: ?TimelineRecovery) *ProvisionedKernelOwnerSource {
+        self.timeline_recovery = port;
+        return self;
+    }
+
+    fn enqueueTimelineRecovery(ptr: ?*anyopaque, request: *const abi.StatementParticipantRequest, decision: *const abi.StatementParticipantResult, retry_cut: u64) callconv(.c) abi.Status {
+        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const port = self.timeline_recovery orelse return .invalid_argument;
+        if (request.version != abi.abi_version) return .invalid_abi;
+        if (request.table_name.len == 0 or request.table_name.ptr == null or
+            std.mem.allEqual(u8, &request.lineage, 0) or std.mem.allEqual(u8, &request.domain, 0) or
+            decision.ordinal != 0 or decision.phase == .absent)
+            return .invalid_argument;
+        if ((decision.phase == .begun or decision.phase == .prepared) and (decision.created_at == 0 or retry_cut != 0))
+            return .invalid_argument;
+        decision.validate(request.group_id) catch return .invalid_argument;
+        if (port.cancelled) |stop| if (stop.load(.acquire)) return transactionRecoveryStatus(error.Cancelled);
+        port.submit(port.ptr, request.table_name.slice(), request.id, request.lineage, request.domain, decision.*, retry_cut) catch |err|
+            return transactionRecoveryStatus(err);
+        return .ok;
     }
 
     pub fn withTransactionRecoverySource(
@@ -3203,7 +3235,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var lease = try self.acquireOrderedApplyLease(alloc, group, record.table, record.descriptor, false, record.installed);
         defer lease.deinit();
         const timeline = try lease.owner().timelineOwner(record.table, group);
-        _ = try install.applyReplica(alloc, member, timeline);
+        try install.replayReplica(alloc, member, timeline);
         lease.entry.apply_handoff_until_ns.store(0, .release);
     }
 
@@ -5599,7 +5631,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         const source = self.transaction_recovery_source orelse return .{};
         const options = source.options();
         if (!options.enabled) return .{};
+        const notify = options.replicated_metadata and self.timeline_recovery != null;
         return .{
+            .timeline_ctx = if (notify) self else null,
+            .enqueue_timeline_fn = if (notify) enqueueTimelineRecovery else null,
             .enabled = 1,
             .lease_owned = @intFromBool(options.lease_owned),
             .replicated_metadata = @intFromBool(options.replicated_metadata),
@@ -5969,6 +6004,53 @@ pub const ProvisionedKernelOwnerSource = struct {
         return self.borrowObservation(group_id, table_name, descriptor);
     }
 
+    /// Metadata owns the admission fence. Rejoin the native owner on each
+    /// observation without holding a lease across RPCs or proposal locks.
+    pub const StatementVerifier = struct {
+        const visibility = @import("antfly_local_sources").storage_db_apply_receipts.visibility;
+        source: *ProvisionedKernelOwnerSource,
+        group: u64,
+        table: []const u8,
+        descriptor: LoadedDescriptor,
+        deadline: u64,
+
+        fn acquireOwner(self: StatementVerifier) !Lease {
+            const controls = ReadControls{ .execution_deadline_ns = self.deadline, .recovery = .join };
+            try controls.check();
+            var held = try self.source.acquireWithControls(self.group, self.table, controls);
+            errdefer held.deinit();
+            lock(&self.source.mutex.state);
+            defer self.source.mutex.unlock();
+            if (!residentObservationMatches(held.entry, &self.descriptor))
+                return error.InvalidTimelineOwner;
+            return held;
+        }
+
+        pub fn statementBinding(self: StatementVerifier) !visibility.Binding {
+            var held = try self.acquireOwner();
+            defer held.deinit();
+            return (try held.owner().timelineOwner(self.table, self.group)).binding;
+        }
+
+        pub fn verifyOrderedTimelineBaseline(self: StatementVerifier, entry: visibility.Entry, instant: @FieldType(visibility.Progress, "closed"), bounds: [32]u8) !visibility.InstalledBaseline {
+            var held = try self.acquireOwner();
+            defer held.deinit();
+            const timeline = try held.owner().timelineOwner(self.table, self.group);
+            return timeline.verifyOrderedTimelineBaseline(entry, instant, bounds);
+        }
+
+        pub fn predecessor(self: StatementVerifier) !u64 {
+            var held = try self.acquireOwner();
+            defer held.deinit();
+            const timeline = try held.owner().timelineOwner(self.table, self.group);
+            return timeline.predecessor();
+        }
+    };
+
+    pub fn statementVerifier(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, deadline: u64) StatementVerifier {
+        return .{ .source = self, .group = group, .table = table, .descriptor = descriptor, .deadline = deadline };
+    }
+
     pub const StatementObservation = struct {
         progress: @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe,
         participant: ?abi.StatementParticipantResult = null,
@@ -5984,7 +6066,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         {
             lock(&self.mutex.state);
             defer self.mutex.unlock();
-            if (lease.entry.frozen_population_scope != null or !residentObservationMatches(lease.entry, &descriptor)) return error.InvalidTimelineOwner;
+            if (!residentObservationMatches(lease.entry, &descriptor)) return error.InvalidTimelineOwner;
         }
         const timeline = try lease.owner().timelineOwner(table, group);
         const progress = try timeline.probeTimeline(lineage) orelse return error.MissingTimelineBaseline;
@@ -11191,6 +11273,41 @@ test "publication cancellation and timeout release admission without invalidatin
         var replacement = try source.acquireDescriptor(1, "docs", path, descriptor);
         defer replacement.deinit();
     }
+}
+
+test "owner timeline queue preserves retirement and refuses cancelled or malformed notifications" {
+    const Recorder = struct {
+        count: usize = 0,
+        fn submit(ptr: *anyopaque, table: []const u8, id: [16]u8, lineage: [16]u8, domain: [16]u8, state: abi.StatementParticipantResult, retry_cut: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expect(id[0] == 4 and lineage[0] == 5 and domain[0] == 6);
+            try std.testing.expect(state.retired == 1 and state.groups[1] == 12 and retry_cut == 43);
+            self.count += 1;
+        }
+    };
+    var stop = std.atomic.Value(bool).init(false);
+    var recorder: Recorder = .{};
+    var owner: ProvisionedKernelOwnerSource = undefined;
+    _ = owner.withTimelineRecovery(.{ .ptr = &recorder, .submit = Recorder.submit, .cancelled = &stop });
+    const request = abi.StatementParticipantRequest{
+        .table_name = .fromSlice("docs"),
+        .group_id = 11,
+        .id = @splat(4),
+        .lineage = @splat(5),
+        .domain = @splat(6),
+    };
+    var state: abi.StatementParticipantResult = .{ .count = 2, .timestamp = 42, .phase = .aborted, .certified = 1, .retired = 1 };
+    state.groups[0] = 11;
+    state.groups[1] = 12;
+    const notify = ProvisionedKernelOwnerSource.enqueueTimelineRecovery;
+    try std.testing.expectEqual(abi.Status.ok, notify(&owner, &request, &state, 43));
+    state.groups[1] = 11;
+    try std.testing.expectEqual(abi.Status.invalid_argument, notify(&owner, &request, &state, 43));
+    state.groups[1] = 12;
+    stop.store(true, .release);
+    try std.testing.expect(notify(&owner, &request, &state, 43) != .ok);
+    try std.testing.expectEqual(@as(usize, 1), recorder.count);
 }
 
 test "owner recovery bulk callback preserves bounded identities and uncertain status" {

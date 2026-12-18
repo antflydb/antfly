@@ -1548,6 +1548,21 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
             .route = route,
         };
     }
+
+    /// Installation precedes the metadata CAS. Derive exactly the epoch
+    /// ordinary writers will see from the same complete sorted ranges.
+    pub fn preparedFence(self: *const @This(), name: []const u8, route: CatalogGroupRoute, timeline: @FieldType(metadata_api.CatalogRouteFence, "statement_timeline"), budget: RoutingBudget) !metadata_api.CatalogRouteFence {
+        if (self.statement_timeline != null or timeline == null or !self.coversKeyspace()) return error.InvalidTableTransitionFence;
+        const current = findTableByName(self.snapshot.value.tables, name) orelse return error.TableNotFound;
+        if (current.table_id != self.table_id or current.statement_timeline != null) return error.InvalidTableTransitionFence;
+        var projected = current.*;
+        projected.statement_timeline = timeline;
+        var fence = self.fenceForRoute(route);
+        fence.statement_timeline = timeline;
+        fence.topology_epoch = try topologyEpochFromSortedRangesWithBudget(projected, self.ranges, budget);
+        try fence.validate();
+        return fence;
+    }
 };
 
 fn tableRoutingSnapshotFromOwned(
@@ -3674,6 +3689,16 @@ fn consumerTests() type {
                 const left = routing.resolveRouteForKey("a").?;
                 const right = routing.resolveRouteForKey("z").?;
                 try std.testing.expectEqual(@as(u64, 7001), left.group_id);
+                const realm: [32]u8 = @splat('a');
+                routing.snapshot.value.metadata_group_id = 3;
+                routing.snapshot.value.metadata_incarnation = realm;
+                const timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(realm, 7, 2);
+                const install = try routing.preparedFence("docs", left, timeline, .{});
+                var published = State.tables[0];
+                published.statement_timeline = timeline;
+                try std.testing.expect(install.topology_epoch != routing.topology_epoch);
+                try std.testing.expectEqual(topologyEpochFromSortedRanges(published, routing.ranges), install.topology_epoch);
+                try std.testing.expect(routing.fenceForRoute(left).statement_timeline == null);
                 try std.testing.expectEqual(@as(u64, 71), left.identity_namespace.range_id);
                 try std.testing.expectEqual(@as(u64, 7002), right.group_id);
                 try std.testing.expectEqual(@as(u64, 72), right.identity_namespace.range_id);

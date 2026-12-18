@@ -5691,6 +5691,7 @@ pub const ProvisionedTableReadSource = struct {
         if (pins.readers.len == 0) return error.CatalogGenerationChanged;
         meta.revision_table_id = pins.readers[0].proof.table_id;
         meta.revision_domain = pins.revision_domain;
+        if (pins.catalog_timeline) meta.statement_read_time = @backingInt(pins.read_time orelse return error.IndexRebuilding);
         var handoff = Handoff{ .cohort = pins, .authority = handle, .request = &req };
         try checkQueryDeadline(req);
         meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));

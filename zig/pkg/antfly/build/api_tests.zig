@@ -1077,6 +1077,16 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     test_imports.configure(b, raft_transition_runtime_docid_test_mod, true, true);
     raft_transition_runtime_docid_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    const statement_admission = b.step("antfly-statement-admission-test", "Verify the installed routing epoch and ordered transaction completion");
+    // The consumer build excludes transaction implementation tests.
+    inline for (.{ api_table_reads_docid_test_mod, write_implementation_module }, .{ &[_][]const u8{"authoritative write routing pins keys and identity"}, &[_][]const u8{ "distributed txn acknowledgement windows", "routed statement abort preserves coordinator" } }) |admission_module, admission_filters| {
+        const focused = b.addTest(.{
+            .root_module = admission_module,
+            .filters = admission_filters,
+            .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        });
+        statement_admission.dependOn(&addFilteredTestRunArtifact(b, focused).step);
+    }
     const api_transactions_docid_tests = b.addTest(.{
         .root_module = api_transactions_docid_test_mod,
         .filters = &.{
@@ -1128,6 +1138,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn propagates one absolute deadline through ambiguous decision recovery",
             "distributed txn participant fanout is bounded and concurrent",
             "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt",
+            "distributed txn acknowledgement windows preserve the abort routing hint only for ordinary aborts",
             "hosted participant bulk acknowledgements use typed transport and only definite legacy fallback",
             "distributed txn bulk acknowledgement codec owns bounded participant identities and restore authority",
             "distributed txn abort fanout preserves durable ordering contact evidence and bounded recovery",

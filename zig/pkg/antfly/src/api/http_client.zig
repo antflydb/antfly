@@ -3625,7 +3625,7 @@ pub const ApiHttpClient = struct {
         body: []const u8,
         timeout_ms: ?u32,
     ) !QueryResponse {
-        return self.fetchGroupTxnStatusImpl(base_uri, group_id, table_name, body, timeout_ms, false);
+        return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .status);
     }
 
     pub const statement_participant_header = "X-Antfly-Statement-Participant";
@@ -3639,17 +3639,21 @@ pub const ApiHttpClient = struct {
         timeout_ms: u32,
     ) !QueryResponse {
         if (self.internal_service == null) return error.Unauthorized;
-        return self.fetchGroupTxnStatusImpl(base_uri, group_id, table_name, body, timeout_ms, true);
+        return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .participant);
     }
 
-    fn fetchGroupTxnStatusImpl(
+    pub fn fetchGroupStatementInstall(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32) !QueryResponse {
+        return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .install);
+    }
+
+    fn fetchGroupTxnControl(
         self: *ApiHttpClient,
         base_uri: []const u8,
         group_id: u64,
         table_name: []const u8,
         body: []const u8,
         timeout_ms: ?u32,
-        statement: bool,
+        operation: enum { status, participant, install },
     ) !QueryResponse {
         const server_budget_ms = if (timeout_ms) |value| blk: {
             if (value <= txn_contract.status_server_response_reserve_ms) return error.Timeout;
@@ -3669,7 +3673,7 @@ pub const ApiHttpClient = struct {
             status_headers[header_count] = .{ .name = txn_contract.status_remaining_ms_header, .value = value };
             header_count += 1;
         }
-        if (statement) {
+        if (operation == .participant) {
             status_headers[header_count] = .{ .name = statement_participant_header, .value = "1" };
             header_count += 1;
         }
@@ -3677,7 +3681,7 @@ pub const ApiHttpClient = struct {
         const suffix = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
             routes.Routes.tables_prefix,
             table_name,
-            routes.Routes.txn_status_suffix,
+            if (operation == .install) routes.Routes.statement_install_suffix else routes.Routes.txn_status_suffix,
         });
         defer self.alloc.free(suffix);
         const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}", .{ routes.Routes.internal_groups_prefix, group_id, suffix });
@@ -3691,6 +3695,7 @@ pub const ApiHttpClient = struct {
             .content_type = "application/json",
             .body = body,
             .headers = headers,
+            .max_response_bytes = if (operation == .install) 1024 else null,
             .timeout_ms = timeout_ms,
         });
         defer resp.deinit(self.alloc);

@@ -4050,6 +4050,11 @@ fn topologyActivationAdmission(service: anytype, bytes: []const u8, readiness: T
     return .{ .readiness = readiness, .source_mutation = false };
 }
 fn prepareCoordinatedDecoderAdmission(service: anytype, commands: []const metadata_storage.TransitionCommand) !CoordinatedDecoderAdmission {
+    return prepareCoordinatedDecoderAdmissionForStatement(service, commands, null);
+}
+
+fn prepareCoordinatedDecoderAdmissionForStatement(service: anytype, commands: []const metadata_storage.TransitionCommand, statement: ?api_operation.RequestContext) !CoordinatedDecoderAdmission {
+    if (statement) |request| try request.ensureActive();
     if (comptime @TypeOf(service.*) == MetadataService or @TypeOf(service.*) == MetadataHttpService) {
         for (commands) |command| try preflightRowPolicyTopologyCommand(service, command);
     }
@@ -4074,10 +4079,16 @@ fn prepareCoordinatedDecoderAdmission(service: anytype, commands: []const metada
     // An ordinary readiness token only covers numeric formats. Preserve
     // the original mixed batch admission, then re-probe the exact same
     // membership before allowing any frontier bytes into the log.
-    const numeric: ?TableTopologyProtocolReadiness = if (required_version == 0) null else try service.cachedCoordinatedDecoderReadiness(required_version);
+    const numeric: ?TableTopologyProtocolReadiness = if (required_version == 0) null else if (comptime @TypeOf(service.*) == MetadataHttpService)
+        try service.probeTopologyDecodersForStatement(statement orelse .{}, required_version, true, true, .{}, statement)
+    else
+        try service.cachedCoordinatedDecoderReadiness(required_version);
     const readiness = if (decoders.required()) blk: {
         if (comptime @TypeOf(service.*) != MetadataHttpService) return error.TableTopologyProtocolUpgradeRequired;
-        const fresh = try service.probeTopologyDecoders(.{ .deadline_ns = platform_time.monotonicNs() +| reallocation_protocol_probe_timeout_ns }, @max(1, required_version), false, false, decoders);
+        var probe = statement orelse api_operation.RequestContext{};
+        const limit = platform_time.monotonicNs() +| reallocation_protocol_probe_timeout_ns;
+        probe.deadline_ns = @min(probe.deadline_ns orelse limit, limit);
+        const fresh = try service.probeTopologyDecodersForStatement(probe, @max(1, required_version), false, false, decoders, if (statement != null) probe else null);
         if (numeric) |prior| if (!tableTopologyReadinessEqual(prior, fresh)) return error.TableTopologyProtocolUpgradeRequired;
         break :blk fresh;
     } else numeric.?;
@@ -9627,11 +9638,22 @@ pub const MetadataHttpService = struct {
         activation_admission: ?CoordinatedDecoderAdmission,
         submitted: ?*bool,
     ) !MetadataProposalReceipt {
-        const decoder = activation_admission orelse try prepareCoordinatedDecoderAdmission(self, &.{command});
+        return self.proposeTransitionCommandWithReceiptForStatement(command, expected_term, activation_admission, submitted, null);
+    }
+
+    fn proposeTransitionCommandWithReceiptForStatement(
+        self: *MetadataHttpService,
+        command: metadata_storage.TransitionCommand,
+        expected_term: ?u64,
+        activation_admission: ?CoordinatedDecoderAdmission,
+        submitted: ?*bool,
+        statement: ?api_operation.RequestContext,
+    ) !MetadataProposalReceipt {
+        const decoder = activation_admission orelse try prepareCoordinatedDecoderAdmissionForStatement(self, &.{command}, statement);
         var owned_legacy_store: ?metadata_table_manager.StoreRecord = null;
         defer if (owned_legacy_store) |record| metadata_table_manager.freeStore(self.alloc, record);
         const safe_command = try runtimeStatusProtocolSafeCommand(self, command, &owned_legacy_store);
-        self.lockRuntime();
+        try self.lockStatementRuntime(statement);
         defer self.unlockRuntime();
         try validateCoordinatedDecoderAdmissionLocked(self, decoder);
         try metadata_storage.validateTransitionCommandDataGroupIds(safe_command);
@@ -9653,6 +9675,7 @@ pub const MetadataHttpService = struct {
         try self.raft.host.http_host.host.prepareProposalReceiptTracking(self.metadata_group_id);
         var accepted_index: ?u64 = null;
         var dispatch_error: ?anyerror = null;
+        if (statement) |request| try checkStatementDeadline(request);
         self.raft.host.http_host.proposeWithReceipt(self.metadata_group_id, encoded, &accepted_index) catch |err| {
             dispatch_error = err;
         };
@@ -9777,6 +9800,381 @@ pub const MetadataHttpService = struct {
         const receipt = try self.proposeTransitionCommandWithReceipt(command);
         try self.waitForTransitionApplied(receipt);
         return receipt;
+    }
+
+    const TimelineActivation = @import("storage/statement_activation.zig");
+
+    pub const StatementInstaller = struct {
+        inspect_local: ?*const fn (*anyopaque, u64, u64, []const u8, u64, [32]u8, u64, bool) anyerror!?TimelineActivation.OwnerProof = null,
+        ptr: *anyopaque,
+        /// The destination must check the digest against a linearizable
+        /// metadata read before installing or reusing a range baseline.
+        deliver: *const fn (*anyopaque, TimelineActivation.Intent, [32]u8, TimelineActivation.Range, api_operation.RequestContext) anyerror!TimelineActivation.Ack,
+    };
+
+    // Only statement activation supplies a normalized platform deadline.
+    // Cancellation callbacks can acquire the Raft mutex themselves, so
+    // sample only the clock after acquisition and immediately before append.
+    fn checkStatementDeadline(request: api_operation.RequestContext) !void {
+        if (request.deadline_io != null) return error.InvalidTableTransitionFence;
+        const deadline = request.deadline_ns orelse return error.InvalidTableTransitionFence;
+        if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
+    }
+
+    fn lockStatementRuntime(self: *MetadataHttpService, statement: ?api_operation.RequestContext) !void {
+        const request = statement orelse return self.lockRuntime();
+        try request.ensureActive();
+        try checkStatementDeadline(request);
+        lockReadinessTransitions(&self.runtime_mutex, .{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation }) catch |err| {
+            try request.ensureActive();
+            return err;
+        };
+        errdefer self.unlockRuntime();
+        try checkStatementDeadline(request);
+    }
+
+    pub fn statementLeaderTerm(self: *MetadataHttpService, request: api_operation.RequestContext) !u64 {
+        try self.lockStatementRuntime(request);
+        defer self.unlockRuntime();
+        const leadership = self.raft.host.http_host.host.raftStatus(self.metadata_group_id) orelse return error.NotLeader;
+        if (leadership.soft.role != .leader or leadership.soft.leader_id != leadership.id) return error.NotLeader;
+        return leadership.hard.current_term;
+    }
+
+    pub fn installationStore(stores: anytype, range: TimelineActivation.Range) !@TypeOf(stores[0]) {
+        const owner = range.placement;
+        var selected: ?@TypeOf(stores[0]) = null;
+        for (stores) |candidate| {
+            if (candidate.store_id != owner.store) continue;
+            if (selected != null or candidate.node_id != owner.node or candidate.replica_root_incarnation != owner.root or
+                !candidate.live or std.mem.allEqual(u8, &candidate.replica_root_public_key, 0))
+                return error.InvalidTimelineOwner;
+            selected = candidate;
+        }
+        return selected orelse error.InvalidTimelineOwner;
+    }
+
+    pub fn deliverRemoteStatement(ptr: *anyopaque, intent: TimelineActivation.Intent, digest: [32]u8, range: TimelineActivation.Range, request: api_operation.RequestContext) anyerror!TimelineActivation.Ack {
+        const self: *MetadataHttpService = @ptrCast(@alignCast(ptr));
+        const deadline = request.deadline_ns orelse return error.InvalidTableTransitionFence;
+        const term = try self.statementLeaderTerm(request);
+        if (self.metadata_group_id != intent.metadata_group) return error.InvalidTableTransitionFence;
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const current = try store.getTable(a, self.metadata_group_id, intent.table) orelse return error.TableNotFound;
+        const stores = try store.listStores(a, self.metadata_group_id);
+        defer store.freeStores(a, stores);
+        const selected = try installationStore(stores, range);
+        if (selected.api_url.len == 0) return error.InvalidTimelineOwner;
+        if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
+        var client = @import("../api/http_client.zig").ApiHttpClient.init(a, self.raft.host.http_host.request_executor);
+        _ = client.withInternalServiceAuth(self.internal_service_secret, self.internal_service_issuer);
+        // Reserve time for discovering a replacement when the old node is down.
+        const now = platform_time.monotonicNs();
+        const attempt_deadline = now +| @min(2 * std.time.ns_per_s, (deadline -| now) / 2);
+        const ack = try @import("../api/distributed_txn.zig").fetchStatementInstall(&client, selected.api_url, range.group, current.name, intent.table, digest, attempt_deadline);
+        try ack.verify(digest, range, selected.replica_root_public_key);
+        if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
+        return ack;
+    }
+
+    /// The scan is a hint. Re-read the plan under current authority before
+    /// proposing anything, including on a metadata-only replacement node.
+    pub fn resumePreparedStatement(self: *MetadataHttpService, after: *u64, installer: StatementInstaller) !void {
+        const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+        const request = api_operation.RequestContext{ .deadline_ns = deadline };
+        _ = self.statementLeaderTerm(request) catch |err| switch (err) {
+            error.NotLeader => return,
+            else => return err,
+        };
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const table = try store.nextPendingStatement(self.metadata_group_id, after, .{ .deadline_ns = deadline }) orelse {
+            // Exercise the real maintenance driver only in an explicitly
+            // selected isolated cluster. Existing work always takes priority.
+            const name = if (@hasDecl(@import("root"), "statement_qualification_table")) @import("root").statement_qualification_table else "";
+            if (comptime name.len != 0) try self.startQualifiedStatement(name, installer, deadline);
+            return;
+        };
+        // Bound scanning independently of delivery. Restarting at range zero
+        // with a fixed five-second limit starves even healthy large covers.
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const bytes = try store.getStatementPreparationWithBudget(a, self.metadata_group_id, table, .{ .deadline_ns = deadline }) orelse return;
+        const plan = try TimelineActivation.decode(a, TimelineActivation.Intent, bytes);
+        if (plan.ranges.len == 0 or plan.ranges.len > 4096) return error.InvalidTableTransitionFence;
+        const allowance = @as(u64, @intCast(plan.ranges.len)) * 2 * std.time.ns_per_s;
+        try self.runStatementActivation(table, null, installer, .{ .deadline_ns = deadline +| allowance });
+    }
+
+    fn startQualifiedStatement(self: *MetadataHttpService, name: []const u8, installer: StatementInstaller, deadline: u64) !void {
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const group = self.metadata_group_id;
+        const view = try store.captureCatalogTableProjection(scratch.allocator(), group, name, deadline);
+        if (view.tables.len != 1 or view.ranges.len == 0 or view.ranges.len > 4096) return;
+        const record = try store.getTable(scratch.allocator(), group, view.tables[0].table_id) orelse return;
+        if (record.statement_timeline != null or !std.mem.eql(u8, record.name, name)) return;
+        const fence = try store.getTableTransitionFence(group, record.table_id);
+        if (fence.active_count != 0) return;
+        const incarnation = (try store.statementProtocol(group, .{ .deadline_ns = deadline })).incarnation orelse return error.MissingMetadataIncarnation;
+        try self.runStatementActivation(record.table_id, .{
+            .incarnation = incarnation,
+            .generation = fence.generation,
+            .definition = metadata_table_manager.tableDefinitionFingerprint(record),
+        }, installer, .{ .deadline_ns = deadline +| @as(u64, @intCast(view.ranges.len)) * 2 * std.time.ns_per_s });
+    }
+
+    const StatementActivationDriver = struct {
+        service: *MetadataHttpService,
+        term: u64,
+        request: api_operation.RequestContext,
+        installer: StatementInstaller,
+
+        pub fn checkpoint(self: *const @This()) !void {
+            try self.request.ensureActive();
+            if (try self.service.statementLeaderTerm(self.request) != self.term) return error.NotLeader;
+        }
+
+        pub fn install(self: *const @This(), plan: TimelineActivation.Intent, digest: [32]u8, route: TimelineActivation.Range) !TimelineActivation.Ack {
+            return self.installer.deliver(self.installer.ptr, plan, digest, route, self.request) catch |err| {
+                switch (err) {
+                    error.Canceled, error.Cancelled, error.OutOfMemory => return err,
+                    else => {},
+                }
+                try self.checkpoint();
+                if (try self.rebindLeader(plan, digest)) return error.StatementPlacementChanged;
+                return err;
+            };
+        }
+
+        /// A placement probe selects the signer for a fresh round only.
+        /// Never turn a proof of leadership into an installation receipt.
+        fn rebindLeader(self: *const @This(), plan: TimelineActivation.Intent, digest: [32]u8) !bool {
+            const svc = self.service;
+            const deadline = self.request.deadline_ns orelse return error.InvalidTableTransitionFence;
+            var arena = std.heap.ArenaAllocator.init(svc.alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            try svc.ensureLinearizableReadWithContext(self.request);
+            try self.checkpoint();
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            const group = svc.metadata_group_id;
+            const table = try store.getTable(a, group, plan.table) orelse return error.TableNotFound;
+            const placements = try store.listPlacementIntents(a, group);
+            defer store.freePlacementIntents(a, placements);
+            const stores = try store.listStores(a, group);
+            defer store.freeStores(a, stores);
+            // Metadata validates every placement in one CAS. Repairing a
+            // single range cannot converge after a multi-owner election.
+            const routes = try a.dupe(TimelineActivation.Range, plan.ranges);
+            var changed = false;
+            for (routes) |*route| {
+                const found = try self.discoverOwner(table.name, plan.table, route.group, digest, placements, stores, false) orelse return false;
+                changed = changed or !std.meta.eql(found.placement, route.placement);
+                route.placement = found.placement;
+                route.primary_root = found.primary_root;
+            }
+            if (!changed) return false;
+            var next = plan;
+            next.ranges = routes;
+            next.placement_epoch = try std.math.add(u64, plan.placement_epoch, 1);
+            next.previous = digest;
+            if (!next.sameCut(plan)) return error.InvalidTableTransitionFence;
+            _ = try next.digest(a);
+            const bytes = try std.json.Stringify.valueAlloc(a, next, .{});
+            try self.submit(.{ .prepare_statement_timeline = bytes });
+            const saved = try store.getStatementPreparationWithBudget(a, group, plan.table, .{ .deadline_ns = deadline, .cancellation = self.request.cancellation }) orelse return error.InvalidTableTransitionFence;
+            const accepted = try TimelineActivation.decode(a, TimelineActivation.Intent, saved);
+            if (!std.meta.eql(try accepted.digest(a), try next.digest(a))) return error.InvalidTableTransitionFence;
+            return true;
+        }
+
+        fn discoverOwner(self: *const @This(), name: []const u8, table_id: u64, group_id: u64, challenge: [32]u8, placements: anytype, stores: anytype, drain: bool) !?TimelineActivation.OwnerProof {
+            const svc = self.service;
+            const deadline = self.request.deadline_ns orelse return error.InvalidTableTransitionFence;
+            var scratch = std.heap.ArenaAllocator.init(svc.alloc);
+            defer scratch.deinit();
+            var client = @import("../api/http_client.zig").ApiHttpClient.init(scratch.allocator(), svc.raft.host.http_host.request_executor);
+            _ = client.withInternalServiceAuth(svc.internal_service_secret, svc.internal_service_issuer);
+            for (placements) |member| {
+                if (member.record.group_id != group_id or member.serving_state != .serving or
+                    std.mem.indexOfScalar(u64, member.learner_node_ids, member.record.local_node_id) != null) continue;
+                const candidate = for (stores) |item| {
+                    if (item.node_id == member.record.local_node_id and item.store_id == member.store_id and item.live) break item;
+                } else continue;
+                try self.checkpoint();
+                const until = @min(deadline, platform_time.monotonicNs() +| std.time.ns_per_s);
+                const local_proof = if (self.installer.inspect_local) |inspect| try inspect(self.installer.ptr, candidate.node_id, group_id, name, table_id, challenge, until, drain) else null;
+                if (local_proof == null and candidate.api_url.len == 0) continue;
+                const proof = local_proof orelse @import("../api/distributed_txn.zig").fetchStatementOwner(&client, candidate.api_url, group_id, name, table_id, challenge, until, drain) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    continue;
+                };
+                const position = proof.placement;
+                if (position.node != candidate.node_id or position.store != candidate.store_id or position.root != candidate.replica_root_incarnation or
+                    position.replica != member.record.replica_id or position.version != member.record.metadata_version)
+                    return error.InvalidTimelineOwner;
+                if (proof.drained != drain) return error.InvalidTimelineOwner;
+                try proof.verify(challenge, table_id, group_id, candidate.replica_root_public_key);
+                try self.checkpoint();
+                return proof;
+            }
+            return null;
+        }
+
+        /// Every leader must commit the same admission barrier before
+        /// any primary installs. Once drained, failover cannot reopen BEGIN.
+        fn drainOwners(self: *const @This(), a: std.mem.Allocator, plan: TimelineActivation.Intent) !void {
+            const svc = self.service;
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            const group = svc.metadata_group_id;
+            const digest = try plan.digest(a);
+            const table = try store.getTable(a, group, plan.table) orelse return error.TableNotFound;
+            const placements = try store.listPlacementIntents(a, group);
+            defer store.freePlacementIntents(a, placements);
+            const stores = try store.listStores(a, group);
+            defer store.freeStores(a, stores);
+            for (plan.ranges) |route| {
+                const found = try self.discoverOwner(table.name, plan.table, route.group, digest, placements, stores, true);
+                if (found) |proof| {
+                    if (std.meta.eql(proof.placement, route.placement) and proof.primary_root == route.primary_root) continue;
+                }
+                try self.checkpoint();
+                if (try self.rebindLeader(plan, digest)) return error.StatementPlacementChanged;
+                return error.ReadUnavailable;
+            }
+        }
+
+        fn prepare(self: *const @This(), a: std.mem.Allocator, table_id: u64, name: []const u8, expected: [32]u8, budget: anytype) !TimelineActivation.Intent {
+            const svc = self.service;
+            const group = svc.metadata_group_id;
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            const incarnation = (try store.statementProtocol(group, budget)).incarnation orelse return error.MissingMetadataIncarnation;
+            if (!std.meta.eql(expected, incarnation)) return error.InvalidTableTransitionFence;
+            const records = try store.listRanges(a, group);
+            defer store.freeRanges(a, records);
+            var selected: std.ArrayList(metadata_table_manager.RangeRecord) = .empty;
+            for (records) |record| {
+                if (record.table_id != table_id) continue;
+                if (selected.items.len == 4096) return error.InvalidTableTransitionFence;
+                try selected.append(a, record);
+            }
+            const Order = struct {
+                fn less(_: void, left: metadata_table_manager.RangeRecord, right: metadata_table_manager.RangeRecord) bool {
+                    return std.mem.lessThan(u8, left.start_key, right.start_key);
+                }
+            };
+            std.mem.sort(metadata_table_manager.RangeRecord, selected.items, {}, Order.less);
+            const ids = try a.alloc(u64, selected.items.len);
+            for (ids, selected.items) |*id, record| id.* = record.group_id;
+            const routes = try a.alloc(@import("storage/statement_frontier.zig").Base.Range, ids.len);
+            // The projection validates the complete sorted cover, membership
+            // and transition fence in a single storage read transaction.
+            const base = try store.statementBase(group, incarnation, table_id, ids, routes, budget) orelse return error.InvalidTableTransitionFence;
+            const ranges = try a.alloc(TimelineActivation.Range, ids.len);
+            const placements = try store.listPlacementIntents(a, group);
+            defer store.freePlacementIntents(a, placements);
+            const stores = try store.listStores(a, group);
+            defer store.freeStores(a, stores);
+            const intent = TimelineActivation.Intent{ .metadata_group = group, .incarnation = incarnation, .table = table_id, .generation = base.generation, .definition = base.definition, .baseline = 1, .ranges = ranges };
+            for (ranges, routes) |*dest, route| {
+                dest.* = .{ .group = route.group, .shard = route.shard, .range = route.range, .bounds = route.bounds, .primary_root = 0, .placement = undefined };
+            }
+            const challenge = intent.logicalDigest();
+            for (ranges) |*dest| {
+                const found = try self.discoverOwner(name, table_id, dest.group, challenge, placements, stores, false) orelse return error.InvalidTimelineOwner;
+                dest.primary_root = found.primary_root;
+                dest.placement = found.placement;
+            }
+            _ = try intent.digest(a);
+            return intent;
+        }
+
+        fn submit(self: *const @This(), command: metadata_storage.TransitionCommand) !void {
+            try self.checkpoint();
+            const receipt = try self.service.proposeTransitionCommandWithReceiptForStatement(command, self.term, null, null, self.request);
+            try self.service.waitForTransitionAppliedWithContext(receipt, self.request);
+            try self.checkpoint();
+        }
+    };
+
+    fn requireTimelineDecoder() !void {
+        if (!metadata_api.timeline_decoder_ready) return error.UnsupportedRaftBatchProtocolVersion;
+    }
+
+    /// Bind a maintenance request to the catalog observed by the operator.
+    /// No caller can supply an owner, baseline, placement or route.
+    pub const ActivationRequest = struct {
+        incarnation: [32]u8,
+        generation: u64,
+        definition: [32]u8,
+
+        fn check(self: @This(), plan: TimelineActivation.Intent) !void {
+            if (!std.meta.eql(self.incarnation, plan.incarnation) or self.generation != plan.generation or
+                !std.meta.eql(self.definition, plan.definition)) return error.InvalidTableTransitionFence;
+        }
+    };
+
+    /// Only the maintenance owner may start a migration. A new leader
+    /// resumes by table id alone. Do not hold a catalog lock across RPCs.
+    pub fn runStatementActivation(self: *MetadataHttpService, table_id: u64, initial: ?ActivationRequest, installer: StatementInstaller, context: api_operation.RequestContext) !void {
+        const request = try context.platformDeadline();
+        try request.ensureActive();
+        if (request.deadline_ns == null or table_id == 0) return error.InvalidTableTransitionFence;
+        try requireTimelineDecoder();
+        const group = self.metadata_group_id;
+        const driver = StatementActivationDriver{
+            .service = self,
+            .term = try self.statementLeaderTerm(request),
+            .request = request,
+            .installer = installer,
+        };
+        try self.ensureLinearizableReadWithContext(request);
+        try driver.checkpoint();
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const budget = @import("antfly_local_sources").api_routing_budget.RoutingBudget{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation };
+        var pending = try store.getStatementPreparationWithBudget(a, group, table_id, budget);
+        if (pending == null) {
+            const current = try store.getTable(a, group, table_id) orelse return error.TableNotFound;
+            if (current.statement_timeline) |active| {
+                if (initial) |expected| {
+                    const timeline = try @TypeOf(active).derive(expected.incarnation, table_id, try std.math.add(u64, expected.generation, 1));
+                    var prior = current;
+                    prior.statement_timeline = null;
+                    if (!std.meta.eql(active, timeline) or !std.meta.eql(metadata_table_manager.tableDefinitionFingerprint(prior), expected.definition)) return error.InvalidTableTransitionFence;
+                }
+                return driver.checkpoint();
+            }
+            const expected = initial orelse return error.MissingStatementPreparation;
+            const intent = try driver.prepare(a, table_id, current.name, expected.incarnation, budget);
+            try expected.check(intent);
+            const encoded = try std.json.Stringify.valueAlloc(a, intent, .{});
+            try driver.submit(.{ .prepare_statement_timeline = encoded });
+            pending = try store.getStatementPreparationWithBudget(a, group, table_id, budget);
+            const actual = try TimelineActivation.decode(a, TimelineActivation.Intent, pending orelse return error.InvalidTableTransitionFence);
+            if (!std.meta.eql(try actual.digest(a), try intent.digest(a))) return error.InvalidTableTransitionFence;
+        }
+        const bytes = pending orelse return error.MissingStatementPreparation;
+        const plan = try TimelineActivation.decode(a, TimelineActivation.Intent, bytes);
+        if (initial) |expected| try expected.check(plan);
+        try driver.drainOwners(a, plan);
+        const command = try TimelineActivation.collect(a, group, table_id, bytes, &driver);
+        try driver.submit(.{ .activate_statement_timeline = command });
+        // Both proposals use compare-and-swap. An applied log index alone
+        // does not imply that metadata accepted this exact transition.
+        if (try store.getStatementPreparationWithBudget(a, group, table_id, budget) != null) return error.InvalidTableTransitionFence;
+        const active = try store.getTable(a, group, table_id) orelse return error.TableNotFound;
+        if (!std.meta.eql(active.statement_timeline orelse return error.InvalidTableTransitionFence, try plan.timeline()))
+            return error.InvalidTableTransitionFence;
+        try store.requireStatementActivation(group, plan, budget);
+        try driver.checkpoint();
     }
 
     pub fn proposeTransitionCommandAndWaitAppliedInTerm(
@@ -10893,6 +11291,10 @@ pub const MetadataHttpService = struct {
     }
 
     fn probeTopologyDecoders(self: *MetadataHttpService, request: api_operation.RequestContext, minimum_version: u16, comptime cached_only: bool, comptime commit_activation: bool, decoders: metadata_api.StatementDecoders) !TableTopologyProtocolReadiness {
+        return self.probeTopologyDecodersForStatement(request, minimum_version, cached_only, commit_activation, decoders, null);
+    }
+
+    fn probeTopologyDecodersForStatement(self: *MetadataHttpService, request: api_operation.RequestContext, minimum_version: u16, comptime cached_only: bool, comptime commit_activation: bool, decoders: metadata_api.StatementDecoders, statement: ?api_operation.RequestContext) !TableTopologyProtocolReadiness {
         const named = decoders.required();
         var zig017_return_error: ?anyerror = null;
         (request.ensureActive() catch |zig017_err| {
@@ -10910,7 +11312,7 @@ pub const MetadataHttpService = struct {
         // the required IDs while the runtime lock protects those arrays, then
         // release it before any network I/O.
         const observation = locked: {
-            self.lockRuntime();
+            try self.lockStatementRuntime(statement);
             defer self.unlockRuntime();
             const raft_status = self.raft.host.http_host.host.raftStatus(self.metadata_group_id) orelse
                 return zig017_failure: {
@@ -10937,7 +11339,7 @@ pub const MetadataHttpService = struct {
         };
         const required_node_ids = observation.required_node_ids;
         defer self.alloc.free(required_node_ids);
-        const incarnation = ((self.metadataIncarnation() catch |zig017_err| {
+        const incarnation = ((self.metadataIncarnationForStatement(statement) catch |zig017_err| {
             zig017_return_error = zig017_err;
             return zig017_err;
         })) orelse
@@ -12743,7 +13145,11 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn metadataIncarnation(self: *MetadataHttpService) !?metadata_mod.MetadataClusterIncarnation {
-        self.lockRuntime();
+        return self.metadataIncarnationForStatement(null);
+    }
+
+    fn metadataIncarnationForStatement(self: *MetadataHttpService, statement: ?api_operation.RequestContext) !?metadata_mod.MetadataClusterIncarnation {
+        try self.lockStatementRuntime(statement);
         defer self.unlockRuntime();
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         return try store.getMetadataIncarnation(self.metadata_group_id);
@@ -19783,6 +20189,49 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         for (0..8) |_| try svc.runRound();
         const published = (try store.statementBase(group, incarnation, head.table, &.{100}, &route, .{})) orelse return error.MissingStatementRoute;
         try std.testing.expectEqual(durable.digest(candidate), published.predecessor orelse return error.MissingStatementHead);
+        if (comptime !@hasDecl(@import("root"), "qualify_statement_timeline")) return;
+        try std.testing.expect(metadata_api.timeline_decoder_ready);
+        const Receiver = struct {
+            const local = @import("antfly_local_sources");
+            const activation = @import("storage/statement_activation.zig");
+            const visibility = local.storage_db_apply_receipts.visibility;
+            signer: local.storage_db_root_signing_identity.State,
+            attempts: usize = 0,
+
+            fn inspect(ptr: *anyopaque, node: u64, group_id: u64, _: []const u8, table_id: u64, challenge: [32]u8, _: u64, drain: bool) !?activation.OwnerProof {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                if (node != 1 or group_id != 100 or table_id != 99) return error.InvalidTimelineOwner;
+                return try activation.OwnerProof.signPhase(challenge, table_id, group_id, .{ .node = 1, .store = 1, .root = 1, .replica = 1, .version = 1 }, 42, 3, self.signer, drain);
+            }
+
+            fn deliver(ptr: *anyopaque, intent: activation.Intent, digest: [32]u8, owner: activation.Range, _: api_operation.RequestContext) !activation.Ack {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                const alloc = std.testing.allocator;
+                try std.testing.expectEqualDeep(try intent.digest(alloc), digest);
+                const binding = visibility.Binding{ .root = owner.primary_root, .namespace = .{ .table_id = intent.table, .shard_id = owner.shard, .range_id = owner.range } };
+                const instant = @FieldType(visibility.Progress, "closed").tick(intent.baseline);
+                const progress = visibility.Progress{ .owner = .{ .lineage = (try intent.timeline()).lineage, .incarnation = binding.domain().? }, .position = .{ .term = 3, .index = 8 }, .closed = instant, .last = instant };
+                const ack = try activation.Ack.sign(alloc, intent, 0, .{ .binding = binding, .progress = progress }, self.signer);
+                self.attempts += 1;
+                if (self.attempts == 1) return error.Timeout;
+                return ack;
+            }
+        };
+        var receiver = Receiver{ .signer = .{ .root_incarnation = 1, .seed = seed, .public_key = key } };
+        const transport = MetadataHttpService.StatementInstaller{ .ptr = &receiver, .inspect_local = Receiver.inspect, .deliver = Receiver.deliver };
+        const request = api_operation.RequestContext{ .deadline_ns = platform_time.monotonicNs() +| 10 * std.time.ns_per_s };
+        const expected = MetadataHttpService.ActivationRequest{ .incarnation = incarnation, .generation = published.generation, .definition = published.definition };
+        var stale_request = expected;
+        stale_request.generation += 1;
+        try std.testing.expectError(error.InvalidTableTransitionFence, svc.runStatementActivation(99, stale_request, transport, request));
+        try std.testing.expectEqual(@as(usize, 0), receiver.attempts);
+        try std.testing.expectError(error.Timeout, svc.runStatementActivation(99, expected, transport, request));
+        var after: u64 = 0;
+        try svc.resumePreparedStatement(&after, transport);
+        try std.testing.expectEqual(@as(usize, 2), receiver.attempts);
+        try svc.runStatementActivation(99, expected, transport, request);
+        try std.testing.expectEqual(@as(usize, 2), receiver.attempts);
+        try std.testing.expect(!try store.hasStatementFrontier(group, head.table));
         return;
     }
     const observed = try svc.observeTableTopologyProtocolReadyWithContext(.{}, metadata_topology_protocol.relation_publication_version);
@@ -24219,6 +24668,28 @@ test "selected owner readiness transition index distinguishes selected runtime r
     try std.testing.expect(try selectedOwnersAllowIdentityRead(&fake, request, .{}));
     try std.testing.expectEqual(@as(usize, 7), fake.observations);
     try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, selectedOwnersAllowIdentityRead(&fake, request, .{ .deadline_ns = 0 }));
+}
+
+test "statement activation runtime wait honors cancellation and expiry before append" {
+    var service: MetadataHttpService = undefined;
+    service.runtime_mutex = .init;
+    try std.testing.expect(service.runtime_mutex.tryLock());
+    defer service.unlockRuntime();
+    const Cancel = struct {
+        count: usize = 0,
+        fn canceled(raw: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.count += 1;
+            return self.count >= 3;
+        }
+    };
+    var cancel = Cancel{};
+    try std.testing.expectError(error.Canceled, service.lockStatementRuntime(.{
+        .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s,
+        .cancellation = .{ .ptr = &cancel, .is_cancelled_fn = Cancel.canceled },
+    }));
+    try std.testing.expectError(error.DeadlineExceeded, service.lockStatementRuntime(.{ .deadline_ns = 0 }));
+    try std.testing.expectError(error.DeadlineExceeded, MetadataHttpService.checkStatementDeadline(.{ .deadline_ns = 0 }));
 }
 
 test "selected owner readiness transition index cancels while observations are locked" {

@@ -635,7 +635,8 @@ pub const RaftApplyStore = struct {
         self: *RaftApplyStore,
         group_id: u64,
         snapshot_index: u64,
-        incoming_route: ?[]const u8,
+        incoming_route: ?shard_state_store.StatementCut,
+        incoming_drain: ?[32]u8,
     ) !bool {
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
@@ -646,7 +647,8 @@ pub const RaftApplyStore = struct {
             if (current.commit_index > snapshot_index or current.last_entry_index > snapshot_index)
                 return false;
             const previous = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.InvalidGroupStateSnapshot;
-            try shard_state_store.requireRetainedStatementRoute(&previous.store, group_id, incoming_route);
+            try shard_state_store.requireRetainedStatementDrain(&previous.store, group_id, incoming_drain);
+            try shard_state_store.requireRetainedStatementCut(&previous.store, group_id, current.last_entry_index, incoming_route);
         }
         try shard.generation_preparations.ensureUnusedCapacity(self.alloc, 1);
         if (shard.batches.getPtr(group_id) == null) try shard.batches.ensureUnusedCapacity(self.alloc, 1);
@@ -708,6 +710,26 @@ pub const RaftApplyStore = struct {
     /// absent marker, because the marker is an irreversible log-format floor.
     /// Require the durable normal-entry identity. Passing coverage_start=0
     /// forbids the compatibility fallback for pruned or untracked positions.
+    pub fn installedStatementRoute(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) ![]u8 {
+        if (!self.native_source_delegate or group_id == 0) return error.StorageKernelOwnerUnavailable;
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group_id);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        try self.requireTransitionReadyLocked(shard, group_id);
+        const mounted = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingTimelineBaseline;
+        var buf: [160]u8 = undefined;
+        const mark = try mounted.store.get(alloc, try keyForGroup(&buf, group_id));
+        defer alloc.free(mark);
+        if (mark.len < 8) return error.InvalidDataApplyBatch;
+        const bytes = try shard_state_store.statementRouteBytes(&mounted.store, alloc, group_id);
+        errdefer alloc.free(bytes);
+        const record = try statement_control.decode(alloc, group_id, bytes);
+        defer record.deinit();
+        if (record.value.installed.index > std.mem.readInt(u64, mark[0..8], .little)) return error.InvalidTimelinePosition;
+        return bytes;
+    }
+
     pub fn statementRouteBytesForEntry(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, bytes: []const u8) ![]u8 {
         if (!self.native_source_delegate) return error.StorageKernelOwnerUnavailable;
         if (group_id == 0 or term == 0 or index == 0 or bytes.len > @import("../statement_entry.zig").max_bytes or
@@ -824,8 +846,8 @@ pub const RaftApplyStore = struct {
         var coverage_value: [8]u8 = undefined;
         std.mem.writeInt(u64, &coverage_value, coverage_start, .little);
 
-        const incoming_route = try shard_state_store.snapshotStatementRoute(alloc, group_id, snapshot, commit_index);
-        if (!try self.beginSnapshotGenerationPreparation(group_id, commit_index, incoming_route)) return;
+        const incoming_route = try shard_state_store.snapshotStatementCut(alloc, group_id, snapshot, commit_index);
+        if (!try self.beginSnapshotGenerationPreparation(group_id, commit_index, incoming_route, try shard_state_store.snapshotStatementDrain(group_id, snapshot))) return;
         var preparation_active = true;
         defer if (preparation_active) self.cancelGenerationPreparation(group_id);
         if (builtin.is_test and test_block_snapshot_staging.load(.acquire)) {
@@ -1096,29 +1118,10 @@ pub const RaftApplyStore = struct {
             (head.index == expected.last_entry_index and expected.last_entry_term != 0 and head.term != expected.last_entry_term))
             return error.SplitSourceProjectionNotReady;
 
-        // A leadership change or membership update can append a suffix
-        // without a native mutation. Prove each such gap from raw identities.
-        var position = head.index;
-        while (position < expected.last_entry_index) {
-            position += 1;
-            var buf: [176]u8 = undefined;
-            const identity = read.get(try entryIdentityKeyForGroup(&buf, group_id, position)) catch |err| switch (err) {
-                error.NotFound => return error.SplitSourceProjectionNotReady,
-                else => return err,
-            };
-            if (identity.len < 9) return error.SplitSourceProjectionNotReady;
-            switch (identity[8]) {
-                @backingInt(raft_engine.core.types.EntryType.normal) => {
-                    const data = read.get(try normalEntryKeyForGroup(&buf, group_id, position)) catch |err| switch (err) {
-                        error.NotFound => return error.SplitSourceProjectionNotReady,
-                        else => return err,
-                    };
-                    if (data.len != 0) return error.SplitSourceProjectionNotReady;
-                },
-                @backingInt(raft_engine.core.types.EntryType.conf_change), @backingInt(raft_engine.core.types.EntryType.conf_change_v2) => {},
-                else => return error.SplitSourceProjectionNotReady,
-            }
-        }
+        // Per-entry identities disappear at compaction. The raw control
+        // tracks exactly the last non-empty ordered command across no-ops.
+        const required = try shard_state_store.statementEffectTxn(&read, group_id);
+        if (!std.meta.eql(head, required)) return error.SplitSourceProjectionNotReady;
         // Only an untrusted projection can be destructively rebuilt. The
         // completion marker stays absent throughout interrupted page writes.
         _ = read.get(marker_key) catch |err| switch (err) {
@@ -1420,6 +1423,11 @@ pub const RaftApplyStore = struct {
             if (raw.len < 8) return error.InvalidDataApplyBatch;
             result.applied_index = std.mem.readInt(u64, raw[0..8], .little);
         }
+        {
+            var txn = try group_store.store.beginReadTxn();
+            defer txn.abort();
+            result.statement_drain = try shard_state_store.statementDrainTxn(&txn, group_id);
+        }
         const route_bytes = shard_state_store.statementRouteBytes(&group_store.store, alloc, group_id) catch |err| switch (err) {
             error.MissingTimelineBaseline => null,
             else => return err,
@@ -1429,6 +1437,8 @@ pub const RaftApplyStore = struct {
             var route = try @import("../statement_route.zig").decode(alloc, group_id, bytes);
             defer route.deinit();
             if (route.value.installed.index > result.applied_index) return error.InvalidTimelinePosition;
+            if (!std.meta.eql(result.statement_drain orelse return error.InvalidTimelineOwner, route.value.logical_digest)) return error.InvalidTimelineOwner;
+            result.statement_drain = null;
             result.statement_installed = true;
             result.statement_target = try route.value.target().admissionDigest(alloc);
         }
@@ -1981,8 +1991,12 @@ pub const RaftApplyStore = struct {
             @memcpy(owned_value[9..], entry.data);
             try writes.append(self.alloc, .{ .key = owned_key, .value = owned_value });
         }
+        if (metadata.drain) |digest|
+            try shard_state_store.stageOrderedStatementDrain(&group_store.store, self.alloc, group_id, digest, &writes);
         if (metadata.install) |*install|
-            try shard_state_store.stageStatementRoute(&group_store.store, self.alloc, group_id, &install.record, &writes);
+            try shard_state_store.stageOrderedStatementRoute(&group_store.store, self.alloc, group_id, &install.record, &writes);
+        if (metadata.statement_effect) |effect|
+            try shard_state_store.stageStatementEffect(self.alloc, group_id, effect, &writes);
         // PREPARE contains intents, not authoritative post-images. COMMIT
         // materializes them in the native owner after this raw fold. Retire
         // the projection proof atomically so split handoff must reconcile.
@@ -2188,8 +2202,10 @@ pub const RaftApplyStore = struct {
 
     const statement_control = @import("../statement_route.zig");
     const EntryMetadata = struct {
+        drain: ?[32]u8 = null,
         install: ?statement_control.Installation,
         invalidate_projection: bool = false,
+        statement_effect: ?@import("antfly_local_sources").storage_db_apply_receipts.OrderedApplyReceipt = null,
         entry_count: usize,
         normal_entry_count: usize,
         admin_entry_count: usize,
@@ -2223,7 +2239,7 @@ pub const RaftApplyStore = struct {
             .prepare_split, .start_split, .finalize_split, .rollback_split => |transition| alloc.free(transition.split_key),
             .merge_receiver_checkpoint => |checkpoint| checkpoint.deinit(alloc),
             .merge_page_fence => |payload| alloc.free(payload),
-            .acknowledge_split, .merge_source_transition, .merge_copy_fence, .set_raft_batch_protocol, .require_source_pin_protocol, .topology_guard, .topology_end, .flush_split_delta => {},
+            .acknowledge_split, .merge_source_transition, .merge_copy_fence, .set_raft_batch_protocol, .require_batch_protocol, .require_source_pin_protocol, .topology_guard, .topology_end, .flush_split_delta => {},
         }
     }
 
@@ -2262,8 +2278,10 @@ pub const RaftApplyStore = struct {
         var admin_entry_count: usize = 0;
         var normal_entries = std.ArrayListUnmanaged(AppliedNormalEntry).empty;
         var entry_identities = std.ArrayListUnmanaged(AppliedEntryIdentity).empty;
+        var drain: ?[32]u8 = null;
         var installation: ?statement_control.Installation = null;
         var invalidate_projection = false;
+        var statement_effect: ?@import("antfly_local_sources").storage_db_apply_receipts.OrderedApplyReceipt = null;
         errdefer if (installation) |*install| install.deinit();
         var checked_legacy_prefix = false;
         var existing_route: ?std.json.Parsed(statement_control.Record) = null;
@@ -2290,7 +2308,7 @@ pub const RaftApplyStore = struct {
                 .prepare_split, .start_split, .finalize_split, .rollback_split => |transition| alloc.free(transition.split_key),
                 .merge_receiver_checkpoint => |checkpoint| checkpoint.deinit(alloc),
                 .merge_page_fence => |payload| alloc.free(payload),
-                .acknowledge_split, .merge_source_transition, .merge_copy_fence, .set_raft_batch_protocol, .require_source_pin_protocol, .topology_guard, .topology_end, .flush_split_delta => {},
+                .acknowledge_split, .merge_source_transition, .merge_copy_fence, .set_raft_batch_protocol, .require_batch_protocol, .require_source_pin_protocol, .topology_guard, .topology_end, .flush_split_delta => {},
             };
             operations.deinit(alloc);
         }
@@ -2312,11 +2330,23 @@ pub const RaftApplyStore = struct {
                         errdefer alloc.free(data);
                         try normal_entries.append(alloc, .{ .index = entry.index, .data = data });
                     }
+                    if (statement_control.isDrain(entry.data)) {
+                        try operations.append(alloc, .{ .require_batch_protocol = @import("../../common/data_raft_protocol.zig").batch_native_snapshot_protocol_version });
+                        if (!native_source_delegate) return error.StorageKernelOwnerUnavailable;
+                        const owner = prefix orelse return error.MissingTimelineBaseline;
+                        const control = try statement_control.decodeDrain(alloc, owner.group, entry.data);
+                        if (installation != null or existing_route != null) return error.InvalidTimelinePosition;
+                        if (drain) |previous| if (!std.meta.eql(previous, control.logical)) return error.InvalidTimelineOwner;
+                        drain = control.logical;
+                        continue;
+                    }
                     if (statement_control.isInstall(entry.data)) {
+                        try operations.append(alloc, .{ .require_batch_protocol = @import("../../common/data_raft_protocol.zig").batch_native_snapshot_protocol_version });
                         if (!native_source_delegate) return error.StorageKernelOwnerUnavailable;
                         const owner = prefix orelse return error.MissingTimelineBaseline;
                         if (installation != null or existing_route != null) return error.InvalidTimelinePosition;
                         installation = try statement_control.decodeInstall(alloc, owner.group, .{ .term = entry.term, .index = entry.index }, entry.data);
+                        statement_effect = installation.?.record.installed;
                         continue;
                     }
                     if (@import("../statement_entry.zig").looksLikeEntry(entry.data)) {
@@ -2333,6 +2363,7 @@ pub const RaftApplyStore = struct {
                         const target = try record.forEntry(owner.group, .{ .term = entry.term, .index = entry.index });
                         var stamped = try @import("../statement_entry.zig").decode(alloc, target, entry.data);
                         defer stamped.deinit(alloc);
+                        statement_effect = .{ .term = entry.term, .index = entry.index };
                         invalidate_projection = invalidate_projection or stamped.committed_participant;
                         if (stamped.rows) |rows| {
                             const start = operations.items.len;
@@ -2380,8 +2411,10 @@ pub const RaftApplyStore = struct {
             .last_entry_index = if (last) |entry| entry.index else 0,
             .normal_entries = owned_normal_entries,
             .entry_identities = owned_entry_identities,
+            .drain = drain,
             .install = installation,
             .invalidate_projection = invalidate_projection,
+            .statement_effect = statement_effect,
             .operations = owned_operations,
         };
     }
@@ -3033,7 +3066,7 @@ test "data raft apply store persists batches across reopen" {
 }
 
 /// Exercise the real projection fold against a recovered native control.
-pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, native: *docstore.DocStore, route: *const @import("../statement_route.zig").Record) !void {
+pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, native: *docstore.DocStore, route: *const @import("../statement_route.zig").Record, intent: @import("../../metadata/storage/statement_activation.zig").Intent) !void {
     const alloc = std.testing.allocator;
     const ordered = @import("../statement_entry.zig");
     const target = route.target();
@@ -3076,27 +3109,15 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
     }
     {
         const control = @import("../statement_route.zig");
-        const intent = @import("../../metadata/storage/statement_activation.zig").Intent{
-            .metadata_group = 1,
-            .incarnation = route.fence.metadata_incarnation.?,
-            .table = 7,
-            .generation = 2,
-            .definition = @splat(5),
-            .baseline = 9,
-            .ranges = &.{.{
-                .group = 91,
-                .shard = 21,
-                .range = 21,
-                .bounds = route.bounds,
-                .primary_root = 9,
-                .placement = .{ .node = 1, .store = 1, .replica = 1, .version = 1, .root = 1 },
-            }},
-        };
         const install = try control.encodeInstall(alloc, intent, try intent.digest(alloc), target, 0);
         defer alloc.free(install);
         try std.testing.expectError(error.InvalidTimelineRecord, control.decodeInstall(alloc, 92, route.installed, install));
         const first = raft_state_machine.DecodedCommittedEntry{ .term = 1, .index = 30, .entry_type = .normal, .data = install };
-        const together = [_]raft_state_machine.DecodedCommittedEntry{ first, entries[0], entries[1] };
+        const stop = try std.json.Stringify.valueAlloc(alloc, control.Drain{ .group = 91, .table_id = intent.table, .logical = intent.logicalDigest(), .preparation = try intent.digest(alloc) }, .{});
+        defer alloc.free(stop);
+        try std.testing.expectError(error.InvalidTimelineRecord, control.decodeDrain(alloc, 92, stop));
+        const gate = @TypeOf(first){ .term = 1, .index = 29, .entry_type = .normal, .data = stop };
+        const together = [_]raft_state_machine.DecodedCommittedEntry{ gate, first, entries[0], entries[1] };
         // Use a fresh root with no committed route. Even a duplicate
         // installation in this Ready must unwind the owned decode.
         var scratch = std.testing.tmpDir(.{});
@@ -3106,10 +3127,29 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         var empty = try docstore.DocStore.open(alloc, path.ptr, .{});
         defer empty.close();
         const fresh = RaftApplyStore.StatementPrefix{ .store = &empty, .group = 91 };
-        const fold = try RaftApplyStore.describeDecodedEntries(fresh, alloc, &together, 29, true);
+        const fold = try RaftApplyStore.describeDecodedEntries(fresh, alloc, &together, 28, true);
         defer RaftApplyStore.freeEntryMetadata(alloc, fold);
+        try std.testing.expectEqualDeep(intent.logicalDigest(), fold.drain.?);
         try std.testing.expectEqualDeep(route.*, fold.install.?.record);
-        try std.testing.expectEqualDeep(metadata.operations, fold.operations);
+        try std.testing.expectEqualDeep(metadata.operations, fold.operations[2..]);
+        // A follower can apply the floor and both controls in a single
+        // Ready. A later floor must never authorize an earlier control.
+        const floor = @import("../../common/data_raft_protocol.zig").batch_native_snapshot_protocol_version;
+        const wire_floor = try data_raft_batch.encodeProtocolBarrier(alloc, "docs", floor);
+        defer alloc.free(wire_floor);
+        const upgrade = @TypeOf(first){ .term = 1, .index = 28, .entry_type = .normal, .data = @constCast(wire_floor) };
+        const upgraded = try RaftApplyStore.describeDecodedEntries(fresh, alloc, &.{ upgrade, gate, first }, 27, true);
+        defer RaftApplyStore.freeEntryMetadata(alloc, upgraded);
+        try std.testing.expectEqual(3, upgraded.operations.len);
+        var projection = std.heap.ArenaAllocator.init(alloc);
+        defer projection.deinit();
+        const a = projection.allocator();
+        var staged: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
+        var removed: std.ArrayListUnmanaged([]u8) = .empty;
+        try std.testing.expectError(error.UnsupportedBatchProtocolVersion, shard_state_store.appendOperationEffects(&empty, a, 91, &.{ upgraded.operations[1], upgraded.operations[0] }, &staged, &removed));
+        try shard_state_store.stageOrderedStatementDrain(&empty, a, 91, upgraded.drain.?, &staged);
+        try shard_state_store.stageOrderedStatementRoute(&empty, a, 91, &upgraded.install.?.record, &staged);
+        try shard_state_store.appendOperationEffects(&empty, a, 91, upgraded.operations, &staged, &removed);
         const legacy = @TypeOf(first){ .term = 2, .index = 31, .entry_type = .normal, .data = @constCast("put:a=legacy") };
         try std.testing.expectError(error.MissingTimelineStamp, RaftApplyStore.describeDecodedEntries(fresh, alloc, &.{ first, legacy }, 29, true));
         try std.testing.expectError(error.MissingTimelineStamp, RaftApplyStore.describeDecodedEntries(prefix, alloc, &.{legacy}, 30, true));
@@ -3117,7 +3157,7 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         election.data = &.{};
         const empty_command = try RaftApplyStore.describeDecodedEntries(fresh, alloc, &.{ first, election }, 29, true);
         defer RaftApplyStore.freeEntryMetadata(alloc, empty_command);
-        try std.testing.expectEqual(0, empty_command.operations.len);
+        try std.testing.expectEqual(1, empty_command.operations.len);
         try std.testing.expectError(error.InvalidTimelinePosition, RaftApplyStore.describeDecodedEntries(fresh, alloc, &.{ first, first }, 29, true));
         try std.testing.expectError(error.MissingTimelineBaseline, RaftApplyStore.describeDecodedEntries(fresh, alloc, &together, 30, true));
     }
@@ -3168,7 +3208,7 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         {
             var txn = try native.beginWriteTxn();
             errdefer txn.abort();
-            _ = try receipts.stageVisibility(&txn, .{ .owner = history, .term = 2, .index = 32, .predecessor = 0 }, .{ .baseline = @fromBackingInt(1 << 90) });
+            _ = try receipts.stageVisibility(&txn, .{ .owner = history, .term = 2, .index = 32, .predecessor = 30 }, .{ .close = @fromBackingInt(1 << 90) });
             try txn.put(physical, "{}");
             try txn.commit();
         }
@@ -3195,6 +3235,33 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         });
         defer alloc.free(suffix);
         try reopened.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = 34, .entries_bytes = suffix });
+        // A leader change advances raw progress without a native effect.
+        // Prune the identities, serialize the actual controls and verify
+        // both local reconciliation and installation on a fresh replica.
+        const noop = try raft_state_machine.encodeCommittedEntries(alloc, &.{
+            .{ .term = 3, .index = 35, .entry_type = .normal, .data = @constCast("") },
+        });
+        defer alloc.free(noop);
+        try reopened.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = 35, .entries_bytes = noop });
+        var output: std.Io.Writer.Allocating = .init(alloc);
+        defer output.deinit();
+        {
+            const prepared = (try reopened.prepareSnapshotHandle(91, 35)).?;
+            defer prepared.destroy();
+            const checkpoint = "native checkpoint";
+            try shard_state_store.writeNativeSnapshotPrefixTxn(&prepared.txn, alloc, 91, &output.writer, checkpoint.len, null);
+            try output.writer.writeAll(checkpoint);
+        }
+        const compacted = output.written();
+        const stream = try shard_state_store.GroupStateSnapshotStream.init(compacted);
+        const cut = (try shard_state_store.snapshotStatementCut(alloc, 91, stream, 35)).?;
+        try std.testing.expectEqual(34, cut.effect.index);
+        try std.testing.expectEqual(2, cut.effect.term);
+        const replica_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/snapshot-replica", .{tmp.sub_path});
+        defer alloc.free(replica_path);
+        var replica = try RaftApplyStore.init(alloc, .{ .root_dir = replica_path, .native_source_delegate = true });
+        defer replica.deinit();
+        try std.testing.expectError(error.InvalidTimelinePosition, replica.installSnapshotWithNativeSource(alloc, 91, 35, compacted, native));
         const after = (try reopened.latestBatchForTransition(91)).?;
         try std.testing.expectError(error.SplitSourceProjectionNotReady, reopened.reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(alloc, 91, after, binding.root, full, native, 1, 1));
         {
@@ -3218,6 +3285,9 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         const restored = try reopened.groupState(alloc, 91);
         defer shard_state_store.freeGroupStateEntries(alloc, restored);
         try std.testing.expectEqual(0, restored.len);
+        try replica.installSnapshotWithNativeSource(alloc, 91, 35, compacted, native);
+        const replica_after = (try replica.latestBatchForTransition(91)).?;
+        try std.testing.expect(try replica.reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(alloc, 91, replica_after, binding.root, full, native, 1, 1));
     }
 }
 

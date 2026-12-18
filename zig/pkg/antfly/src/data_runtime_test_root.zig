@@ -64,3 +64,5 @@ test "data runtime commit requirements activate prepared effects before source a
     try std.testing.expect(std.mem.indexOf(u8, encoded, "prepared-enrichments-batch-v1") != null);
     try std.testing.expectEqual(protocol.batch_prepared_enrichments_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(prepared));
 }
+
+pub const qualify_statement_timeline = true;

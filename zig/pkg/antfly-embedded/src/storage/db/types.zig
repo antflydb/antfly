@@ -223,6 +223,7 @@ pub const TransactionMutation = union(enum) {
         topology_epoch: u64,
     },
     resolve: struct {
+        statement_abort_group: u64 = 0,
         txn_id: TxnId,
         status: TxnStatus,
         commit_version: u64,

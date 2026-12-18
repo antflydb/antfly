@@ -34,7 +34,106 @@ results apply only to the tested revision. **Activation is disabled.**
   Gmail, Calendar and Slack. Run positive, cross-account and revocation
   checks with AJ and Boris before declaring production ready.
 
+### Activated qualification procedure
+
+Use a disposable local cluster per case. In `zig`, build with
+`zig build antfly -Dstatement-qualification-table=hourly_activation -Dstrip=true -j1`.
+This opt-in build starts the ordinary migration driver for one exact table
+on the metadata leader. The default standalone fixture disables Raft.
+Set `ANTFLY_BIN` to the absolute path of the built antfly binary,
+`ANTFLY_E2E_STATEFUL_RAFT=1`, `ANTFLY_E2E_DISABLE_PROCESS_REUSE=1` and
+`ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation`. Run
+`uv run --frozen --project e2e/antfly python -m pytest -qs e2e/antfly/test_hourly_statement.py -k 'tagged or restart_indexed or distributed'`.
+Require a non-skipped run. Observe a common logical time in the query
+profile before seeding, on every read and after restart. Compare advancement
+separately from the opaque revision token. Legacy shard counters alone
+cannot qualify this gate.
+
 ## Release evidence and remaining cases
+
+- December 18, drain-aware decoder checkpoint. Across both branches,
+  `antfly-data-storage-test` passed (137 main, 128 v0.3.x), including
+  protocol ordering in one Ready, a forwarded BEGIN, snapshot transfer
+  and replay after remount. The compiled-owner remount passed once per
+  branch after the replay probe change. Keep repeat runs open. Main
+  passed 49 ranked cohort checks, including precise profiled time.
+  Neither the focused suites nor the qualification build flag alone
+  proves a real distributed activation.
+
+- December 18, main passed both single and buffered NDJSON cases in
+  `test_native_rerank_budget.py` with the stripped server. The first
+  v0.3.x build failed compilation in snapshot admission and transaction
+  dispatch. Repeat after fixes. Main also passed four metadata worker
+  and six admission checks. These do not establish cluster activation.
+
+- December 18, pre-drain working trees. Both passed 49 cohort, 4
+  metadata, 7 apply and 1 recovery tests. Main passed 136 storage and
+  1 compiled-owner checks. v0.3.x passed 127 storage, 6 admission and 3
+  runtime checks but the compiled-owner remount case returned StorageBusy.
+  Repeat the remount case under refresh contention, including replay
+  after later rows. Qualify both drain snapshot and forwarded BEGIN tests.
+- December 18, read-only Nectar verification. Cloud listed four indexed
+  configurations and two active Slack connections. grepaf discovered five
+  sources. Only Engineering declared default text retrieval. Personal
+  Drive, Gmail and Calendar were stale. A delegated Slack-only query
+  returned HTTP 503. A combined query returned two hits, an OK outcome
+  for Engineering and unavailable for Slack. No provider failure category
+  was returned. Treat the cause as unresolved. Management declarations
+  omit worker-provisioned personal indexes. Check the authorized catalog
+  after a successful import before diagnosing missing indexes.
+- Colony e01fa009a passed focused local Slack, private publication and
+  permission tests. Optional Slack capability failures can degrade to
+  keyword retrieval. Authentication, permission and context failures
+  remain terminal. Recheck live search and revocation after rollout.
+
+- December 18, before the initial-discovery change, v0.3.x passed
+  6 admission, 4 metadata, 7 apply, 1 recovery, 127 storage, 1 compiled
+  owner and 49 cohort checks. Main also passed 49 cohort checks. After
+  the signer change main passed 4 metadata, 7 apply and 1 recovery
+  checks. Rerun admission and runtime after fixing a shadowed test
+  variable and an edit during compilation.
+- December 18, both branches passed four metadata worker, six admission
+  and four metadata store checks. Main passed four runtime checks and
+  v0.3.x three. A real metadata voter and simulated signed owner rejected
+  a stale generation, recovered a lost reply and avoided reinstallation
+  on retry in `antfly-statement-frontier-worker-test`. Repeat with real
+  data hosts, leader changes and a mixed-version peer before release.
+
+- December 18, reproduced the buffered NDJSON leak on both pre-change
+  local binaries. With one retained slot, a successful ordered first line
+  followed by a reranker failure left a generation binding on disk.
+  The single-line control passed on each. Require both cases to pass
+  after rebuilding, including admission and resume at the next revision.
+- December 18, main working tree before remote installation. Passed
+  4 metadata, 7 apply, 1 recovery, 136 storage and 1 provisioned-owner
+  checks. The latter exercised remount and rejected obsolete apply.
+  The new two-range test initially requested proposal-only delivery and
+  correctly observed incomplete propagation. Check durable completion
+  at write level and preserve the distinction in the production API.
+
+- December 18, integrated candidate awaiting qualification. Verify that
+  an unbound two-range transaction takes the ordered path and that a
+  forwarded abort after a lost BEGIN preserves its coordinator. Reject
+  a changed activation cut on a lost reply, including across metadata
+  snapshot installation. Run `zig build antfly-statement-admission-test
+  antfly-statement-frontier-test antfly-api-ranked-cohort-test
+  antfly-statement-apply-test statement-recovery-test -Dstrip=true -j1`.
+  Exercise single and buffered multiline failed reranks with
+  `test_native_rerank_budget.py`. Local tests alone cannot qualify
+  remote activation, replacement or #2164.
+
+- December 18, activation work in progress. Main `4c1d7f1e27` passed
+  the compiled owner, 47 cohort checks and four focused runtime checks.
+  The corresponding v0.3.x runtime needed a branch-specific owner fix.
+  The subsequent v0.3.x working tree passed four metadata and 47 cohort
+  checks, including lost follower acknowledgement after cleanup. Repeat
+  after the route epoch, retry and deadline changes. Rerun apply and
+  storage on fixed sources after a test name collision and an edit during
+  compilation. Neither result counts as qualification.
+- Activation requires a full prepare, install, metadata CAS and first
+  ordinary write on a real cluster. Repeat across remote leadership
+  change and compaction. Verify missing-BEGIN abort delivery, automatic
+  recovery and ordered reclamation before enabling either decoder.
 
 - December 18, leader readback and retirement. The storage suites passed
   127 checks on v0.3.x and 136 on main before the conflict receipt changes.

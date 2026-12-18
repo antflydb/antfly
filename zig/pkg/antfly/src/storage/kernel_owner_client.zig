@@ -664,6 +664,27 @@ pub const Owner = struct {
             return result;
         }
 
+        pub fn predecessor(self: Timeline) !u64 {
+            var result: abi.StatementProgressResult = .{};
+            try statusToError(abi.antfly_storage_owner_statement_progress(self.owner.handle, &.{
+                .operation = .predecessor,
+                .table_name = .fromSlice(self.table),
+                .group_id = self.group,
+                .domain = self.binding.domain() orelse return error.InvalidTimelineOwner,
+            }, &result));
+            if (!std.meta.eql(self.binding, decodeBinding(result))) return error.InvalidTimelineOwner;
+            if ((result.term == 0) != (result.index == 0)) return error.InvalidTimelinePosition;
+            return result.index;
+        }
+
+        pub fn replayHead(self: Timeline, lineage: [16]u8, bounds: [32]u8) !?visibility.Progress {
+            const observed = self.read(.{ .operation = .replay_probe, .bounds = bounds, .table_name = .fromSlice(self.table), .group_id = self.group, .lineage = lineage, .domain = self.binding.domain() orelse return error.InvalidTimelineOwner }) catch |err| switch (err) {
+                error.MissingTimelineBaseline => return null,
+                else => return err,
+            };
+            return observed.progress;
+        }
+
         pub fn probeTimeline(self: Timeline, lineage: [16]u8) !?visibility.TimelineProbe {
             return self.read(.{ .operation = .probe, .table_name = .fromSlice(self.table), .group_id = self.group, .lineage = lineage, .domain = self.binding.domain() orelse return error.InvalidTimelineOwner }) catch |err| switch (err) {
                 error.StorageBusy => null,

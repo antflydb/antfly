@@ -654,6 +654,7 @@ pub fn Cohort(comptime Pin: type) type {
         alloc: std.mem.Allocator,
         readers: []Reader(Pin),
         revision_domain: ?[16]u8 = null,
+        catalog_timeline: bool = false,
         read_time: ?visibility_clock.Time = null,
         /// A partial accelerator cannot answer the statement. Wait only
         /// when every range has a candidate and some are still replaying.
@@ -988,7 +989,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
             if (readers[i].proof.read_revision < floor) return error.StatementFloorPending;
         }
         try opts.check();
-        return .{ .alloc = alloc, .readers = readers, .revision_domain = domain, .read_time = selected orelse return error.IndexRebuilding };
+        return .{ .alloc = alloc, .readers = readers, .revision_domain = domain, .catalog_timeline = opts.required_lineage != null, .read_time = selected orelse return error.IndexRebuilding };
     }
 
     // Only legacy owners use physical fence alignment and witnesses.

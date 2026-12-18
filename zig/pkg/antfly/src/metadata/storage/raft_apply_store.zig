@@ -7970,6 +7970,10 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
     const prepared = try replica.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(prepared);
     try std.testing.expect(try reopened.snapshotBuilder().installSnapshot(a, group, 7, prepared));
+    var resume_after: u64 = 0;
+    try std.testing.expectEqual(@as(?u64, 9), try reopened.nextPendingStatement(group, &resume_after, .{}));
+    try std.testing.expect(try reopened.nextPendingStatement(group, &resume_after, .{}) == null);
+    try std.testing.expectEqual(0, resume_after);
     const recovered_intent = try reopened.getStatementPreparationWithBudget(a, group, 9, .{}) orelse return error.MissingStatementPreparation;
     defer a.free(recovered_intent);
     try std.testing.expectEqualSlices(u8, prepare, recovered_intent);
@@ -8002,12 +8006,15 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
         defer txn.abort();
         try std.testing.expect(!try reopened.policyTopologyMutationAllowedTxn(&txn, group, 9));
         var key_buf: [256]u8 = undefined;
-        const moved_placement = try encodePlacementIntent(a, .{ .record = .{ .group_id = 301, .local_node_id = 2, .replica_id = 5, .metadata_version = 2 }, .store_id = 3, .peer_node_ids = &.{2} });
-        defer a.free(moved_placement);
-        try txn.put(try placementKeyForGroup(&key_buf, group, 301, 2), moved_placement);
-        try reopened.writePlacementVersionFenceTxn(&txn, group, 301, 2, 2);
         var moved = owners;
-        moved[0].placement.version = 2;
+        for (&moved) |*route| {
+            const id = route.group;
+            const placement_row = try encodePlacementIntent(a, .{ .record = .{ .group_id = id, .local_node_id = 2, .replica_id = 5, .metadata_version = 2 }, .store_id = 3, .peer_node_ids = &.{2} });
+            defer a.free(placement_row);
+            try txn.put(try placementKeyForGroup(&key_buf, group, id, 2), placement_row);
+            try reopened.writePlacementVersionFenceTxn(&txn, group, id, 2, 2);
+            route.placement.version = 2;
+        }
         var successor = activation_plan;
         successor.ranges = &moved;
         successor.placement_epoch = 1;
@@ -8018,6 +8025,14 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
         try reopened.applyStatementTimelineTxn(&txn, group, bad_parent, false);
         try std.testing.expectEqualSlices(u8, prepare, try txn.get(pending_key));
         successor.previous = try activation_plan.digest(a);
+        var partial = moved;
+        partial[1] = owners[1];
+        successor.ranges = &partial;
+        const stale_owner = try std.json.Stringify.valueAlloc(a, successor, .{});
+        defer a.free(stale_owner);
+        try reopened.applyStatementTimelineTxn(&txn, group, stale_owner, false);
+        try std.testing.expectEqualSlices(u8, prepare, try txn.get(pending_key));
+        successor.ranges = &moved;
         const rebind = try std.json.Stringify.valueAlloc(a, successor, .{});
         defer a.free(rebind);
         try reopened.applyStatementTimelineTxn(&txn, group, rebind, false);
@@ -8031,6 +8046,22 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
         .seed = @splat(9),
         .public_key = test_pair.public_key.toBytes(),
     };
+    {
+        const prior = activation_plan.ranges[0];
+        var successor = prior.placement;
+        successor.version += 1;
+        const challenge = try activation_plan.digest(a);
+        const proof = try migration.OwnerProof.sign(challenge, activation_plan.table, prior.group, successor, prior.primary_root, 11, signer);
+        const rebound = try proof.successor(a, activation_plan, prior.group, signer.public_key);
+        defer a.free(rebound.ranges);
+        try std.testing.expectEqualDeep(challenge, rebound.previous.?);
+        try std.testing.expectEqualDeep(activation_plan.logicalDigest(), rebound.logicalDigest());
+        try std.testing.expect(!std.meta.eql(challenge, try rebound.digest(a)));
+        try std.testing.expectError(error.InvalidTimelineOwner, proof.successor(a, rebound, prior.group, signer.public_key));
+        var forged = proof;
+        forged.primary_root += 1;
+        try std.testing.expectError(error.InvalidTimelineOwner, forged.successor(a, activation_plan, prior.group, signer.public_key));
+    }
     var acks: [2]migration.Ack = undefined;
     for (owners, 0..) |route, i| {
         const binding = visibility.Binding{ .root = route.primary_root, .namespace = .{ .table_id = 9, .shard_id = route.shard, .range_id = route.range } };
@@ -8061,7 +8092,31 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
         defer reopened.freeTables(a, before);
         try std.testing.expect(before[0].statement_timeline == null);
     }
-    const final = try std.json.Stringify.valueAlloc(a, migration.Activation{ .intent = activation_plan, .acknowledgments = &acks }, .{});
+    const RecoveredDriver = struct {
+        elected: bool = true,
+        calls: usize = 0,
+        receipts: [2]migration.Ack,
+        expected: [32]u8,
+
+        pub fn checkpoint(self: *@This()) !void {
+            if (!self.elected and self.calls != 0) return error.NotLeader;
+        }
+
+        pub fn install(self: *@This(), plan: migration.Intent, hash: [32]u8, destination: migration.Range) !migration.Ack {
+            try std.testing.expectEqualDeep(self.expected, hash);
+            try std.testing.expectEqualDeep(plan.ranges[self.calls], destination);
+            const response = self.receipts[self.calls];
+            self.calls += 1;
+            return response;
+        }
+    };
+    var interrupted = RecoveredDriver{ .elected = false, .receipts = acks, .expected = try activation_plan.digest(a) };
+    try std.testing.expectError(error.NotLeader, migration.collect(a, group, 9, recovered_intent, &interrupted));
+    try std.testing.expectEqual(1, interrupted.calls);
+    var successor = RecoveredDriver{ .receipts = acks, .expected = try activation_plan.digest(a) };
+    try std.testing.expectError(error.InvalidTableTransitionFence, migration.collect(a, group, 10, recovered_intent, &successor));
+    const final = try migration.collect(a, group, 9, recovered_intent, &successor);
+    try std.testing.expectEqual(2, successor.calls);
     defer a.free(final);
     const encoded_final = try encodeTransitionCommand(a, .{ .activate_statement_timeline = final });
     defer a.free(encoded_final);
@@ -8074,6 +8129,12 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
         defer target.freeTables(a, after);
         try std.testing.expectEqualDeep(active_table.statement_timeline, after[0].statement_timeline);
         try std.testing.expect(try target.getStatementPreparationWithBudget(a, group, 9, .{}) == null);
+        try std.testing.expect(try target.nextPendingStatement(group, &resume_after, .{}) == null);
+        try target.requireStatementActivation(group, activation_plan, .{});
+        var stale_cut = activation_plan;
+        stale_cut.baseline += 1;
+        try std.testing.expectEqualDeep(try activation_plan.timeline(), try stale_cut.timeline());
+        try std.testing.expectError(error.InvalidTableTransitionFence, target.requireStatementActivation(group, stale_cut, .{}));
     }
     try std.testing.expect(try replica.statementBase(group, incarnation, 9, &.{ 301, 302 }, &ranges, .{}) == null);
     var delayed = head;
@@ -16282,6 +16343,11 @@ pub const RaftApplyStore = struct {
         var buf: [192]u8 = undefined;
         const key = try statementFrontierKey(&buf, group, table);
         if (try stagingGet(txn, key) != null) try txn.delete(key);
+        const activation = try statementActivationKey(&buf, group, table);
+        if (try stagingGet(txn, activation)) |value| {
+            if (try StatementActivationReceipt.read(value) == null) return error.InvalidTableTransitionFence;
+            try txn.delete(activation);
+        }
     }
 
     fn statementPlacementMatches(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, head: statement_frontier.Head, item: statement_frontier.Participant) !bool {
@@ -16326,7 +16392,8 @@ pub const RaftApplyStore = struct {
 
     fn statementPreparing(txn: *docstore.DocStore.Txn, group: u64, table: u64) !bool {
         var buf: [192]u8 = undefined;
-        return try stagingGet(txn, try statementActivationKey(&buf, group, table)) != null;
+        const bytes = try stagingGet(txn, try statementActivationKey(&buf, group, table)) orelse return false;
+        return try StatementActivationReceipt.read(bytes) == null;
     }
 
     fn statementRouteAtFenceTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, incarnation: [32]u8, table_id: u64, items: anytype, ranges: []statement_frontier.Base.Range, budget: StatementBudget, prepared: bool) !?statement_frontier.Base {
@@ -16483,6 +16550,7 @@ pub const RaftApplyStore = struct {
         var buf: [192]u8 = undefined;
         const key = try statementActivationKey(&buf, group, intent.table);
         const pending = try stagingGet(txn, key);
+        if (pending) |value| if (try StatementActivationReceipt.read(value) != null) return;
         if (activate) {
             if (cmd.acknowledgments.len != intent.ranges.len) return;
             const prepared = try statement_activation.decode(a, statement_activation.Intent, pending orelse return);
@@ -16520,7 +16588,7 @@ pub const RaftApplyStore = struct {
         const applied = try decodeTableRecord(a, try txn.get(table_key));
         if (!std.meta.eql(applied.statement_timeline, table.statement_timeline)) return;
         try self.updateTableTransitionFenceTxn(txn, group, intent.table, true, false);
-        try txn.delete(key);
+        try txn.put(key, &StatementActivationReceipt.from(intent).encode());
     }
 
     fn publishStatementFrontierTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8) !void {
@@ -16571,6 +16639,51 @@ pub const RaftApplyStore = struct {
         return self.getStatementFrontierWithBudget(a, group, table, .{});
     }
 
+    pub fn requireStatementActivation(self: *RaftApplyStore, group: u64, intent: statement_activation.Intent, budget: StatementBudget) !void {
+        if (!try self.statementActivationMatches(group, intent.table, StatementActivationReceipt.from(intent).encode(), budget)) return error.InvalidTableTransitionFence;
+    }
+
+    pub fn statementActivationMatches(self: *RaftApplyStore, group: u64, table: u64, receipt: [84]u8, budget: StatementBudget) !bool {
+        try budget.checkpoint();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var buf: [192]u8 = undefined;
+        const bytes = try stagingGet(&txn, try statementActivationKey(&buf, group, table)) orelse return false;
+        try budget.checkpoint();
+        return std.mem.eql(u8, bytes, &receipt);
+    }
+
+    /// The cursor is an exclusive resume key in storage order, not a
+    /// numeric high watermark. Discovery grants no authority to install.
+    /// Do not retain a transaction or decode a range plan across RPCs.
+    pub fn nextPendingStatement(self: *RaftApplyStore, group: u64, after: *u64, budget: StatementBudget) !?u64 {
+        try budget.checkpoint();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var buf: [192]u8 = undefined;
+        var resume_buf: [192]u8 = undefined;
+        const prefix = try statementActivationPrefix(&buf, group);
+        const key = if (after.* == 0) prefix else try statementActivationKey(&resume_buf, group, after.*);
+        var row = try cursor.seekAtOrAfter(key);
+        if (row) |item| {
+            if (after.* != 0 and std.mem.eql(u8, item.key, key)) row = try cursor.next();
+        }
+        for (0..32) |_| {
+            try budget.checkpoint();
+            const item = row orelse break;
+            if (!std.mem.startsWith(u8, item.key, prefix)) break;
+            const table = std.fmt.parseUnsigned(u64, item.key[prefix.len..], 10) catch return error.InvalidTableTransitionFence;
+            if (table == 0 or !std.mem.eql(u8, item.key, try statementActivationKey(&resume_buf, group, table))) return error.InvalidTableTransitionFence;
+            after.* = table;
+            if (try StatementActivationReceipt.read(item.value) == null) return table;
+            row = try cursor.next();
+        } else return null;
+        after.* = 0;
+        return null;
+    }
+
     /// Recover the frozen intent without consulting the former leader.
     /// The logical cut must still match. A stale placement is deliberately
     /// visible so the successor can CAS a rebind before collecting receipts.
@@ -16580,6 +16693,7 @@ pub const RaftApplyStore = struct {
         defer txn.abort();
         var buf: [192]u8 = undefined;
         const value = try stagingGet(&txn, try statementActivationKey(&buf, group, table)) orelse return null;
+        if (try StatementActivationReceipt.read(value) != null) return null;
         const bytes = try a.dupe(u8, value);
         errdefer a.free(bytes);
         var arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -34686,7 +34800,12 @@ fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []cons
             if (std.mem.eql(u8, row.value, next)) continue;
             var temp = std.heap.ArenaAllocator.init(alloc);
             defer temp.deinit();
+            if (try StatementActivationReceipt.read(row.value) != null) return error.InvalidMetadataSnapshot;
             const prior = try statement_activation.decode(temp.allocator(), statement_activation.Intent, row.value);
+            if (try StatementActivationReceipt.read(next)) |receipt| {
+                if (!std.meta.eql(receipt, StatementActivationReceipt.from(prior))) return error.InvalidMetadataSnapshot;
+                continue;
+            }
             const successor = try statement_activation.decode(temp.allocator(), statement_activation.Intent, next);
             if (!successor.sameCut(prior) or successor.placement_epoch <= prior.placement_epoch) return error.InvalidMetadataSnapshot;
             if (successor.placement_epoch - prior.placement_epoch == 1 and
@@ -34698,8 +34817,8 @@ fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []cons
         // and an empty, inactive fence newer than prepare AND activation.
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
-        const prepared = try statement_activation.decode(arena.allocator(), statement_activation.Intent, row.value);
-        const retained = incoming.getPtr(prepared.table) orelse {
+        const prepared = try StatementActivationReceipt.read(row.value) orelse StatementActivationReceipt.from(try statement_activation.decode(arena.allocator(), statement_activation.Intent, row.value));
+        if (!incoming.contains(prepared.table)) {
             var key: [192]u8 = undefined;
             var identity_key: [192]u8 = undefined;
             const wanted = try tableTransitionFenceKeyForGroup(&key, group, prepared.table);
@@ -34718,9 +34837,9 @@ fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []cons
                 !std.meta.eql(fence.range_membership, topology_protocol.RangeMembershipAccumulator{}))
                 return error.InvalidMetadataSnapshot;
             continue;
-        };
-        const installed = retained.* orelse return error.InvalidMetadataSnapshot;
-        if (!std.meta.eql(installed, try prepared.timeline())) return error.InvalidMetadataSnapshot;
+        }
+        // A surviving activation always retains its exact receipt.
+        return error.InvalidMetadataSnapshot;
     }
 }
 
@@ -34779,6 +34898,8 @@ test "metadata.table storage extension preserves statement timeline through cold
         var txn = try source.store.beginWriteTxn();
         errdefer txn.abort();
         try txn.put(try tableKeyForGroup(&buf, group, 7), encoded);
+        const receipt = StatementActivationReceipt{ .table = 7, .generation = 4, .incarnation = cluster, .digest = @splat(1) };
+        try txn.put(try statementActivationKey(&buf, group, 7), &receipt.encode());
         try txn.commit();
     }
     const activated = try source.snapshotBuilder().buildSnapshot(a, group);
@@ -34867,6 +34988,16 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: []c
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const a = arena.allocator();
+            if (StatementActivationReceipt.read(row.value) catch return error.InvalidMetadataSnapshot) |receipt| {
+                var receipt_key: [192]u8 = undefined;
+                if (!std.mem.eql(u8, row.key, try statementActivationKey(&receipt_key, group_id, receipt.table)) or
+                    !std.meta.eql(receipt.incarnation, floor.incarnation)) return error.InvalidMetadataSnapshot;
+                const table_bytes = seen.get(try tableKeyForGroup(&receipt_key, group_id, receipt.table)) orelse return error.InvalidMetadataSnapshot;
+                const active = borrowTableProjection(table_bytes, .identity) catch return error.InvalidMetadataSnapshot;
+                const timeline = active.statement_timeline orelse return error.InvalidMetadataSnapshot;
+                if (timeline.activation_epoch != receipt.generation + 1) return error.InvalidMetadataSnapshot;
+                continue;
+            }
             const intent = statement_activation.decode(a, statement_activation.Intent, row.value) catch return error.InvalidMetadataSnapshot;
             _ = intent.digest(a) catch return error.InvalidMetadataSnapshot;
             var key: [192]u8 = undefined;
@@ -34900,6 +35031,11 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: []c
         if (!std.mem.startsWith(u8, row.key, tables_prefix)) continue;
         const view = try snapshotTableIdentity(group_id, row);
         try requireSnapshotAuthority(view, authority);
+        if (view.statement_timeline != null) {
+            var receipt_buf: [192]u8 = undefined;
+            const receipt_bytes = seen.get(try statementActivationKey(&receipt_buf, group_id, view.table_id)) orelse return error.InvalidMetadataSnapshot;
+            if ((StatementActivationReceipt.read(receipt_bytes) catch return error.InvalidMetadataSnapshot) == null) return error.InvalidMetadataSnapshot;
+        }
         if (incoming) |out| try out.put(alloc, view.table_id, view.statement_timeline);
     }
     validateRelationSnapshotCut(alloc, group_id, rows, &seen, cancelled) catch |err| switch (err) {
@@ -35499,6 +35635,8 @@ fn ownerMergePrefix(buf: []u8, group_id: u64, owner: u64) ![]const u8 {
 pub fn mergeTransitionPrefixForGroup(buf: []u8, group_id: u64) ![]const u8 {
     return try std.fmt.bufPrint(buf, "\x00\x00__metadata__:metadata_transition:merge:{d}:", .{group_id});
 }
+
+const StatementActivationReceipt = statement_activation.Receipt;
 
 fn statementActivationPrefix(buf: []u8, group: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:statement_activation:{d}:", .{group});

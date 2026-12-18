@@ -26,7 +26,7 @@ const Position = local.storage_db_apply_receipts.OrderedApplyReceipt;
 pub const Record = struct {
     version: u8 = 1,
     installed: Position,
-    logical_digest: ?[32]u8 = null,
+    logical_digest: [32]u8,
     // The prepared logical interval, independent of first-open hints.
     bounds: [32]u8,
     table: []const u8,
@@ -80,7 +80,7 @@ pub const Record = struct {
 
     pub fn verifyPreparation(self: *const Record, a: std.mem.Allocator, intent: Intent, accepted: [32]u8) !void {
         try self.validate(self.fence.route.group_id);
-        const digest = self.logical_digest orelse return error.InvalidTableTransitionFence;
+        const digest = self.logical_digest;
         if (!std.meta.eql(digest, intent.logicalDigest())) return error.InvalidTableTransitionFence;
         const bounds = try preparationBounds(a, intent, accepted, self.target());
         if (!std.meta.eql(self.bounds, bounds)) return error.InvalidTimelineOwner;
@@ -91,7 +91,7 @@ pub const Record = struct {
     }
 
     fn validate(self: *const Record, group: u64) !void {
-        if (self.version != 1 or self.installed.term == 0 or self.installed.index == 0 or
+        if (self.version != 1 or std.mem.allEqual(u8, &self.logical_digest, 0) or self.installed.term == 0 or self.installed.index == 0 or
             self.fence.route.group_id != group or self.fence.statement_timeline == null or
             self.fence.topology_epoch == 0 or self.fence.catalog_revision == 0 or
             self.descriptor.lsm_root_generation == 0) return error.InvalidTimelineOwner;
@@ -170,6 +170,32 @@ const Install = struct {
     descriptor: Descriptor,
 };
 
+/// Durable legacy admission barrier. No primary position is assigned.
+pub const Drain = struct {
+    statement_v1: []const u8 = "drain",
+    decoder: u16 = profile,
+    group: u64,
+    table_id: u64,
+    logical: [32]u8,
+    preparation: [32]u8,
+};
+
+pub fn isDrain(bytes: []const u8) bool {
+    return std.mem.startsWith(u8, bytes, "{\"statement_v1\":\"drain\",");
+}
+
+pub fn decodeDrain(a: std.mem.Allocator, group: u64, bytes: []const u8) !Drain {
+    if (!isDrain(bytes) or bytes.len > 1024) return error.InvalidTimelineRecord;
+    const parsed = try std.json.parseFromSlice(Drain, a, bytes, .{});
+    defer parsed.deinit();
+    var result = parsed.value;
+    if (!std.mem.eql(u8, result.statement_v1, "drain") or result.decoder != profile or result.group != group or
+        group == 0 or result.table_id == 0 or std.mem.allEqual(u8, &result.logical, 0) or std.mem.allEqual(u8, &result.preparation, 0))
+        return error.InvalidTimelineRecord;
+    result.statement_v1 = "drain";
+    return result;
+}
+
 pub fn isInstall(bytes: []const u8) bool {
     return std.mem.startsWith(u8, bytes, "{\"statement_v1\":\"install\",");
 }
@@ -200,6 +226,35 @@ pub const Installation = struct {
     /// The member comes from the local applied replica descriptor. Do
     /// not copy the selected leader's physical identity into a follower.
     /// The owner checks the supplied bounds against the mounted range.
+    /// Called only after the committed bytes match the applied route.
+    /// A crash can leave the native head ahead of the host Ready cursor.
+    /// A replay skip never issues an installation acknowledgment.
+    pub fn replayReplica(self: *const Installation, a: std.mem.Allocator, member: local.storage_read_consistency.ReadSafetyBarrier.Placement, lease: anytype) !void {
+        const intent = self.wire.value.preparation;
+        const selected = for (intent.ranges) |r| {
+            if (r.group == lease.group) break r;
+        } else return error.InvalidTimelineOwner;
+        const ns = lease.binding.namespace;
+        if (lease.group != self.record.fence.route.group_id or ns.table_id != intent.table or
+            ns.range_id != selected.range or ns.shard_id != selected.shard or !std.mem.eql(u8, lease.table, self.record.table) or
+            member.node == 0 or member.store == 0 or member.replica == 0 or member.version == 0 or member.root == 0)
+            return error.InvalidTimelineOwner;
+        var historical = member;
+        if (member.replica == selected.placement.replica) {
+            if (member.version < selected.placement.version) return error.InvalidTimelineOwner;
+            historical.version = selected.placement.version;
+            if (!std.meta.eql(historical, selected.placement) or lease.binding.root != selected.primary_root) return error.InvalidTimelineOwner;
+        } else if (lease.binding.root == selected.primary_root or member.root == selected.placement.root) return error.InvalidTimelineOwner;
+        if (try lease.replayHead((try intent.timeline()).lineage, self.record.bounds)) |head| {
+            if (head.position.index > self.record.installed.index) {
+                const floor = @FieldType(@TypeOf(head), "closed").tick(intent.baseline);
+                if (head.position.term < self.record.installed.term or @backingInt(head.closed) < @backingInt(floor)) return error.InvalidTimelinePosition;
+                return;
+            }
+        }
+        _ = try self.applyReplica(a, historical, lease);
+    }
+
     pub fn applyReplica(
         self: *const Installation,
         a: std.mem.Allocator,

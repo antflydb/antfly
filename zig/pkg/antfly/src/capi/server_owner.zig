@@ -385,6 +385,8 @@ pub const DataApplyPreparedSnapshotHandle = struct {
 };
 
 pub const StorageOwnerTransactionRecovery = struct {
+    timeline_table: ?[]u8 = null,
+    group_id: u64 = 0,
     alloc: Allocator,
     config: kernel_owner_abi.TransactionRecoveryConfig,
     owner_id: []u8,
@@ -401,6 +403,7 @@ pub const StorageOwnerTransactionRecovery = struct {
     }
 
     pub fn deinit(self: *StorageOwnerTransactionRecovery) void {
+        if (self.timeline_table) |table| self.alloc.free(table);
         self.alloc.free(self.owner_id);
         self.* = undefined;
     }
@@ -484,6 +487,70 @@ pub const StorageOwnerTransactionRecovery = struct {
         ));
     }
 
+    // A queue hint never acknowledges delivery. Keep the scan eligible
+    // until the ordered owner observes full retirement and performs GC.
+    fn enqueueTimeline(ptr: *anyopaque, owner: transactions_mod.RecoveryOwner, decision: transactions_mod.CoordinatorDecision, retry_cut: u64) !bool {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (!std.meta.eql(owner, decision.owner) or decision.participants.len == 0 or decision.participants.len > 64 or
+            decision.finalized_at != decision.resolutionTimestamp() or (decision.status == .committed) != (decision.logical != null))
+            return error.InvalidTimelineDecision;
+        var result: kernel_owner_abi.StatementParticipantResult = .{
+            .phase = switch (decision.status) {
+                .pending => return error.InvalidTimelineDecision,
+                .committed => .committed,
+                .aborted => .aborted,
+            },
+            .count = @intCast(decision.participants.len),
+            .timestamp = decision.resolutionTimestamp(),
+            .certified = @intFromBool(decision.certified),
+            .retired = @intFromBool(decision.retired),
+        };
+        if (decision.logical) |value| std.mem.writeInt(u128, &result.logical, @backingInt(value), .big);
+        try self.submitTimeline(owner, decision.id, decision.participants, result, retry_cut);
+        return false;
+    }
+
+    fn enqueuePending(ptr: *anyopaque, owner: transactions_mod.RecoveryOwner, id: transactions_mod.TxnId, state: transactions_mod.ParticipantState) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (state.ordinal != 0 or state.created_at == 0 or state.certified or state.retired or state.members.len == 0 or state.members.len > 64)
+            return error.InvalidTimelineDecision;
+        var result: kernel_owner_abi.StatementParticipantResult = .{
+            .phase = switch (state.phase) {
+                .begun => .begun,
+                .prepared => .prepared,
+                else => return error.InvalidTimelineDecision,
+            },
+            .count = @intCast(state.members.len),
+            .timestamp = state.timestamp,
+            .created_at = state.created_at,
+        };
+        if (state.logical) |value| std.mem.writeInt(u128, &result.logical, @backingInt(value), .big);
+        try self.submitTimeline(owner, id, state.members, result, 0);
+    }
+
+    fn submitTimeline(self: *@This(), owner: transactions_mod.RecoveryOwner, id: transactions_mod.TxnId, members: []const []const u8, hint: kernel_owner_abi.StatementParticipantResult, retry_cut: u64) !void {
+        const callback = self.config.enqueue_timeline_fn orelse return;
+        const table = self.timeline_table orelse return error.InvalidTimelineOwner;
+        const contract = @import("antfly_local_sources").api_local_transaction_contract;
+        var result = hint;
+        for (members, 0..) |member, i| {
+            const ref = contract.parseParticipantRef(member) orelse return error.InvalidParticipant;
+            const expected = try contract.participantIdForGroup(self.alloc, table, ref.group_id);
+            defer self.alloc.free(expected);
+            if (!std.mem.eql(u8, member, expected)) return error.InvalidTimelineOwner;
+            result.groups[i] = ref.group_id;
+        }
+        try result.validate(self.group_id);
+        const request: kernel_owner_abi.StatementParticipantRequest = .{
+            .table_name = .fromSlice(table),
+            .group_id = self.group_id,
+            .lineage = owner.lineage,
+            .domain = owner.incarnation,
+            .id = id,
+        };
+        try callbackStatus(callback(self.config.timeline_ctx, &request, &result, retry_cut));
+    }
+
     pub fn dbConfig(self: *StorageOwnerTransactionRecovery) db_mod.transaction_runtime.Config {
         return @import("../storage/server_transaction_recovery.zig").configFor(StorageOwnerTransactionRecovery, self, serverConfig);
     }
@@ -497,6 +564,8 @@ pub const StorageOwnerTransactionRecovery = struct {
             .cutoff_ns = self.config.cutoff_ns,
             .resolver_ctx = self,
             .resolve_participant_fn = resolveParticipant,
+            .recover_pending_fn = if (self.config.enqueue_timeline_fn != null and self.config.replicated_metadata != 0) enqueuePending else null,
+            .recover_timeline_fn = if (self.config.enqueue_timeline_fn != null and self.config.replicated_metadata != 0) enqueueTimeline else null,
             .replicated_metadata = self.config.replicated_metadata != 0,
             .owns_recovery_fn = if (self.config.replicated_metadata != 0) ownsRecovery else null,
             .acknowledge_participant_fn = if (self.config.replicated_metadata != 0) acknowledgeParticipant else null,
@@ -2263,6 +2332,25 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.statementBase(group_id, input.incarnation, input.table, input.ids, ranges, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
+                .statement_pending_page, .statement_activation_matches => {
+                    if (request.control.version != kernel_owner_abi.query_abi_version) break :blk .invalid_abi;
+                    const budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget = .{
+                        .deadline_ns = if (request.control.has_execution_deadline != 0) request.control.execution_deadline_ns else null,
+                        .cancellation = ownerQueryCancellation(&request.control),
+                    };
+                    switch (input_request) {
+                        .statement_pending_page => |start| {
+                            var after = start;
+                            const table = handle.store.nextPendingStatement(group_id, &after, budget) catch |err| break :blk storageOwnerStatusFromError(err);
+                            break :blk metadataProjectionJson(alloc, out_json, .{ .after = after, .table = table });
+                        },
+                        .statement_activation_matches => |input| {
+                            const matches = handle.store.statementActivationMatches(group_id, input.table, input.receipt, budget) catch |err| break :blk storageOwnerStatusFromError(err);
+                            break :blk metadataProjectionJson(alloc, out_json, matches);
+                        },
+                        else => unreachable,
+                    }
+                },
                 .statement_preparation => |input| {
                     if (request.control.version != kernel_owner_abi.query_abi_version) break :blk .invalid_abi;
                     const budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget = .{
@@ -3145,6 +3233,16 @@ pub fn dataApplyStoreProjection(
     const handle = asDataApplyStore(store_ptr) orelse return .invalid_argument;
     const alloc = handle.alloc;
     const encoded = switch (request.kind) {
+        .statement_baseline => blk: {
+            if (request.group_id == 0 or !std.meta.eql(request.*, kernel_owner_abi.DataApplyProjectionRequest{
+                .kind = .statement_baseline,
+                .group_id = request.group_id,
+            })) return .invalid_argument;
+            break :blk handle.store.installedStatementRoute(alloc, request.group_id) catch |err| switch (err) {
+                error.MissingTimelineBaseline => return .ok,
+                else => return storageOwnerStatusFromError(err),
+            };
+        },
         .statement_route => blk: {
             if (request.after_key.ptr == null or request.after_key.len == 0 or
                 request.after_key.len > @import("../data/statement_entry.zig").max_bytes or
@@ -3890,6 +3988,9 @@ pub fn storageOwnerOpen(
     if ((request.target_observer.ctx == null) != (request.target_observer.notify == null and request.target_observer.status_changed == null))
         return .invalid_argument;
     const recovery_config = request.transaction_recovery;
+    if ((recovery_config.timeline_ctx == null) != (recovery_config.enqueue_timeline_fn == null) or
+        (recovery_config.enqueue_timeline_fn != null and (recovery_config.enabled == 0 or recovery_config.replicated_metadata == 0)))
+        return .invalid_argument;
     if (recovery_config.enabled != 0) {
         if (recovery_config.callback_ctx == null or recovery_config.resolve_participant_fn == null)
             return .invalid_argument;
@@ -3941,6 +4042,11 @@ pub fn storageOwnerOpen(
         value.deinit();
         alloc.destroy(value);
     };
+    if (recovery) |value| {
+        value.group_id = request.group_id;
+        if (recovery_config.enqueue_timeline_fn != null)
+            value.timeline_table = alloc.dupe(u8, table_name) catch return .out_of_memory;
+    }
     var runtime_hooks: ?*StorageOwnerRuntimeHooks = null;
     if (candidate_configured or entity_sink_configured or runtime_hooks_config.promotion_owner_fn != null or runtime_hooks_config.native_authority_fn != null or runtime_hooks_config.coordinated_ttl_enqueue_fn != null or runtime_hooks_config.artifact_publication_enqueue_fn != null) {
         runtime_hooks = alloc.create(StorageOwnerRuntimeHooks) catch return .out_of_memory;
@@ -4752,8 +4858,8 @@ pub fn storageOwnerReplicatedBatchJson(
 }
 
 pub fn storageOwnerStatementParticipant(owner: ?*anyopaque, request: *const kernel_owner_abi.StatementParticipantRequest, out: *kernel_owner_abi.StatementParticipantResult) callconv(.c) kernel_owner_abi.Status {
-    out.* = .{};
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    out.* = .{};
     const handle = asHandle(owner) orelse return .invalid_argument;
     if (request.group_id == 0 or request.group_id != handle.storage_owner_group_id or !borrowedBytesValid(request.table_name)) return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
@@ -4781,6 +4887,7 @@ pub fn storageOwnerStatementParticipant(owner: ?*anyopaque, request: *const kern
         .ordinal = state.ordinal,
         .count = @intCast(state.members.len),
         .timestamp = state.timestamp,
+        .created_at = state.created_at,
         .certified = @intFromBool(state.certified),
         .retired = @intFromBool(state.retired),
     };
@@ -4811,16 +4918,27 @@ pub fn storageOwnerStatementProgress(owner: ?*anyopaque, request: *const kernel_
     };
     std.mem.writeInt(u128, &result.root, binding.root, .big);
     const instant = std.mem.readInt(u128, &request.baseline, .big);
-    if (request.operation != .install and request.operation != .verify_install and (!std.mem.allEqual(u8, &request.bounds, 0) or instant != 0 or request.term != 0 or request.index != 0 or request.predecessor != 0)) return .invalid_argument;
+    if (request.operation != .install and request.operation != .verify_install and ((request.operation != .replay_probe and !std.mem.allEqual(u8, &request.bounds, 0)) or instant != 0 or request.term != 0 or request.index != 0 or request.predecessor != 0)) return .invalid_argument;
     if (request.operation == .binding) {
         if (!std.mem.allEqual(u8, &request.domain, 0) or !std.mem.allEqual(u8, &request.lineage, 0)) return .invalid_argument;
         out.* = result;
         return .ok;
     }
+    if (request.operation == .predecessor) {
+        if (!std.meta.eql(domain, request.domain) or !std.mem.allEqual(u8, &request.lineage, 0))
+            return .invalid_argument;
+        const marker = handle.db.probeStatementPredecessor(domain) catch |err| return storageOwnerStatusFromError(err);
+        if (marker) |position| {
+            result.term = position.term;
+            result.index = position.index;
+        }
+        out.* = result;
+        return .ok;
+    }
     if (!std.meta.eql(domain, request.domain) or std.mem.allEqual(u8, &request.lineage, 0)) return .invalid_argument;
     const progress = switch (request.operation) {
-        .probe => blk: {
-            const sample = handle.db.probeTimeline(request.lineage) catch |err| return storageOwnerStatusFromError(err);
+        .probe, .replay_probe => blk: {
+            const sample = handle.db.probeMountedTimeline(request.lineage, if (request.operation == .replay_probe) request.bounds else null) catch |err| return storageOwnerStatusFromError(err);
             const observed = sample orelse return storageOwnerStatusFromError(error.StorageBusy);
             if (!std.meta.eql(observed.binding, binding)) return .invalid_argument;
             break :blk observed.progress;

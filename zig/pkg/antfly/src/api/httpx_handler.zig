@@ -1224,7 +1224,7 @@ pub const AntflyApiHandler = struct {
 
     fn establishInternalTxnStatusDeadline(ctx: *httpx.Context) void {
         if (ctx.application_deadline_invalid) return;
-        if (routes.matchGroupTxnStatus(ctx.request.uri.path) == null) return;
+        if (routes.matchGroupTxnStatus(ctx.request.uri.path) == null and routes.matchGroupStatementInstall(ctx.request.uri.path) == null) return;
         const raw = ctx.header(distributed_txn_contract.status_remaining_ms_header) orelse return;
         const budget_ms = std.fmt.parseUnsigned(u32, raw, 10) catch {
             ctx.application_deadline_invalid = true;
@@ -1688,6 +1688,7 @@ pub const AntflyApiHandler = struct {
         try server.post(table_prefix ++ routes.txn_begin_suffix, httpx.Handler.bind(self, internalTxnBegin));
         try server.post(table_prefix ++ routes.txn_prepare_suffix, httpx.Handler.bind(self, internalTxnPrepare));
         try server.post(table_prefix ++ routes.txn_resolve_suffix, httpx.Handler.bind(self, internalTxnResolve));
+        try server.post(table_prefix ++ routes.statement_install_suffix, httpx.Handler.bind(self, internalStatementInstall));
         try server.post(table_prefix ++ routes.txn_status_suffix, httpx.Handler.bind(self, internalTxnStatus));
         try server.post(table_prefix ++ routes.txn_acknowledge_suffix, httpx.Handler.bind(self, internalTxnAcknowledge));
         try server.post(table_prefix ++ routes.txn_acknowledge_many_suffix, httpx.Handler.bind(self, internalTxnAcknowledgeMany));
@@ -4289,6 +4290,34 @@ pub const AntflyApiHandler = struct {
         self.internalGroupOperations().txnResolve(ctx.allocator, operationContext(ctx, null), params.group_id, params.table_name, input) catch |err|
             return internalTxnErrorResponse(ctx, err, .resolve);
         return ctx.json(struct {}{});
+    }
+
+    fn internalStatementInstall(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        // A migration allowance for unauthenticated legacy routes is never
+        // authority to request a replicated installation.
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var node = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer node.deinit(self.api_server.alloc);
+        if (!node.is_internal_service) return unauthorizedResponse(ctx);
+        if (ctx.application_deadline_invalid or ctx.header(distributed_txn_contract.status_remaining_ms_header) == null or
+            routes.matchGroupStatementInstall(ctx.request.uri.path) == null)
+            return textResponse(ctx, 400, "invalid installation request");
+        const deadline_ns = @import("../request_deadline.zig").platformDeadline(ctx) orelse
+            return textResponse(ctx, 400, "missing installation deadline");
+        var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
+        defer params.deinit(ctx.allocator);
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing installation request");
+        const installer = self.api_server.cfg.statement_install orelse return textResponse(ctx, 503, "installation unavailable");
+        const ack = distributed_txn.installStatement(installer, ctx.allocator, params.group_id, params.table_name, body, deadline_ns) catch |err| {
+            if (comptime @hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0)
+                std.log.warn("statement installation deferred err={s}", .{@errorName(err)});
+            switch (err) {
+                error.InvalidInstallRequest => return textResponse(ctx, 400, "invalid installation request"),
+                error.TopologyChanged, error.CatalogGenerationChanged, error.InvalidTableTransitionFence => return textResponse(ctx, 409, "topology changed"),
+                else => return textResponse(ctx, 503, "installation unavailable"),
+            }
+        };
+        return ctx.json(ack);
     }
 
     fn internalTxnStatus(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
