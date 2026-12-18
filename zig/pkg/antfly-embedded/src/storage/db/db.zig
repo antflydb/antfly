@@ -26414,9 +26414,12 @@ pub const DB = struct {
             var primary_digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(raw, &primary_digest, .{});
             digest = primary_digest;
-            if (version == null) {
-                version = (if (pinned == null) primary_timestamp else null) orelse try lookupSnapshotTimestamp(alloc, key, probe);
-            }
+        }
+        // Return the version from the same authorized snapshot. Otherwise
+        // the public lookup adapter falls back to a second, raw getTimestamp
+        // request after releasing the policy lease.
+        if (version == null and (opts.include_primary_digest or verified_principal != null)) {
+            version = (if (pinned == null) primary_timestamp else null) orelse try lookupSnapshotTimestamp(alloc, key, probe);
         }
         try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
         const json_null_fields = if (opts.include_json_null_fields)

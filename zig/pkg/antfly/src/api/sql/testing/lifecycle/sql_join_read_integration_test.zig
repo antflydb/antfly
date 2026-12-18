@@ -226,6 +226,7 @@ const Campaign = struct {
         try expectPair(&tenant, "SELECT tenant_id, label FROM tenant_docs ORDER BY label", "alpha", "visible");
         var visible = try fixture.document(ctx.alloc, ctx.transport, tenant.reader_headers, ctx.base, "tenant_docs", "a");
         defer visible.deinit(ctx.alloc);
+        errdefer std.debug.print("authorized document status={d} body={s}\n", .{ visible.status, visible.body });
         try std.testing.expectEqual(@as(u16, 200), visible.status);
         var hidden = try fixture.document(ctx.alloc, ctx.transport, tenant.reader_headers, ctx.base, "tenant_docs", "b");
         defer hidden.deinit(ctx.alloc);
