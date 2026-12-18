@@ -214,3 +214,127 @@ test "checkpoint patch window coalesces recovered scan work once and bounds quie
         try std.testing.expectEqual(i < 30, busy.hold(1, bytes + i * 1024 * 1024, 4429, 8839, at, at));
     }
 }
+
+/// A full rewrite can leave another nearly full-size rewrite queued at the
+/// delta threshold. Allow one bounded growth interval on a freshly flattened
+/// generation. The previous rebased tail estimates concurrent write volume.
+/// It is a scheduling hint only. WAL promotion and append limits still apply.
+pub const BroadBurst = struct {
+    generation: u64 = 0,
+    tail: u64 = 0,
+    started: ?u64 = null,
+    expired: bool = true,
+
+    pub fn afterFull(generation: u64, tail: u64) @This() {
+        if (tail == 0 or tail >= full_bytes) return .{};
+        return .{ .generation = generation, .tail = tail, .expired = false };
+    }
+
+    pub fn hold(self: *@This(), generation: u64, bytes: u64, capacity: u64, batch: u64, last_commit: u64, now: u64) bool {
+        if (self.expired or bytes < limit_bytes) return false;
+        // Keep at least a delta's worth of headroom beyond one more
+        // observed tail, or two large batches when that is greater.
+        const reserve = @max(limit_bytes, batch *| 2);
+        const start = self.started orelse now;
+        if (generation != self.generation or bytes < self.tail or bytes >= full_bytes or
+            capacity -| full_bytes -| self.tail < reserve or
+            last_commit == 0 or last_commit > now or now < start or
+            now - last_commit >= 5 * sec or now - start >= 30 * sec)
+        {
+            self.expired = true;
+            return false;
+        }
+        self.started = start;
+        return true;
+    }
+};
+
+test "checkpoint patch window bounds repeat full rewrites under sustained and interrupted ingestion" {
+    const cap = 512 * 1024 * 1024;
+    const t = 300 * sec;
+    var active = BroadBurst.afterFull(41, 134_300_000);
+    try std.testing.expect(active.hold(41, 134_300_000, cap, 1, t, t));
+    var quiet = active;
+    var switched = active;
+    var large = active;
+    var pressure = active;
+    var tight = active;
+    try std.testing.expect(!switched.hold(42, 134_300_001, cap, 1, t, t));
+    try std.testing.expect(!quiet.hold(41, 134_300_001, cap, 1, t, t + 5 * sec));
+    try std.testing.expect(!quiet.hold(41, 134_300_002, cap, 1, t + 6 * sec, t + 6 * sec));
+    try std.testing.expect(!large.hold(41, 134_300_001, cap, std.math.maxInt(u64), t, t));
+    try std.testing.expect(!pressure.hold(41, full_bytes, cap, 1, t, t));
+    try std.testing.expect(!tight.hold(41, 134_300_001, cap / 2, 1, t, t));
+    for (1..31) |i| {
+        const at = t + i * sec;
+        try std.testing.expectEqual(i < 30, active.hold(41, 134_300_000 + i * 1024 * 1024, cap, 1, at, at));
+    }
+    // Reproduce the succession of 128-192 MiB tails on the matched VM.
+    // A 204 MB tail must start immediately even when writes are active.
+    var high = BroadBurst.afterFull(42, 204_200_000);
+    try std.testing.expect(!high.hold(42, 204_200_000, cap, 1, t, t));
+}
+
+// Fixed-rate scheduling model. A generation absorbs only the prefix at
+// dispatch. Account for writes made during construction and seal the final
+// partial prefix too, so leaving a backlog cannot win the comparison.
+const BurstModel = struct {
+    builds: usize = 0,
+    peak: u64 = 0,
+    sealed: u64 = 0,
+    finished: u64 = 0,
+
+    const mib = 1024 * 1024;
+    const capacity = 512 * mib;
+    const total = 2048 * mib;
+
+    fn run(coalesce: bool, latency: u64) !BurstModel {
+        var result: BurstModel = .{};
+        var burst: BroadBurst = .{};
+        var pending: u64 = 0;
+        var done_at: u64 = 0;
+        var offered: u64 = 0;
+        var last: u64 = 0;
+        for (1..4097) |tick| {
+            const now = tick * sec;
+            if (offered < total) {
+                offered += 2 * mib;
+                last = now;
+            }
+            const bytes = offered - result.sealed;
+            result.peak = @max(result.peak, bytes);
+            if (bytes > capacity) return error.PostingWalTooLarge;
+            if (pending != 0) {
+                if (tick < done_at) continue;
+                result.sealed += pending;
+                pending = 0;
+                if (result.sealed == total) {
+                    result.finished = tick;
+                    return result;
+                }
+                if (coalesce) burst = BroadBurst.afterFull(result.builds, offered - result.sealed);
+            }
+            const wal = offered - result.sealed;
+            if (offered < total and (wal < limit_bytes or burst.hold(result.builds, wal, capacity, 2 * mib, last, now))) continue;
+            pending = wal;
+            result.builds += 1;
+            done_at = tick + latency;
+        }
+        return error.NoProgress;
+    }
+};
+
+test "checkpoint patch window replay accounts for every byte and final seal" {
+    const base = try BurstModel.run(false, 75);
+    const candidate = try BurstModel.run(true, 75);
+    try std.testing.expectEqual(BurstModel.total, candidate.sealed);
+    try std.testing.expectEqual(BurstModel.total, base.sealed);
+    try std.testing.expectEqual(14, base.builds);
+    try std.testing.expectEqual(11, candidate.builds);
+    try std.testing.expectEqual(300 * BurstModel.mib, base.peak);
+    try std.testing.expectEqual(342 * BurstModel.mib, candidate.peak);
+    // A slow device leaves a large rebased suffix. Start immediately.
+    try std.testing.expectEqual(try BurstModel.run(false, 115), try BurstModel.run(true, 115));
+    // Sensitivity control: neither policy can rescue an overloaded device.
+    inline for (.{ false, true }) |enabled| try std.testing.expectError(error.PostingWalTooLarge, BurstModel.run(enabled, 140));
+}

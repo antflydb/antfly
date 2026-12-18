@@ -4673,6 +4673,7 @@ const RowCheckpointSchedule = struct {
     rewrite_limit_bytes: AtomicU64 = .init(RewriteWindow.limit_bytes),
     rewrite: RewriteWindow = .{},
     reopen: RewriteWindow.Reopen = .{},
+    broad_burst: RewriteWindow.BroadBurst = .{},
 
     fn deferRecoveredScan(self: *@This(), trigger: HBCIndex.CheckpointTrigger, generation: u64, wal: u64, recovered: u64, nodes: u64, at: u64) bool {
         if (trigger != .acceleration and trigger != .idle_wal) return false;
@@ -13624,7 +13625,25 @@ pub const HBCIndex = struct {
             posting_store.wal_committed_bytes < managedPostingFullCheckpointWalBytes and
             self.row_checkpoint_schedule.rewrite.mode != .off and
             self.row_checkpoint_schedule.deferRewriteLocked(source_wal_generation, source_wal_bytes, trigger, nowNs());
-        if (delay_reopen or delay_rewrite or (!compact_obsolete_scans and kind_override == null and
+        // Use the full-rewrite threshold only when this immutable base
+        // would already choose a full rewrite. A required seal never waits.
+        const delay_broad = !self.row_checkpoint_schedule.broad_burst.expired and
+            kind_override == null and !compact_obsolete_scans and
+            checkpoint.delta_segment_count == 0 and source_wal_bytes == posting_store.wal_committed_bytes and
+            broadCheckpointPrefix(trigger, source_wal_bytes) and broadPostingOverlay(source_generation) and
+            self.resource_manager != null and !self.resource_manager.?.dense_posting_row_deltas and
+            root != null and root.?.vector_directory != null and
+            !self.posting_wal_rejected.load(.acquire) and !posting_store.replayNeedsHeadroom() and
+            !self.generationRepairPending() and !self.treeLinkRepairPending() and
+            self.row_checkpoint_schedule.broad_burst.hold(
+                source_wal_generation,
+                source_wal_bytes,
+                posting_segment_store_mod.max_wal_bytes,
+                posting_store.last_state_batch_bytes,
+                self.row_checkpoint_schedule.last_commit.load(.acquire),
+                nowNs(),
+            );
+        if (delay_broad or delay_reopen or delay_rewrite or (!compact_obsolete_scans and kind_override == null and
             (trigger == .idle_wal or trigger == .acceleration) and
             @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DEFER_WIDE_MAINTENANCE") and
             deferWideMaintenance(&self.row_checkpoint_schedule, trigger, source_wal_bytes, checkpoint.delta_segment_count, source_generation.search_view.node_count, source_generation.changed_scan_keys, nowNs())))
@@ -13639,7 +13658,7 @@ pub const HBCIndex = struct {
                     .prefix = source_wal_bytes,
                     .sequence = source_sequence,
                 };
-            if (delay_rewrite and source_wal_bytes >= managedPostingDeltaCheckpointWalBytes and
+            if ((delay_broad or delay_rewrite) and source_wal_bytes >= managedPostingDeltaCheckpointWalBytes and
                 self.wide_maintenance_deferred.?.held_above_delta == 0)
             {
                 self.wide_maintenance_deferred.?.held_above_delta = source_wal_bytes;
@@ -13962,6 +13981,11 @@ pub const HBCIndex = struct {
         const installed_ns = nowNs();
         self.row_checkpoint_schedule.recordPublication(build.queued_ns, installed_ns, build.pacing.waited_ns);
         const experiments = @import("dense_perf_experiments.zig");
+        self.row_checkpoint_schedule.broad_burst = if (build.kind == .full and
+            experiments.enabled("ANTFLY_EXPERIMENT_COALESCE_BROAD") and experiments.enabled("ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE"))
+            RewriteWindow.BroadBurst.afterFull(posting_store.wal_generation, posting_store.wal_committed_bytes)
+        else
+            .{};
         const mode: RewriteWindow.Mode = if (build.kind != .delta)
             .off
         else if (experiments.enabled("ANTFLY_EXPERIMENT_OBSOLETE_FULL_COST"))
@@ -36505,6 +36529,37 @@ test "native posting initial acceleration is distinct from later consolidation" 
     }
     try std.testing.expect(!idx.servingCheckpointDue());
     try std.testing.expect(!try idx.advanceServingCheckpoint());
+    {
+        // Exercise the real admission path at a broad WAL boundary.
+        // No worker owns this generation. Restore the synthetic accounting
+        // before sealing or reading any bytes from the two-document fixture.
+        const store = &idx.experimental_posting_write_store.?;
+        const serving = idx.retainCurrentExperimentalPostingReadGeneration().?;
+        defer serving.release();
+        const prefix = managedPostingDeltaCheckpointWalBytes + 1;
+        const old_bytes = serving.wal_committed_bytes.swap(prefix, .acq_rel);
+        defer serving.wal_committed_bytes.store(old_bytes, .release);
+        const committed = store.wal_committed_bytes;
+        store.wal_committed_bytes = prefix;
+        defer store.wal_committed_bytes = committed;
+        const nodes = serving.search_view.node_count;
+        const changed = serving.changed_scan_keys;
+        serving.search_view.node_count = 9697;
+        serving.changed_scan_keys = 8000;
+        defer serving.search_view.node_count = nodes;
+        defer serving.changed_scan_keys = changed;
+        const schedule = &idx.row_checkpoint_schedule;
+        const old_commit = schedule.last_commit.swap(nowNs(), .acq_rel);
+        defer schedule.last_commit.store(old_commit, .release);
+        schedule.broad_burst = RewriteWindow.BroadBurst.afterFull(store.wal_generation, prefix);
+        defer schedule.broad_burst = .{};
+        defer idx.wide_maintenance_deferred = null;
+        for ([_]HBCIndex.CheckpointTrigger{ .wal, .idle_wal, .acceleration }) |trigger| {
+            try std.testing.expect(!try idx.startPostingCheckpointFor(store, null, trigger));
+            try std.testing.expect(idx.experimental_posting_checkpoint_build == null);
+            try std.testing.expectEqual(prefix, idx.wide_maintenance_deferred.?.held_above_delta);
+        }
+    }
     {
         // Model recovered debt without writing a multi-gigabyte fixture.
         // An externally locked backend must decline before opening a writer.
