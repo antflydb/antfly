@@ -29,6 +29,21 @@ def cluster(training, prefix, anchors):
     return perturb(training[:anchors], training[prefix:])
 
 
+def mix_inserts(training, prefix, anchors, original_per_round):
+    """Keep an exact number of original embeddings in each of three increments."""
+    suffix = cluster(training, prefix, anchors)
+    count, remainder = divmod(len(suffix), 3)
+    if remainder or not 0 <= original_per_round <= count:
+        raise ValueError("invalid mix or unequal increments")
+    # Shuffle positions independently so the original rows do not always
+    # replace the same anchors. Preserve order and row identities.
+    rng = np.random.Generator(np.random.PCG64(20261217))
+    for start in range(0, len(suffix), count):
+        pos = start + rng.permutation(count)[:original_per_round]
+        suffix[pos] = training[prefix + pos]
+    return suffix
+
+
 def perturb(centers, suffix):
     # Distinct perturbations retain individual document identities. Fixed
     # arithmetic and row order avoid dependence on random generators.
@@ -86,6 +101,13 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--anchors", type=int, default=16)
     parser.add_argument(
+        "--original-per-round",
+        type=int,
+        choices=range(1025),
+        metavar="0..1024",
+        default=0,
+    )
+    parser.add_argument(
         "--cluster-queries",
         action="store_true",
         help="Use independent perturbations around the insert anchors for quality testing.",
@@ -99,7 +121,7 @@ def main():
     if args.sample.stat().st_size != (28672 + 256) * 1536 * 4:
         parser.error("expected the 28672-row prefix and 256 queries")
     data = np.memmap(args.sample, mode="r", dtype="<f4", shape=(28672 + 256, 1536))
-    suffix = cluster(data[:28672], 25600, args.anchors)
+    suffix = mix_inserts(data[:28672], 25600, args.anchors, args.original_per_round)
     queries = data[28672:]
     if args.cluster_queries:
         queries = perturb(data[: args.anchors], queries)

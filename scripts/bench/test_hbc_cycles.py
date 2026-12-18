@@ -101,6 +101,24 @@ class TestCycles(unittest.TestCase):
             with self.assertRaises(ValueError):
                 batch_trace(bad)
 
+    def test_matrix_loader_requires_observed_matching_work(self):
+        from summarize_hbc_nodes import attach_matrix
+
+        rows = [{"loads": 42, "mutation_ns": 1200}]
+        trace = "quick_matrix batch=0 rows=40 metadata_ns=500 external_ns=20"
+        attach_matrix(trace, rows, True)
+        self.assertEqual(500, rows[0]["matrix_metadata_ns"])
+        with self.assertRaises(ValueError):
+            attach_matrix(trace, rows, False)
+        for bad in (
+            "",
+            trace.replace("rows=40", "rows=0"),
+            trace.replace("40", "43"),
+            trace.replace("500", "1200"),
+        ):
+            with self.assertRaises(ValueError):
+                attach_matrix(bad, rows, True)
+
     def test_capture_advice_requires_bounded_matching_batches(self):
         from summarize_hbc_nodes import capture_hints
 
@@ -239,6 +257,23 @@ class TestCycles(unittest.TestCase):
         for bad in (0, 5):
             with self.assertRaises(ValueError):
                 cluster(rows, 4, bad)
+
+    def test_mixed_inserts_preserve_exact_counts_and_order(self):
+        import numpy as np
+        from hbc_locality import cluster, mix_inserts
+
+        data = np.eye(16, dtype=np.float32)
+        hot = cluster(data, 4, 2)
+        np.testing.assert_array_equal(mix_inserts(data, 4, 2, 0), hot)
+        np.testing.assert_array_equal(mix_inserts(data, 4, 2, 4), data[4:])
+        mixed = mix_inserts(data, 4, 2, 2)
+        np.testing.assert_array_equal(mixed, mix_inserts(data, 4, 2, 2))
+        original = (mixed == data[4:]).all(axis=1)
+        np.testing.assert_array_equal(original.reshape(3, 4).sum(axis=1), [2, 2, 2])
+        np.testing.assert_array_equal(mixed[~original], hot[~original])
+        for invalid in (-1, 5):
+            with self.assertRaises(ValueError):
+                mix_inserts(data, 4, 2, invalid)
 
     def test_query_coverage_counts_latest_rows_and_reports_ties(self):
         import numpy as np

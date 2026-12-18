@@ -1546,6 +1546,61 @@ class CompareTests(unittest.TestCase):
                 review = compare(trials, policy="row_wal")["arms"]["row_wal"]["review"]
                 self.assertEqual("no_wal_rows_pruned" in review, text != "11")
 
+    def test_threshold_costs_only_credit_confirmed_delta_publications(self):
+        from vdb_compare import delta_threshold_coverage
+
+        def attempt(keys, eligible="false"):
+            return {
+                "start": [
+                    {
+                        "trigger": "wal",
+                        "changed_scan_keys": str(keys),
+                        "node_count": "12",
+                        "wal_prefix_bytes": str(128 * 2**20),
+                        "broad_rewrite": "false",
+                        "broad_eligible": eligible,
+                    }
+                ],
+                "worker": [{"success": "true", "build_wall_ns": "50"}],
+                "published": [{"wal_prefix_bytes": str(128 * 2**20), "bytes": "320"}],
+                "handoff": [{"written_bytes": "320"}],
+            }
+
+        trials = [
+            attempt(7),
+            attempt(8),
+            attempt(9, "true"),
+            attempt(10),
+            attempt(8, "true"),
+            attempt(8),
+            attempt(8),
+            attempt(8),
+            attempt(8),
+        ]
+        trials[5]["published"][0]["bytes"] = "300"
+        trials[6]["worker"] *= 2
+        trials[7]["start"][0]["trigger"] = "explicit"
+        trials[8]["start"][0]["wal_prefix_bytes"] = trials[8]["published"][0][
+            "wal_prefix_bytes"
+        ] = "1"
+        report = delta_threshold_coverage(
+            {(3, i, "delta", str(i + 1)): x for i, x in enumerate(trials)}
+        )
+        self.assertEqual(
+            set(report),
+            {"eligible", "other_exclusion", "below_two_thirds", "two_thirds_to_75"},
+        )
+        for row in report.values():
+            self.assertEqual(
+                row,
+                {
+                    "count": 1,
+                    "build_ns": 50,
+                    "written_bytes": 320,
+                    "prefix_bytes": 128 * 2**20,
+                },
+            )
+
     def test_broad_policy_requires_eligible_publications_in_both_arms(self):
         inputs = {arm: fixture(arm) for arm in ("shipping", "broad")}
 
