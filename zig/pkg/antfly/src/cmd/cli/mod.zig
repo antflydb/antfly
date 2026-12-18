@@ -171,7 +171,8 @@ pub fn commandUsage(command: []const u8) ?[]const u8 {
     \\usage: antfly load --table <table> --file <ndjson> [options]
     \\
     \\  --size <n>                 Documents per batch
-    \\  --batches <n>              Maximum in-flight batches
+    \\  --max-batches <n>          Stop after n sequential batches this run (default reads to EOF)
+    \\  --file -                   Read stdin without checkpointing or resume
     \\  --batch-bytes <n>          Maximum bytes per batch
     \\  --id-field <field>         Source field used as document ID
     \\  --id-template <template>   Template used as document ID

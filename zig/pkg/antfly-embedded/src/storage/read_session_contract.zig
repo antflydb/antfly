@@ -51,6 +51,7 @@ pub const Operations = struct {
     range_proofs: ?*const fn (Handle, std.mem.Allocator) Outcome([]Proof) = null,
     normalize: ?*const fn (Handle, std.mem.Allocator, []const Types.BatchWrite) Outcome([]Types.BatchWrite) = null,
     next_typed: ?*const fn (Handle, std.mem.Allocator, ?native.IoBorrow, Values.Budget) Outcome(Values.Page) = null,
+    count_document_rows: ?*const fn (Handle) Outcome(?u64) = null,
     next_view: ?*const fn (Handle, std.mem.Allocator, u32) Outcome(View.Page) = null,
     nullability_page: ?*const fn (Handle, std.mem.Allocator, ?native.IoBorrow, Values.Budget, *const ReaderValues.nullability.Plan, ReaderValues.nullability.Control) Outcome(ReaderValues.NullabilityPage) = null,
     nullability_replay: ?*const fn (Handle, std.mem.Allocator, ?native.IoBorrow, ReaderValues.NullabilityReplayBoundary, *const ReaderValues.nullability.Plan, ReaderValues.nullability.Control) Outcome(ReaderValues.NullabilityPage) = null,

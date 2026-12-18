@@ -44681,7 +44681,7 @@ fn publishAppliedProgressWithRetry(runtime: *EnrichmentRuntime, sequence: u64, s
 }
 
 fn isReplayAuthorityBusy(err: anyerror) bool {
-    return err == error.WouldBlock or err == error.WriterLocked or err == error.FileBusy;
+    return err == error.WouldBlock or err == error.WriterLocked or err == error.FileBusy or err == error.LiteRetirementBacklogExceeded;
 }
 
 const AuthorityProbeKind = enum { checkpoint, status };

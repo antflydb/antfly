@@ -1670,6 +1670,109 @@ test "lite coordinated data readers retain their coordinator after writer shutdo
     try std.testing.expectEqualStrings("retained", value);
 }
 
+test "lite allocator proof read window never serves a different thread" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "proof-owner.aflite");
+    defer a.free(path);
+    var file = try NativeFile.createWithIo(a, std.testing.io, path, .{ .indexed_reclamation = true, .no_sync = true });
+    defer file.close();
+    var window: NativeFile.AllocatorProofWindow = undefined;
+    window.initInto(&file);
+    defer window.deinit();
+    const page = try a.alloc(u8, file.header.page_size);
+    defer a.free(page);
+    try file.readBackingPages(page, 0);
+    file.test_backing_read_calls.store(0, .monotonic);
+
+    // No concurrent mutation is needed to expose sharing. Only the proof
+    // thread may service the hit without going back to the file.
+    const Other = struct {
+        fn read(f: *NativeFile, output: []u8, result: *anyerror!void) void {
+            result.* = f.readBackingPages(output, 0);
+        }
+    };
+    var result: anyerror!void = undefined;
+    const other = try std.Thread.spawn(.{}, Other.read, .{ &file, page, &result });
+    other.join();
+    try result;
+    try std.testing.expectEqual(@as(u64, 1), file.test_backing_read_calls.load(.monotonic));
+    try file.readBackingPages(page, 0);
+    try std.testing.expectEqual(@as(u64, 1), file.test_backing_read_calls.load(.monotonic));
+}
+
+test "lite allocator proof read window bounds amplification on scattered pages" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "scattered-proof.aflite");
+    defer a.free(path);
+    var file = try NativeFile.createWithIo(a, std.testing.io, path, .{ .indexed_reclamation = true, .no_sync = true });
+    defer file.close();
+    const stride = 1024 * 1024;
+    const size = file.header.page_size;
+    const page = try a.alloc(u8, size);
+    defer a.free(page);
+    // A key-order traversal of packed records need not be in file order.
+    // Revisit more regions than can be buffered and verify the actual bytes.
+    for (0..16) |i| {
+        @memset(page, @intCast(i));
+        try file.file.writePositionalAll(std.testing.io, page, (i + 1) * stride);
+    }
+    var window: NativeFile.AllocatorProofWindow = undefined;
+    window.initInto(&file);
+    defer window.deinit();
+    file.test_backing_read_bytes.store(0, .monotonic);
+    for (0..64) |i| {
+        const index = i * 7 % 16;
+        try std.testing.expect(try window.read(page, (index + 1) * stride));
+        try std.testing.expect(std.mem.allEqual(u8, page, @intCast(index)));
+    }
+    try std.testing.expectEqual(@as(u64, 64) * size, file.test_backing_read_bytes.load(.monotonic));
+}
+
+test "lite allocator proof read window bounds real reopen reads for interleaved batches" {
+    var checked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
+    defer if (checked.deinit() != 0) @panic("allocator proof fixture leaked allocations");
+    const a = checked.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "interleaved-proof.aflite");
+    defer a.free(path);
+    // Each batch is physically clustered. The proof visits its keys in
+    // index order, repeatedly jumping between distant parts of the file.
+    const batches = 12;
+    const rows = 128;
+    {
+        var owner = try NativeFile.createWithIo(a, std.testing.io, path, .{ .indexed_reclamation = true, .no_sync = true });
+        defer owner.close();
+        const value: [1800]u8 = @splat('v');
+        var keys: [rows][16]u8 = undefined;
+        var mutations: [rows]DocumentMutation = undefined;
+        for (0..batches) |batch| {
+            for (&mutations, &keys, 0..) |*mutation, *key, row| mutation.* = .{
+                .key = try std.fmt.bufPrint(key, "{d:0>4}-{d:0>2}", .{ row, batch }),
+                .value = &value,
+            };
+            try owner.putDocumentBatch(&mutations);
+        }
+    }
+    var file = try NativeFile.openWithIo(a, std.testing.io, path, .{ .no_sync = true });
+    defer file.close();
+    file.page_cache_enabled.store(false, .monotonic);
+    const checkpoint = file.activeCheckpoint();
+    const state = try file.loadLedger(checkpoint);
+    file.test_backing_read_bytes.store(0, .monotonic);
+    file.test_page_reads.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u64, batches * rows), try file.validateIndexedAllocator(checkpoint, state, null));
+    const requested = file.test_page_reads.load(.monotonic) * file.header.page_size;
+    const actual = file.test_backing_read_bytes.load(.monotonic);
+    if (actual > 3 * requested) std.debug.print("interleaved proof bytes requested={d} read={d}\n", .{ requested, actual });
+    try std.testing.expect(requested != 0 and actual <= 3 * requested);
+}
+
 test "lite allocator proof read window coalesces IO and still rejects corrupt value pages" {
     var checked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
     defer if (checked.deinit() != 0) @panic("allocator proof fixture leaked allocations");
@@ -6602,6 +6705,23 @@ pub const ChangeCapture = struct {
     key_bytes: usize = 0,
     count: usize = 0,
     overflow: bool = false,
+    // Set while a vacuum is copying the pinned source. Only the atomic
+    // signal crosses threads. The map and overflow flag stay owner-locked.
+    copy_cancel: ?*maintenance.CancelToken = null,
+
+    /// Move just the captured keys to catch-up. The live capture must
+    /// still be able to interrupt that work if a later writer overflows it.
+    pub fn takeChanges(self: *ChangeCapture) ChangeCapture {
+        var changes = self.*;
+        self.* = .{ .copy_cancel = changes.copy_cancel };
+        changes.copy_cancel = null;
+        return changes;
+    }
+
+    pub fn abandon(self: *ChangeCapture) void {
+        self.overflow = true;
+        if (self.copy_cancel) |token| token.request();
+    }
 
     pub fn deinit(self: *ChangeCapture, allocator: Allocator) void {
         for (&self.keys) |*map| {
@@ -6617,16 +6737,16 @@ pub const ChangeCapture = struct {
         const map = &self.keys[@backingInt(root)];
         if (map.contains(key)) return;
         if (key.len > max_key_bytes - self.key_bytes or self.count == max_keys) {
-            self.overflow = true;
+            self.abandon();
             return;
         }
         const owned = allocator.dupe(u8, key) catch {
-            self.overflow = true;
+            self.abandon();
             return;
         };
         map.put(allocator, owned, {}) catch {
             allocator.free(owned);
-            self.overflow = true;
+            self.abandon();
             return;
         };
         self.count += 1;
@@ -15102,11 +15222,41 @@ pub const NativeFile = struct {
     /// Called by the serialized owner before starting the caller's transaction.
     pub fn reclaimRetirementPressure(self: *NativeFile) !void {
         if (!self.header.indexed_reclamation or self.read_only) return;
-        for (0..16) |_| {
+        try self.refreshIfWriterBaseStale(false);
+        var stalled: usize = 0;
+        for (0..16) |round| {
             const state = try self.loadLedger(self.activeCheckpoint());
-            if (state.pending.count() <= state.pending_limit / 2) return;
+            const pending = state.pending.count();
+            if (pending <= state.pending_limit / 4) return;
+            const required = pending > state.pending_limit / 2;
+            // An online rewrite pins both the data and metadata frontiers.
+            // Give it time to drop the pin before admission becomes mandatory.
+            if (self.change_capture) |capture| {
+                capture.abandon();
+                if (required) return error.FileBusy;
+                return;
+            }
+            const eligible = state.eligible(self.reuseFrontier(), self.metadataReuseFrontier()) != null;
+            if (!required) {
+                // Contribute at most one pass per group. An unbudgeted
+                // redo writer can always have an unfolded overlay, which
+                // would defer ordinary maintenance indefinitely. Explicit
+                // reclamation folds it before touching the physical ledger.
+                if (round != 0 or !eligible or !try self.retirementNeedsService()) return;
+                _ = try self.reclaimPages(4096);
+                // Traversal can enqueue more children and promotions than
+                // it removed. Recheck mandatory admission on the new ledger.
+                continue;
+            }
+            const collected = state.collected;
             if (!try self.retirementNeedsService()) return error.FileBusy;
             _ = try self.reclaimPages(4096);
+            // Two publications can advance both recovery slots. Beyond
+            // that, no completions means another owner must release a pin.
+            const after = try self.loadLedger(self.activeCheckpoint());
+            stalled = if (after.collected == collected) stalled + 1 else 0;
+            if (stalled >= 2 and after.pending.count() > after.pending_limit / 2 and
+                (eligible or after.eligible(self.reuseFrontier(), self.metadataReuseFrontier()) == null)) return error.FileBusy;
         }
         // No caller mutation has started. Readers may retain the remaining debt;
         // reject admission rather than overflowing or spinning under the lock.
@@ -15314,7 +15464,7 @@ pub const NativeFile = struct {
         // report whether this transaction actually holds the exclusive
         // scan fence, independent of whether `self.epoch_window` ended up
         // populated (cross-process readers only).
-        const fence_held = pages.data_lock_file != null or pages.coordinated_reader_window;
+        const fence_held = pages.data_lock_file != null or (pages.coordinated_reader_window and self.reader_window_lock != null);
         const count = try self.drainRetirement(pages.ledger.?, before, work, fence_held);
         const state = pages.ledger.?;
         if (state.checkpointDue()) {
@@ -15677,11 +15827,13 @@ pub const NativeFile = struct {
     /// graphs. Its short-lived read window only coalesces backing I/O; it is
     /// discarded before any publication can mutate this file.
     const AllocatorProofWindow = struct {
+        const Span = struct { start: u64 = 0, len: usize = 0, base: usize = 0 };
         file: *NativeFile,
         buffer: ?[]u8 = null,
         reservation: ?resource_manager_mod.Reservation = null,
-        offset: u64 = 0,
-        length: usize = 0,
+        spans: [8]Span = @splat(.{}),
+        next: usize = 0,
+        credit: usize = 0,
         limit: u64 = 0,
 
         fn initInto(self: *@This(), file: *NativeFile) void {
@@ -15723,21 +15875,51 @@ pub const NativeFile = struct {
 
         fn read(self: *@This(), out: []u8, offset: u64) !bool {
             const buffer = self.buffer.?;
-            if (out.len > buffer.len or offset > self.limit or out.len > self.limit - offset) return false;
-            if (self.length == 0 or offset < self.offset or offset - self.offset > self.length or
-                out.len > self.length - @as(usize, @intCast(offset - self.offset)))
-            {
-                const start = offset / buffer.len * buffer.len;
-                const count: usize = @intCast(@min(buffer.len, self.limit - start));
-                if (out.len > count - @as(usize, @intCast(offset - start))) return false;
-                self.length = 0;
-                // Prefetch raw bytes. The window can include a hole or control
-                // pages. Authenticate only the pages the proof actually uses.
-                try self.file.readRawBackingBytes(buffer[0..count], start);
-                self.offset = start;
-                self.length = count;
+            if (out.len == 0 or out.len > buffer.len or offset > self.limit or out.len > self.limit - offset) return false;
+            const end = offset + out.len;
+            // Index order can be arbitrarily far from physical order. Cold
+            // misses only fetch the requested bytes. Keep independent spans
+            // for interleaved tree, packed-record and external-value reads.
+            self.credit = @min(buffer.len, self.credit +| 2 *| out.len);
+            var adjacent = false;
+            var reverse = false;
+            for (self.spans) |span| {
+                if (span.len == 0) continue;
+                if (offset >= span.start and end <= span.start + span.len) {
+                    const begin = span.base + @as(usize, @intCast(offset - span.start));
+                    @memcpy(out, buffer[begin..][0..out.len]);
+                    if (self.file.page_cipher) |cipher| try cipher.openPages(self.file.header.page_size, offset, out);
+                    return true;
+                }
+                if (offset == span.start + span.len or end == span.start) {
+                    adjacent = true;
+                    reverse = end == span.start;
+                }
             }
-            const begin: usize = @intCast(offset - self.offset);
+
+            const size: usize = self.file.header.page_size;
+            const capacity = @max(size, buffer.len / self.spans.len / size * size);
+            if (out.len > capacity) return false;
+            // Spend at most two extra bytes per byte requested across the
+            // proof, even if every short sequential run changes direction.
+            const extra = if (adjacent) @min(self.credit / size * size, capacity - out.len) else 0;
+            // Consecutive extents can be visited back to front within each
+            // forward-allocated run. Align full spans to share those reads.
+            const aligned = offset / capacity * capacity;
+            const full = extra + out.len == capacity and end - aligned <= capacity;
+            const start = if (full) aligned else if (reverse) offset -| extra else offset;
+            const stop = @min(self.limit, start +| (out.len + extra));
+            const count: usize = @intCast(stop - start);
+            self.credit -= count - out.len;
+            const slot = self.next;
+            self.next = (slot + 1) % @min(self.spans.len, buffer.len / capacity);
+            const base = slot * capacity;
+            self.spans[slot].len = 0;
+            // Cache raw spans. Prefetch can include holes and control pages.
+            // Authenticate only the requested pages on both hits and misses.
+            try self.file.readRawBackingBytes(buffer[base..][0..count], start);
+            self.spans[slot] = .{ .start = start, .len = count, .base = base };
+            const begin = base + @as(usize, @intCast(offset - start));
             @memcpy(out, buffer[begin..][0..out.len]);
             if (self.file.page_cipher) |cipher| try cipher.openPages(self.file.header.page_size, offset, out);
             return true;
@@ -36486,7 +36668,42 @@ test "lite native immutable value traversal needs no heap scratch for ordinary e
     std.debug.print("LITE_CURSOR_TRAVERSAL bytes=1048576 traversals=24 heap_allocations={d}\n", .{budget.alloc_calls});
 }
 
+test "lite vacuum capture keeps cancellation armed across catch-up rounds" {
+    const a = std.testing.allocator;
+    var token = maintenance.CancelToken{};
+    var capture = ChangeCapture{ .copy_cancel = &token };
+    defer capture.deinit(a);
+    for (0..2) |_| {
+        capture.record(a, .documents, "changed");
+        var changes = capture.takeChanges();
+        defer changes.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), changes.count);
+        try std.testing.expectEqual(@as(usize, 0), capture.count);
+        try std.testing.expect(changes.copy_cancel == null);
+        try token.check();
+    }
+    capture.abandon();
+    try std.testing.expectError(error.MaintenanceCanceled, token.check());
+}
+
+test "lite vacuum capture overflow signals the pinned copy immediately" {
+    var token = maintenance.CancelToken{};
+    var capture = ChangeCapture{ .copy_cancel = &token, .count = ChangeCapture.max_keys };
+    defer capture.deinit(std.testing.allocator);
+    capture.record(std.testing.allocator, .documents, "over-limit");
+    try std.testing.expect(capture.overflow);
+    try std.testing.expectError(error.MaintenanceCanceled, token.check());
+}
+
 test "lite sustained writers reclaim bounded retirement pressure before admission" {
+    try testWriterRetirementPressure(false);
+}
+
+test "lite sustained writers reclaim children discovered across the admission threshold" {
+    try testWriterRetirementPressure(true);
+}
+
+fn testWriterRetirementPressure(start_at_soft_limit: bool) !void {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -36513,15 +36730,33 @@ test "lite sustained writers reclaim bounded retirement pressure before admissio
     }
     try file.commitTransaction();
     const state = try file.loadLedger(file.activeCheckpoint());
+    // Stop a competing rewrite before the admission threshold. The
+    // current group can still proceed while the copy releases its pin.
+    state.pending_limit = state.pending.count() * 3;
+    var token = maintenance.CancelToken{};
+    var capture = ChangeCapture{ .copy_cancel = &token };
+    file.change_capture = &capture;
+    try file.reclaimRetirementPressure();
+    file.change_capture = null;
+    try std.testing.expectError(error.MaintenanceCanceled, token.check());
     state.pending_limit = state.pending.count() + 64;
     try std.testing.expectError(error.FileBusy, file.reclaimRetirementPressure());
     const old = (try file.getDocumentAtCheckpointAlloc(a, pinned, "item-0")).?;
     defer a.free(old);
     try std.testing.expectEqualSlices(u8, value, old);
+    if (start_at_soft_limit) {
+        // Advance recovery while the reader pins the old records. Once
+        // released, a soft pass can enqueue enough external value pages
+        // to cross the hard threshold during reclamation itself.
+        _ = try file.reclaimPages(1);
+        const ready = try file.loadLedger(file.activeCheckpoint());
+        ready.pending_limit = ready.pending.count() * 2;
+    }
     file.minimum_reader_sequence = null;
     try file.reclaimRetirementPressure();
     const after = try file.loadLedger(file.activeCheckpoint());
     try std.testing.expect(after.pending.count() <= after.pending_limit / 2);
+    try std.testing.expectEqual(@as(usize, 0), after.data_pending);
     const current = (try file.getDocumentAtCheckpointAlloc(a, file.activeCheckpoint(), "item-0")).?;
     defer a.free(current);
     try std.testing.expectEqualStrings("replacement", current);

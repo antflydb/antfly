@@ -1107,7 +1107,7 @@ pub const Status = enum(u32) {
     stale_split_bootstrap = 1153,
     split_replication_sequence_gap = 1154,
     conflicting_split_transition = 1155,
-    lsm_directory_key_missing = 1156,
+    lite_retirement_backlog_exceeded = 1156,
     managed_apply_snapshot_protection_required = 1157,
     invalid_checkpoint_activation = 1158,
     invalid_checkpoint_verifier = 1159,
@@ -1126,6 +1126,7 @@ pub const Status = enum(u32) {
     invalid_artifact_key = 1172,
     artifact_key_required = 1173,
     artifact_store_read_only = 1174,
+    lsm_directory_key_missing = 1175,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

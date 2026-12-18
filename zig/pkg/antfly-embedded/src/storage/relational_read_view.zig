@@ -94,12 +94,18 @@ pub const View = struct {
 
     pub const VTable = struct {
         range_proofs: ?*const fn (*anyopaque, std.mem.Allocator) anyerror![]@import("range_protection.zig").Proof = null,
+        /// Exact, non-consuming count of the pinned view, or null to scan.
+        count_rows: ?*const fn (*anyopaque) anyerror!?u64 = null,
         next: *const fn (*anyopaque, std.mem.Allocator, u32) anyerror!Page,
         normalize: ?*const fn (*anyopaque, std.mem.Allocator, []const types.BatchWrite) anyerror![]types.BatchWrite = null,
         close: *const fn (*anyopaque) void,
     };
     const Abi = callbacks.Boundary(VTable);
 
+    pub fn countRows(self: View) !?u64 {
+        const callback = self.vtable.count_rows orelse return null;
+        return Abi.call("count_rows", self.boundary_dispatch, callback, .{self.ptr});
+    }
     pub fn next(self: View, alloc: std.mem.Allocator, limit: u32) !Page {
         return Abi.call("next", self.boundary_dispatch, self.vtable.next, .{ self.ptr, alloc, limit });
     }

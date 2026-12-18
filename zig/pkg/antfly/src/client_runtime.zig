@@ -227,6 +227,11 @@ fn runConfigured(init: std.process.Init, command: []const u8, args: *std.process
         // a response. Allow the normal read timeout for its delivery.
         timeouts.read_ms +|= budget;
     };
+    if (std.mem.eql(u8, command, "sql")) if (deadline_ms) |budget| {
+        // Include delivery of the request and server timeout diagnostics.
+        timeouts.request_ms = budget +| 1000;
+        timeouts.read_ms = timeouts.request_ms;
+    };
     var http = httpx.Client.initWithConfig(init.gpa, io, .{
         .timeouts = timeouts,
         .tls_key_exchange = cli.output.apiTlsKeyExchange() catch |err| return cli.output.argumentFailure(err),

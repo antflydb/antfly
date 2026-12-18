@@ -36,6 +36,7 @@ pub const index_records = @import("db/relational/indexes/records.zig");
 pub const index_jobs = @import("db/relational/indexes/jobs.zig");
 pub const index_keys = @import("db/relational/indexes/keys.zig");
 pub const row_codec = @import("db/algebraic/relational_row_codec.zig");
+pub const range_cardinality = @import("db/range_cardinality.zig");
 pub const range_state = @import("db/range_state.zig");
 pub const predicates = @import("db/relational/indexes/predicate.zig");
 pub const row_cursor = @import("db/relational/rows/row_cursor.zig");
