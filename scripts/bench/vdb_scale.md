@@ -5642,3 +5642,23 @@ Including the first and repeated search on each publication gave
 176.8 MB over those stages. Ordered hashes matched across all four runs
 including reopen. This reduced read operations with unchanged checkpoint
 output sizes. Write amplification remains a separate measurement.
+
+### Cold delta admission costs
+
+Run the same broad fixture with `layouts-charges` in place of
+`layouts-interrupt`, using a fresh output folder. After the third
+publication the fixture evicts the four mapped segments before each
+of four passes. The outside passes fetch both scan charges from the
+singleton directory index. The middle passes use the two u64 values
+retained when verifying that index. Each pass checks the same number of
+current blocks and hashes the leaf IDs and both charges in traversal order.
+The fixture excludes eviction time from the lookup interval and requires
+physical reads in each control.
+
+On Linux at `f554c8f62f`, both controls issued 255 reads totaling 1,044,480
+bytes each for 255 blocks in 792–809 ms. Both retained passes issued zero
+reads in 22–24 microseconds. The two fields add 16 bytes per block slot
+before allocation overhead. The benchmark forces eviction and measures
+only cost lookup. It leaves the initial validation and subsequent
+scoring reads intact. The forced eviction also affects reopen timings,
+which should be excluded from restart comparisons.

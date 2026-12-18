@@ -23,7 +23,7 @@ id=${4:?expected major:minor}
 profile=${5:-screen}
 [[ -x "$bin" && "$bin" = /* && "$dev" = /dev/* && "$id" =~ ^[0-9]+:[0-9]+$ ]] || exit 2
 case "$profile" in
-  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-quality-refill|layouts-quality-cold|layouts-quality-direct|layouts-direct|layouts-start|layouts-interrupt|layouts-window|layouts-combined|layouts-sampling|layouts-plan-refill|layouts-plan|layouts-wal|layouts-wal-plan|layouts-wal-short)
+  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-quality-refill|layouts-quality-cold|layouts-quality-direct|layouts-direct|layouts-start|layouts-interrupt|layouts-charges|layouts-window|layouts-combined|layouts-sampling|layouts-plan-refill|layouts-plan|layouts-wal|layouts-wal-plan|layouts-wal-short)
     sample=${6:?expected absolute public 1536-dimensional sample path}
     [[ "$sample" = /* && -f "$sample" ]] || exit 2
     [[ $(wc -c < "$sample") -eq 177733632 ]] || exit 2
@@ -38,6 +38,8 @@ if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
   shasum -a 256 "$sample" >"$out/sample.sha256"
   if [[ "$profile" == layouts-interrupt ]]; then
     printf '%s\n' drop resume resume drop >"$out/order"
+  elif [[ "$profile" == layouts-charges ]]; then
+    printf '%s\n' prefetch >"$out/order"
   elif [[ "$profile" == layouts-plan-refill || "$profile" == layouts-start ]]; then
     printf '%s\n' coupled coupled >"$out/order"
   elif [[ "$profile" == layouts-plan ]]; then
@@ -88,7 +90,7 @@ for arm in $(cat "$out/order"); do
       sampled|refill) [[ "$profile" == layouts-sampling ]] || exit 2 ;;
       direct) [[ "$profile" == layouts-quality-direct || "$profile" == layouts-direct ]] || exit 2; budget=1 ;;
       coupled) [[ "$profile" == layouts-start || "$profile" == layouts-plan-refill || "$profile" == layouts-quality-refill || "$profile" == layouts-quality-cold || "$profile" == layouts-quality-direct || "$profile" == layouts-direct ]] || exit 2 ;;
-      prefetch) [[ "$profile" == layouts-plan ]] || exit 2 ;;
+      prefetch) [[ "$profile" == layouts-plan || "$profile" == layouts-charges ]] || exit 2 ;;
       short) [[ "$profile" == layouts-wal-short ]] || exit 2 ;;
       planned) [[ "$profile" == layouts-wal-plan || "$profile" == layouts-wal-short ]] || exit 2 ;;
       batched) [[ "$profile" == layouts-wal ]] || exit 2 ;;
@@ -117,6 +119,9 @@ for arm in $(cat "$out/order"); do
       if [[ "$arm" == resume ]]; then interrupt=2; fi
       extra+=(-e ANTFLY_BENCH_HBC_INTERRUPT="$interrupt" -e ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=1
         -e ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY=1 -e ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1)
+    fi
+    if [[ "$profile" == layouts-charges ]]; then
+      extra+=(-e ANTFLY_BENCH_HBC_SCAN_CHARGES=1)
     fi
     if [[ "$profile" == layouts-start ]]; then
       extra+=(-e ANTFLY_EXPERIMENT_CHECKPOINT_START_TIMING=1)
@@ -179,7 +184,13 @@ for arm in $(cat "$out/order"); do
       cat memory.events
     ' bench "$mode" "$samples" >"$log" 2>&1 || { tail -16 "$log";exit 1; }
   grep -qx 'oom_kill 0' "$log"
-  if [[ "$profile" == layouts-wal* ]]; then
+  if [[ "$profile" == layouts-charges ]]; then
+    test "$(grep -c '^quick_cycle end=' "$log")" = 3
+    test "$(grep -c '^quick_evicted segment=' "$log")" = 22
+    test "$(grep -c '^quick_charges retained=true ' "$log")" = 2
+    test "$(grep -c '^quick_charges retained=false ' "$log")" = 2
+    grep '^quick_charges ' "$log"
+  elif [[ "$profile" == layouts-wal* ]]; then
     grep -Eq '^quick_io stage=wal_reopen .* reads=[1-9]' "$log"
     grep -q '^quick_recovery rows=28672 queries=256 ' "$log"
     grep -Eq 'dense_posting_activation_profile segments=3 .*wal_ns=[1-9]' "$log"

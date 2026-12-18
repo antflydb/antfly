@@ -742,6 +742,10 @@ pub fn main(init: std.process.Init) !void {
                     const seq = boundary + cycle_rows;
                     if (idx.experimentalPostingDurableAppliedSequence() != seq or idx.stats().active_count != seq) return error.WrongSequence;
                     std.debug.print("quick_cycle end={} ordered_hash={x}\n", .{ seq, std.hash.Wyhash.hash(0, std.mem.asBytes(&final)) });
+                    if (cycle + 1 == cycles and std.c.getenv("ANTFLY_BENCH_HBC_SCAN_CHARGES") != null) {
+                        if (!mapped or full_cycles) return error.InvalidEviction;
+                        try hbc.quickScanCharges(&idx, init.io, cycle + 2);
+                    }
                     base = final;
                 }
             }

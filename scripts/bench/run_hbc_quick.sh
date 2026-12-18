@@ -111,6 +111,43 @@ pub fn quickEvictCheckpoint(idx: *HBCIndex, io: std.Io, depth: usize) !void {
         std.debug.print("quick_evicted segment={} pages={} bytes={}\n", .{ i, pages, map.len });
     }
 }
+// Replay just the singleton charge lookups in admission order. Both
+// implementations use the same winning rows and the same immutable root.
+pub fn quickScanCharges(idx: *HBCIndex, io: std.Io, depth: usize) !void {
+    if (comptime builtin.os.tag != .linux) return error.RequiresLinux;
+    const gen = idx.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoGeneration;
+    defer gen.release();
+    const root = experimentalPostingRootState(gen) orelse return error.NoGeneration;
+    // The quick driver is also compiled against unmodified base revisions.
+    if (comptime !@hasField(ExperimentalPostingReadState.DeltaScanBlock, "scan_bytes")) return error.UnsupportedChargeProfile;
+    if (root.delta_scan_blocks.count() == 0) return error.NoDeltaScans;
+    var signature: ?u64 = null;
+    for ([_]bool{false,true,true,false}) |cached| {
+        try quickEvictCheckpoint(idx, io, depth);
+        const initial = (try QuickDeviceIo.Device.sampleWithIo(io)) orelse return error.MissingDevice;
+        const start = nowNs();
+        var hash = std.hash.Wyhash.init(0);
+        var ids = root.leaf_scan_bytes.keyIterator();
+        var rows: usize = 0;
+        while (ids.next()) |id| {
+            const block = (try root.deltaScanBlockIfCurrent(id.*)) orelse continue;
+            const bytes = if (cached) block.scan_bytes else vectorindex_quantized_directory.ScanBytes{
+                .filtered = block.directory.scanBytes(id.*,true) orelse return error.NoCharge,
+                .unfiltered = block.directory.scanBytes(id.*,false) orelse return error.NoCharge,
+            };
+            const pair = [_]u64{id.*,bytes.filtered,bytes.unfiltered};
+            hash.update(std.mem.asBytes(&pair));
+            rows += 1;
+        }
+        const elapsed = nowNs() -| start;
+        const stats = try ((try QuickDeviceIo.Device.sampleWithIo(io)) orelse return error.MissingDevice).difference(initial);
+        const digest = hash.final();
+        if (rows != root.delta_scan_blocks.count() or (signature != null and signature.? != digest)) return error.ChangedCharges;
+        if (!cached and stats.reads == 0) return error.NoPhysicalReads;
+        signature = digest;
+        std.debug.print("quick_charges retained={} rows={} elapsed_ns={} reads={} bytes={} digest={x}\n", .{cached,rows,elapsed,stats.reads,stats.bytes,digest});
+    }
+}
 pub fn quickStart(idx: *HBCIndex, full: bool) !void {
     if (!try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, if (full) .full else .delta)) return error.NotStarted;
 }
