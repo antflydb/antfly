@@ -54,7 +54,10 @@ pub const statement_v1_ready = (@import("builtin").is_test and @hasDecl(@import(
     (@hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0);
 pub const advertised_statement_v1: u16 = if (statement_v1_ready) statement_v1_profile else 0;
 
-pub const batch_protocol_version: u16 = batch_scalar_window_retirement_protocol_version;
+/// Every replica must decode recovery-bearing document units before
+/// installing the corresponding ordered catalog.
+pub const batch_ocr_recovery_protocol_version: u16 = 32;
+pub const batch_protocol_version: u16 = batch_ocr_recovery_protocol_version;
 /// Version 30 applies immutable direct producer effects atomically with their
 /// source. Older members must reject the envelope before admitting the source.
 pub const batch_prepared_enrichments_protocol_version: u16 = 30;
