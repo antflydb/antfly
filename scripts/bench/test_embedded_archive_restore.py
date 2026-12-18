@@ -168,6 +168,10 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
         str(p.resolve()) for p in (baseline, candidate, candidate, baseline)
     ]
     assert result["median"]["baseline"]["peak_rss_bytes"] == 2.5
+    for metrics in result["median"].values():
+        assert metrics["stage_primary_ns"] == 1
+        assert metrics["peak_through_primary_bytes"] == 9
+        assert metrics["staged_primary_file_bytes"] == 4096
     with pytest.raises(ValueError, match="fixture changed"):
         compare(tmp_path, baseline, candidate, 1)
 

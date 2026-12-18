@@ -1415,6 +1415,38 @@ versus 32–58 seconds previously. Even primary staging varied from 43 to
 83 seconds on the same archive. Repeat on an isolated host before
 attributing the elapsed time difference to a particular implementation.
 
+### Document cursor memory during primary restore
+
+Two local comparisons used stripped macOS arm64 ReleaseFast libraries
+with the baseline CPU target. Each [comparison](../scripts/bench/embedded_archive_restore.py)
+used a fresh encrypted APFS volume, 65,536 rows of 512 random input bytes
+across two tables, and no text index. Use the `prepare` command above with
+`--encrypted-source --without-text --rows 65536 --value-bytes 512`, then
+run `compare`. The comparison reports primary staging time,
+peak process RSS through that phase and staged file size separately from
+publication and close.
+
+Both encrypted archives were 90,917,589 bytes. The first comparison
+used two alternating pairs on archive `3580ba42ce48`, the second four
+on `3f35111ae057`. Each process restored to an encrypted file, reopened it
+and checked every row. All 12 trials finished without native errors or
+worker retries. Values are medians within each comparison.
+
+| Pairs | Library | Peak through import | Peak through close | Primary staging | Restore CPU | Restore elapsed |
+|---:|---|---:|---:|---:|---:|---:|
+| 2 | Previous `dce67635359d` | 261 MiB | 300 MiB | 21.80 s | 6.27 s | 24.10 s |
+| 2 | Cursor `5a2ff549763b` | 259 MiB | 297 MiB | 39.87 s | 6.43 s | 42.56 s |
+| 4 | Previous `dce67635359d` | 243 MiB | 282 MiB | 31.72 s | 7.34 s | 34.51 s |
+| 4 | Cursor `5a2ff549763b` | 242 MiB | 248 MiB | 28.08 s | 7.06 s | 30.75 s |
+
+The [cursor](BACKUPS.md) eliminates the per-block row directory, but
+median peak RSS through import fell by only 1–2 MiB. The largest observed
+peak through close in the second comparison was about 287 MiB for both
+libraries. The elapsed time difference changed direction between runs.
+Other builds shared the host, and the baseline predates other changes.
+These trials establish neither a consistent speedup nor a lower memory
+limit for indexed restores.
+
 ### Index queries after an encrypted volume remount
 
 The [two-volume trial](../scripts/bench/test_embedded_volume_recovery.py)

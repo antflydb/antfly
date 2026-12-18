@@ -339,6 +339,10 @@ def profiled_restore(root, destination=None, file_keyring=None, *, library=None)
     report = json.loads(result.stdout)
     phases = parse_profile(result.stderr)
     report["restore_phases"] = phases
+    primary = phases[1]  # parse_profile requires stage_primary here.
+    report["stage_primary_ns"] = primary["ns"]
+    report["peak_through_primary_bytes"] = primary["peak_rss_bytes"]
+    report["staged_primary_file_bytes"] = primary["file_bytes"]
     publication = phases[-2:] if phases[-2]["phase"] == "adopt_file" else phases[-1:]
     closed = phases[-1 - len(publication)]
     report["publication_ns"] = sum(event["ns"] for event in publication)
@@ -403,6 +407,9 @@ def compare(root, baseline, candidate, trials):
                     "restore_seconds",
                     "restore_cpu_seconds",
                     "peak_through_import_bytes",
+                    "stage_primary_ns",
+                    "peak_through_primary_bytes",
+                    "staged_primary_file_bytes",
                     "publication_ns",
                     "publication_rss_change_bytes",
                     "publication_new_peak_bytes",
