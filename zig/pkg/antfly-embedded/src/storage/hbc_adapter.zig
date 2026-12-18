@@ -15907,6 +15907,9 @@ pub const HBCIndex = struct {
         context: ?*anyopaque,
     ) !StagedExperimentalPostingCheckpoint {
         const stage_started_ns = nowNs();
+        // The builder alone updates waited_ns. Difference each phase so
+        // admission and later reader preparation cannot inflate stage pauses.
+        const pause_start = if (pacing) |worker| worker.waited_ns else 0;
         const root = experimentalPostingRootState(generation) orelse return error.MissingPostingCheckpoint;
         const base_directory = root.vector_directory orelse return error.MissingPostingCheckpoint;
 
@@ -15924,6 +15927,7 @@ pub const HBCIndex = struct {
         );
         root.discardDeltaPayloadResidency();
         const overlay_finished_ns = nowNs();
+        const pause_overlay = if (pacing) |worker| worker.waited_ns else 0;
         if (builtin.is_test) if (pacing) |worker| worker.sampleFlattenPhase(0);
         var base_reclaimer = ExperimentalPostingSequentialReclaimer.init(root.retained_segments[0]);
         defer base_reclaimer.reclaimObserved();
@@ -16148,6 +16152,7 @@ pub const HBCIndex = struct {
         if (builtin.is_test and builtin.os.tag == .linux and platform.env.getenvBool("ANTFLY_BENCH_REFAULT_SCANS"))
             try evictFlattenInputs(alloc, root, posting_store, covered_source_sequence, "scan");
         const topology_finished_ns = nowNs();
+        const pause_topology = if (pacing) |worker| worker.waited_ns else 0;
         if (builtin.is_test) if (pacing) |worker| worker.sampleFlattenPhase(1);
         const reuse_rows = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_REUSE_POSTING_ROWS");
         var reused_rows: u64 = 0;
@@ -16401,6 +16406,7 @@ pub const HBCIndex = struct {
         if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN") and root.retained_segments.len == 4)
             std.debug.print("checkpoint_cold_rows through={} enabled={} scalar={} batches={} hits={} bytes={}\n", .{ covered_source_sequence, @intFromBool(cold_rows.enabled), cold_rows.scalar, cold_rows.calls, cold_rows.hits, cold_rows.bytes });
         const scans_finished_ns = nowNs();
+        const pause_scans = if (pacing) |worker| worker.waited_ns else 0;
         if (builtin.is_test) if (pacing) |worker| worker.sampleFlattenPhase(2);
 
         var vector_overrides = std.ArrayListUnmanaged(ExperimentalVectorOverride).empty;
@@ -16480,6 +16486,7 @@ pub const HBCIndex = struct {
         base_reclaimer.reclaimObserved();
 
         const directory_finished_ns = nowNs();
+        const pause_directory = if (pacing) |worker| worker.waited_ns else 0;
         if (builtin.is_test) if (pacing) |worker| worker.sampleFlattenPhase(3);
         const finish = try writer.finishChecked(sink, PostingFinishControl{
             .manager = foreground_manager,
@@ -16501,11 +16508,13 @@ pub const HBCIndex = struct {
         if (plan_topology) std.log.info("dense_flatten_plan sequence={} calls={} hint_bytes={}", .{ covered_source_sequence, pages.hints.calls, pages.hints.bytes });
         // Direct builds have no worker. Only attribute asynchronous stages
         // to the exact attempt that prepared them, including retried cuts.
-        var tag_buf: [128]u8 = undefined;
-        const stage_tag = if (worker_tag) |tag|
-            std.fmt.bufPrint(&tag_buf, " generation={} kind=full attempt={}_{}", .{ segment_generation, tag[0], tag[1] }) catch unreachable
+        var tag_buf: [384]u8 = undefined;
+        const stage_tag = if (worker_tag) |tag| if (pacing) |worker|
+            std.fmt.bufPrint(&tag_buf, " generation={} kind=full attempt={}_{} overlay_pause_ns={} topology_pause_ns={} scans_pause_ns={} directory_pause_ns={} sync_pause_ns={}", .{
+                segment_generation, tag[0], tag[1], pause_overlay -| pause_start, pause_topology -| pause_overlay, pause_scans -| pause_topology, pause_directory -| pause_scans, worker.waited_ns -| pause_directory,
+            }) catch unreachable
         else
-            "";
+            std.fmt.bufPrint(&tag_buf, " generation={} kind=full attempt={}_{}", .{ segment_generation, tag[0], tag[1] }) catch unreachable else "";
         std.log.info("dense posting checkpoint staging sequence={} bytes={} overlay_ns={} topology_ns={} scans_ns={} directory_ns={} sync_ns={} total_ns={} deferred_patches={} node_reuse_hits={} node_reuse_peak_bytes={} centroid_ns={} centroid_ranges={} centroid_calls={} centroid_hint_bytes={} scan_node_ns={} scan_projection_ns={} scan_logical_ns={} scan_private_ns={} scan_scalar_reads={}{s}", .{
             covered_source_sequence,                   staged.bytes,
             overlay_finished_ns -| stage_started_ns,   topology_finished_ns -| overlay_finished_ns,

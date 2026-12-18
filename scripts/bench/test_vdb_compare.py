@@ -838,6 +838,34 @@ class CompareTests(unittest.TestCase):
             ]:
                 self.assertNotIn("staged_count", report(*events))
 
+            self.assertNotIn("paced_build_count", row)
+            self.assertNotIn("paced_staging_count", row)
+            records[1] += " build_pause_ns=25"
+            measured = (
+                stage
+                + " overlay_pause_ns=0 topology_pause_ns=4 scans_pause_ns=17 directory_pause_ns=1 sync_pause_ns=0"
+            )
+            row = report(measured)
+            self.assertEqual(row["slowest_build"]["build_unpaced_ns"], 75)
+            self.assertEqual(row["paced_build_count"], 1)
+            self.assertEqual(row["paced_staging_count"], 1)
+            self.assertEqual(row["paced_staging_totals"]["scans_unpaced_ns"], 53)
+            self.assertEqual(row["slowest_staging"]["topology_unpaced_ns"], 11)
+            for bad in [
+                stage,
+                measured.replace("scans_pause_ns=17", "scans_pause_ns=21"),
+                measured.replace("sync_pause_ns=0", "sync_pause_ns=2"),
+                measured.replace("overlay_pause_ns=0", "overlay_pause_ns=null"),
+            ]:
+                row = report(bad)
+                self.assertEqual(row["staged_count"], 1)
+                self.assertNotIn("paced_staging_count", row)
+                self.assertNotIn("scans_unpaced_ns", row["slowest_staging"])
+            records[1] = records[1].replace("pause_ns=25", "pause_ns=101")
+            row = report(measured)
+            self.assertNotIn("paced_build_count", row)
+            self.assertNotIn("paced_staging_count", row)
+
     def test_publication_wait_is_paired_with_its_own_worker(self):
         def markers(sequence, attempt, prefix, build, wait):
             tag = f"generation=5 sequence={sequence} kind=full attempt={attempt}"
@@ -4815,7 +4843,18 @@ class CompareTests(unittest.TestCase):
                 ]["review"]
 
             evidence("shipping", 0, 0, 4000000)
+            self.assertIn("no_faster_searchable_convergence", issues())
+            self.assertIn("no_checkpoint_amplification_saving", issues())
+            metrics = trials["checkpoint_plan"][1]
+            metrics.update(rows_per_s_through_catchup=100, checkpoint_bytes_per_row=450)
             self.assertEqual([], issues())
+            metrics["completed_segment_bytes_per_row"] = 520
+            self.assertIn("no_completed_segment_saving", issues())
+            trials["shipping"][1]["completed_segment_bytes_per_row"] = 550
+            self.assertEqual([], issues())
+            del metrics["completed_segment_bytes_per_row"]
+            self.assertIn("missing_completed_segment_bytes", issues())
+            metrics["completed_segment_bytes_per_row"] = 520
             self.assertIn("invalid_page_plan", issues(1, 1048577))
             self.assertIn("checkpoint_policy_not_exercised", issues(0, 0))
             self.assertIn("no_quantized_lookup_saving", issues(ns=4000000))

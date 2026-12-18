@@ -748,6 +748,27 @@ def checkpoint_layouts(
     return totals
 
 
+def staging_pacing(stage, worker, durations, phases):
+    """Separate explicit foreground yields from other wall time in one attempt."""
+    raw = worker.get("build_pause_ns", "")
+    if not raw.isdecimal() or int(raw) > int(worker["build_wall_ns"]):
+        return {}
+    budget = int(raw)
+    names = [k.removesuffix("_ns") + "_pause_ns" for k in phases]
+    if not all(stage.get(k, "").isdecimal() for k in names):
+        return {}
+    pauses = {k: int(stage[k]) for k in names}
+    if sum(pauses.values()) > budget or any(
+        pauses[k] > durations[phase] for k, phase in zip(names, phases, strict=True)
+    ):
+        return {}
+    result = {}
+    for k, phase in zip(names, phases, strict=True):
+        result[k] = pauses[k]
+        result[k.replace("_pause_", "_unpaced_")] = durations[phase] - pauses[k]
+    return result
+
+
 def publication_costs(attempts, blockers):
     """Attribute delayed handoffs to the same build, never independent maxima."""
     from collections import Counter
@@ -837,13 +858,32 @@ def publication_costs(attempts, blockers):
                         if stage.get(name, "").isdecimal():
                             durations[name] = int(stage[name])
                     row["staged_count"] = row.get("staged_count", 0) + 1
+                    pacing = staging_pacing(stage, worker, durations, names[:-1])
+                    if pacing:
+                        row["paced_staging_count"] = (
+                            row.get("paced_staging_count", 0) + 1
+                        )
+                        paced = row.setdefault("paced_staging_totals", {})
+                        for name, value in pacing.items():
+                            paced[name] = paced.get(name, 0) + value
                     totals = row.setdefault("staging_totals", {})
                     for name in names:
                         totals[name] = totals.get(name, 0) + durations[name]
                     if durations["total_ns"] > row.get("slowest_staging", {}).get(
                         "total_ns", -1
                     ):
-                        row["slowest_staging"] = {**sample, **durations}
+                        row["slowest_staging"] = {**sample, **durations, **pacing}
+        # Same worker only. Reader preparation is nested in build time and
+        # can itself pause. Never subtract both from the same interval.
+        raw_pause = worker.get("build_pause_ns", "")
+        if raw_pause.isdecimal() and int(raw_pause) <= sample["build_ns"]:
+            sample["build_pause_ns"] = int(raw_pause)
+            sample["build_unpaced_ns"] = sample["build_ns"] - int(raw_pause)
+            row["paced_build_count"] = row.get("paced_build_count", 0) + 1
+            for name in ("build_pause_ns", "build_unpaced_ns"):
+                row["totals"][name] = row["totals"].get(name, 0) + sample[name]
+        if sample["build_ns"] > row.get("slowest_build", {}).get("build_ns", -1):
+            row["slowest_build"] = sample
         row["count"] += 1
         for name in fields:
             row["totals"][name] = row["totals"].get(name, 0) + sample[name]
@@ -5769,6 +5809,35 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 report["review"].append("replacement_order_vs_shipping")
         elif arm != "shipping" and "_ranking_proof" in r:
             report["review"].append("missing_shipping_rankings")
+        # Isolated mechanisms can work yet still lose end to end. Screen the
+        # requested candidate, leaving subsidiary controls independently usable.
+        if arm == policy and policy in (
+            "checkpoint_plan",
+            "broad",
+            "defer_wide",
+            "broad_defer",
+        ):
+            findings = report["review"]
+            if m["rows_per_s_through_catchup"] <= control["rows_per_s_through_catchup"]:
+                findings.append("no_faster_searchable_convergence")
+            if (
+                not 0
+                < m["checkpoint_bytes_per_row"]
+                < control["checkpoint_bytes_per_row"]
+            ):
+                if "no_checkpoint_amplification_saving" not in findings:
+                    findings.append("no_checkpoint_amplification_saving")
+            # Earlier binaries report only published output. Compare that
+            # lower bound to all completed output whenever the latter exists.
+            staged = m.get("completed_segment_bytes_per_row")
+            reference = control.get("completed_segment_bytes_per_row")
+            if staged is not None:
+                if not 0 < staged < (reference or control["checkpoint_bytes_per_row"]):
+                    findings.append("no_completed_segment_saving")
+            elif reference is not None:
+                findings.append("missing_completed_segment_bytes")
+            if not r.get("_ranking_proof"):
+                findings.append("missing_replacement_rankings")
         result[arm] = report
     matched = {k: base[k] for k in MATCH}
     if base.get("profile_scans"):
