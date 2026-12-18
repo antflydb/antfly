@@ -85,14 +85,17 @@ def centroid_costs(record, cold, enabled):
     return data
 
 
-def node_costs(record, through, enabled):
+def node_costs(record, through, enabled, compact=False):
     data = {k: int(v) for k, v in record.items()}
     used, reserved = data["used"], data["reserved"]
     first, second = data["centroids"], data["scans"]
     if (
         data["through"] != through
         or data["enabled"] != int(enabled)
-        or not 0 <= second <= first <= used // 12
+        or data.get("compact", 0) != int(compact)
+        or (compact and not enabled)
+        or not 0 <= first <= (reserved if compact else used) // 12
+        or not 0 <= second <= (used // 13 if compact else first)
         or not 0 <= used <= 32 * 1024**2
         or not 0 <= reserved <= 32 * 1024**2
         or used > reserved
@@ -100,6 +103,18 @@ def node_costs(record, through, enabled):
     ):
         raise ValueError("invalid node retention")
     return data
+
+
+def check_membership_pair(control, candidate):
+    """Hold the first pass fixed and require a longer second pass."""
+    if (
+        control["reserved"] != 128 * 1024
+        or control["reserved"] != candidate["reserved"]
+        or control["centroids"] != candidate["centroids"]
+        or not control["centroids"]
+        or candidate["scans"] <= max(control["scans"], candidate["centroids"])
+    ):
+        raise ValueError("no matched scan extension at the fixed node budget")
 
 
 def private_reads(record, through, enabled):
@@ -125,6 +140,8 @@ def read_run(
     centroid_plan=None,
     topology_inputs=None,
     node_prefix=None,
+    compact=False,
+    scan_refault=False,
     private_plan=None,
     inserted=256,
 ):
@@ -197,7 +214,7 @@ def read_run(
         cold.update(advice, phases=phase_costs(text, cold))
     proof = (fixture, order, final["recall_hits"], flat["wal"], flat["written"])
     if evicted is not None:
-        phase = "scan" if centroid_plan is None else "centroid"
+        phase = "scan" if centroid_plan is None or scan_refault else "centroid"
         if topology_inputs is not None:
             phase = "topology"
         proof += (refault_proof(text, cold, flat, evicted, phase),)
@@ -225,7 +242,7 @@ def read_run(
         cold["borrowed_ranges"] = ranges
     if node_prefix is not None or "checkpoint_node_prefix " in text:
         cold["node_prefix"] = node_costs(
-            one("checkpoint_node_prefix"), cold["through"], bool(node_prefix)
+            one("checkpoint_node_prefix"), cold["through"], bool(node_prefix), compact
         )
     if centroid_plan is not None:
         cold["centroid"] = centroid_costs(
@@ -285,10 +302,19 @@ def summarize(folder):
                 "wall_ns": max(x["wall_ns"] for x in b) < min(x["wall_ns"] for x in a),
             },
         )
-    if profile not in (None, "stages", "refault", "centroids", "topology", "nodes"):
+    if profile not in (
+        None,
+        "stages",
+        "refault",
+        "centroids",
+        "topology",
+        "nodes",
+        "members",
+    ):
         raise ValueError("unknown rewrite profile")
     stages = profile is not None
-    nodes = profile == "nodes"
+    members = profile == "members"
+    nodes = profile == "nodes" or members
     centroids = nodes or profile == "centroids"
     topology = profile == "topology"
     refault = topology or centroids or profile == "refault"
@@ -305,7 +331,9 @@ def summarize(folder):
                 path,
                 evicted=arm.startswith("evicted") if refault else None,
                 centroid_plan=(nodes or arm.endswith("inputs")) if centroids else None,
-                node_prefix=arm.endswith("inputs") if nodes else None,
+                node_prefix=(members or arm.endswith("inputs")) if nodes else None,
+                compact=members and arm.endswith("inputs"),
+                scan_refault=members,
                 topology_inputs=arm.endswith("inputs") if topology else None,
             )
             if reference is None:
@@ -337,7 +365,11 @@ def summarize(folder):
                     missing.append(path.name + ":" + metric)
             if topology and arm.endswith("inputs") and not m["borrowed_ranges"]:
                 missing.append(path.name + ":borrowed_ranges")
-            if nodes and arm.endswith("inputs"):
+            if members:
+                if arm.endswith("inputs"):
+                    control = trials[arm.removesuffix("inputs")][n - 1]
+                    check_membership_pair(control["node_prefix"], m["node_prefix"])
+            elif nodes and arm.endswith("inputs"):
                 if not m["node_prefix"]["scans"]:
                     missing.append(path.name + ":node_prefix")
             elif centroids and (nodes or arm.endswith("inputs")):
@@ -348,6 +380,7 @@ def summarize(folder):
             trials[arm].append(m)
     screens = {}
     if refault:
+        measure_centroids = centroids and not members
         for base in ("retained", "evicted"):
             tests, controls = trials[base + "inputs"], trials[base]
             screens[base] = {
@@ -355,6 +388,8 @@ def summarize(folder):
                 < min(x["reads"] for x in controls),
                 "no_extra_bytes": max(x["read_bytes"] for x in tests)
                 <= min(x["read_bytes"] for x in controls),
+                "build_ns": max(x["build_ns"] for x in tests)
+                < min(x["build_ns"] for x in controls),
                 "wall_ns": max(x["wall_ns"] for x in tests)
                 < min(x["wall_ns"] for x in controls),
             }
@@ -363,12 +398,14 @@ def summarize(folder):
 
             def phase_reads(x):
                 return (
-                    x["centroid"]["reads"] if centroids else x["phases"][phase]["reads"]
+                    x["centroid"]["reads"]
+                    if measure_centroids
+                    else x["phases"][phase]["reads"]
                 )
 
             metric = (
                 "centroid_reads"
-                if centroids
+                if measure_centroids
                 else ("topology_reads" if topology else "scan_reads")
             )
             screens[base][metric] = max(map(phase_reads, tests)) < min(

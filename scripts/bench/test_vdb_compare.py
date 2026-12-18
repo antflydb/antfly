@@ -4381,6 +4381,39 @@ class CompareTests(unittest.TestCase):
             self.assertEqual([], review(valid))
             counters = trials[policy][1]["checkpoint_work"]["work"]
             self.assertEqual(counters["published.full.prefix_scans"]["total"], 45)
+            candidate = "flatten_members"
+            self.assertEqual(comparison_arms(False, candidate), (*arms, candidate))
+            self.assertEqual(
+                arm_args(candidate),
+                arm_args(policy) + ["-e", "ANTFLY_EXPERIMENT_FLATTEN_MEMBERS=1"],
+            )
+            from copy import deepcopy
+
+            variant = fixture(candidate)
+            variant[1].update(deepcopy(trials[policy][1]))
+            variant[1].update(
+                guest_reads_per_row=0.5, reads_per_row_through_validation=0.5
+            )
+
+            def member_review(extra):
+                path.write_text(line + extra)
+                variant[1]["checkpoint_work"] = checkpoint_work(path)
+                return compare({**trials, candidate: variant}, policy=candidate)[
+                    "arms"
+                ][candidate]["review"]
+
+            compact = valid + " prefix_compact=1"
+            self.assertEqual([], member_review(compact.replace("45", "55")))
+            for bad in (
+                valid,
+                compact,
+                compact.replace("45", "62"),
+                compact.replace("compact=1", "compact=0"),
+            ):
+                self.assertIn(
+                    "unexpected_member_retention_flatten_members", member_review(bad)
+                )
+
             for invalid in (
                 "",
                 valid.replace("1024", "512"),

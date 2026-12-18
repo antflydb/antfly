@@ -136,6 +136,16 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_schedule(bad)
 
+    def test_membership_compaction_keeps_centroid_pass_and_budget_fixed(self):
+        from hbc_flatten import check_membership_pair
+
+        control = dict(reserved=131072, centroids=19, scans=18)
+        candidate = dict(control, scans=45)
+        check_membership_pair(control, candidate)
+        for change in (dict(scans=19), dict(centroids=20), dict(reserved=262144)):
+            with self.assertRaises(ValueError):
+                check_membership_pair(control, dict(candidate, **change))
+
     def test_retained_node_credits(self):
         from hbc_flatten import node_costs
 
@@ -143,6 +153,12 @@ class Lifecycle(unittest.TestCase):
             through=4096, enabled=1, used=256, reserved=512, centroids=10, scans=9
         )
         self.assertEqual(node_costs(record, 4096, True)["scans"], 9)
+        extended = dict(record, compact=1, scans=16)
+        self.assertEqual(node_costs(extended, 4096, True, True)["scans"], 16)
+        with self.assertRaises(ValueError):
+            node_costs(extended, 4096, True)
+        with self.assertRaises(ValueError):
+            node_costs(dict(extended, scans=20), 4096, True, True)
         idle = dict(record, used=0, reserved=0, centroids=0, scans=0)
         self.assertEqual(node_costs(idle, 4096, True)["reserved"], 0)
         for changes in (

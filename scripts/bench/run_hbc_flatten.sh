@@ -41,6 +41,12 @@ refault=${ANTFLY_BENCH_REFAULT_SCANS:-0}
 centroids=${ANTFLY_BENCH_REFAULT_CENTROIDS:-0}
 [[ "$centroids" == 0 || "$centroids" == 1 ]] || exit 2
 nodes=${ANTFLY_BENCH_NODE_PREFIX:-0}
+members=${ANTFLY_BENCH_FLATTEN_MEMBERS:-0}
+[[ "$members" == 0 || "$members" == 1 ]] || exit 2
+if [[ "$members" == 1 ]]; then
+    [[ "$nodes" == 0 ]] || exit 2
+    nodes=1
+fi
 [[ "$nodes" == 0 || "$nodes" == 1 ]] || exit 2
 if [[ "$nodes" == 1 ]]; then
     [[ "$centroids" == 0 ]] || exit 2
@@ -58,7 +64,9 @@ if [[ "$centroids" == 1 ]]; then
 fi
 if [[ "$refault" == 1 ]]; then
     [[ "$extra" == 0 ]] || exit 2
-    if [[ "$nodes" == 1 ]]; then
+    if [[ "$members" == 1 ]]; then
+        echo members >"$out/profile"
+    elif [[ "$nodes" == 1 ]]; then
         echo nodes >"$out/profile"
     elif [[ "$centroids" == 1 ]]; then
         echo centroids >"$out/profile"
@@ -118,17 +126,26 @@ for spec in "${arms[@]}"; do
         evict=0
     fi
     node_prefix=0
+    compact=0
     centroid_plan=0
     centroid_evict=0
     if [[ "$centroids" == 1 ]]; then
         centroid_plan=$inputs
         if [[ "$nodes" == 1 ]]; then
             node_prefix=$inputs
+            if [[ "$members" == 1 ]]; then
+                compact=$inputs
+                node_prefix=1
+            fi
             centroid_plan=1
         fi
         centroid_evict=$evict
         inputs=1
-        evict=0
+        if [[ "$members" == 1 ]]; then
+            centroid_evict=0
+        else
+            evict=0
+        fi
     fi
     docker run --rm -i --network=none --cpus=4 --memory=8g --memory-swap=8g \
         --device-read-iops "$device:300" -v /work -w /work \
@@ -143,6 +160,8 @@ for spec in "${arms[@]}"; do
         -e "ANTFLY_BENCH_TOPOLOGY_INPUTS=$topology_inputs" \
         -e "ANTFLY_BENCH_REFAULT_TOPOLOGY=$topology_evict" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_NODE_PREFIX=$node_prefix" \
+        -e "ANTFLY_BENCH_SMALL_NODE_PREFIX=$members" \
+        -e "ANTFLY_EXPERIMENT_FLATTEN_MEMBERS=$compact" \
         -e "ANTFLY_BENCH_REFAULT_CENTROIDS=$centroid_evict" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_CENTROID_PLAN=$centroid_plan" \
         -e "ANTFLY_BENCH_REFAULT_SCANS=$evict" \

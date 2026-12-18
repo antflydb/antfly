@@ -937,6 +937,7 @@ POLICY_FLAGS["flatten_prefix"] = (
     *POLICY_FLAGS["flatten_centroids"],
     "FLATTEN_NODE_PREFIX",
 )
+POLICY_FLAGS["flatten_members"] = (*POLICY_FLAGS["flatten_prefix"], "FLATTEN_MEMBERS")
 POLICY_FLAGS["checkpoint_stages"] = (
     *POLICY_FLAGS["checkpoint_plan"],
     *POLICY_FLAGS["flatten_stages"],
