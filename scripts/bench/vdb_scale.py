@@ -875,6 +875,10 @@ POLICY_FLAGS["flatten_stages"] = (
     "FLATTEN_PAGE_PLAN",
     "FLATTEN_DIRECTORY_PLAN",
 )
+POLICY_FLAGS["checkpoint_stages"] = (
+    *POLICY_FLAGS["checkpoint_plan"],
+    *POLICY_FLAGS["flatten_stages"],
+)
 POLICY_FLAGS["broad_directory"] = (
     *POLICY_FLAGS["broad_flatten"],
     "FLATTEN_DIRECTORY_PLAN",

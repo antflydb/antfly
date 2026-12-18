@@ -45095,6 +45095,9 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_NODES") and patches.node_reuse_hits == 0) return error.MissingNodeReuse;
                 if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES") and patches.deferred_patches == 0) return error.MissingPatchDeferral;
             }
+            if (layout == .delta) {
+                std.debug.print("checkpoint_delta_advice through={} page_plan_calls={} page_plan_bytes={}\n", .{ through, patches.page_plan_calls, patches.page_plan_bytes });
+            }
             std.debug.print("checkpoint_layout layout={s} through={} broad={} wal={} written={} build_ns={} publish_ns={} readers_ns={} append_ns={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} scan_ns={} manifests={} patch_attempts={} patch_hits={} patches={} patch_savings={} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} direct_node_bytes={} scan_edge_bytes={}\n", .{
                 @tagName(layout),       through,                     broad,                wal,                          result.segment_len,               prepared - started,        installed - prepared,    readers,            append,
                 patches.node_lookup_ns, patches.quantized_lookup_ns, patches.encode_ns,    result.scan_build.rebuild_ns, gen.root.?.row_manifests.count(), patches.attempts,          patches.hits,            result.patch_count, result.patched_value_bytes - result.encoded_patch_bytes,

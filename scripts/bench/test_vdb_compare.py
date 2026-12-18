@@ -25,6 +25,7 @@ from vdb_compare import (
     arm_args,
     checkpoint_work,
     compare,
+    comparison_arms,
     diagnose,
     ingestion_windows,
     paired_effort,
@@ -3201,6 +3202,62 @@ class CompareTests(unittest.TestCase):
             self.assertIn("checkpoint_policy_not_exercised", issues(kind="full"))
             self.assertIn("contaminated_membership_control", issues(existing=3))
             self.assertIn("no_saving_guest_reads_per_row", issues(reads=2))
+
+    def test_checkpoint_stages_requires_independent_published_controls(self):
+        policy = "checkpoint_stages"
+        arms = ("shipping", "checkpoint_plan", "flatten_stages", policy)
+        self.assertEqual(arms, comparison_arms(False, policy))
+        trials = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            for n, arm in enumerate(arms):
+                delta = " page_plan_calls=1 page_plan_bytes=8192" if n & 1 else ""
+                full = (
+                    " deferred_patches=2 scan_plan_calls=1 scan_plan_bytes=8192"
+                    " page_plan_calls=1 page_plan_bytes=8192 directory_plan_calls=1 directory_plan_bytes=8192"
+                    if n & 2
+                    else ""
+                )
+                path.write_text(
+                    "dense posting checkpoint published kind=delta bytes=42"
+                    + delta
+                    + "\ndense posting checkpoint published kind=full bytes=80"
+                    + full
+                )
+                trials[arm] = fixture(arm)
+                trials[arm][1].update(
+                    checkpoint_work=checkpoint_work(path),
+                    guest_reads_per_row=4 - n,
+                    reads_per_row_through_validation=4 - n,
+                    guest_write_bytes_per_row=100,
+                    write_bytes_per_row_through_validation=100,
+                )
+
+        def issues():
+            return compare(trials, policy=policy)["arms"][policy]["review"]
+
+        self.assertCountEqual(
+            ["no_checkpoint_amplification_saving", "no_faster_searchable_convergence"],
+            issues(),
+        )
+        trials[policy][1].update(
+            checkpoint_bytes_per_row=500, rows_per_s_through_catchup=101
+        )
+        self.assertEqual([], issues())
+        trials[policy][1]["reads_per_row_through_validation"] = 2
+        self.assertIn(
+            "no_saving_reads_per_row_through_validation_vs_flatten_stages", issues()
+        )
+        trials["flatten_stages"][1]["checkpoint_work"]["work"][
+            "published.delta.page_plan_calls"
+        ] = {"total": 1}
+        self.assertIn("unexpected_delta_activity_flatten_stages", issues())
+        trials["checkpoint_plan"][0]["_ranking_proof"]["before"].reverse()
+        self.assertIn("missing_or_different_order_vs_checkpoint_plan", issues())
+        del trials[policy][1]["checkpoint_work"]["events"]["combined_full_plans"]
+        self.assertIn("unexpected_full_activity_checkpoint_stages", issues())
+        del trials["shipping"][1]["checkpoint_work"]["work"]["published.delta.bytes"]
+        self.assertIn("missing_delta_publication_shipping", issues())
 
     def test_full_rewrite_needs_both_new_plans(self):
         with tempfile.TemporaryDirectory() as tmp:

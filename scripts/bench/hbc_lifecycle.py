@@ -604,73 +604,122 @@ def compare_interruptions(control, dropped, resumed):
 
 def compare_replicas(control, candidate, *, planned=False, interrupted=False):
     """Diagnostic only. Require identical published bytes and ordered hits."""
-    from hbc_flatten import phase_costs
-
-    runs = {}
     treatment = "planned" if planned else "replica"
-    for mode, text in (("replay", control), (treatment, candidate)):
-        run = suffix_costs(text, False, replica=mode == "replica")
-        records = checkpoint_records(text)
-        require(
-            any(k == "flatten_interrupt" for k, _ in records)
-            == (mode == "planned" and interrupted),
-            "unexpected planner interruption",
-        )
-        (seal,) = [r for k, r in records if k == "flatten_hash"]
-        (flat,) = [r for k, r in records if k == "flatten"]
-        cold = [r for k, r in records if k == "cold"][-1]
-        require(
-            run["suffix_restart_ns"]
-            and run["warm_p95_ns"]
-            and flat["through"] == seal["through"] == cold["through"]
-            and int(seal["bytes"]) == run["stages"][-1]["segment_bytes"]
-            and len(bytes.fromhex(seal["sha256"])) == 32
-            and int(flat["deferred_patches"]) > 0,
-            "missing full segment proof",
-        )
-        runs[mode] = dict(
-            run,
-            seal=seal,
-            patches=int(flat["deferred_patches"]),
-            phases=phase_costs(text, {k: int(v) for k, v in cold.items()}),
-        )
-        if mode == "planned":
-            (advice,) = [r for k, r in records if k == "flatten_advice"]
-            require(
-                advice["through"] == flat["through"]
-                and all(
-                    int(advice[k + "_calls"]) > 0 for k in ("topology", "directory")
-                )
-                and int(flat["scan_plan_calls"]) > 0,
-                "incomplete stage plan",
-            )
-        else:
-            require(
-                not any(
-                    int(r[k + "_calls"])
-                    for tag, r in records
-                    if tag == "flatten_advice"
-                    for k in ("topology", "directory")
-                )
-                and not int(flat.get("scan_plan_calls", 0)),
-                "unexpected stage plan",
-            )
-        if mode == "replica":
-            (used,) = [
-                r for k, r in records if k == "replica" and int(r["attempts"]) > 0
-            ]
-            require(
-                used["sequence"] == seal["through"]
-                and 0
-                < int(used["hits"])
-                <= int(used["attempts"])
-                <= int(flat["deferred_patches"])
-                and int(used["encoded"]) > 0,
-                "unproven replica use",
-            )
-            runs[mode]["reuse"] = used
+    runs = {
+        "replay": sealed_suffix(control),
+        treatment: sealed_suffix(
+            candidate, planned=planned, replica=not planned, interrupted=interrupted
+        ),
+    }
     for field in ("identity", "seal", "patches", "wal_bytes"):
         require(runs["replay"][field] == runs[treatment][field], f"different {field}")
+    return runs
+
+
+def sealed_suffix(
+    text, *, planned=False, replica=False, interrupted=False, deferred=True
+):
+    from hbc_flatten import phase_costs
+
+    run = suffix_costs(text, False, replica=replica)
+    records = checkpoint_records(text)
+    require(
+        any(k == "flatten_interrupt" for k, _ in records) == interrupted,
+        "unexpected planner interruption",
+    )
+    (seal,) = [r for k, r in records if k == "flatten_hash"]
+    (flat,) = [r for k, r in records if k == "flatten"]
+    cold = [r for k, r in records if k == "cold"][-1]
+    require(
+        run["suffix_restart_ns"]
+        and run["warm_p95_ns"]
+        and flat["through"] == seal["through"] == cold["through"]
+        and int(seal["bytes"]) == run["stages"][-1]["segment_bytes"]
+        and len(bytes.fromhex(seal["sha256"])) == 32
+        and (
+            int(flat["deferred_patches"]) > 0
+            if deferred
+            else int(flat["deferred_patches"]) == 0
+        ),
+        "missing full segment proof",
+    )
+    result = dict(
+        run,
+        seal=seal,
+        patches=int(flat["deferred_patches"]),
+        phases=phase_costs(text, {k: int(v) for k, v in cold.items()}),
+    )
+    if planned:
+        (advice,) = [r for k, r in records if k == "flatten_advice"]
+        require(
+            advice["through"] == flat["through"]
+            and all(int(advice[k + "_calls"]) > 0 for k in ("topology", "directory"))
+            and int(flat["scan_plan_calls"]) > 0,
+            "incomplete stage plan",
+        )
+    else:
+        require(
+            not any(
+                int(r[k + "_calls"])
+                for tag, r in records
+                if tag == "flatten_advice"
+                for k in ("topology", "directory")
+            )
+            and not int(flat.get("scan_plan_calls", 0)),
+            "unexpected stage plan",
+        )
+    if replica:
+        (used,) = [r for k, r in records if k == "replica" and int(r["attempts"]) > 0]
+        require(
+            used["sequence"] == seal["through"]
+            and 0
+            < int(used["hits"])
+            <= int(used["attempts"])
+            <= int(flat["deferred_patches"])
+            and int(used["encoded"]) > 0,
+            "unproven replica use",
+        )
+        result["reuse"] = used
+    return result
+
+
+def checkpoint_matrix(shipping, delta, full, combined):
+    """Verify isolated delta and full planning on the same three-delta chain."""
+    runs = {}
+    for arm, text, plan_delta, plan_full in (
+        ("shipping", shipping, False, False),
+        ("checkpoint_plan", delta, True, False),
+        ("flatten_stages", full, False, True),
+        ("checkpoint_stages", combined, True, True),
+    ):
+        run = sealed_suffix(text, planned=plan_full, deferred=plan_full)
+        records = checkpoint_records(text)
+        advice = [r for tag, r in records if tag == "delta_advice"]
+        cuts = [
+            r["through"]
+            for tag, r in records
+            if tag == "layout" and r["layout"] == "delta"
+        ]
+        require([r["through"] for r in advice] == cuts, "incomplete delta evidence")
+        for r in advice:
+            calls, size = int(r["page_plan_calls"]), int(r["page_plan_bytes"])
+            require(
+                (0 < calls <= size <= calls * 1024**2)
+                if plan_delta
+                else calls == size == 0,
+                "unexpected delta plan",
+            )
+        (full_advice,) = [r for tag, r in records if tag == "flatten_advice"]
+        require(full_advice["through"] == run["seal"]["through"], "wrong rewrite")
+        if runs:
+            for key in ("identity", "seal", "wal_bytes"):
+                require(run[key] == runs["shipping"][key], "different " + key)
+        run["delta_advice"] = advice
+        runs[arm] = run
+    require(
+        runs["flatten_stages"]["patches"] == runs["checkpoint_stages"]["patches"],
+        "different deferral",
+    )
     return runs
 
 
@@ -2407,7 +2456,29 @@ if __name__ == "__main__":
         metavar=("DROP", "RESUME"),
         help="Verify interrupted full rewrites against replay",
     )
+    parser.add_argument(
+        "--checkpoint-matrix",
+        type=Path,
+        nargs=3,
+        metavar=("DELTA", "FULL", "BOTH"),
+        help="Compare isolated and combined checkpoint planning against shipping",
+    )
     args = parser.parse_args()
+    if args.checkpoint_matrix:
+        if any(
+            v for k, v in vars(args).items() if k not in ("log", "checkpoint_matrix")
+        ):
+            parser.error("checkpoint matrix requires four standalone logs")
+        print(
+            json.dumps(
+                checkpoint_matrix(
+                    args.log.read_text(),
+                    *(p.read_text() for p in args.checkpoint_matrix),
+                ),
+                indent=2,
+            )
+        )
+        raise SystemExit(0)
     if args.interrupted_suffix:
         if any(
             v for k, v in vars(args).items() if k not in ("log", "interrupted_suffix")
