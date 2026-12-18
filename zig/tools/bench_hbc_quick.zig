@@ -588,11 +588,14 @@ pub fn main(init: std.process.Init) !void {
         resources.dense_scan_edges = value[0] == '1';
         std.debug.print("quick_edges seed={} delta={}\n", .{ resources.dense_scan_edges, normal_edges });
     }
+    const recovery = std.c.getenv("ANTFLY_BENCH_HBC_WAL_RECOVERY") != null;
+    if (recovery and (quality or !mapped or full_cycles or cycles != 3 or only_search)) return error.InvalidRecovery;
     var settled: Orders = undefined;
     var final: Order = undefined;
     {
         var idx = try Index.open(alloc, path, config);
-        defer idx.close();
+        var interrupt = false;
+        defer if (interrupt) idx.abandonAfterCrash() else idx.close();
         idx.setIo(init.io);
         idx.attachResourceManager(&resources);
         idx.setExternalVectorLoader(&src, Source.load);
@@ -602,7 +605,20 @@ pub fn main(init: std.process.Init) !void {
         try apply(&idx, items[0..prefix], prefix, null);
         try checkpoint(init.io, &idx, true, null, times);
         if (seed_override != null) resources.dense_scan_edges = normal_edges;
-        if (quality and cycles > 1) {
+        if (recovery) {
+            // Seal two deltas, then leave the final committed batch series
+            // only in the WAL. Drop fixture pages after collecting the oracle.
+            for (0..cycles) |cycle| {
+                var offset = prefix + cycle * cycle_rows;
+                const through = offset + cycle_rows;
+                while (offset < through) : (offset += 128)
+                    try apply(&idx, items[offset..][0..128], offset + 128, null);
+                if (cycle + 1 < cycles) try checkpoint(init.io, &idx, false, null, times);
+            }
+            settled = try collect(&idx, items.len);
+            try hbc.quickEvictCheckpoint(&idx, init.io, cycles);
+            interrupt = true;
+        } else if (quality and cycles > 1) {
             // Keep the exhaustive oracle and forced consolidation outside timed trials.
             for (0..cycles) |cycle| {
                 const boundary = prefix + cycle * cycle_rows;
@@ -719,6 +735,8 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     }
+    const restart_sample = if (recovery) try src.sample() else null;
+    const restart_loads = src.loads.load(.monotonic);
     const restart = now();
     var idx = try Index.open(alloc, path, config);
     defer idx.close();
@@ -729,6 +747,14 @@ pub fn main(init: std.process.Init) !void {
     try idx.activateExperimentalPostingReads(items.len);
     if (idx.experimentalPostingDurableAppliedSequence() != items.len) return error.WrongSequence;
     if (idx.stats().active_count != items.len) return error.LostWrites;
+    if (recovery) {
+        try src.report("wal_reopen", restart_sample, now() - restart, restart_loads, false);
+        const reopened = try collect(&idx, items.len);
+        if (!std.meta.eql(reopened, settled)) return error.ChangedOrder;
+        std.debug.print("quick_recovery rows={} queries={} ordered_hash={x}\n", .{ items.len, reopened.len, std.hash.Wyhash.hash(0, std.mem.asBytes(&reopened)) });
+        try memory(init.io, "recovered");
+        return;
+    }
     if (quality) {
         const reopened = try collect(&idx, items.len);
         try reportRecall("reopened", data, &reopened, alloc, false);
