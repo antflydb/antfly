@@ -2927,12 +2927,12 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
 
 
 def _assert_artifact_chunk_vector_replacement(
-    stateful_api, openai_embedder, distributed=False
+    stateful_api, openai_embedder, *, provider=None
 ):
     table_name = f"artifact_backed_chunk_embeddings_{time.time_ns()}"
     created = stateful_api.create_table(table_name, num_shards=1)
     assert created.get("name") == table_name or created.get("table_name") == table_name
-    if distributed:
+    if provider is not None:
         read_committed_document(
             stateful_api, f"/tables/{table_name}/documents/doc-a", 404
         )
@@ -3116,6 +3116,12 @@ def _assert_artifact_chunk_vector_replacement(
         ),
     }
 
+    # A hosted gateway may serve a replica that never ran the provider.
+    # Observe the shared provider between semantic queries so a query's
+    # own embedding request cannot satisfy the replacement assertion.
+    if provider is not None:
+        completed_before_update = provider.stats()["completed_requests"]
+        assert completed_before_update > 0
     updated = stateful_api.batch_write(
         table_name,
         inserts={
@@ -3208,6 +3214,12 @@ def _assert_artifact_chunk_vector_replacement(
         ),
     }
 
+    if provider is not None:
+        assert wait_until(
+            lambda: provider.stats()["completed_requests"] > completed_before_update,
+            timeout_s=60.0,
+        ), provider.stats()
+
     beta_semantic = wait_until(
         lambda: (
             response
@@ -3256,14 +3268,19 @@ def _assert_artifact_chunk_vector_replacement(
                 is True
                 and index.get("status", {}).get("coverage", {}).get("complete") is True
                 and index.get("status", {}).get("coverage", {}).get("healthy") is True
-                and index.get("status", {})
-                .get("enrichment_runtime", {})
-                .get("embed_batches_completed", 0)
-                > 0
-                and index.get("status", {})
-                .get("enrichment_runtime", {})
-                .get("total_embed_ns", 0)
-                > 0
+                and (
+                    provider is not None
+                    or (
+                        index["status"]
+                        .get("enrichment_runtime", {})
+                        .get("embed_batches_completed", 0)
+                        > 0
+                        and index["status"]
+                        .get("enrichment_runtime", {})
+                        .get("total_embed_ns", 0)
+                        > 0
+                    )
+                )
             )
             else None
         ),
@@ -3278,7 +3295,8 @@ def _assert_artifact_chunk_vector_replacement(
     assert final_index["status"]["coverage"]["source_total"] == 2
     assert final_index["status"]["coverage"]["produced"] == 2
     assert final_index["status"]["coverage"]["healthy"] is True
-    assert final_index["status"]["enrichment_runtime"]["total_embed_ns"] > 0
+    if provider is None:
+        assert final_index["status"]["enrichment_runtime"]["total_embed_ns"] > 0
 
     alpha_semantic = wait_until(
         lambda: (

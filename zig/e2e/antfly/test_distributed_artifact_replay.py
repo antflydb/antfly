@@ -169,8 +169,10 @@ def test_distributed_chunk_embeddings(
 
 @both_replication_backends
 def test_distributed_chunk_vector_replacement(
-    three_by_three_backup_cluster, replicated_api, openai_embedder
+    three_by_three_backup_cluster, replicated_api, progressive_openai_embedder
 ):
     _assert_artifact_chunk_vector_replacement(
-        replicated_api, openai_embedder, distributed=True
+        replicated_api,
+        progressive_openai_embedder.url,
+        provider=progressive_openai_embedder,
     )
