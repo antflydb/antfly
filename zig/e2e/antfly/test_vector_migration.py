@@ -26,6 +26,7 @@ import pytest
 import requests
 from conftest import ready_index_status
 from helpers import read_committed_document, wait_until
+from replication_coverage import assert_distributed_rejection
 from test_backup_restore import both_replication_backends
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 from test_vector_store import hit_ids
@@ -66,9 +67,8 @@ def test_distributed_vector_migration_requires_local_owner(
     for action in ("start", "status", "publish", "cancel"):
         with pytest.raises(requests.HTTPError) as rejected:
             command(api, table, "local-only", action)
-        assert rejected.value.response.status_code == 400
-        assert (
-            rejected.value.response.text == "VectorStoreRequiresLocalSingleShardTable"
+        assert_distributed_rejection(
+            rejected.value.response, 400, "VectorStoreRequiresLocalSingleShardTable"
         )
     api.batch_write(table, inserts={"after": {"text": "two"}})
     for key, value in (("before", "one"), ("after", "two")):

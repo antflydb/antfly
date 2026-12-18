@@ -38,6 +38,7 @@ import pytest
 import requests
 from conftest import DEFAULT_ANTFLY_BIN, StandaloneAntflyServer, resolve_binary_path
 from helpers import start_http_server, wait_until
+from replication_coverage import assert_distributed_rejection
 from test_backup_restore import _replication_backends
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 
@@ -648,8 +649,7 @@ def test_distributed_inference_connection(
             ("POST", "absent/chatgpt/disconnect"),
         ):
             denied = requests.request(method, f"{base}/{suffix}", timeout=15)
-            assert denied.status_code == 403, denied.text
-            assert denied.json() == {"error_code": "ChatGPTDisabled"}
+            assert_distributed_rejection(denied, 403, {"error_code": "ChatGPTDisabled"})
     assert shared_inference.embed_authorizations() == [f"Bearer {API_KEY}"] * 2
 
 

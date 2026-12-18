@@ -266,6 +266,16 @@ and test IDs, omitting binary paths, actual URLs, headers and payloads.
 Only the selected run contributes observations. An empty row can indicate
 an unselected workload, another client or an untested route.
 
+For a deliberately unavailable operation, use
+`assert_distributed_rejection(response, status, expected)` to check both
+the 4xx status and the complete text or JSON object. The report pairs
+these checks by status under `matched_rejections` with the same scenario,
+role and build requirements as successful requests. `rejected_only` counts
+routes with a paired rejection and no paired success in this run. An
+incidental 4xx during a retry contributes to neither count. For example,
+the distributed inference and vector migration scenarios check disabled
+personal connections and single-owner storage operations this way.
+
 Use this inventory to find missing workloads. A 2xx response establishes
 route reachability. The scenario assertions establish the promised result,
 durability and failure behavior. SQL statements share a route and need

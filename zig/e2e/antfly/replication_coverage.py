@@ -42,10 +42,22 @@ def _origin(url):
     return url.scheme, url.hostname, url.port
 
 
+def assert_distributed_rejection(response, status, expected):
+    """Count only an explicitly asserted rejection, separately from success."""
+    assert 400 <= status < 500
+    assert response.status_code == status, response.text
+    actual = response.json() if isinstance(expected, dict) else response.text
+    assert actual == expected
+    record = getattr(response, "_record_replication_rejection", None)
+    if record is not None:
+        record()
+
+
 class Coverage:
     def __init__(self, paths):
         self.routes = []
         self.operations = {}
+        self.rejections = defaultdict(lambda: defaultdict(set))
         for path, entry in paths.items():
             if not path.startswith("/db/v1/"):
                 continue
@@ -68,7 +80,9 @@ class Coverage:
                 return f"{method} {template}" if method in methods else None
         return None
 
-    def record(self, scenario, backend, operations, binaries):
+    def record(self, scenario, backend, operations, binaries, rejections):
+        for role, operation, status in rejections:
+            self.rejections[operation][backend].add((scenario, binaries, role, status))
         for role, operation in operations:
             self.operations[operation][backend].add((scenario, binaries, role))
 
@@ -78,7 +92,17 @@ class Coverage:
             shared = observed.get("raft/raft", set()) & observed.get(
                 "quepaxa/quepaxa", set()
             )
+            rejected = self.rejections.get(operation, {})
+            paired = rejected.get("raft/raft", set()) & rejected.get(
+                "quepaxa/quepaxa", set()
+            )
             rows[operation] = {
+                "matched_rejections": [
+                    {"test": test, "role": role, "status": status}
+                    for test, role, status in sorted(
+                        {(t, r, s) for t, _, r, s in paired}
+                    )
+                ],
                 "matched": sorted({test for test, _, _ in shared}),
                 "matched_by_role": {
                     role: sorted({test for test, _, origin in shared if origin == role})
@@ -92,6 +116,10 @@ class Coverage:
         return {
             "operations": len(rows),
             "matched": sum(bool(row["matched"]) for row in rows.values()),
+            "rejected_only": sum(
+                bool(row["matched_rejections"]) and not row["matched"]
+                for row in rows.values()
+            ),
             "routes": rows,
         }
 
@@ -173,6 +201,7 @@ class Recorder:
             _origin(urlsplit(url)) for url in cluster.metadata_admin_urls
         }
         hits = set()
+        rejections = set()
         send = requests.Session.send
 
         def observe(session, request, **kwargs):
@@ -190,10 +219,15 @@ class Recorder:
                 role = "data"
             else:
                 return response
-            if not response.history and 200 <= response.status_code < 300:
+            if not response.history:
                 operation = self.coverage.match(request.method, url.path)
-                if operation:
+                status = response.status_code
+                if operation and 200 <= status < 300:
                     hits.add((role, operation))
+                elif operation and 400 <= status < 500:
+                    response._record_replication_rejection = lambda: rejections.add(
+                        (role, operation, status)
+                    )
             return response
 
         with pytest.MonkeyPatch.context() as patch:
@@ -203,7 +237,7 @@ class Recorder:
             # A cold restart may have picked up another executable.
             self.changed.add(item.nodeid)
             return
-        self.pending[item.nodeid] = (scenario, backend, hits, binaries)
+        self.pending[item.nodeid] = (scenario, backend, hits, binaries, rejections)
 
     def pytest_runtest_logreport(self, report):
         if report.when == "setup":

@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 import requests
-from replication_coverage import Coverage, Recorder
+from replication_coverage import Coverage, Recorder, assert_distributed_rejection
 
 DOCUMENT = "/db/v1/tables/{name}/documents/{key}"
 MERGE = "/db/v1/tables/{name}/documents/{key}:merge"
@@ -56,11 +56,15 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
     cli.write_bytes(b"cli")
 
     def send(session, request, **kwargs):
-        return SimpleNamespace(history=[], status_code=kwargs["status"])
+        return SimpleNamespace(
+            history=[], status_code=kwargs["status"], text="disabled"
+        )
 
     monkeypatch.setattr(requests.Session, "send", send)
 
-    def exercise(metadata, data, mode, *, fail=None, status=200, origin="gateway"):
+    def exercise(
+        metadata, data, mode, *, fail=None, status=200, origin="gateway", rejected=False
+    ):
         nodeid = f"test_replication.py::test_read[{mode}-{metadata}]"
         cluster = SimpleNamespace(
             metadata_command_prefix=(server, "metadata"),
@@ -82,7 +86,9 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
             "GET", f"http://{origin}/db/v1/tables/private/documents/secret?token=hidden"
         ).prepare()
         with requests.Session() as client:
-            client.send(request, status=status)
+            response = client.send(request, status=status)
+            if rejected:
+                assert_distributed_rejection(response, status, "disabled")
         if mode == "replaced":
             server.write_bytes(b"new server during restart")
         with pytest.raises(StopIteration):
@@ -92,6 +98,30 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
                 SimpleNamespace(nodeid=nodeid, when=phase, passed=phase != fail)
             )
 
+    for backend in ("raft", "quepaxa"):
+        exercise(backend, backend, "uncounted", status=403)
+        exercise(
+            backend,
+            backend,
+            "different_codes",
+            status=403 if backend == "raft" else 400,
+            rejected=True,
+        )
+        exercise(backend, backend, "disabled", status=403, rejected=True, fail=failure)
+    rejected = recorder.coverage.report()
+    assert rejected["matched"] == 0
+    assert rejected["rejected_only"] == int(failure is None)
+    assert rejected["routes"][f"GET {DOCUMENT}"]["matched_rejections"] == (
+        [
+            {
+                "test": "test_replication.py::test_read[disabled-{engine}]",
+                "role": "data",
+                "status": 403,
+            }
+        ]
+        if failure is None
+        else []
+    )
     exercise("raft", "raft", "different_origins", origin="catalog")
     exercise("quepaxa", "quepaxa", "different_origins")
     exercise("raft", "raft", "strong")
@@ -115,6 +145,7 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
     assert all(word not in report for word in ("private", "secret", "hidden"))
     parsed = json.loads(report)
     assert len(parsed["builds"]) == 2
+    assert parsed["rejected_only"] == 0
     assert parsed["excluded_binary_changes"] == [
         "test_replication.py::test_read[replaced-quepaxa]"
     ]
