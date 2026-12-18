@@ -220,7 +220,23 @@ def prefix_metrics(base, control, candidate, other, labels):
         0 < rows < inserted(control) and rows % control["batch"] == 0,
         "expected a partial control or candidate",
     )
-    batches = rows // control["batch"]
+    return matched_ingestion(base, control, candidate, other, labels)
+
+
+def matched_ingestion(base, control, candidate, other, labels):
+    """Compare the same writes and the same arrivals independently of drain."""
+    rows = min(control["acknowledged"], other["acknowledged"])
+    batch = control["batch"]
+    check(
+        batch > 0
+        and batch == other["batch"]
+        and 0 < rows <= inserted(control) == inserted(other)
+        and (rows == inserted(control) or rows % batch == 0),
+        "incompatible ingestion boundaries",
+    )
+    # The 250K workload ends in a 16-row batch. Its latency and closing
+    # acknowledgement belong to ingestion even if replay never converges.
+    batches = (rows + batch - 1) // batch
     report = {"diagnostic_only": True, "common_acknowledged": rows}
     windows = []
     for label, (path, r) in zip(
@@ -235,6 +251,7 @@ def prefix_metrics(base, control, candidate, other, labels):
         report[label] = {
             "total_acknowledged": r["acknowledged"],
             "seconds_to_prefix": end,
+            "acknowledged_rows_s": rows / end,
             "writes_ms": summary(writes[:batches]),
             "through_prefix": serving_phases(samples, end)["ingestion"],
             "all_arrivals": r["arrivals"],
@@ -245,6 +262,7 @@ def prefix_metrics(base, control, candidate, other, labels):
     # The same number of writes can take different times. Also show identical
     # scheduled query positions through the earlier of the two boundaries.
     common = min(end for _, end in windows)
+    report["common_seconds"] = common
     for label, (samples, _) in zip(labels, windows, strict=True):
         report[label]["common_schedule"] = serving_phases(samples, common)["ingestion"]
     return report
