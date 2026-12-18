@@ -4597,6 +4597,20 @@ def _three_by_three_cluster_backup_restore(
                     "failed",
                     "cancelled",
                 ):
+                    if offline_metadata is not None:
+                        # Check discovery while the original coordinator is
+                        # still dead. Recovery must advance the same job.
+                        page = session.get(
+                            f"{api_url}/restore/jobs",
+                            params={"phase": job["phase"]},
+                            timeout=5,
+                        )
+                        if page.status_code == 503:
+                            continue
+                        jobs = _check_response(page)["jobs"]
+                        assert [row["job_id"] for row in jobs] == [job_id], jobs
+                        assert jobs[0]["attempt_id"] == job["attempt_id"], jobs
+                        assert jobs[0]["phase"] == job["phase"], jobs
                     return job
             return None
 

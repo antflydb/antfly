@@ -1592,6 +1592,13 @@ the same key. The document and index still reflect the later update.
 [Quorum recovery tests](../../e2e/antfly/test_replication_recovery.py) ·
 [Standby promotion tests](../../e2e/antfly/test_standby.py)
 
+The partial backup tests keep the backup ID through a cold metadata restart
+and issue the retry through a different data gateway. Both engines publish
+one complete manifest for each of the native and portable formats. A separate
+test kills the restore coordinator, waits for a surviving voter to finish the
+same job under a higher attempt number, and compares the public job list to
+the individual job while the original coordinator remains offline.
+
 The distributed backup tests update, insert, and delete indexed documents
 after capturing a three-shard backup. After a cold restart, Raft and QuePaxa
 restore the checkpoint's rows and full-text results on every gateway. A
