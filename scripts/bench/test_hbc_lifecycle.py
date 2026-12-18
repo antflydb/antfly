@@ -727,6 +727,33 @@ class Lifecycle(unittest.TestCase):
                 )
             )
             self.assertEqual(screen(root)["inactive"], ["2-batched.log:private_hits"])
+            (root / "profile").write_text("mixed")
+            for n in (1, 2):
+                for label, enabled in (("separate", 0), ("mixed", 1)):
+                    used = 1 + enabled
+                    text = receipt(False, 0).replace(
+                        "window_calls=0 window_entries=0 window_bytes=0 scan_plan_calls=1 scan_plan_bytes=8192",
+                        f"window_calls=1 window_entries={used} window_bytes=4096 scan_plan_calls=0 scan_plan_bytes=0",
+                    )
+                    (root / f"{n}-{label}.log").write_text(
+                        text
+                        + f"checkpoint_cold_rows through=4096 enabled=0 scalar={4 - enabled} hits=0 batches=0 bytes=0\n"
+                        f"checkpoint_mixed through=4096 enabled={enabled} calls=1 used={used} plain={enabled} crossed={enabled} bytes=4096\n"
+                    )
+            self.assertEqual(screen(root)["inactive"], [])
+            path = root / "2-mixed.log"
+            data = path.read_text()
+            for bad in (
+                data.replace("crossed=1", "crossed=2"),
+                data.replace("plain=1", "plain=0"),
+                data.replace("scalar=3", "scalar=4"),
+                data.replace("bb" * 32, "cc" * 32),
+            ):
+                path.write_text(bad)
+                with self.assertRaises(ValueError):
+                    screen(root)
+            path.write_text(data.replace("crossed=1", "crossed=0"))
+            self.assertEqual(screen(root)["inactive"], ["2-mixed.log:no_crossing"])
 
     def test_refault_proof_requires_all_pages_and_output_digest(self):
         from hbc_flatten import refault_proof

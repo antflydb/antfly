@@ -55950,7 +55950,6 @@ test "completed native publication defers to capture ownership without starting 
     // A replay window arrives after a capacity deferral. The completed
     // checkpoint has lost its notification and no maintenance turn runs.
     // A backup in the CURRENT-to-hardlink gap must keep ownership first.
-    resources.dense_replay_headroom = true;
     try entry.index.beginExperimentalPostingMutationCapture();
     try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 2, .vector = &.{ 1, 0 }, .metadata = "doc:2" }}, .{ .skip_vector_store = true });
     try entry.index.persistExperimentalPostingSidecarAtAppliedSequence(2, .{});
@@ -55962,8 +55961,22 @@ test "completed native publication defers to capture ownership without starting 
         try runtime.io().sleep(.fromMilliseconds(1), .awake);
     }
     try std.testing.expect(pending.flattened_wal_bytes > 0);
-    pending.replay_deferred = true;
-    pending.pacing.forced.store(true, .release);
+    // A failed append must force publication even with predictive
+    // headroom disabled. Inject a capacity rejection after completion,
+    // retaining the previously sealed file and committed vector state.
+    resources.dense_replay_headroom = false;
+    resources.dense_checkpoint_yield = false;
+    try entry.index.beginExperimentalPostingMutationCapture();
+    try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 3, .vector = &.{ 1, 0 }, .metadata = "doc:3" }}, .{ .skip_vector_store = true });
+    {
+        const wal_store = &entry.index.experimental_posting_write_store.?;
+        const actual = wal_store.wal_committed_bytes;
+        defer wal_store.wal_committed_bytes = actual;
+        wal_store.wal_committed_bytes = posting_segment_store_mod.max_wal_bytes;
+        try std.testing.expectError(error.PostingWalTooLarge, entry.index.persistExperimentalPostingSidecarAtAppliedSequence(3, .{}));
+    }
+    try std.testing.expect(entry.index.posting_wal_rejected.load(.acquire));
+    try std.testing.expectEqual(@as(?u64, 2), entry.index.experimentalPostingDurableAppliedSequence());
     const replay: IndexManager.DensePostingCaptureOptions = .{ .replay_window = true };
     try std.testing.expect(entry.apply_mutex.tryLock());
     defer entry.apply_mutex.unlock();

@@ -87,18 +87,34 @@ if [[ -n "$private" ]]; then
     echo "$prefix" >"$out/prefix"
     arms=(1-scalar 1-batched 2-batched 2-scalar)
 fi
+mixed=${ANTFLY_BENCH_MIXED_PREFIX:-}
+if [[ -n "$mixed" ]]; then
+    [[ -z "$private" && "$refault" == 0 && "$extra" == 0 ]] || exit 2
+    [[ "$mixed" == 3840 || "$mixed" == 3968 || "$mixed" == 4064 || "$mixed" == 4092 ]] || exit 2
+    prefix=$mixed
+    echo mixed >"$out/profile"
+    echo "$prefix" >"$out/prefix"
+    arms=(1-separate 1-mixed 2-mixed 2-separate)
+fi
 for spec in "${arms[@]}"; do
     log="$out/$spec.log"
     arm=${spec#*-}
     deferred=1
     plan=0
     window=0
+    mix=0
     combined=0
     evict=0
     inputs=0
     batch=0
     hash=$refault
     case "$arm" in
+        separate|mixed)
+            window=1
+            combined=1
+            hash=1
+            if [[ "$arm" == mixed ]]; then mix=1; fi
+            ;;
         scalar|batched)
             combined=1
             plan=1
@@ -167,6 +183,7 @@ for spec in "${arms[@]}"; do
         -e "ANTFLY_BENCH_REFAULT_SCANS=$evict" \
         -e "ANTFLY_BENCH_FLATTEN_HASH=$hash" -e "ANTFLY_BENCH_FLATTEN_COLD_ROWS=$batch" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_SCAN_INPUTS=$inputs" \
+        -e "ANTFLY_BENCH_MIXED_SCAN_WINDOW=$mix" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_SCAN_WINDOW=$window" \
         "${ANTFLY_BENCH_ALPINE_IMAGE:-alpine:3.22}" sh -ec '
             cat >/fixture
