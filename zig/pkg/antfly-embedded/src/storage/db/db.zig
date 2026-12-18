@@ -38428,7 +38428,7 @@ pub const DB = struct {
                     } else if (prepared_inventory) |*value| {
                         _ = value.stage(&txn, self.root_incarnation) catch |err| break :blk err;
                     } else {
-                        _ = @import("artifact_stream_progress.zig").stage(&txn, self.root_incarnation, &(prepared_census orelse return error.InvalidBatchRequest)) catch |err| break :blk err;
+                        @import("artifact_stream_progress.zig").stageCommand(&txn, self.root_incarnation, &(prepared_census orelse return error.InvalidBatchRequest), command) catch |err| break :blk err;
                     }
                     break :blk null;
                 };

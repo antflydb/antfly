@@ -34,11 +34,14 @@ pub const Progress = struct {
     scan_cursor: []const u8 = "",
     logical_scan_cursor: []const u8 = "",
     members: u64 = 0,
+    // A verified member can be a removal. Count only a live vector effect
+    // toward document production, carrying the result across bounded pages.
+    produced: bool = false,
     chain: publication.Digest = @splat(0),
     enumerated: bool = false,
 
     pub fn validate(self: Progress) !void {
-        if ((self.members == 0) != (self.cursor.len == 0) or
+        if ((self.produced and self.members == 0) or (self.members == 0) != (self.cursor.len == 0) or
             (self.members == 0 and !std.mem.allEqual(u8, &self.chain, 0)) or
             self.cursor.len > checkpoints.max_cursor_bytes or self.scan_cursor.len > checkpoints.max_cursor_bytes or
             (self.enumerated and (self.scan_cursor.len != 0 or self.logical_scan_cursor.len != 0))) return error.InvalidBatchRequest;
@@ -75,6 +78,7 @@ pub const Progress = struct {
         number(&hash, self.members);
         hash.update(&self.chain);
         hash.update(&.{@intFromBool(self.enumerated)});
+        if (self.produced) hash.update("live-vector");
         var result: publication.Digest = undefined;
         hash.final(&result);
         return result;
@@ -212,6 +216,12 @@ pub fn scanAtRoot(alloc: std.mem.Allocator, txn: anytype, root: u128, request: R
             };
             defer accepted.deinit();
             try result.observation.observeProof(request.doc_key, accepted.owned.proof);
+            for (accepted.owned.proof.effects) |effect| {
+                if (effect.family == .derived_vector and effect.value_digest != null) {
+                    result.produced = true;
+                    break;
+                }
+            }
             try result.append(try owned.dupe(u8, key), accepted.owned.proof.publication_digest);
             result.logical_scan_cursor = try cursor.checkpointLogicalAlloc(owned);
             if (budget.exhausted()) break;

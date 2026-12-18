@@ -51589,7 +51589,19 @@ fn testOrderedChunkVectorCallback(dense: bool) !void {
                     var writer = try db.core.store.beginWriteTxn();
                     defer writer.abort();
                     try std.testing.expectError(error.DurableRootIncarnationUnavailable, stream_progress.stage(&writer, 0, &prepared));
-                    try std.testing.expect(try stream_progress.stage(&writer, db.root_incarnation, &prepared));
+                    const page_command = try stream_progress.commandFor(&prepared, vector_request, plan.plan(), .{ .visits = 1 });
+                    var checked_page = try stream_progress.prepareCommand(alloc, &writer, db.root_incarnation, page_command, plan.plan());
+                    defer checked_page.deinit();
+                    try std.testing.expectEqual(if (prepared.record.closed) @as(?bool, pass == 0) else null, checked_page.coverage);
+                    try stream_progress.stageCommand(&writer, db.root_incarnation, &checked_page, page_command);
+                    try stream_progress.stageCommand(&writer, db.root_incarnation, &checked_page, page_command);
+                    if (checked_page.coverage) |produced| {
+                        const epoch = @import("../artifact_coverage_epoch.zig");
+                        const outcome = if (produced) "produced" else "skipped";
+                        const counter = try epoch.counter(alloc, epoch.forCommand(page_command), page_command.producer_name, page_command.producer_generation, outcome);
+                        defer alloc.free(counter);
+                        try std.testing.expectEqual(@as(u64, 1), try internal_keys.decodeDerivedCoverageOutcomeCount(try writer.get(counter)));
+                    }
                 }
                 const replay = db.core.store.lastReplaySequence(0);
                 {

@@ -45,25 +45,30 @@ pub const Record = struct {
     digest: publication.Digest,
     /// Locally verified scope closure, never copied from a sender's claim.
     closed: bool,
+    tracks_production: bool,
 };
 
 fn decode(raw: []const u8, selected: *const Key, root: u128) !Record {
+    const current = std.mem.startsWith(u8, raw, "AVP3");
     if (raw.len < 343 or raw.len > 343 + 2 * checkpoints.max_cursor_bytes + @import("artifact_chunk_scan_position.zig").max_encoded_bytes or
-        !std.mem.eql(u8, raw[0..4], "AVP2") or raw[68] > 1) return error.ArtifactCatalogCorrupt;
+        (!current and !std.mem.eql(u8, raw[0..4], "AVP2")) or raw[68] > @as(u8, if (current) 3 else 1)) return error.ArtifactCatalogCorrupt;
     var digest: publication.Digest = undefined;
     std.crypto.hash.Blake3.hash(raw[0 .. raw.len - 32], &digest, .{});
     if (!std.mem.eql(u8, &digest, raw[raw.len - 32 ..])) return error.ArtifactCatalogCorrupt;
     const loaded = try checkpoints.decode(raw[69 .. raw.len - 32]);
     const state = loaded.state;
-    if ((raw[68] == 1 and !state.enumerated) or root == 0 or state.root_incarnation != root or
+    const closed = raw[68] & 1 != 0;
+    const produced = raw[68] & 2 != 0;
+    if ((produced and state.members == 0) or (closed and !state.enumerated) or root == 0 or state.root_incarnation != root or
         !std.mem.eql(u8, selected[0..prefix.len], prefix) or
         !std.mem.eql(u8, selected[prefix.len..][0..24], &state.observation.authority.namespace) or
         std.mem.readInt(u64, selected[prefix.len + 24 ..][0..8], .big) != state.observation.authority.epoch or
         std.mem.readInt(u128, selected[prefix.len + 32 ..][0..16], .big) != root) return error.ArtifactCatalogCorrupt;
     return .{
-        .closed = raw[68] == 1,
+        .closed = closed,
+        .tracks_production = current,
         .root = root,
-        .progress = .{ .observation = state.observation, .cursor = state.cursor, .scan_cursor = state.scan_cursor, .logical_scan_cursor = state.logical_scan_cursor, .members = state.members, .chain = state.chain, .enumerated = state.enumerated },
+        .progress = .{ .observation = state.observation, .cursor = state.cursor, .scan_cursor = state.scan_cursor, .logical_scan_cursor = state.logical_scan_cursor, .members = state.members, .produced = produced, .chain = state.chain, .enumerated = state.enumerated },
         .claim = .{ .before = raw[4..36].*, .after = raw[36..68].* },
         .digest = digest,
     };
@@ -90,6 +95,7 @@ pub const Prepared = struct {
     expected: ?publication.Digest,
     record: Record,
     document: []u8,
+    coverage: ?bool = null,
     pub fn deinit(self: *Prepared) void {
         self.alloc.free(self.encoded);
         self.alloc.free(self.document);
@@ -711,7 +717,33 @@ pub fn prepareCommand(alloc: std.mem.Allocator, txn: anytype, root: u128, comman
     }
     var request = selected orelse return error.ArtifactCatalogDrift;
     request.doc_key = page.document_key;
-    return (try prepare(alloc, txn, root, request, plan, .{ .visits = page.visits, .bytes = page.bytes }, .{ .before = page.before, .after = page.after })) orelse error.EnrichmentSourceChanged;
+    var result = (try prepare(alloc, txn, root, request, plan, .{ .visits = page.visits, .bytes = page.bytes }, .{ .before = page.before, .after = page.after })) orelse return error.EnrichmentSourceChanged;
+    errdefer result.deinit();
+    if (!result.record.closed) return result;
+    // A consumer with several streams earns one marker only after every
+    // sibling is verified against the same document and catalog revision.
+    var produced = result.record.progress.produced;
+    for (plan.generated_templates) |candidate| {
+        if (!std.mem.eql(u8, candidate.index_name, request.index_name)) continue;
+        // An index can also name its upstream chunk and asset templates.
+        // Those are dependencies, not sibling vector outputs.
+        if (candidate.kind != .dense_embedding and candidate.kind != .sparse_embedding) continue;
+        if (candidate.kind != request.kind or candidate.input_kind != .materialized_chunks) return result;
+        if (@import("artifact_producer_input.zig").sameDefinition(candidate, request)) continue;
+        var sibling = candidate;
+        sibling.doc_key = request.doc_key;
+        const previous = (try load(txn, root, sibling, plan)) orelse return result;
+        if (!previous.closed or !previous.tracks_production) return result;
+        previous.progress.observation.requireCurrent(txn, request.doc_key) catch |err| switch (err) {
+            error.EnrichmentSourceChanged => return result,
+            else => return err,
+        };
+        // A foreign input may change without changing this document.
+        if (previous.progress.observation.foreign_inputs) return result;
+        produced = produced or previous.progress.produced;
+    }
+    result.coverage = produced;
+    return result;
 }
 
 pub fn commandFor(prepared: *const Prepared, request: Request, plan: *const Plan, limits: census.Limits) !publication.Command {
@@ -752,6 +784,9 @@ pub fn prepare(alloc: std.mem.Allocator, txn: anytype, root: u128, request: Requ
     const old = try load(txn, root, request, plan);
     var start: census.Progress = undefined;
     const current = if (old) |record| blk: {
+        // AVP2 did not distinguish live outputs from accepted tombstones.
+        // Reverify before deriving an outcome from a historical prefix.
+        if (!record.tracks_production) break :blk false;
         record.progress.observation.requireCurrent(txn, request.doc_key) catch |err| switch (err) {
             error.EnrichmentSourceChanged => break :blk false,
             else => return err,
@@ -798,10 +833,10 @@ fn encodeAlloc(alloc: std.mem.Allocator, root: u128, progress: census.Progress, 
     const encoded_state = try state.encodeAlloc(alloc);
     defer alloc.free(encoded_state);
     const raw = try alloc.alloc(u8, 101 + encoded_state.len);
-    @memcpy(raw[0..4], "AVP2");
+    @memcpy(raw[0..4], "AVP3");
     @memcpy(raw[4..36], &claim.before);
     @memcpy(raw[36..68], &claim.after);
-    raw[68] = @intFromBool(closed);
+    raw[68] = @as(u8, @intFromBool(closed)) | (@as(u8, @intFromBool(progress.produced)) << 1);
     @memcpy(raw[69 .. raw.len - 32], encoded_state);
     std.crypto.hash.Blake3.hash(raw[0 .. raw.len - 32], raw[raw.len - 32 ..][0..32], .{});
     return raw;
@@ -828,6 +863,27 @@ pub fn stage(txn: anytype, root: u128, prepared: *const Prepared) !bool {
     } else if (prepared.expected != null) return error.EnrichmentSourceChanged;
     try txn.put(&prepared.selected, prepared.encoded);
     return true;
+}
+
+/// The ordered apply owner commits coverage with the exact census CAS.
+/// Duplicate commands cannot increment a marker twice.
+pub fn stageCommand(txn: anytype, root: u128, prepared: *const Prepared, command: publication.Command) !void {
+    if (!try stage(txn, root, prepared)) return;
+    const produced = prepared.coverage orelse return;
+    const alloc = prepared.alloc;
+    var accounting = command;
+    const deleted: ?publication.Source = publication.capturePrimaryTombstoneSource(alloc, txn, command.namespace, prepared.document) catch |err| switch (err) {
+        error.EnrichmentSourceChanged => null,
+        else => return err,
+    };
+    defer if (deleted) |source| alloc.free(source.document_key);
+    if (deleted) |*source| accounting.sources = source[0..1];
+    try publication.stageCoverage(alloc, txn, accounting, &.{.{
+        .index_name = command.producer_name,
+        .generation = command.producer_generation,
+        .document_key = prepared.document,
+        .outcome = if (produced) .produced else .skipped,
+    }});
 }
 
 pub fn collectObsoletePage(alloc: std.mem.Allocator, store_handle: anytype, root: u128) !bool {
