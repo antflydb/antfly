@@ -38,13 +38,123 @@ from vdb_compare import (
 )
 
 
-def smoke(binary, output, *, control=False, delayed=False):
-    def training(root, count, *, offset=0):
-        rng = np.random.default_rng(2026)
-        for i in range(count):
-            vector = rng.standard_normal(scale.D).astype("<f4")
+def training(root, count, *, offset=0):
+    rng = np.random.default_rng(2026)
+    for i in range(count):
+        vector = rng.standard_normal(scale.D).astype("<f4")
+        if i >= offset:
             yield i, base64.b64encode(vector.tobytes()).decode()
 
+
+def crash_recovery(container, receipt, output):
+    """Crash a fresh write on this fixture's own stopped database."""
+    prefix = receipt["acknowledged"]
+    count = prefix + receipt["batch"]
+    if prefix != 4096 or receipt["initial_rows"] or not receipt["complete"]:
+        raise AssertionError("expected completed synthetic trial")
+    batch = {
+        f"key:{i}": scale.row(i, v) for i, v in training(None, count, offset=prefix)
+    }
+    last = count - 1
+    evidence = {"binary_sha256": receipt["binary_sha256"], "initial_rows": prefix}
+
+    def open_server():
+        scale.run_cmd("start", container)
+        host, port = scale.run_cmd("port", container, "8080/tcp").split(":")
+        if host != "127.0.0.1":
+            raise RuntimeError("unexpected port binding")
+        return httpx.Client(
+            base_url=f"http://{host}:{int(port)}/db/v1/tables/",
+            trust_env=False,
+            timeout=30,
+        )
+
+    def get(client, path):
+        response = client.get("replacement/" + path)
+        response.raise_for_status()
+        return response.json()
+
+    def ready(client, n):
+        dense = get(client, "indexes/vec")["status"]
+        if not scale.dense_ready(dense, n):
+            return False
+        text = get(client, "indexes/full_text_index_v0")["status"]
+        return text["total_indexed"] == n and text["replay_applied_sequence"] >= max(
+            dense["dense_replay_target_sequence"], text["replay_target_sequence"]
+        )
+
+    try:
+        with open_server() as client:
+            scale.wait(lambda: ready(client, prefix), 120)
+            response = client.post(
+                "replacement/batch", json={"inserts": batch, "sync_level": "write"}
+            )
+            ack = time.monotonic()
+            response.raise_for_status()
+            result = response.json()
+            if result.get("status") != "committed" or result.get("errors"):
+                raise RuntimeError("crash fixture batch failed")
+            scale.run_cmd("kill", "--signal=KILL", container)
+            evidence["ack_to_kill_return_s"] = time.monotonic() - ack
+            state = scale.run_cmd(
+                "inspect", "-f", "{{.State.ExitCode}} {{.State.OOMKilled}}", container
+            )
+            if state != "137 false":
+                raise RuntimeError("expected SIGKILL without OOM")
+            evidence["acknowledged_inserts"] = len(batch)
+        start = time.monotonic()
+        with open_server() as client:
+            scale.wait(
+                lambda: (
+                    get(client, f"documents/key:{last}?fields=id").get("id") == last
+                ),
+                120,
+            )
+            evidence["document_s"] = time.monotonic() - start
+            scale.wait(lambda: ready(client, count), 180)
+            evidence["ready_s"] = time.monotonic() - start
+            for kind, request in (
+                (
+                    "text",
+                    {"full_text_search": {"match": f"item{last}", "field": "body"}},
+                ),
+                (
+                    "dense",
+                    {
+                        "embeddings": batch[f"key:{last}"]["_embeddings"],
+                        "indexes": ["vec"],
+                    },
+                ),
+            ):
+                response = client.post(
+                    "replacement/query", json={**request, "limit": 1, "fields": []}
+                )
+                response.raise_for_status()
+                data = response.json()
+                hits = data.get("responses", [data])[0]["hits"]["hits"]
+                if [h["_id"] for h in hits] != [f"key:{last}"]:
+                    raise AssertionError(f"missing {kind} crash witness")
+                evidence[kind + "_rank"] = 1
+            ids = bytearray([1]) * count
+            with patch.object(scale, "training", training):
+                hashes = scale.vector_hashes(None, count, ids)
+            evidence["audit"] = scale.recovered_documents(
+                client, ids, count, vectors=hashes
+            )
+    finally:
+        if scale.run_cmd("inspect", "-f", "{{.State.Running}}", container) == "true":
+            scale.run_cmd("stop", "-t", "120", container)
+        (output / "crash.json").write_text(
+            json.dumps(evidence, allow_nan=False, indent=2)
+        )
+    if scale.run_cmd("inspect", "-f", "{{.State.ExitCode}}", container) != "0":
+        raise RuntimeError("unclean shutdown after crash recovery")
+    evidence["complete"] = True
+    (output / "crash.json").write_text(json.dumps(evidence, allow_nan=False, indent=2))
+    print("PASS: committed batch, full vector audit and search after SIGKILL")
+
+
+def smoke(binary, output, *, control=False, delayed=False):
     queries = [
         (np.frombuffer(base64.b64decode(v), dtype="<f4").tolist(), [])
         for _, v in training(None, 32)
@@ -240,6 +350,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Delay the same first vector response by two seconds in both arms",
     )
+    parser.add_argument(
+        "--crash",
+        action="store_true",
+        help="Append and kill the independent fixture after the clean-restart checks",
+    )
     options = parser.parse_args()
     comparison = {}
     options.output.mkdir(parents=True, exist_ok=False)
@@ -253,6 +368,8 @@ if __name__ == "__main__":
         container = receipt["container"]
         if scale.run_cmd("inspect", "-f", "{{.State.Status}}", container) != "exited":
             raise RuntimeError("expected a stopped fixture")
+        if name == "independent" and options.crash:
+            crash_recovery(container, receipt, options.output)
         scale.run_cmd("rm", "-v", container)
 
     if options.delay_pair:
