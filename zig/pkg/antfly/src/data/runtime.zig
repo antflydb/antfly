@@ -42081,7 +42081,12 @@ const RemoteMetadataSource = struct {
 
     /// A fresh read barrier licenses an exact immutable authority/revision.
     fn confirmRoutingGeneration(self: *RemoteMetadataSource, generation: *antfly.public_api.table_catalog.RoutingGeneration, routing_budget: antfly.public_api.table_catalog.RoutingBudget) !bool {
-        const token = (try self.fetchAuthoritativeRoutingToken(routing_budget)) orelse return false;
+        // A failed compact barrier cannot authorize cached state. Fall back
+        // to the coalesced authoritative read with the same deadline.
+        const token = (self.fetchAuthoritativeRoutingToken(routing_budget) catch |err| {
+            if (retryRoutingRead(err)) return false;
+            return err;
+        }) orelse return false;
         return token.eql(generation.indexed.snapshot.value.change_token);
     }
 
@@ -42530,12 +42535,10 @@ const RemoteMetadataSource = struct {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         const budget = self.routingRetryBudget(input_budget);
         while (true) {
-            return self.readTableRoutingPass(table_name, budget, linearizable) catch |err| switch (err) {
-                error.ConcurrencyUnavailable => {
-                    try waitForRoutingExecutor(budget);
-                    continue;
-                },
-                else => return err,
+            return self.readTableRoutingPass(table_name, budget, linearizable) catch |err| {
+                if (!retryRoutingRead(err)) return err;
+                try waitForRoutingRead(budget);
+                continue;
             };
         }
     }
@@ -42547,9 +42550,23 @@ const RemoteMetadataSource = struct {
         return budget;
     }
 
-    fn waitForRoutingExecutor(budget: antfly.public_api.table_catalog.RoutingBudget) !void {
-        // Catalog snapshots are read-only. A busy local executor can reject
-        // every peer attempt before the caller reaches write admission.
+    // Only repeat side-effect-free catalog reads. A connection failure
+    // after write dispatch cannot establish that a mutation was rejected.
+    fn retryRoutingRead(err: anyerror) bool {
+        return switch (err) {
+            error.ConcurrencyUnavailable,
+            error.ConnectionRefused,
+            error.ConnectionResetByPeer,
+            error.HttpConnectionClosing,
+            error.BrokenPipe,
+            error.EndOfStream,
+            error.ConnectionTimedOut,
+            => true,
+            else => false,
+        };
+    }
+
+    fn waitForRoutingRead(budget: antfly.public_api.table_catalog.RoutingBudget) !void {
         try budget.checkpoint();
         try budget.sleepNs(@min(budget.deadline_ns.? -| budget.nowNs(), 10 * std.time.ns_per_ms));
     }
@@ -42642,12 +42659,10 @@ const RemoteMetadataSource = struct {
     fn remoteRoutingSnapshotWithBudget(self: *RemoteMetadataSource, input_budget: antfly.public_api.table_catalog.RoutingBudget, linearizable: bool) anyerror!antfly.metadata_api.CatalogRoutingSnapshot {
         const budget = self.routingRetryBudget(input_budget);
         while (true) {
-            return self.readRoutingSnapshotPass(budget, linearizable) catch |err| switch (err) {
-                error.ConcurrencyUnavailable => {
-                    try waitForRoutingExecutor(budget);
-                    continue;
-                },
-                else => return err,
+            return self.readRoutingSnapshotPass(budget, linearizable) catch |err| {
+                if (!retryRoutingRead(err)) return err;
+                try waitForRoutingRead(budget);
+                continue;
             };
         }
     }
@@ -51643,6 +51658,7 @@ fn consumerTests() type {
             const Fake = struct {
                 calls: usize = 0,
                 saturated: bool = false,
+                failure: anyerror = error.ConcurrencyUnavailable,
                 linearizable: bool = false,
                 full_projection: bool = false,
                 cancel: ?*std.atomic.Value(bool) = null,
@@ -51658,7 +51674,7 @@ fn consumerTests() type {
                     try std.testing.expect(std.mem.endsWith(u8, request.uri, path));
                     self.calls += 1;
                     if (self.cancel) |signal| signal.store(true, .release);
-                    if (self.saturated or self.calls == 1) return error.ConcurrencyUnavailable;
+                    if (self.saturated or self.calls == 1) return self.failure;
                     const snapshot: antfly.metadata_api.CatalogRoutingSnapshot = .{
                         .metadata_group_id = 9,
                         .metadata_incarnation = @splat('1'),
@@ -51669,24 +51685,30 @@ fn consumerTests() type {
                     return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(a, snapshot, .{}) };
                 }
             };
+            for ([_]anyerror{ error.ConcurrencyUnavailable, error.ConnectionRefused, error.ConnectionResetByPeer }) |failure| {
+                for ([_]bool{ false, true }) |full_projection| {
+                    for ([_]bool{ false, true }) |linearizable| {
+                        // A previous full projection can otherwise satisfy a
+                        // later request without exercising the injected fault.
+                        var fake: Fake = .{};
+                        var source = try RemoteMetadataSource.initWithRequestExecutors(alloc, &.{"http://metadata.invalid"}, &.{.{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } }}, std.testing.io);
+                        defer source.deinit();
+                        fake = .{ .failure = failure, .full_projection = full_projection, .linearizable = linearizable };
+                        const budget = source.catalogSource().budget(source.awakeNs() + std.time.ns_per_s);
+                        var snapshot = if (full_projection)
+                            try source.remoteRoutingSnapshotWithBudget(budget, linearizable)
+                        else
+                            try RemoteMetadataSource.remoteTableRoutingWithBudget(&source, "docs", budget, linearizable);
+                        defer RemoteMetadataSource.remoteFreeRoutingSnapshot(&source, &snapshot);
+                        try std.testing.expectEqual(@as(u64, 7), snapshot.catalog_revision);
+                        try std.testing.expectEqual(@as(usize, 2), fake.calls);
+                    }
+                }
+            }
             var fake: Fake = .{};
             var source = try RemoteMetadataSource.initWithRequestExecutors(alloc, &.{"http://metadata.invalid"}, &.{.{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } }}, std.testing.io);
             defer source.deinit();
-            for ([_]bool{ false, true }) |full_projection| {
-                for ([_]bool{ false, true }) |linearizable| {
-                    fake = .{ .full_projection = full_projection, .linearizable = linearizable };
-                    const budget = source.catalogSource().budget(source.awakeNs() + std.time.ns_per_s);
-                    var snapshot = if (full_projection)
-                        try source.remoteRoutingSnapshotWithBudget(budget, linearizable)
-                    else
-                        try RemoteMetadataSource.remoteTableRoutingWithBudget(&source, "docs", budget, linearizable);
-                    defer RemoteMetadataSource.remoteFreeRoutingSnapshot(&source, &snapshot);
-                    try std.testing.expectEqual(@as(u64, 7), snapshot.catalog_revision);
-                    try std.testing.expectEqual(@as(usize, 2), fake.calls);
-                }
-            }
-
-            fake = .{ .saturated = true };
+            fake = .{ .saturated = true, .failure = error.ConnectionRefused };
             var budget = source.catalogSource().budget(source.awakeNs() + 20 * std.time.ns_per_ms);
             try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, RemoteMetadataSource.remoteTableRoutingWithBudget(&source, "docs", budget, false));
             try std.testing.expect(fake.calls > 0);
