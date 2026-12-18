@@ -568,7 +568,74 @@ def compare_transition(control, candidate):
     }
 
 
-def suffix_costs(log, logical, *, prime=None):
+def compare_replicas(control, candidate, *, planned=False):
+    """Diagnostic only. Require identical published bytes and ordered hits."""
+    from hbc_flatten import phase_costs
+
+    runs = {}
+    treatment = "planned" if planned else "replica"
+    for mode, text in (("replay", control), (treatment, candidate)):
+        run = suffix_costs(text, False, replica=mode == "replica")
+        records = checkpoint_records(text)
+        (seal,) = [r for k, r in records if k == "flatten_hash"]
+        (flat,) = [r for k, r in records if k == "flatten"]
+        cold = [r for k, r in records if k == "cold"][-1]
+        require(
+            run["suffix_restart_ns"]
+            and run["warm_p95_ns"]
+            and flat["through"] == seal["through"] == cold["through"]
+            and int(seal["bytes"]) == run["stages"][-1]["segment_bytes"]
+            and len(bytes.fromhex(seal["sha256"])) == 32
+            and int(flat["deferred_patches"]) > 0,
+            "missing full segment proof",
+        )
+        runs[mode] = dict(
+            run,
+            seal=seal,
+            patches=int(flat["deferred_patches"]),
+            phases=phase_costs(text, {k: int(v) for k, v in cold.items()}),
+        )
+        if mode == "planned":
+            (advice,) = [r for k, r in records if k == "flatten_advice"]
+            require(
+                advice["through"] == flat["through"]
+                and all(
+                    int(advice[k + "_calls"]) > 0 for k in ("topology", "directory")
+                )
+                and int(flat["scan_plan_calls"]) > 0,
+                "incomplete stage plan",
+            )
+        else:
+            require(
+                not any(
+                    int(r[k + "_calls"])
+                    for tag, r in records
+                    if tag == "flatten_advice"
+                    for k in ("topology", "directory")
+                )
+                and not int(flat.get("scan_plan_calls", 0)),
+                "unexpected stage plan",
+            )
+        if mode == "replica":
+            (used,) = [
+                r for k, r in records if k == "replica" and int(r["attempts"]) > 0
+            ]
+            require(
+                used["sequence"] == seal["through"]
+                and 0
+                < int(used["hits"])
+                <= int(used["attempts"])
+                <= int(flat["deferred_patches"])
+                and int(used["encoded"]) > 0,
+                "unproven replica use",
+            )
+            runs[mode]["reuse"] = used
+    for field in ("identity", "seal", "patches", "wal_bytes"):
+        require(runs["replay"][field] == runs[treatment][field], f"different {field}")
+    return runs
+
+
+def suffix_costs(log, logical, *, prime=None, replica=False):
     """Bound acceleration savings through the next full rewrite and first searches."""
     require(
         log.count("1 passed; 0 skipped; 0 failed; 0 leaked.") == 1, "incomplete suffix"
@@ -621,6 +688,7 @@ def suffix_costs(log, logical, *, prime=None):
         in ((0, 0, 0), (4, 4, 10)),
         "incomplete warm comparison",
     )
+    require(bool(select("replica")) == replica, "unexpected replica trial")
     hints = select("suffix_prime")
     triggers = select("suffix_trigger")
     require(len(triggers) == int(prime == "demand"), "unexpected delta trigger")
@@ -2281,7 +2349,34 @@ if __name__ == "__main__":
         metavar=("RANGES", "DEMAND"),
         help="Compare planning at wave start and on the first delta miss",
     )
+    parser.add_argument(
+        "--replica-suffix",
+        type=Path,
+        metavar="CANDIDATE",
+        help="Check full-segment equivalence against canonical patch replay",
+    )
+    parser.add_argument(
+        "--planned-suffix",
+        type=Path,
+        metavar="CANDIDATE",
+        help="Compare staged read plans with canonical replay and hash the final files",
+    )
     args = parser.parse_args()
+    if args.replica_suffix or args.planned_suffix:
+        option = "replica_suffix" if args.replica_suffix else "planned_suffix"
+        if any(v for k, v in vars(args).items() if k not in ("log", option)):
+            parser.error("replica diagnostics require two standalone logs")
+        print(
+            json.dumps(
+                compare_replicas(
+                    args.log.read_text(),
+                    getattr(args, option).read_text(),
+                    planned=bool(args.planned_suffix),
+                ),
+                indent=2,
+            )
+        )
+        raise SystemExit(0)
     diagnostics = {
         "prime_suffix": ("base", "deltas"),
         "range_suffix": ("codes", "ranges"),

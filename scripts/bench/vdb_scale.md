@@ -1360,6 +1360,37 @@ Elapsed time overlapped deferral alone. The 1,478,656 bytes read and
 5,316,608 bytes written for each rewrite show no write amplification
 improvement. The fixture forces the rewrite and does not measure frequency.
 
+A second screen asked whether a complete scan row from the newest delta
+could replace reconstruction from older patches. Use the cold suffix and
+restart controls described below with 4,096 rows, 1,536 dimensions,
+`ANTFLY_CHECKPOINT_PREFIX=3968`, scan directories enabled,
+`ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES=1` and
+`ANTFLY_BENCH_FLATTEN_HASH=1`. The digest covers the entire published
+segment after checkpoint timing ends and before the next eviction.
+Compare pairs with `python3 hbc_lifecycle.py control.log --replica-suffix copy.log`
+or `--planned-suffix planned.log`.
+
+| Full rewrite after three 32-row deltas | Device reads | Read bytes | Wall ms |
+| --- | ---: | ---: | ---: |
+| Deferred patch replay | 165 | 2,252,800 | 517–524 |
+| Current scan rows | 494 | 2,297,856 | 1,615–1,618 |
+| Current scan rows with read-ahead | 165 | 2,297,856 | 517–536 |
+| Deferred replay with all three read plans | 65 | 2,252,800 | 210–217 |
+
+Each arm ran twice. Each file had the same SHA-256 and all ordered results
+matched. `ANTFLY_BENCH_FLATTEN_REPLICA=1` reconstructed 14 of 14 eligible
+quantization values from verified current delta rows, checking canonical
+membership, length and the patch result CRC. This only tests an alternative
+copy of the result. It cannot prove every earlier patch base was valid.
+The code runs only in the test binary. Adding `ANTFLY_BENCH_REPLICA_HINT=1`
+requested 1,425,408 bytes of read-ahead per rewrite. Even with hints the
+alternative did not beat replay. Keep normal chain verification.
+For the last row use FLATTEN_PAGE_PLAN, FLATTEN_SCAN_PLAN and
+FLATTEN_DIRECTORY_PLAN under `ANTFLY_EXPERIMENT_` without either replica
+flag. Topology reads fell from 106 to 31, scan reads from 18 to 11 and
+directory reads from 19 to one. These measurements isolate a single
+cold full rewrite. They do not predict its duration during active serving.
+
 For a separate sustained run use `--policy flatten_stages` with all four
 arms listed above. The comparator requires actual topology, scan and
 directory hints in the same full publication. For deltas use
@@ -6029,6 +6060,17 @@ the speedup. A faster writer may simply move time into the final drain.
 This comparison is diagnostic only. Keep the witness schedule fixed for
 all checkpoint comparisons and both branch baselines. If a historical
 control uses another binary or driver, report its timing separately.
+
+### Validation progress
+
+The driver appends phase, completed count, planned count and elapsed seconds
+to `validation.jsonl` during replacement recall, the 32 serving checks on
+restart and each effort pass. Updates occur before the first request,
+after a completed request when at least 30 seconds have elapsed since the
+previous update, and at the end of each pass. These writes happen outside
+individual latency timers. Overall validation wall time includes them.
+A long request can leave this file unchanged. Use the final receipt for
+the lifecycle verdict. The file contains no vectors or document IDs.
 
 ### Restart audit
 

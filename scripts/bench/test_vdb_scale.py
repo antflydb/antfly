@@ -22,6 +22,27 @@ from vdb_scale import checkpoint_summary, dense_ready, progress_summary, row
 
 
 class ScaleTests(unittest.TestCase):
+    def test_validation_reports_only_completed_calls(self):
+        from vdb_scale import validation_pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "validation.jsonl"
+            items = ["private"] * 4
+            run = validation_pass(
+                items, "recall", p, iter((1, 10, 31, 32, 33)).__next__
+            )
+            self.assertEqual(next(run), "private")
+            self.assertEqual(json.loads(p.read_text())["completed"], 0)
+            self.assertEqual(list(run), items[1:])
+            records = [json.loads(row) for row in p.read_text().splitlines()]
+            self.assertEqual([row["completed"] for row in records], [0, 2, 4])
+            self.assertEqual(records[-1]["elapsed_s"], 32)
+            stopped = validation_pass(items, "aborted", p)
+            next(stopped)
+            stopped.close()
+            self.assertEqual(json.loads(p.read_text().splitlines()[-1])["completed"], 0)
+            self.assertNotIn("private", p.read_text())
+
     def test_trace_batch_and_phases(self):
         import hashlib
 

@@ -22,6 +22,7 @@ from hbc_lifecycle import (
     cold_chain,
     compare_members,
     compare_node_budget,
+    compare_replicas,
     lifecycle_costs,
     lifecycle_failures,
     member_chain,
@@ -116,6 +117,55 @@ class Lifecycle(unittest.TestCase):
             return "\n".join(lines)
 
         a, b = sample(False), sample(True)
+        replay = a.replace(
+            "checkpoint_flatten through=20",
+            "checkpoint_flatten through=20 deferred_patches=2",
+        ).replace("reads=2 read_bytes=8192", "reads=2 writes=1 read_bytes=8192")
+        replay += (
+            "\ncheckpoint_suffix_restart through=18 ns=5 pending=false\ncheckpoint_flatten_hash through=20 bytes=30 sha256="
+            + "ab" * 32
+        )
+        for phase in (
+            "overlay",
+            "topology",
+            "scans",
+            "directory",
+            "seal_readers_publish",
+        ):
+            counters = (
+                "reads=2 read_bytes=8192 writes=1 write_bytes=4096"
+                if phase == "overlay"
+                else "reads=0 read_bytes=0 writes=0 write_bytes=0"
+            )
+            replay += f"\ncheckpoint_flatten_phase through=20 phase={phase} {counters}"
+        replica = (
+            replay + "\ncheckpoint_replica sequence=20 attempts=2 hits=1 encoded=9"
+        )
+        self.assertEqual(
+            compare_replicas(replay, replica)["replica"]["reuse"]["hits"], "1"
+        )
+        for bad in (
+            replay,
+            replica.replace("hits=1", "hits=0"),
+            replica.replace("sequence=20", "sequence=19"),
+            replica.replace("bytes=30 sha256=ab", "bytes=30 sha256=cc"),
+            replica.replace("phase=scans", "phase=overlay"),
+        ):
+            with self.assertRaises(ValueError):
+                compare_replicas(replay, bad)
+        planned = (
+            replay.replace("deferred_patches=2", "deferred_patches=2 scan_plan_calls=1")
+            + "\ncheckpoint_flatten_advice through=20 topology_calls=1 directory_calls=1"
+        )
+        self.assertEqual(
+            compare_replicas(replay, planned, planned=True)["planned"]["patches"], 2
+        )
+        with self.assertRaises(ValueError):
+            compare_replicas(
+                replay,
+                planned.replace("directory_calls=1", "directory_calls=0"),
+                planned=True,
+            )
         control = suffix_costs(a, False)
         candidate = suffix_costs(b, True)
         self.assertEqual(control["identity"], candidate["identity"])
