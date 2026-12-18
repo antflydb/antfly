@@ -651,6 +651,8 @@ def checkpoint_work(path):
     }
     with path.open(errors="replace") as lines:
         for line in lines:
+            if "dense posting wide maintenance resumed " in line:
+                counts["wide_resumed"] = counts.get("wide_resumed", 0) + 1
             if "graceful shutdown watchdog forcing exit" in line:
                 fields = dict(re.findall(r"\b(\w+)=(\w+)", line))
                 shutdown_timeouts.append(
@@ -2940,6 +2942,14 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 "delta_reserved",
             ):
                 triggered = review_scan_edges(arm, parent, receipts, report)
+            elif arm == "defer_wide":
+                triggered = counters.get("events", {}).get("wide_resumed", 0)
+                if (
+                    control.get("checkpoint_work", {})
+                    .get("events", {})
+                    .get("wide_resumed")
+                ):
+                    report["review"].append("contaminated_wide_control")
             elif arm == "classic_inherit":
                 triggered = review_classic_inheritance(receipts, report)
             elif arm == "delta_write_slice":

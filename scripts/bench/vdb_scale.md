@@ -5523,3 +5523,14 @@ three ordered result hashes matched between runs and the final hash
 survived reopening. Neither run reproduced the earlier multi-second
 dispatch delay. These timings do not establish its cause or justify
 changing the durability barriers.
+
+The isolated `defer_wide` arm sets
+`ANTFLY_EXPERIMENT_DEFER_WIDE_MAINTENANCE=1`. It tests whether gaps
+between source batches cause premature WAL seals. With at least half
+the nodes changed and 64 to under 128 MiB of WAL, optional idle or
+acceleration work can wait up to the previous checkpoint cost (excluding
+voluntary yields), capped at 30 seconds from the last source mutation.
+Required work, obsolete scan reclamation and full chains bypass this
+delay. Compare the trigger mix, checkpoint bytes per insert, serving
+skips and time through final consolidation with shipping. Measure the
+quiet tail too, since delaying discretionary work may shift cost there.

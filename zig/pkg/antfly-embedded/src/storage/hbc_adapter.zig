@@ -7996,6 +7996,8 @@ pub const HBCIndex = struct {
     experimental_posting_overlay_collapsed_wal_bytes: u64 = 0,
     experimental_posting_capture_started_ns: u64 = 0,
     row_checkpoint_schedule: RowCheckpointSchedule = .{},
+    // Serialized by experimental_posting_checkpoint_build_mu.
+    wide_maintenance_deferred: bool = false,
     posting_capture_observations_skipped: AtomicU64 = .init(0),
     posting_publication_lock_deferrals: @import("antfly_platform").atomic.Value(u64) = .init(0),
     /// Native authority can become durable while an opportunistic checkpoint
@@ -12645,6 +12647,23 @@ pub const HBCIndex = struct {
         return manager.physical_maintenance_stopping.load(.acquire);
     }
 
+    // An optional scan repair seals the entire WAL too. On a broadly
+    // modified tree this can spend a delta slot and rebuild most of the
+    // serving representation in a short gap between source batches.
+    fn deferWideMaintenance(schedule: *const RowCheckpointSchedule, trigger: CheckpointTrigger, wal: u64, depth: usize, nodes: u64, changed: u64, at: u64) bool {
+        if (trigger != .idle_wal and trigger != .acceleration) return false;
+        if (wal < managedPostingIdleCheckpointWalBytes or
+            depth >= managedPostingMaxDeltaSegments or
+            shouldStartExperimentalPostingCheckpoint(wal, depth) or
+            nodes < 2 or changed < nodes - nodes / 2) return false;
+        const last = schedule.last_commit.load(.acquire);
+        if (last == 0) return false;
+        // Do not count voluntary foreground yields as storage cost.
+        // A final quiet tail gets another chance within 30 seconds.
+        const wait = @min(schedule.last_build_ns.load(.acquire), 30 * std.time.ns_per_s);
+        return at -| last < wait;
+    }
+
     fn startPostingCheckpointFor(
         self: *HBCIndex,
         posting_store: *posting_segment_store_mod.Store,
@@ -12673,6 +12692,15 @@ pub const HBCIndex = struct {
         const source_sequence = source_generation.covered_source_sequence.load(.acquire);
         const root = experimentalPostingRootState(source_generation);
         const compact_obsolete_scans = if (root) |state| state.compact_obsolete_scans else false;
+        if (!compact_obsolete_scans and kind_override == null and
+            (trigger == .idle_wal or trigger == .acceleration) and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DEFER_WIDE_MAINTENANCE") and
+            deferWideMaintenance(&self.row_checkpoint_schedule, trigger, source_wal_bytes, checkpoint.delta_segment_count, source_generation.search_view.node_count, source_generation.changed_scan_keys, nowNs()))
+        {
+            self.wide_maintenance_deferred = true;
+            source_generation.release();
+            return false;
+        }
         // Only compare layouts on sustained WAL checkpoints. Explicit
         // recovery, readiness, incremental rows and small deltas retain
         // their own policies. The full writer needs a native base directory.
@@ -12826,6 +12854,10 @@ pub const HBCIndex = struct {
         if (!scan_only) self.row_checkpoint_schedule.last_checkpoint_activity.store(nowNs(), .release);
         build.lock_deferrals_at_start = self.posting_publication_lock_deferrals.load(.monotonic);
         build.skipped_observations_at_start = self.posting_capture_observations_skipped.load(.monotonic);
+        if (self.wide_maintenance_deferred) {
+            self.wide_maintenance_deferred = false;
+            std.log.info("dense posting wide maintenance resumed sequence={} trigger={s}", .{ build.covered_source_sequence, @tagName(trigger) });
+        }
         std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s} broad_rewrite={} broad_eligible={} changed_scan_keys={} node_count={} attempt={}_{}", .{
             build.segment_generation,
             build.covered_source_sequence,
@@ -33962,6 +33994,28 @@ test "native posting row integration survives a newer shadow without admission m
         try std.testing.expectEqual(0, next.capturedLeafScan(41).?.vector_count);
         try std.testing.expectEqualDeep(cost, prior.capturedLeafScan(41).?);
     }
+}
+
+test "checkpoint patch window defers only optional wide seals between source batches" {
+    const sec = std.time.ns_per_s;
+    const wal = managedPostingIdleCheckpointWalBytes;
+    var schedule = RowCheckpointSchedule{};
+    schedule.recordPublication(1, 253 * sec + 1, 0);
+    const deferWide = HBCIndex.deferWideMaintenance;
+    try std.testing.expect(!deferWide(&schedule, .acceleration, wal, 0, 9877, 5697, 254 * sec));
+    schedule.recordCommit(255 * sec, false);
+    for ([_]HBCIndex.CheckpointTrigger{ .acceleration, .idle_wal }) |reason| {
+        try std.testing.expect(deferWide(&schedule, reason, 74408473, 0, 9877, 5697, 259 * sec));
+        try std.testing.expect(!deferWide(&schedule, reason, wal, 0, 9877, 4938, 259 * sec));
+        try std.testing.expect(!deferWide(&schedule, reason, wal, 0, 9877, 5697, 285 * sec));
+        try std.testing.expect(!deferWide(&schedule, reason, 0, 0, 9877, 5697, 259 * sec));
+        try std.testing.expect(!deferWide(&schedule, reason, managedPostingDeltaCheckpointWalBytes, 0, 9877, 5697, 259 * sec));
+        try std.testing.expect(!deferWide(&schedule, reason, wal, managedPostingMaxDeltaSegments, 9877, 5697, 259 * sec));
+    }
+    for ([_]HBCIndex.CheckpointTrigger{ .capacity, .wal, .explicit, .readiness, .obsolete, .row_space, .row_burst, .row_ingest, .row_idle }) |reason|
+        try std.testing.expect(!deferWide(&schedule, reason, wal, 0, 9877, 5697, 259 * sec));
+    schedule.recordPublication(1, 253 * sec + 1, 252 * sec);
+    try std.testing.expect(!deferWide(&schedule, .idle_wal, wal, 0, 9877, 5697, 257 * sec));
 }
 
 test "independent maintenance broad checkpoint selection never sums repeated overlay keys" {

@@ -2369,6 +2369,23 @@ class CompareTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid worker clock"):
                 worker_windows(root, "x", samples)
 
+    def test_defer_wide_requires_resumption(self):
+        trials = {a: fixture(a) for a in ("shipping", "defer_wide")}
+
+        def issues():
+            return compare(trials, policy="defer_wide")["arms"]["defer_wide"]["review"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            path.write_text(
+                "dense posting wide maintenance resumed sequence=10 trigger=wal"
+            )
+            self.assertIn("checkpoint_policy_not_exercised", issues())
+            trials["defer_wide"][1]["checkpoint_work"] = checkpoint_work(path)
+            self.assertNotIn("checkpoint_policy_not_exercised", issues())
+            trials["shipping"][1]["checkpoint_work"] = checkpoint_work(path)
+            self.assertIn("contaminated_wide_control", issues())
+
     def test_checkpoint_plan_requires_published_savings(self):
         self.assertEqual(
             arm_args("checkpoint_plan"),
