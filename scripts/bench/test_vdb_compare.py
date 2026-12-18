@@ -1632,6 +1632,42 @@ class CompareTests(unittest.TestCase):
                     (kind, flag) != ("delta", 1),
                 )
 
+    def test_row_tail_requires_published_retention_and_net_savings(self):
+        self.assertEqual(
+            arm_args("row_tail"),
+            arm_args("rows") + ["-e", "ANTFLY_EXPERIMENT_REPACK_APPEND_TAIL=1"],
+        )
+        trials = {a: fixture(a) for a in ("shipping", "rows", "row_tail")}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            for i, (arm, (r, m)) in enumerate(trials.items()):
+                r["_ranking_proof"] = {"before": [1, 2], "after": [1, 2]}
+                path.write_text(
+                    f"dense posting checkpoint published kind=delta bytes=400 row_manifests=3 repacked_leaves=2 retained_row_base_bytes={100 if arm == 'row_tail' else 0}"
+                )
+                m.update(
+                    checkpoint_work=checkpoint_work(path),
+                    checkpoint_bytes_per_row=100 - i,
+                    guest_write_bytes_per_row=100 - i,
+                    write_bytes_per_row_through_validation=100 - i,
+                )
+
+        def issues():
+            return compare(trials, policy="row_tail")["arms"]["row_tail"]["review"]
+
+        self.assertEqual([], issues())
+        trials["rows"][0]["_ranking_proof"]["after"].reverse()
+        self.assertIn("replacement_order_vs_rows", issues())
+        trials["row_tail"][1]["write_bytes_per_row_through_validation"] = 99
+        self.assertIn(
+            "no_saving_write_bytes_per_row_through_validation_vs_rows", issues()
+        )
+        key = "published.delta.retained_row_base_bytes"
+        trials["rows"][1]["checkpoint_work"]["work"][key] = {"total": 30}
+        self.assertIn("contaminated_row_tail_rows", issues())
+        del trials["row_tail"][1]["checkpoint_work"]["work"][key]
+        self.assertIn("checkpoint_policy_not_exercised", issues())
+
     def test_batched_rows_need_wide_publication_and_ordered_results(self):
         self.assertEqual(
             arm_args("row_batch"),

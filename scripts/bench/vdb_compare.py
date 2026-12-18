@@ -953,6 +953,7 @@ def checkpoint_work(path):
             "directory_plan_bytes",
             "trimmed_row_bytes",
             "repacked_leaves",
+            "retained_row_base_bytes",
             "deferred_append_repack",
             "wal_prefix_bytes",
             "row_manifests",
@@ -2801,6 +2802,7 @@ POLICY_PARENT = {
     "delta_patch_reads": "patch_window",
     "group_delta_reads": "delta_patch_reads",
     "replay_handoff": "capture",
+    "row_tail": "rows",
     "row_wal": "rows",
     "row_repack": "row_wal",
     "row_batch": "row_repack",
@@ -3534,7 +3536,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                             )
                             if not 0 < latency < prior:
                                 report["review"].append(f"no_{phase}_gain_vs_{parent}")
-            elif arm in ("rows", "row_wal", "row_repack", "row_batch"):
+            elif arm in ("rows", "row_tail", "row_wal", "row_repack", "row_batch"):
                 # Clean appends can retain manifests with no discarded data.
                 # Require evidence in the installed prefix, not a build attempt.
                 triggered = (
@@ -3542,6 +3544,36 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("published.delta.row_manifests", {})
                     .get("max", 0)
                 )
+                if arm == "row_tail":
+                    key = "published.delta.retained_row_base_bytes"
+                    work = counters.get("work", {})
+                    triggered = min(
+                        triggered,
+                        work.get(key, {}).get("total", 0),
+                        work.get("published.delta.repacked_leaves", {}).get("total", 0),
+                    )
+                    if not all(receipts[k][0].get("_ranking_proof") for k in arms):
+                        report["review"].append("missing_ordered_comparison")
+                    for k in ("shipping", "rows"):
+                        source, reference = receipts[k]
+                        if (
+                            reference.get("checkpoint_work", {})
+                            .get("work", {})
+                            .get(key, {})
+                            .get("total", 0)
+                        ):
+                            report["review"].append("contaminated_row_tail_" + k)
+                        if k == "rows" and source.get("_ranking_proof") != r.get(
+                            "_ranking_proof"
+                        ):
+                            report["review"].append("replacement_order_vs_rows")
+                        for field in (
+                            "checkpoint_bytes_per_row",
+                            "guest_write_bytes_per_row",
+                            "write_bytes_per_row_through_validation",
+                        ):
+                            if not 0 < m.get(field, 0) < reference.get(field, 0):
+                                report["review"].append(f"no_saving_{field}_vs_{k}")
                 if arm == "row_batch":
                     # A classic plan can emit at most 64 leaf repacks.
                     # Only count a published delta beyond that limit.

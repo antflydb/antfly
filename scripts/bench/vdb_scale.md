@@ -595,6 +595,34 @@ row_repack. Require a published delta with more than 64 repacked leaves
 and ordered rankings before and after restart. This measures the combined
 policy. Individual switch effects require separate controls.
 
+### Retain an unchanged base during append repacking
+
+Compare `shipping`, `rows` and `row_tail` using the same seed, binary and
+asynchronous witness schedule. Select `--policy row_tail` in vdb_compare.py.
+Only the last arm adds `ANTFLY_EXPERIMENT_REPACK_APPEND_TAIL=1`.
+An ordinary WAL delta can keep a previously published complete first chunk
+and pack the small append runs together. The original debt age remains in
+the manifest. Deletions, older redirects, expired debt, large tails and
+full consolidation use the existing whole-leaf path.
+
+The comparator requires published repacks with nonzero
+`retained_row_base_bytes` and identical ordering. Retained bytes count
+references reused across checkpoints and can overstate net savings.
+Require fewer checkpoint bytes and fewer device write bytes per row
+both through ingestion and through validation against both controls.
+Keep this experiment disabled unless the lifecycle and serving gates pass.
+
+In a local Linux Debug test capped at 300 read IOPS, two runs per arm
+used 3,840 initial synthetic vectors and four batches of 64. For 1,536
+dimensions, the four checkpoints together wrote 7,389,213 logical bytes
+with ordinary row repacking and 7,129,070 with tail packing. WAL bytes
+increased from 2,229,056 to 2,229,176. Cold checkpoint device reads rose
+from 2,074 to 2,091. Build times overlapped. All eight ordered queries
+matched at all five boundaries in both repeats. At 384 dimensions the
+checkpoint totals were 2,223,540 and 2,171,205 bytes respectively.
+These runs establish a small encoding saving. They do not establish
+lower physical write traffic or faster sustained ingestion.
+
 ### Measure private append packing
 
 For a separate comparison add `ANTFLY_EXPERIMENT_PACK_ROW_WAL=1` to

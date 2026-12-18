@@ -1225,7 +1225,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             if (platform.env.getenvBool("ANTFLY_BENCH_OPEN_TIMING"))
                 std.debug.print("checkpoint_open arm={s}\n", .{if (lifecycle) @tagName(layouts[which]) else label});
             const recovery_arm = if (lifecycle) (if (calibration and which == 1) "defaults_repeat" else @tagName(layouts[which])) else label;
-            const track_reopen = lifecycle or (cold_chain and std.mem.eql(u8, label, "delta")) or (platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE") and std.mem.eql(u8, label, "rows"));
+            const track_reopen = lifecycle or (cold_chain and std.mem.eql(u8, label, "delta")) or ((cold_rows or platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE")) and std.mem.eql(u8, label, "rows"));
             const reopen_io = if (track_reopen) try IoStart.capture() else null;
             const open_start = now();
             const reopened = try completed.open(alloc, config, runtime.io(), batch);
@@ -1257,7 +1257,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             });
         }
     }
-    if (flatten_chain or lifecycle or cold_chain or transition or platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE")) {
+    if (flatten_chain or lifecycle or cold_rows or cold_chain or transition or platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE")) {
         // All layouts already compare every ordered hit against this trace.
         // Hash only initialized query slots, outside the measured loops, so
         // independently executed load profiles can also verify their order.
