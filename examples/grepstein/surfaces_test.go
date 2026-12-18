@@ -83,6 +83,20 @@ func TestPublicBoundaries(t *testing.T) {
 		}
 	}
 }
+func TestPublicSearchSyntaxError(t *testing.T) {
+	h := platformFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || object(body["full_text_search"])["query"] != "text:(paper OR)" {
+			t.Errorf("unexpected search payload: %v (%v)", body, err)
+		}
+		http.Error(w, "invalid query request", http.StatusBadRequest)
+	})
+	out := callSurface(h, "GET", "/v1/search?q=paper+OR", "")
+	if out.Code != http.StatusBadRequest || !strings.Contains(out.Body.String(), "Invalid full-text query") {
+		t.Fatalf("unfinished query: %d %s", out.Code, out.Body.String())
+	}
+}
+
 func TestPublishedProjection(t *testing.T) {
 	v := strings.Repeat("b", 64) + ":11"
 	h := platformFixture(t, func(w http.ResponseWriter, r *http.Request) {

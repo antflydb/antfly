@@ -23,6 +23,10 @@ grepaf --table-config grep.json 'search phrase'
 
 * `GET /v1/collections` lists public IDs. Use `GET /v1/search?q=…&collection=all&mode=text&page=1`.
   Text and semantic searches accept up to 2048 bytes and pages 1 through 50.
+  In text mode, `Eric Trump` requires both words in a passage and `"Eric Trump"`
+  requires the phrase in order. Use `Eric OR Trump` for either word, or combine
+  phrases, groups and prefixes as in `("Palm Beach" OR Manhattan) AND flight*`.
+  Invalid full-text syntax returns HTTP 400.
   Each collection gets an equal share of 20 results. Rankings may move between
   requests. For exhaustive PDF text traversal use GrepAF.
 * `GET /v1/document?collection=…&id=…` returns public metadata. Include

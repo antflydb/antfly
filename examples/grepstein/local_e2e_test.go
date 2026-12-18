@@ -35,11 +35,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
 )
 
 // Runs the real standalone, storage owner, GCS JSON client, PDF extractor and
@@ -412,6 +415,9 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 	if last != nil {
 		t.Fatal("append qualification", last)
 	}
+	if profile == "pdf" && !ocr {
+		t.Run("public-search", func(t *testing.T) { testNativePublicSearch(t, client, endpoint) })
+	}
 	afterArtifact, err := corpusRequest(client, "GET", tableURL+"/documents/evidence/artifacts/"+corpusUnits+"?detail=raw", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -615,6 +621,57 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 		}
 	}
 	t.Log("owner-side bucket/prefix denials and generation mismatch are terminal and scoped")
+}
+
+// The two extracted PDFs contain "Native GCS extraction evidence" and
+// "Native GCS extraction appendix" respectively.
+func testNativePublicSearch(t *testing.T, client *http.Client, endpoint string) {
+	t.Helper()
+	cs, err := parseExplorerCollections(endpoint, "gcs_e2e", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := platformHandler(cs, client, explorerCollectionsHandler(cs, client, "", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		query string
+		ids   []string
+	}{
+		{`"extraction evidence"`, []string{"evidence"}},
+		{`"evidence extraction"`, nil},
+		{"evidence extraction", []string{"evidence"}},
+		{"evidence appendix", nil},
+		{"evidence OR appendix", []string{"appendix", "evidence"}},
+		{`("extraction evidence" OR absent) AND nat*`, []string{"evidence"}},
+	} {
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, httptest.NewRequest("GET", "/v1/search?q="+url.QueryEscape(tc.query), nil))
+		if out.Code != http.StatusOK {
+			t.Fatalf("search %q: %d %s", tc.query, out.Code, out.Body.String())
+		}
+		var data oapi.QueryResponses
+		if err := json.Unmarshal(out.Body.Bytes(), &data); err != nil || len(data.Responses) != 1 {
+			t.Fatalf("search %q: %s", tc.query, out.Body.String())
+		}
+		var ids []string
+		for _, hit := range data.Responses[0].Hits.Hits {
+			ids = append(ids, hit.ID)
+			if len(hit.Hierarchy.Matches) == 0 || object(hit.Hierarchy.Matches[0].Hierarchy.Ancestors.Unit.Provenance)["page_number"] != float64(1) {
+				t.Fatalf("search %q lost page citation: %s", tc.query, out.Body.String())
+			}
+		}
+		slices.Sort(ids)
+		if !slices.Equal(ids, tc.ids) {
+			t.Fatalf("search %q: got %v, want %v", tc.query, ids, tc.ids)
+		}
+	}
+	out := httptest.NewRecorder()
+	handler.ServeHTTP(out, httptest.NewRequest("GET", "/v1/search?q=evidence+OR", nil))
+	if out.Code != http.StatusBadRequest || !strings.Contains(out.Body.String(), "Invalid full-text query") {
+		t.Fatalf("unfinished query: %d %s", out.Code, out.Body.String())
+	}
 }
 
 func nativeGCSFixturePDF() []byte {
