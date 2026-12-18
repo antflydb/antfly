@@ -4419,7 +4419,13 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
             if (frontier.consolidated) |seq| try appendIntValue(alloc, out, seq) else try out.appendSlice(alloc, "null");
             if (frontier.layout) |layout| {
                 try out.appendSlice(alloc, ",\"layout\":");
-                try out.print(alloc, "{{\"segments\":{},\"overlay_depth\":{},\"debt_leaves\":{},\"debt_chunks\":{},\"debt_runs\":{}}}", .{ layout.segments, layout.overlay_depth, layout.debt_leaves, layout.debt_chunks, layout.debt_runs });
+                try out.print(alloc, "{{\"segments\":{},\"overlay_depth\":{},\"debt_leaves\":{},\"debt_chunks\":{},\"debt_runs\":{}", .{ layout.segments, layout.overlay_depth, layout.debt_leaves, layout.debt_chunks, layout.debt_runs });
+                if (layout.checkpoint_generation) |generation| {
+                    if (layout.scan_verified) |verified| {
+                        try out.print(alloc, ",\"checkpoint_generation\":{},\"scan_verified\":{}", .{ generation, verified });
+                    }
+                }
+                try out.append(alloc, '}');
             }
             try out.appendSlice(alloc, "}");
         }
@@ -5878,7 +5884,7 @@ fn consumerTests() type {
                 .name = "visual",
                 .kind = .dense_vector,
                 .dense_native_storage_phase = .native_authoritative,
-                .dense_posting_frontier = .{ .durable = 8, .applied = 8, .searchable = 8, .consolidated = 5, .layout = .{ .segments = 3, .overlay_depth = 1, .debt_leaves = 7, .debt_chunks = 23, .debt_runs = 25 } },
+                .dense_posting_frontier = .{ .durable = 8, .applied = 8, .searchable = 8, .consolidated = 5, .layout = .{ .segments = 3, .overlay_depth = 1, .debt_leaves = 7, .debt_chunks = 23, .debt_runs = 25, .checkpoint_generation = 19, .scan_verified = false } },
             }};
             var indexes_b = [_]db_mod.types.DBIndexStats{.{
                 .name = "visual",
@@ -5927,6 +5933,7 @@ fn consumerTests() type {
                 true,
             );
             try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"debt_chunks\":23") != null);
+            try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"checkpoint_generation\":19,\"scan_verified\":false}") != null);
             encoded.clearRetainingCapacity();
             try appendSingleIndexRuntimeStatus(
                 std.testing.allocator,

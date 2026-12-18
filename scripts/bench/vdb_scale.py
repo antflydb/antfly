@@ -480,6 +480,15 @@ def posting_layout(frontier):
         or (not leaves and layout["debt_runs"])
     ):
         raise ValueError("inconsistent posting layout")
+    if "checkpoint_generation" in layout or "scan_verified" in layout:
+        generation = layout.get("checkpoint_generation")
+        if (
+            type(generation) is not int
+            or not 0 < generation < 2**64
+            or type(layout.get("scan_verified")) is not bool
+        ):
+            raise ValueError("invalid posting generation proof")
+        keys += ("checkpoint_generation", "scan_verified")
     return {k: layout[k] for k in keys}
 
 
@@ -522,6 +531,9 @@ def progress_summary(path):
         if layout is not None:
             layout_samples += 1
             for field, value in layout.items():
+                # Generation IDs and proofs are observations, never peak gauges.
+                if field in ("checkpoint_generation", "scan_verified"):
+                    continue
                 peak_layout[field] = max(peak_layout.get(field, 0), value)
         d, a, q, c = (
             frontier[k] for k in ("durable", "applied", "searchable", "consolidated")

@@ -805,6 +805,59 @@ class CompareTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             replacement_drift(a, b)
 
+    def test_retired_delta_scans_require_complete_unambiguous_publications(self):
+        def marker(g, kind, depth, retained, dead, written):
+            tag = f"generation={g} sequence={g} kind={kind} attempt=2_1"
+            return "\n".join(
+                [
+                    f"dense posting checkpoint build started {tag} trigger=wal wal_prefix_bytes=5 chain_deltas={depth} obsolete_scan_bytes={dead}",
+                    f"dense checkpoint worker {tag} success=true build_wall_ns=10",
+                    f"dense checkpoint handoff {tag} completed_wait_ns=1 prepare_ns=2 install_ns=3 written_bytes={written} retained_bytes={retained}",
+                    f"dense posting checkpoint published {tag} wal_prefix_bytes=5 bytes={written} chain_deltas={depth + 1 if kind == 'delta' else 0}",
+                ]
+            )
+
+        seed = marker(1, "delta", 1, 75, 5, 30)
+        base = marker(2, "full", 2, 0, 10, 100)
+        first = marker(3, "delta", 0, 100, 0, 40)
+        second = marker(4, "delta", 1, 140, 12, 20)
+        end = marker(5, "full", 2, 0, 30, 120)
+        tail = marker(6, "delta", 0, 120, 0, 12)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+
+            def report(*events):
+                path.write_text("\n".join(events))
+                return checkpoint_work(path)["retired_delta_scans"]
+
+            result = report(seed, base, first, second, end, tail)
+            self.assertEqual(result["obsolete_share"], 0.5)
+            self.assertEqual(result["delta_bytes"], 60)
+            self.assertEqual(result["chains"][0]["delta_wal_bytes"], 10)
+            for invalid in [
+                "",
+                second + "\n" + second,
+                second.replace("retained_bytes=140", "retained_bytes=141"),
+                second.replace("sequence=4", "sequence=1"),
+                second.replace("success=true", "success=false"),
+                second.replace("attempt=2_1", "attempt=2_2", 1),
+                second.replace("obsolete_scan_bytes=12", "obsolete_scan_bytes=41"),
+                second.replace("written_bytes=20", "written_bytes=21"),
+            ]:
+                with self.subTest(invalid=invalid):
+                    self.assertIsNone(
+                        report(base, first, invalid, end)["obsolete_share"]
+                    )
+            self.assertIsNone(
+                report(base, first, second, end.replace("bytes=30", "bytes=5"))[
+                    "obsolete_share"
+                ]
+            )
+            resealed = marker(7, "full", 1, 0, 3, 125)
+            self.assertEqual(
+                report(base, second, end, tail, resealed)["obsolete_share"], 0.25
+            )
+
     def test_full_staging_requires_exact_worker_and_extent(self):
         tag = "sequence=6 generation=5 kind=full attempt=2_1"
         records = [
@@ -3752,6 +3805,14 @@ class CompareTests(unittest.TestCase):
             for rec in records:
                 rec["dense"]["dense_posting_frontier"]["layout"] = clean
             records[5]["observation_s"]["dense"] = [4.4, 4.6]
+            save()
+            self.assertEqual(
+                by_cut(), {"stable_layout_only": (2, 120), "unbracketed": (2, 1450)}
+            )
+            clean.update(checkpoint_generation=9, scan_verified=False)
+            save()
+            self.assertEqual(by_cut()["scan_unverified"], (2, 120))
+            clean["scan_verified"] = True
             save()
             self.assertEqual(
                 by_cut(), {"stable_consolidated": (2, 120), "unbracketed": (2, 1450)}

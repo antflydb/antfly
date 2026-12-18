@@ -50082,6 +50082,8 @@ pub const DB = struct {
                 .debt_leaves = frontier.debt.leaves,
                 .debt_chunks = frontier.debt.chunks,
                 .debt_runs = frontier.debt.runs,
+                .checkpoint_generation = frontier.checkpoint_generation,
+                .scan_verified = if (frontier.checkpoint_generation != null) frontier.scan_verified else null,
             },
         };
     }
@@ -138031,6 +138033,9 @@ test "dense replacement publishes a vector acknowledged after its build snapshot
                 try std.testing.expectEqual(native.applied, live.applied);
                 try std.testing.expectEqual(native.durable, live.durable);
                 try std.testing.expectEqual(native.consolidated, live.consolidated);
+                try std.testing.expect(native.checkpoint_generation != null);
+                try std.testing.expectEqual(native.checkpoint_generation, live.layout.?.checkpoint_generation);
+                try std.testing.expectEqual(native.scan_verified, live.layout.?.scan_verified.?);
                 var blocked = observed;
                 blocked.dense_vector_projection_pending = true;
                 db.samplePostingFrontierLocked(&blocked);

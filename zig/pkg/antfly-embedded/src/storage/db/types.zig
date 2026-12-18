@@ -5827,6 +5827,10 @@ pub const DBIndexStats = struct {
             debt_leaves: u64,
             debt_chunks: u64,
             debt_runs: u64,
+            // Optional for older owners. A false scan proof means unverified,
+            // including a generation that maintenance has not visited yet.
+            checkpoint_generation: ?u64 = null,
+            scan_verified: ?bool = null,
         } = null,
     } = null,
     /// Durable native-storage rollout state. Authority is published only after

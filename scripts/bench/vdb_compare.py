@@ -769,6 +769,99 @@ def staging_pacing(stage, worker, durations, phases):
     return result
 
 
+def retired_delta_scans(attempts):
+    """Measure stale scan payload only for fully observed checkpoint chains."""
+    published = Counter()
+    records = {}
+    for (gen, seq, kind, tag), events in attempts.items():
+        pubs = events.get("published", ())
+        if not pubs or not gen.isdecimal():
+            continue
+        generation = int(gen)
+        published[generation] += len(pubs)
+        names = ("start", "worker", "handoff", "published")
+        if (
+            not tag
+            or not seq.isdecimal()
+            or any(len(events.get(k, ())) != 1 for k in names)
+        ):
+            continue
+        start, worker, handoff, pub = (events[k][0] for k in names)
+        raw = (
+            start.get("chain_deltas", ""),
+            pub.get("chain_deltas", ""),
+            start.get("obsolete_scan_bytes", ""),
+            handoff.get("retained_bytes", ""),
+            handoff.get("written_bytes", ""),
+            start.get("wal_prefix_bytes", ""),
+        )
+        if (
+            worker.get("success") != "true"
+            or not all(v.isdecimal() for v in raw)
+            or pub.get("bytes") != raw[4]
+            or pub.get("wal_prefix_bytes") != raw[5]
+        ):
+            continue
+        depth, after, dead, retained, written, wal = map(int, raw)
+        if not written or kind not in ("delta", "full"):
+            continue
+        if kind == "delta" and (after != depth + 1 or not retained):
+            continue
+        if kind == "full" and (after or retained):
+            continue
+        records[generation] = (int(seq), kind, depth, dead, retained, written, wal)
+
+    # Each full publication is an independent anchor. Exclude the seed's
+    # partial chain, missing generations, duplicate owners and unsealed tails.
+    chains = []
+    anchor = None
+    count = last_seq = previous_dead = base_bytes = delta_bytes = delta_wal = 0
+    for generation in sorted(published):
+        if generation not in records or published[generation] != 1:
+            anchor = None
+            continue
+        seq, kind, depth, dead, retained, written, wal = records[generation]
+        if anchor is not None and (
+            generation != anchor + depth + 1
+            or depth != count
+            or seq < last_seq
+            or not previous_dead <= dead <= delta_bytes
+            or (kind == "delta" and retained != base_bytes + delta_bytes)
+        ):
+            anchor = None
+        if kind == "full":
+            if anchor is not None and count:
+                chains.append(
+                    {
+                        "base_generation": anchor,
+                        "rewrite_generation": generation,
+                        "delta_count": count,
+                        "delta_bytes": delta_bytes,
+                        "delta_wal_bytes": delta_wal,
+                        "obsolete_scan_bytes": dead,
+                        "obsolete_share": dead / delta_bytes,
+                        "rewrite_bytes": written,
+                    }
+                )
+            anchor = generation
+            base_bytes = written
+            count = delta_bytes = delta_wal = previous_dead = 0
+        elif anchor is not None:
+            count += 1
+            delta_bytes += written
+            delta_wal += wal
+            previous_dead = dead
+        last_seq = seq
+    total = sum(c["delta_bytes"] for c in chains)
+    obsolete = sum(c["obsolete_scan_bytes"] for c in chains)
+    return {
+        "chains": chains,
+        "delta_bytes": total,
+        "obsolete_scan_bytes": obsolete,
+        "obsolete_share": obsolete / total if total else None,
+    }
+
+
 def publication_costs(attempts, blockers):
     """Attribute delayed handoffs to the same build, never independent maxima."""
     from collections import Counter
@@ -1740,6 +1833,7 @@ def checkpoint_work(path):
         ),
         "longest_builds_ns": longest_builds(attempts, events),
         "publication_costs": publication_costs(attempts, blockers),
+        "retired_delta_scans": retired_delta_scans(attempts),
         "published_patch_costs": published_patch_costs(attempts),
         "delta_threshold_coverage": delta_threshold_coverage(attempts),
         "matched_layouts": checkpoint_layouts(attempts),
@@ -2324,6 +2418,10 @@ def worker_windows(
                 state = "layout_transition"
             elif before["debt_leaves"]:
                 state = "checkpointed_with_debt"
+            elif "scan_verified" not in before:
+                state = "stable_layout_only"
+            elif not before["scan_verified"]:
+                state = "scan_unverified"
             else:
                 state = "stable_consolidated"
         else:
@@ -4986,6 +5084,8 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                             report["review"].append(f"layout_transition_{name}_{phase}")
                         elif start["debt_leaves"]:
                             report["review"].append(f"residual_debt_{name}_{phase}")
+                        elif start.get("scan_verified") is False:
+                            report["review"].append(f"scan_unverified_{name}_{phase}")
                 # Test the bundle, without claiming that each constituent
                 # contributed on a large base. A native row publication and
                 # actual WAL folding are mandatory.
@@ -5890,8 +5990,8 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
     return {"matched": matched, "arms": result}
 
 
-def consolidated_wave(wave):
-    """A covered WAL can still point to fragmented posting runs."""
+def consolidated_wave(wave, *, require_scan_proof=False):
+    """Keep legacy layout comparisons separate from verified scan coverage."""
     start, end = wave["start"], wave["end"]
     before, after = posting_layout(start), posting_layout(end)
     target = start.get("target")
@@ -5906,6 +6006,7 @@ def consolidated_wave(wave):
         and before is not None
         and before == after
         and not before["debt_leaves"]
+        and before.get("scan_verified", not require_scan_proof)
     )
 
 
