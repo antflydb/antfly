@@ -28,6 +28,7 @@ from hbc_lifecycle import (
     lifecycle_costs,
     lifecycle_failures,
     member_chain,
+    isolated_node_trials,
     suffix_costs,
     summarize,
 )
@@ -1044,6 +1045,25 @@ class Lifecycle(unittest.TestCase):
         )
         from hbc_compose import validated
 
+        control = (
+            receipt(0, 0)
+            .replace("wal=10", "wal=1600 direct_node_bytes=0")
+            .replace("wal=40 ", "wal=6400 ")
+        )
+        bypass = control.replace("direct_node_bytes=0", "direct_node_bytes=100")
+        trials = [control, bypass, bypass, control]
+        checks = isolated_node_trials(trials)
+        self.assertFalse(any(checks["both_beat_both"].values()))
+        with self.assertRaisesRegex(ValueError, "missing direct node treatment"):
+            isolated_node_trials([control, bypass, control, bypass])
+        with self.assertRaisesRegex(ValueError, "changed repeat order"):
+            isolated_node_trials(
+                [*trials[:2], *(r.replace("af" * 32, "bc" * 32) for r in trials[2:])]
+            )
+        with self.assertRaisesRegex(ValueError, "invalid node charge"):
+            isolated_node_trials(
+                [control, bypass.replace("bytes=100", "bytes=101"), bypass, control]
+            )
         raw = receipt(0, 0).replace(
             "written=64", "patch_attempts=0 patches=5 written=64"
         )

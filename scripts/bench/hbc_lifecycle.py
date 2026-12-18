@@ -1193,7 +1193,7 @@ def compare_members(base, paired, hinted):
     return {"diagnostic_only": True, "base": base, "paired": paired, "hinted": hinted}
 
 
-def compare_node_budget(control, candidate):
+def compare_node_budget(control, candidate, *, grouped=True):
     for field in ("fixture", "boundaries", "order", "wal_by_cut", "recall"):
         require(control[field] == candidate[field], "unmatched node trial " + field)
     require(
@@ -1206,13 +1206,22 @@ def compare_node_budget(control, candidate):
         not any(control["direct_by_cut"]) and any(candidate["direct_by_cut"]),
         "missing direct node treatment",
     )
-    require(
-        all(
-            r["hint_calls"] > 0 and r["planned_neighbors"] > 0
-            for r in (control, candidate)
-        ),
-        "missing grouped control",
-    )
+    if grouped:
+        require(
+            all(
+                r["hint_calls"] > 0 and r["planned_neighbors"] > 0
+                for r in (control, candidate)
+            ),
+            "missing grouped control",
+        )
+    else:
+        require(
+            all(
+                r["hint_calls"] == r["planned_neighbors"] == 0
+                for r in (control, candidate)
+            ),
+            "unexpected delta read hints",
+        )
     for side in (control, candidate):
         require(
             all(
@@ -1248,6 +1257,42 @@ def compare_node_budget(control, candidate):
         "device_bytes_non_increasing": total(candidate, "read_bytes")
         <= total(control, "read_bytes"),
     }
+
+
+def isolated_node_trials(logs):
+    """Compare two matched cold pairs, reversing execution order on repeat."""
+    require(len(logs) == 4, "expected four node trials")
+    runs = []
+    for log in logs:
+        run = member_chain(log)
+        layouts = [
+            r
+            for k, r in checkpoint_records(log)
+            if k == "layout" and r["layout"] == "delta"
+        ]
+        require(
+            all(row.get("direct_node_bytes", "").isdecimal() for row in layouts),
+            "missing node accounting",
+        )
+        run["checkpoint_read_bytes"] = sum(
+            s["read_bytes"] for s in run["phases"].values()
+        )
+        run["checkpoint_write_bytes"] = sum(
+            s["write_bytes"] for s in run["phases"].values()
+        )
+        runs.append(run)
+    control, candidate, repeated, baseline = runs
+    pairs = [
+        compare_node_budget(control, candidate, grouped=False),
+        compare_node_budget(baseline, repeated, grouped=False),
+    ]
+    for key in ("fixture", "boundaries", "order", "wal_by_cut", "recall"):
+        require(control[key] == baseline[key], "changed repeat " + key)
+    separation = {
+        key: max(candidate[key], repeated[key]) < min(control[key], baseline[key])
+        for key in ("checkpoint_reads", "wall_ns", "checkpoint_read_bytes")
+    }
+    return {"runs": runs, "pairs": pairs, "both_beat_both": separation}
 
 
 def thread_costs(records, arm, applied):
