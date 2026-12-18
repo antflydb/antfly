@@ -69,6 +69,7 @@ func TestExplorerCollectionsRejectUnscopedConfiguration(t *testing.T) {
 }
 func TestExplorerCollectionSearchBoundsScopeAndTiming(t *testing.T) {
 	t.Setenv("ANTFLY_API_KEY", "read-only-fixture")
+	t.Setenv("GREPSTEIN_REVIEW_API_KEY", "writer")
 	var requests atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -80,6 +81,9 @@ func TestExplorerCollectionSearchBoundsScopeAndTiming(t *testing.T) {
 		}
 		var payload map[string]any
 		json.NewDecoder(r.Body).Decode(&payload)
+		if data, _ := json.Marshal(payload); strings.Contains(string(data), "text_regions") {
+			t.Error("eager geometry")
+		}
 		if payload["limit"] != float64(10) {
 			t.Error("combined source result bound changed")
 		}
@@ -354,5 +358,50 @@ func TestExplorerCollectionIndexIsolation(t *testing.T) {
 		if _, err := parseExplorerCollections(upstream.URL, "ignored", strings.Replace(raw, "document_search", bad, 1)); err == nil {
 			t.Error("accepted", bad)
 		}
+	}
+}
+
+func TestPageRegions(t *testing.T) {
+	version := strings.Repeat("a", 64) + ":1"
+	revision := "1"
+	queries := 0
+	stale := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			w.Header().Set("X-Antfly-Version", revision)
+			fmt.Fprintf(w, `{"version":%q,"metadata":{"page_start":10,"page_end":11,"original_pages":11},"mime_type":"application/pdf"}`, version)
+			return
+		}
+		queries++
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		raw, _ := json.Marshal(body)
+		if !strings.Contains(string(raw), `"index_alias":"document_search"`) {
+			t.Error("alias missing")
+		}
+		if queries%2 == 1 {
+			if strings.Contains(string(raw), "text_regions") {
+				t.Error("large cursor projection")
+			}
+			fmt.Fprint(w, `{"responses":[{"status":200,"remote_snapshot":"pin","hits":{"hits":[{"_sort":["a","b"]}]}}]}`)
+			return
+		}
+		if body["remote_snapshot"] != "pin" || body["search_after"] == nil {
+			t.Error("lost cursor")
+		}
+		if stale {
+			revision = "2"
+		}
+		fmt.Fprint(w, `{"responses":[{"status":200,"remote_snapshot":"pin","hits":{"hits":[{"_source":{"provenance":{"page_number":2,"page_bbox":[0,0,5,5],"text_regions":[{"bbox":[1,1,2,2],"text":"private"}]}}}]}}]}`)
+	}))
+	defer server.Close()
+	c := explorerCollection{Profile: "pdf", tableURL: server.URL, TextIndex: "document_search"}
+	for _, want := range []int{200, 409} {
+		w := httptest.NewRecorder()
+		c.handler(server.Client(), "", nil).ServeHTTP(w, httptest.NewRequest("GET", "/api/page-regions?id=x&page=11&version="+version, nil))
+		if w.Code != want || strings.Contains(w.Body.String(), "private") || want == 200 && !strings.Contains(w.Body.String(), "bbox") {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		stale = true
 	}
 }

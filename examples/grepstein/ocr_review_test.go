@@ -30,9 +30,13 @@ func TestReviewJournal(t *testing.T) {
 	t.Setenv("GREPSTEIN_REVIEWERS", `{"alice":"`+reviewHash([]byte(token))+`"}`)
 	t.Setenv("GREPSTEIN_REVIEW_TABLE", "decisions")
 	version := strings.Repeat("f", 64) + ":1"
+	t.Setenv("GREPSTEIN_REVIEW_API_KEY", "writer")
 	var head reviewEvent
 	commits := 0
 	client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("Authorization") != "Bearer writer" || r.Header.Get("X-Grepstein-Reviewer") != "" {
+			t.Fatal("wrong review credentials")
+		}
 		var out any
 		status := 200
 		switch {
@@ -78,7 +82,8 @@ func TestReviewJournal(t *testing.T) {
 		t.Helper()
 		raw, _ := json.Marshal(body)
 		req := httptest.NewRequest("POST", "/api/reviews?id=pdf&page=3", bytes.NewReader(raw))
-		req.Header.Set("Authorization", "Bearer "+auth)
+		req.Header.Set("Authorization", "Bearer cloud-run")
+		req.Header.Set("X-Grepstein-Reviewer", auth)
 		w := httptest.NewRecorder()
 		h(w, req)
 		if w.Code != want {

@@ -58,7 +58,7 @@ function fixture(search) {
   ids.get("#query").value = "records";
   const calls = [];
   const document = { querySelector: s => ids.get(s), createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag) };
-  const context = vm.createContext({ document, URLSearchParams, AbortController, fetch: async (url, options) => {
+  const context = vm.createContext({ document, URLSearchParams, AbortSignal, AbortController, fetch: async (url, options) => {
     if (url === "/api/collections") return reply(collections);
     calls.push({ url, options }); return search(url, options);
   } });
@@ -173,7 +173,7 @@ test("review controls bind a decision to its source and never send a reviewer id
     }]});
     assert.ok(!url.includes("secret"));
     assert.ok(url.includes("page=6"));
-    assert.equal(options.headers.Authorization, "Bearer secret");
+    assert.equal(options.headers["X-Grepstein-Reviewer"], "secret");
     return reply({version:"fixture:1", row_version:"42", decision:{event:"prior", action:"publish"}});
   });
   await flush();
@@ -190,4 +190,23 @@ test("review controls bind a decision to its source and never send a reviewer id
   assert.deepEqual(JSON.parse(f.calls.at(-1).options.body),
     {action:"publish",version:"fixture:1",row_version:"42",previous:"prior",fragments});
   assert.equal(token.value, "");
+});
+
+test("region requests wait for opening, use original pages and abort on close", async () => {
+  const record = hit("Source", [{page_number:2}], {page_start:5});
+  record._source.version = "a".repeat(64) + ":1";
+  const f = fixture(async url => url.startsWith("/api/search") ?
+    reply({hits:[record]}) : reply({box:[0,0,4,4], regions:[{bbox:[1,1,2,2]}]}));
+  await flush();
+  await f.submit();
+  assert.equal(f.calls.length, 1);
+  const panel = descendants(f.ids.get("#results")).find(x => x.ontoggle);
+  panel.open = true;
+  panel.ontoggle();
+  await flush();
+  assert.match(f.calls[1].url, /^\/api\/page-regions.*page=6&version=/);
+  assert.ok(descendants(panel).some(x => x.title?.startsWith("Region 1")));
+  panel.open = false;
+  panel.ontoggle();
+  assert.ok(f.calls[1].options.signal.aborted);
 });
