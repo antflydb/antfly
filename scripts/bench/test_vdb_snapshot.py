@@ -69,6 +69,19 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(verify_seed(self.src), fingerprint(self.src))
         release.assert_called_once()
 
+    def test_copy_checked_after_release(self):
+        expected = fingerprint(self.src)
+
+        def corrupt(stream):
+            Path(stream.name).write_bytes(b"changed")
+
+        with (
+            patch("vdb_snapshot.flush_and_release", side_effect=corrupt),
+            self.assertRaisesRegex(ValueError, "copy mismatch"),
+        ):
+            clone(self.src, self.dst, expected, cold_read=True)
+        self.assertEqual(fingerprint(self.src), expected)
+
     def test_independent_copy(self):
         expected = fingerprint(self.src)
         clone(self.src, self.dst, expected)

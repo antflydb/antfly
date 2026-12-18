@@ -25,7 +25,14 @@ import sys
 from pathlib import Path
 
 
-def fingerprint(root, *, release_pages=False):
+def flush_and_release(stream):
+    # The Linux helper operates on a stopped volume. DONTNEED is
+    # advisory and cannot guarantee a physical read past the host cache.
+    os.fsync(stream.fileno())
+    os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def fingerprint(root, *, release_pages=False, cold_read=False):
     """Bind each regular file to its path, length and content."""
     h = hashlib.sha256()
     size = 0
@@ -39,15 +46,12 @@ def fingerprint(root, *, release_pages=False):
         length = item.stat().st_size
         h.update(json.dumps([str(item.relative_to(root)), length]).encode())
         with item.open("rb") as f:
+            if cold_read:
+                flush_and_release(f)
             while chunk := f.read(1024 * 1024):
                 h.update(chunk)
             if release_pages:
-                # The helper runs on Linux against a stopped, read-only
-                # Docker volume. Flush before requesting clean-page eviction.
-                # DONTNEED is advisory, so this is a repeatability check,
-                # not proof that the host or device cache was bypassed.
-                os.fsync(f.fileno())
-                os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                flush_and_release(f)
         size += length
     if not size:
         raise ValueError("empty snapshot")
@@ -62,13 +66,13 @@ def verify_seed(root):
     return first
 
 
-def clone(source, destination, expected):
+def clone(source, destination, expected, *, cold_read=False):
     if any(destination.iterdir()):
         raise ValueError("destination must be empty")
     if shutil.disk_usage(destination).free < expected["bytes"] + 18 * 2**30:
         raise OSError("insufficient snapshot headroom")
     shutil.copytree(source, destination, symlinks=True, dirs_exist_ok=True)
-    observed = fingerprint(destination)
+    observed = fingerprint(destination, cold_read=cold_read)
     if observed != expected:
         # Only reread the stopped source on failure. A bad copy alone does
         # not establish that the seed must be rebuilt.
@@ -194,4 +198,4 @@ if __name__ == "__main__":
     elif expected is None:
         print(json.dumps(fingerprint(Path("/source"))))
     else:
-        clone(Path("/source"), Path("/target"), expected)
+        clone(Path("/source"), Path("/target"), expected, cold_read=True)

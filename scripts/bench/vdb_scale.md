@@ -6242,7 +6242,10 @@ the guest kernel to discard its clean pages. This hint cannot force
 physical reads through host caches. The manifest requires identical
 path, size and content fingerprints on both passes.
 
-Each restored copy must independently match the sealed fingerprint.
+Before hashing each restored file, the helper flushes its contents
+and requests the same clean-page eviction. This happens before server
+startup and outside all timed phases. Each restored copy must
+independently match the sealed fingerprint.
 If it fails, compare the original source with the manifest before
 retrying. Preserve the original hash and failed receipt. A changed
 source invalidates reuse. Never update the manifest to accept drift.
