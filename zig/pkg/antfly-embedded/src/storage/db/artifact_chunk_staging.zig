@@ -19,6 +19,7 @@
 const std = @import("std");
 const publication = @import("artifact_publication.zig");
 const generations = @import("artifact_chunk_generation.zig");
+const extraction = @import("artifact_extraction_generation.zig");
 const chunks = @import("artifact_chunk_manifest.zig");
 const catalog = @import("catalog/enrichment_catalog.zig");
 const inventory = @import("artifact_inventory.zig");
@@ -81,30 +82,97 @@ fn requireUpstream(a: Allocator, command: publication.Command, config: catalog.E
     try text.requireUpstream(a, command, config, .{ .family = .document_artifact, .key = scope, .value = if (count != 0) "present" else null, .source_index = 0 }, false);
 }
 
+// Named generations share the source, catalog and sealing checks with
+// chunks. An append writes only private rows. It cannot install a head.
+const NamedPage = struct {
+    plan: extraction.Plan,
+    append: extraction.PreparedAppend,
+
+    fn deinit(self: *NamedPage) void {
+        self.append.deinit();
+        self.plan.deinit();
+    }
+
+    fn stage(self: *NamedPage, txn: anytype) !void {
+        if (self.append.core.previous.progress.count == 0) _ = try self.plan.begin(txn);
+        _ = try self.append.stage(&self.plan, txn);
+    }
+
+    fn prepare(a: Allocator, command: publication.Command, catalogs: inventory.Catalogs) !NamedPage {
+        if (command.mode != .append_chunks or command.sources.len != 1 or command.mutations.len == 0) return error.InvalidBatchRequest;
+        const source = command.sources[0];
+        if (!source.exists) return error.InvalidBatchRequest;
+        const page = command.chunk_generation orelse return error.InvalidBatchRequest;
+        const spec = generations.Spec.decode(&page.spec) catch return error.InvalidBatchRequest;
+        if (!std.meta.eql(spec.authority, publication.Authority{ .namespace = command.namespace, .epoch = command.authority_epoch, .catalog_digest = command.catalog_digest }) or
+            !std.mem.eql(u8, &spec.input_digest, &command.inputDigest())) return error.InvalidBatchRequest;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const configs = try catalog.deserializeCatalog(scratch, catalogs.enrichments);
+        const config = for (configs) |value| {
+            if (value.kind == .asset and std.mem.eql(u8, value.name, command.producer_name)) break value;
+        } else return error.EnrichmentSourceChanged;
+        const producer = try @import("enrichment/asset_producer.zig").parseProducerConfig(scratch, config.producer_json);
+        if (producer.type != .document_extraction or config.neighbor_context_json.len != 0 or
+            config.context_sources_json.len != 0 or config.source_artifact_name.len != 0) return error.OnlineMergeArtifactTailsUnsupported;
+        const scope = try @import("artifact_generation_scope.zig").extractionKeyAlloc(scratch, source.document_key, config.name);
+        var plan = try extraction.Plan.init(a, scope, spec);
+        errdefer plan.deinit();
+        const previous = page.previous orelse return error.InvalidBatchRequest;
+        const entries = try scratch.alloc(extraction.Entry, command.mutations.len);
+        for (command.mutations, entries, 0..) |effect, *entry, offset| {
+            if (effect.source_index != 0 or effect.family != .document_artifact) return error.InvalidBatchRequest;
+            const ref = (try ids.decodeArtifactRefAlloc(scratch, effect.key)) orelse return error.InvalidBatchRequest;
+            if (ref.kind != .asset or ref.chunk_id != null or !std.mem.eql(u8, ref.document_id, source.document_key) or
+                !std.mem.eql(u8, ref.name, config.name)) return error.InvalidBatchRequest;
+            // Require one root at ordinal zero across all pages, including
+            // retries. No subsequent page may introduce another manifest.
+            if ((previous.count == 0 and offset == 0) != (ref.unit_id == null)) return error.InvalidBatchRequest;
+            const canonical = if (ref.unit_id) |id| try keys.documentUnitArtifactKeyAlloc(scratch, source.document_key, config.name, id) else try keys.artifactNamedPrefixAlloc(scratch, source.document_key, "asset", config.name);
+            if (!std.mem.eql(u8, canonical, effect.key)) return error.InvalidBatchRequest;
+            entry.* = .{
+                .name = if (ref.unit_id) |id| try extraction.unitNameAlloc(scratch, id) else "root",
+                .value = effect.value orelse return error.InvalidBatchRequest,
+            };
+        }
+        const append = try extraction.PreparedAppend.init(a, &plan, .{ .spec = spec, .progress = previous }, entries);
+        return .{ .plan = plan, .append = append };
+    }
+};
+
 pub const Control = struct {
+    command: publication.Command,
+    page: union(enum) { chunks: ChunkPage, named: NamedPage },
+
+    pub fn deinit(self: *Control) void {
+        switch (self.page) {
+            inline else => |*page| page.deinit(),
+        }
+    }
+
+    pub fn stage(self: *Control, a: Allocator, txn: anytype) !void {
+        const authority = try validateStage(a, txn, self.command);
+        switch (self.page) {
+            .chunks => |*page| try page.stage(a, txn, self.command, authority),
+            .named => |*page| try page.stage(txn),
+        }
+    }
+};
+
+const ChunkPage = struct {
     arena: std.heap.ArenaAllocator,
     plan: generations.Plan,
     append: ?generations.PreparedAppend = null,
     retirement: ?generations.PreparedRetirement = null,
-    command: publication.Command,
-    pub fn deinit(self: *Control) void {
+    fn deinit(self: *ChunkPage) void {
         if (self.append) |*value| value.deinit();
         if (self.retirement) |*value| value.deinit();
         self.plan.deinit();
         self.arena.deinit();
     }
-    pub fn stage(self: *Control, a: Allocator, txn: anytype) !void {
-        try publication.validateSources(a, txn, self.command.namespace, self.command.sources);
-        try publication.validateArtifactSources(a, txn, self.command.namespace, self.command.sources, self.command.artifact_sources);
-        try publication.validateArtifactSources(a, txn, self.command.namespace, self.command.sources, self.command.mutation_preconditions);
-        const authority = (try publication.authority(txn)) orelse return error.ArtifactCatalogDrift;
-        if (authority.epoch != self.command.authority_epoch or !std.mem.eql(u8, &authority.catalog_digest, &self.command.catalog_digest)) return error.ArtifactCatalogDrift;
-        // Collecting unselected private rows cannot change a sealed logical
-        // source cut. Appends still obey the producer admission fence.
-        if (self.command.mode != .prune_chunks) {
-            if (try @import("artifact_producer_obligations.zig").loadMetadata(txn)) |obligations| if (obligations.sealed_attempt != null) return error.RetainedEffectsFenceMismatch;
-        }
-        if (self.command.mode == .append_chunks and self.append == null) {
+    fn stage(self: *ChunkPage, a: Allocator, txn: anytype, command: publication.Command, authority: publication.Authority) !void {
+        if (command.mode == .append_chunks and self.append == null) {
             _ = try self.plan.begin(txn);
         } else if (self.append) |*append| {
             if (append.previous.progress.count == 0) _ = try self.plan.begin(txn);
@@ -113,7 +181,7 @@ pub const Control = struct {
             // Only a currently accepted replacement authorizes collecting its
             // abandoned/previous private generations. The selected head is
             // checked again by both retirement operations.
-            var proof = try @import("artifact_chunk_publication.zig").readAcceptedRoot(a, txn, self.command.sources[0].document_key, self.command.producer_name);
+            var proof = try @import("artifact_chunk_publication.zig").readAcceptedRoot(a, txn, command.sources[0].document_key, command.producer_name);
             defer proof.deinit();
             const Guard = struct {
                 pub fn validate(_: @This(), _: @TypeOf(txn)) !void {}
@@ -123,9 +191,27 @@ pub const Control = struct {
         }
     }
 };
+
+fn validateStage(a: Allocator, txn: anytype, command: publication.Command) !publication.Authority {
+    try publication.validateSources(a, txn, command.namespace, command.sources);
+    try publication.validateArtifactSources(a, txn, command.namespace, command.sources, command.artifact_sources);
+    try publication.validateArtifactSources(a, txn, command.namespace, command.sources, command.mutation_preconditions);
+    const authority = (try publication.authority(txn)) orelse return error.ArtifactCatalogDrift;
+    if (authority.epoch != command.authority_epoch or !std.mem.eql(u8, &authority.catalog_digest, &command.catalog_digest)) return error.ArtifactCatalogDrift;
+    // Collecting unselected private rows cannot change a sealed logical
+    // source cut. Appends still obey the producer admission fence.
+    if (command.mode != .prune_chunks) {
+        if (try @import("artifact_producer_obligations.zig").loadMetadata(txn)) |obligations| if (obligations.sealed_attempt != null) return error.RetainedEffectsFenceMismatch;
+    }
+    return authority;
+}
+
 pub fn prepareControl(a: Allocator, txn: anytype, command: publication.Command, catalogs: inventory.Catalogs) !Control {
     try command.validate(a);
     if (command.mode != .append_chunks and command.mode != .prune_chunks) return error.InvalidBatchRequest;
+    if (command.mode == .append_chunks and command.mutations.len != 0 and
+        (keys.isAssetArtifactKey(command.mutations[0].key) or keys.isDocumentUnitArtifactRecordKey(command.mutations[0].key)))
+        return .{ .command = command, .page = .{ .named = try NamedPage.prepare(a, command, catalogs) } };
     var arena = std.heap.ArenaAllocator.init(a);
     errdefer arena.deinit();
     const scratch = arena.allocator();
@@ -133,7 +219,7 @@ pub fn prepareControl(a: Allocator, txn: anytype, command: publication.Command, 
     var plan = try planFor(a, command);
     errdefer plan.deinit();
     try requireUpstream(scratch, command, configured.config, if (command.mode == .prune_chunks) 0 else plan.spec.output.count);
-    var result: Control = .{ .arena = arena, .plan = plan, .command = command };
+    var result: ChunkPage = .{ .arena = arena, .plan = plan };
     if (command.mode == .append_chunks) {
         const previous = command.chunk_generation.?.previous.?;
         const payloads = try scratch.alloc([]const u8, command.mutations.len);
@@ -156,7 +242,7 @@ pub fn prepareControl(a: Allocator, txn: anytype, command: publication.Command, 
         if (claimed == state.retired_through) result.retirement = try generations.PreparedRetirement.init(a, &plan, .{ .namespace = command.namespace, .epoch = command.authority_epoch, .catalog_digest = command.catalog_digest }, state, 128);
     }
     result.arena = arena;
-    return result;
+    return .{ .command = command, .page = .{ .chunks = result } };
 }
 
 pub fn prepareSelection(a: Allocator, command: publication.Command, catalogs: inventory.Catalogs) !publication.PreparedEffects {
@@ -311,4 +397,101 @@ test "model aware media staged chunk commands own bounded preparation through al
     forged.sources = &.{.{ .document_key = "doc", .timestamp = 2, .content_digest = @splat(4), .input_position = null }};
     forged.publication_digest = forged.digest();
     try std.testing.expectError(error.InvalidBatchRequest, Check.run(a, forged, catalogs));
+}
+
+test "ordered artifact inventory staged extraction binds page order, producer and source" {
+    const a = std.testing.allocator;
+    const encoded_catalog = try catalog.serializeCatalog(a, &.{.{ .name = "units", .kind = .asset, .source_field = "url", .producer_json = "{\"type\":\"document_extraction\"}" }});
+    defer a.free(encoded_catalog);
+    const catalogs: inventory.Catalogs = .{ .indexes = "", .enrichments = encoded_catalog, .resolvers = "" };
+    const scope = try @import("artifact_generation_scope.zig").extractionKeyAlloc(a, "doc", "units");
+    defer a.free(scope);
+    const root = try keys.artifactNamedPrefixAlloc(a, "doc", "asset", "units");
+    defer a.free(root);
+    const unit = try keys.documentUnitArtifactKeyAlloc(a, "doc", "units", "A\x00\xff");
+    defer a.free(unit);
+    const other = try keys.documentUnitArtifactKeyAlloc(a, "doc", "other", "A\x00\xff");
+    defer a.free(other);
+    var effects = [_]publication.Mutation{
+        .{ .family = .document_artifact, .source_index = 0, .key = root, .value = "manifest" },
+        .{ .family = .document_artifact, .source_index = 0, .key = unit, .value = "page" },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/private-extraction", .{tmp.sub_path});
+    defer a.free(path);
+    var db = try @import("antfly_source_root").antfly_sources.physical_db.DB.open(a, path, .{ .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    {
+        var bind = try db.core.store.beginWriteTxn();
+        errdefer bind.abort();
+        try @import("../source_authority.zig").bind(&bind, .native, @splat(1));
+        try bind.commit();
+    }
+    var txn = try db.core.store.beginWriteTxn();
+    defer txn.abort();
+    const primary = try keys.documentKeyAlloc(a, "doc");
+    defer a.free(primary);
+    const timestamp = try keys.ttlKeyAlloc(a, "doc");
+    defer a.free(timestamp);
+    const version = try @import("../ttl.zig").encodeTimestampAlloc(a, 1, 1);
+    defer a.free(version);
+    try txn.put(primary, "source");
+    try txn.put(timestamp, version);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const sources = [_]publication.Source{try publication.capturePrimarySource(arena.allocator(), &txn, @splat(1), "doc")};
+    var command: publication.Command = .{ .mode = .append_chunks, .producer_kind = .enrichment, .namespace = @splat(1), .authority_epoch = 1, .catalog_digest = catalogs.digest(), .producer_name = "units", .producer_artifact_name = "units", .producer_generation = 1, .sources = &sources, .mutations = &effects, .publication_digest = @splat(0) };
+    var output = chunks.Builder.init();
+    const start = output.finish();
+    const first = try extraction.encodeEntry(a, .{ .name = "root", .value = "manifest" });
+    defer a.free(first);
+    try output.append(0, first);
+    const after_root = output.finish();
+    const second = try extraction.encodeEntry(a, .{ .name = "\x01A\x00\xff", .value = "page" });
+    defer a.free(second);
+    try output.append(1, second);
+    const spec = try generations.Spec.init(.{ .namespace = command.namespace, .epoch = 1, .catalog_digest = command.catalog_digest }, scope, command.inputDigest(), output.finish(), 1);
+    command.chunk_generation = .{ .spec = spec.encode(), .previous = start };
+    const Check = struct {
+        fn run(alloc: Allocator, input: publication.Command, configs: inventory.Catalogs) !void {
+            var value = input;
+            value.publication_digest = value.digest();
+            const NoRead = struct {
+                pub fn get(_: *@This(), _: []const u8) anyerror![]const u8 {
+                    return error.UnexpectedRead;
+                }
+            };
+            var read: NoRead = .{};
+            var prepared = try prepareControl(alloc, &read, value, configs);
+            defer prepared.deinit();
+            try std.testing.expectEqualDeep(prepared.page.named.plan.core.spec.output, prepared.page.named.append.core.next.progress);
+        }
+    };
+    var activation = command;
+    activation.mode = .activate;
+    try publication.stageAuthority(&txn, activation);
+    command.publication_digest = command.digest();
+    var prepared = try prepareControl(a, &txn, command, catalogs);
+    defer prepared.deinit();
+    try prepared.stage(a, &txn);
+    try prepared.stage(a, &txn);
+    try std.testing.expectEqualDeep(output.finish(), (try prepared.page.named.plan.core.load(&txn)).progress);
+    try std.testing.expectError(error.NotFound, txn.get(prepared.page.named.plan.core.head_key));
+    try std.testing.expectError(error.NotFound, txn.get(root));
+    try std.testing.expectError(error.NotFound, txn.get(unit));
+    try txn.put(primary, "changed");
+    try std.testing.expectError(error.EnrichmentSourceChanged, prepared.stage(a, &txn));
+    try Check.run(a, command, catalogs);
+    command.mutations = effects[1..];
+    try std.testing.expectError(error.InvalidBatchRequest, Check.run(a, command, catalogs));
+    command.chunk_generation.?.previous = after_root;
+    try Check.run(a, command, catalogs);
+    effects[1].key = other;
+    try std.testing.expectError(error.InvalidBatchRequest, Check.run(a, command, catalogs));
+    effects[1].key = root;
+    try std.testing.expectError(error.InvalidBatchRequest, Check.run(a, command, catalogs));
+    effects[1].key = unit;
+    command.sources = &.{.{ .document_key = "doc", .timestamp = 2, .content_digest = @splat(4), .input_position = null }};
+    try std.testing.expectError(error.InvalidBatchRequest, Check.run(a, command, catalogs));
 }
