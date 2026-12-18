@@ -344,11 +344,15 @@ pub fn encodePageToLimit(scratch: Allocator, output: Allocator, rgba: []const u8
     const source_dimension = @max(width, height);
     var dimension = source_dimension;
     var remaining = @max(@as(u8, 1), attempts);
+    var missed_codec = false;
     while (true) {
         return resizeAndEncodeRgba(scratch, output, rgba, width, height, dimension, byte_limit, cancellation, policy, hint) catch |err| switch (err) {
-            error.ImageTooLarge => {
+            error.ImageTooLarge, error.AdaptiveScratchExhausted => {
+                // Exhaust the dimension ladder, but only cache an oversize result
+                // if all negotiated codecs could run at every candidate size.
+                missed_codec = missed_codec or err == error.AdaptiveScratchExhausted;
                 remaining -= 1;
-                if (remaining == 0 or dimension <= minimum) return error.RenderedPageOutputTooLarge;
+                if (remaining == 0 or dimension <= minimum) return if (missed_codec) error.OutOfMemory else error.RenderedPageOutputTooLarge;
                 // A capped encoder has no complete oversized PNG length to estimate from.
                 // On the last retry, budget for incompressible RGBA scanlines.
                 // A fixed 25% reduction can exhaust the allowed attempts even
@@ -366,6 +370,57 @@ pub fn encodePageToLimit(scratch: Allocator, output: Allocator, rgba: []const u8
         };
     }
 }
+
+// Preserve pixel-centre bilinear sampling across contiguous and streaming codecs.
+const BilinearRows = struct {
+    source: []const u8,
+    width: usize,
+    height: usize,
+    target_width: usize,
+    target_height: usize,
+    buffer: []u8,
+    cancel: reader.CancellationProbe,
+
+    pub fn row(self: @This(), y: usize) ![]const u8 {
+        try self.cancel.check();
+        const rgba = self.source;
+        const source_width = self.width;
+        const source_height = self.height;
+        const destination_width = self.target_width;
+        const destination_height = self.target_height;
+        const stride = destination_width * 4;
+        const offset = if (self.buffer.len == stride) 0 else y * stride;
+        const resized = self.buffer[offset..][0..stride];
+        const source_y = ((@as(f64, @floatFromInt(y)) + 0.5) *
+            @as(f64, @floatFromInt(source_height)) /
+            @as(f64, @floatFromInt(destination_height))) - 0.5;
+        const y0_float = @floor(@max(0.0, source_y));
+        const y0: usize = @min(source_height - 1, @as(usize, @intFromFloat(y0_float)));
+        const y1: usize = @min(source_height - 1, y0 + 1);
+        const fy = @max(0.0, @min(1.0, source_y - y0_float));
+        for (0..destination_width) |x| {
+            const source_x = ((@as(f64, @floatFromInt(x)) + 0.5) *
+                @as(f64, @floatFromInt(source_width)) /
+                @as(f64, @floatFromInt(destination_width))) - 0.5;
+            const x0_float = @floor(@max(0.0, source_x));
+            const x0: usize = @min(source_width - 1, @as(usize, @intFromFloat(x0_float)));
+            const x1: usize = @min(source_width - 1, x0 + 1);
+            const fx = @max(0.0, @min(1.0, source_x - x0_float));
+            const destination = x * 4;
+            inline for (0..4) |channel| {
+                const top_left = @as(f64, @floatFromInt(rgba[(y0 * source_width + x0) * 4 + channel]));
+                const top_right = @as(f64, @floatFromInt(rgba[(y0 * source_width + x1) * 4 + channel]));
+                const bottom_left = @as(f64, @floatFromInt(rgba[(y1 * source_width + x0) * 4 + channel]));
+                const bottom_right = @as(f64, @floatFromInt(rgba[(y1 * source_width + x1) * 4 + channel]));
+                const top = top_left + (top_right - top_left) * fx;
+                const bottom = bottom_left + (bottom_right - bottom_left) * fx;
+                resized[destination + channel] = @intFromFloat(@round(top + (bottom - top) * fy));
+            }
+        }
+
+        return resized;
+    }
+};
 
 fn resizeAndEncodeRgba(
     alloc: Allocator,
@@ -408,45 +463,22 @@ fn resizeAndEncodeRgba(
         return error.RenderedPageTooLarge;
     const target_bytes = std.math.mul(usize, target_pixels, 4) catch
         return error.RenderedPageTooLarge;
-    const resized = try alloc.alloc(u8, target_bytes);
+    const stride = @as(usize, target_width) * 4;
+    // PNG accepts rows. Keep WebP's contiguous input only when the negotiated
+    // codec needs it. Adaptive transport may fall back to PNG under pressure.
+    const adaptive_webp = policy == .adaptive and target_width <= 16384 and target_height <= 16384;
+    const pixels = if (policy == .png or (policy == .adaptive and !adaptive_webp)) null else alloc.alloc(u8, target_bytes) catch |err| if (policy == .adaptive) null else return err;
+    const resized = pixels orelse try alloc.alloc(u8, stride);
     defer alloc.free(resized);
-
-    // Bilinear filtering preserves thin glyph strokes substantially better
-    // than nearest-neighbour reduction. Coordinates use pixel centres and are
-    // clamped at the source edge, making singleton dimensions well-defined.
-    const source_width: usize = width;
-    const source_height: usize = height;
-    const destination_width: usize = target_width;
-    const destination_height: usize = target_height;
-    for (0..destination_height) |y| {
-        if ((y & 31) == 0) try cancellation.check();
-        const source_y = ((@as(f64, @floatFromInt(y)) + 0.5) *
-            @as(f64, @floatFromInt(source_height)) /
-            @as(f64, @floatFromInt(destination_height))) - 0.5;
-        const y0_float = @floor(@max(0.0, source_y));
-        const y0: usize = @min(source_height - 1, @as(usize, @intFromFloat(y0_float)));
-        const y1: usize = @min(source_height - 1, y0 + 1);
-        const fy = @max(0.0, @min(1.0, source_y - y0_float));
-        for (0..destination_width) |x| {
-            const source_x = ((@as(f64, @floatFromInt(x)) + 0.5) *
-                @as(f64, @floatFromInt(source_width)) /
-                @as(f64, @floatFromInt(destination_width))) - 0.5;
-            const x0_float = @floor(@max(0.0, source_x));
-            const x0: usize = @min(source_width - 1, @as(usize, @intFromFloat(x0_float)));
-            const x1: usize = @min(source_width - 1, x0 + 1);
-            const fx = @max(0.0, @min(1.0, source_x - x0_float));
-            const destination = (y * destination_width + x) * 4;
-            inline for (0..4) |channel| {
-                const top_left = @as(f64, @floatFromInt(rgba[(y0 * source_width + x0) * 4 + channel]));
-                const top_right = @as(f64, @floatFromInt(rgba[(y0 * source_width + x1) * 4 + channel]));
-                const bottom_left = @as(f64, @floatFromInt(rgba[(y1 * source_width + x0) * 4 + channel]));
-                const bottom_right = @as(f64, @floatFromInt(rgba[(y1 * source_width + x1) * 4 + channel]));
-                const top = top_left + (top_right - top_left) * fx;
-                const bottom = bottom_left + (bottom_right - bottom_left) * fx;
-                resized[destination + channel] = @intFromFloat(@round(top + (bottom - top) * fy));
-            }
-        }
+    const rows = BilinearRows{ .source = rgba, .width = width, .height = height, .target_width = target_width, .target_height = target_height, .buffer = resized, .cancel = cancellation };
+    if (pixels == null) {
+        const bytes = image.png.encodeRgbaRows(alloc, output, target_width, target_height, rows, .{ .max_output_bytes = byte_limit, .cancellation = .{ .context = cancellation.context, .is_cancelled_fn = cancellation.is_cancelled_fn } }) catch |err| {
+            if (adaptive_webp and err == error.ImageTooLarge) return error.AdaptiveScratchExhausted;
+            return err;
+        };
+        return .{ .bytes = bytes, .webp = false, .width = target_width, .height = target_height };
     }
+    for (0..target_height) |y| _ = try rows.row(y);
     try cancellation.check();
     const encoded = try image.ocr_transport.encode(policy, hint, alloc, output, target_width, target_height, resized, byte_limit, .{ .context = cancellation.context, .is_cancelled_fn = cancellation.is_cancelled_fn });
     return .{
@@ -5081,4 +5113,30 @@ test "encoded output retry reaches a bounded byte target from one source raster"
     defer alloc.free(resized.png);
     try std.testing.expect(resized.png.len <= 512);
     try std.testing.expect(@max(resized.width, resized.height) < width);
+}
+
+test "encoded output retry streams bilinear PNG rows under a fixed scratch ceiling" {
+    const a = std.testing.allocator;
+    const src = try a.alloc(u8, 1024 * 1024 * 4);
+    defer a.free(src);
+    for (src, 0..) |*v, i| v.* = @truncate((i / 4096) + i % 256);
+    var memory: [64 * 1024]u8 = undefined;
+    var limited = std.heap.FixedBufferAllocator.init(&memory);
+    try std.testing.expectError(error.AdaptiveScratchExhausted, resizeAndEncodeRgba(limited.allocator(), a, src, 1024, 1024, 512, 64, .{}, .adaptive, null));
+    limited.reset();
+    const encoded = try resizeAndEncodeRgba(limited.allocator(), a, src, 1024, 1024, 512, 32000, .{}, .png, null);
+    defer a.free(encoded.bytes);
+    const decoded = try image.png.decodeRgba(a, encoded.bytes);
+    defer a.free(decoded.rgba);
+    try std.testing.expectEqual(@as(u32, 512), decoded.width);
+    try std.testing.expectEqual(@as(u32, 512), decoded.height);
+    for (0..512) |y| {
+        for (0..512) |x| {
+            for (0..4) |c| {
+                const pos = (y * 2 * 1024 + 2 * x) * 4 + c;
+                const sum = @as(u32, src[pos]) + src[pos + 4] + src[pos + 4096] + src[pos + 4100];
+                try std.testing.expectEqual((sum + 2) / 4, decoded.rgba[(y * 512 + x) * 4 + c]);
+            }
+        }
+    }
 }

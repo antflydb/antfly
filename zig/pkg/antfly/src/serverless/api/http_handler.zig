@@ -3235,6 +3235,7 @@ pub const HttpHandler = struct {
             "expand_strategy",
             "distance_over",
             "distance_under",
+            "index_distance_bounds",
         };
         for (unsupported_controls) |field| {
             if (public_search_request.hasNonNullField(raw_request.object, field)) {

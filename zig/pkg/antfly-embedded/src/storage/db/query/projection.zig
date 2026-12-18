@@ -24,6 +24,10 @@ pub const SpecialFieldSelection = struct {
     all_artifacts: bool = false,
     all_chunks: bool = false,
     all_embeddings: bool = false,
+
+    pub fn any(self: SpecialFieldSelection) bool {
+        return self.all_artifacts or self.all_chunks or self.all_embeddings;
+    }
 };
 
 pub const FieldSelectionPlan = struct {
@@ -85,7 +89,7 @@ pub fn supportsOpeningLookup(key: []const u8, opts: types.LookupOptions) bool {
         }
     }
     const special = parseSpecialFieldSelection(opts.fields);
-    return !special.all_artifacts and !special.all_chunks and !special.all_embeddings;
+    return !special.any();
 }
 
 pub fn buildLookupFieldSelectionPlan(opts: types.LookupOptions) FieldSelectionPlan {

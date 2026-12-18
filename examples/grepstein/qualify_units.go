@@ -26,12 +26,15 @@ import (
 // Verify every native unit, including units without searchable chunks. Work is
 // bounded by the manifest count and 100-row pages, never a corpus-sized list.
 func qualifyMediaUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile) (int, error) {
+	return qualifyProducerUnits(ctx, client, tableURL, id, source, expected, profile, corpusUnits)
+}
+func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string) (int, error) {
 	const pageSize = 100
 	units, evidence := 0, 0
 	var cursor []string
 	snapshot := ""
 	for {
-		body := map[string]any{"fields": []string{"text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "parent": map[string]any{"level": "source", "id": id}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position", "desc": false}}, "limit": pageSize}
+		body := map[string]any{"fields": []string{"text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": unitsArtifact, "parent": map[string]any{"level": "source", "id": id}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position", "desc": false}}, "limit": pageSize}
 		if cursor != nil {
 			body["search_after"] = cursor
 		}

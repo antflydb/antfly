@@ -62,6 +62,13 @@ pub fn request(token: *Token) !publication.Command {
     return command;
 }
 
+pub fn reviewRequest(token: *Token, mask: u8) !publication.Command {
+    var command = try request(token);
+    command.extraction_review_mask = mask;
+    command.publication_digest = command.digest();
+    return command;
+}
+
 /// An initial background publication can win the race with a replay.
 /// Resolve the target at the ordered position, keeping the primary and
 /// prior receipt guards. Incomplete-only scans retain both output guards.
@@ -135,7 +142,7 @@ pub const Prepared = struct {
         try publication.validateArtifactSources(a, txn, c.namespace, c.sources, c.artifact_sources);
         const source = c.sources[0];
         const receipt_key = c.artifact_sources[0].key;
-        const receipt = try intent.newOrderedReceipt(&self.target, index, c.publication_digest);
+        const receipt = try intent.newOrderedReceipt(&self.target, index, c.publication_digest, c.mutation_preconditions.len != 0, c.extraction_review_mask);
         if (!try @import("artifact_producer_obligations.zig").mark(a, txn, authority, source.document_key, source.input_position)) return error.ArtifactCatalogDrift;
         try txn.put(self.target_key, &self.target);
         try txn.put(receipt_key, &receipt);

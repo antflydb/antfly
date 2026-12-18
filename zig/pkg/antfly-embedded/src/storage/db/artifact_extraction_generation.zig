@@ -78,6 +78,14 @@ pub fn captureInput(alloc: std.mem.Allocator, txn: anytype, logical: []const u8)
     return input;
 }
 
+/// Unit payloads are borrowed from the caller's transaction. Once a
+/// generation is selected, absence there supersedes any older physical row.
+pub fn readUnit(alloc: std.mem.Allocator, txn: anytype, key: []const u8) !?[]const u8 {
+    var input = try captureInput(alloc, txn, key);
+    defer input.deinit();
+    return input.value;
+}
+
 /// A resumable position, not proof that a producer or consumer completed.
 pub const Position = struct {
     generation: Digest,
@@ -616,6 +624,12 @@ test "ordered artifact inventory named extraction directory resumes lookup enume
         try std.testing.expectEqual(@as(usize, 1), selected_keys.len);
         try std.testing.expectEqualStrings(unit_key, selected_keys[0]);
     }
+    try std.testing.expectEqualStrings("first payload", (try readUnit(alloc, &pinned, unit_key)).?);
+    try std.testing.expect(try readUnit(alloc, &pinned, stale_key) == null);
+    var members = generations.MemberReader.init(alloc);
+    defer members.deinit();
+    try std.testing.expectEqualStrings("first payload", (try members.override(&pinned, unit_key, "obsolete physical row")).?);
+    try std.testing.expect(try members.override(&pinned, stale_key, "obsolete extra unit") == null);
     const InventoryAllocationCheck = struct {
         fn run(a: std.mem.Allocator, txn: *@import("../docstore.zig").DocStore.Txn) !void {
             const selected_keys = try unitKeysAlloc(a, txn, "doc", "extract");

@@ -40,17 +40,36 @@ var explorerHTML string
 //go:embed explorer.js
 var explorerJS string
 
+//go:embed review.js
+var reviewJS string
+
 func exploreCmd(args []string) error {
 	f := flag.NewFlagSet("explore", flag.ContinueOnError)
 	endpoint := f.String("url", DefaultAntflyURL, "Antfly API")
 	table := f.String("table", "grepstein_corpus", "PDF corpus table")
 	collections := f.String("collections", os.Getenv("GREPSTEIN_COLLECTIONS"), "JSON array of named table/profile collections")
+	surface := f.String("surface", "local", "local, web, platform or admin")
 	listen := f.String("listen", ":"+envDefault("PORT", "3000"), "Listen address")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
-	// The hosted process uses a table-scoped read key. It never exposes that key
-	// or accepts arbitrary API paths, query bodies, or mutation operations.
+	if *surface == "admin" && os.Getenv("GREPSTEIN_IAP_AUDIENCE") == "disabled" {
+		return serveSurface(*listen, http.NotFoundHandler())
+	}
+	if *surface == "web" {
+		return serveSurface(*listen, webHandler())
+	}
+	if *surface != "local" && *surface != "admin" && *surface != "platform" {
+		return fmt.Errorf("unknown surface")
+	}
+	if *surface != "local" && (os.Getenv("ANTFLY_API_KEY") == "" || os.Getenv("GREPSTEIN_BUCKET") == "" || *collections == "") {
+		return fmt.Errorf("configure collections, original bucket and scoped read key")
+	}
+	if *surface == "platform" && (os.Getenv("GREPSTEIN_REVIEW_API_KEY") != "" || os.Getenv("GREPSTEIN_REVIEWERS") != "" || os.Getenv("GREPSTEIN_REVIEW_TABLE") != "" || os.Getenv("GREPSTEIN_CLOUD_TOKEN") != "" || os.Getenv("GREPSTEIN_OPERATOR_KEY") != "") {
+		return fmt.Errorf("public platform cannot mount private review or operator settings")
+	}
+	// Ordinary exploration needs only table read access. Authenticated
+	// reviews opt into a fixed set of guarded journal and projection writes.
 	configured, err := parseExplorerCollections(*endpoint, *table, *collections)
 	if err != nil {
 		return err
@@ -64,9 +83,29 @@ func exploreCmd(args []string) error {
 		}
 		storageClient = func(context.Context) (*http.Client, error) { return storage, nil }
 	}
-	handler := explorerCollectionsHandler(configured, &http.Client{Timeout: 45 * time.Second}, bucket, storageClient)
+	client := &http.Client{Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if os.Getenv("GREPSTEIN_PRIVATE_NETWORK") == "true" {
+		if !strings.HasPrefix(*endpoint, "https://") {
+			return fmt.Errorf("private CloudAF requires HTTPS")
+		}
+		client.Transport = privateTransport()
+	}
+
+	handler := explorerCollectionsHandler(configured, client, bucket, storageClient)
+	switch *surface {
+	case "platform":
+		handler, err = platformHandler(configured, client, handler)
+	case "admin":
+		handler, err = adminHandler(configured, client, handler)
+	}
+	if err != nil {
+		return err
+	}
 	fmt.Printf("Grepstein explorer listening on %s\n", *listen)
-	return (&http.Server{Addr: *listen, Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute}).ListenAndServe()
+	return serveSurface(*listen, handler)
+}
+func serveSurface(addr string, handler http.Handler) error {
+	return (&http.Server{Addr: addr, Handler: handler, ReadTimeout: 30 * time.Second, WriteTimeout: 125 * time.Second, MaxHeaderBytes: 64 << 10, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute}).ListenAndServe()
 }
 
 func envDefault(name, fallback string) string {
@@ -80,14 +119,22 @@ func explorerHandler(tableURL string, client *http.Client) http.Handler {
 	return explorerHandlerWithStorage(tableURL, client, os.Getenv("GREPSTEIN_BUCKET"), gcsReadClient)
 }
 func explorerHandlerWithStorage(tableURL string, client *http.Client, bucket string, storageClient func(context.Context) (*http.Client, error)) http.Handler {
-	return boundExplorerRequests(explorerCollectionHandler(tableURL, "pdf", client, bucket, storageClient), 4)
+	return boundExplorerRequests(explorerCollection{tableURL: tableURL, Profile: "pdf"}.handler(client, bucket, storageClient), 4)
 }
-func explorerCollectionHandler(tableURL, profile string, client *http.Client, bucket string, storageClient func(context.Context) (*http.Client, error)) http.Handler {
+func (c explorerCollection) handler(client *http.Client, bucket string, storageClient func(context.Context) (*http.Client, error)) http.Handler {
+	tableURL, profile := c.tableURL, c.Profile
 	mux := http.NewServeMux()
+	if profile == "pdf" {
+		mux.HandleFunc("GET /api/page-regions", c.pageRegions(client))
+	}
+	if handler := reviewHandler(tableURL, client); profile == "pdf" && handler != nil {
+		mux.HandleFunc("GET /api/reviews", handler)
+		mux.HandleFunc("POST /api/reviews", handler)
+	}
 	mux.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		fmt.Fprint(w, explorerJS)
+		fmt.Fprint(w, explorerJS, "\n", reviewJS)
 	})
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
@@ -98,7 +145,9 @@ func explorerCollectionHandler(tableURL, profile string, client *http.Client, bu
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-src 'self'")
 		fmt.Fprint(w, explorerHTML)
 	})
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") })
+	health := func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") }
+	mux.HandleFunc("GET /healthz", health)
+	mux.HandleFunc("GET /api/health", health)
 	mux.HandleFunc("GET /api/search", func(w http.ResponseWriter, r *http.Request) {
 		q := strings.TrimSpace(r.URL.Query().Get("q"))
 		mode := r.URL.Query().Get("mode")
@@ -106,7 +155,7 @@ func explorerCollectionHandler(tableURL, profile string, client *http.Client, bu
 			http.Error(w, "Enter a query of at most 2048 bytes", 400)
 			return
 		}
-		payload, err := explorerProfileQuery(q, mode, profile)
+		payload, err := c.query(q, mode)
 		if err != nil {
 			http.Error(w, err.Error(), 400)
 			return
@@ -138,9 +187,14 @@ func explorerCollectionHandler(tableURL, profile string, client *http.Client, bu
 			http.Error(w, "Invalid document", 400)
 			return
 		}
-		raw, err := corpusRequestWithContext(r.Context(), client, "GET", tableURL+"/documents/"+url.PathEscape(id), nil)
+		raw, err := corpusRequestWithContext(r.Context(), client, "GET", tableURL+"/documents/"+url.PathEscape(id)+"?fields=version,original_url", nil)
 		if err != nil {
-			http.NotFound(w, r)
+			var upstream *corpusHTTPError
+			if errors.As(err, &upstream) && upstream.StatusCode == 404 {
+				http.NotFound(w, r)
+			} else {
+				http.Error(w, "Source lookup unavailable", 502)
+			}
 			return
 		}
 		var doc map[string]any
@@ -150,6 +204,10 @@ func explorerCollectionHandler(tableURL, profile string, client *http.Client, bu
 		}
 		if nested, ok := doc["_source"].(map[string]any); ok {
 			doc = nested
+		}
+		if expected := r.URL.Query().Get("version"); expected != "" && doc["version"] != expected {
+			http.Error(w, "Source version changed", 409)
+			return
 		}
 		original, _ := doc["original_url"].(string)
 		u, err := url.Parse(original)
@@ -190,7 +248,14 @@ func explorerCollectionHandler(tableURL, profile string, client *http.Client, bu
 			return
 		}
 		defer response.Body.Close()
-		if response.StatusCode != 200 && response.StatusCode != 206 && response.StatusCode != 416 {
+		if response.StatusCode == 416 {
+			if value := response.Header.Get("Content-Range"); value != "" {
+				w.Header().Set("Content-Range", value)
+			}
+			w.WriteHeader(416)
+			return
+		}
+		if response.StatusCode != 200 && response.StatusCode != 206 {
 			http.Error(w, "Source unavailable", 502)
 			return
 		}
@@ -201,9 +266,12 @@ func explorerCollectionHandler(tableURL, profile string, client *http.Client, bu
 		}
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Cache-Control", "private, max-age=300")
+		w.Header().Set("Cache-Control", "private, no-store")
+		if r.Context().Value(cacheOriginal{}) == true && u.Scheme == "gs" && reviewVersion.MatchString(r.URL.Query().Get("version")) {
+			w.Header().Set("Cache-Control", "public, max-age=300, s-maxage=3600, immutable")
+		}
 		w.WriteHeader(response.StatusCode)
-		if r.Method != http.MethodHead && response.StatusCode != 416 {
+		if r.Method != http.MethodHead {
 			io.Copy(w, response.Body)
 		}
 	}
@@ -217,7 +285,7 @@ func explorerCollectionHandler(tableURL, profile string, client *http.Client, bu
 func boundExplorerRequests(next http.Handler, limit int) http.Handler {
 	active := make(chan struct{}, limit)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/pdf" && r.URL.Path != "/original" {
+		if r.URL.Path == "/api/health" || (!strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/pdf" && r.URL.Path != "/original") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -261,13 +329,18 @@ func writeExplorerSearchError(w http.ResponseWriter, err error) {
 }
 
 func explorerQuery(q, mode string) (map[string]any, error) {
-	return explorerProfileQuery(q, mode, "pdf")
+	return explorerCollection{Profile: "pdf"}.query(q, mode)
 }
-func explorerProfileQuery(q, mode, profile string) (map[string]any, error) {
-	payload := map[string]any{"limit": 20, "fields": []string{"title", "original_url", "metadata"}}
+func (c explorerCollection) query(q, mode string) (map[string]any, error) {
+	profile := c.Profile
+	payload := map[string]any{"limit": 20, "fields": []string{"title", "original_url", "metadata", "version"}}
 	switch mode {
 	case "", "text":
-		payload["full_text_index"] = corpusTextIndex
+		index := c.TextIndex
+		if index == "" {
+			index = corpusTextIndex
+		}
+		payload["full_text_index"] = index
 		payload["full_text_search"] = map[string]any{"match": q, "field": "text"}
 	case "semantic":
 		payload["semantic_search"] = q

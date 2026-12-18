@@ -9853,6 +9853,10 @@ export interface components {
             unit_count: number;
             /** @description Number of indexable chunks derived from the units. */
             chunk_count: number;
+            /** @description Versioned page quality counts for this generation. Missing legacy evidence is unknown. */
+            quality_counts?: {
+                [key: string]: unknown;
+            } | null;
             /** @description Number of pages for which OCR was attempted. */
             ocr_attempted_count?: number;
             /** @description Number of pages where OCR text was selected over embedded text. */
@@ -10488,11 +10492,20 @@ export interface components {
         /** @description Bounded request for reprocessing a derived artifact across source rows in key order. */
         DocumentArtifactTableReprocessRequest: {
             /**
-             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+             * @description With needs_review, inspect retained quality evidence without scheduling work or calling inference.
+             * @default false
+             */
+            dry_run?: boolean;
+            /** @description Select pages matching any reason. Only valid for needs_review. */
+            reasons?: ("footer_only" | "uncovered_text_regions" | "identifier_disagreement" | "identifier_unverified" | "low_confidence" | "garbled_text" | "redaction_marker" | "table_fragment")[];
+            /**
+             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
              * @default all
              * @enum {string}
              */
-            selection?: "all" | "incomplete";
+            selection?: "all" | "incomplete" | "needs_review";
+            /** @description Restrict this pass to one nonempty source key. Cannot be combined with range bounds or shard cursors. A missing key scans zero rows. */
+            exact_key?: string;
             /**
              * @description Exclusive lower bound source document key. Use the prior response next_key to continue.
              * @default
@@ -10542,10 +10555,17 @@ export interface components {
         };
         DocumentArtifactTableReprocessResponse: {
             /**
-             * @description Indicates that reprocessing was accepted.
+             * @description Indicates acceptance or a read-only estimate.
              * @enum {string}
              */
-            reprocess: "triggered";
+            reprocess: "triggered" | "preview";
+            review_preview?: {
+                documents?: number;
+                /** @description Upper bound on page rereads for this pass, excluding transport retries. */
+                pages?: number;
+                reused_ocr_pages?: number;
+                unknown_documents?: number;
+            } | null;
             /**
              * @description Completion state for this bounded pass. `in_progress` means the caller should persist the returned cursor(s) and schedule another pass; `complete` means no continuation cursor remains.
              * @enum {string}
@@ -10576,12 +10596,14 @@ export interface components {
         };
         /** @description Request to create a durable table artifact reprocess job. */
         DocumentArtifactReprocessJobStartRequest: {
+            /** @description Select pages matching any reason. Only valid for needs_review. */
+            reasons?: ("footer_only" | "uncovered_text_regions" | "identifier_disagreement" | "identifier_unverified" | "low_confidence" | "garbled_text" | "redaction_marker" | "table_fragment")[];
             /**
-             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
              * @default all
              * @enum {string}
              */
-            selection?: "all" | "incomplete";
+            selection?: "all" | "incomplete" | "needs_review";
             /**
              * @description Exclusive lower bound source document key.
              * @default
@@ -10605,12 +10627,14 @@ export interface components {
             advance?: boolean;
         };
         DocumentArtifactReprocessJob: {
+            /** @description Select pages matching any reason. Only valid for needs_review. */
+            reasons?: ("footer_only" | "uncovered_text_regions" | "identifier_disagreement" | "identifier_unverified" | "low_confidence" | "garbled_text" | "redaction_marker" | "table_fragment")[];
             /**
-             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
              * @default all
              * @enum {string}
              */
-            selection?: "all" | "incomplete";
+            selection?: "all" | "incomplete" | "needs_review";
             /**
              * Format: uint64
              * @description Server-assigned durable repair job identifier.
@@ -14727,7 +14751,7 @@ export interface components {
              * @enum {string}
              */
             level: "unit" | "member";
-            /** @description Producer name; required for member traversal and omitted for unit traversal. */
+            /** @description Producer name. Required for members. For units, select one extraction producer before paging. */
             artifact?: string;
             /** @description Optional case-sensitive necessary literal for member traversal. The server may omit members only when their published text cannot contain it at the retained cut. Callers verify returned members. Unsupported or unproven plans may return the full traversal. */
             literal_hint?: {
@@ -14735,6 +14759,8 @@ export interface components {
                 field: string;
                 contains: string;
             };
+            /** @description For unit traversal, follow the unique extraction producer of this index alias. Mutually exclusive with artifact. */
+            index_alias?: string;
         };
         /**
          * @description The required public order for sequential hierarchy traversal. Specify
@@ -14825,7 +14851,7 @@ export interface components {
             /** @description Full-text index; defaults to the table's active full-text index. */
             index?: string;
         };
-        /** @description Exactly one of `text` or `vector`. Every semantic retriever in a request shares one query text and the same template, effort and distance bounds. */
+        /** @description Exactly one of `text` or `vector`. Semantic retrievers share one query text, template and effort. Each dense retriever has its own optional, exclusive distance bounds. Omitted bounds are open. Apply bounds before grouping, ranking and fusion. */
         SemanticRetriever: {
             /**
              * @description Embedding index to search. When omitted, Antfly binds the table's only eligible
@@ -14851,12 +14877,12 @@ export interface components {
             effort?: number;
             /**
              * Format: float
-             * @description Exclude results farther than this; replaces `distance_under`.
+             * @description Keep only distances strictly below this value on this dense retriever. For cosine, 0.30 keeps similarity above 0.70.
              */
             max_distance?: number;
             /**
              * Format: float
-             * @description Exclude results closer than this; replaces `distance_over`.
+             * @description Keep only distances strictly above this value on this dense retriever.
              */
             min_distance?: number;
         };
@@ -15059,6 +15085,19 @@ export interface components {
             profile?: boolean;
             value_verification?: components["schemas"]["ValueVerification"];
         };
+        /** @description Exclusive distance bounds in the dense index's native metric. Supply at least one. When both are set, min_distance must be smaller than max_distance. */
+        IndexDistanceBounds: {
+            /**
+             * Format: float
+             * @description Keep only distances strictly below this value. For cosine, 0.30 keeps similarity above 0.70.
+             */
+            max_distance?: number;
+            /**
+             * Format: float
+             * @description Keep only distances strictly above this value.
+             */
+            min_distance?: number;
+        };
         QueryRequest: {
             execution?: components["schemas"]["QueryExecution"];
             read_requirements?: components["schemas"]["ReadRequirements"];
@@ -15135,8 +15174,8 @@ export interface components {
              *     `fusion` combines them. When retrievers are present, `query` decides
              *     membership only and never scores. Replaces `full_text_search`,
              *     `full_text_index`, `semantic_search`, `embeddings`, `indexes`,
-             *     `embedding_template`, `search_effort`, `distance_under`, `distance_over`
-             *     and `graph_metric`, which remain accepted as aliases through v0.4 but may
+             *     `embedding_template`, `search_effort`, `distance_under`, `distance_over`,
+             *     `index_distance_bounds` and `graph_metric`, which remain accepted as aliases through v0.4 but may
              *     not be combined with `retrievers`. Graph operations reference a
              *     retriever's list as `$retrievers.<name>`.
              * @example {
@@ -15511,10 +15550,24 @@ export interface components {
              */
             search_before?: unknown[];
             /**
+             * @description Bounds keyed by selected dense index name for semantic_search or embeddings.
+             *     Apply before grouping, ranking and fusion. Unlisted indexes remain unbounded.
+             *     Cannot be combined with distance_under or distance_over.
+             *     With retrievers, set max_distance or min_distance directly on each semantic retriever instead.
+             * @example {
+             *       "video_visual_vectors_v2": {
+             *         "max_distance": 0.3
+             *       }
+             *     }
+             */
+            index_distance_bounds?: {
+                [key: string]: components["schemas"]["IndexDistanceBounds"];
+            };
+            /**
              * Format: float
              * @deprecated
              * @description Maximum distance threshold for semantic similarity search. Results with distance
-             *     greater than this value are excluded. Lower distances indicate higher similarity.
+             *     greater than or equal to this value are excluded. Lower distances indicate higher similarity.
              *
              *     Useful for filtering out low-confidence matches.
              * @example 0.5
@@ -15524,7 +15577,7 @@ export interface components {
              * Format: float
              * @deprecated
              * @description Minimum distance threshold for semantic similarity search. Results with distance
-             *     less than this value are excluded.
+             *     less than or equal to this value are excluded.
              *
              *     Useful for excluding near-exact duplicates or finding dissimilar documents.
              * @example 0.1
@@ -15971,6 +16024,42 @@ export interface components {
          *     when the request sets `profile: true`.
          */
         QueryProfile: {
+            /** @description Per-index dense search settings and contributions to the returned page. A zero count can also result from fusion or paging. */
+            dense_indexes?: {
+                [key: string]: {
+                    /** Format: int64 */
+                    k?: number;
+                    /** Format: float */
+                    max_distance?: number;
+                    /** Format: float */
+                    min_distance?: number;
+                    /** Format: int64 */
+                    page_hits?: number;
+                    /** @description Dense list contributions recorded at fusion for hits on this page. Omitted when fusion details are unavailable. */
+                    contributions?: {
+                        /**
+                         * Format: int64
+                         * @description One-based position on the returned page.
+                         */
+                        position: number;
+                        /**
+                         * Format: int64
+                         * @description One-based rank within this list before fusion.
+                         */
+                        rank: number;
+                        /**
+                         * Format: double
+                         * @description Raw score in the list.
+                         */
+                        score: number;
+                        /**
+                         * Format: double
+                         * @description Weighted score added by this list before reranking.
+                         */
+                        contribution: number;
+                    }[];
+                };
+            };
             /** @description Aggregation execution path, such as materialized_temporal or scan. Present when the executor reports it. */
             aggregation_execution?: string;
             /** @description Actual logical value verification work, summed across participating shards; plans describe selected physical fields and scan fallback reasons. Budgets remain per shard. */

@@ -28,6 +28,7 @@ from test_artifacts import (
     _assert_artifact_full_text_three_shards,
     _assert_extraction_changed_units,
     _assert_manifest_and_reprocess_job,
+    _assert_pdf_review_preview_and_preserve,
     _assert_terminal_pdf,
     _document_artifact_path,
     _document_units_index_config,
@@ -175,4 +176,13 @@ def test_distributed_chunk_vector_replacement(
         replicated_api,
         progressive_openai_embedder.url,
         provider=progressive_openai_embedder,
+    )
+
+
+@both_replication_backends
+def test_distributed_pdf_review_preview_and_preserve(
+    three_by_three_backup_cluster, replicated_api, pdf_ocr_e2e_server
+):
+    _assert_pdf_review_preview_and_preserve(
+        replicated_api, pdf_ocr_e2e_server, three_by_three_backup_cluster
     )

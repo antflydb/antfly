@@ -463,6 +463,7 @@ func printCorpusJSON(value any) error {
 }
 
 type corpusIndexOptions struct {
+	RecoveryModel     string
 	Embedder          map[string]any
 	InferenceSecret   string
 	SourceConnection  string
@@ -542,7 +543,20 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 			execution = map[string]any{"max_output_tokens_per_item": uint32(budget)}
 			delete(reader, "max_tokens")
 		}
-		ocr = map[string]any{"mode": "auto", "render": map[string]any{"dpi": 150}, "reader": reader}
+		ocr = map[string]any{"mode": "auto", "render": map[string]any{"dpi": 150, "resolution": "model_input"}, "reader": reader}
+		if options.RecoveryModel != "" {
+			primary, _ := reader["model"].(string)
+			if profile.Name != "pdf" || reader["provider"] != "antfly" || !pinnedReader(primary) || !pinnedReader(options.RecoveryModel) {
+				return nil, fmt.Errorf("PDF recovery requires pinned Antfly primary and recovery readers")
+			}
+			ocr["recovery_model"] = options.RecoveryModel
+			ocr["render"] = map[string]any{"dpi": 150, "resolution": "model_input", "max_dimension": 1600, "max_pixels": 2000000}
+			if execution == nil {
+				execution = map[string]any{"max_output_tokens_per_item": 8192}
+			}
+			execution["max_ocr_recovery_regions"] = 4
+			execution["batch_items"] = 1
+		}
 		if profile.Name == "images" {
 			if reader["provider"] != "antfly" {
 				return nil, fmt.Errorf("images requires an Antfly LightOnOCR-3 reader")
@@ -672,6 +686,12 @@ func corpusRawRequestWithHeaders(client *http.Client, method, endpoint string, b
 }
 
 func corpusRawRequestContext(ctx context.Context, client *http.Client, method, endpoint string, body any, headers *http.Header) ([]byte, error) {
+	return corpusRequestHeaders(ctx, client, method, endpoint, body, nil, headers)
+}
+
+var errCorpusResponseTooLarge = errors.New("response too large")
+
+func corpusRequestHeaders(ctx context.Context, client *http.Client, method, endpoint string, body any, requestHeaders http.Header, headers *http.Header) ([]byte, error) {
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -685,8 +705,17 @@ func corpusRawRequestContext(ctx context.Context, client *http.Client, method, e
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	for name, values := range requestHeaders {
+		for _, value := range values {
+			req.Header.Add(name, value)
+		}
+	}
 	req.Header.Set("User-Agent", "antfly-grepstein/1")
-	if token := os.Getenv("ANTFLY_API_KEY"); token != "" {
+	token, _ := ctx.Value(reviewCredential{}).(string)
+	if token == "" {
+		token = os.Getenv("ANTFLY_API_KEY")
+	}
+	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := client.Do(req)
@@ -697,7 +726,11 @@ func corpusRawRequestContext(ctx context.Context, client *http.Client, method, e
 	if headers != nil {
 		*headers = resp.Header.Clone()
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, (16<<20)+1))
+	maxBytes := int64(16 << 20)
+	if ctx.Value(publicPage{}) != nil {
+		maxBytes = 2 << 20
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
@@ -710,8 +743,8 @@ func corpusRawRequestContext(ctx context.Context, client *http.Client, method, e
 		}
 		return nil, &corpusHTTPError{Method: method, Path: req.URL.Path, StatusCode: resp.StatusCode, Body: data, RetryAfter: retryAfter}
 	}
-	if len(data) > 16<<20 {
-		return nil, fmt.Errorf("response from %s exceeds 16 MiB", req.URL.Path)
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w from %s (limit %d MiB)", errCorpusResponseTooLarge, req.URL.Path, maxBytes>>20)
 	}
 	return data, nil
 }
@@ -774,6 +807,9 @@ func corpusLoadCmd(args []string) error {
 		return err
 	}
 	client := &http.Client{Timeout: 10 * time.Minute}
+	if journal := os.Getenv("GREPSTEIN_REVIEW_TABLE"); journal != "" && (!reviewTableName.MatchString(journal) || !reviewTableName.MatchString(*table) || journal == *table) {
+		return errors.New("invalid journal or source table")
+	}
 	tableURL := strings.TrimRight(*endpoint, "/") + "/tables/" + url.PathEscape(*table)
 	var sourceConfig corpusConfig
 	if err = readCorpusJSON(filepath.Join(*state, "sources.json"), &sourceConfig); err != nil {
@@ -849,8 +885,18 @@ func corpusLoadCmd(args []string) error {
 		return fmt.Errorf("load checkpoint belongs to another manifest, table, server or configuration; use a separate state")
 	}
 	progress.Binding = expected
-	if progress.Complete && !*planOnly {
+	finishLoad := func() error {
+		// The manifest checkpoint precedes replay. Re-entering a completed load
+		// safely resumes review reconciliation after a crash or a write conflict.
+		if !*appendOnly && os.Getenv("GREPSTEIN_REVIEW_TABLE") != "" {
+			if err := replayReviews([]string{"-url", *endpoint, "-table", *table, "-apply"}); err != nil {
+				return err
+			}
+		}
 		return printCorpusJSON(progress)
+	}
+	if progress.Complete && !*planOnly {
+		return finishLoad()
 	}
 	var appendAbsent map[string]bool
 	if *appendOnly {
@@ -937,7 +983,7 @@ func corpusLoadCmd(args []string) error {
 			fmt.Printf("Durably submitted %d records (enrichment continues on the server)\n", progress.Records)
 		}
 	}
-	return printCorpusJSON(progress)
+	return finishLoad()
 }
 func corpusServeCmd(args []string) error {
 	flags := flag.NewFlagSet("corpus serve", flag.ContinueOnError)

@@ -55,11 +55,15 @@ pub const DocumentReadRequest = struct {
     pub const Operation = enum { lookup, manifest, manifests };
     operation: Operation,
     key_base64: []const u8,
+    credential_filter_json: ?[]const u8 = null,
     query: []const u8 = "",
     artifact_name: []const u8 = "",
 
     pub fn requireShape(self: @This()) !void {
         const limits = @import("antfly_public_limits");
+        if (self.credential_filter_json) |filter| {
+            if (self.operation != .lookup or filter.len == 0 or filter.len > limits.max_request_body_bytes) return error.InvalidArgument;
+        }
         if (self.query.len > limits.max_document_read_query_bytes) return error.InvalidArgument;
         switch (self.operation) {
             .lookup => if (self.artifact_name.len != 0) return error.InvalidArgument,
@@ -69,14 +73,20 @@ pub const DocumentReadRequest = struct {
     }
 
     pub fn encode(a: std.mem.Allocator, op: Operation, key: []const u8, query: []const u8, artifact: []const u8) ![]u8 {
+        return encodeWithFilter(a, op, key, query, artifact, "");
+    }
+
+    pub fn encodeWithFilter(a: std.mem.Allocator, op: Operation, key: []const u8, query: []const u8, artifact: []const u8, filter: []const u8) ![]u8 {
         const limits = @import("antfly_public_limits");
-        if (key.len > limits.max_internal_document_key_bytes or query.len > limits.max_document_read_query_bytes) return error.InvalidArgument;
-        try (@This(){ .operation = op, .key_base64 = "", .query = query, .artifact_name = artifact }).requireShape();
+        if (key.len > limits.max_internal_document_key_bytes) return error.InvalidArgument;
+        var request: @This() = .{ .operation = op, .key_base64 = "", .query = query, .artifact_name = artifact, .credential_filter_json = if (filter.len != 0) filter else null };
+        try request.requireShape();
         const encoder = std.base64.url_safe_no_pad.Encoder;
         const encoded = try a.alloc(u8, encoder.calcSize(key.len));
         defer a.free(encoded);
         _ = encoder.encode(encoded, key);
-        const body = try std.json.Stringify.valueAlloc(a, @This(){ .operation = op, .key_base64 = encoded, .query = query, .artifact_name = artifact }, .{});
+        request.key_base64 = encoded;
+        const body = try std.json.Stringify.valueAlloc(a, request, .{ .emit_null_optional_fields = false });
         errdefer a.free(body);
         if (body.len > limits.max_document_read_body_bytes) return error.InvalidArgument;
         return body;

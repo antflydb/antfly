@@ -4126,7 +4126,7 @@ pub const AntflyApiHandler = struct {
             }
         }
         switch (input.value.operation) {
-            .lookup => return self.internalGroupLookupKey(ctx, params.group_id, params.table_name, key, input.value.query),
+            .lookup => return self.internalGroupLookupKey(ctx, params.group_id, params.table_name, key, input.value.query, input.value.credential_filter_json orelse ""),
             .manifest => {
                 var result = self.internalGroupOperations().documentArtifactManifest(ctx.allocator, manifest_context, params.group_id, params.table_name, key, input.value.artifact_name) catch |err| return internalGroupErrorResponse(ctx, err);
                 defer result.deinit(ctx.allocator);
@@ -4147,14 +4147,15 @@ pub const AntflyApiHandler = struct {
         const key = (try decodePathParamOrBadRequest(ctx, encoded_key)) orelse
             return textResponse(ctx, 400, "invalid path parameter");
         defer ctx.allocator.free(key);
-        return self.internalGroupLookupKey(ctx, params.group_id, params.table_name, key, ctx.request.uri.query orelse "");
+        return self.internalGroupLookupKey(ctx, params.group_id, params.table_name, key, ctx.request.uri.query orelse "", "");
     }
 
     const seed_plan_max_body_bytes: usize = 64 * 1024 * 1024;
 
-    fn internalGroupLookupKey(self: *AntflyApiHandler, ctx: *httpx.Context, group_id: u64, table_name: []const u8, key: []const u8, query: []const u8) !httpx.Response {
+    fn internalGroupLookupKey(self: *AntflyApiHandler, ctx: *httpx.Context, group_id: u64, table_name: []const u8, key: []const u8, query: []const u8, credential_filter: []const u8) !httpx.Response {
         var lookup_options = http_route_helpers.parseInternalLookupOptions(ctx.allocator, query) catch return textResponse(ctx, 400, "invalid lookup options");
         defer lookup_options.deinit(ctx.allocator);
+        lookup_options.opts.credential_filter_json = credential_filter;
         if (ctx.request.method == .POST and !@import("http_routes.zig").isInternalDocumentReadPath(ctx.request.uri.path)) {
             const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
             var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
@@ -4199,7 +4200,7 @@ pub const AntflyApiHandler = struct {
             lookup_options.opts.row_policy_principal_proof = token;
             lookup_options.opts.row_policy_database = decoded_policy_database.?;
         }
-        if (lookup_options.opts.include_json_null_fields or lookup_options.opts.privacy_original or lookup_options.opts.privacy_policy_version != null or @import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(lookup_options.opts.relational_topology_json) or std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_install\"}") or
+        if (credential_filter.len != 0 or lookup_options.opts.include_json_null_fields or lookup_options.opts.privacy_original or lookup_options.opts.privacy_policy_version != null or @import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(lookup_options.opts.relational_topology_json) or std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_install\"}") or
             std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_identity\"}"))
         {
             // These controls require a service credential even on the legacy
@@ -4240,6 +4241,7 @@ pub const AntflyApiHandler = struct {
         ) catch |err| return internalLookupErrorResponse(ctx, err);
         defer result.deinit(ctx.allocator);
         try privacyFenceAck(ctx, lookup_options.opts.privacy_policy_version);
+        if (credential_filter.len != 0) try ctx.setHeader("X-Antfly-Credential-Filter-Applied", "1");
         var version_buf: [20]u8 = undefined;
         const version = try std.fmt.bufPrint(&version_buf, "{d}", .{result.version});
         try ctx.setHeader("X-Antfly-Version", version);
@@ -4685,7 +4687,8 @@ pub const AntflyApiHandler = struct {
         const pending_shards = if (result.shard_cursors.len > 0) result.shard_cursors.len else if (result.next_key != null) @as(usize, 1) else 0;
         _ = ctx.status(202);
         return ctx.json(.{
-            .reprocess = "triggered",
+            .review_preview = result.review_preview,
+            .reprocess = if (result.review_preview != null) "preview" else "triggered",
             .reprocess_status = if (pending_shards == 0) "complete" else "in_progress",
             .artifact_name = artifact_name,
             .scanned = result.scanned,
@@ -13314,7 +13317,7 @@ pub const AntflyApiHandler = struct {
             return respondOwnedContextualResponse(ctx, &response, self.api_server.alloc);
         }
 
-        var result = (self.api_server.lookupWithReadinessRetry(
+        var result = (self.api_server.lookupVisibleDocument(
             alloc,
             source,
             decoded_table_name,
@@ -13322,6 +13325,7 @@ pub const AntflyApiHandler = struct {
             lookup_opts.opts,
             consistency,
             operationContext(ctx, authenticated_identity),
+            authenticated_identity,
         ) catch |err| switch (err) {
             error.TableNotFound => {
                 binding.validateAbsence(self.api_server, alloc, operationContext(ctx, authenticated_identity)) catch |binding_err| {
@@ -13396,14 +13400,6 @@ pub const AntflyApiHandler = struct {
         };
         defer result.deinit(alloc);
 
-        const row_filter_json = try http_server_mod.resolveEffectiveRowFilterJson(alloc, authenticated_identity, decoded_table_name);
-        defer if (row_filter_json) |value| alloc.free(value);
-        if (row_filter_json) |value| {
-            if (!(try self.api_server.docJsonMatchesRowFilter(decoded_key, result.json, value))) {
-                _ = ctx.status(404);
-                return ctx.text("not found");
-            }
-        }
         try ctx.setHeader("content-type", "application/json");
         const version = try std.fmt.allocPrint(alloc, "{d}", .{result.version});
         defer alloc.free(version);
@@ -14404,7 +14400,12 @@ pub const AntflyApiHandler = struct {
         defer alloc.free(decoded_artifact_name);
         if (try self.privacyCatalogMutationBlocked(ctx, decoded_table_name, decoded_artifact_name)) |response| return response;
         const body_data = (try ctx.body()) orelse "";
-        var resp = try public_table_http.handlePutArtifactEnrichment(alloc, decoded_table_name, decoded_artifact_name, body_data, self.api_server.tableApi(tableMutationContext(ctx, &authenticated_identity)));
+        var mutation = tableMutationContext(ctx, &authenticated_identity);
+        if (ctx.header("if-none-match")) |condition| {
+            if (!std.mem.eql(u8, std.mem.trim(u8, condition, " \t"), "*")) return jsonErrorResponse(ctx, 400, "artifact creation expects If-None-Match: *");
+            mutation.create_artifact_only = true;
+        }
+        var resp = try public_table_http.handlePutArtifactEnrichment(alloc, decoded_table_name, decoded_artifact_name, body_data, self.api_server.tableApi(mutation));
         return respondOwnedApiResponse(ctx, &resp);
     }
 
@@ -24977,6 +24978,57 @@ test "httpx lake query delivery requires a transport and forwards delegated JSON
     try sink.write_fn(sink.ptr, "{}");
     try delivery.writer.?.close();
     try std.testing.expect(state.closed);
+}
+
+test "SQL catalog native document count uses metadata without crossing the scan boundary" {
+    const alloc = std.testing.allocator;
+    const schema = "{\"version\":1,\"storage_mode\":\"document\",\"default_type\":\"row\",\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"additionalProperties\":false}}}}";
+    var directory = try @import("antfly_local_sources").common_test_directory.TestDirectory.init("http-document-count");
+    defer directory.cleanup();
+    var db = try db_mod.DB.open(alloc, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.setSchemaJson(alloc, schema);
+    try db.batch(.{ .writes = &.{ .{ .key = "1", .value = "{\"id\":1}" }, .{ .key = "2", .value = "{\"id\":2}" } } });
+    const Source = @import("sql/testing/parity_sources.zig").Tables(1);
+    var source: Source = .{ .records = .{.{ .table_id = 7, .name = "docs", .schema_json = schema }}, .reads = .{table_reads.BoundTableReadSource.init("docs", 7, &db, raft_mod.read_gate.alreadyReadSafeBarrier())} };
+    var runtime = try db_mod.background_runtime.BackendRuntimeHandle.init(alloc, .{ .backend = .io_threaded });
+    defer runtime.deinit();
+    var server = ApiHttpServer.init(alloc, .{ .backend_runtime = runtime.ptr() }, .{ .ptr = &source, .vtable = &.{ .status = Source.status, .system_catalog = Source.systemCatalog, .admin_snapshot = Source.snapshot, .free_admin_snapshot = Source.freeSnapshot, .supports_query_definitions = true } }, source.source(), null);
+    defer server.deinit();
+    var handler = AntflyApiHandler{ .api_server = &server };
+    var request = try httpx.Request.init(alloc, .POST, "http://127.0.0.1/db/v1/sql");
+    defer request.deinit();
+    for ([_][]const u8{
+        "SELECT COUNT(*) FROM docs",
+        "SELECT COUNT(*) FROM docs WHERE id = 2",
+        "EXPLAIN (ANALYZE, FORMAT JSON) SELECT COUNT(*) FROM docs",
+    }, 0..) |statement, index| {
+        const body = try std.json.Stringify.valueAlloc(alloc, .{ .statement = statement }, .{});
+        defer alloc.free(body);
+        request.body = body;
+        var ctx = httpx.Context.init(alloc, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.executeSQL(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        const parsed = try std.json.parseFromSlice(sql_wire.SQLResponse, alloc, response.body.?, .{});
+        defer parsed.deinit();
+        const cell = parsed.value.rows[0][0];
+        if (index != 2) {
+            try std.testing.expectEqualStrings(if (index == 0) "2" else "1", cell.string);
+            continue;
+        }
+        const plan = try std.json.parseFromSlice(std.json.Value, alloc, cell.string, .{});
+        defer plan.deinit();
+        const nodes = plan.value.object.get("runtime").?.object.get("nodes").?.array.items;
+        for (nodes) |node| {
+            const count = node.object.get("metadata_rows") orelse continue;
+            if (count == .null) continue;
+            try std.testing.expectEqual(@as(i64, 2), count.integer);
+            try std.testing.expectEqual(@as(i64, 0), node.object.get("rows").?.integer);
+            break;
+        } else return error.ExpectedMetadataCount;
+    }
 }
 
 test "SQL catalog NUMERIC HTTP delivery preserves exact cells descriptors and NULLs" {

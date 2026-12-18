@@ -32,6 +32,21 @@ import (
 
 const testExplorerCollections = `[{"id":"pdf","label":"PDF records","table":"pdf_table","profile":"pdf"},{"id":"audio","label":"Audio recordings","table":"audio_table","profile":"transcription"}]`
 
+func TestExplorerLiveness(t *testing.T) {
+	for _, handler := range []http.Handler{
+		explorerHandler("https://example.invalid", nil),
+		explorerCollectionsHandler(collectionFixture(t, "https://example.invalid"), nil, "", nil),
+	} {
+		for _, route := range []string{"/healthz", "/api/health"} {
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, route, nil))
+			if w.Code != http.StatusOK || w.Body.String() != "ok" {
+				t.Fatalf("%s returned %d %q", route, w.Code, w.Body.String())
+			}
+		}
+	}
+}
+
 func collectionFixture(t *testing.T, endpoint string) []explorerCollection {
 	t.Helper()
 	c, err := parseExplorerCollections(endpoint, "ignored", testExplorerCollections)
@@ -54,6 +69,7 @@ func TestExplorerCollectionsRejectUnscopedConfiguration(t *testing.T) {
 }
 func TestExplorerCollectionSearchBoundsScopeAndTiming(t *testing.T) {
 	t.Setenv("ANTFLY_API_KEY", "read-only-fixture")
+	t.Setenv("GREPSTEIN_REVIEW_API_KEY", "writer")
 	var requests atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -65,6 +81,9 @@ func TestExplorerCollectionSearchBoundsScopeAndTiming(t *testing.T) {
 		}
 		var payload map[string]any
 		json.NewDecoder(r.Body).Decode(&payload)
+		if data, _ := json.Marshal(payload); strings.Contains(string(data), "text_regions") {
+			t.Error("eager geometry")
+		}
 		if payload["limit"] != float64(10) {
 			t.Error("combined source result bound changed")
 		}
@@ -181,6 +200,12 @@ func TestAudioOriginalRangeHeadAndProfileBoundaries(t *testing.T) {
 			res.Header.Set("Content-Length", "100")
 			return res, nil
 		}
+		if r.Header.Get("Range") == "bytes=200-" {
+			res := response(416, "private")
+			res.Header.Set("Content-Length", "7")
+			res.Header.Set("Content-Range", "bytes */100")
+			return res, nil
+		}
 		if r.Header.Get("Range") != "bytes=2-5" {
 			t.Error("audio seek range lost")
 		}
@@ -210,12 +235,18 @@ func TestAudioOriginalRangeHeadAndProfileBoundaries(t *testing.T) {
 	if out.Code != 416 || reads.Load() != 2 {
 		t.Fatal("multipart range accepted")
 	}
+	req.Header.Set("Range", "bytes=200-")
+	out = httptest.NewRecorder()
+	h.ServeHTTP(out, req)
+	if out.Code != 416 || out.Body.Len() != 0 || out.Header().Get("Content-Length") != "" || out.Header().Get("Content-Range") != "bytes */100" {
+		t.Fatal("invalid unsatisfied range response", out)
+	}
 	for _, bad := range []string{strings.Replace(source, ".m4a", ".pdf", 1), strings.Replace(source, "private-originals", "another-bucket", 1), strings.Replace(source, "generation=123", "generation=123&generation=456", 1)} {
 		source = bad
 		req.Header.Del("Range")
 		out = httptest.NewRecorder()
 		h.ServeHTTP(out, req)
-		if out.Code != 404 || reads.Load() != 2 {
+		if out.Code != 404 || reads.Load() != 3 {
 			t.Fatal("source escaped audio profile")
 		}
 	}
@@ -227,7 +258,7 @@ func TestProfileMediaTypesAndGraphLimits(t *testing.T) {
 			t.Error("incorrect media profile", ext)
 		}
 	}
-	payload, err := explorerProfileQuery("hello", "graph", "transcription")
+	payload, err := explorerCollection{Profile: "transcription"}.query("hello", "graph")
 	if err != nil || payload["limit"] != 8 {
 		t.Fatal("graph root bound changed")
 	}
@@ -277,7 +308,7 @@ func TestExplorerGraphChecksConfigurationBeforeEmptyAnchors(t *testing.T) {
 					}
 				}))
 				defer upstream.Close()
-				var handler http.Handler = explorerCollectionHandler(upstream.URL+"/tables/pdf_table", "pdf", upstream.Client(), "", nil)
+				var handler http.Handler = explorerCollection{tableURL: upstream.URL + "/tables/pdf_table", Profile: "pdf"}.handler(upstream.Client(), "", nil)
 				if aggregate {
 					handler = explorerCollectionsHandler(collectionFixture(t, upstream.URL), upstream.Client(), "", nil)
 				}
@@ -293,6 +324,127 @@ func TestExplorerGraphChecksConfigurationBeforeEmptyAnchors(t *testing.T) {
 					t.Fatalf("status=%d lookups=%d queries=%d", out.Code, lookups.Load(), queries.Load())
 				}
 			})
+		}
+	}
+}
+
+func TestExplorerCollectionIndexIsolation(t *testing.T) {
+	t.Setenv("GREPSTEIN_TEXT_INDEX", "global_should_never_apply")
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		want := map[string]string{"/tables/pdf_table/query": "document_search", "/tables/audio_table/query": corpusTextIndex}[r.URL.Path]
+		if want == "" || body["full_text_index"] != want {
+			t.Errorf("%s got %v want %s", r.URL.Path, body["full_text_index"], want)
+		}
+		fmt.Fprint(w, `{"responses":[{"hits":{"hits":[]}}]}`)
+	}))
+	defer upstream.Close()
+	raw := strings.Replace(testExplorerCollections, `"profile":"pdf"`, `"profile":"pdf","text_index":"document_search"`, 1)
+	cs, err := parseExplorerCollections(upstream.URL, "ignored", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := explorerCollectionsHandler(cs, upstream.Client(), "", nil)
+	for _, path := range []string{"/api/collections", "/api/search?q=x&collection=pdf&text_index=override", "/api/search?q=x&collection=all&mode=text&full_text_index=override"} {
+		out := httptest.NewRecorder()
+		h.ServeHTTP(out, httptest.NewRequest("GET", path, nil))
+		if out.Code != 200 || strings.Contains(out.Body.String(), "document_search") {
+			t.Fatal(path, out.Code, out.Body.String())
+		}
+	}
+	if calls.Load() != 3 {
+		t.Fatal(calls.Load())
+	}
+	for _, mode := range []string{"graph", "semantic"} {
+		body, err := cs[0].query("x", mode)
+		if err != nil || body["full_text_index"] == "document_search" {
+			t.Fatal(mode, err)
+		}
+	}
+	for _, bad := range []string{"../other", "_private", "enrichments", "resolvers", strings.Repeat("a", 129)} {
+		if _, err := parseExplorerCollections(upstream.URL, "ignored", strings.Replace(raw, "document_search", bad, 1)); err == nil {
+			t.Error("accepted", bad)
+		}
+	}
+}
+
+func TestPageRegions(t *testing.T) {
+	version := strings.Repeat("a", 64) + ":1"
+	revision := "1"
+	queries := 0
+	var stale atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			w.Header().Set("X-Antfly-Version", revision)
+			fmt.Fprintf(w, `{"version":%q,"metadata":{"page_start":10,"page_end":11,"original_pages":11},"mime_type":"application/pdf"}`, version)
+			return
+		}
+		queries++
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		raw, _ := json.Marshal(body)
+		if !strings.Contains(string(raw), `"index_alias":"document_search"`) {
+			t.Error("alias missing")
+		}
+		if queries%2 == 1 {
+			if strings.Contains(string(raw), "text_regions") {
+				t.Error("large cursor projection")
+			}
+			fmt.Fprint(w, `{"responses":[{"status":200,"remote_snapshot":"pin","hits":{"hits":[{"_sort":["a","b"]}]}}]}`)
+			return
+		}
+		if body["remote_snapshot"] != "pin" || body["search_after"] == nil {
+			t.Error("lost cursor")
+		}
+		if stale.Load() {
+			revision = "2"
+		}
+		fmt.Fprint(w, `{"responses":[{"status":200,"remote_snapshot":"pin","hits":{"hits":[{"hierarchy":{"artifact":{"name":"units"}},"_source":{"text":"private transcript","provenance":{"page_number":2,"page_bbox":[0,0,5,5],"text_regions":[{"bbox":[1,1,2,2],"text":"private"}]}}}]}}]}`)
+	}))
+	defer server.Close()
+	c := explorerCollection{Profile: "pdf", tableURL: server.URL, TextIndex: "document_search"}
+	adminRequest := httptest.NewRequest("GET", "/api/page-regions?id=x&page=11&artifact=units&version="+version, nil)
+	adminResult := httptest.NewRecorder()
+	c.handler(server.Client(), "", nil).ServeHTTP(adminResult, adminRequest.WithContext(context.WithValue(adminRequest.Context(), iapIdentity{}, "engineer@antfly.io")))
+	if adminResult.Code != 200 || !strings.Contains(adminResult.Body.String(), "private transcript") {
+		t.Fatal(adminResult.Body.String())
+	}
+	for i, want := range []int{200, 409, 409} {
+		artifact := []string{"units", "old", "units"}[i]
+		w := httptest.NewRecorder()
+		c.handler(server.Client(), "", nil).ServeHTTP(w, httptest.NewRequest("GET", "/api/page-regions?id=x&page=11&artifact="+artifact+"&version="+version, nil))
+		if w.Code != want || strings.Contains(w.Body.String(), "private") || want == 200 && !strings.Contains(w.Body.String(), "bbox") {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		stale.Store(i == 1)
+	}
+}
+
+func TestDensePageGeometry(t *testing.T) {
+	var g pageGeometry
+	if err := json.Unmarshal([]byte(`{"text_regions":[`+strings.Repeat(`{"bbox":[1,2,3,4]},`, 5000)+`{}]}`), &g); err != nil || len(g.Regions) != 128 {
+		t.Fatal(err, len(g.Regions))
+	}
+}
+
+func TestPageRegionsUnavailable(t *testing.T) {
+	for _, code := range []int{404, 503, 200} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(code); fmt.Fprint(w, `{}`) }))
+		c := explorerCollection{Profile: "pdf", tableURL: server.URL}
+		w := httptest.NewRecorder()
+		c.pageRegions(server.Client())(w, httptest.NewRequest("GET", "/?id=x&page=1&version="+strings.Repeat("f", 64)+":1", nil))
+		server.Close()
+		want := 502
+		if code == 404 {
+			want = 409
+		}
+		if w.Code != want {
+			t.Fatal(code, w.Code)
 		}
 	}
 }

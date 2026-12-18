@@ -125,7 +125,7 @@ fn appendReplayArtifactsForHint(
                 internal_keys.isResolutionArtifactKey(key),
             .promotion => internal_keys.isResolutionArtifactKey(key),
             .full_text, .algebraic => internal_keys.isAssetArtifactKey(key),
-            .enrichment => false,
+            .enrichment => internal_keys.isAssetReprocessReceiptKey(key),
         };
         if (keep) try out.append(alloc, key);
     }
@@ -149,6 +149,7 @@ fn encodeReplayPayloadForHint(
     switch (hint) {
         .enrichment => {
             filtered.changed_doc_keys = record.changed_doc_keys;
+            filtered.changed_artifact_keys = artifact_keys.items;
         },
         .full_text => {
             filtered.changed_doc_keys = record.changed_doc_keys;

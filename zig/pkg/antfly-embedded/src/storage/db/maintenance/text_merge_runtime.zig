@@ -1447,6 +1447,7 @@ fn consumeTestStartFailure() bool {
 }
 
 fn isRecoverableMergeAdmissionError(err: anyerror) bool {
+    if (index_manager_mod.IndexManager.isTextMergeContention(err)) return true;
     return switch (err) {
         error.ResourceBudgetExceeded,
         error.PersistentDescriptorAdmissionExhausted,

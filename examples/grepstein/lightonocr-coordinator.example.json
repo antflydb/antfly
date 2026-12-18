@@ -25,18 +25,6 @@
     }
   },
   "readers": {
-    "document/ocr-verifier": {
-      "provider": "antfly",
-      "model": "google/gemma-4-E2B-it-qat-q4_0-gguf:gguf:Q4_0@675cff42a74c774d6cb76f76d8eacb49b48c9b93",
-      "url": "http://127.0.0.1:18971/ai/v1",
-      "max_tokens": 8192
-    },
-    "document/ocr-fallback": {
-      "provider": "antfly",
-      "model": "google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0@4b4a2c1d584be7264f87aac328a1bc739ce81b6c",
-      "url": "http://127.0.0.1:18971/ai/v1",
-      "max_tokens": 512
-    },
     "document/ocr-fast": {
       "provider": "antfly",
       "model": "lightonai/LightOnOCR-3-0.8B:safetensors@36d8636925327c671bd8e479c517a004f7566bd9",

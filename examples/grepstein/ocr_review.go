@@ -1,0 +1,541 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"reflect"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+// Decisions and the page projection share a transaction. The journal lives in
+// a regular Antfly table outside the replaceable document and artifact rows.
+type reviewFragment struct {
+	Text string    `json:"text"`
+	Box  []float64 `json:"bbox"`
+}
+
+// encoding/json accepts null into a float64 as zero. A missing coordinate
+// must never become a valid top or left edge.
+func (fragment *reviewFragment) UnmarshalJSON(raw []byte) error {
+	var value struct {
+		Text string     `json:"text"`
+		Box  []*float64 `json:"bbox"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&value); err != nil {
+		return err
+	}
+	if len(value.Box) != 4 {
+		return errors.New("expected four coordinates")
+	}
+	fragment.Text = value.Text
+	fragment.Box = make([]float64, 4)
+	for i, v := range value.Box {
+		if v == nil {
+			return errors.New("missing coordinate")
+		}
+		fragment.Box[i] = *v
+	}
+	return nil
+}
+
+type reviewCommand struct {
+	Action    string           `json:"action"`
+	Version   string           `json:"version"`
+	Row       string           `json:"row_version"`
+	Previous  string           `json:"previous"`
+	Fragments []reviewFragment `json:"fragments"`
+}
+type reviewEvent struct {
+	reviewCommand
+	ID       string `json:"id"`
+	Page     int    `json:"page"`
+	Reviewer string `json:"reviewer"`
+	Event    string `json:"event"`
+	At       string `json:"at"`
+}
+
+func (event reviewEvent) identity(table string) string {
+	event.Event, event.At = "", ""
+	canonical, _ := json.Marshal([]any{table, event})
+	return reviewHash(canonical)
+}
+
+func reviewHash(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
+
+var reviewTableName = explorerTableName
+var reviewVersion = regexp.MustCompile("^[0-9a-f]{64}:[1-9][0-9]*$")
+var reviewDigest = regexp.MustCompile("^[0-9a-f]{64}$")
+
+func reviewPrincipal(auth string) string {
+	var reviewers map[string]string
+	if !strings.HasPrefix(auth, "Bearer ") || len(auth) < 39 || json.Unmarshal([]byte(os.Getenv("GREPSTEIN_REVIEWERS")), &reviewers) != nil {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(auth[7:]))
+	principal := ""
+	for name, digest := range reviewers {
+		d, err := hex.DecodeString(digest)
+		if err != nil || len(d) != 32 || strings.TrimSpace(name) == "" || len(name) > 256 {
+			return ""
+		}
+		if subtle.ConstantTimeCompare(d, sum[:]) == 1 {
+			if principal != "" {
+				return ""
+			}
+			principal = name
+		}
+	}
+	return principal
+}
+
+func (event reviewEvent) projection(first int) (map[string]any, bool) {
+	if len(event.Fragments) > 256 {
+		return nil, false
+	}
+	var lines []string
+	var regions []any
+	end := 0
+	for _, f := range event.Fragments {
+		b := f.Box
+		if strings.TrimSpace(f.Text) == "" || strings.IndexFunc(f.Text, unicode.IsControl) >= 0 || len(b) != 4 || b[0] < 0 || b[1] < 0 || b[2] > 1 || b[3] > 1 || b[0] >= b[2] || b[1] >= b[3] {
+			return nil, false
+		}
+		if end != 0 {
+			end++
+		}
+		start := end
+		end += len(f.Text)
+		if end > 65536 {
+			return nil, false
+		}
+		lines = append(lines, f.Text)
+		regions = append(regions, map[string]any{"span": []int{start, end}, "bbox": b})
+	}
+	return map[string]any{"text": strings.Join(lines, "\n"), "location": map[string]any{"page_number": event.Page - first + 1, "original_page": event.Page, "coverage": "partial", "reviewer": event.Reviewer, "source_version": event.Version, "coordinate_space": "normalized_display_top_left", "regions": regions, "decision": event.Event}}, true
+}
+
+type reviewCredential struct{}
+
+func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
+	endpoint, encoded, ok := strings.Cut(tableURL, "/tables/")
+	table, _ := url.PathUnescape(encoded)
+	journal := os.Getenv("GREPSTEIN_REVIEW_TABLE")
+	if !ok || (os.Getenv("GREPSTEIN_REVIEWERS") == "" && os.Getenv("GREPSTEIN_IAP_AUDIENCE") == "") || !reviewTableName.MatchString(journal) || journal == table || table == "" {
+		return nil
+	}
+	// Neither the reviewer key nor correction bodies may follow redirects.
+	if client == nil {
+		client = http.DefaultClient
+	}
+	reviewerClient := *client
+	reviewerClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client = &reviewerClient
+	ledger := endpoint + "/tables/" + journal
+	scope := "ocr:" + reviewHash([]byte(table)) + ":"
+	queue := scope + "queue:"
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" && r.Method != "POST" {
+			w.WriteHeader(405)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		auth := r.Header.Get("Authorization")
+		if token := r.Header.Get("X-Grepstein-Reviewer"); token != "" {
+			auth = "Bearer " + token
+		}
+		reviewer := iapActor(r.Context())
+		if reviewer == "" && os.Getenv("GREPSTEIN_IAP_AUDIENCE") == "" {
+			reviewer = reviewPrincipal(auth)
+		}
+		if reviewer == "" {
+			http.Error(w, "Review access required", 401)
+			return
+		}
+		if writer := os.Getenv("GREPSTEIN_REVIEW_API_KEY"); writer != "" {
+			r = r.WithContext(context.WithValue(r.Context(), reviewCredential{}, writer))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fail := func() { http.Error(w, "Cannot verify review state. Reload before retrying.", 502) }
+		conflict := func() { http.Error(w, "Source or decision changed. Refresh the page.", 409) }
+		q := r.URL.Query()
+		if r.Method == "GET" && q.Get("queue") == "1" {
+			cursor := q.Get("cursor")
+			if cursor != "" && !reviewDigest.MatchString(cursor) {
+				http.Error(w, "Invalid cursor", 400)
+				return
+			}
+			raw, err := corpusRawRequestContext(r.Context(), client, "POST", ledger+"/documents", map[string]any{"from": queue + cursor, "to": strings.TrimSuffix(queue, ":") + ";", "exclusive_to": true, "fields": []string{"id", "page", "version"}, "limit": 50}, nil)
+			if err != nil {
+				fail()
+				return
+			}
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			items := []json.RawMessage{}
+			next := ""
+			for {
+				var row json.RawMessage
+				if err := dec.Decode(&row); err == io.EOF {
+					break
+				} else if err != nil {
+					fail()
+					return
+				}
+				var item struct {
+					Key string `json:"_id"`
+				}
+				if json.Unmarshal(row, &item) != nil || !strings.HasPrefix(item.Key, queue) || !reviewDigest.MatchString(strings.TrimPrefix(item.Key, queue)) {
+					fail()
+					return
+				}
+				next = strings.TrimPrefix(item.Key, queue)
+				items = append(items, row)
+			}
+			if len(items) < 50 {
+				next = ""
+			}
+			json.NewEncoder(w).Encode(map[string]any{"items": items, "cursor": next})
+			return
+		}
+		id := q.Get("id")
+		page, err := strconv.Atoi(q.Get("page"))
+		if err != nil || page < 1 || len(id) > 1024 || id == "" || id == "." || id == ".." || !utf8.ValidString(id) {
+			http.Error(w, "Invalid page", 400)
+			return
+		}
+		lookup := func(base, key string, value any) (string, error) {
+			var h http.Header
+			target := base + "/documents/" + url.PathEscape(key)
+			if base == tableURL {
+				target += "?fields=version,metadata,mime_type"
+			}
+			raw, e := corpusRequestHeaders(r.Context(), client, "GET", target, nil, nil, &h)
+			var apiErr *corpusHTTPError
+			if errors.As(e, &apiErr) && apiErr.StatusCode == 404 {
+				return "0", nil
+			}
+			if e != nil {
+				return "", e
+			}
+			v := h.Get("X-Antfly-Version")
+			if n, e := strconv.ParseUint(v, 10, 64); e != nil || n == 0 {
+				return "", errors.New("missing version")
+			}
+			return v, json.Unmarshal(raw, value)
+		}
+		var doc reviewSource
+		version, err := lookup(tableURL, id, &doc)
+		if err != nil {
+			fail()
+			return
+		}
+		first, validPage := doc.window(page)
+		if !validPage {
+			conflict()
+			return
+		}
+		binding, _ := json.Marshal([]any{table, id, doc.Version, page})
+		key := reviewHash(binding)
+		headKey := scope + "head:" + key
+		var head reviewEvent
+		headVersion, err := lookup(ledger, headKey, &head)
+		valid := func(e reviewEvent) bool {
+			return e.ID == id && e.Page == page && e.Version == doc.Version && e.Event == e.identity(table)
+		}
+		if err != nil || headVersion != "0" && !valid(head) {
+			fail()
+			return
+		}
+		if r.Method == "GET" {
+			if event := q.Get("event"); event != "" {
+				if !reviewDigest.MatchString(event) {
+					http.Error(w, "Invalid event", 400)
+					return
+				}
+				var historical reviewEvent
+				if v, err := lookup(ledger, scope+"event:"+event, &historical); err != nil || v == "0" || !valid(historical) || historical.Event != event {
+					http.NotFound(w, r)
+					return
+				}
+				head = historical
+			}
+			json.NewEncoder(w).Encode(map[string]any{"version": doc.Version, "row_version": version, "decision": head})
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256<<10))
+		var cmd reviewCommand
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.DisallowUnknownFields()
+		if err != nil || !utf8.Valid(body) || decoder.Decode(&cmd) != nil || decoder.Decode(new(any)) != io.EOF {
+			http.Error(w, "Invalid review or source version", 400)
+			return
+		}
+		if cmd.Version != doc.Version {
+			conflict()
+			return
+		}
+		event := reviewEvent{reviewCommand: cmd, ID: id, Page: page, Reviewer: reviewer}
+		event.Event = event.identity(table)
+		event.At = time.Now().UTC().Format(time.RFC3339Nano)
+		if event.Event == head.Event {
+			json.NewEncoder(w).Encode(head)
+			return
+		}
+		if cmd.Row != version || cmd.Previous != head.Event {
+			conflict()
+			return
+		}
+		eventKey := scope + "event:" + event.Event
+		writes := map[string]any{"inserts": map[string]any{headKey: event, eventKey: event}}
+		tables := map[string]any{journal: writes}
+		switch cmd.Action {
+		case "queue":
+			if len(cmd.Fragments) != 0 || head.Event != "" {
+				conflict()
+				return
+			}
+			writes["inserts"].(map[string]any)[queue+key] = map[string]any{"id": id, "page": page, "version": cmd.Version}
+		case "publish", "withdraw":
+			if cmd.Action == "publish" && len(cmd.Fragments) == 0 || cmd.Action == "withdraw" && (len(cmd.Fragments) != 0 || head.Action != "publish") {
+				http.Error(w, "Invalid decision", 400)
+				return
+			}
+			value, ok := event.projection(first)
+			if !ok {
+				http.Error(w, "Invalid fragments", 400)
+				return
+			}
+			path := "ocr_reviews.v" + reviewHash([]byte(cmd.Version)) + ".p" + strconv.Itoa(page)
+			op := map[string]any{"op": "$set", "path": path, "value": value}
+			if cmd.Action == "withdraw" {
+				op = map[string]any{"op": "$unset", "path": path}
+			}
+			tables[table] = map[string]any{"transforms": []any{map[string]any{"key": id, "upsert": false, "operations": []any{op}}}}
+			if head.Action == "queue" {
+				writes["deletes"] = []string{queue + key}
+			}
+		default:
+			http.Error(w, "Unknown review action", 400)
+			return
+		}
+		guard := func(t, k, v string) map[string]string { return map[string]string{"table": t, "key": k, "version": v} }
+		raw, err := corpusRequestWithContext(r.Context(), client, "POST", endpoint+"/transactions/commit", map[string]any{"sync_level": "write", "tables": tables, "read_set": []any{guard(table, id, version), guard(journal, headKey, headVersion), guard(journal, eventKey, "0")}})
+		var result struct {
+			Status string `json:"status"`
+		}
+		var httpErr *corpusHTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode == 409 {
+			conflict()
+			return
+		}
+		if err != nil || json.Unmarshal(raw, &result) != nil {
+			fail()
+			return
+		}
+		switch result.Status {
+		case "committed":
+			json.NewEncoder(w).Encode(event)
+		case "committed_visibility_pending", "committed_recovery_pending", "committed_repair_required":
+			w.Header().Set("X-Antfly-Commit-Status", result.Status)
+			w.WriteHeader(202)
+			json.NewEncoder(w).Encode(event)
+		case "aborted":
+			conflict()
+		default:
+			fail()
+		}
+	}
+}
+
+type reviewSource struct {
+	Version  string `json:"version"`
+	Mime     string `json:"mime_type"`
+	Metadata struct {
+		First int `json:"page_start"`
+		Last  int `json:"page_end"`
+		Total int `json:"original_pages"`
+	} `json:"metadata"`
+	Reviews map[string]map[string]json.RawMessage `json:"ocr_reviews"`
+}
+
+func (doc reviewSource) window(page int) (int, bool) {
+	first, last := doc.Metadata.First, doc.Metadata.Last
+	if first == 0 && last == 0 {
+		first, last = 1, doc.Metadata.Total
+	}
+	return first, doc.Mime == "application/pdf" && reviewVersion.MatchString(doc.Version) && first >= 1 && page >= first && page <= last && last <= doc.Metadata.Total
+}
+
+// Walk only page heads, in bounded batches independent of corpus size and
+// revision history. A concurrent edit invalidates the transaction read set.
+func replayReviews(args []string) error {
+	f := flag.NewFlagSet("replay-reviews", flag.ContinueOnError)
+	endpoint := f.String("url", DefaultAntflyURL, "Antfly API")
+	table := f.String("table", "grepstein_corpus", "Physical source table")
+	apply := f.Bool("apply", false, "Restore missing projections")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	journal := os.Getenv("GREPSTEIN_REVIEW_TABLE")
+	if !reviewTableName.MatchString(journal) || !reviewTableName.MatchString(*table) || journal == *table {
+		return errors.New("invalid journal or source table")
+	}
+	client := &http.Client{Timeout: time.Minute}
+	base := strings.TrimRight(*endpoint, "/")
+	ledger := base + "/tables/" + journal
+	source := base + "/tables/" + *table
+	prefix := "ocr:" + reviewHash([]byte(*table)) + ":head:"
+	from := prefix
+	missing, stale, restored := 0, 0, 0
+	for {
+		raw, err := corpusRawRequest(client, "POST", ledger+"/documents", map[string]any{"from": from, "to": strings.TrimSuffix(prefix, ":") + ";", "exclusive_to": true, "fields": []string{"action"}, "limit": 16})
+		if err != nil {
+			return err
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		count := 0
+		for {
+			var item struct {
+				Key    string `json:"_id"`
+				Action string `json:"action"`
+			}
+			if err := dec.Decode(&item); err == io.EOF {
+				break
+			} else if err != nil {
+				return err
+			}
+			if item.Key <= from || !strings.HasPrefix(item.Key, prefix) {
+				return errors.New("review cursor failed to advance")
+			}
+			count++
+			from = item.Key
+			if item.Action == "queue" {
+				continue
+			}
+			data, hv, err := lookupCorpusGraphVersion(client, ledger, item.Key, "")
+			if err != nil {
+				return err
+			}
+			var event reviewEvent
+			if json.Unmarshal(data, &event) != nil || event.Event != event.identity(*table) || !reviewVersion.MatchString(event.Version) {
+				return errors.New("invalid review head")
+			}
+			if event.Action != "publish" && event.Action != "withdraw" {
+				return errors.New("invalid review action")
+			}
+			binding, _ := json.Marshal([]any{*table, event.ID, event.Version, event.Page})
+			if item.Key != prefix+reviewHash(binding) {
+				return errors.New("review belongs to another source")
+			}
+			path := "ocr_reviews.v" + reviewHash([]byte(event.Version)) + ".p" + strconv.Itoa(event.Page)
+			doc, rv, err := lookupCorpusGraphVersion(client, source, event.ID, "version,metadata,mime_type,ocr_reviews")
+			var apiErr *corpusHTTPError
+			if errors.As(err, &apiErr) && apiErr.StatusCode == 404 {
+				stale++
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			var current reviewSource
+			if err := json.Unmarshal(doc, &current); err != nil {
+				return err
+			}
+			first, valid := current.window(event.Page)
+			if !valid || current.Version != event.Version {
+				stale++
+				continue
+			}
+			prior := current.Reviews["v"+reviewHash([]byte(event.Version))]["p"+strconv.Itoa(event.Page)]
+			if prior != nil {
+				var projected struct{ Location struct{ Decision string } }
+				if json.Unmarshal(prior, &projected) != nil || projected.Location.Decision == "" {
+					stale++
+					continue
+				}
+				if !reviewDigest.MatchString(projected.Location.Decision) {
+					stale++
+					continue
+				}
+				if event.Action == "publish" && projected.Location.Decision == event.Event {
+					// A full-row import may retain the event ID but corrupt the
+					// projection. Compare its content independently of JSON order.
+					expected, ok := event.projection(first)
+					if !ok {
+						return errors.New("invalid review fragments")
+					}
+					encoded, err := json.Marshal(expected)
+					if err != nil {
+						return err
+					}
+					var want, got any
+					if json.Unmarshal(encoded, &want) == nil && json.Unmarshal(prior, &got) == nil && reflect.DeepEqual(want, got) {
+						continue
+					}
+				}
+			} else if event.Action == "withdraw" {
+				continue
+			}
+			missing++
+			if !*apply {
+				continue
+			}
+			value, ok := event.projection(first)
+			if !ok {
+				return errors.New("invalid review fragments")
+			}
+			operation := map[string]any{"op": "$set", "path": path, "value": value}
+			if event.Action == "withdraw" {
+				operation = map[string]any{"op": "$unset", "path": path}
+			}
+			batch := map[string]any{"transforms": []any{map[string]any{"key": event.ID, "upsert": false, "operations": []any{operation}}}}
+			tx := map[string]any{"sync_level": "write", "tables": map[string]any{*table: batch}, "read_set": []any{map[string]string{"table": *table, "key": event.ID, "version": rv}, map[string]string{"table": journal, "key": item.Key, "version": hv}}}
+			out, err := corpusRequest(client, "POST", base+"/transactions/commit", tx)
+			if err != nil {
+				return err
+			}
+			var result struct{ Status string }
+			if json.Unmarshal(out, &result) != nil || result.Status != "committed" {
+				return fmt.Errorf("review replay requires observation at %s (%s)", item.Key, result.Status)
+			}
+			restored++
+		}
+		if count < 16 {
+			break
+		}
+	}
+	fmt.Fprintf(os.Stderr, "missing=%d restored=%d stale_or_unmanaged=%d\n", missing, restored, stale)
+	return nil
+}

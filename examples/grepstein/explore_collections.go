@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 
@@ -30,19 +31,28 @@ import (
 )
 
 type explorerCollection struct {
-	ID       string `json:"id"`
-	Label    string `json:"label"`
-	Table    string `json:"table"`
-	Profile  string `json:"profile"`
-	tableURL string
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	Table     string `json:"table"`
+	Profile   string `json:"profile"`
+	TextIndex string `json:"text_index,omitempty"`
+	tableURL  string
 }
 
 func (c explorerCollection) public() map[string]string {
-	return map[string]string{"id": c.ID, "label": c.Label, "profile": c.Profile}
+	m := map[string]string{"id": c.ID, "label": c.Label, "profile": c.Profile}
+	if c.Profile == "pdf" && reviewHandler(c.tableURL, nil) != nil {
+		m["reviews"] = "enabled"
+	}
+	return m
 }
 
 var explorerCollectionID = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 var explorerTableName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+
+func validExplorerIndex(name string) bool {
+	return explorerTableName.MatchString(name) && name != "enrichments" && name != "resolvers"
+}
 
 func parseExplorerCollections(endpoint, table, raw string) ([]explorerCollection, error) {
 	u, err := url.Parse(endpoint)
@@ -68,8 +78,14 @@ func parseExplorerCollections(endpoint, table, raw string) ([]explorerCollection
 	ids, tables := map[string]bool{}, map[string]bool{}
 	for i := range cs {
 		c := &cs[i]
+		if c.Table == os.Getenv("GREPSTEIN_REVIEW_TABLE") {
+			return nil, fmt.Errorf("review journal cannot be an explorer collection")
+		}
 		if !explorerCollectionID.MatchString(c.ID) || c.ID == "all" || ids[c.ID] || !explorerTableName.MatchString(c.Table) || tables[c.Table] {
 			return nil, fmt.Errorf("invalid or duplicate collection ID/table")
+		}
+		if c.TextIndex != "" && !validExplorerIndex(c.TextIndex) {
+			return nil, fmt.Errorf("invalid text_index for collection %s", c.ID)
 		}
 		if c.Profile == "" {
 			return nil, fmt.Errorf("collection %s requires an explicit processing profile", c.ID)
@@ -88,9 +104,16 @@ func parseExplorerCollections(endpoint, table, raw string) ([]explorerCollection
 	}
 	return cs, nil
 }
+func hasQueryErrors(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	return len(b) > 0 && string(b) != "null" && string(b) != "[]" && string(b) != "false"
+}
 func explorerProvenanceFields(profile string) []string {
 	if profile == "transcription" {
 		return []string{"provenance.start_time_ms", "provenance.end_time_ms", "provenance.transcript_spans", "provenance.speaker"}
+	}
+	if profile == "pdf" {
+		return []string{"provenance.page_number", "provenance.quality", "provenance.reader_model", "provenance.reader_revision", "provenance.method", "provenance.extraction_warning", "provenance.page_bbox"}
 	}
 	return []string{"provenance.page_number"}
 }
@@ -100,7 +123,7 @@ func explorerProvenanceFields(profile string) []string {
 func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bucket string, storageClient func(context.Context) (*http.Client, error)) http.Handler {
 	handlers := map[string]http.Handler{}
 	for _, c := range cs {
-		handlers[c.ID] = explorerCollectionHandler(c.tableURL, c.Profile, client, bucket, storageClient)
+		handlers[c.ID] = c.handler(client, bucket, storageClient)
 	}
 	selectCollections := func(id string) ([]explorerCollection, error) {
 		if id == "" || id == "all" {
@@ -137,10 +160,15 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 			}
 			payloads := make([]map[string]any, len(selected))
 			for i, c := range selected {
-				payloads[i], err = explorerProfileQuery(q, mode, c.Profile)
+				payloads[i], err = c.query(q, mode)
 				if err != nil {
 					http.Error(w, err.Error(), 400)
 					return
+				}
+				if page, ok := r.Context().Value(publicPage{}).(int); ok {
+					payloads[i]["offset"] = page * (20 / len(selected))
+					payloads[i]["fields"] = []string{"title", "version", "metadata.page_start", "metadata.page_end", "metadata.original_pages"}
+					payloads[i]["timeout_ms"] = 15000
 				}
 				if payloads[i]["limit"].(int) > 20/len(selected) {
 					payloads[i]["limit"] = 20 / len(selected)
@@ -165,7 +193,7 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 					if response == nil {
 						return fmt.Errorf("invalid query response")
 					}
-					if failures := bytes.TrimSpace(response["errors"]); len(failures) > 0 && !bytes.Equal(failures, []byte("null")) && !bytes.Equal(failures, []byte("[]")) {
+					if hasQueryErrors(response["errors"]) {
 						return fmt.Errorf("native query failed")
 					}
 					groups := []map[string]json.RawMessage{response}
@@ -187,6 +215,18 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 						if _, ok := g["hits"]; !ok {
 							return fmt.Errorf("missing query hits")
 						}
+						if _, public := r.Context().Value(publicPage{}).(int); public {
+							if len(groups) != 1 || g["status"] != nil && string(g["status"]) != "200" || hasQueryErrors(g["errors"]) {
+								return fmt.Errorf("incomplete public response")
+							}
+							clean, err := publicHits(g["hits"], payloads[i]["limit"].(int))
+							if err != nil {
+								return err
+							}
+							clear(g)
+							g["hits"] = clean
+						}
+						delete(g, "responses") // Native responses repeat the same hits per shard.
 						g["collection"], _ = json.Marshal(c.public())
 					}
 					results[i] = groups
@@ -205,7 +245,7 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 			json.NewEncoder(w).Encode(map[string]any{"responses": groups})
 			return
 		}
-		if r.URL.Path == "/pdf" || r.URL.Path == "/original" || r.URL.Path == "/api/status" {
+		if r.URL.Path == "/api/page-regions" || r.URL.Path == "/pdf" || r.URL.Path == "/original" || r.URL.Path == "/api/status" || r.URL.Path == "/api/reviews" {
 			id := r.URL.Query().Get("collection")
 			if id == "" {
 				id = cs[0].ID

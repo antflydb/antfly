@@ -56,7 +56,21 @@ pub const Set = struct {
         const heap = try alloc.alloc(usize, views.len);
         for (owners, views) |*owner, view| owner.* = .{ .view = view };
         self.* = .{ .alloc = alloc, .owners = owners, .heap = heap, .primary_order = primary_order, .fetch_rows = @intCast(@max(1, 256 / views.len)) };
-        return .{ .text_filter_digest = text_digest, .required_indexes_digest = required_indexes_digest, .ptr = self, .vtable = &.{ .next = next, .close = close, .normalize = normalize } };
+        return .{ .text_filter_digest = text_digest, .required_indexes_digest = required_indexes_digest, .ptr = self, .vtable = &.{ .count_rows = countRows, .next = next, .close = close, .normalize = normalize } };
+    }
+
+    fn countRows(ptr: *anyopaque) !?u64 {
+        const self: *Set = @ptrCast(@alignCast(ptr));
+        if (self.failed or self.initialized) return null;
+        // Ordered merges validate that owners do not overlap as keys are
+        // pulled. Counts alone cannot establish this routing invariant.
+        if (self.primary_order and self.owners.len > 1) return null;
+        var total: u64 = 0;
+        for (self.owners) |owner| {
+            const count = try owner.view.countRows() orelse return null;
+            total = std.math.add(u64, total, count) catch return error.SqlNumericOutOfRange;
+        }
+        return total;
     }
 
     fn ensure(self: *Set, index: usize) !bool {
@@ -210,9 +224,14 @@ const Fixture = struct {
     fetches: usize = 0,
     empty_pages: u8 = 0,
     native_array: bool = false,
+    exact_count: ?u64 = null,
 
+    fn countRows(ptr: *anyopaque) !?u64 {
+        const self: *Fixture = @ptrCast(@alignCast(ptr));
+        return self.exact_count;
+    }
     fn view(self: *Fixture) View {
-        return .{ .ptr = self, .vtable = &.{ .next = next, .close = close } };
+        return .{ .ptr = self, .vtable = &.{ .count_rows = countRows, .next = next, .close = close } };
     }
     fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32) !View.Page {
         const self: *Fixture = @ptrCast(@alignCast(ptr));
@@ -290,16 +309,35 @@ test "relational index system coordinated read set merges bounded exact typed pa
 
 test "relational index system coordinated read set rejects overlapping or unordered owners" {
     const alloc = std.testing.allocator;
-    var left: Fixture = .{ .ids = &.{ "a", "c" } };
-    var right: Fixture = .{ .ids = &.{ "b", "c" } };
+    var left: Fixture = .{ .exact_count = 2, .ids = &.{ "a", "c" } };
+    var right: Fixture = .{ .exact_count = 2, .ids = &.{ "b", "c" } };
     const overlap = try Set.create(alloc, &.{ left.view(), right.view() }, true);
     defer overlap.deinit();
+    try std.testing.expectEqual(@as(?u64, null), try overlap.countRows());
+    try std.testing.expectEqual(@as(usize, 0), left.fetches + right.fetches);
     try std.testing.expectError(error.InvalidSqlBackendResponse, overlap.next(alloc, 10));
     try std.testing.expectError(error.InvalidSqlCursor, overlap.next(alloc, 10));
     var descending: Fixture = .{ .ids = &.{ "b", "a" } };
     const wrong_order = try Set.create(alloc, &.{descending.view()}, true);
     defer wrong_order.deinit();
     try std.testing.expectError(error.InvalidSqlBackendResponse, wrong_order.next(alloc, 10));
+}
+
+test "relational index system coordinated read set count requires exact metadata from every owner" {
+    const a = std.testing.allocator;
+    var first: Fixture = .{ .ids = &.{"a"}, .exact_count = 1 };
+    var second: Fixture = .{ .ids = &.{ "b", "c" }, .exact_count = 2 };
+    const merged = try Set.create(a, &.{ first.view(), second.view() }, false);
+    defer merged.deinit();
+    try std.testing.expectEqual(@as(?u64, 3), try merged.countRows());
+    second.exact_count = std.math.maxInt(u64);
+    try std.testing.expectError(error.SqlNumericOutOfRange, merged.countRows());
+    second.exact_count = null;
+    try std.testing.expectEqual(@as(?u64, null), try merged.countRows());
+    try std.testing.expectEqual(@as(usize, 0), first.fetches + second.fetches);
+    var page = try merged.next(a, 1);
+    defer page.deinit();
+    try std.testing.expectEqualStrings("a", page.rows[0].id);
 }
 
 test "relational index system coordinated unordered scans retain index access without fanout reads" {

@@ -6,6 +6,9 @@ from typing import Any, TypeVar
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
+from ..models.document_artifact_reprocess_job_start_request_reasons_item import (
+    DocumentArtifactReprocessJobStartRequestReasonsItem,
+)
 from ..models.document_artifact_reprocess_job_start_request_selection import (
     DocumentArtifactReprocessJobStartRequestSelection,
 )
@@ -19,11 +22,14 @@ class DocumentArtifactReprocessJobStartRequest:
     """Request to create a durable table artifact reprocess job.
 
     Attributes:
+        reasons (list[DocumentArtifactReprocessJobStartRequestReasonsItem] | Unset): Select pages matching any reason.
+            Only valid for needs_review.
         selection (DocumentArtifactReprocessJobStartRequestSelection | Unset): all explicitly regenerates selected
             source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction
-            artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other
-            producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does
-            not certify inference completion. Default: DocumentArtifactReprocessJobStartRequestSelection.ALL.
+            artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped.
+            needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds
+            reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify
+            inference completion. Default: DocumentArtifactReprocessJobStartRequestSelection.ALL.
         from_key (str | Unset): Exclusive lower bound source document key. Default: ''.
         to_key (str | Unset): Inclusive upper bound source document key, or empty for the end of the table/range.
             Default: ''.
@@ -33,6 +39,7 @@ class DocumentArtifactReprocessJobStartRequest:
             Default: True.
     """
 
+    reasons: list[DocumentArtifactReprocessJobStartRequestReasonsItem] | Unset = UNSET
     selection: DocumentArtifactReprocessJobStartRequestSelection | Unset = (
         DocumentArtifactReprocessJobStartRequestSelection.ALL
     )
@@ -43,6 +50,13 @@ class DocumentArtifactReprocessJobStartRequest:
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        reasons: list[str] | Unset = UNSET
+        if not isinstance(self.reasons, Unset):
+            reasons = []
+            for reasons_item_data in self.reasons:
+                reasons_item = reasons_item_data.value
+                reasons.append(reasons_item)
+
         selection: str | Unset = UNSET
         if not isinstance(self.selection, Unset):
             selection = self.selection.value
@@ -58,6 +72,8 @@ class DocumentArtifactReprocessJobStartRequest:
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update({})
+        if reasons is not UNSET:
+            field_dict["reasons"] = reasons
         if selection is not UNSET:
             field_dict["selection"] = selection
         if from_key is not UNSET:
@@ -74,6 +90,15 @@ class DocumentArtifactReprocessJobStartRequest:
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         d = dict(src_dict)
+        _reasons = d.pop("reasons", UNSET)
+        reasons: list[DocumentArtifactReprocessJobStartRequestReasonsItem] | Unset = UNSET
+        if _reasons is not UNSET:
+            reasons = []
+            for reasons_item_data in _reasons:
+                reasons_item = DocumentArtifactReprocessJobStartRequestReasonsItem(reasons_item_data)
+
+                reasons.append(reasons_item)
+
         _selection = d.pop("selection", UNSET)
         selection: DocumentArtifactReprocessJobStartRequestSelection | Unset
         if isinstance(_selection, Unset):
@@ -90,6 +115,7 @@ class DocumentArtifactReprocessJobStartRequest:
         advance = d.pop("advance", UNSET)
 
         document_artifact_reprocess_job_start_request = cls(
+            reasons=reasons,
             selection=selection,
             from_key=from_key,
             to_key=to_key,

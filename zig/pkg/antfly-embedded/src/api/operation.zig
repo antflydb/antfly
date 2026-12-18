@@ -166,6 +166,8 @@ pub const RequestContext = struct {
         if (self.sql_completion_submission) |observed| observed.* = true;
     }
     /// Incarnation attested when a pgwire portal bound its physical targets.
+    /// PUT enrichment with If-None-Match: * must not update a prior declaration.
+    create_artifact_only: bool = false,
     bound_catalog_incarnation: ?[16]u8 = null,
     batch_identity: ?ShardWriteIdentity = null,
 

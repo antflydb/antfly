@@ -877,6 +877,10 @@ fn mergeDocumentArtifactTableReprocessResult(
     group_id: ?u64,
     src: db_mod.types.DocumentArtifactTableReprocessResult,
 ) !void {
+    if (src.review_preview) |preview| {
+        if (dst.review_preview == null) dst.review_preview = .{};
+        inline for (comptime std.meta.fieldNames(db_mod.types.ReviewPreview)) |f| @field(dst.review_preview.?, f) += @field(preview, f);
+    }
     dst.scanned += src.scanned;
     dst.reprocessed += src.reprocessed;
     dst.skipped += src.skipped;
@@ -951,15 +955,7 @@ fn reprocessArtifactPages(
         for (req.shard_cursors, ids) |cursor, *id| id.* = cursor.group_id orelse return error.InvalidArgument;
         break :blk ids;
     } else blk: {
-        break :blk try resolveCatalogGroupsEventually(
-            alloc,
-            self.catalog,
-            table_name,
-            req.from_key,
-            req.to_key,
-            5 * std.time.ns_per_s,
-            10,
-        );
+        break :blk try resolveArtifactGroups(alloc, self.catalog, table_name, req);
     };
     defer alloc.free(group_ids);
     if (group_ids.len == 0) return null;
@@ -986,6 +982,7 @@ fn reprocessArtifactPages(
             continue;
         }) orelse continue;
         defer group_result.deinit(alloc);
+        if (req.selection == .preview_review and group_result.review_preview == null) return error.InvalidDocumentExtractionManifest;
         handled_any = true;
         try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
     }
@@ -993,6 +990,14 @@ fn reprocessArtifactPages(
     result.failures = try failures.toOwnedSlice(alloc);
     result.shard_cursors = try shard_cursors.toOwnedSlice(alloc);
     return result;
+}
+
+// Catalog spans have an exclusive end. Artifact scans include their
+// upper bound, including when it is the first key of the next shard.
+fn resolveArtifactGroups(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, table_name: []const u8, req: db_mod.types.DocumentArtifactTableReprocessRequest) ![]u64 {
+    const end = if (req.to_key.len == 0) "" else try std.mem.concat(alloc, u8, &.{ req.to_key, "\x00" });
+    defer if (end.len != 0) alloc.free(end);
+    return resolveCatalogGroupsEventually(alloc, catalog, table_name, req.from_key, end, 5 * std.time.ns_per_s, 10);
 }
 
 fn documentArtifactReprocessRequestForCursor(
@@ -1004,6 +1009,7 @@ fn documentArtifactReprocessRequestForCursor(
         .resume_from_key = !(cursor.initial_bound orelse false),
         .to_key = req.to_key,
         .selection = req.selection,
+        .reasons = req.reasons,
         .limit = if (cursor.limit != 0) cursor.limit else req.limit,
     };
 }
@@ -1297,6 +1303,7 @@ pub fn parseStorageKernelDocumentArtifactTableReprocessResult(alloc: std.mem.All
         limit: u32 = 0,
     };
     const RemoteResult = struct {
+        review_preview: ?db_mod.types.ReviewPreview = null,
         reprocess: ?[]const u8 = null,
         reprocess_status: ?[]const u8 = null,
         artifact_name: ?[]const u8 = null,
@@ -1321,8 +1328,10 @@ pub fn parseStorageKernelDocumentArtifactTableReprocessResult(alloc: std.mem.All
         if (failures.len > 0) alloc.free(failures);
     }
     for (parsed.value.failures, failures) |remote, *out| {
+        const key = try alloc.dupe(u8, remote.key);
+        errdefer alloc.free(key);
         out.* = .{
-            .key = try alloc.dupe(u8, remote.key),
+            .key = key,
             .error_code = try alloc.dupe(u8, remote.error_code),
         };
         initialized += 1;
@@ -1347,6 +1356,7 @@ pub fn parseStorageKernelDocumentArtifactTableReprocessResult(alloc: std.mem.All
     }
 
     return .{
+        .review_preview = parsed.value.review_preview,
         .scanned = parsed.value.scanned,
         .reprocessed = parsed.value.reprocessed,
         .skipped = parsed.value.skipped,
@@ -25896,6 +25906,23 @@ pub const ProvisionedTableWriteSource = struct {
         if (work == null) return error.ArtifactPublicationPending;
     }
 
+    fn waitForArtifactReplayAdmission(self: *ProvisionedTableWriteSource, group_id: u64) !void {
+        // Admission uses a nonblocking authority lookup. Allow brief
+        // contention before handing the request to the storage owner.
+        const deadline = platform_time.monotonicNs() +| std.time.ns_per_s;
+        var delay: u64 = std.time.ns_per_ms;
+        while (true) {
+            self.admitArtifactReplay(group_id) catch |err| {
+                if (err != error.ArtifactPublicationPending) return err;
+                if (platform_time.monotonicNs() >= deadline) return err;
+                platform_time.sleepNs(delay);
+                delay = @min(delay * 2, 50 * std.time.ns_per_ms);
+                continue;
+            };
+            break;
+        }
+    }
+
     fn reprocessDocumentArtifactGroupLocal(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -25905,20 +25932,10 @@ pub const ProvisionedTableWriteSource = struct {
         artifact_name: []const u8,
     ) !?db_mod.types.DocumentArtifactReprocessAcceptance {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        // Admission uses a nonblocking authority lookup. Allow brief
-        // contention before handing the request to the storage owner.
-        const deadline = platform_time.monotonicNs() +| std.time.ns_per_s;
-        var delay: u64 = std.time.ns_per_ms;
-        while (true) {
-            self.admitArtifactReplay(group_id) catch |err| {
-                if (err != error.ArtifactPublicationPending) return err;
-                if (platform_time.monotonicNs() >= deadline) return error.ArtifactReplayNotSubmitted;
-                platform_time.sleepNs(delay);
-                delay = @min(delay * 2, 50 * std.time.ns_per_ms);
-                continue;
-            };
-            break;
-        }
+        self.waitForArtifactReplayAdmission(group_id) catch |err| {
+            if (err == error.ArtifactPublicationPending) return error.ArtifactReplayNotSubmitted;
+            return err;
+        };
         if (comptime !control_only_storage_sources) {
             if (self.localWriteOwnerSource()) |owner| return try owner.reprocessDocumentArtifactGroupLocal(alloc, group_id, table_name, doc_key, artifact_name);
         }
@@ -26157,7 +26174,7 @@ pub const ProvisionedTableWriteSource = struct {
         req: db_mod.types.DocumentArtifactTableReprocessRequest,
     ) !?db_mod.types.DocumentArtifactTableReprocessResult {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        try self.admitArtifactReplay(group_id);
+        try self.waitForArtifactReplayAdmission(group_id);
         if (comptime !control_only_storage_sources) {
             if (self.localWriteOwnerSource()) |owner| return try owner.reprocessDocumentArtifactRangeGroupLocal(alloc, group_id, table_name, artifact_name, req);
         }
@@ -43498,6 +43515,18 @@ fn implementationTests() type {
                 try std.testing.expectEqualStrings(key, decoded.value.request.from_key);
                 try std.testing.expectEqualStrings("end", decoded.value.request.to_key);
             }
+            var catalog = StructuralReconcileTestCatalog{ .mode = .stable };
+            catalog.expand_now.store(true, .release);
+            const target = db_mod.types.DocumentArtifactTableReprocessRequest{ .selection = .needs_review, .from_key = "doc:m", .to_key = "doc:m", .exact = true, .limit = 1 };
+            const groups = try resolveArtifactGroups(a, catalog.fencedIface(), "docs", target);
+            defer a.free(groups);
+            try std.testing.expectEqualSlices(u64, &.{7002}, groups);
+            const raw_target = try encodeStorageKernelArtifactRangeRequest(a, "document_units_v1", target);
+            defer a.free(raw_target);
+            var parsed_target = try std.json.parseFromSlice(StorageKernelArtifactRangeRequest, a, raw_target, .{});
+            defer parsed_target.deinit();
+            try std.testing.expect(parsed_target.value.request.exact);
+            try std.testing.expectEqual(.needs_review, parsed_target.value.request.selection);
             const initial = try encodeStorageKernelArtifactRangeRequest(a, "_privacy_document", .{});
             defer a.free(initial);
             try std.testing.expect(std.mem.indexOf(u8, initial, "resume_from_key") == null);

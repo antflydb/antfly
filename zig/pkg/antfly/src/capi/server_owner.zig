@@ -9215,7 +9215,7 @@ pub const StorageRelationalRead = struct {
             if (query.index != null or query.auto_index) return error.SqlStatementSnapshotRequired;
             if (self.read.document) {
                 const session = try self.db.openDocumentReadSessionAtSnapshot(alloc, from, to, opts, &self.read);
-                return .{ .ptr = session, .vtable = &.{ .next = StorageRelationalRead.nextDocument, .close = StorageRelationalRead.closeDocument, .normalize = StorageRelationalRead.normalizeDocument, .range_proofs = StorageRelationalRead.documentRangeProofs } };
+                return .{ .ptr = session, .vtable = &.{ .count_rows = StorageRelationalRead.countDocumentRows, .next = StorageRelationalRead.nextDocument, .close = StorageRelationalRead.closeDocument, .normalize = StorageRelationalRead.normalizeDocument, .range_proofs = StorageRelationalRead.documentRangeProofs } };
             }
             const session = try self.db.openRelationalReadSessionAtSnapshot(alloc, from, to, opts, &self.read);
             return .{ .ptr = session, .vtable = &.{ .next = StorageRelationalRead.next, .close = StorageRelationalRead.close, .normalize = StorageRelationalRead.normalize, .range_proofs = StorageRelationalRead.rangeProofs } };
@@ -9410,7 +9410,7 @@ pub const StorageRelationalRead = struct {
         defer if (schema) |*epoch| epoch.release();
         if (schema == null or schema.?.storageMode() == .document) {
             const session = try db.openDocumentReadSession(alloc, from, to, opts);
-            return .{ .text_filter_digest = session.textFilterDigest(), .required_indexes_digest = session.requiredIndexesDigest(), .ptr = session, .vtable = &.{ .next = nextDocument, .close = closeDocument, .normalize = normalizeDocument, .range_proofs = documentRangeProofs } };
+            return .{ .text_filter_digest = session.textFilterDigest(), .required_indexes_digest = session.requiredIndexesDigest(), .ptr = session, .vtable = &.{ .count_rows = countDocumentRows, .next = nextDocument, .close = closeDocument, .normalize = normalizeDocument, .range_proofs = documentRangeProofs } };
         }
         const session = try db.openRelationalReadSession(alloc, from, to, opts);
         return .{ .ptr = session, .vtable = &.{ .next = next, .close = close, .normalize = normalize, .range_proofs = rangeProofs } };
@@ -9424,6 +9424,11 @@ pub const StorageRelationalRead = struct {
     pub fn rangeProofs(ptr: *anyopaque, alloc: std.mem.Allocator) ![]antfly.capi_dependencies.storage_range_protection.Proof {
         const session: *db_mod.DB.RelationalReadSession = @ptrCast(@alignCast(ptr));
         return session.rangeProofs(alloc);
+    }
+
+    pub fn countDocumentRows(ptr: *anyopaque) !?u64 {
+        const session: *db_mod.DB.DocumentReadSession = @ptrCast(@alignCast(ptr));
+        return session.countRows();
     }
 
     pub fn nextDocument(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32) !View.Page {
@@ -10047,13 +10052,16 @@ pub fn storageOwnerArtifactOperationJson(
                 const sequence = handle.db.observeExtractionReplay(handle.alloc, parsed.value.doc_key, parsed.value.artifact_name, digest) catch |err| return storageOwnerStatusFromError(err);
                 return storageOwnerArtifactJsonResponse(handle.alloc, out_response, .{ .handled = sequence != null, .accepted_sequence = sequence });
             }
-            if (handle.db.submitExtractionReplay(handle.alloc, parsed.value.doc_key, parsed.value.artifact_name, parsed.value.only_incomplete) catch |err| switch (err) {
+            if (handle.db.submitExtractionReplay(handle.alloc, parsed.value.doc_key, parsed.value.artifact_name, parsed.value.only_incomplete, parsed.value.review_mask) catch |err| switch (err) {
                 error.ArtifactReplayAlreadyComplete => return storageOwnerArtifactJsonResponse(handle.alloc, out_response, .{ .handled = false }),
                 error.ArtifactReplayNotSubmitted => return storageOwnerArtifactJsonResponse(handle.alloc, out_response, .{ .handled = false, .retry_admission = true }),
                 else => return storageOwnerStatusFromError(err),
             }) |digest| {
                 return storageOwnerArtifactJsonResponse(handle.alloc, out_response, .{ .handled = false, .observe_extraction = digest });
             }
+            // A selective replay must never fall back to unconditional work
+            // if the producer changed while the page was being dispatched.
+            if (parsed.value.review_mask != null or parsed.value.only_incomplete) return .invalid_argument;
             const accepted = handle.db.reprocessDocumentArtifactAcceptance(
                 handle.alloc,
                 parsed.value.doc_key,

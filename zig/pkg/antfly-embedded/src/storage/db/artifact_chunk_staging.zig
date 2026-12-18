@@ -894,7 +894,10 @@ test "ordered artifact inventory staged extraction binds page order, producer an
     var token = try requests.capture(a, &txn, "doc", "units");
     defer token.deinit();
     const codec = @import("artifact_publication_transport_codec.zig");
-    const wire = try codec.encodeAlloc(a, try requests.request(&token));
+    const guarded = try requests.request(&token);
+    const review = try requests.reviewRequest(&token, 0x81);
+    try std.testing.expect(!std.meta.eql(guarded.publication_digest, review.publication_digest));
+    const wire = try codec.encodeAlloc(a, review);
     defer a.free(wire);
     var decoded = try codec.decodeBorrowed(a, wire);
     defer decoded.deinit();
@@ -911,6 +914,10 @@ test "ordered artifact inventory staged extraction binds page order, producer an
     var newer = try requests.capture(a, &txn, "doc", "units");
     defer newer.deinit();
     const diagnostic = intent.withOrderedRetry(accepted, 42, .{ .retry_at_ms = 100, .reason = .transient }).?;
+    try std.testing.expect(intent.incompleteOnly(&diagnostic));
+    try std.testing.expect(intent.reviewOnly(&diagnostic));
+    try std.testing.expectEqual(@as(u8, 0x81), intent.reviewMask(&diagnostic));
+    try std.testing.expectEqual(@as(?@import("artifact_reprocess_intent.zig").RetryStage, null), intent.observeRetry(&diagnostic).?.stage);
     var substituted = diagnostic;
     substituted[substituted.len - 1] ^= 1;
     try txn.put(directory.receipt, &substituted);

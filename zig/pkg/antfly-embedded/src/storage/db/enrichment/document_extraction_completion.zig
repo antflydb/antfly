@@ -49,6 +49,7 @@ pub fn retryErrorForName(name: []const u8) anyerror {
 // and retained unit bodies are skipped by the typed streaming JSON parser.
 const ManifestHeader = struct {
     const Merge = struct { status: ?[]const u8 = null };
+    source_fingerprint: []const u8 = "",
     reprocess_sequence: u64 = 0,
     generation: u64 = 0,
     route_type: ?[]const u8 = null,
@@ -59,6 +60,9 @@ const ManifestHeader = struct {
     unsupported_reason: ?[]const u8 = null,
     incomplete_unit_count: u64 = 0,
     retryable_incomplete_unit_count: u64 = 0,
+    pdf_sha256: ?[]const u8 = null,
+    ocr_attempted_count: ?u64 = null,
+    quality_counts: ?@import("../types.zig").QualitySummary = null,
     ocr_failed_count: u64 = 0,
     ocr_retryable_failed_count: u64 = 0,
     retryable_unit_error: ?[]const u8 = null,
@@ -84,6 +88,12 @@ const ManifestHeader = struct {
     }
 
     fn state(self: @This()) PublicationState {
+        const publication = self.mergeState();
+        if (publication != .complete) return publication;
+        return if (self.coverage().failed) .failed else .complete;
+    }
+
+    fn mergeState(self: @This()) PublicationState {
         const route = self.route_type orelse return .pending;
         if (route.len == 0) return .pending;
         if (std.mem.eql(u8, route, "error") or self.last_error != null) return .failed;
@@ -99,8 +109,7 @@ const ManifestHeader = struct {
             if (!std.mem.eql(u8, status, "converged")) return .pending;
             published = true;
         }
-        if (!published) return .pending;
-        return if (self.coverage().failed) .failed else .complete;
+        return if (published) .complete else .pending;
     }
 };
 
@@ -125,7 +134,8 @@ pub fn reusableForUnchangedSource(alloc: std.mem.Allocator, manifest: []const u8
         h.ocr_failure_details.len != h.ocr_failed_count) return false;
     // A bounded diagnostic sample alone cannot prove that every failure is terminal.
     for (h.ocr_failure_details) |detail| {
-        if (!std.mem.eql(u8, detail.error_code orelse "", "ReadOutputTruncated")) return false;
+        const code = detail.error_code orelse return false;
+        if (!std.mem.eql(u8, code, "ReadOutputTruncated") and !std.mem.eql(u8, code, "RenderedPageOutputTooLarge")) return false;
     }
     const merge = h.merge_plan orelse h.merge;
     if (merge) |m| if (!std.mem.eql(u8, m.status orelse "", "converged")) return false;
@@ -151,9 +161,23 @@ pub fn inspect(alloc: std.mem.Allocator, manifest: []const u8) !Coverage {
 
 /// Coverage and generation come from the same immutable manifest snapshot.
 pub const Snapshot = struct {
+    // Distinguish all-failed PDFs (safe to regenerate) from partial results.
+    // An older manifest without counts must not authorize discarding text.
+    retained_ocr: ?u64 = 0,
+    quality_known: bool = false,
+    quality: @import("../types.zig").QualitySummary = .{},
+    review_pages: u64 = 0,
+    failed_ocr: u64 = 0,
+    pdf_sha256: ?[64]u8 = null,
     reprocess_sequence: u64 = 0,
     generation: u64 = 0,
     state: PublicationState = .pending,
+
+    pub fn matchesPdf(self: Snapshot, digest: *const [64]u8) bool {
+        const stored = self.pdf_sha256 orelse return true;
+        return std.mem.eql(u8, &stored, digest);
+    }
+
     pub fn complete(self: Snapshot) bool {
         return self.state == .complete;
     }
@@ -162,7 +186,25 @@ pub const Snapshot = struct {
 pub fn snapshot(alloc: std.mem.Allocator, manifest: []const u8) !Snapshot {
     var parsed = try parseHeader(alloc, manifest);
     defer parsed.deinit();
-    return .{ .generation = parsed.value.generation, .state = parsed.value.state(), .reprocess_sequence = parsed.value.reprocess_sequence };
+    const h = parsed.value;
+    const converged_pdf = (h.ocr_failed_count != 0 or (h.ocr_attempted_count orelse 0) != 0) and h.mergeState() == .complete and std.mem.eql(u8, h.route_type orelse "", "pdf");
+    const retained: ?u64 = if (!converged_pdf) 0 else if (h.ocr_attempted_count) |attempts|
+        std.math.sub(u64, attempts, h.ocr_failed_count) catch null
+    else
+        null;
+    // A partially written or malformed histogram must not underflow the
+    // preview's reuse count or cause selection to diverge during replay.
+    if (h.quality_counts) |q| if (q.version == 1) {
+        var remaining = q.retryable_pages;
+        for (q.by_reason) |count| remaining = std.math.sub(usize, remaining, count) catch return error.InvalidDocumentExtractionManifest;
+        if (remaining != 0 or q.retryable_pages > q.needs_review) return error.InvalidDocumentExtractionManifest;
+    };
+    const digest: ?[64]u8 = if (h.pdf_sha256) |hex| blk: {
+        if (hex.len != 64) return error.InvalidDocumentExtractionManifest;
+        for (hex) |byte| if (!std.ascii.isHex(byte)) return error.InvalidDocumentExtractionManifest;
+        break :blk hex[0..64].*;
+    } else null;
+    return .{ .generation = h.generation, .state = h.state(), .reprocess_sequence = h.reprocess_sequence, .retained_ocr = retained, .quality_known = h.quality_counts != null and h.quality_counts.?.version == 1, .quality = h.quality_counts orelse .{}, .review_pages = if (converged_pdf and h.quality_counts != null) h.quality_counts.?.retryable_pages else 0, .failed_ocr = if (converged_pdf) h.ocr_failed_count else 0, .pdf_sha256 = digest };
 }
 
 pub fn isComplete(alloc: std.mem.Allocator, manifest: []const u8) !bool {
@@ -386,6 +428,10 @@ test "terminal PDF truncation reuse requires a complete failure inventory and un
     ;
     const same = "{\"tokens\":4000,\"regions\":2}";
     try std.testing.expect(try reusableForUnchangedSource(a, base, "paper", same));
+    const oversized = try std.mem.replaceOwned(u8, a, base, "ReadOutputTruncated", "RenderedPageOutputTooLarge");
+    defer a.free(oversized);
+    try std.testing.expect(try reusableForUnchangedSource(a, oversized, "paper", same));
+    try std.testing.expect(!try reusableForUnchangedSource(a, oversized, "paper", "{}"));
     try std.testing.expect(!try reusableForUnchangedSource(a, base, "new-paper", same));
     try std.testing.expect(!try reusableForUnchangedSource(a, base, "paper", "{}"));
     try std.testing.expect(!try reusableForUnchangedSource(a, base, "paper", null));
@@ -401,4 +447,72 @@ test "terminal PDF truncation reuse requires a complete failure inventory and un
         defer a.free(changed);
         try std.testing.expect(!try reusableForUnchangedSource(a, changed, "paper", same));
     }
+}
+
+/// A failed merge or an inspection timeout with no attempted pages is
+/// never a stable source of prior OCR output.
+pub fn canResumePdf(a: std.mem.Allocator, manifest: []const u8, fingerprint: []const u8) !bool {
+    var parsed = try parseHeader(a, manifest);
+    defer parsed.deinit();
+    const m = parsed.value;
+    return (m.ocr_failed_count > 0 or (m.ocr_attempted_count orelse 0) > 0) and m.generation > 0 and m.mergeState() == .complete and
+        std.mem.eql(u8, m.route_type orelse "", "pdf") and std.mem.eql(u8, m.source_fingerprint, fingerprint);
+}
+
+test "index repair retains successful OCR on a complete publication" {
+    const a = std.testing.allocator;
+    const manifest =
+        \\{"route_type":"pdf","generation":2,"source_fingerprint":"source","merge_status":"converged","ocr_attempted_count":3,"ocr_failed_count":0,"unit_count":3,"chunk_count":3}
+    ;
+    try std.testing.expectEqual(@as(?u64, 3), (try snapshot(a, manifest)).retained_ocr);
+    try std.testing.expect(try canResumePdf(a, manifest, "source"));
+    try std.testing.expect(!try canResumePdf(a, manifest, "other"));
+}
+
+test "incomplete PDF resume requires converged merge with OCR attempts" {
+    const timeout =
+        \\{"route_type":"pdf","merge_status":"failed","ocr_attempted_count":0}
+    ;
+    const partial =
+        \\{"generation":1,"source_fingerprint":"source","route_type":"pdf","merge_status":"converged","ocr_failed_count":1,"incomplete_unit_count":1}
+    ;
+    const a = std.testing.allocator;
+    try std.testing.expect((try snapshot(a, timeout)).state == .failed);
+    const digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    try std.testing.expect(!try canResumePdf(a, timeout, "source"));
+    try std.testing.expect(try canResumePdf(a, partial, "source"));
+    try std.testing.expect(!try canResumePdf(a, partial, "changed"));
+    const bound = partial[0 .. partial.len - 1] ++ ",\"pdf_sha256\":\"" ++ digest ++ "\"}";
+    const stored = try snapshot(a, bound);
+    try std.testing.expect(stored.matchesPdf(digest));
+    try std.testing.expect(!stored.matchesPdf("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+    try std.testing.expect((try snapshot(a, partial)).matchesPdf(digest));
+    try std.testing.expectError(error.InvalidDocumentExtractionManifest, snapshot(a, "{\"pdf_sha256\":\"bad\"}"));
+}
+
+test "incomplete PDF resume identifies previously successful pages independently of failure samples" {
+    const a = std.testing.allocator;
+    const prefix = "{\"route_type\":\"pdf\",\"merge_status\":\"converged\",\"ocr_failed_count\":4";
+    try std.testing.expectEqual(@as(?u64, 2), (try snapshot(a, prefix ++ ",\"ocr_attempted_count\":6}")).retained_ocr);
+    try std.testing.expectEqual(@as(?u64, 0), (try snapshot(a, prefix ++ ",\"ocr_attempted_count\":4}")).retained_ocr);
+    try std.testing.expect((try snapshot(a, prefix ++ "}")).retained_ocr == null);
+    try std.testing.expect((try snapshot(a, prefix ++ ",\"ocr_attempted_count\":2}")).retained_ocr == null);
+}
+
+pub fn permitsRegionRecovery(warning: []const u8) bool {
+    const code = unitFailureCode(warning);
+    return std.mem.eql(u8, code, "ReadOutputTruncated") or std.mem.eql(u8, code, "DocumentUnresolved");
+}
+
+test "incomplete PDF resume restricts crop recovery to output failures" {
+    try std.testing.expect(permitsRegionRecovery("ocr_text failed: DocumentUnresolved; inspect page"));
+    try std.testing.expect(permitsRegionRecovery("ReadOutputTruncated"));
+    try std.testing.expect(!permitsRegionRecovery("ReadTransientFailure"));
+    try std.testing.expect(!permitsRegionRecovery("ReadOutputTruncatedOther"));
+}
+
+test "OCR resume rejects inconsistent review histograms before computing reuse" {
+    try std.testing.expectError(error.InvalidDocumentExtractionManifest, snapshot(std.testing.allocator,
+        \\{"quality_counts":{"version":1,"needs_review":1,"retryable_pages":1,"by_reason":[1,1,0,0,0,0,0,0]}}
+    ));
 }

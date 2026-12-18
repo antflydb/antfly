@@ -137,7 +137,7 @@ def _table_has_artifact_enrichment(
 ) -> dict | None:
     try:
         table = api.get_table(table_name)
-    except Exception:
+    except requests.RequestException:
         return None
     for enrichment in table.get("artifact_enrichments", []):
         if enrichment.get("name") == artifact_name and enrichment.get("kind") == kind:
@@ -195,7 +195,7 @@ def _provision_artifact_full_text(api, table_name: str, *, chunk_size: int) -> d
     def default_index_ready() -> dict | None:
         try:
             current = api.get_index(table_name, DEFAULT_FULL_TEXT_INDEX)
-        except Exception:
+        except requests.RequestException:
             return None
         if current.get("config", {}).get("type") != "full_text":
             return None
@@ -694,6 +694,262 @@ def test_generator_repairs_only_corroborated_completed_crops(
         assert unit["text"].splitlines() == [reading, reading]
         assert unit["provenance"]["reader_revision"] == "b" * 40
         assert unit["provenance"]["method"] == "ocr_text_regions"
+
+
+def test_pdf_review_preview_and_preserve(stateful_api, pdf_ocr_e2e_server):
+    _assert_pdf_review_preview_and_preserve(stateful_api, pdf_ocr_e2e_server)
+
+
+def _assert_pdf_review_preview_and_preserve(
+    stateful_api, pdf_ocr_e2e_server, cluster=None
+):
+    server = pdf_ocr_e2e_server
+    server.whole_page_text = "AB12345678"
+    table = f"pdf_quality_{time.time_ns()}"
+    artifact = _document_units_asset_enrichment()
+    artifact["producer"]["config"]["ocr"] = {
+        "mode": "always",
+        "render": {"dpi": 72},
+        "reader": {
+            "provider": "antfly",
+            "model": "antflydb/Florence-2-base@" + "a" * 40,
+            "api_url": server.reader_api_url,
+        },
+    }
+    artifact["name"] = DOCUMENT_UNITS_ARTIFACT
+    index = {
+        "type": "full_text",
+        "field": "text",
+        "sources": [{"artifact": DOCUMENT_UNITS_ARTIFACT}],
+    }
+    stateful_api.create_table(
+        table,
+        indexes={
+            "primary_text": {**index, "enrichments": [artifact]},
+            "other_text": index,
+        },
+    )
+    if cluster is not None:
+        read_committed_document(stateful_api, f"/tables/{table}/documents/pdf", 404)
+    data = base64.b64encode(
+        _region_window_pdf(1, footer=server.whole_page_text)
+    ).decode()
+    stateful_api.batch_write(
+        table,
+        inserts={
+            "pdf": {
+                "filename": "test.pdf",
+                "mime_type": "application/pdf",
+                "url": "data:application/pdf;base64," + data,
+                "version": "1",
+            }
+        },
+        sync_level="full_index" if cluster is not None else "write",
+    )
+    path = _document_artifact_path(table, "pdf", DOCUMENT_UNITS_ARTIFACT)
+    endpoint = _table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT) + "/reprocess"
+
+    def published():
+        try:
+            return stateful_api.get(path)
+        except requests.HTTPError:
+            return {}
+
+    assert wait_until(lambda: _manifest_ready(stateful_api, table, "pdf"), timeout_s=60)
+    if cluster is not None:
+        # Initial indexing can publish more than once while the two
+        # consumers join. Sample a quiet generation before measuring preview.
+        sample = None
+        since = time.monotonic()
+
+        def settled():
+            nonlocal sample, since
+            ready = _manifest_ready(stateful_api, table, "pdf")
+            current = (
+                ready and ready.get("generation"),
+                server.stats()["png_requests"],
+            )
+            if not ready or sample != current:
+                sample, since = current, time.monotonic()
+                return False
+            return time.monotonic() - since >= 2
+
+        assert wait_until(settled, timeout_s=30, interval_s=0.25), cluster.debug_logs()
+    before = published()
+    assert before["unit_count"] == 1
+    initial_requests = server.stats()["png_requests"]
+    if cluster is None:
+        assert initial_requests == 1
+    else:
+        assert initial_requests >= 1
+    assert before["quality_counts"]["needs_review"] == 1, before
+    assert not before["ocr_failed_page_numbers"]
+    invalid = stateful_api.s.post(
+        stateful_api.url + endpoint,
+        json={"selection": "preview_review"},
+        timeout=10,
+    )
+    assert invalid.status_code == 400
+    params = {"selection": "needs_review", "dry_run": True}
+    preview = stateful_api.post(endpoint, {**params, "reasons": ["garbled_text"]})
+    assert preview["review_preview"]["pages"] == 0
+    preview = stateful_api.post(endpoint, {**params, "reasons": ["footer_only"]})
+    assert preview["review_preview"]["pages"] == 1
+    assert preview["reprocessed"] == 0
+    for key, expected in (("pd", 0), ("pdf", 1), ("pdf:child", 0)):
+        selected = stateful_api.post(
+            endpoint, {**params, "exact_key": key, "reasons": ["footer_only"]}
+        )
+        assert selected["review_preview"]["pages"] == expected, selected
+        assert selected["reprocessed"] == 0
+    after_preview = published()
+    assert after_preview["generation"] == before["generation"], (
+        before,
+        after_preview,
+        server.stats(),
+        cluster.debug_logs() if cluster else "",
+    )
+    assert server.stats()["png_requests"] == initial_requests
+    server.whole_page_text = "Incorrect serial number AB99999999"
+    result = stateful_api.post(
+        endpoint, {"selection": "needs_review", "reasons": ["footer_only"]}
+    )
+    assert result["reprocessed"] == 1, result
+
+    def replayed():
+        ready = _manifest_ready(stateful_api, table, "pdf")
+        if (
+            ready
+            and ready["generation"] > before["generation"]
+            and json.loads(ready["manifest_json"]).get("reprocess_sequence", 0)
+        ):
+            return ready
+        return None
+
+    final = wait_until(replayed, timeout_s=60)
+    assert final, (
+        f"Repair did not publish after generation {before['generation']}, "
+        f"reader stats {server.stats()!r}\n"
+        + (cluster.debug_logs() if cluster else repr(published()))
+    )
+    assert published()["quality_counts"]["needs_review"] == 1
+    assert server.stats()["png_requests"] == initial_requests + 1, (
+        cluster.debug_logs() if cluster else server.stats()
+    )
+    response = stateful_api.post(
+        f"/tables/{table}/query",
+        {
+            "fields": ["text", "provenance"],
+            "order_by": [{"field": "_hierarchy.position"}],
+            "hierarchy": {
+                "children": {
+                    "parent": {"level": "source", "id": "pdf"},
+                    "level": "unit",
+                }
+            },
+            "limit": 1,
+        },
+    )
+    hit = response["responses"][0]["hits"]["hits"][0]
+    assert "_source" in hit, json.dumps(hit)
+    unit = hit["_source"]
+    assert unit["text"].strip() == "AB12345678"
+    quality = unit["provenance"]["quality"]
+    assert quality["status"] == "needs_review"
+    assert quality["human_verified"] is False
+
+
+def test_managed_pdf_repair_only_reads_failed_page(stateful_api, pdf_ocr_e2e_server):
+    server = pdf_ocr_e2e_server
+    server.recovery_crop_text = "unused"
+    server.truncating_widths = {202}
+    table = f"pdf_managed_repair_{time.time_ns()}"
+    artifact = _document_units_asset_enrichment()
+    artifact["producer"]["config"]["ocr"] = {
+        "mode": "always",
+        "render": {"dpi": 72},
+        "reader": {
+            "provider": "antfly",
+            "model": "antflydb/Florence-2-base@" + "a" * 40,
+            "api_url": server.reader_api_url,
+        },
+    }
+    artifact["name"] = DOCUMENT_UNITS_ARTIFACT
+    index = {
+        "type": "full_text",
+        "field": "text",
+        "sources": [{"artifact": DOCUMENT_UNITS_ARTIFACT}],
+    }
+    stateful_api.create_table(
+        table,
+        indexes={
+            "primary_text": {**index, "enrichments": [artifact]},
+            "other_text": index,
+        },
+    )
+    data = base64.b64encode(_region_window_pdf(3)).decode()
+    stateful_api.batch_write(
+        table,
+        inserts={
+            "pdf": {
+                "filename": "test.pdf",
+                "mime_type": "application/pdf",
+                "url": "data:application/pdf;base64," + data,
+                "version": "1",
+            }
+        },
+        sync_level="write",
+    )
+    path = _document_artifact_path(table, "pdf", DOCUMENT_UNITS_ARTIFACT)
+    repair = f"/tables/{table}/repair"
+
+    def debt():
+        result = stateful_api.post(f"{repair}/issues", {"target": "artifact"})
+        return {issue["index_name"] for issue in result["issues"]}
+
+    assert wait_until(
+        lambda: debt() == {"primary_text", "other_text"}, timeout_s=60, interval_s=0.25
+    )
+
+    def published_failure():
+        try:
+            result = stateful_api.get(path)
+        except requests.HTTPError as exc:
+            if exc.response is None or exc.response.status_code != 404:
+                raise
+            return None
+        return result if result.get("ocr_failed_page_numbers") == [2] else None
+
+    before = wait_until(published_failure, timeout_s=60, interval_s=0.25)
+    assert before, server.stats()
+    assert before["ocr_failed_page_numbers"] == [2]
+    initial = server.stats()["png_requests"]
+    assert initial == 3
+    server.truncating_widths = {999}
+    job = stateful_api.post(
+        f"{repair}/jobs",
+        {
+            "target": "artifact",
+            "kind": "asset",
+            "index": "primary_text",
+            "limit": 1,
+            "advance": False,
+        },
+    )
+    advance = f"{repair}/jobs/{job['job_id']}/advance"
+    assert wait_until(
+        lambda: stateful_api.post(advance, {})["phase"] == "succeeded",
+        timeout_s=60,
+        interval_s=0.25,
+    )
+    assert wait_until(lambda: not debt(), timeout_s=60, interval_s=0.25)
+    after = stateful_api.get(path)
+    assert after["generation"] == before["generation"] + 1
+    assert after["reprocess"]["status"] == "published"
+    assert after["reprocess"]["accepted_sequence"] > 0
+    assert after["ocr_failed_page_numbers"] == []
+    assert after["ocr_attempted_count"] == 3
+    assert server.stats()["png_requests"] == initial + 1
 
 
 @pytest.mark.parametrize(
@@ -1668,7 +1924,7 @@ def test_artifact_full_text_scale_exceeds_one_million_chunks_on_three_shards(
         prefix = lane_prefixes[0] if batch_slot < 5 else lane_prefixes[1 + cycle % 2]
         parent_key = f"{prefix}scale-{parent_number:08d}"
 
-        def ready_parent() -> dict | None:
+        def ready_parent(parent_key=parent_key) -> dict | None:
             manifest = _manifest_ready(stateful_api, table_name, parent_key)
             if manifest is None or manifest.get("chunk_count", 0) == 0:
                 return None
@@ -2325,7 +2581,7 @@ def test_embedding_producer_registry_rejects_orphans_and_owner_mismatches(
     def assert_published_and_queryable():
         for index_name in ("document_vectors", "document_artifact_vectors"):
 
-            def published():
+            def published(index_name=index_name):
                 detail = stateful_api.get_index(owner_table, index_name)
                 status = detail.get("status", {})
                 sources = status.get("sources", [])
@@ -2711,14 +2967,14 @@ def test_artifact_coverage_terminal_outcomes_by_policy_after_restart(
     assert unsupported_manifest["unit_count"] == 0
 
     stateful_api.restart_server()
-    for policy in tables:
+    for policy, table_name in tables.items():
         settled = wait_until(
             lambda policy=policy: expected_status(policy),
             timeout_s=90.0,
             interval_s=1.0,
         )
         assert settled is not None, json.dumps(
-            stateful_api.get_index(tables[policy], "document_vectors"), sort_keys=True
+            stateful_api.get_index(table_name, "document_vectors"), sort_keys=True
         )
 
 

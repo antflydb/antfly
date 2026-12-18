@@ -655,6 +655,15 @@ before removing a retirement marker, including when an extraction producer
 is named `graph`. Recreation compares that exact head and requires a different
 input before selecting the first public generation.
 
+For selective PDF repair, the worker checks the current manifest again after
+the range scan releases its lease. A review request binds the selected reasons
+to the command digest. The receipt retains those reasons through retries.
+A zero mask selects every review reason. Incomplete and review requests both
+guard the manifest and output head. Resume reads each saved page from that
+generation and verifies its fingerprint before reuse. If the head changes,
+the worker discards the stale input. A preview reads the quality summary
+without submitting a replay.
+
 A later source edit can carry a completed replay sequence forward only when
 the guarded prior manifest records the same sequence. Selection updates the
 directory and navigation summary and removes obsolete navigation blocks in

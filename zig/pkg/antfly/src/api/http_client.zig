@@ -827,6 +827,7 @@ pub const ApiHttpClient = struct {
         sql_lock_query_json: []const u8 = "",
         restore_staging_scope: ?[32]u8 = null,
         restore_staging_plan_id: ?[16]u8 = null,
+        credential_filter_json: []const u8 = "",
         include_primary_digest: bool = false,
         include_json_null_fields: bool = false,
         row_policy_principal_proof: []const u8 = "",
@@ -900,7 +901,7 @@ pub const ApiHttpClient = struct {
         // Routing uses the actual logical key, including empty first-range
         // boundaries. Only the already-routed HTTP path needs a placeholder.
         // A seed plan addresses its documents in the body; the key only routed it.
-        const key_in_body = options.seed_plan_json.len == 0 and (documentKeyNeedsBody(key) or @import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(relational_topology_json));
+        const key_in_body = options.seed_plan_json.len == 0 and (options.credential_filter_json.len != 0 or documentKeyNeedsBody(key) or @import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(relational_topology_json));
         const encoded_key = try percentEncodePathComponent(self.alloc, if (key_in_body) "" else if (special and (key.len == 0 or options.seed_plan_json.len != 0)) "\x00relational_control" else key);
         defer self.alloc.free(encoded_key);
         const encoded_consistency = try percentEncodePathComponent(self.alloc, read_consistency);
@@ -975,7 +976,7 @@ pub const ApiHttpClient = struct {
         const plan_path = if (options.seed_plan_json.len != 0) try std.fmt.allocPrint(self.alloc, "{s}&_seed_plan=true", .{view_path orelse policy_path orelse privacy_path orelse typed_path}) else null;
         defer if (plan_path) |value| self.alloc.free(value);
         const legacy_path = plan_path orelse view_path orelse policy_path orelse privacy_path orelse typed_path;
-        const body = if (key_in_body) try @import("http_routes.zig").DocumentReadRequest.encode(self.alloc, .lookup, key, legacy_path[(std.mem.indexOfScalar(u8, legacy_path, '?') orelse return error.InvalidArgument) + 1 ..], "") else null;
+        const body = if (key_in_body) try @import("http_routes.zig").DocumentReadRequest.encodeWithFilter(self.alloc, .lookup, key, legacy_path[(std.mem.indexOfScalar(u8, legacy_path, '?') orelse return error.InvalidArgument) + 1 ..], "", options.credential_filter_json) else null;
         defer if (body) |value| self.alloc.free(value);
         const target = if (key_in_body) try std.fmt.allocPrint(self.alloc, "{s}{d}{s}{s}/document-read", .{ routes.Routes.internal_groups_prefix, group_id, routes.Routes.tables_prefix, encoded_table_name }) else null;
         defer if (target) |value| self.alloc.free(value);
@@ -1010,6 +1011,7 @@ pub const ApiHttpClient = struct {
             else => return error.UnexpectedHttpStatus,
         }
         if (route_header != null and !std.mem.eql(u8, resp.header(route_metadata_api.catalog_route_fence_ack_header) orelse "", route_metadata_api.catalog_route_fence_ack_value)) return error.CatalogRouteFenceUnsupported;
+        if (options.credential_filter_json.len != 0 and !std.mem.eql(u8, resp.header("X-Antfly-Credential-Filter-Applied") orelse "", "1")) return error.InvalidResponse;
         const version = for (resp.headers) |header| {
             if (std.ascii.eqlIgnoreCase(header.name, "X-Antfly-Version")) break try self.alloc.dupe(u8, header.value);
         } else null;
@@ -7193,6 +7195,42 @@ fn consumerTests() type {
                 "title,owner&admin",
             );
             defer response.deinit(std.testing.allocator);
+        }
+
+        test "remote credential-filtered lookup requires owner acknowledgement" {
+            const filter = "{\"term\":{\"tenant\":\"sample\"}}";
+            const Fixture = struct {
+                acknowledge: bool = false,
+
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqual(http_common.Method.POST, req.method);
+                    try std.testing.expect(std.mem.endsWith(u8, req.uri, "/internal/v1/groups/7/tables/docs/document-read"));
+                    const request = try std.json.parseFromSlice(@import("http_routes.zig").DocumentReadRequest, alloc, req.body, .{});
+                    defer request.deinit();
+                    try request.value.requireShape();
+                    try std.testing.expectEqualStrings(filter, request.value.credential_filter_json.?);
+                    const key = try request.value.decodeKey(alloc);
+                    defer alloc.free(key);
+                    try std.testing.expectEqualStrings("a", key);
+                    var res: http_common.HttpResponse = .{ .status = 200, .body = try alloc.dupe(u8, "{}") };
+                    if (self.acknowledge) {
+                        const headers = try alloc.alloc(http_common.Header, 1);
+                        headers[0] = .{ .name = try alloc.dupe(u8, "X-Antfly-Credential-Filter-Applied"), .value = try alloc.dupe(u8, "1") };
+                        res.headers = headers;
+                    }
+                    return res;
+                }
+            };
+
+            var fixture: Fixture = .{};
+            const a = std.testing.allocator;
+            var client = ApiHttpClient.init(a, .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } });
+            try std.testing.expectError(error.InvalidResponse, client.fetchGroupLookupWithOptions("http://worker", 7, "docs", "a", "_chunks", "read_index", null, null, .{ .credential_filter_json = filter }));
+            fixture.acknowledge = true;
+            var result = try client.fetchGroupLookupWithOptions("http://worker", 7, "docs", "a", "_chunks", "read_index", null, null, .{ .credential_filter_json = filter });
+            defer result.deinit(a);
+            try std.testing.expectEqualStrings("{}", result.body);
         }
 
         test "api http client sends large DAG activation cursors in private POST bodies" {

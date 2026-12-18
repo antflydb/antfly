@@ -20,6 +20,7 @@ const publication = @import("artifact_publication.zig");
 const binary = @import("relational/integrity/json.zig");
 const WireMutation = struct { family: publication.Family, key: []const u8, value_base64: ?[]const u8, source_index: u32 };
 const Wire = struct {
+    extraction_review_mask: ?u8 = null,
     mode: @FieldType(publication.Command, "mode") = .publish,
     producer_kind: @FieldType(publication.Command, "producer_kind") = .index,
     namespace: publication.Namespace,
@@ -62,6 +63,13 @@ fn writeMode(command: publication.Command, stream: anytype, comptime compact: bo
     }
     inline for (comptime std.meta.fieldNames(publication.Command)) |reflected_name| {
         if (comptime std.mem.eql(u8, reflected_name, "execution_identity")) continue;
+        if (comptime std.mem.eql(u8, reflected_name, "extraction_review_mask")) {
+            if (command.extraction_review_mask) |mask| {
+                try stream.objectField(reflected_name);
+                try stream.write(mask);
+            }
+            continue;
+        }
         try stream.objectField(reflected_name);
         if (comptime std.mem.eql(u8, reflected_name, "mutations")) {
             try stream.beginArray();

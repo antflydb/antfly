@@ -2474,6 +2474,14 @@ pub const Adapter = struct {
             if (self.column_page) |*page| page.deinit();
             self.column_page = null;
         }
+        fn countRows(ptr: *anyopaque) !?u64 {
+            const self: *ReadCursor = @ptrCast(@alignCast(ptr));
+            try self.adapter.context.ensureActive();
+            if (self.require_primary_digest or self.frozen_archive) return null;
+            const count = try self.view.countRows();
+            try self.adapter.context.ensureActive();
+            return count;
+        }
         fn nextColumns(ptr: *anyopaque, _: std.mem.Allocator, limit: u32) !catalog.ColumnPage {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             // Mutation reads need per-row version/digest metadata, which the
@@ -3324,7 +3332,7 @@ pub const Adapter = struct {
         const cursor = try alloc.create(ReadCursor);
         errdefer alloc.destroy(cursor);
         cursor.* = .{ .alloc = alloc, .adapter = self, .schema_version = table.schema_version, .origin_table_id = if (table.partition_route != null) table.id else null, .require_primary_digest = request.include_primary_digest, .view = view, .projection = projection };
-        var result: catalog.Cursor = .{ .ptr = cursor, .next = ReadCursor.next, .next_columns = if (request.include_primary_digest) null else ReadCursor.nextColumns, .close = ReadCursor.close };
+        var result: catalog.Cursor = .{ .ptr = cursor, .next = ReadCursor.next, .count_rows = ReadCursor.countRows, .next_columns = if (request.include_primary_digest) null else ReadCursor.nextColumns, .close = ReadCursor.close };
         cursor.statistics_arena = try @import("../catalog/maintenance.zig").attachStatistics(self, alloc, table, &result);
         return result;
     }
@@ -3639,7 +3647,7 @@ pub const Adapter = struct {
                 try @import("authorization_runtime.zig").retainObservedIntent(self, read_set, request.table);
             }
             wrapper.* = .{ .alloc = alloc, .adapter = self, .schema_version = request.table.schema_version, .origin_table_id = if (request.table.partition_route != null) request.table.id else null, .require_primary_digest = request.request.include_primary_digest, .allow_stale_frozen = historical and self.active_private_mutation, .frozen_archive = historical, .view = view.*, .projection = wrapper.projection };
-            cursor.* = .{ .ptr = wrapper, .next = ReadCursor.next, .next_columns = if (request.request.include_primary_digest) null else ReadCursor.nextColumns, .close = StatementRead.borrowedClose };
+            cursor.* = .{ .ptr = wrapper, .next = ReadCursor.next, .count_rows = ReadCursor.countRows, .next_columns = if (request.request.include_primary_digest) null else ReadCursor.nextColumns, .close = StatementRead.borrowedClose };
             wrapper.statistics_arena = try @import("../catalog/maintenance.zig").attachStatistics(self, alloc, request.table, cursor);
             if (if (overlay_staged) self.staged else null) |staged| {
                 const row_filter = try @import("read_authority.zig").filter(temporary, request.table, self.identity.*);
@@ -4234,7 +4242,7 @@ pub const Adapter = struct {
                 try @import("authorization_runtime.zig").retainObservedIntent(self, observed, request.table);
             }
             wrapper.* = .{ .alloc = alloc, .adapter = self, .schema_version = request.table.schema_version, .origin_table_id = if (request.table.partition_route != null) request.table.id else null, .require_primary_digest = request.request.include_primary_digest, .view = view, .projection = wrapper.projection };
-            cursor.* = .{ .ptr = wrapper, .next = ReadCursor.next, .next_columns = if (request.request.include_primary_digest) null else ReadCursor.nextColumns, .close = StatementRead.borrowedClose };
+            cursor.* = .{ .ptr = wrapper, .next = ReadCursor.next, .count_rows = ReadCursor.countRows, .next_columns = if (request.request.include_primary_digest) null else ReadCursor.nextColumns, .close = StatementRead.borrowedClose };
             wrapper.statistics_arena = try @import("../catalog/maintenance.zig").attachStatistics(self, alloc, request.table, cursor);
             if (if (overlay_staged) self.staged else null) |staged| {
                 const row_filter = try @import("read_authority.zig").filter(temporary, request.table, self.identity.*);
