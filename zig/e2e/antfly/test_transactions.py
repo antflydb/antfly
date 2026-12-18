@@ -121,7 +121,11 @@ def assert_committed_response(status: int, result: dict) -> None:
 def test_multi_batch_commit(stateful_api):
     table_a, table_b = _create_tables(stateful_api, "multi_batch_commit")
 
-    result = stateful_api.multi_batch(
+    _assert_multi_batch_commit(stateful_api, table_a, table_b)
+
+
+def _assert_multi_batch_commit(api, table_a, table_b):
+    result = api.multi_batch(
         {
             table_a: {
                 "inserts": {
@@ -143,10 +147,53 @@ def test_multi_batch_commit(stateful_api):
     assert result["tables"][table_a]["inserted"] == 2
     assert result["tables"][table_b]["inserted"] == 2
 
-    assert stateful_api.lookup_key(table_a, "user:1")["name"] == "Alice"
-    assert stateful_api.lookup_key(table_a, "user:2")["name"] == "Bob"
-    assert stateful_api.lookup_key(table_b, "order:1")["item"] == "widget"
-    assert stateful_api.lookup_key(table_b, "order:2")["item"] == "gadget"
+    assert api.lookup_key(table_a, "user:1")["name"] == "Alice"
+    assert api.lookup_key(table_a, "user:2")["name"] == "Bob"
+    assert api.lookup_key(table_b, "order:1")["item"] == "widget"
+    assert api.lookup_key(table_b, "order:2")["item"] == "gadget"
+
+
+@both_replication_backends
+def test_replicated_multi_batch_and_query_survive_cold_majorities(
+    three_by_three_backup_cluster, replicated_api
+):
+    cluster = three_by_three_backup_cluster
+    api = replicated_api
+    users, orders = _create_replicated_occ_tables(cluster, api.s)
+    _assert_multi_batch_commit(api, users, orders)
+    cluster.restart_cold_majority(metadata=True)
+    cluster.restart_cold_majority(metadata=False)
+    gateway = cluster.data_api_urls[1]
+    # Reverse the order of the participants and verify that each projection
+    # still belongs to the correct table after rebuilding both routing caches.
+    queries = [
+        {"table": orders, "fields": ["item"], "limit": 5},
+        {"table": users, "fields": ["name"], "limit": 5},
+    ]
+
+    def read_both():
+        response = api.s.post(
+            gateway + "/query",
+            data="".join(json.dumps(query) + "\n" for query in queries),
+            headers={"Content-Type": "application/x-ndjson"},
+            timeout=30,
+        )
+        if response.status_code == 503 and response.json().get("retryable") is True:
+            return None
+        assert response.status_code == 200, (response.text, cluster.debug_logs())
+        return response
+
+    response = wait_until(read_both, timeout_s=60, interval_s=0.25)
+    assert response is not None, cluster.debug_logs()
+    order_rows, user_rows = response.json()["responses"]
+    for rows, table, field, expected in (
+        (order_rows, orders, "item", {"order:1": "widget", "order:2": "gadget"}),
+        (user_rows, users, "name", {"user:1": "Alice", "user:2": "Bob"}),
+    ):
+        assert rows["table"] == table, rows
+        hits = rows["hits"]["hits"]
+        assert len(hits) == len(expected), hits
+        assert {hit["_id"]: hit["_source"][field] for hit in hits} == expected
 
 
 def test_multi_shard_batch_commit(stateful_api):
