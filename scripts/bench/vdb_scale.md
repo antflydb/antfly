@@ -3280,6 +3280,41 @@ and catch-up times, serving order and recovered identities in
 The injected delay is outside the server and cannot predict large-scale
 throughput.
 
+### Isolating a full rewrite after three deltas
+
+Run from `zig/` with the experimental switches initially unset.
+
+```sh
+zig build install-checkpoint-layout-bench
+export ANTFLY_BENCH_FLATTEN_CHAIN=1 ANTFLY_BENCH_SYNTHETIC_ROWS=4096
+export ANTFLY_BENCH_SYNTHETIC_DIMS=128 ANTFLY_CHECKPOINT_PREFIX=3840
+./zig-out/bin/checkpoint-layout-bench --suite-filter "segmented HBC compares checkpoint layouts"
+```
+
+The final 64-row batch forces a full rewrite after three delta publications.
+Compare ordered searches against a full publication at each boundary and
+after reopen. The small warm fixture exercises correctness. For device
+measurements set `ANTFLY_BENCH_COLD_FLATTEN=1` on Linux with the benchmark
+device configured. Eviction covers the base and all three deltas.
+Read `checkpoint_flatten` alongside device counters and publication time.
+
+| Policy | Experiment switch after ANTFLY_EXPERIMENT_ | Expected evidence |
+| --- | --- | --- |
+| shipping | none | Full rewrite |
+| flatten_nodes | FLATTEN_NODES | Reconstructed node hits, at most 32 MiB retained per worker |
+| flatten_defer | DEFER_CHECKPOINT_PATCHES | Deferred nonroot quantized patches |
+| flatten_scans | DEFER_CHECKPOINT_PATCHES and FLATTEN_SCAN_PLAN | Deferred patches and nonzero scan hints on the same publication |
+
+Set each listed switch to 1. Node retention stops under resource pressure.
+The Linux scan planner follows deferred patch dependencies in windows of
+up to 256 nodes and 8 MiB. It skips warm spans and yields to read pressure.
+The verification and reconstruction paths still own all reads.
+Hint bytes measure advice issued, not physical I/O saved. Compare
+`--policy flatten_scans` against both shipping and flatten_defer on
+independent copies. Require lower physical reads per row through validation
+and in the guest, plus ordered-result agreement. A run without actual hints
+does not establish a planner benefit.
+
 ### Measuring completed checkpoint handoff
 
 For each matched publication, compare `completed_wait_ns` with

@@ -958,16 +958,19 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     defer for (slots) |*slot| slot.close(alloc);
     var live_ok = true;
     var ingest_ns: [2]u64 = .{ 0, 0 };
+    const flatten_chain = platform.env.getenvBool("ANTFLY_BENCH_FLATTEN_CHAIN");
+    if (platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN") and !flatten_chain) return error.InvalidFlattenProfile;
     const cold_rows = platform.env.getenvBool("ANTFLY_BENCH_COLD_ROW_CHAIN");
     const transition = platform.env.getenvBool("ANTFLY_BENCH_ROW_TRANSITION");
     const cold_chain = platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN");
+    if (flatten_chain and (lifecycle or cold_rows or cold_chain or transition or native_base or measure_idle or rounds != 4 or platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE") or platform.env.getenvBool("ANTFLY_BENCH_EVICT_SERVING_POSTINGS"))) return error.InvalidFlattenProfile;
     if (transition and (lifecycle or cold_chain or cold_rows or native_base or measure_idle or rounds != 4 or platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE"))) return error.InvalidTransitionProfile;
     if (cold_chain and (lifecycle or cold_rows or native_base or measure_idle or windows != 1 or
         platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE") or platform.env.getenvBool("ANTFLY_BENCH_TIGHT_SCAN_EDGES"))) return error.InvalidColdChainProfile;
     if (cold_rows and (lifecycle or !native_base or measure_idle or platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE"))) return error.InvalidColdRowProfile;
     // Retain an independent full publication for every boundary. A warm
     // ordinary delta arm would add no reference coverage for this profile.
-    const layouts: []const Layout = if (lifecycle) &.{ .defaults, .rows } else if (cold_rows) &.{ .full, .rows } else &.{ .full, .delta, .rows };
+    const layouts: []const Layout = if (lifecycle) &.{ .defaults, .rows } else if (flatten_chain) &.{ .full, .delta } else if (cold_rows) &.{ .full, .rows } else &.{ .full, .delta, .rows };
     // In diagnostic mode only, advance the two live indexes in lockstep.
     // Each arm keeps its own worker distribution and cumulative accounting.
     var totals = [_]struct { bytes: u64 = 0, apply: u64 = 0, pooled: ServingProbe.Summary = .{} }{ .{}, .{} };
@@ -1137,7 +1140,8 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                         if (!lifecycle and round > 0) probe_ns[(round - 1) * count + q] = now() - probe_start;
                         if (position == 0) reference[round][q] = hits else try std.testing.expectEqualSlices(u64, &reference[round][q], &hits);
                     }
-                    const cost = if (concurrent) CheckpointCost{} else try Driver.publish(idx, if (round == 0) .full else layout, through);
+                    const collapse = flatten_chain and layout == .delta and round == rounds;
+                    const cost = if (concurrent) CheckpointCost{} else try Driver.publish(idx, if (round == 0 or collapse) .full else layout, through, collapse);
                     if (round == 0 and platform.env.getenvBool("ANTFLY_BENCH_EVICT_SERVING_POSTINGS")) {
                         if (lifecycle or cold_rows or measure_idle or native_base or platform.env.getenv("ANTFLY_SEGMENT_FIXTURE") != null) return error.InvalidServingProfile;
                         return probePostingResidency(Driver, idx, &data, through, reference[round][0..count]);
