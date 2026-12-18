@@ -422,7 +422,7 @@ def source_progress(
 
 
 def checkpoint_layouts(
-    attempts, *, broad_only=False, by_trigger=False, rows_only=False
+    attempts, *, broad_only=False, by_trigger=False, rows_only=False, resumed_only=False
 ):
     """Account only for unambiguous, successful positive-prefix publications."""
     totals = {}
@@ -453,6 +453,35 @@ def checkpoint_layouts(
         prefix, build, wait, written = map(int, values)
         if not prefix:
             continue
+        if resumed_only:
+            resumes = events.get("resumed", ())
+            publications = events.get("published", ())
+            if (
+                not attempt
+                or len(resumes) != 1
+                or len(publications) != 1
+                or not written
+            ):
+                continue
+            prior = resumes[0].get("deferred_prefix", "")
+            seq = resumes[0].get("deferred_sequence", "")
+            current = start.get("sequence", "")
+            if (
+                not prior.isdecimal()
+                or not seq.isdecimal()
+                or not current.isdecimal()
+                or not 64 * 2**20 <= int(prior) < 128 * 2**20
+                or int(prior) > prefix
+                or int(seq) > int(current)
+                or publications[0].get("bytes") != str(written)
+                or publications[0].get("wal_prefix_bytes") != str(prefix)
+            ):
+                continue
+            group = (
+                "advanced"
+                if int(seq) < int(current) and int(prior) < prefix
+                else "deferred_only"
+            )
         if rows_only:
             # Join the staged prefix to its actual handoff. Do not credit
             # a failed build, an unrelated retry, or an unverified append.
@@ -484,7 +513,8 @@ def checkpoint_layouts(
                 continue
         # A readiness rewrite and a WAL-driven checkpoint can differ by
         # orders of magnitude. Keep trigger and input depth for attribution.
-        group = kind
+        if not resumed_only:
+            group = kind
         if by_trigger:
             trigger = start.get("trigger", "unknown")
             depth = start.get("chain_deltas", "")
@@ -500,6 +530,10 @@ def checkpoint_layouts(
             },
         )
         row["count"] += 1
+        if resumed_only:
+            row["extra_prefix_bytes"] = (
+                row.get("extra_prefix_bytes", 0) + prefix - int(prior)
+            )
         if broad_only:
             ratio = keys / nodes
             row["min_changed_per_node"] = min(
@@ -651,7 +685,10 @@ def checkpoint_work(path):
     }
     with path.open(errors="replace") as lines:
         for line in lines:
-            if "dense posting wide maintenance resumed " in line:
+            if (
+                "dense posting checkpoint resumed " in line
+                or "dense posting wide maintenance resumed " in line
+            ):
                 counts["wide_resumed"] = counts.get("wide_resumed", 0) + 1
             if "graceful shutdown watchdog forcing exit" in line:
                 fields = dict(re.findall(r"\b(\w+)=(\w+)", line))
@@ -719,6 +756,8 @@ def checkpoint_work(path):
             name = next(
                 (k for k in (*events, "published") if body.startswith(k + " ")), None
             )
+            if body.startswith("resumed "):
+                name = "resumed"
             if body.startswith("build started "):
                 name = "start"
             if not name:
@@ -726,6 +765,7 @@ def checkpoint_work(path):
             fields = dict(re.findall(r"\b(\w+)=(\w+)", body))
             if name in (
                 "start",
+                "resumed",
                 "worker",
                 "handoff",
                 "published",
@@ -840,6 +880,7 @@ def checkpoint_work(path):
         ),
         "longest_builds_ns": longest_builds(attempts, events),
         "matched_layouts": checkpoint_layouts(attempts),
+        "resumed_layouts": checkpoint_layouts(attempts, resumed_only=True),
         "matched_row_layouts": checkpoint_layouts(
             attempts, by_trigger=True, rows_only=True
         ),
@@ -2943,7 +2984,19 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             ):
                 triggered = review_scan_edges(arm, parent, receipts, report)
             elif arm == "defer_wide":
-                triggered = counters.get("events", {}).get("wide_resumed", 0)
+                resumed = counters.get("resumed_layouts", {})
+                report["resumed_layouts"] = resumed
+                triggered = resumed.get("advanced", {}).get("count", 0)
+                if sum(row["count"] for row in resumed.values()) != counters.get(
+                    "events", {}
+                ).get("wide_resumed", 0):
+                    report["review"].append("unmatched_deferred_checkpoint")
+                if (
+                    not 0
+                    < m.get("checkpoint_bytes_per_row", 0)
+                    < control.get("checkpoint_bytes_per_row", 0)
+                ):
+                    report["review"].append("no_checkpoint_amplification_saving")
                 if (
                     control.get("checkpoint_work", {})
                     .get("events", {})

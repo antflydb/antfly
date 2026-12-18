@@ -2377,12 +2377,43 @@ class CompareTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "server.log"
-            path.write_text(
-                "dense posting wide maintenance resumed sequence=10 trigger=wal"
+            key = "generation=4 sequence=10 kind=delta attempt=12_1"
+            lines = [
+                f"dense posting checkpoint resumed {key} deferred_prefix=67108864 deferred_sequence=9",
+                f"dense posting checkpoint build started {key} wal_prefix_bytes=134217728",
+                f"dense checkpoint worker {key} success=true build_wall_ns=400",
+                f"dense checkpoint handoff {key} written_bytes=501 completed_wait_ns=40",
+                f"dense posting checkpoint published {key} bytes=501 wal_prefix_bytes=134217728",
+            ]
+            data = "\n".join(lines)
+
+            def load(text):
+                path.write_text(text)
+                result = checkpoint_work(path)
+                trials["defer_wide"][1]["checkpoint_work"] = result
+                return result["resumed_layouts"]
+
+            for bad in (
+                data.replace("success=true", "success=false"),
+                data.replace("attempt=12_1", "attempt=12_2", 1),
+                data.replace("bytes=501 wal", "bytes=502 wal"),
+                data.replace("deferred_prefix=67108864", "deferred_prefix=1"),
+                data + "\n" + lines[0],
+                "\n".join(lines[:-1]),
+            ):
+                self.assertFalse(load(bad))
+                self.assertIn("unmatched_deferred_checkpoint", issues())
+            self.assertIn(
+                "deferred_only",
+                load(data.replace("deferred_sequence=9", "deferred_sequence=10")),
             )
             self.assertIn("checkpoint_policy_not_exercised", issues())
-            trials["defer_wide"][1]["checkpoint_work"] = checkpoint_work(path)
+            self.assertEqual(load(data)["advanced"]["extra_prefix_bytes"], 67108864)
             self.assertNotIn("checkpoint_policy_not_exercised", issues())
+            self.assertIn("no_checkpoint_amplification_saving", issues())
+            trials["shipping"][1]["checkpoint_bytes_per_row"] = 10
+            trials["defer_wide"][1]["checkpoint_bytes_per_row"] = 9
+            self.assertNotIn("no_checkpoint_amplification_saving", issues())
             trials["shipping"][1]["checkpoint_work"] = checkpoint_work(path)
             self.assertIn("contaminated_wide_control", issues())
 
