@@ -2436,6 +2436,12 @@ test "an ordered imported prefix survives successor installation and cold reopen
 test "cold successor majorities preserve receipts and fence delayed votes across reused rosters" {
     try checkColdSuccessors(3, &.{ .{ 1, 2, 3 }, .{ 2, 3, 4 }, .{ 5, 6, 7 }, .{ 7, 1, 8 } });
     try checkColdSuccessors(5, &.{ .{ 1, 2, 3, 4, 5 }, .{ 3, 4, 5, 6, 7 }, .{ 8, 9, 10, 11, 12 }, .{ 12, 1, 8, 13, 14 } });
+    try checkColdSuccessors(7, &.{
+        .{ 1, 2, 3, 4, 5, 6, 7 },
+        .{ 4, 5, 6, 7, 8, 9, 10 },
+        .{ 11, 12, 13, 14, 15, 16, 17 },
+        .{ 17, 1, 11, 18, 19, 20, 21 },
+    });
 }
 
 fn checkColdSuccessors(comptime voters: usize, rosters: []const [voters]u64) !void {
@@ -2454,13 +2460,18 @@ fn checkColdSuccessors(comptime voters: usize, rosters: []const [voters]u64) !vo
     for (0..generations) |i| {
         const roster = i % rosters.len;
         const members = rosters[roster];
+        // On alternate visits to a roster only its last majority is
+        // available. It intersects the first in one voter and excludes
+        // the preferred proposer from both the edit and the seal.
+        const start = if ((i / rosters.len) % 2 == 0) 0 else voters - quorum;
+        const online = members[start..][0..quorum];
         var majority: [quorum]Log = undefined;
         var opened: usize = 0;
         defer for (majority[0..opened]) |*replica| replica.deinit();
         for (&majority, 0..) |*replica, k| {
             const wal = &wals[i][k];
             replica.* = if (i == 0)
-                try Log.create(a, wal, .{ .group = 19, .node = members[k], .members = members, .epoch = 1, .ordered_membership = true })
+                try Log.create(a, wal, .{ .group = 19, .node = online[k], .members = members, .epoch = 1, .ordered_membership = true })
             else blk: {
                 // Each successor uses a different cold donor. No live
                 // proposer or spare voter participates in the transfer.
@@ -2468,7 +2479,7 @@ fn checkColdSuccessors(comptime voters: usize, rosters: []const [voters]u64) !vo
                 var donor = try Log.recover(a, &wals[i - 1][d], configs[i - 1][d]);
                 defer donor.deinit();
                 try std.testing.expectError(error.ConfigurationSealed, donor.propose(2 * i + 1, Log.digest(i + 1, "edit")));
-                break :blk try Log.installSuccessor(a, wal, &donor, members[k], members);
+                break :blk try Log.installSuccessor(a, wal, &donor, online[k], members);
             };
             opened += 1;
             configs[i][k] = replica.config;
@@ -2500,21 +2511,28 @@ fn checkColdSuccessors(comptime voters: usize, rosters: []const [voters]u64) !vo
                 var prior = roster;
                 while (prior < i) : (prior += rosters.len) {
                     for (replies[prior], 0..) |reply, k| {
-                        try std.testing.expectError(error.WrongSlot, majority[0].receive(&proposer, members[k], reply));
+                        try std.testing.expectError(error.WrongSlot, majority[0].receive(&proposer, configs[prior][k].node, reply));
                     }
                 }
                 try std.testing.expectEqual(before, wals[i][0].rows.items.len);
             }
-            for (&majority, 0..) |*replica, k| {
-                const vote = try proposer.request(replica.local, rng.random());
-                if (offset == 0) delayed[i][k] = vote;
-                const reply = try replica.record(vote);
-                if (offset == 0) replies[i][k] = reply;
-                const action = try majority[0].receive(&proposer, replica.config.node, reply);
-                if (k + 1 < quorum) try std.testing.expect(action == .wait) else try std.testing.expectEqual(value, action.decide);
+            const rounds: usize = if (start == 0) 1 else 3;
+            for (0..rounds) |round| {
+                for (&majority, 0..) |*replica, k| {
+                    const vote = try proposer.request(replica.local, rng.random());
+                    if (offset == 0) delayed[i][k] = vote;
+                    const reply = try replica.record(vote);
+                    if (offset == 0) replies[i][k] = reply;
+                    const action = try majority[0].receive(&proposer, replica.config.node, reply);
+                    if (k + 1 < quorum) {
+                        try std.testing.expect(action == .wait);
+                    } else if (round + 1 < rounds) {
+                        try std.testing.expect(action == .broadcast);
+                    } else try std.testing.expectEqual(value, action.decide);
+                }
             }
             for (majority[1..]) |*follower| {
-                try follower.catchUp(members[0], try follower.slot(index), value, request, data);
+                try follower.catchUp(online[0], try follower.slot(index), value, request, data);
                 try std.testing.expectEqual(majority[0].prefix_hash, follower.prefix_hash);
             }
         }
