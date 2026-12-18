@@ -177,6 +177,29 @@ def test_index_alias_cutovers_during_ingestion_and_metadata_failover(
         )
         assert session.get(alias_url(recovered, table), timeout=10).status_code == 404
 
+        # The qualified route and the default route must resolve to one
+        # catalog identity, including the retained pre-deletion receipt.
+        scoped = recovered + "/databases/default/namespaces/public"
+        assert (
+            swap(session, scoped, table, "space_b", "swap-0-space_b", "space_a")
+            == replay
+        )
+        assert session.get(alias_url(scoped, table), timeout=10).status_code == 404
+        swap(session, scoped, table, "space_a", "qualified-recreation")
+        assert query(session, peer, table) == "space_a"
+        qualified = session.get(alias_url(scoped, table), timeout=10)
+        current = session.get(alias_url(peer, table), timeout=10)
+        assert checked(qualified) == checked(current)
+        assert qualified.headers["ETag"] == current.headers["ETag"]
+        checked(
+            session.delete(
+                alias_url(scoped, table),
+                headers={"If-Match": current.headers["ETag"]},
+                timeout=30,
+            )
+        )
+        assert session.get(alias_url(peer, table), timeout=10).status_code == 404
+
 
 @pytest.mark.objectstore_integration
 @pytest.mark.fresh_antfly_process
