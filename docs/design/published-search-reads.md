@@ -10,9 +10,15 @@
   the row and reject earlier positions, foreign groups and corruption.
   `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1` passed
   43 executions per branch with no reported leaks.
-- [ ] Recover the route from a native Raft snapshot, reject a missing or
-  divergent binding, and apply a suffix on a replacement member. Verify
-  raw split deltas and native receipts agree across a crash between them.
+- [x] Restore the group control from a native-format snapshot with
+  a fixture primary. Reject an earlier watermark, wrong group and
+  conflicting installation. Fold a write, delete and idle close through
+  the raw projection and require one split delta boundary at the row.
+  `zig build antfly-data-storage-test -Dstrip=true -j1` passed 136
+  main and 127 v0.3.x executions, zero reported leaks.
+- [ ] Exercise native transfer and suffix replay with a real replacement
+  owner. Verify raw split deltas and native receipts agree across a crash
+  between them and reject a conflicting committed entry after reopen.
 
 - [x] In the native cohort regression, install a matching logical cut on
   another physical replica. Reject swapped bounds and roots. Require

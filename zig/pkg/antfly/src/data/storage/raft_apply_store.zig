@@ -702,6 +702,7 @@ pub const RaftApplyStore = struct {
         self: *RaftApplyStore,
         group_id: u64,
         snapshot_index: u64,
+        incoming_route: ?[]const u8,
         handoff_hash: ?[32]u8,
         incoming_return: ?[]const u8,
         snapshot: shard_state_store.GroupStateSnapshotStream,
@@ -739,6 +740,7 @@ pub const RaftApplyStore = struct {
             }
             if (current.commit_index > snapshot_index or current.last_entry_index > snapshot_index)
                 return false;
+            try shard_state_store.requireRetainedStatementRoute(&previous.store, group_id, incoming_route);
             if (retained != null) try shard_state_store.verifyRetainedRaftReceipts(&previous.store, snapshot);
         }
         try shard.generation_preparations.ensureUnusedCapacity(self.alloc, 1);
@@ -1149,7 +1151,8 @@ pub const RaftApplyStore = struct {
         var coverage_value: [8]u8 = undefined;
         std.mem.writeInt(u64, &coverage_value, coverage_start, .little);
 
-        if (!try self.beginSnapshotGenerationPreparation(group_id, commit_index, handoff_hash, manifest_bytes, snapshot)) return;
+        const incoming_route = try shard_state_store.snapshotStatementRoute(alloc, group_id, snapshot, commit_index);
+        if (!try self.beginSnapshotGenerationPreparation(group_id, commit_index, incoming_route, handoff_hash, manifest_bytes, snapshot)) return;
         var preparation_active = true;
         defer if (preparation_active) self.cancelGenerationPreparation(group_id);
         if (builtin.is_test and test_block_snapshot_staging.load(.acquire)) {
@@ -2458,6 +2461,7 @@ pub const RaftApplyStore = struct {
         // overlapping committed prefix. Apply effects only for entries newer
         // than this store's own durable watermark.
         const metadata = try describeDecodedEntries(
+            .{ .store = &group_store.store, .group = group_id },
             self.alloc,
             decoded_entries,
             if (existing_batch) |existing| existing.last_entry_index else 0,
@@ -2785,10 +2789,16 @@ pub const RaftApplyStore = struct {
     fn describeEntries(alloc: std.mem.Allocator, entries_bytes: []const u8, after_index: u64) !EntryMetadata {
         const decoded = try replication_apply.decodeCommittedEntries(alloc, entries_bytes);
         defer alloc.free(decoded);
-        return try describeDecodedEntries(alloc, decoded, after_index, false, null);
+        return try describeDecodedEntries(null, alloc, decoded, after_index, false, null);
     }
 
+    const StatementPrefix = struct {
+        store: *docstore.DocStore,
+        group: u64,
+    };
+
     fn describeDecodedEntries(
+        prefix: ?StatementPrefix,
         alloc: std.mem.Allocator,
         decoded: []const replication_apply.DecodedCommittedEntry,
         after_index: u64,
@@ -2842,6 +2852,26 @@ pub const RaftApplyStore = struct {
                         const data = try alloc.dupe(u8, entry.data);
                         errdefer alloc.free(data);
                         try normal_entries.append(alloc, .{ .index = entry.index, .data = data });
+                    }
+                    if (@import("../statement_entry.zig").looksLikeEntry(entry.data)) {
+                        if (!native_source_delegate) return error.StorageKernelOwnerUnavailable;
+                        if (row_outcome != null) return error.InvalidResolvedRowProjection;
+                        const owner = prefix orelse return error.MissingTimelineBaseline;
+                        var record = blk: {
+                            var txn = try owner.store.beginReadTxn();
+                            defer txn.abort();
+                            break :blk try shard_state_store.statementRouteTxn(&txn, alloc, owner.group) orelse return error.MissingTimelineBaseline;
+                        };
+                        defer record.deinit();
+                        const target = try record.value.forEntry(owner.group, .{ .term = entry.term, .index = entry.index });
+                        var stamped = try @import("../statement_entry.zig").decode(alloc, target, entry.data);
+                        defer stamped.deinit(alloc);
+                        if (stamped.rows) |rows| {
+                            const start = operations.items.len;
+                            try appendProjectedRows(alloc, rows.req, &operations);
+                            if (operations.items.len > start) try operations.append(alloc, .{ .flush_split_delta = entry.index });
+                        }
+                        continue;
                     }
                     const request = if (row_outcome != null) try RaftRequest.decode(entry.data) else null;
                     const data = if (request) |identified| identified.admitted else entry.data;
@@ -3151,6 +3181,21 @@ pub const RaftApplyStore = struct {
         return null;
     }
 
+    fn appendProjectedRows(alloc: std.mem.Allocator, rows: db_types.BatchRequest, operations: *std.ArrayListUnmanaged(DataOperation)) !void {
+        for (rows.writes) |write| {
+            const key = try alloc.dupe(u8, write.key);
+            errdefer alloc.free(key);
+            const value = try alloc.dupe(u8, write.value);
+            errdefer alloc.free(value);
+            try operations.append(alloc, .{ .put = .{ .key = key, .value = value } });
+        }
+        for (rows.deletes) |key| {
+            const owned_key = try alloc.dupe(u8, key);
+            errdefer alloc.free(owned_key);
+            try operations.append(alloc, .{ .delete = owned_key });
+        }
+    }
+
     fn appendDataOperations(
         alloc: std.mem.Allocator,
         raft_index: u64,
@@ -3335,18 +3380,7 @@ pub const RaftApplyStore = struct {
         // change rows. Its rejection or idempotent success must not change
         // the raw rows. Source handoffs reconcile from the native owner.
         if (!native_source_delegate or decoded.batch.req.split_replication == null) {
-            for (decoded.batch.req.writes) |write| {
-                const key = try alloc.dupe(u8, write.key);
-                errdefer alloc.free(key);
-                const value = try alloc.dupe(u8, write.value);
-                errdefer alloc.free(value);
-                try operations.append(alloc, .{ .put = .{ .key = key, .value = value } });
-            }
-            for (decoded.batch.req.deletes) |key| {
-                const owned_key = try alloc.dupe(u8, key);
-                errdefer alloc.free(owned_key);
-                try operations.append(alloc, .{ .delete = owned_key });
-            }
+            try appendProjectedRows(alloc, decoded.batch.req, operations);
         }
         if (fenced_copy) try operations.append(alloc, .{ .merge_copy_fence = null });
         if (decoded.batch.req.split_transition) |transition| switch (transition.kind) {
@@ -3903,6 +3937,33 @@ test "data raft apply store persists batches across reopen" {
         try std.testing.expectEqualStrings("b", group_state[1].key);
         try std.testing.expectEqualStrings("", group_state[1].value);
     }
+}
+
+/// Exercise the real projection fold against a recovered native control.
+pub fn checkStatementSuffix(store: *docstore.DocStore, route: *const @import("../statement_route.zig").Record) !void {
+    const alloc = std.testing.allocator;
+    const ordered = @import("../statement_entry.zig");
+    const target = route.target();
+    const lineage = target.fence.statement_timeline.?.lineage;
+    var rows = db_types.BatchRequest{ .writes = &.{.{ .key = "a", .value = "{}" }}, .deletes = &.{"b"}, .timestamp_ns = 19 };
+    if (comptime @hasField(db_types.BatchRequest, "source_producer")) rows.source_producer = .ordinary;
+    const bytes = try ordered.encode(alloc, target, .{ .rows = .{ .lineage = lineage, .physical = 11 } }, rows);
+    defer alloc.free(bytes);
+    const close = try ordered.encode(alloc, target, .{ .close = @fromBackingInt(1 << 90) }, null);
+    defer alloc.free(close);
+    const entries = [_]replication_apply.DecodedCommittedEntry{
+        .{ .term = 2, .index = 31, .entry_type = .normal, .data = bytes },
+        .{ .term = 2, .index = 32, .entry_type = .normal, .data = close },
+    };
+    const prefix = RaftApplyStore.StatementPrefix{ .store = store, .group = 91 };
+    try std.testing.expectError(error.StorageKernelOwnerUnavailable, RaftApplyStore.describeDecodedEntries(prefix, alloc, &entries, 30, false, null));
+    try std.testing.expectError(error.MissingTimelineBaseline, RaftApplyStore.describeDecodedEntries(null, alloc, &entries, 30, true, null));
+    const metadata = try RaftApplyStore.describeDecodedEntries(prefix, alloc, &entries, 30, true, null);
+    defer RaftApplyStore.freeEntryMetadata(alloc, metadata);
+    try std.testing.expectEqual(3, metadata.operations.len);
+    try std.testing.expectEqualStrings("a", metadata.operations[0].put.key);
+    try std.testing.expectEqualStrings("b", metadata.operations[1].delete);
+    try std.testing.expectEqual(31, metadata.operations[2].flush_split_delta);
 }
 
 test "data raft protocol barrier persists and transfers in snapshots" {
