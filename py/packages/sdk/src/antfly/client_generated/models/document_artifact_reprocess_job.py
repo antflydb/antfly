@@ -7,6 +7,7 @@ from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
 from ..models.document_artifact_reprocess_job_phase import DocumentArtifactReprocessJobPhase
+from ..models.document_artifact_reprocess_job_reasons_item import DocumentArtifactReprocessJobReasonsItem
 from ..models.document_artifact_reprocess_job_reprocess_status import DocumentArtifactReprocessJobReprocessStatus
 from ..models.document_artifact_reprocess_job_selection import DocumentArtifactReprocessJobSelection
 from ..types import UNSET, Unset
@@ -46,11 +47,14 @@ class DocumentArtifactReprocessJob:
         created_at_millis (int): Unix epoch milliseconds when the job was created.
         last_updated_at_millis (int): Unix epoch milliseconds when the job was last updated.
         expires_at_millis (int): Unix epoch milliseconds after which the retained job status may be removed.
+        reasons (list[DocumentArtifactReprocessJobReasonsItem] | Unset): Select pages matching any reason. Only valid
+            for needs_review.
         selection (DocumentArtifactReprocessJobSelection | Unset): all explicitly regenerates selected source records,
             including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts,
-            including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds
-            reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify
-            inference completion. Default: DocumentArtifactReprocessJobSelection.ALL.
+            including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects
+            compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective
+            repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+            Default: DocumentArtifactReprocessJobSelection.ALL.
         next_key (None | str | Unset): Single-shard continuation key when no shard cursors are present.
         last_error (None | str | Unset): Last terminal or transient job error, when available.
     """
@@ -75,6 +79,7 @@ class DocumentArtifactReprocessJob:
     created_at_millis: int
     last_updated_at_millis: int
     expires_at_millis: int
+    reasons: list[DocumentArtifactReprocessJobReasonsItem] | Unset = UNSET
     selection: DocumentArtifactReprocessJobSelection | Unset = DocumentArtifactReprocessJobSelection.ALL
     next_key: None | str | Unset = UNSET
     last_error: None | str | Unset = UNSET
@@ -127,6 +132,13 @@ class DocumentArtifactReprocessJob:
 
         expires_at_millis = self.expires_at_millis
 
+        reasons: list[str] | Unset = UNSET
+        if not isinstance(self.reasons, Unset):
+            reasons = []
+            for reasons_item_data in self.reasons:
+                reasons_item = reasons_item_data.value
+                reasons.append(reasons_item)
+
         selection: str | Unset = UNSET
         if not isinstance(self.selection, Unset):
             selection = self.selection.value
@@ -169,6 +181,8 @@ class DocumentArtifactReprocessJob:
                 "expires_at_millis": expires_at_millis,
             }
         )
+        if reasons is not UNSET:
+            field_dict["reasons"] = reasons
         if selection is not UNSET:
             field_dict["selection"] = selection
         if next_key is not UNSET:
@@ -234,6 +248,15 @@ class DocumentArtifactReprocessJob:
 
         expires_at_millis = d.pop("expires_at_millis")
 
+        _reasons = d.pop("reasons", UNSET)
+        reasons: list[DocumentArtifactReprocessJobReasonsItem] | Unset = UNSET
+        if _reasons is not UNSET:
+            reasons = []
+            for reasons_item_data in _reasons:
+                reasons_item = DocumentArtifactReprocessJobReasonsItem(reasons_item_data)
+
+                reasons.append(reasons_item)
+
         _selection = d.pop("selection", UNSET)
         selection: DocumentArtifactReprocessJobSelection | Unset
         if isinstance(_selection, Unset):
@@ -280,6 +303,7 @@ class DocumentArtifactReprocessJob:
             created_at_millis=created_at_millis,
             last_updated_at_millis=last_updated_at_millis,
             expires_at_millis=expires_at_millis,
+            reasons=reasons,
             selection=selection,
             next_key=next_key,
             last_error=last_error,
