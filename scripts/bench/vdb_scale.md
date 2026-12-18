@@ -3304,6 +3304,14 @@ Read `checkpoint_flatten` alongside device counters and publication time.
 | flatten_nodes | FLATTEN_NODES | Reconstructed node hits, at most 32 MiB retained per worker |
 | flatten_defer | DEFER_CHECKPOINT_PATCHES | Deferred nonroot quantized patches |
 | flatten_scans | DEFER_CHECKPOINT_PATCHES and FLATTEN_SCAN_PLAN | Deferred patches and nonzero scan hints on the same publication |
+| flatten_window | DEFER_CHECKPOINT_PATCHES and FLATTEN_SCAN_WINDOW | Deferred patches and completed positional reads on the same publication |
+
+Compare `flatten_window` separately against shipping and flatten_defer.
+It uses up to 1 MiB of private scratch per worker and combines at most 129
+adjacent base entries. Each consumed entry still passes checksum validation
+before patch replay. A warm run can bypass the buffer entirely. The counters
+measure logical calls and decoded entries. Use the guest device counters to
+determine whether those calls reduce actual I/O.
 
 Set each listed switch to 1. Node retention stops under resource pressure.
 The Linux scan planner follows deferred patch dependencies in windows of
@@ -3314,6 +3322,23 @@ Hint bytes measure advice issued, not physical I/O saved. Compare
 independent copies. Require lower physical reads per row through validation
 and in the guest, plus ordered-result agreement. A run without actual hints
 does not establish a planner benefit.
+
+For the isolated Linux comparison run the following from the repository
+root, substituting the device and cgroup number for the Docker volume.
+
+```sh
+(cd zig && zig build install-checkpoint-layout-bench -Dtarget=aarch64-linux-musl -Dstrip=true)
+scripts/bench/run_hbc_flatten.sh zig/zig-out/bin/checkpoint-layout-bench /dev/vda 254:0 cold-results
+```
+
+This uses 384 dimensions by default. Set `ANTFLY_BENCH_SYNTHETIC_DIMS` to
+128 for the small-entry bypass control or 1536 for wider entries. Each
+of two opposite-order rounds uses a new volume per policy and evicts
+all four sealed segments before the final rewrite. Reprocess the logs
+with `python3 scripts/bench/hbc_flatten.py cold-results`. Exit 2 means
+a variant issued no requests. Exit 0 means the comparison was exercised.
+Inspect `beats_controls` separately for device reads, build time and total
+time including publication. These two repeats screen candidates only.
 
 ### Measuring completed checkpoint handoff
 

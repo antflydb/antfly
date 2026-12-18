@@ -7001,6 +7001,13 @@ const PatchReadWindow = struct {
     latest: *const ExperimentalPostingLatestValues,
     repacked: *const std.AutoHashMapUnmanaged(u64, void),
     remaining: []const u128 = &.{},
+    // A full rewrite has no sorted mutation array. Walk only adjacent
+    // deferred quantized IDs from this pinned overlay, never across a root.
+    flatten: ?struct {
+        patches: *const ExperimentalPostingDeferredPatches,
+        root_id: u64,
+        last_id: u64,
+    } = null,
     scratch: []align(64) u8 = &.{},
     offset: usize = 0,
     len: usize = 0,
@@ -7158,7 +7165,21 @@ const PatchReadWindow = struct {
             }
             // Limit planning as well as I/O between cancellation checks.
             var size = location.len;
-            for (self.remaining[0..@min(128, self.remaining.len)]) |key| {
+            if (self.flatten) |f| {
+                if (root.patch_cache_manager) |rm| if (rm.storage_io.readPressure()) return null;
+                var next = id;
+                while (next < f.last_id and next - id < 128) {
+                    next += 1;
+                    if (next == f.root_id or !f.patches.contains(experimentalPostingValueKey(next, .quantized_checkpoint))) break;
+                    const node = experimentalPostingValueKey(next, .base);
+                    if (!f.patches.contains(node)) {
+                        if (self.latest.get(node)) |v| if (v == null) break;
+                    }
+                    const loc = dir.entryLocation(next) orelse break;
+                    if (loc.offset != start + size or loc.len > limit - size or !try needsBase(root, next)) break;
+                    size += loc.len;
+                }
+            } else for (self.remaining[0..@min(128, self.remaining.len)]) |key| {
                 if (try experimentalPostingValueKeyKind(key) != .quantized_checkpoint) continue;
                 const next = experimentalPostingValueKeyId(key);
                 const loc = dir.entryLocation(next) orelse continue;
@@ -15476,9 +15497,27 @@ pub const HBCIndex = struct {
             if (source.end) |end| end(source.ctx);
         };
 
+        // Use a private positional window only for base entries that feed
+        // verified patch replay. Keep the same patch/tombstone precedence
+        // and never publish the scratch bytes into a serving reader.
+        var scan_window: ?PatchReadWindow = null;
+        defer if (scan_window) |*w| w.deinit();
+        if (pacing != null and deferred_count != 0 and quantized_file_offset != null and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_SCAN_WINDOW"))
+        {
+            if (root.retained_segments[0].borrowMapping()) |mapping| {
+                if (mapping.try_read_into != null) scan_window = .{
+                    .alloc = alloc,
+                    .mapping = mapping,
+                    .latest = &latest,
+                    .repacked = &row_leaves,
+                    .flatten = .{ .patches = &deferred_patches, .root_id = metadata.root_node, .last_id = metadata.node_count },
+                };
+            }
+        }
         var scan_pages = FlattenPagePlan{ .plan = .{ .worker_alloc = alloc }, .scan_root = metadata.root_node };
         defer scan_pages.plan.ranges.deinit(alloc);
-        const plan_scans = builtin.os.tag == .linux and pacing != null and deferred_count != 0 and
+        const plan_scans = scan_window == null and builtin.os.tag == .linux and pacing != null and deferred_count != 0 and
             root.retained_segments.len == root.segments.len and
             @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_SCAN_PLAN");
         node_id = 1;
@@ -15548,14 +15587,11 @@ pub const HBCIndex = struct {
             else
                 &.{};
             var quantized_directory_entry_written = false;
-            if (try experimentalPostingStreamingCheckpointValue(
-                alloc,
-                &latest,
-                &deferred_patches,
-                root,
-                node_id,
-                .quantized_checkpoint,
-            )) |resolved_quantized| {
+            const scan_value: ?ExperimentalPostingResolvedValue = if (needs_patch and scan_window != null)
+                (try root.resolveSegmentWindow(alloc, root.segments.len, node_id, .quantized_checkpoint, &scan_window.?)) orelse return error.PostingPatchBaseMismatch
+            else
+                try experimentalPostingStreamingCheckpointValue(alloc, &latest, &deferred_patches, root, node_id, .quantized_checkpoint);
+            if (scan_value) |resolved_quantized| {
                 var quantized_value = resolved_quantized;
                 defer quantized_value.deinit(alloc);
                 const quantized = quantized_value.bytes;
@@ -15749,6 +15785,10 @@ pub const HBCIndex = struct {
                     .edge_hint_bytes = hint_bytes,
                     .compact_hint_bytes = output.compact_hints,
                     .directory_hint_bytes = directory_sink.advised,
+                    .window_calls = if (scan_window) |w| w.calls else 0,
+                    .window_entries = if (scan_window) |w| w.used else 0,
+                    .window_bytes = if (scan_window) |w| w.requested else 0,
+                    .window_warm = if (scan_window) |w| w.warm_skips else 0,
                     .scan_plan_calls = scan_pages.calls,
                     .scan_plan_bytes = scan_pages.bytes,
                     .node_reuse_hits = nodes.hits,
@@ -32292,6 +32332,72 @@ test "checkpoint patch window coalesces adjacent bases and authenticates every p
     try std.testing.expect(try window.read(state, dir, 1) == null);
     try std.testing.expectEqual(1, window.calls);
     window.mapping.try_read_into = Device.read;
+    // In a full rewrite the newest patch occupies a null placeholder.
+    // Only the first three ranges need the compact base, as ID 4 has a
+    // complete replacement. A tombstone or root cuts the run earlier.
+    var patches: ExperimentalPostingDeferredPatches = .empty;
+    defer patches.deinit(alloc);
+    for (keys) |key| {
+        try patches.put(alloc, key, {});
+        latest.getPtr(key).?.* = null;
+    }
+    window.remaining = &.{};
+    window.flatten = .{ .patches = &patches, .root_id = 2, .last_id = 5 };
+    try std.testing.expect(try window.read(state, dir, 1) == null);
+    window.flatten.?.root_id = 5;
+    const tomb = experimentalPostingValueKey(2, .base);
+    try latest.put(alloc, tomb, null);
+    try std.testing.expect(try window.read(state, dir, 1) == null);
+    try std.testing.expect(latest.remove(tomb));
+    for (1..4) |id| {
+        var value = (try state.resolveSegmentWindow(alloc, 2, id, .quantized_checkpoint, &window)).?;
+        defer value.deinit(alloc);
+        var scalar = (try state.resolveSegmentValueAlloc(alloc, 2, id, .quantized_checkpoint)).?;
+        defer scalar.deinit(alloc);
+        try std.testing.expectEqualSlices(u8, scalar.bytes, value.bytes);
+    }
+    try std.testing.expectEqual(2, window.calls);
+    try std.testing.expectEqual(6, window.used);
+    try std.testing.expectEqual(dir.entryLocation(4).?.offset - dir.entryLocation(1).?.offset, window.len);
+    // Replay two dependent patches against the buffered base. Reading
+    // the base again in place of the first result must fail the second CRC.
+    var canonical = (try state.resolveSegmentValueAlloc(alloc, 2, 1, .quantized_checkpoint)).?;
+    defer canonical.deinit(alloc);
+    const middle = try alloc.dupe(u8, canonical.bytes);
+    defer alloc.free(middle);
+    middle[middle.len / 2] ^= 1;
+    const forward = try vectorindex_posting_wal.encodeReplacementPatchAlloc(alloc, .quantized_checkpoint, canonical.bytes, middle);
+    defer alloc.free(forward);
+    const undo = try vectorindex_posting_wal.encodeReplacementPatchAlloc(alloc, .quantized_checkpoint, middle, canonical.bytes);
+    defer alloc.free(undo);
+    const first = try buildTestExperimentalPostingSegment(alloc, 1, .quantized_checkpoint_patch, 2, forward);
+    defer alloc.free(first);
+    const second = try buildTestExperimentalPostingSegment(alloc, 1, .quantized_checkpoint_patch, 3, undo);
+    defer alloc.free(second);
+    const chain = try createTestExperimentalPostingReadState(alloc, &.{ base, first, second });
+    defer {
+        chain.deinit();
+        alloc.destroy(chain);
+    }
+    chain.quantized_directory = try PatchReadWindow.Directory.init(alloc, file[64..]);
+    var replay = PatchReadWindow{
+        .alloc = alloc,
+        .mapping = window.mapping,
+        .latest = &latest,
+        .repacked = &repacked,
+        .check_residency = false,
+        .flatten = .{ .patches = &patches, .root_id = 5, .last_id = 3 },
+    };
+    defer replay.deinit();
+    var recovered = (try chain.resolveSegmentWindow(alloc, 3, 1, .quantized_checkpoint, &replay)).?;
+    defer recovered.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, canonical.bytes, recovered.bytes);
+    var partial = (try chain.resolveSegmentWindow(alloc, 2, 1, .quantized_checkpoint, &replay)).?;
+    defer partial.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, middle, partial.bytes);
+    try std.testing.expectEqual(1, replay.calls);
+    try std.testing.expectEqual(2, replay.used);
+    window.len = 0;
     device.corrupt = true;
     try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, window.read(state, dir, 1));
 }
@@ -45671,7 +45777,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             const patches = result.patch_stats;
             if (collapse) {
                 if (segments.len != 1) return error.IncompleteFlatten;
-                std.debug.print("checkpoint_flatten through={} wal={} written={} build_ns={} publish_ns={} node_reuse_hits={} node_reuse_peak_bytes={} deferred_patches={} scan_plan_calls={} scan_plan_bytes={}\n", .{ through, wal, result.segment_len, prepared - started, installed - prepared, patches.node_reuse_hits, patches.node_reuse_peak_bytes, patches.deferred_patches, patches.scan_plan_calls, patches.scan_plan_bytes });
+                std.debug.print("checkpoint_flatten through={} wal={} written={} build_ns={} publish_ns={} node_reuse_hits={} node_reuse_peak_bytes={} deferred_patches={} scan_plan_calls={} scan_plan_bytes={} window_calls={} window_entries={} window_bytes={}\n", .{ through, wal, result.segment_len, prepared - started, installed - prepared, patches.node_reuse_hits, patches.node_reuse_peak_bytes, patches.deferred_patches, patches.scan_plan_calls, patches.scan_plan_bytes, patches.window_calls, patches.window_entries, patches.window_bytes });
                 if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_NODES") and patches.node_reuse_hits == 0) return error.MissingNodeReuse;
                 if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES") and patches.deferred_patches == 0) return error.MissingPatchDeferral;
             }
