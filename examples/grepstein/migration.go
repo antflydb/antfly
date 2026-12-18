@@ -27,6 +27,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -58,13 +59,17 @@ func migrateCmd(args []string) error {
 	return runMigration(args, os.Stdout)
 }
 func runMigration(args []string, output io.Writer) error {
+	return migratePipeline(args, output, false)
+}
+
+func migratePipeline(args []string, output io.Writer, sealed bool) error {
 	report := json.NewEncoder(output)
 	report.SetIndent("", "  ")
 	f := flag.NewFlagSet("migrate", flag.ContinueOnError)
 	endpoint := f.String("url", DefaultAntflyURL, "Antfly API root")
 	table := f.String("table", "", "Required PDF table from the serving collection")
 	suffix := f.String("pipeline", "", "Required physical pipeline suffix")
-	action := f.String("action", "plan", "plan, stage, start, advance, status, cancel, attach, promote or restore")
+	action := f.String("action", "plan", "plan, stage, start, advance, status, cancel, attach, validate, promote or restore")
 	state := f.String("state", "./grepstein-corpus", "Sealed publication for coverage checks")
 	reader := f.String("reader-config", "", "Primary reader configuration")
 	recovery := f.String("recovery-model", "", "Pinned alternate OCR reader")
@@ -125,7 +130,14 @@ func runMigration(args []string, output io.Writer) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	client := &http.Client{Timeout: 5 * time.Minute}
+	client := &http.Client{Timeout: 5 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if os.Getenv("GREPSTEIN_PRIVATE_NETWORK") == "true" {
+		if !strings.HasPrefix(*endpoint, "https://") {
+			return fmt.Errorf("private CloudAF requires HTTPS")
+		}
+		client.Transport = privateTransport()
+	}
+
 	base := target.tableURL
 	request := func(method, path string, body any) (json.RawMessage, error) {
 		return corpusRequestWithContext(ctx, client, method, base+path, body)
@@ -148,7 +160,7 @@ func runMigration(args []string, output io.Writer) error {
 		}
 		return byName, nil
 	}
-	if *action == "start" || *action == "advance" || *action == "attach" || *action == "promote" {
+	if *action == "start" || *action == "advance" || *action == "attach" || *action == "promote" || *action == "validate" {
 		if *action == "advance" && *job == 0 {
 			return fmt.Errorf("advance requires --job")
 		}
@@ -211,21 +223,23 @@ func runMigration(args []string, output io.Writer) error {
 		} else {
 			result, err = request("POST", path+"/"+*action, map[string]any{})
 		}
-	case "attach", "promote", "restore":
+	case "attach", "promote", "restore", "validate":
 		restore := *action == "restore"
 		if restore && p != originalPipeline {
 			return fmt.Errorf("restore is reserved for the original v1 index")
 		}
-		if *action != "attach" && (*key == "" || len(*key) > 256) {
+		if *action != "attach" && *action != "validate" && (*key == "" || len(*key) > 256) {
 			return fmt.Errorf("alias change needs --alias and --idempotency-key")
 		}
 		var q extractionQualification
 		if !restore {
-			unlock, e := corpusLock(*state)
-			if e != nil {
-				return e
+			if !sealed {
+				unlock, e := corpusLock(*state)
+				if e != nil {
+					return e
+				}
+				defer unlock()
 			}
-			defer unlock()
 			// A successfully qualified pilot manifest may cover only a subset
 			// of the live table. Fail closed on additional or unobserved rows.
 			tableInfo, e := request("GET", "", nil)
@@ -264,7 +278,7 @@ func runMigration(args []string, output io.Writer) error {
 
 			// Reject a pending or misbound target before scanning every source.
 			// Recheck after the scan in case publication changed during qualification.
-			q, e = qualifyPipeline(ctx, client, base, *state, 4, p, *action == "promote")
+			q, e = qualifyPipeline(ctx, client, base, *state, 4, p, *action == "promote" || *action == "validate")
 			if e != nil {
 				return e
 			}
@@ -274,7 +288,9 @@ func runMigration(args []string, output io.Writer) error {
 
 		}
 		for _, target := range []struct{ name, artifact string }{{p.pages, p.units}, {p.text, p.chunks}} {
-			if p == originalPipeline && target.name == p.pages {
+			// The hosted adapter follows this alias for both native streams.
+			// Local bootstraps can still create a text-only v1 alias.
+			if !sealed && p == originalPipeline && target.name == p.pages {
 				continue
 			}
 			path := "/indexes/" + target.name
@@ -293,7 +309,7 @@ func runMigration(args []string, output io.Writer) error {
 			if !pipelineTextIndex(raw, target.artifact) {
 				return fmt.Errorf("unexpected source for %s", target.name)
 			}
-			if *action == "promote" {
+			if *action == "promote" || *action == "validate" || sealed && restore {
 				ready, e := indexComplete(raw)
 				if e != nil {
 					return e
@@ -303,11 +319,11 @@ func runMigration(args []string, output io.Writer) error {
 				}
 			}
 		}
-		if *action == "attach" {
+		if *action == "attach" || *action == "validate" {
 			return report.Encode(q)
 		}
 		require := "complete"
-		if restore {
+		if restore && !sealed {
 			require = "queryable"
 		}
 		body := map[string]any{"index": p.text, "require": require, "idempotency_key": *key}

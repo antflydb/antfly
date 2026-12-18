@@ -27,6 +27,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "publication-job":
+		err = publicationJob()
 	case "migrate":
 		err = migrateCmd(os.Args[2:])
 	case "stage-originals":

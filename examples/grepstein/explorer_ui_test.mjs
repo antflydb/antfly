@@ -51,18 +51,19 @@ function hit(title, provenance, metadata = {}) {
     })) },
   };
 }
-function fixture(search) {
-  const ids = new Map(["status", "results", "collection", "search", "query", "mode"].map(id => ["#" + id, new Element()]));
+function fixture(search, globals = {}) {
+  const ids = new Map(["status", "results", "collection", "search", "query", "mode", "page"].map(id => ["#" + id, new Element()]));
   ids.get("#collection").value = "all";
   ids.get("#mode").value = "text";
   ids.get("#query").value = "records";
   const calls = [];
   const document = { querySelector: s => ids.get(s), createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag) };
-  const context = vm.createContext({ document, URLSearchParams, AbortSignal, AbortController, fetch: async (url, options) => {
-    if (url === "/api/collections") return reply(collections);
+  const context = vm.createContext({ ...globals, document, URLSearchParams, AbortSignal, AbortController, fetch: async (url, options) => {
+    if (url === "/api/collections" || url === "https://platform.grepstein.io/v1/collections") return reply(collections);
     calls.push({ url, options }); return search(url, options);
   } });
   vm.runInContext(readFileSync(new URL("./explorer.js", import.meta.url), "utf8"), context);
+  if (!globals.grepsteinPlatform) vm.runInContext(readFileSync(new URL("./review.js", import.meta.url), "utf8"), context);
   return { ids, calls, submit: () => ids.get("#search").onsubmit({ preventDefault() {} }) };
 }
 test("PDF and audio retain collection identity, safe text, page and temporal citations", async () => {
@@ -209,4 +210,71 @@ test("region requests wait for opening, use original pages and abort on close", 
   panel.open = false;
   panel.ontoggle();
   assert.ok(f.calls[1].options.signal.aborted);
+});
+
+test("web uses platform for search, citations and published corrections only", async () => {
+  const base = "https://platform.grepstein.io";
+  const record = hit("Source", [{page_number:1}]);
+  record._source.version = "a".repeat(64) + ":1";
+  const f = fixture(async url => {
+    assert.ok(url.startsWith(base + "/v1/"));
+    if (url.includes("/search?")) return reply({responses:[{
+      collection:{...collections[0],reviews:"enabled"}, hits:{hits:[record]}
+    }]});
+    return reply(url.includes("/document?") ? {correction:"Published text"} : {});
+  }, {grepsteinPlatform:base});
+  f.ids.get("#page").value="3";
+  await f.submit();
+  assert.equal(new URL(f.calls[0].url).searchParams.get("page"), "3");
+  const panel = descendants(f.ids.get("#results")).find(x => x.ontoggle);
+  panel.open = true;
+  panel.ontoggle();
+  await flush();
+  assert.ok(descendants(panel).find(x => x.tagName === "iframe").src.startsWith(base + "/v1/original?"));
+  assert.ok(descendants(panel).some(x => x.textContent.includes("Published text")));
+  assert.equal(f.calls.length,3);
+  assert.ok(!descendants(panel).some(x => x.type === "password" || x.textContent === "Load review"));
+});
+
+test("admin loads full page transcript and uses IAP without a reviewer token", async () => {
+  const record = hit("Source", [{page_number:1}]);
+  record._source.version = "a".repeat(64) + ":1";
+  const f = fixture(async url => {
+    if (url.startsWith("/api/search")) return reply({responses:[{
+      collection:{...collections[0],reviews:"enabled"}, hits:{hits:[record]}
+    }]});
+    if (url.startsWith("/api/page-regions")) return reply({text:"Full transcript"});
+    return reply({version:record._source.version,row_version:"10"});
+  },{grepsteinAdmin:true});
+  await f.submit();
+  const panel = descendants(f.ids.get("#results")).find(x => x.ontoggle);
+  panel.open = true;
+  panel.ontoggle();
+  await flush();
+  assert.ok(descendants(panel).some(x => x.textContent === "Full transcript"));
+  assert.ok(!descendants(panel).some(x => x.type === "password"));
+  await descendants(panel).find(x => x.textContent === "Load review").onclick();
+  assert.equal(f.calls.at(-1).options.headers["X-Grepstein-Action"],"review");
+  assert.equal(f.calls.at(-1).options.headers["X-Grepstein-Reviewer"],undefined);
+});
+
+test("admin reports native readiness and confirms the actual job scope", async () => {
+  const root = new Element();
+  const calls = [];
+  const context = vm.createContext({
+    document: {querySelector: () => root, createElement: tag => new Element(tag)},
+    URLSearchParams, confirm: () => true,
+    fetch: async (url, options) => {
+      if (options.body) calls.push(JSON.parse(options.body));
+      return reply({alias:"unavailable", document_text:{readiness_state:"ready", milestones:{queryable:{reached:true}},doc_count:8},document_text_v2:null});
+    }
+  });
+  vm.runInContext(readFileSync(new URL("./admin.js",import.meta.url),"utf8"),context);
+  const find = title => descendants(root).find(el => el.textContent === title);
+  await find("Index coverage").onclick();
+  assert.ok(find("Serving generation unavailable"));
+  assert.ok(find("document_text · queryable · 8 records"));
+  find("Retry ").children[0].value="needs_review";
+  await find("Create paused job").onclick();
+  assert.equal(calls[0].selection,"incomplete");
 });
