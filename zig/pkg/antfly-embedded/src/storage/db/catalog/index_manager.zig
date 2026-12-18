@@ -12906,28 +12906,36 @@ pub const IndexManager = struct {
         // plane. Schedule its first full base without joining the builder
         // under any apply fence. Later WAL/delta consolidation is optional
         // and must not make readiness flap on every source mutation.
-        if (entry.native_physical_v2 and
-            (!entry.index.nativePostingBaseHasVectors() or entry.index.nativePostingAccelerationPending()))
-        {
-            // Pin CURRENT across the posting handoff and WAL seal, in
-            // the same order as the completion sweep. Never wait for a
-            // contended builder while owning either outer fence.
-            if (!self.native_backup_pin_mu.tryLock()) return .{ .deferred = true };
-            defer self.native_backup_pin_mu.unlock();
-            if (!entry.apply_mutex.tryLock()) return .{ .deferred = true };
-            defer entry.apply_mutex.unlock();
-            switch (try entry.index.tryPublishForNativeAcceleration()) {
-                .deferred => return .{ .deferred = true },
-                .published => published += 1,
-                .idle => {},
+        const acceleration = if (entry.native_physical_v2) entry.index.inspectNativeAcceleration() else null;
+        if (acceleration) |inspection| {
+            // Release the old generation after both fences, including when
+            // publication removes the last other reference.
+            {
+                defer inspection.release();
+                if (!self.native_backup_pin_mu.tryLock()) return .{ .deferred = true };
+                defer self.native_backup_pin_mu.unlock();
+                if (!entry.apply_mutex.tryLock()) return .{ .deferred = true };
+                defer entry.apply_mutex.unlock();
+                switch (try entry.index.tryPublishForNativeAcceleration()) {
+                    .deferred => return .{ .deferred = true },
+                    .published => published += 1,
+                    .idle => {
+                        if (try entry.index.requestInspectedNativeAcceleration(inspection))
+                            return .{ .published = 1, .deferred = true };
+                        // A stale inspection or projection backoff needs
+                        // another pass. Empty indexes have no base to build.
+                        if (entry.index.publishedActiveCount() != 0)
+                            return .{ .deferred = true };
+                    },
+                }
             }
-            if (try entry.index.requestNativePostingAcceleration()) published += 1;
-            // Backoff means waiting for projection inputs, not ready.
-            // Keep the scheduler/lifecycle obligation alive even when
-            // there is intentionally no worker or publication in flight.
-            if (entry.index.experimentalPostingCheckpointBuildPresent() or
-                entry.index.nativePostingAccelerationPending()) deferred = true;
-            return .{ .published = published, .deferred = deferred };
+            // Publication invalidates the inspection. Verify remaining
+            // obligations outside both fences, even on a cold successor.
+            return .{
+                .published = published,
+                .deferred = entry.index.experimentalPostingCheckpointBuildPresent() or
+                    entry.index.nativePostingAccelerationPending(),
+            };
         }
         if (entry.index.experimentalPostingDurableAppliedSequence() == sequence and
             self.vectorBlockReadyAtSequenceAndCount(sequence, entry, entry.index.stats().active_count))

@@ -5332,6 +5332,7 @@ const ExperimentalPostingReadGeneration = struct {
     row_hints: [32]u64 = @splat(0),
     // A clean scan covers this immutable view only. Projection requirements
     // can change without a mutation. Keep the two proofs independent.
+    inspections_test: if (builtin.is_test) AtomicU64 else void = if (builtin.is_test) .init(0) else {},
     acceleration_clean: [2]std.atomic.Value(bool) = .{ .init(false), .init(false) },
     row_mu: std.atomic.Mutex = .unlocked,
     row_views: std.AutoHashMapUnmanaged(u64, *NativePostingRows) = .empty,
@@ -18526,6 +18527,7 @@ pub const HBCIndex = struct {
     }
 
     fn generationAccelerationPending(self: *HBCIndex, generation: *ExperimentalPostingReadGeneration) bool {
+        if (builtin.is_test) _ = generation.inspections_test.fetchAdd(1, .monotonic);
         const required = self.external_vector_projection_build_required;
         const policy = @intFromBool(required);
         var current: ?*ExperimentalPostingReadGeneration = generation;
@@ -18559,7 +18561,52 @@ pub const HBCIndex = struct {
         return false;
     }
 
+    /// Short-lived evidence for an online maintenance turn. Hold a reference
+    /// across admission so even an allocator address reuse cannot turn a
+    /// stale inspection into a decision about a different immutable view.
+    pub const AccelerationInspection = struct {
+        generation: ?*ExperimentalPostingReadGeneration,
+        projections: bool,
+
+        pub fn release(self: @This()) void {
+            if (self.generation) |g| g.release();
+        }
+    };
+
+    /// Called with catalog lifetime pinned, before taking the backup or
+    /// per-index apply mutex. Verifying native rows can fault in mapped data.
+    pub fn inspectNativeAcceleration(self: *HBCIndex) ?AccelerationInspection {
+        const generation = self.retainCurrentExperimentalPostingReadGeneration();
+        const inspection = AccelerationInspection{
+            .generation = generation,
+            .projections = self.external_vector_projection_build_required,
+        };
+        const g = generation orelse return inspection;
+        const root = experimentalPostingRootState(g) orelse return inspection;
+        const directory = root.vector_directory orelse return inspection;
+        if (directory.entryCount() == 0) return inspection;
+        if (self.nativeHbcAuthoritative() and self.metadata.use_quantization and
+            self.generationAccelerationPending(g)) return inspection;
+        inspection.release();
+        return null;
+    }
+
+    /// Caller owns apply. A changed generation, projection policy or busy
+    /// reader slot leaves the work pending for a new off-lock inspection.
+    pub fn requestInspectedNativeAcceleration(self: *HBCIndex, inspection: AccelerationInspection) !bool {
+        if (self.external_vector_projection_build_required != inspection.projections) return false;
+        if (!self.experimental_posting_read_generation_mu.tryLock()) return false;
+        const current = self.experimental_posting_read_generation == inspection.generation;
+        self.experimental_posting_read_generation_mu.unlock();
+        if (!current) return false;
+        return self.requestNativeAcceleration(true);
+    }
+
     pub fn requestNativePostingAcceleration(self: *HBCIndex) !bool {
+        return self.requestNativeAcceleration(false);
+    }
+
+    fn requestNativeAcceleration(self: *HBCIndex, comptime inspected: bool) !bool {
         if (self.postingMaintenanceStopping()) return false;
         if (!self.nativePostingBaseHasVectors()) return try self.requestInitialNativePostingBase();
         if (self.write_session_depth != 0 or self.experimental_posting_capture_enabled or
@@ -18572,7 +18619,7 @@ pub const HBCIndex = struct {
             if (current.wal_committed_bytes.load(.acquire) == 0 and
                 !self.native_acceleration_retry.ready(nowNs(), current.search_view.publish_generation, self.nativeProjectionBuildRevision())) return false;
         }
-        if (!self.nativePostingAccelerationPending()) return false;
+        if (!inspected and !self.nativePostingAccelerationPending()) return false;
         if (self.experimental_posting_write_store == null) self.experimental_posting_write_store = try self.openExperimentalPostingStore();
         const store = &self.experimental_posting_write_store.?;
         if (store.wal_committed_bytes < managedPostingIdleCheckpointWalBytes and self.posting_repair_batch.count != 0) {
@@ -37513,7 +37560,19 @@ test "native posting initial acceleration is distinct from later consolidation" 
     try std.testing.expect(idx.experimental_posting_checkpoint_build == null);
     try std.testing.expect(idx.nativePostingAccelerationPending());
     idx.posting_repair_batch.first_ns -|= 5 * std.time.ns_per_s;
-    try std.testing.expect(try idx.requestNativePostingAcceleration());
+    const inspected = idx.inspectNativeAcceleration() orelse return error.TestUnexpectedResult;
+    defer inspected.release();
+    const inspections = inspected.generation.?.inspections_test.load(.monotonic);
+    {
+        try std.testing.expect(idx.experimental_posting_read_generation_mu.tryLock());
+        defer idx.experimental_posting_read_generation_mu.unlock();
+        try std.testing.expect(!try idx.requestInspectedNativeAcceleration(inspected));
+    }
+    idx.setExternalVectorProjectionBuildLoader(&loader_context, Loader.projections, true);
+    try std.testing.expect(!try idx.requestInspectedNativeAcceleration(inspected));
+    idx.setExternalVectorProjectionBuildLoader(&loader_context, Loader.projections, false);
+    try std.testing.expect(try idx.requestInspectedNativeAcceleration(inspected));
+    try std.testing.expectEqual(inspections, inspected.generation.?.inspections_test.load(.monotonic));
     try std.testing.expect(idx.experimental_posting_checkpoint_build.?.pacing.serving_debt.load(.acquire));
     try std.testing.expect(!idx.experimental_posting_checkpoint_build.?.pacing.forced.load(.acquire));
     idx.experimental_posting_checkpoint_build.?.awaitCompletion();
@@ -37534,6 +37593,11 @@ test "native posting initial acceleration is distinct from later consolidation" 
     }
     try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
     try std.testing.expect(!idx.nativePostingAccelerationPending());
+    try std.testing.expect(idx.inspectNativeAcceleration() == null);
+    // The old pin remains live across publication. Never start a redundant
+    // checkpoint using its debt against the new clean generation.
+    try std.testing.expect(!try idx.requestInspectedNativeAcceleration(inspected));
+    try std.testing.expect(idx.experimental_posting_checkpoint_build == null);
 
     {
         const clean = idx.retainCurrentExperimentalPostingReadGeneration().?;
