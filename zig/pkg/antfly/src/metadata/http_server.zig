@@ -4191,7 +4191,7 @@ pub const MetadataHttpServer = struct {
                 forwarded.value.table_name,
                 create_request.?,
             ),
-            .drop_table => try self.executeMetadataDropTableForwarded(ctx, forwarded_request, forwarded.value.table_name),
+            .drop_table => try self.executeMetadataDropTable(ctx, forwarded_request, forwarded.value.table_name),
         };
         if (response.status.code >= 200 and response.status.code < 300) {
             try response.headers.set(
@@ -4305,38 +4305,13 @@ pub const MetadataHttpServer = struct {
         ) catch |err| switch (err) {
             error.TableNotFound => return ctx.status(404).text("table not found"),
             error.TableTransitionActive => return ctx.status(409).text("table transition active"),
-            error.ExtensionOwnedObject => {
-                try ctx.setHeader(
-                    routes.Routes.table_mutation_error_header,
-                    routes.Routes.table_mutation_error_extension_owned,
-                );
-                return ctx.status(409).text("table is owned by an extension");
-            },
-            error.UnsupportedOperation => return ctx.status(405).text("unsupported operation"),
-            else => return metadataMutationError(ctx, err),
-        };
-        defer result.deinit(ctx.allocator);
-        return ctx.json(.{
-            .table_id = result.table_id,
-            .expected_transition_generation = result.expected_transition_generation,
-            .cleanup = "replica_catalog_retirement_v1",
-        });
-    }
-
-    fn executeMetadataDropTableForwarded(
-        self: *MetadataHttpServer,
-        ctx: *httpx.Context,
-        request_context: operation.RequestContext,
-        table_name: []const u8,
-    ) !httpx.Response {
-        var result = self.source.dropTableExactWithContext(
-            ctx.allocator,
-            request_context,
-            table_name,
-        ) catch |err| switch (err) {
-            error.TableNotFound => return ctx.status(404).text("table not found"),
-            error.TableTransitionActive => return ctx.status(409).text("table transition active"),
-            error.ExtensionOwnedObject => {
+            // Both checks run in captureTableDropAdmission before submission.
+            error.ConstraintRetirementRequired, error.ExtensionOwnedObject => {
+                try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
+                if (err == error.ConstraintRetirementRequired) {
+                    try ctx.setHeader(routes.Routes.table_mutation_error_header, routes.Routes.table_mutation_error_constraint_retirement);
+                    return ctx.status(409).text("constraint retirement required");
+                }
                 try ctx.setHeader(
                     routes.Routes.table_mutation_error_header,
                     routes.Routes.table_mutation_error_extension_owned,
@@ -7333,7 +7308,8 @@ test "metadata http server preserves extension-owned table drop conflicts" {
 
         fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
 
-        pub fn dropTable(_: *anyopaque, _: std.mem.Allocator, _: []const u8) !void {
+        pub fn dropTable(_: *anyopaque, _: std.mem.Allocator, name: []const u8) !void {
+            if (std.mem.eql(u8, name, "parent")) return error.ConstraintRetirementRequired;
             return error.ExtensionOwnedObject;
         }
 
@@ -7377,6 +7353,13 @@ test "metadata http server preserves extension-owned table drop conflicts" {
         routes.Routes.table_mutation_error_extension_owned,
         drop_table_resp.headers.get(routes.Routes.table_mutation_error_header).?,
     );
+
+    const parent = [_]httpx.RouteParam{.{ .name = "table_name", .value = "parent" }};
+    var blocked = try server.executeTypedHandlerForTest(.DELETE, "/internal/v1/tables/parent", &parent, MetadataHttpServer.metadataDropTable);
+    defer blocked.deinit();
+    try std.testing.expectEqual(@as(u16, 409), blocked.status.code);
+    try std.testing.expectEqualStrings(routes.Routes.table_mutation_error_constraint_retirement, blocked.headers.get(routes.Routes.table_mutation_error_header).?);
+    try std.testing.expectEqualStrings(routes.Routes.raft_mutation_outcome_not_proposed, blocked.headers.get(routes.Routes.raft_mutation_outcome_header).?);
 }
 
 test "index alias metadata http server replaces a table definition through compare-and-swap" {

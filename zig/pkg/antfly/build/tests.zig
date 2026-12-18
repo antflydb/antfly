@@ -4871,6 +4871,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "metadata node lifecycle preserves non-admission proof only before its first mutation",
             "metadata reconciliation sequential plans fence rejection proofs after a transition",
             "metadata mutation non-admission classification excludes ambiguous authority failures",
+            "metadata http server preserves extension-owned table drop conflicts",
+            "metadata http client preserves extension ownership across forwarding",
             "metadata http server maps source split merge doc identity conflicts",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },

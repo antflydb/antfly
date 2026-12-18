@@ -28039,6 +28039,7 @@ pub const ApiHttpServer = struct {
             error.TableTopologyProtocolUpgradeRequired => try contextualRetryableTextResponse(self.alloc, 503, "metadata cluster upgrade in progress; retry later"),
             error.RaftMutationDeadlineExceeded => try contextualRetryableTextResponse(self.alloc, 503, "metadata mutation deadline exceeded before admission; retry later"),
             error.NotLeader => try contextualRetryableTextResponse(self.alloc, 503, "metadata leader unavailable; retry later"),
+            error.ConstraintRetirementRequired => try contextual_operations.textAlloc(self.alloc, 409, "table has active relational constraints or incoming foreign keys; coordinated constraint retirement is required before deletion"),
             error.ExtensionOwnedObject => try contextual_operations.textAlloc(self.alloc, 409, "table is owned by an extension"),
             error.MetadataMutationNotApplied => try contextualMutationNotAppliedResponse(self.alloc),
             error.MetadataMutationOutcomeUnknown => try contextualMutationOutcomeUnknownTextResponse(self.alloc, "table mutation outcome is unknown; observe table state before retrying"),

@@ -2110,6 +2110,8 @@ pub const MetadataHttpClient = struct {
             else if (responseHeader(resp, routes.Routes.table_mutation_error_header)) |value|
                 if (std.mem.eql(u8, value, routes.Routes.table_mutation_error_extension_owned))
                     error.ExtensionOwnedObject
+                else if (std.mem.eql(u8, value, routes.Routes.table_mutation_error_constraint_retirement))
+                    error.ConstraintRetirementRequired
                 else
                     error.TableTransitionActive
             else
@@ -4508,8 +4510,9 @@ fn consumerTests() type {
         }
 
         test "metadata http client preserves extension ownership across forwarding" {
-            const ExtensionOwnedExecutor = struct {
+            const DropRejectionExecutor = struct {
                 outcome: []const u8,
+                reason: []const u8,
 
                 fn ownedHeader(alloc: std.mem.Allocator, name: []const u8, value: []const u8) !http_common.Header {
                     const owned_name = try alloc.dupe(u8, name);
@@ -4541,7 +4544,7 @@ fn consumerTests() type {
                     headers[initialized] = try ownedHeader(
                         alloc,
                         routes.Routes.table_mutation_error_header,
-                        routes.Routes.table_mutation_error_extension_owned,
+                        self.reason,
                     );
                     initialized += 1;
                     return .{ .status = 409, .headers = headers };
@@ -4552,16 +4555,18 @@ fn consumerTests() type {
                 routes.Routes.raft_mutation_outcome_not_proposed,
                 routes.Routes.raft_mutation_outcome_unknown,
             }) |outcome| {
-                var executor = ExtensionOwnedExecutor{ .outcome = outcome };
-                var client = MetadataHttpClient.init(std.testing.allocator, executor.executor());
-                // A domain error cannot override an ambiguous admission result.
-                try std.testing.expectError(
-                    if (std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_proposed))
-                        error.ExtensionOwnedObject
-                    else
-                        error.MetadataMutationOutcomeUnknown,
-                    client.dropTableForwarded("http://127.0.0.1:9000", "memories"),
-                );
+                inline for (.{ routes.Routes.table_mutation_error_extension_owned, routes.Routes.table_mutation_error_constraint_retirement }, .{ error.ExtensionOwnedObject, error.ConstraintRetirementRequired }) |reason, rejection| {
+                    var executor = DropRejectionExecutor{ .outcome = outcome, .reason = reason };
+                    var client = MetadataHttpClient.init(std.testing.allocator, executor.executor());
+                    // A domain error cannot override an ambiguous admission result.
+                    try std.testing.expectError(
+                        if (std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_proposed))
+                            rejection
+                        else
+                            error.MetadataMutationOutcomeUnknown,
+                        client.dropTableForwarded("http://127.0.0.1:9000", "memories"),
+                    );
+                }
             }
         }
 
