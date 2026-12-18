@@ -3479,7 +3479,20 @@ def _assert_scoped_relational_rows(api, *, cluster=None):
 def test_catalog_constraint_drop_rejection_preserves_durable_identity(
     stateful_api, scoped
 ):
-    api = stateful_api
+    _assert_constraint_drop_rejection(stateful_api, scoped)
+
+
+@_replication_backends(enroll_store_roots=True)
+@pytest.mark.parametrize("scoped", [False, True])
+def test_distributed_constraint_drop_rejection_preserves_durable_identity(
+    three_by_three_backup_cluster, replicated_api, scoped
+):
+    _assert_constraint_drop_rejection(
+        replicated_api, scoped, cluster=three_by_three_backup_cluster
+    )
+
+
+def _assert_constraint_drop_rejection(api, scoped, *, cluster=None):
     suffix = uuid.uuid4().hex[:10]
     database = "guarded_" + suffix
     if scoped:
@@ -3518,14 +3531,36 @@ def test_catalog_constraint_drop_rejection_preserves_durable_identity(
     identities = {}
     for name, schema in ((parent, definition()), (child, definition(parent))):
         path = root + "/" + name
-        identities[name] = api.post(path, {"schema": schema})["table_id"]
-        assert wait_until(
-            lambda: api.get(path + "/constraints/status").get("state") == "enforced",
-            timeout_s=30,
-            retry_not_found=True,
+        created = api.post(path, {"schema": schema, "num_shards": 1})
+        if cluster is None:
+            identities[name] = created["table_id"]
+            assert wait_until(
+                lambda: (
+                    api.get(path + "/constraints/status").get("state") == "enforced"
+                ),
+                timeout_s=30,
+                retry_not_found=True,
+            )
+        else:
+            wait_for_constraint_activation(cluster, api.s, name, tables_path=root)
+            identities[name] = api.get(path)["table_id"]
+        api.post(
+            path + "/batch", {"inserts": {"row": {"id": 1}}, "sync_level": "full_index"}
         )
-        api.post(path + "/batch", {"inserts": {"row": {"id": 1}}})
 
+    # Table endpoints encode uint64 IDs as decimal strings, cluster ranges as numbers.
+    table_ids = sorted(map(int, identities.values()))
+
+    def range_identities():
+        ranges = api.get("/cluster")["data"]["ranges"]
+        return sorted(
+            (row["table_id"], row["range_id"], row["group_id"])
+            for row in ranges
+            if row["table_id"] in table_ids
+        )
+
+    original_ranges = range_identities()
+    assert [row[0] for row in original_ranges] == table_ids
     for name in (parent, child):
         rejected = api._request("DELETE", root + "/" + name)
         assert rejected.status_code == 409, rejected.text
@@ -3534,11 +3569,17 @@ def test_catalog_constraint_drop_rejection_preserves_durable_identity(
     # after reopen; a refusal is not an ambiguous or partially committed drop.
     for restart in (False, True):
         if restart:
-            api.restart_server()
+            if cluster is None:
+                api.restart_server()
+            else:
+                cluster.restart_cold_majority(metadata=True)
+                cluster.restart_cold_majority(metadata=False)
+                api = type(api)(api.s, cluster.data_api_urls[1], None)
         for name in (parent, child):
             path = root + "/" + name
             assert api.get(path)["table_id"] == identities[name]
-            assert api.get(path + "/documents/row") == {"id": 1}
+            assert read_committed_document(api, path + "/documents/row") == {"id": 1}
+        assert range_identities() == original_ranges
     ordinary = root + "/ordinary_" + suffix
     api.post(ordinary, {})
     api.delete(ordinary)

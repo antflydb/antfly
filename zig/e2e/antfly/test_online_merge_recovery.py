@@ -42,7 +42,9 @@ three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 pg_cdc_source = cdc.pg_cdc_source
 
 
-def wait_for_constraint_activation(cluster, session, table, *, timeout_s=90):
+def wait_for_constraint_activation(
+    cluster, session, table, *, timeout_s=90, tables_path="/tables"
+):
     """Observe activation within one budget; never replay a catalog mutation."""
     deadline = time.monotonic() + timeout_s
     last = None
@@ -55,7 +57,7 @@ def wait_for_constraint_activation(cluster, session, table, *, timeout_s=90):
         )
         try:
             response = session.get(
-                f"{cluster.data_api_urls[0]}/tables/{table}/constraints/status",
+                f"{cluster.data_api_urls[0]}{tables_path}/{table}/constraints/status",
                 timeout=min(5, remaining),
             )
         except (requests.Timeout, requests.ConnectionError) as error:
