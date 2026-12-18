@@ -1063,3 +1063,25 @@ def _assert_retired_resolver(api, *, cluster=None):
         assert result["scanned"] == result["reprocessed"] == 1, result
         assert result["failed"] == 0 and not result["failures"], result
     wait_for_graph("company")
+
+    # Keep the job handle on its coordinating API. That coordinator must
+    # route the actual shard work even when it has no projection worker.
+    coordinator = gateways[-1]
+    jobs = f"/tables/{source}/artifacts/resolved/reprocess-jobs"
+    queued = coordinator.post(jobs, {"limit": 1, "advance": False})
+    assert queued["phase"] == "queued"
+    job = f"{jobs}/{queued['job_id']}"
+    assert coordinator.get(job)["scanned"] == 0
+    completed = coordinator.post(job + "/advance", {})
+    assert completed["phase"] == "succeeded", completed
+    assert completed["reprocessed"] == completed["scanned"] == 1, completed
+    assert completed["failed"] == 0, completed
+    assert coordinator.post(job + "/advance", {}) == completed
+
+    cancelled = coordinator.post(jobs, {"limit": 1, "advance": False})
+    assert cancelled["job_id"] != queued["job_id"]
+    job = f"{jobs}/{cancelled['job_id']}"
+    stopped = coordinator.post(job + "/cancel", {})
+    assert stopped["phase"] == "cancelled" and stopped["scanned"] == 0
+    assert coordinator.post(job + "/advance", {}) == stopped
+    assert coordinator.get(job) == stopped
