@@ -4188,6 +4188,29 @@ Reads rose from 5 to 16 before the residency check. With that check,
 all eight probes across cache settings read 20,480 bytes in 5 reads
 and charged 48 scan bytes. These are fixture results only.
 
+#### Reusing postings across checkpoint publication
+
+Build the same updated fixture against `e2b1538fd5` and the candidate,
+then run from the candidate Zig directory.
+
+```sh
+ANTFLY_BENCH_POSTING_SUCCESSOR=1 bash ../scripts/bench/run_posting_pressure.sh \
+  "$control" zig-out/bin/posting-pressure /dev/vda 254:0 "$new_output"
+```
+
+A fresh reader pins the same immutable mapping and inherits 12 serving
+copies. Its own payload verification state starts empty. After eviction
+the fixture selects adjacent ranges before acquiring scoring leases.
+On the same capped Linux device the old planner touched the mapped
+projection offsets even though every selected posting was resident.
+Random advice cost one read of 4,096 bytes and normal advice cost three
+reads totaling 1,974,272 bytes. Both repeats of three evictions per
+advice mode gave zero reads with the fix and identical ordered proofs.
+The uncached comparisons still issued 210 and three reads respectively.
+This measures selection and scoring only. It excludes checkpoint
+construction and the initial reader open. Separate Zig tests evict the
+inherited payload and require ordinary verified reads to resume.
+
 #### Historical pre-resolved leaf comparison
 
 The earlier fixture at `e93ffcec9a` compared against `629ca4f1ea` without
