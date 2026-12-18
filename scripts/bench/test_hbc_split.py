@@ -88,6 +88,40 @@ class LifecycleRecall(unittest.TestCase):
             with self.subTest(before=before), self.assertRaises(ValueError):
                 verify_checkpoint_quality("fixture", data.replace(before, after))
 
+    def test_cold_plan_matches_each_publication(self):
+        from check_hbc_split import verify_cold_checkpoint_plan
+
+        lines = ["node_budget=1 node_cache=0"]
+        for i, end in enumerate((26624, 27648, 28672), 1):
+            pages = [
+                f"quick_evicted segment={j} pages=1 bytes=20" for j in range(i + 1)
+            ]
+            lines.extend(pages[:-1])
+            lines.append(
+                f"info: dense_checkpoint_page_plan sequence={end} calls=2 hint_bytes=8192"
+            )
+            lines.append(
+                f"info: dense posting checkpoint published sequence={end} kind=delta "
+                "page_plan_calls=2 page_plan_bytes=8192 direct_node_bytes=10 wal_prefix_bytes=160"
+            )
+            lines.extend(pages)
+            lines.append(f"quick_quality through={end} ordered_hash=a")
+        data = "\n".join(lines)
+        verify_cold_checkpoint_plan("fixture", data, direct=True)
+        for before, after in (
+            ("node_budget=1", "node_budget=0"),
+            ("direct_node_bytes=10", "direct_node_bytes=0"),
+            ("direct_node_bytes=10", "direct_node_bytes=11"),
+            ("segment=0", "segment=1"),
+            ("page_plan_calls=2", "page_plan_calls=1"),
+            ("page_plan_bytes=8192", "page_plan_bytes=4096"),
+            ("sequence=27648", "sequence=26624"),
+        ):
+            with self.subTest(before=before), self.assertRaises(ValueError):
+                verify_cold_checkpoint_plan(
+                    "fixture", data.replace(before, after, 1), direct=True
+                )
+
     def test_steady_regression_budget(self):
         for low, high, expected in (
             (-0.03, 0.049, Decision.PASS),

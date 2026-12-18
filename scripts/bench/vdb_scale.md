@@ -5408,3 +5408,46 @@ activity at each candidate checkpoint. Compare the resulting query
 scores with the corresponding warm quality run. This diagnostic evicts
 only disposable fixture files and leaves the system page cache intact
 for other workloads.
+
+The Linux ReleaseFast fixture at `519b63853b` matched the ordinary delta
+control after forced eviction at every boundary. On the broad input,
+both recovered 2,557 of 2,560 exhaustive neighbors. On the localized
+input with queries drawn near the changed clusters, both recovered
+2,465 of 2,560. Ordered digests and per-query tie-aware hit counts
+matched through consolidation and restart, including the corresponding
+warm runs. This verifies correctness on 28,672 vectors, without measuring
+concurrent throughput or qualifying a shipping default.
+
+### Planning around direct node writes
+
+A checkpoint can spend up to one sixteenth of its WAL prefix, capped
+at 64 MiB, on uncached base nodes of at most 8 KiB each. When both
+`ANTFLY_EXPERIMENT_NODE_PATCH_BUDGET` and
+`ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN` are on, each lookahead window
+uses a private copy of the remaining allowance. This avoids requesting
+immutable patch bases for nodes expected to be written directly.
+Only serialization consumes the real allowance. A difference in cache
+residency between planning and serialization can change advice efficiency
+but cannot change which values are eligible to be encoded.
+
+Run these commands with a fresh output directory for each input. Add
+`--localized` to the summarizer for localized mutations.
+
+```bash
+bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/quality" \
+  /dev/vda 254:0 layouts-quality-direct "$sample"
+bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/timing" \
+  /dev/vda 254:0 layouts-direct "$sample"
+python3 scripts/bench/summarize_hbc_nodes.py layouts-direct "$out/timing"
+```
+
+Keep the binary and input identical in both commands. Both arms use
+checkpoint planning and sampled refill. Only the candidate enables
+direct writes. The correctness run checks the published plan against
+actual advice, each predecessor and successor eviction, and direct bytes
+against the individual checkpoint budget. The timed run reverses arm
+order for its second pair. Match all WAL boundaries, changed key counts
+and ordered results. Allow output sizes to differ across policies and
+compare those bytes with the reads and time for both checkpointing and
+the first two successor search waves. A reduction in node lookup time
+alone cannot qualify the change.

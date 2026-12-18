@@ -284,8 +284,15 @@ class TestCycles(unittest.TestCase):
             )
         combo = "sample_residency=1\nrefill_evicted=1\n" + planned
         with tempfile.TemporaryDirectory() as tmp:
+            direct = (
+                combo.replace("node_budget=0", "node_budget=1")
+                .replace("direct_node_bytes=0", "direct_node_bytes=100")
+                .replace("bytes=2000 kind=", "bytes=2100 kind=")
+            )
 
-            def write(name, order, binary="a", sample="b", coupled=combo):
+            def write(
+                name, order, binary="a", sample="b", coupled=combo, candidate=direct
+            ):
                 root = Path(tmp) / name
                 root.mkdir(exist_ok=True)
                 files = {
@@ -298,6 +305,7 @@ class TestCycles(unittest.TestCase):
                         "delta": control,
                         "prefetch": planned,
                         "coupled": coupled,
+                        "direct": candidate,
                     }[arm]
                 for k, v in files.items():
                     (root / k).write_text(v)
@@ -309,6 +317,25 @@ class TestCycles(unittest.TestCase):
                 )
                 return root
 
+            def projected(candidate):
+                return compare_sampling(
+                    write(
+                        "projected",
+                        "coupled direct direct coupled",
+                        candidate=candidate,
+                    ),
+                    direct=True,
+                )
+
+            self.assertEqual(projected(direct)["trials"][1]["direct_bytes"], 300)
+            for bad in (
+                combo,
+                direct.replace("direct_node_bytes=100", "direct_node_bytes=0", 1),
+                direct.replace("direct_node_bytes=100", "direct_node_bytes=101", 1),
+                direct.replace("calls=1 hint_bytes=8192", "calls=0 hint_bytes=0", 1),
+            ):
+                with self.assertRaises(ValueError):
+                    projected(bad)
             prior = write("plan", "delta prefetch prefetch delta")
 
             def verify(**kw):
