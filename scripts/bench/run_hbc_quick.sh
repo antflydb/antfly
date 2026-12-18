@@ -74,6 +74,29 @@ pub const QuickResources = resource_manager_mod.ResourceManager;
 pub fn quickProcessAllocator() std.mem.Allocator {
     return platform.allocator.processAllocator(platform.allocator.concurrentFallback());
 }
+// Only used on the private, disposable index after all readers have joined.
+pub fn quickEvictCheckpoint(idx: *HBCIndex, io: std.Io, depth: usize) !void {
+    if (comptime builtin.os.tag != .linux) return error.RequiresLinux;
+    const gen = idx.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoGeneration;
+    defer gen.release();
+    const root = experimentalPostingRootState(gen) orelse return error.NoGeneration;
+    const store = &idx.experimental_posting_write_store.?;
+    const checkpoint = root.peer_checkpoint orelse return error.WrongCheckpointBoundary;
+    const current = store.checkpoint orelse return error.WrongCheckpointBoundary;
+    if (depth == 0 or checkpoint.segmentCount() != depth or current.segmentCount() != depth or
+        root.retained_segments.len != depth) return error.WrongCheckpointBoundary;
+    for (root.retained_segments, 0..) |segment, i| {
+        if (!std.meta.eql(checkpoint.segment(i), current.segment(i))) return error.WrongCheckpointBoundary;
+        const path = try posting_segment_store_mod.checkpointSegmentPathAlloc(idx.alloc, store.root_dir, checkpoint.segment(i).generation);
+        defer idx.alloc.free(path);
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        defer file.close(io);
+        const map = segment.mappedBytes() orelse return error.MissingMappedBase;
+        try file.sync(io);
+        const pages = try QuickDeviceIo.evictSyncedFixtureIo(idx.alloc, io, file, map);
+        std.debug.print("quick_evicted segment={} pages={} bytes={}\n", .{ i, pages, map.len });
+    }
+}
 pub fn quickStart(idx: *HBCIndex, full: bool) !void {
     if (!try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, if (full) .full else .delta)) return error.NotStarted;
 }

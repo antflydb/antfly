@@ -15,10 +15,10 @@
 
 import hashlib
 import io
-from contextlib import redirect_stdout
-from pathlib import Path
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
 
 from summarize_hbc_cycles import parse, summarize
 from summarize_hbc_edges import Decision
@@ -67,6 +67,157 @@ def receipt():
 
 
 class TestCycles(unittest.TestCase):
+    def budget_receipt(self):
+        source = receipt().replace(
+            "quick_edges seed=false delta=true",
+            "delta_policy=0\nnode_budget=1 node_cache=0\n"
+            "quick_input rows=28672 dims=1536 queries=256 hash=abc",
+        )
+        for i, end in enumerate((12288, 20480, 28672), 1):
+            publish = (
+                f"info: dense posting checkpoint published generation=3 sequence={end} "
+            )
+            source = source.replace(
+                publish,
+                "".join(
+                    f"quick_evicted segment={j} pages=1 bytes=4096\n" for j in range(i)
+                )
+                + f"info: dense checkpoint patch costs sequence={end} hits=0 "
+                f"node_lookup_ns=1000000 quantized_lookup_ns=3000000 encode_ns=4000000 node_bases=2 node_saved=30 quantized_saved=150 generation=3 "
+                f"kind=delta attempt=10_{i} node_hits=1\n" + publish,
+            ).replace(
+                "wal=0 edge_hint_bytes=512",
+                f"wal_prefix_bytes=1600 attempt=10_{i} edge_hint_bytes=0 direct_node_bytes=100",
+                1,
+            )
+        return source
+
+    def test_grouped_reads_must_execute_and_match_the_chain(self):
+        from summarize_hbc_nodes import node_trial
+
+        source = (
+            self.budget_receipt()
+            .replace("node_budget=1", "quick_layout full=false\nnode_budget=0")
+            .replace(
+                "direct_node_bytes=100",
+                "direct_node_bytes=0 delta_prime_calls=2 delta_prime_bytes=8192 delta_group_calls=1",
+            )
+            .replace(
+                "edge_hint_bytes=0 direct_node",
+                "window_calls=1 edge_hint_bytes=0 direct_node",
+            )
+        )
+        with self.assertRaises(ValueError):
+            node_trial(source, "window", True)
+        source = source.replace(
+            "delta_prime_calls=2 delta_prime_bytes=8192 delta_group_calls=1",
+            "delta_prime_calls=0 delta_prime_bytes=0 delta_group_calls=0",
+            1,
+        )
+        self.assertEqual(node_trial(source, "window", True)[2]["delta_group_calls"], 2)
+        with self.assertRaises(ValueError):
+            node_trial(source, "delta", True)
+        with self.assertRaises(ValueError):
+            node_trial(
+                source.replace("delta_group_calls=1", "delta_group_calls=0"),
+                "window",
+                True,
+            )
+
+    def test_node_screen_requires_residency_and_matching_attempt(self):
+        from summarize_hbc_nodes import node_trial
+
+        source = self.budget_receipt()
+        sample, _, data = node_trial(source, "budget", True)
+        self.assertEqual(sample, "abc")
+        self.assertEqual(data["node_hits"], 3)
+        self.assertEqual(data["node_lookup_ms"], 3)
+        self.assertEqual(data["direct_bytes"], 300)
+        self.assertEqual(data["quantized_lookup_ms"], 9)
+        self.assertEqual(data["checkpoint_read_bytes"], 24576)
+        self.assertEqual(data["encode_ms"], 12)
+        self.assertEqual(data["quantized_saved"], 450)
+        self.assertEqual(data["wal_bytes"], 4800)
+        early = source.replace("pages=1 bytes=4096\n", "pages=1 bytes=4096\\n")
+        self.assertEqual(node_trial(early, "budget", True)[2], data)
+        with self.assertRaises(ValueError):
+            node_trial(source, "budget", False)
+        for old, new in (
+            ("quick_evicted segment=0", "quick_evicted segment=2"),
+            ("pages=1", "pages=0"),
+            ("attempt=10_1", "attempt=11_2"),
+            ("direct_node_bytes=100", "direct_node_bytes=101"),
+            ("node_hits=1", "node_hits=3"),
+            ("node_budget=1", "node_budget=0"),
+        ):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                node_trial(source.replace(old, new, 1), "budget", True)
+
+    def small_receipt(self):
+        text = receipt().replace(
+            "quick_allocator process=true",
+            "quick_allocator process=true\nquick_tree prefix=25600 leaf=168 branch=168 rerank=boundary width=1008 epsilon=7",
+        )
+        text = text.replace("rows=8192", "rows=1024").replace(
+            "write_batch queries=64", "write_batch queries=8"
+        )
+        for i in range(3):
+            text = text.replace(f"start={4096 + i * 8192}", f"start={25600 + i * 1024}")
+            text = text.replace(f"end={12288 + i * 8192}", f"end={26624 + i * 1024}")
+            text = text.replace(
+                f"sequence={12288 + i * 8192}", f"sequence={26624 + i * 1024}"
+            )
+        return text
+
+    def test_full_layout_requires_each_physical_rebuild(self):
+        from summarize_hbc_nodes import node_trial
+
+        source = (
+            self.small_receipt()
+            .replace(
+                "quick_edges seed=false delta=true",
+                "delta_policy=0\nnode_budget=0 node_cache=0\nquick_layout full=true\n"
+                "quick_input rows=28672 dims=1536 queries=256 hash=abc",
+            )
+            .replace(
+                "kind=delta wal=0 edge_hint_bytes=512 end",
+                "kind=full wal_prefix_bytes=1600 edge_hint_bytes=0 direct_node_bytes=0 end",
+            )
+            .replace(
+                "quick_ingest rows=",
+                "quick_evicted segment=0 pages=10 bytes=40960\nquick_ingest rows=",
+            )
+        )
+        sample, _, metrics = node_trial(source, "full", True, small_delta=True)
+        self.assertEqual(sample, "abc")
+        self.assertEqual(metrics["wal_bytes"], 4800)
+        self.assertEqual(metrics["output bytes"], 6000)
+        self.assertEqual(metrics["output_per_wal_byte"], 1.25)
+        self.assertEqual(
+            [c["through"] for c in metrics["cycles"]], [26624, 27648, 28672]
+        )
+        for old, new in (
+            ("quick_layout full=true", "quick_layout full=false"),
+            ("kind=full wal_prefix", "kind=delta wal_prefix"),
+            ("quick_evicted segment=0", "quick_evicted segment=1"),
+            ("wal_prefix_bytes=1600", "wal_prefix_bytes=0"),
+            ("direct_node_bytes=0", "direct_node_bytes=1"),
+        ):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                node_trial(source.replace(old, new, 1), "full", True, small_delta=True)
+
+    def test_small_increment_profile_requires_matching_tree_and_counts(self):
+        text = self.small_receipt()
+        _, metrics = parse(text, 1, small_delta=True)
+        self.assertEqual(metrics["inserts/s"], 1024)
+        self.assertEqual(metrics["next inserts/s"], 1024)
+        self.assertEqual(metrics["incl checkpoint/s"], 512)
+        with self.assertRaises(ValueError):
+            parse(text, 1)
+        for old in ("leaf=168", "start=25600", "write_batch queries=8"):
+            with self.assertRaises(ValueError):
+                parse(text.replace(old, "invalid", 1), 1, small_delta=True)
+
     def test_totals(self):
         stamps, metrics = parse(receipt(), 1)
         self.assertEqual(stamps, ["ab12288", "ab20480", "ab28672"])

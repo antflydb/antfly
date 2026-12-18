@@ -4877,3 +4877,73 @@ The second short trial spent 5.655 s finishing its first delta. This
 measurement includes several operations and cannot isolate sync latency.
 The screen confirms the policy changes time spent yielding. It leaves
 total checkpoint time and concurrent serving performance inconclusive.
+
+### Cold checkpoint selection on public embeddings
+
+Use a fresh Linux container for each observation. Substitute the guest
+device and its major and minor numbers where needed. Use a Linux target
+matching the guest architecture. The driver reads 28,672 training vectors
+and 256 test queries. The extractor counts training rows above 4,096,
+even when the benchmark starts at 25,600.
+
+```bash
+set -euo pipefail
+out=$(mktemp -d)
+uv run --with pyarrow --with numpy python scripts/bench/hbc_real_prefix.py \
+  "$DATA/shuffle_train-00-of-10.parquet" "$DATA/test.parquet" "$out/sample.f32" --inserts 24576
+HBC_QUICK_DIMS=1536 HBC_BUILD_TARGET=aarch64-linux-musl OPTIMIZE=ReleaseFast \
+  bash scripts/bench/run_hbc_quick.sh HEAD 3072 mixed bypass mapped 2048 | tee "$out/build.log"
+bin=$(sed -n 's/^binary=//p' "$out/build.log")
+for profile in nodes cold-nodes small-delta-nodes layouts layouts-quality layouts-window; do
+  bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/$profile" /dev/vda 254:0 "$profile" "$out/sample.f32"
+  case "$profile" in
+    layouts-quality) continue ;;
+    layouts-window) python3 -B scripts/bench/summarize_hbc_nodes.py "$profile" "$out/$profile" "$out/layouts" ;;
+    *) python3 -B scripts/bench/summarize_hbc_nodes.py "$profile" "$out/$profile" ;;
+  esac
+done
+```
+
+The first two profiles apply three increments of 8,192 rows to 4,096
+initial rows. Only the second evicts checkpoint files. The remaining
+profiles start with 25,600 rows and add 1,024 rows three times, in
+batches of 128. They set leaf size and branching factor to 168, use
+boundary reranking, width 1,008 and epsilon 7. Keep comparisons within
+one profile because the geometry and update fraction both change.
+All profiles use four-bit cosine HBC, 1,536 dimensions and effort 0.50.
+
+The node profiles compare ordinary patches, budgeted direct writes and
+WAL node caching in forward and reverse order. The layout profile runs
+delta, full, full, delta. The window profile reuses those same delta
+controls and checks for actual grouped reads. It requires the same
+executable, sample, ordered probe results and delta output size.
+Run quality separately to compare exhaustive cosine recall@10 and the
+ordered IDs of all 256 queries after each publication, final maintenance
+and reopening. The quality run keeps data resident and checks for ordering
+changes from the fragmented view. It contributes no latency samples.
+
+Before each timed cold checkpoint the driver synchronizes and evicts
+only the disposable index's current immutable posting files and verifies
+absence with mincore. This leaves other caches intact. Physical reads
+include concurrent searches in the same cgroup. The output/WAL ratio
+measures logical segment bytes per sealed WAL byte. Device bytes written
+are reported separately. Throughput including checkpoint time divides
+insert count by capture plus checkpoint time, excluding the seed, cache
+setup, separate query probes and reopening. These short comparisons
+identify bottlenecks. Two observations per policy cannot qualify defaults.
+
+On a local 4-vCPU, 8-GiB Linux VM at 300 read IOPS, engine e265f37202
+produced the following total checkpoint reads across three large increments.
+
+| Policy | Without eviction | With eviction | Cold checkpoint time (s) |
+|---|---:|---:|---:|
+| Ordinary delta | 1,526 | 14,092 | 47.48–48.15 |
+| Budgeted direct nodes | 1,524 | 13,397 | 45.02–45.33 |
+| Cached WAL nodes | 1,526 | 13,425 | 44.62–44.63 |
+
+The ordered probes agreed. Under eviction, caching increased capture reads
+from 2,090–2,103 to 2,265–2,281. Direct writes added 108,608 logical bytes
+over three checkpoints. Neither result establishes a sustained throughput
+win. The without-eviction checksum list was recreated from the six retained
+logs after the original runner failed at finalization. Treat those results
+as diagnostic.

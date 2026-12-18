@@ -282,7 +282,11 @@ test "wave RSS separates anonymous and file pages from lifetime peak" {
 /// may race page release. Never start timing until mincore confirms
 /// every page is absent, including on the last attempt.
 pub fn evictSyncedFixture(alloc: std.mem.Allocator, file: std.Io.File, map: []align(std.heap.page_size_min) u8) !usize {
-    return evictReconstructedFile(ReconstructedFile{ .alloc = alloc, .file = file, .map = map });
+    return evictSyncedFixtureIo(alloc, std.testing.io, file, map);
+}
+
+pub fn evictSyncedFixtureIo(alloc: std.mem.Allocator, io: std.Io, file: std.Io.File, map: []align(std.heap.page_size_min) u8) !usize {
+    return evictReconstructedFile(ReconstructedFile{ .alloc = alloc, .io = io, .file = file, .map = map });
 }
 
 fn evictReconstructedFile(file: anytype) !usize {
@@ -299,6 +303,7 @@ fn evictReconstructedFile(file: anytype) !usize {
 }
 
 const ReconstructedFile = struct {
+    io: std.Io,
     alloc: std.mem.Allocator,
     file: std.Io.File,
     map: []align(std.heap.page_size_min) u8,
@@ -308,8 +313,8 @@ const ReconstructedFile = struct {
     }
 
     fn wait(self: @This(), delay: u64) !void {
-        try self.file.sync(std.testing.io);
-        try std.testing.io.sleep(.fromMilliseconds(@intCast(delay)), .awake);
+        try self.file.sync(self.io);
+        try self.io.sleep(.fromMilliseconds(@intCast(delay)), .awake);
     }
 };
 

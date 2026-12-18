@@ -16,10 +16,10 @@
 """Validate repeated HBC publication and summarize one observation per trial."""
 
 import hashlib
-from pathlib import Path
 import re
-from statistics import median
 import sys
+from pathlib import Path
+from statistics import median
 
 from summarize_hbc_edges import Decision, classify, paired_interval, paired_order
 
@@ -31,7 +31,8 @@ def one(lines, pattern):
     return matches[0]
 
 
-def parse(text, arm):
+def parse(text, arm, *, small_delta=False, full=False):
+    kind = "full" if full else "delta"
     parts = text.split("quick_cycle start=")
     if len(parts) != 4:
         raise ValueError("expected three cycles")
@@ -50,18 +51,26 @@ def parse(text, arm):
         header,
         r"info: dense posting checkpoint published .*kind=full .* edge_hint_bytes=0 .*",
     )
+    prefix, increment = (25600, 1024) if small_delta else (4096, 8192)
+    if small_delta:
+        one(
+            header,
+            "quick_tree prefix=25600 leaf=168 branch=168 rerank=boundary width=1008 epsilon=7",
+        )
+    elif any(line.startswith("quick_tree ") for line in header):
+        raise ValueError("unexpected benchmark tree")
     stamps = []
     metrics = []
     for i, part in enumerate(parts[1:]):
         lines = part.splitlines()
-        start = 4096 + 8192 * i
-        if lines[0] != f"{start} rows=8192":
+        start = prefix + increment * i
+        if lines[0] != f"{start} rows={increment}":
             raise ValueError("unexpected boundary")
-        end = start + 8192
+        end = start + increment
         stamps.append(one(lines, rf"quick_cycle end={end} ordered_hash=([0-9a-f]+)")[1])
         checkpoint = one(
             lines,
-            rf"info: dense posting checkpoint published .*sequence={end} bytes=(\d+) kind=delta .* edge_hint_bytes=(\d+) .*",
+            rf"info: dense posting checkpoint published .*sequence={end} bytes=(\d+) kind={kind} .* edge_hint_bytes=(\d+) .*",
         )
         if bool(int(checkpoint[2])) != bool(arm):
             raise ValueError("wrong retention policy")
@@ -76,9 +85,11 @@ def parse(text, arm):
             stat = one(
                 lines, rf"quick phase={phase} queries=([1-9]\d*) p95_us=(\d+) .*"
             )
-            expected = {"write_batch": 64, "fragmented": 2048, "published": 2048}.get(
-                phase
-            )
+            expected = {
+                "write_batch": increment // 128,
+                "fragmented": 2048,
+                "published": 2048,
+            }.get(phase)
             if expected and int(stat[1]) != expected:
                 raise ValueError(f"short {phase}")
             row[phase + " p95 us"] = int(stat[2])
@@ -93,7 +104,7 @@ def parse(text, arm):
             row[stage + " reads"] = int(io[2])
             row[stage + " written"] = int(io[3])
         row["insert ns"] = int(
-            one(lines, r"quick_ingest rows=8192 ns=(\d+) rows_s=\d+")[1]
+            one(lines, rf"quick_ingest rows={increment} ns=(\d+) rows_s=\d+")[1]
         )
         row["anon MiB"] = (
             int(one(lines, r"quick_memory phase=published .* anon_kib=(\d+) .*")[1])
@@ -114,10 +125,12 @@ def parse(text, arm):
             "capture written",
         )
     }
-    total["inserts/s"] = 24576e9 / sum(m["insert ns"] for m in metrics)
-    total["next inserts/s"] = 16384e9 / sum(m["insert ns"] for m in metrics[1:])
-    total["incl checkpoint/s"] = 24576e3 / (
-        total["capture ms"] + total["checkpoint ms"]
+    total["inserts/s"] = 3 * increment * 1e9 / sum(m["insert ns"] for m in metrics)
+    total["next inserts/s"] = (
+        2 * increment * 1e9 / sum(m["insert ns"] for m in metrics[1:])
+    )
+    total["incl checkpoint/s"] = (
+        3 * increment * 1e3 / (total["capture ms"] + total["checkpoint ms"])
     )
     total["reopen ms"] = int(reopen[1]) / 1000
     total["peak MiB"] = int(one(lines, r"peak_bytes=(\d+)")[1]) / 2**20
@@ -137,7 +150,7 @@ def parse(text, arm):
     return stamps, total
 
 
-def summarize(folder):
+def verified_reader(folder):
     manifest = {}
     for line in (folder / "SHA256SUMS").read_text().splitlines():
         digest, name = line.split(None, 1)
@@ -153,6 +166,11 @@ def summarize(folder):
 
     if not re.fullmatch(r"[0-9a-f]{64}  .+", read("binary.sha256").strip()):
         raise ValueError("invalid binary identity")
+    return read
+
+
+def summarize(folder):
+    read = verified_reader(folder)
     schedule = read("order")
     order = tuple(map(int, schedule.split()))
     if len(order) == 8:
@@ -179,13 +197,14 @@ def summarize(folder):
             for wanted in (0, 1)
         )
         interval = ""
-        if key in ("inserts/s", "next inserts/s") or key.endswith("published p95 us"):
-            if len(order) == 40:
-                low, high = paired_interval(values, order)
-                interval = f" [{low:+.1%},{high:+.1%}]"
-                outcome = classify(low, high, throughput=key.endswith("/s"))
-                interval += " " + outcome.name
-                decision = max(decision, outcome)
+        if len(order) == 40 and (
+            key in ("inserts/s", "next inserts/s") or key.endswith("published p95 us")
+        ):
+            low, high = paired_interval(values, order)
+            interval = f" [{low:+.1%},{high:+.1%}]"
+            outcome = classify(low, high, throughput=key.endswith("/s"))
+            interval += " " + outcome.name
+            decision = max(decision, outcome)
         if key.endswith("published CPU us/query") and len(order) == 40:
             low, high = paired_interval(values, order)
             interval = f" [{low:+.1%},{high:+.1%}]"
