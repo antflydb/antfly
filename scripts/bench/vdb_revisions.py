@@ -23,6 +23,7 @@ from pathlib import Path
 from vdb_compare import (
     absolute_latency_limits,
     check,
+    consolidated_wave,
     inserted,
     paired_warm_p95,
     read,
@@ -206,12 +207,7 @@ def warm_evidence(base, candidate):
         record = paired_warm_p95(before, after, repeats)
         if repeats == 4:
             for label, wave in (("base", before), ("candidate", after)):
-                target = wave["start"].get("target")
-                record[label + "_consolidated"] = bool(target) and all(
-                    wave[mark].get(k) == target
-                    for mark in ("start", "end")
-                    for k in ("target", "searchable", "consolidated")
-                )
+                record[label + "_consolidated"] = consolidated_wave(wave)
         out[name] = record
     return out
 
