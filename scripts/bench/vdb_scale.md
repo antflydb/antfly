@@ -5095,6 +5095,56 @@ helped the aligned stress case and showed no repeatable advantage on
 the mixed stream. No serving or sustained indexing claim follows from
 this isolated admission test.
 
+### Bounding reader setup on wide deltas
+
+The 1M plus 250K `checkpoint_plan` run at `37e6297d2a` opened
+4,353–8,491 new singleton directories per delta. Across 12 deltas,
+the newest directories accounted for 673 seconds and prior directories
+for under a second. The trial did not use edge retention. Those times
+include contention and cannot be attributed to a 32 MiB retention limit.
+
+Use the largest observed batch count to stress the paired planner
+separately. On Linux with 4 KiB pages the ordinary 32 MiB ceiling
+allows 8,192 pages. Even ideal sharing between adjacent directories
+needs one more boundary than there are directories.
+
+```sh
+ANTFLY_BENCH_STREAM_BINARY=1 ANTFLY_BENCH_OVERFLOW_STREAM=1 \
+  bash scripts/bench/run_hbc_lifecycle.sh "$binary" /dev/vda 254:0 "$new_output"
+```
+
+The fixture keeps pairing and reservation enabled and changes only
+`ANTFLY_EXPERIMENT_ELASTIC_SCAN_EDGES`. It estimates one page per
+boundary plus one per 32 directories for alignment. This is a heuristic.
+A worker can reserve up to 8 MiB beyond the ordinary allowance from
+the shared compaction and memory budgets through reader staging. If
+accounting is busy, either soft limit would be exceeded, or shutdown
+is underway, the writer uses the ordinary limit. The credit controls
+advice to skip cache discard. It does not pin pages.
+
+Local Linux Debug, 4 vCPUs, 8 GiB, 300 read IOPS. Each row covers two
+runs with 8,491 synthetic four-bit directories and 1,536 dimensions.
+The fixture SHA-256 was
+`8b17f6789f7bbf2e43681ddccb1c6d9b45a69c2dda95727f8089412638a59896`.
+
+| Geometry | Extra credit | Setup reads | Setup ms | Output plus setup ms |
+|---|---:|---:|---:|---:|
+| Uniform | 0 | 300 | 925–930 | 1,706–2,298 |
+| Uniform | 2.21 MiB | 0 | 20–22 | 716–807 |
+| Mixed | 0 | 305 | 1,026–1,029 | 1,751–2,133 |
+| Mixed | 2.21 MiB | 0 | 20 | 732–905 |
+
+Within each geometry the file length, padding, device bytes written and
+admitted scan cost matched. Both modes run the same directory validation.
+The fixture excludes concurrent serving, replay and restart.
+
+Use `--policy planned_elastic` with shipping, checkpoint_plan,
+planned_reserved, planned_paired and planned_elastic for a sustained
+comparison. Require an actual planned delta using more than 32 MiB of
+directory advice. Check the latest directory cost and total device reads
+through validation against the paired parent. Keep the policy opt-in
+until serving, write amplification, recovery and memory gates pass.
+
 ### Reusing a seeded control
 
 Keep the shipping control on the benchmark host. Use a new archive directory

@@ -85,6 +85,7 @@ fn configuredNativeFdAdmissionCapacity() usize {
 }
 
 pub const AtomicWriteSink = struct {
+    pub const stream_edge_budget = 32 * 1024 * 1024;
     /// Per-file advisory bytes excluded from discard, not guaranteed resident.
     pub fn retainedEdgeBytes(self: *const AtomicWriteSink) usize {
         if (builtin.os.tag != .linux or self.vtable != &native_atomic_write_sink_vtable) return 0;
@@ -98,6 +99,17 @@ pub const AtomicWriteSink = struct {
         const native: *NativeAtomicWriteSink = @ptrCast(@alignCast(self.ptr));
         if (native.cache_intent.discardClean())
             native.edges.note(native.allocator, native.bytes_written, size, edge, std.heap.pageSize());
+    }
+
+    /// Extra clean pages excluded from DONTNEED during staged reader
+    /// construction. The caller owns the corresponding resource credit.
+    pub fn extendStreamEdges(self: *AtomicWriteSink, bytes: usize) bool {
+        if (builtin.os.tag != .linux or self.vtable != &native_atomic_write_sink_vtable) return false;
+        const native: *NativeAtomicWriteSink = @ptrCast(@alignCast(self.ptr));
+        if (!native.cache_intent.discardClean() or bytes == 0 or bytes % std.heap.pageSize() != 0 or
+            native.edges.advised + native.edges.remaining != stream_edge_budget or bytes > stream_edge_budget / 4) return false;
+        native.edges.remaining += bytes;
+        return true;
     }
 
     pub fn capEdgeBudgetForTest(self: *AtomicWriteSink, limit: usize) void {
@@ -4302,7 +4314,7 @@ const NativeColdSequentialReader = struct {
 const StreamEdges = struct {
     const Range = struct { start: usize, end: usize };
     keep: std.ArrayList(Range) = .empty,
-    remaining: usize = 32 * 1024 * 1024,
+    remaining: usize = AtomicWriteSink.stream_edge_budget,
     advised: usize = 0,
     cursor: usize = 0,
     drained: usize = 0,

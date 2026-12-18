@@ -1186,6 +1186,28 @@ def checkpoint_work(path):
                     counts["invalid_centroid_plan"] = (
                         counts.get("invalid_centroid_plan", 0) + 1
                     )
+            if name == "published" and fields.get("kind") == "delta":
+                edge = fields.get("edge_hint_bytes", "")
+                if edge.isdecimal() and int(edge) > 32 * 1024**2:
+                    selected = fields.get("scan_edge_bytes", "")
+                    planned = fields.get("page_plan_calls", "")
+                    if (
+                        selected.isdecimal()
+                        and 32 * 1024**2 < int(selected) <= int(edge) <= 40 * 1024**2
+                        and planned.isdecimal()
+                        and int(planned) > 0
+                    ):
+                        counts["extended_delta_edges"] = (
+                            counts.get("extended_delta_edges", 0) + 1
+                        )
+                    elif (
+                        not selected.isdecimal()
+                        or int(selected) > int(edge)
+                        or int(edge) > 40 * 1024**2
+                    ):
+                        counts["invalid_extended_edges"] = (
+                            counts.get("invalid_extended_edges", 0) + 1
+                        )
             if name == "published" and fields.get("kind") == "full":
                 if all(
                     fields.get(k, "").isdecimal() and int(fields[k]) > 0
@@ -3135,6 +3157,7 @@ POLICY_PARENT = {
     "paired_members": "delta_paired",
     "planned_reserved": "checkpoint_plan",
     "planned_paired": "planned_reserved",
+    "planned_elastic": "planned_paired",
     "planned_refill": "checkpoint_plan",
     "row_reserved": "row_lifecycle",
     "row_paired": "row_reserved",
@@ -3206,6 +3229,7 @@ def comparison_arms(checkpoint_policies, policy):
             "flatten_stages",
             "delta_paired",
             "planned_paired",
+            "planned_elastic",
             "paired_members",
         ):
             return (*comparison_arms(False, POLICY_PARENT[policy]), policy)
@@ -3302,6 +3326,7 @@ def review_scan_edges(arm, parent, receipts, report):
                 "delta_paired",
                 "planned_reserved",
                 "planned_paired",
+                "planned_elastic",
             ) and any(
                 stats.get("work", {})
                 .get(f"published.{kind}.edge_hint_bytes", {})
@@ -3332,7 +3357,7 @@ def review_scan_edges(arm, parent, receipts, report):
                     report["scan_edge_share"] = [selected["total"] / hinted]
                     if selected["total"] == 0:
                         report["review"].append("no_directory_edges_retained")
-            if arm in ("planned_reserved", "planned_paired"):
+            if arm in ("planned_reserved", "planned_paired", "planned_elastic"):
                 work = stats.get("work", {})
                 if stats.get("events", {}).get("invalid_page_plan"):
                     report["review"].append("invalid_page_plan")
@@ -3372,7 +3397,21 @@ def review_scan_edges(arm, parent, receipts, report):
     if arm != "metadata_pages":
         if parent:
             shares = report.get("scan_edge_share", [])
-            if arm in ("row_paired", "delta_paired", "planned_paired"):
+            if arm == "planned_elastic":
+                for side in (reference, m):
+                    history = side.get("checkpoint_work", {})
+                    work = history.get("work", {})
+                    peak = work.get("published.delta.scan_edge_bytes", {}).get("max", 0)
+                    report.setdefault("peak_scan_edge_bytes", []).append(peak)
+                    if not 0 < peak <= (40 if side is m else 32) * 1024**2:
+                        report["review"].append("invalid_edge_peak")
+                    if bool(history.get("events", {}).get("extended_delta_edges")) != (
+                        side is m
+                    ):
+                        report["review"].append("missing_or_unmatched_extended_edges")
+                    if history.get("events", {}).get("invalid_extended_edges"):
+                        report["review"].append("invalid_extended_edges")
+            elif arm in ("row_paired", "delta_paired", "planned_paired"):
                 # More useful boundaries can fit in fewer advised pages.
                 # Verify actual padding, then rely on the I/O and time gates.
                 for side in (reference, m):
@@ -3402,6 +3441,7 @@ def review_scan_edges(arm, parent, receipts, report):
                 "delta_paired",
                 "planned_reserved",
                 "planned_paired",
+                "planned_elastic",
             ):
                 for key in ("guest_reads_per_row", "reads_per_row_through_validation"):
                     if not 0 < m.get(key, 0) < control.get(key, 0):
@@ -4363,9 +4403,15 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 "delta_paired",
                 "planned_reserved",
                 "planned_paired",
+                "planned_elastic",
             ):
                 triggered = review_scan_edges(arm, parent, receipts, report)
-                if arm in ("planned_reserved", "delta_paired", "planned_paired"):
+                if arm in (
+                    "planned_reserved",
+                    "delta_paired",
+                    "planned_paired",
+                    "planned_elastic",
+                ):
                     for baseline in ("shipping", parent):
                         for field in (
                             "guest_write_bytes_per_row",
