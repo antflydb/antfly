@@ -6251,3 +6251,16 @@ retrying. Preserve the original hash and failed receipt. A changed
 source invalidates reuse. Never update the manifest to accept drift.
 A failure before the read cap was established is a setup failure and
 cannot contribute throughput, latency or a matched control.
+
+### Attributing checkpoint publication waits
+
+Use `checkpoint_work.publication_costs` to identify the slowest handoff
+per layout, trigger and WAL class. The record associates that wait with
+the same attempt's build, preparation, installation and segment size.
+`no_wal` groups include rewrites that cannot be normalized per prefix byte.
+Stage totals are sums across attempts and can overlap in real time.
+
+Capture overlap and rebase intervals describe the wait. They may overlap
+each other. Missing or ambiguous blocker records leave the corresponding
+fields absent. Never treat a missing overlap field as zero. Unmatched
+handoffs remain in the overall published byte count.
