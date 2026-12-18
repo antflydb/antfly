@@ -20285,7 +20285,13 @@ pub const IndexManager = struct {
                     } else {
                         try entry.index.tryAdvanceReplayCheckpoint();
                     }
-                } else if (required) return error.PostingRowBackpressure;
+                } else if (required) {
+                    // A completed checkpoint needs the same fence as a
+                    // backup or another index's publication. No publication
+                    // was attempted. Release apply and recheck the current
+                    // builder on the next turn, without joining the owner.
+                    return error.PostingPublicationFenceBusy;
+                }
             },
         };
         var capture_exact_vectors = false;
@@ -56030,7 +56036,7 @@ fn exerciseNativePublication(idle_first: bool) !void {
         } else |err| {
             // A rebase started by the idle turn can still be running.
             // Once it finishes, the held backup fence blocks publication.
-            try std.testing.expect(err == error.PostingRowBackpressure or
+            try std.testing.expect(err == error.PostingPublicationFenceBusy or
                 (idle_first and err == error.PostingCheckpointInFlight));
         }
         try std.testing.expect(!entry.index.experimentalPostingMutationCaptureActive());
@@ -56052,6 +56058,18 @@ fn exerciseNativePublication(idle_first: bool) !void {
         try runtime.io().sleep(.fromMilliseconds(1), .awake);
     }
     try std.testing.expect(pending.staged_rebase != null);
+    {
+        // Now the builder is definitely complete. Repeated failed fence
+        // probes cannot re-enter capture or discard the rebased suffix.
+        try std.testing.expect(manager.native_backup_pin_mu.tryLock());
+        defer manager.native_backup_pin_mu.unlock();
+        for (0..40) |_| {
+            try std.testing.expectError(error.PostingPublicationFenceBusy, manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay));
+            try std.testing.expect(!entry.index.experimentalPostingMutationCaptureActive());
+            try std.testing.expectEqual(pending, entry.index.experimental_posting_checkpoint_build.?);
+            try std.testing.expectEqual(committed, wal_store.wal_committed_bytes);
+        }
+    }
     {
         const fresh = (try manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay)).?;
         defer manager.cancelDensePostingSidecarCaptureLeaseByName("completion", fresh) catch unreachable;
