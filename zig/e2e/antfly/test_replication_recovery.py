@@ -121,6 +121,15 @@ def test_catalog_agent_job_survives_cold_worker_handoff(three_by_three_backup_cl
         )
         assert persisted.status_code == 200, persisted.text
         assert persisted.json()["cancel_requested"] is True
+        advanced = session.post(
+            cluster.metadata_admin_urls[third] + location + "/advance",
+            json={"max_phases": 1},
+            timeout=15,
+        )
+        assert advanced.status_code == 200, advanced.text
+        assert advanced.json()["job_id"] == original["job_id"]
+        assert advanced.json()["state"] == "cancelled", advanced.text
+        assert advanced.json()["cancel_requested"] is True
 
 
 def _withhold_identified_reply(session, cluster, table, table_id):

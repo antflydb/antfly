@@ -1830,7 +1830,16 @@ class InferenceGeneratorServer:
                 if messages:
                     prompt = str(messages[-1].get("content", ""))
 
-                if "tree_result(" in prompt and "doc:child" in prompt:
+                if payload.get("model") == "research-clarification":
+                    content = json.dumps(
+                        {
+                            "clarification": {
+                                "question": "Which deployment?",
+                                "options": ["cloud", "self-hosted"],
+                            }
+                        }
+                    )
+                elif "tree_result(" in prompt and "doc:child" in prompt:
                     if (
                         "Selected tree branches:" in prompt
                         and "doc:root" in prompt
