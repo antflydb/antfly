@@ -77,7 +77,7 @@ func (c *AntflyClient) readTenantPage(ctx context.Context, digest string, dst an
 // Use the authenticated sorted page boundaries to visit only directories
 // that contain a requested ID. A withdrawal never needs a vector payload.
 func (m *tenantManifest) change(ctx context.Context, read tenantPageReader, bits []byte, ids map[string]uint64, grant bool) error {
-	if m.Version != 3 || m.Rows < 0 || m.Rows > 65536 || len(bits) != (m.Rows+7)/8 || len(ids) > m.Rows ||
+	if (m.Version != 3 && m.Version != 4) || (m.Version == 4) != (m.Authority != nil) || m.Rows < 0 || m.Rows > 65536 || len(bits) != (m.Rows+7)/8 || len(ids) > m.Rows ||
 		len(m.Pages) > 512 || len(m.PageRows) != len(m.Pages) || len(m.LastIDs) != len(m.Pages) {
 		return errors.New("invalid contribution directory")
 	}
@@ -113,7 +113,7 @@ func (m *tenantManifest) change(ctx context.Context, read tenantPageReader, bits
 			return err
 		}
 		if p.TenantID != m.TenantID || p.AudienceID != m.AudienceID || p.Collection != m.Collection || p.Generation != m.Generation ||
-			len(p.Rows) != m.PageRows[i] || len(p.Revisions) != len(p.Rows) || p.Rows[len(p.Rows)-1][0] != m.LastIDs[i] {
+			(m.Version == 4 && len(p.Owners) != len(p.Rows)) || (m.Version == 3 && len(p.Owners) != 0) || len(p.Rows) != m.PageRows[i] || len(p.Revisions) != len(p.Rows) || p.Rows[len(p.Rows)-1][0] != m.LastIDs[i] {
 			return errors.New("invalid contribution page")
 		}
 		last := ""
@@ -164,7 +164,7 @@ func (c *AntflyClient) contributionDirectory(ctx context.Context, tenant, audien
 	if err := c.readTenantPage(ctx, pub.Digest, &m); err != nil {
 		return nil, err
 	}
-	if m.Version != 3 || m.Rows < 0 || m.Rows > 65536 || m.TenantID != tenant || m.AudienceID != audience || pub.Collection != m.Collection ||
+	if (m.Version != 3 && m.Version != 4) || (m.Version == 4) != (m.Authority != nil) || m.Rows < 0 || m.Rows > 65536 || m.TenantID != tenant || m.AudienceID != audience || pub.Collection != m.Collection ||
 		pub.Generation != m.Generation || pub.Generation == 0 || pub.TableID != m.MembershipTableID || pub.TableID == 0 || !tenantKeyValid(pub.Collection) {
 		return nil, errors.New("publication outside contribution scope")
 	}

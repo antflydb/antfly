@@ -9331,22 +9331,24 @@ pub const AntflyApiHandler = struct {
                 self.failure = err;
                 return;
             };
+            // Source versions must outlive ranking and the response gate.
+            var index_budget: SQLMemoryBudget = .{ .backing = std.heap.page_allocator, .limit = 128 << 20 };
+            var index_arena = std.heap.ArenaAllocator.init(index_budget.allocator());
+            defer index_arena.deinit();
+            var knowledge: @import("sql/execution/tenant_knowledge.zig").Fence = .{};
             if (self.retrieval) |request| {
                 const a = grant_arena.allocator();
                 const caller = self.adapter.identity.* orelse return error.Forbidden;
                 const tenant = try usermgr.row_policy_authority.tenantFromMetadata(a, caller.metadata_json) orelse return error.Forbidden;
                 if (self.result.?.output.native_rows != null) return error.InvalidSqlBackendResponse;
-                var index_budget: SQLMemoryBudget = .{ .backing = std.heap.page_allocator, .limit = 128 << 20 };
-                var index_arena = std.heap.ArenaAllocator.init(index_budget.allocator());
-                defer index_arena.deinit();
                 const response = if (self.indexed)
-                    @import("sql/execution/tenant_index.zig").search(index_arena.allocator(), index_budget.allocator(), self.adapter.server, try self.adapter.context.platformDeadline(), request, tenant, grant.?, self.result.?.output.rows) catch |err| {
+                    @import("sql/execution/tenant_index.zig").search(index_arena.allocator(), index_budget.allocator(), self.adapter.server, try self.adapter.context.platformDeadline(), request, tenant, grant.?, self.result.?.output.rows, &knowledge, caller.credential_principal) catch |err| {
                         if (index_budget.exhausted) return error.SqlProgramLimitExceeded;
                         return err;
                     }
                 else
                     try tenant_retrieval.searchActive(a, request, tenant, grant.?.audience_id, grant.?.withdrawn, self.result.?.output.rows, self.adapter.context);
-                const encoded = try std.json.Stringify.valueAlloc(a, response, .{});
+                const encoded = try std.json.Stringify.valueAlloc(a, response, .{ .emit_null_optional_fields = false });
                 const processed = try sql_runtime.Result.singleText(std.heap.page_allocator, "SELECT", "retrieval", encoded);
                 self.result.?.deinit();
                 self.result = processed;
@@ -9373,8 +9375,10 @@ pub const AntflyApiHandler = struct {
                         return error.TenantQuotaUnavailable;
                     };
                 }
+                if (knowledge.policy != null) try knowledge.recheck(index_budget.allocator(), self.adapter.server, try self.adapter.context.platformDeadline());
                 const after = try grants.capture(grant_arena.allocator(), self.adapter.server, self.adapter.identity.* orelse return error.Forbidden, self.adapter.context);
                 try before.recheck(after);
+                try knowledge.checkTime(self.adapter.server);
             }
         }
     };

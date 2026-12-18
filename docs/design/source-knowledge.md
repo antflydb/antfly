@@ -122,12 +122,32 @@ Unknown modes and missing or mismatched audience grants fail closed. Every insta
 
 Set `KnowledgeDomain.ContributionACL` on every participating source before
 deriving its tables and record namespace. This selects a separate table
-pair and namespace for the shared group. Keep the resolver at its exact,
-non-promoting defaults. A source can supply a different permission set
-and lifetime from its peers. The operator supplies a structured extraction
-field with `entities` and `relations` on the primary record. Each entity
-needs a stable local ID, label and original text. Configure the field on
-the preset, for example `facts` or `metadata.facts`.
+pair and namespace for the shared group. A source can supply a different
+permission set and lifetime from its peers. The operator supplies a
+structured extraction field with `entities` and `relations` on the primary
+record. Each entity needs a stable local ID, label and original text.
+Configure the field on the preset, for example `facts` or `metadata.facts`.
+
+Choose matching and display policy before deriving keys.
+
+- Exact normalized keys are the default. Set `KnowledgeDomain.Fuzzy`
+  on the whole group to allow one insertion, deletion or substitution in
+  the final ASCII slug. Both slugs must contain 5 to 64 bytes and have the
+  same namespace and entity type. This setting selects a distinct table
+  pair and namespace. Changing it requires a new projection.
+- To return canonical names and aliases, set `KnowledgePreset.Resolver`
+  to `map[string]any{"promote": true}`. The private native resolver still
+  assigns exact keys to each mention. The tenant reader derives the name
+  and sorted aliases again from that reader's surviving contributions.
+  Native candidate search, arbitrary scorers, curation redirects and
+  upstream extraction artifacts are excluded from this recipe.
+- The reader considers exact keys in descending order of visible support,
+  breaking ties by key. Only elected keys attract other spellings. If
+  `Alice` wins over `Alyce`, the latter cannot bridge to `Alyne`.
+  The smallest display string for the elected key is the promoted label.
+  A withdrawal can change the winning key or label. Store evidence IDs
+  for revocation. A relationship also needs its particular target mention
+  to remain visible, even if another source supports the same entity.
 
 Use the operator's publisher and a complete reviewed profile. Pin the
 deployment offline with `domains.PinAll(profile)` and deploy the pinned
@@ -192,23 +212,41 @@ _, err = admin.RevokeTenantContributions(ctx, "alpha", "basic:alice", published.
 if err != nil { return err }
 ```
 
-Run `published.Watch(ctx, principal, interval)` in the trusted issuer
-or call `Reconcile` on each change. The worker checks current catalog
-fences and reads the relevant primary permission fields in batches of 100.
-A changed mention can lose access independently of other mentions in the
-same record. The worker removes support from deleted records, changed
-record revisions and stale or superseded source publications. It intersects
-the result with the current grant, so a manual withdrawal stays withdrawn.
-On a catalog error it attempts to clear visibility and returns the error.
-Monitor errors and retry against the current publication. A disconnected
-issuer cannot commit a revocation. The server continues to enforce the
-earliest approved source or issuer expiry.
+`StageTenantKnowledge` produces a version 4 publication. Upgrade every
+reader and the issuer first, then stage a new generation and switch each
+credential grant. An existing version 3 publication lacks source bindings
+and continues to require explicit withdrawals. Use the same Antfly
+deployment for the source publisher and SDK administrator. The issuer
+must be able to read both table IDs.
 
-Wire upstream mention and record ACL changes to `RevokeTenantContributions`
-for each affected credential immediately. Use a full index write barrier for primary ACL updates. The worker
-observes published record and catalog changes at the polling interval. It cannot see upstream changes that have
-yet to reach Antfly. New rights, a changed acquisition or a new publication
-require a fresh review. Use a new generation when the evidence changes.
+For each request, the reader intersects the grant with the current
+catalog and primary record permissions using ReadIndex. It checks the
+source ID, acquisition, publication, record revision and local mention.
+Deleting a record, changing a revision, withdrawing a reader or retiring
+a source removes that support on the next read. The earlier of the pinned
+and live source deadlines applies to each source independently. The
+issuer deadline applies to the whole grant. A changed table ID or a
+version change seen at the final checks blocks the pending response.
+These checks span multiple keys. They do not provide a transaction
+across the source catalog, records and grant.
+
+Use a fresh record revision for changed content and a fresh publication
+for a new acquisition. A live permission restored on the same evidence
+can make it visible again within the approved grant. For lasting removal,
+call `RevokeTenantContributions` or run `published.Watch(ctx, principal, interval)`
+in the issuer. Its `Reconcile` operation checks primary permission fields
+in batches of 100 and intersects the result with the current grant.
+It cannot restore a cleared bit. On a catalog error it attempts to clear
+visibility and reports the error. Monitor errors and retry against the
+current publication.
+
+Upstream changes become enforceable when committed in Antfly. Deliver
+an external revocation to the affected credential grants immediately if
+the source has yet to sync. Wait for the write to commit before confirming
+withdrawal. Issuer-only reader lists still require explicit grant changes.
+Use a full index write barrier before relying on the issuer's batch
+queries. The server checks committed primary rows even if the issuer
+worker is offline.
 
 ### Large shared deployments
 
@@ -223,9 +261,13 @@ and Microsoft 365 retain their per-source checkpoints.
 
 Run `ANTFLY_SOURCES_KNOWLEDGE_SCALE=10000 python3 scripts/ci/check_source_native.py --no-build`
 with a local native build to exercise repeated names and relationships
-in one table pair. The test samples graph reads after publishing one
-record per domain. Run the SDK mounted SQL probe separately to exercise
-per-reader access, withdrawal and ranking.
+in one table pair. After three readiness probes, eight clients visit
+every domain once and then again in reverse order, interleaving one
+extra read of the busiest domain per visit on the second pass. The
+test checks the domain namespace and the unique relationship identifier
+on all 30,000 responses. It reports throughput and latency percentiles.
+Run the [mounted SQL probe](../reference/auth.md#contribution-access)
+separately to exercise per-reader access, withdrawal and ranking.
 
 ## Stable entities and client composition
 
@@ -308,7 +350,15 @@ Run the shared domain tests from the repository root with the local toolchain.
 
 ```sh
 (cd zig && zig build antfly embedded-resolver-replay-test db-index-race-vopr-test -Dstrip=true -j2 -fno-incremental)
-GOEXPERIMENT=simd python3 scripts/ci/check_source_native.py --no-build
+GOEXPERIMENT=simd python3 scripts/ci/check_source_native.py --no-build --tenant-sdk
 ```
+
+The `--tenant-sdk` option uses a disposable Go workspace to run the
+standalone publisher and SDK against the same local server. It checks
+the active evidence IDs after a primary permission change, an issuer
+withdrawal and a record deletion. The mounted SQL suite separately
+checks enforcement on authenticated queries. The VOPR tests replay all
+six interleavings of the read and release steps with a revocation and
+restoration of the original permission.
 
 The native source suite puts four sources across three domains in a single pair of tables. It checks overlapping names and local IDs, provenance, a foreign relationship, promotion, cold restart, independent deletion and curation. The resolver tests check the concrete candidate range before top-k. VOPR interleaves another domain’s write with a lost promotion acknowledgement and retry, then substitutes the other resolution and checks that the sink receives no write. It replays each schedule exactly with a simulated store and sink.

@@ -118,6 +118,7 @@ type TenantSearch struct {
 	MaxDepth int       `json:"max_depth,omitempty"`
 }
 type TenantHit struct {
+	Aliases  []string `json:"aliases,omitempty"`
 	EntityID string   `json:"entity_id"`
 	Label    string   `json:"label"`
 	Score    float64  `json:"score"`

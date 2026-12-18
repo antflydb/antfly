@@ -158,6 +158,9 @@ func sharedKnowledgeFixture(t *testing.T, endpoint string) (Profile, KnowledgeDo
 	return sharedFixture(t, endpoint, false)
 }
 func sharedFixture(t *testing.T, endpoint string, acl bool) (Profile, KnowledgeDomains) {
+	return sharedFixtureResolution(t, endpoint, acl, false)
+}
+func sharedFixtureResolution(t *testing.T, endpoint string, acl, resolve bool) (Profile, KnowledgeDomains) {
 	t.Helper()
 	domains := KnowledgeDomains{
 		{SharedGroup: "contacts", TenantID: "one", AudienceID: "red", SourceID: testSourceID},
@@ -168,13 +171,14 @@ func sharedFixture(t *testing.T, endpoint string, acl bool) (Profile, KnowledgeD
 	profile := Profile{Version: 1, Endpoint: endpoint, Connections: map[string]Connection{"local": {Provider: ProviderLocal}}}
 	for i := range domains {
 		domains[i].ContributionACL = acl
+		domains[i].Fuzzy = resolve
 		d := domains[i]
 		input, _, err := d.Tables()
 		require.NoError(t, err)
 		ns, err := d.RecordNamespace()
 		require.NoError(t, err)
 		resolver := map[string]any{"promote": true}
-		if acl {
+		if acl && !resolve {
 			resolver = nil
 		}
 		plan, k, artifact, err := d.BuildKnowledgeProcessing(KnowledgePreset{Name: "facts", Field: "facts", Resolver: resolver})

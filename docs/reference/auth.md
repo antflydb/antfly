@@ -627,12 +627,34 @@ the immutable object. Keep all referenced access objects during cleanup.
 
 The server checks the grant at admission and again before releasing
 results. Hidden rows cannot supply a label, a score, support, a graph
-hop or a candidate count. Removing one owner keeps surviving evidence
-under the same entity ID. Removing the last owner removes the entity.
+hop or a candidate count. Removing one owner keeps surviving evidence.
+Removing the last owner removes the entity.
 A missing, expired or mismatched access object fails closed. The plain
 `SEARCH TENANT` command is disabled for a contribution grant.
-The [source projection](../design/source-knowledge.md#contribution-access-on-shared-entities)
-can recalculate withdrawals from live source publications.
+
+#### Live source authorization
+
+Use the [standalone source projection](../design/source-knowledge.md#contribution-access-on-shared-entities)
+and `StageTenantKnowledge` for version 4. This adds immutable table IDs,
+source and record bindings, lease deadlines and local mention IDs to
+the protected publication. Only a trusted operator can select the
+projection. Clients use the same `SearchTenantIndex` call. After upgrading
+all readers, stage a new generation and activate it for each credential.
+Existing version 3 grants retain their issuer-managed semantics.
+
+On top of the credential bitmap, the server checks each distinct source
+and primary record with ReadIndex. It checks the versions again before
+releasing results. Missing, expired or superseded evidence cannot
+participate. A failed lookup or a changed version at release can deny
+the entire request. A request with broad access can require two reads
+per distinct record and source. The lookup cache lasts for one request.
+The live check covers changes committed to Antfly. External systems
+must sync their changes or directly withdraw issuer permissions.
+
+Optional one-edit matching and alias promotion run after these checks.
+Only visible evidence can select a representative name, support a score
+or provide the target of a relationship. The winning entity ID may change
+when its spelling loses support. Use the contribution IDs for withdrawals.
 
 #### Automatic publication
 
@@ -676,9 +698,9 @@ generation, audience or index key parameter.
 The reader verifies the SHA-256 digest and scope of every object it reads.
 Uniform snapshots with up to 256 contributions use the original inline
 format. Larger uniform snapshots use version 2. Restricted snapshots
-use version 3. Older readers reject unsupported manifests.
+use version 3 or version 4. Older readers reject unsupported manifests.
 
-Version 3 skips directory pages with no allowed rows. Within a selected
+Versions 3 and 4 skip directory pages with no allowed rows. Within a selected
 page the reader retains only allowed rows and preserves their original
 vector positions. Directory pages contain evidence, graph edges,
 angular and term postings, and quantized vector directions. After filtering
@@ -761,8 +783,8 @@ For shared tables the operator pins each source to one tenant and audience.
 The writer encodes that domain in each record key. Resolution, graph edges,
 promotion and curation use the same domain. Uniform sources that share
 canonical entities must have equivalent permissions across their complete
-inputs. Use [contribution access](#contribution-access) with the separate
-non-promoting recipe for mixed permissions.
+inputs. For mixed permissions use [live source authorization](#live-source-authorization)
+with a separate contribution recipe and record-local vectors.
 Keep raw tables and native APIs private to the operator. Expose approved
 evidence through tenant search. Rebuild affected projections before changing
 ownership or audience. The original `instance_one_audience` mode still
@@ -836,13 +858,20 @@ start in the repository root. This optional check publishes 10,000
 16-dimensional contributions, withdraws two and compares ten approximate
 top-ten searches with exhaustive scoring over the remaining 9,998. It
 also checks that a text posting finds a document missed by all vector
-probes.
+probes. Separate runs in the same fixture exercise 10,000 contributions
+with version 3 withdrawals and 10,000 spellings in 100 live records with
+version 4. The latter checks the effects of changing a mention ACL and
+replacing a record revision without changing the credential grant.
 
 ```sh
 (cd go/pkg/sdk && GOEXPERIMENT=simd GOWORK=off go test -c -o ../../../zig/.zig-cache/tenant-sdk-test .)
 cd zig
 ANTFLY_TENANT_SDK_PROBE="$PWD/.zig-cache/tenant-sdk-test" zig build antfly-api-sql-join-read-test -Dstrip=true -j2 -fno-incremental
 ```
+
+Run `zig test pkg/antfly-embedded/src/sql/tenant_resolution.zig` from
+`zig/` for the spelling and permission tests. The `db-index-race-vopr-test`
+target replays all six orderings of a read and a revoke/restore sequence.
 
 To test failover locally, build `antfly` and run the following from `zig/`.
 

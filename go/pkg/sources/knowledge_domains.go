@@ -36,9 +36,11 @@ const (
 
 // KnowledgeDomain is operator policy, never a source or request attribute.
 // A shared group uses one physical pair and recipe with distinct key ranges.
-// ContributionACL isolates non-promoting recipes from uniform audiences.
+// ContributionACL isolates restricted recipes from uniform audiences.
+// Fuzzy enables one-edit resolution over each reader's live evidence.
 type KnowledgeDomain struct {
 	ContributionACL bool   `json:"contribution_acl,omitempty"`
+	Fuzzy           bool   `json:"fuzzy,omitempty"`
 	SharedGroup     string `json:"shared_group,omitempty"`
 	SourceID        string `json:"source_id"`
 	TenantID        string `json:"tenant_id"`
@@ -48,7 +50,7 @@ type KnowledgeDomain struct {
 }
 
 func (d KnowledgeDomain) identity() (string, error) {
-	if d.ContributionACL && d.SharedGroup == "" || !canonicalID(d.SourceID) || !validBindingName(d.TenantID) || !validBindingName(d.AudienceID) || len(d.TenantID) > 256 || len(d.AudienceID) > 256 {
+	if d.Fuzzy && !d.ContributionACL || d.ContributionACL && d.SharedGroup == "" || !canonicalID(d.SourceID) || !validBindingName(d.TenantID) || !validBindingName(d.AudienceID) || len(d.TenantID) > 256 || len(d.AudienceID) > 256 {
 		return "", errors.New("invalid knowledge domain")
 	}
 	if d.SharedGroup != "" {
@@ -59,6 +61,10 @@ func (d KnowledgeDomain) identity() (string, error) {
 		if d.ContributionACL {
 			name = "contribution-acl\x00" + name
 			tag = "antfly-contribution-domain-v1"
+			if d.Fuzzy {
+				name = "fuzzy\x00" + name
+				tag = "antfly-contribution-fuzzy-domain-v1"
+			}
 		}
 		group := sha256.Sum256([]byte(name))
 		witness, _ := json.Marshal([]string{tag, d.SharedGroup, d.TenantID, d.AudienceID})
@@ -94,8 +100,11 @@ func (d KnowledgeDomain) BuildKnowledgeProcessing(p KnowledgePreset) (Processing
 	if err != nil || p.SourceID != "" && p.SourceID != d.SourceID || p.EntityTable != "" && p.EntityTable != declarations.EntityTable(id) || p.Audience != "" && p.Audience != d.AudienceID || p.UpstreamArtifact != "" {
 		return ProcessingDeclaration{}, KnowledgeDeclaration{}, ArtifactBinding{}, errors.New("pinned resolver requires its own source and extraction")
 	}
-	if d.ContributionACL && (len(p.Resolver) != 0 || len(p.Producer) != 0) {
-		return ProcessingDeclaration{}, KnowledgeDeclaration{}, ArtifactBinding{}, errors.New("contribution ACL requires a local extraction and the default exact, non-promoting resolver")
+	if d.ContributionACL {
+		_, explicit := p.Resolver["promote"].(bool)
+		if len(p.Producer) != 0 || len(p.Resolver) > 0 && (!explicit || len(p.Resolver) != 1) {
+			return ProcessingDeclaration{}, KnowledgeDeclaration{}, ArtifactBinding{}, errors.New("contribution ACL requires record-local extraction and matching")
+		}
 	}
 	p.ScopeByAudience = d.SharedGroup == ""
 	p.SourceID = d.SourceID
@@ -146,8 +155,8 @@ func (d KnowledgeDomain) pin(profile Profile, source Source, allowRevoked bool) 
 		return d, errors.New("private acquisition requires its own namespace")
 	}
 	if d.ContributionACL {
-		// Recheck handwritten and reloaded plans, too. A fused candidate or
-		// a promoted alias could otherwise affect someone else's mention.
+		// Recheck handwritten plans. Native promotion is private to the
+		// operator. Each reader elects names from its own authorized set.
 		resolvers, _ := source.Processing.Indexes[0].Config["resolvers"].([]any)
 		if len(resolvers) != 1 || source.Permissions.Mode != "" {
 			return d, errors.New("invalid contribution recipe")
@@ -160,7 +169,7 @@ func (d KnowledgeDomain) pin(profile Profile, source Source, allowRevoked bool) 
 				return d, errors.New("unsupported contribution resolver option")
 			}
 		}
-		if r["promote"] != false || fmt.Sprint(r["min_confidence"]) != "0" || fmt.Sprint(r["config_generation"]) != "1" || r["source_artifact_kind"] != "asset" || r["key_template"] != declarations.RecipePrefix(e)+"{{ slug _entity.label }}/{{ slug _entity.text }}" {
+		if _, ok := r["promote"].(bool); !ok || fmt.Sprint(r["min_confidence"]) != "0" || fmt.Sprint(r["config_generation"]) != "1" || r["source_artifact_kind"] != "asset" || r["key_template"] != declarations.RecipePrefix(e)+"{{ slug _entity.label }}/{{ slug _entity.text }}" {
 			return d, errors.New("contribution resolver must use independent exact keys")
 		}
 	}

@@ -28,18 +28,101 @@ import (
 	"time"
 )
 
+const liveTable = "knowledge_src_11111111111111111111111111111111"
+const liveCatalog = "tenant_source_catalog"
+const liveSource = "11111111-1111-4111-8111-111111111111"
+const liveDomain = "1111111111111111111111111111111111111111111111111111111111111111"
+const liveNamespace = "knowledge/v1/facts/" + liveDomain + "/"
+const liveKey = "source://job/" + liveSource + "/records/k1/" + liveDomain + "/" + liveDomain
+
 type projectionFixture struct {
-	events   []TenantContribution
-	allow    map[string]uint64
-	deadline int64
-	err      error
+	keys               map[string]string
+	inputID, catalogID uint64
+	events             []TenantContribution
+	allow              map[string]uint64
+	deadline           int64
+	err                error
 }
 
+func (p *projectionFixture) TenantAuthority(context.Context, string, string, string) ([]byte, error) {
+	a := tenantAuthority{Policy: tenantLivePolicy{SourceTable: liveTable, CatalogTable: liveCatalog, SourceTableID: p.inputID, CatalogTableID: p.catalogID, Namespace: liveNamespace, Promote: true, Fuzzy: true}, Owners: map[string]tenantLiveOwner{}}
+	for _, ev := range p.events {
+		id := ev.Evidence.ID
+		owner := tenantLiveOwner{RecordKey: liveKey, SourceID: liveSource, Revision: "v1", LocalID: id, Explicit: true, AcquisitionID: liveDomain, Publication: "approved", Expires: p.deadline}
+		if p.keys != nil {
+			owner.RecordKey = p.keys[id]
+		}
+		if id == "r" {
+			owner.Targets = []string{"b"}
+		}
+		a.Owners[id] = owner
+	}
+	return json.Marshal(a)
+}
 func (p *projectionFixture) TenantEvents(_, _, _ string) ([]byte, error) {
 	return json.Marshal(p.events)
 }
 func (p *projectionFixture) TenantAllow(context.Context, string, string, string, string) (map[string]uint64, int64, error) {
 	return p.allow, p.deadline, p.err
+}
+
+func TestTenantAuthorityRejectsCrossedBindings(t *testing.T) {
+	rows := []TenantEvidence{
+		{ID: "r", EntityID: liveNamespace + "person/root", Neighbors: []string{liveNamespace + "person/target"}},
+		{ID: "b", EntityID: liveNamespace + "person/target"},
+	}
+	fixture := projectionFixture{inputID: 1, catalogID: 2, deadline: 100, events: []TenantContribution{{Evidence: rows[0]}, {Evidence: rows[1]}}}
+	raw, err := fixture.TenantAuthority(t.Context(), "one", "red", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var authority tenantAuthority
+	if err = json.Unmarshal(raw, &authority); err != nil {
+		t.Fatal(err)
+	}
+	if err = authority.validate(rows); err != nil {
+		t.Fatal(err)
+	}
+	original := authority.Owners["b"]
+	for _, mutation := range []string{"missing", "record", "domain", "mention", "expiry", "edge", "namespace"} {
+		target := original
+		switch mutation {
+		case "missing":
+			target.SourceID = ""
+		case "record":
+			target.RecordKey = strings.TrimSuffix(liveKey, liveDomain) + strings.Repeat("2", 64)
+		case "domain":
+			target.RecordKey = strings.Replace(liveKey, liveDomain, strings.Repeat("2", 64), 1)
+		case "mention":
+			target.LocalID = "r"
+		case "expiry":
+			target.Expires = 0
+		case "edge":
+			target.Targets = []string{"r"}
+		case "namespace":
+			authority.Policy.Namespace = "knowledge/v1/facts/" + strings.Repeat("g", 64) + "/"
+		}
+		authority.Owners["b"] = target
+		if authority.validate(rows) == nil {
+			t.Fatal("accepted", mutation)
+		}
+	}
+}
+
+func TestTenantOwnerDeadlines(t *testing.T) {
+	index := tenantOrdinals{
+		"short":  {expires: 10},
+		"long":   {expires: 20},
+		"denied": {expires: 30},
+	}
+	allow := map[string]uint64{"short": 1, "long": 2}
+	if index.lastExpiry(allow) != 20 {
+		t.Fatal("peer expired early or denied record extended grant")
+	}
+	delete(allow, "long")
+	if index.lastExpiry(allow) != 10 {
+		t.Fatal("withdrawn record extended grant")
+	}
 }
 
 func TestTenantPromotion(t *testing.T) {
@@ -77,6 +160,12 @@ func TestTenantPromotion(t *testing.T) {
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				if r.Method == "GET" {
+					for name, id := range map[string]string{liveTable: "31", liveCatalog: "32"} {
+						if strings.HasSuffix(r.URL.Path, "/"+name) {
+							_ = json.NewEncoder(w).Encode(map[string]string{"table_id": id})
+							return
+						}
+					}
 					if strings.HasSuffix(r.URL.Path, key) {
 						w.Header().Set("X-Antfly-Version", strconv.FormatUint(version, 10))
 						_ = json.NewEncoder(w).Encode(grant)
@@ -156,7 +245,12 @@ func TestTenantPromotion(t *testing.T) {
 			if scenario == "knowledge" || scenario == "acl conflict" {
 				ctx := t.Context()
 				expiry := time.Now().Add(time.Hour)
-				provider := &projectionFixture{events: job.Events[:3], allow: map[string]uint64{"a": 1, "b": 1, "r": 1}, deadline: expiry.Unix()}
+				for i := range job.Events {
+					job.Events[i].Evidence.EntityID = liveNamespace + "person/" + job.Events[i].Evidence.EntityID
+				}
+				job.Events[0].Evidence.Neighbors = []string{job.Events[2].Evidence.EntityID}
+				job.Events[1].Evidence.Neighbors = nil
+				provider := &projectionFixture{inputID: 31, catalogID: 32, events: job.Events[:3], allow: map[string]uint64{"a": 1, "b": 1, "r": 1}, deadline: expiry.Unix()}
 				handle, err := c.StageTenantKnowledge(ctx, job.Scope, provider)
 				if err != nil {
 					t.Fatal(err)

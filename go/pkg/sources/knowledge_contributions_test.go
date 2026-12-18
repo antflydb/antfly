@@ -19,14 +19,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/stretchr/testify/require"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestNativeSourceKnowledgeContributionACL(t *testing.T) {
@@ -39,7 +42,7 @@ func TestNativeSourceKnowledgeContributionACL(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	p := &Publisher{Endpoint: endpoint}
-	profile, domains := sharedFixture(t, endpoint, true)
+	profile, domains := sharedFixtureResolution(t, endpoint, true, true)
 	const reader = "basic:reader"
 	profile.CatalogTable = "contribution_catalog"
 	profile.Sources[0].Permissions = &Permissions{Readers: []string{reader, "basic:other"}}
@@ -93,6 +96,15 @@ func TestNativeSourceKnowledgeContributionACL(t *testing.T) {
 		ids = append(ids, pair...)
 	}
 	require.Len(t, ids, 4)
+	authority, err := q.TenantAuthority(ctx, "one", "red", "people")
+	require.NoError(t, err)
+	require.Contains(t, string(authority), ids[1])
+	require.Contains(t, string(authority), s.Table)
+	require.Contains(t, string(authority), fmt.Sprintf(`"expires":%d`, until))
+	require.Contains(t, string(authority), `"promote":true`)
+	require.Contains(t, string(authority), `"fuzzy":true`)
+	_, err = q.TenantAuthority(ctx, "one", "blue", "people")
+	require.Error(t, err)
 	raw, err := q.TenantEvents("one", "red", "people")
 	require.NoError(t, err)
 	var events []knowledgeEvent
@@ -127,6 +139,14 @@ func TestNativeSourceKnowledgeContributionACL(t *testing.T) {
 	check("basic:other")
 	publish(3, "stale")
 	check(reader)
+	if path := os.Getenv("ANTFLY_SOURCES_KNOWLEDGE_PROBE_STATE"); path != "" {
+		// Leave two live owners and the narrowed primary for the SDK probe.
+		publish(0, "searchable")
+		publish(3, "searchable")
+		data, err := json.Marshal(map[string]any{"profile": profile, "pins": domains})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, data, 0600))
+	}
 }
 
 func TestContributionRecordRequiresLiveOwner(t *testing.T) {
@@ -159,12 +179,14 @@ func TestKnowledgeContributionPolicy(t *testing.T) {
 	profile, domains := sharedFixture(t, "http://127.0.0.1:8080", true)
 	d := domains[0]
 	_, _, _, err := d.BuildKnowledgeProcessing(KnowledgePreset{Name: "facts", Field: "facts", Resolver: map[string]any{"promote": true}})
+	require.NoError(t, err)
+	_, _, _, err = d.BuildKnowledgeProcessing(KnowledgePreset{Name: "facts", Field: "facts", Resolver: map[string]any{"candidate_search": "prefix"}})
 	require.Error(t, err)
 	d.ContributionACL = false
 	uniform, _, _ := d.Tables()
 	require.NotEqual(t, profile.Sources[0].Table, uniform)
 	require.NoError(t, domains.validate(profile, ""))
-	profile.Sources[0].Processing.Indexes[0].Config["resolvers"].([]any)[0].(map[string]any)["promote"] = true
+	profile.Sources[0].Processing.Indexes[0].Config["resolvers"].([]any)[0].(map[string]any)["candidate_search"] = "ann"
 	_, err = domains.PinAll(profile)
 	require.Error(t, err)
 }
@@ -267,7 +289,7 @@ func TestNativeSourceKnowledgeCardinality(t *testing.T) {
 	n, err := strconv.Atoi(size)
 	require.NoError(t, err)
 	require.True(t, n >= 3 && n <= MaxProfileSources)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 24*time.Minute)
 	defer cancel()
 	p := &Publisher{Endpoint: endpoint}
 	profile, domains := cardinalityProfile(t, endpoint, n)
@@ -292,21 +314,26 @@ func TestNativeSourceKnowledgeCardinality(t *testing.T) {
 	}
 	written := time.Since(start)
 	until := time.Now().Add(time.Hour).Unix()
-	var last error
-	query := func(i int) bool {
+	query := func(i int) error {
 		s := profile.Sources[i]
 		ns := s.Knowledge.Entities[0].Namespace
 		b := Binding{ID: s.ID, Table: s.Table, Knowledge: s.Knowledge, Status: "searchable", ValidUntil: &until}
 		raw, err := p.QueryKnowledge(ctx, b, KnowledgeRequest{Graph: "facts", Entity: "facts", Start: []string{ns + "person/alice"}, Depth: 2, Limit: 10}, s.Knowledge.Audience)
-		last = err
 		if err != nil {
-			return false
+			return err
 		}
 		want := fmt.Sprintf("support-%05d", i)
-		return strings.Contains(string(raw), want) && !strings.Contains(strings.ReplaceAll(string(raw), want, ""), "support-") && strings.Contains(string(raw), ns+"org/acme")
+		if !strings.Contains(string(raw), want) || strings.Contains(strings.ReplaceAll(string(raw), want, ""), "support-") || !strings.Contains(string(raw), ns+"org/acme") {
+			return fmt.Errorf("incorrect graph for domain %d", i)
+		}
+		return nil
 	}
 	for _, i := range []int{0, n / 2, n - 1} {
-		for report := time.Now().Add(30 * time.Second); !query(i); {
+		for report := time.Now().Add(30 * time.Second); ; {
+			last := query(i)
+			if last == nil {
+				break
+			}
 			if ctx.Err() != nil {
 				t.Fatalf("domain %d did not become queryable: %v", i, last)
 			}
@@ -326,9 +353,52 @@ func TestNativeSourceKnowledgeCardinality(t *testing.T) {
 		}
 	}
 	ready := time.Since(start)
-	start = time.Now()
-	for i := range 30 {
-		require.True(t, query((i*977)%n))
+	t.Logf("shared owners=%d write=%s three_probes_ready=%s", n, written, ready)
+	// Check every domain under concurrent load. Repeat in reverse order
+	// while repeatedly hitting one shared hot tenant between ordinary reads.
+	for _, hot := range []bool{false, true} {
+		start = time.Now()
+		clients := min(8, n)
+		times := make([]time.Duration, n)
+		extra := make([]time.Duration, n)
+		var group sync.WaitGroup
+		for worker := range clients {
+			group.Go(func() {
+				for j := worker; j < n; j += clients {
+					if ctx.Err() != nil {
+						return
+					}
+					i := j
+					if hot {
+						i = n - j - 1
+					}
+					begin := time.Now()
+					if err := query(i); err != nil {
+						t.Errorf("domain %d: %v", i, err)
+						cancel()
+						return
+					}
+					times[j] = time.Since(begin)
+					if hot {
+						begin = time.Now()
+						if err := query(0); err != nil {
+							t.Errorf("hot domain: %v", err)
+							cancel()
+							return
+						}
+						extra[j] = time.Since(begin)
+					}
+				}
+			})
+		}
+		group.Wait()
+		require.NoError(t, ctx.Err())
+		elapsed := time.Since(start)
+		if hot {
+			times = append(times, extra...)
+		}
+		slices.Sort(times)
+		require.Positive(t, times[0])
+		t.Logf("clients=%d hot=%t checked=%d reads=%d elapsed=%s qps=%.1f p50=%s p95=%s p99=%s", clients, hot, n, len(times), elapsed, float64(len(times))/elapsed.Seconds(), times[len(times)/2], times[len(times)*95/100], times[len(times)*99/100])
 	}
-	t.Logf("shared owners=%d write=%s three_probes_ready=%s thirty_reads=%s", n, written, ready, time.Since(start))
 }

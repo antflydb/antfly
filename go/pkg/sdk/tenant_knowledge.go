@@ -18,14 +18,94 @@ package sdk
 import (
 	"context"
 	"errors"
+	"regexp"
+	"strconv"
+	"strings"
 	"time"
 
 	jsonv2 "github.com/go-json-experiment/json"
 )
 
+// Source-backed projections provide a second, independently checked
+// authority. The job stream cannot choose privileged lookup targets.
+type tenantLivePolicy struct {
+	SourceTable    string `json:"source_table"`
+	SourceTableID  uint64 `json:"source_table_id"`
+	CatalogTable   string `json:"catalog_table"`
+	CatalogTableID uint64 `json:"catalog_table_id"`
+	Namespace      string `json:"namespace"`
+	Promote        bool   `json:"promote"`
+	Fuzzy          bool   `json:"fuzzy"`
+}
+type tenantLiveOwner struct {
+	SourceID      string   `json:"source_id"`
+	RecordKey     string   `json:"record_key"`
+	Revision      string   `json:"revision"`
+	LocalID       string   `json:"local_id"`
+	Explicit      bool     `json:"explicit"`
+	AcquisitionID string   `json:"acquisition_id"`
+	Publication   string   `json:"publication"`
+	Expires       int64    `json:"expires"`
+	Targets       []string `json:"targets,omitempty"`
+}
+type tenantAuthority struct {
+	Policy tenantLivePolicy           `json:"policy"`
+	Owners map[string]tenantLiveOwner `json:"owners"`
+}
+
+var (
+	liveNamespacePattern = regexp.MustCompile(`^knowledge/v1/[A-Za-z0-9_-]{1,128}/[0-9a-f]{64}/$`)
+	liveSourcePattern    = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+)
+
+func (a *tenantAuthority) validate(rows []TenantEvidence) error {
+	p := a.Policy
+	if len(a.Owners) != len(rows) || p.CatalogTableID == 0 || p.SourceTableID == 0 || p.CatalogTableID == p.SourceTableID ||
+		!strings.HasPrefix(p.SourceTable, "knowledge_src_") || !tenantIdentifier.MatchString(p.CatalogTable) || !tenantIdentifier.MatchString(p.SourceTable) ||
+		!liveNamespacePattern.MatchString(p.Namespace) {
+		return errors.New("invalid source authority")
+	}
+	domain := p.Namespace[len(p.Namespace)-65:]
+	byID := make(map[string]string, len(rows))
+	for _, row := range rows {
+		byID[row.ID] = row.EntityID
+	}
+	type mention struct{ key, local string }
+	seen := make(map[mention]bool, len(rows))
+	for _, row := range rows {
+		o, ok := a.Owners[row.ID]
+		prefix := "source://job/" + o.SourceID + "/records/k1/" + domain
+		identity := mention{o.RecordKey, o.LocalID}
+		if !ok || seen[identity] || !liveSourcePattern.MatchString(o.SourceID) || o.LocalID == "" || o.Expires <= 0 || o.Publication == "" || o.Revision == "" || !validPublicationDigest(o.AcquisitionID) || len(o.Targets) > 128 ||
+			!strings.HasPrefix(o.RecordKey, prefix) || !validPublicationDigest(strings.TrimPrefix(o.RecordKey, prefix)) || !strings.HasPrefix(row.EntityID, p.Namespace) {
+			return errors.New("unbound contribution")
+		}
+		seen[identity] = true
+		// Both the evidence edge and the entity edge must come from the
+		// same record. A visible peer cannot stand in for a denied target.
+		neighbors := make(map[string]bool, len(o.Targets))
+		for _, target := range o.Targets {
+			if a.Owners[target].RecordKey != o.RecordKey || byID[target] == "" {
+				return errors.New("foreign relationship target")
+			}
+			neighbors[byID[target]] = true
+		}
+		if len(neighbors) != len(row.Neighbors) {
+			return errors.New("unbound relationship")
+		}
+		for _, neighbor := range row.Neighbors {
+			if !neighbors[neighbor] {
+				return errors.New("mismatched relationship")
+			}
+		}
+	}
+	return nil
+}
+
 // TenantKnowledgeProjection is implemented by sources.KnowledgeProjection.
 // Only an operator-selected provider may supply events and authority.
 type TenantKnowledgeProjection interface {
+	TenantAuthority(ctx context.Context, tenant, audience, collection string) ([]byte, error)
 	TenantEvents(tenant, audience, collection string) ([]byte, error)
 	TenantAllow(ctx context.Context, tenant, audience, collection, principal string) (map[string]uint64, int64, error)
 }
@@ -33,6 +113,7 @@ type TenantKnowledgeProjection interface {
 type tenantOrdinal struct {
 	position int
 	revision uint64
+	expires  int64
 }
 type tenantOrdinals map[string]tenantOrdinal
 
@@ -74,6 +155,31 @@ func (c *AntflyClient) StageTenantKnowledge(ctx context.Context, scope TenantInd
 	if len(raw) > 64<<20 || jsonv2.Unmarshal(raw, &job.Events, jsonv2.RejectUnknownMembers(true)) != nil {
 		return nil, errors.New("invalid knowledge snapshot")
 	}
+	data, err := source.TenantAuthority(ctx, scope.TenantID, scope.AudienceID, scope.Collection)
+	if err != nil {
+		return nil, err
+	}
+	var authority tenantAuthority
+	if len(data) > 64<<20 || jsonv2.Unmarshal(data, &authority, jsonv2.RejectUnknownMembers(true)) != nil {
+		return nil, errors.New("invalid live knowledge authority")
+	}
+	policy := authority.Policy
+	for _, table := range []struct {
+		name string
+		id   uint64
+	}{{policy.SourceTable, policy.SourceTableID}, {policy.CatalogTable, policy.CatalogTableID}} {
+		if !tenantIdentifier.MatchString(table.name) || table.id == 0 || table.id == scope.TableID {
+			return nil, errors.New("invalid live source table")
+		}
+		status, err := c.GetTable(ctx, table.name)
+		if err != nil {
+			return nil, err
+		}
+		if status.TableId != strconv.FormatUint(table.id, 10) {
+			return nil, errors.New("source authority changed or belongs to a different deployment")
+		}
+	}
+	job.authority = &authority
 	ordinals := make(tenantOrdinals)
 	pub, err := c.stageTenantIndex(ctx, &job, ordinals)
 	if err != nil {
@@ -84,8 +190,18 @@ func (c *AntflyClient) StageTenantKnowledge(ctx context.Context, scope TenantInd
 
 func (p *TenantKnowledgePublication) Publication() TenantPublication { return p.publication }
 
-// Grant is an explicit authorization decision. Eligibility ends at the
-// earliest participating source expiry or the requested issuer deadline.
+// Each owner is fenced separately in the reader. A short-lived source
+// must not expire an unrelated owner's grant. Never extend the last
+// approved lease, even if the catalog has since renewed it.
+func (index tenantOrdinals) lastExpiry(allowed map[string]uint64) int64 {
+	var last int64
+	for id := range allowed {
+		last = max(last, index[id].expires)
+	}
+	return last
+}
+
+// Grant is an explicit authorization decision for the staged generation.
 func (p *TenantKnowledgePublication) Grant(ctx context.Context, principal string, revision, expectedVersion uint64, expires time.Time) (uint64, error) {
 	s := p.scope
 	allow, until, err := p.projection.TenantAllow(ctx, s.TenantID, s.AudienceID, s.Collection, principal)
@@ -94,7 +210,10 @@ func (p *TenantKnowledgePublication) Grant(ctx context.Context, principal string
 	}
 	end := expires.Unix()
 	if len(allow) > 0 {
-		end = min(end, until)
+		if until <= time.Now().Unix() {
+			return 0, errors.New("knowledge source expired")
+		}
+		end = min(end, p.ordinals.lastExpiry(allow))
 	}
 	return p.client.setContributionAccess(ctx, TenantContributionAccess{TenantID: s.TenantID, AudienceID: s.AudienceID, Principal: principal, Revision: revision, ExpectedVersion: expectedVersion, Publication: p.publication, Expires: end, Allow: allow}, p.ordinals)
 }
@@ -119,7 +238,12 @@ func (p *TenantKnowledgePublication) Reconcile(ctx context.Context, principal st
 			policyErr = errors.New("knowledge source expired")
 			return nil
 		}
-		grant.AccessExpires = min(grant.AccessExpires, until)
+		last := p.ordinals.lastExpiry(allow)
+		if last <= time.Now().Unix() {
+			policyErr = errors.New("knowledge snapshot expired")
+			return nil
+		}
+		grant.AccessExpires = min(grant.AccessExpires, last)
 		if e = p.ordinals.apply(ctx, m, p.client.readTenantPage, bits, allow); e != nil {
 			clear(bits)
 			policyErr = e

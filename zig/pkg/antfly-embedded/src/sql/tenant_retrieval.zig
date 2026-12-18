@@ -58,7 +58,9 @@ pub const Request = struct {
         _ = try norm(self.vector);
     }
 };
+pub const resolution = @import("tenant_resolution.zig");
 pub const Hit = struct {
+    aliases: ?[]const String = null,
     entity_id: String,
     label: String,
     score: f64,

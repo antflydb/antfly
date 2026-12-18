@@ -1412,3 +1412,118 @@ test "DB index request races VOPR exact replays shared resolver promotion after 
         replay.deinit();
     }
 }
+
+// Replay every interleaving of a read with a revoke/restore pair. The
+// final ACL can be byte-identical to the initial one while the captured
+// document version has changed. Exercise the reader's parser, resolver
+// and release check on each side of both mutations.
+const MentionRevocation = struct {
+    const resolver = @import("antfly_local_sources").sql_runtime.tenant_retrieval.resolution;
+    pub const name: []const u8 = "db-index-mention-revocation";
+    pub const version: u32 = 1;
+    const safe = vopr.id.stable("property", name ++ ".no-stale-name");
+    const finished = vopr.id.stable("property", name ++ ".finished");
+    pub const properties = &[_]vopr.property.Declaration{
+        .{ .id = safe, .name = name ++ ".no-stale-name", .kind = .always },
+        .{ .id = finished, .name = name ++ ".finished", .kind = .reachable },
+    };
+    const capture = vopr.id.stable("transition", name ++ ".capture");
+    const release = vopr.id.stable("transition", name ++ ".release");
+    const revoke = vopr.id.stable("transition", name ++ ".revoke");
+    const restore = vopr.id.stable("transition", name ++ ".restore");
+    pub const World = struct {
+        primary: u64 = 1,
+        observed: u64 = 0,
+        named_alice: bool = false,
+        released: bool = false,
+        checked: bool = false,
+        isolated: bool = true,
+        steps: u8 = 0,
+    };
+
+    pub fn init(_: std.mem.Allocator) !World {
+        return .{};
+    }
+    pub fn deinit(_: *World, _: std.mem.Allocator) void {}
+    pub fn enumerate(w: *World, list: *vopr.transition.List, a: std.mem.Allocator) !void {
+        if (w.observed == 0) try list.append(a, .{ .id = capture, .name = name ++ ".capture", .kind = .workload });
+        if (w.observed != 0 and !w.checked) try list.append(a, .{ .id = release, .name = name ++ ".release", .kind = .workload });
+        if (w.primary == 1) try list.append(a, .{ .id = revoke, .name = name ++ ".revoke", .kind = .maintenance });
+        if (w.primary == 2) try list.append(a, .{ .id = restore, .name = name ++ ".restore", .kind = .maintenance });
+    }
+
+    fn elected(a: std.mem.Allocator, primary: u64) !bool {
+        const header =
+            \\{"source_id":"s","source":{"id":"s","revision":"r"},"permissions":{"public":true},"knowledge_permissions":{"b":{"public":true},"a":
+        ;
+        const raw = if (primary == 2) header ++ "{\"readers\":[\"other\"]}}}" else header ++ "{\"readers\":[\"reader\"]}}}";
+        const acl = try resolver.RecordAccess.parse(a, a, raw, primary, "s", "reader");
+        const rows = try std.json.parseFromSliceLeaky([]const []const std.json.Value, a,
+            \\[["t","red","a","person/alice","Alice"],["t","red","b","person/alyce","Alyce"]]
+        , .{});
+        if (!acl.allows("r", "b", true)) return error.LostIndependentContribution;
+        const start: usize = @intFromBool(!acl.allows("r", "a", true));
+        const context = struct {
+            pub fn ensureActive(_: @This()) !void {}
+        };
+        const group = try resolver.resolve(a, a, rows[start..], true, context{});
+        return std.mem.eql(u8, group.label(group.key("person/alyce")), "Alice");
+    }
+    pub fn execute(w: *World, t: vopr.transition.Transition, events: *vopr.event.Sink, a: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        if (t.id == capture) {
+            w.observed = w.primary;
+            w.named_alice = try elected(arena.allocator(), w.primary);
+        } else if (t.id == release) {
+            w.checked = true;
+            if (resolver.recheckVersion(w.observed, w.primary)) |_| {
+                w.released = true;
+            } else |err| if (err != error.Forbidden) return err;
+            w.isolated = w.isolated and (w.released == (w.primary == w.observed)) and
+                (!w.released or w.named_alice == (w.primary != 2));
+        } else {
+            w.primary += 1;
+        }
+        w.isolated = w.isolated and (try elected(arena.allocator(), w.primary)) == (w.primary != 2);
+        w.steps += 1;
+        try events.emitNamed(a, .state_change, t.name, w.steps);
+        return .applied();
+    }
+    pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: std.mem.Allocator) !void {
+        try sink.check(a, safe, w.isolated);
+        try sink.check(a, finished, done(w));
+    }
+    pub fn observe(w: *World, builder: *vopr.observation.Builder, a: std.mem.Allocator) !void {
+        try builder.addNamed(a, name ++ ".primary", @intCast(w.primary));
+        try builder.addNamed(a, name ++ ".observed", @intCast(w.observed));
+        try builder.addNamed(a, name ++ ".released", @intFromBool(w.released));
+        try builder.addNamed(a, name ++ ".name", @intFromBool(w.named_alice));
+    }
+    pub fn healthSnapshot(w: *World) vopr.health.Snapshot {
+        return .{ .progress_expected = true, .progress_units = w.steps, .consistency_valid = w.isolated, .cleanup_complete = done(w) };
+    }
+    pub fn done(w: *World) bool {
+        return w.checked and w.primary == 3;
+    }
+};
+
+test "DB index request races VOPR exact replays live mention revocation and restoration" {
+    const S = MentionRevocation;
+    const a = std.testing.allocator;
+    for ([_][4]u64{
+        .{ S.capture, S.release, S.revoke, S.restore },
+        .{ S.capture, S.revoke, S.release, S.restore },
+        .{ S.capture, S.revoke, S.restore, S.release },
+        .{ S.revoke, S.capture, S.release, S.restore },
+        .{ S.revoke, S.capture, S.restore, S.release },
+        .{ S.revoke, S.restore, S.capture, S.release },
+    }) |order| {
+        var script = vopr.choice.Scripted{ .selections = &order };
+        var artifact = try vopr.runner.run(S, a, script.source(), .{ .system = "antfly", .transition_budget = 4, .source_revision = "knowledge-acl-v4", .target = "native", .optimize = @tagName(builtin.mode) });
+        defer artifact.deinit();
+        try std.testing.expectEqual(@as(u64, 0), artifact.summary.?.property_failures);
+        var replay = try vopr.replay.exact(S, a, &artifact);
+        replay.deinit();
+    }
+}

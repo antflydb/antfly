@@ -54,6 +54,7 @@ type TenantContribution struct {
 // TenantIndexJob contains the complete history needed to reproduce a
 // generation. Redirects and suppression belong to this scope alone.
 type TenantIndexJob struct {
+	authority *tenantAuthority
 	// ContributionACL creates a version 3 publication. Readers require
 	// an explicit issuer-approved set of evidence revisions.
 	ContributionACL bool                 `json:"contribution_acl,omitempty"`
@@ -72,17 +73,18 @@ type TenantPublication struct {
 }
 
 type tenantManifest struct {
-	MembershipTableID uint64   `json:"membership_table_id,omitempty"`
-	PageRows          []int    `json:"page_rows,omitempty"`
-	LastIDs           []string `json:"last_ids,omitempty"`
-	Version           int      `json:"version"`
-	TenantID          string   `json:"tenant_id"`
-	AudienceID        string   `json:"audience_id"`
-	Collection        string   `json:"collection"`
-	Generation        uint64   `json:"generation"`
-	Dimensions        int      `json:"dimensions"`
-	Rows              int      `json:"rows"`
-	Pages             []string `json:"pages"`
+	Authority         *tenantLivePolicy `json:"authority,omitempty"`
+	MembershipTableID uint64            `json:"membership_table_id,omitempty"`
+	PageRows          []int             `json:"page_rows,omitempty"`
+	LastIDs           []string          `json:"last_ids,omitempty"`
+	Version           int               `json:"version"`
+	TenantID          string            `json:"tenant_id"`
+	AudienceID        string            `json:"audience_id"`
+	Collection        string            `json:"collection"`
+	Generation        uint64            `json:"generation"`
+	Dimensions        int               `json:"dimensions"`
+	Rows              int               `json:"rows"`
+	Pages             []string          `json:"pages"`
 }
 type bucketPosting struct {
 	Bucket int   `json:"bucket"`
@@ -97,6 +99,7 @@ type tenantVectorBlock struct {
 	Rows   int    `json:"rows"`
 }
 type tenantIndexPage struct {
+	Owners     []tenantLiveOwner   `json:"owners,omitempty"`
 	Revisions  []uint64            `json:"revisions,omitempty"`
 	Vectors    []tenantVectorBlock `json:"vectors,omitempty"`
 	TenantID   string              `json:"tenant_id"`
@@ -363,6 +366,13 @@ func (job *TenantIndexJob) stageWithOrdinals(ctx context.Context, write tenantPa
 	var revisions map[string]uint64
 	if job.ContributionACL {
 		manifest.Version = 3
+		if live := job.authority; live != nil {
+			if err := live.validate(rows); err != nil {
+				return nil, err
+			}
+			manifest.Version = 4
+			manifest.Authority = &live.Policy
+		}
 		manifest.MembershipTableID = s.TableID
 		revisions = make(map[string]uint64, len(rows))
 		for _, ev := range job.Events {
@@ -400,8 +410,11 @@ func (job *TenantIndexJob) stageWithOrdinals(ctx context.Context, write tenantPa
 				dir.Revisions = make([]uint64, n)
 				for i, item := range rows[:n] {
 					dir.Revisions[i] = revisions[item.ID]
-					if ordinals != nil {
-						ordinals[item.ID] = tenantOrdinal{manifest.Rows - len(rows) + i, dir.Revisions[i]}
+					if job.authority != nil {
+						dir.Owners = append(dir.Owners, job.authority.Owners[item.ID])
+					}
+					if ordinals != nil && job.authority != nil {
+						ordinals[item.ID] = tenantOrdinal{position: manifest.Rows - len(rows) + i, revision: dir.Revisions[i], expires: job.authority.Owners[item.ID].Expires}
 					}
 				}
 			}

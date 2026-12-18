@@ -25,7 +25,9 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const Json = std.json.Value;
 const Context = local.api_operation.RequestContext;
+const live = @import("tenant_knowledge.zig");
 const Manifest = struct {
+    authority: ?live.Policy = null,
     membership_table_id: u64 = 0,
     version: u8,
     tenant_id: S,
@@ -39,7 +41,7 @@ const Manifest = struct {
     last_ids: []const S = &.{},
 };
 
-// Version 3 keeps the data pages common to the audience. Only the issuer
+// Version 3 and later keep the data pages common to the audience. Only the issuer
 // may select this immutable bitmap. Its ordinals refer to one exact root,
 // credential and lease, including for a read already in progress.
 const Visibility = struct {
@@ -81,6 +83,7 @@ const Visibility = struct {
 };
 const Block = struct { digest: S, rows: u16 };
 const Page = struct {
+    owners: []const live.Owner = &.{},
     vectors: []const Block = &.{},
     revisions: []const u64 = &.{},
     tenant_id: S,
@@ -185,7 +188,7 @@ const BlockReader = struct {
     }
 };
 
-pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: engine.Request, tenant: S, cut: grants.Cut, permissions: []const []const Json) !engine.Response {
+pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: engine.Request, tenant: S, cut: grants.Cut, permissions: []const []const Json, fence: *live.Fence, principal: S) !engine.Response {
     const pub1 = cut.publication orelse return error.Forbidden;
     if (permissions.len != 1 or permissions[0].len != 3) return error.Forbidden;
     for (permissions[0], [_]S{ tenant, cut.audience_id, pub1.collection }) |v, expected| {
@@ -195,7 +198,8 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
     const root = try fetch(a, server, table, pub1.digest, ctx);
     var bytes: usize = root.len;
     const manifest = std.json.parseFromSliceLeaky(Manifest, a, root, .{}) catch return error.Forbidden;
-    const restricted = manifest.version == 3;
+    const restricted = manifest.version == 3 or manifest.version == 4;
+    if ((manifest.version == 4) != (manifest.authority != null)) return error.Forbidden;
     if (restricted != (cut.access_digest.len != 0) or
         manifest.last_ids.len != manifest.page_rows.len or
         (if (restricted) manifest.page_rows.len != manifest.pages.len else manifest.page_rows.len != 0)) return error.Forbidden;
@@ -205,9 +209,13 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
     if (manifest.rows > engine.index_limit or manifest.pages.len > 512) return error.SqlProgramLimitExceeded;
     if (manifest.dimensions != req.vector.len) return error.InvalidSqlParameters;
     const access = if (restricted) try Visibility.read(a, try fetch(a, server, table, cut.access_digest, ctx), cut, manifest.rows) else null;
-    const rows = try a.alloc([]const Json, if (access) |v| v.count else manifest.rows);
+    if (manifest.authority) |policy| try fence.init(a, server, ctx, policy, principal);
+    const rows = try a.alloc([]Json, if (access) |v| v.count else manifest.rows);
     const positions = if (restricted) try a.alloc(u32, rows.len) else null;
     const mask = try a.alloc(engine.Match, rows.len);
+    const edges = if (manifest.authority != null) try a.alloc([]const S, rows.len) else null;
+    var withdrawn: std.StringHashMapUnmanaged(void) = .empty;
+    if (edges != null) for (cut.withdrawn) |id| try withdrawn.put(a, id, {});
     @memset(mask, .{});
     const bits = queryBits(req.vector);
     var blocks: std.ArrayList(Block) = .empty;
@@ -243,6 +251,7 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
         const max_rows: usize = if (paged) 2048 else 256;
         if (page.rows.len == 0 or page.rows.len > max_rows or page.rows.len > manifest.rows - at or
             (restricted and page.rows.len != manifest.page_rows[page_index])) return error.Forbidden;
+        if (page.owners.len != (if (edges != null) page.rows.len else @as(usize, 0))) return error.Forbidden;
         if (restricted) {
             if (page.revisions.len != page.rows.len or !std.mem.eql(u8, page.rows[page.rows.len - 1][0], manifest.last_ids[page_index])) return error.Forbidden;
             for (page.revisions) |revision| if (revision == 0) return error.Forbidden;
@@ -279,6 +288,15 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
         for (page.rows, 0..) |row, i| {
             if (access) |v| if (!v.allows(at + i)) continue;
             if (visible >= rows.len) return error.Forbidden;
+            if (edges) |links| {
+                if (withdrawn.contains(row[0])) continue;
+                const owner = page.owners[i];
+                if (!try fence.allows(a, scratch, server, ctx, owner, row[1])) continue;
+                if (owner.targets.len > 128) return error.Forbidden;
+                const targets = try a.alloc(S, owner.targets.len);
+                for (owner.targets, targets) |id, *out| out.* = try a.dupe(u8, id);
+                links[visible] = targets;
+            }
             const cells = try a.alloc(Json, 7);
             cells[0] = .{ .string = tenant };
             cells[1] = .{ .string = cut.audience_id };
@@ -290,14 +308,75 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
         }
         at += page.rows.len;
     }
-    if (at != manifest.rows or visible != rows.len) return error.Forbidden;
+    if (at != manifest.rows or (edges == null and visible != rows.len)) return error.Forbidden;
     if (!paged) return engine.run(a, req, tenant, cut.audience_id, cut.withdrawn, rows, mask, ctx);
     var reader = BlockReader{ .positions = positions, .arena = .init(scratch), .blocks = blocks.items, .manifest = &manifest, .table_id = pub1.table_id, .server = server, .table = table, .ctx = ctx, .remaining = (24 << 20) - bytes };
     defer reader.arena.deinit();
-    const result = try engine.runPaged(a, req, tenant, cut.audience_id, cut.withdrawn, rows, mask, .{ .ptr = &reader, .load = BlockReader.load }, ctx);
+    var query = req;
+    const active = rows[0..visible];
+    const grouping = if (manifest.authority) |policy| try engine.resolution.resolve(a, scratch, active, policy.fuzzy, ctx) else null;
+    if (grouping) |g| {
+        // An edge needs the specific target contribution, even when
+        // another visible record independently supports the same name.
+        var by_id: std.StringHashMapUnmanaged(S) = .empty;
+        for (active) |row| {
+            const entity = g.key(row[3].string);
+            row[3] = .{ .string = entity };
+            try by_id.put(a, row[2].string, entity);
+        }
+        if (req.anchor) |anchor| {
+            query.anchor = g.key(anchor);
+            for (active, edges.?[0..visible]) |row, targets| {
+                var keys: [128]S = undefined;
+                var n: usize = 0;
+                for (targets) |target| {
+                    keys[n] = by_id.get(target) orelse continue;
+                    n += 1;
+                }
+                row[6] = .{ .string = try std.json.Stringify.valueAlloc(a, keys[0..n], .{}) };
+            }
+        }
+    }
+    var result = try engine.runPaged(a, query, tenant, cut.audience_id, cut.withdrawn, active, mask[0..visible], .{ .ptr = &reader, .load = BlockReader.load }, ctx);
+    if (manifest.authority) |policy| if (policy.promote) {
+        const hits = try a.dupe(engine.Hit, result.hits);
+        for (hits) |*hit| {
+            hit.label = grouping.?.label(hit.entity_id);
+            var aliases: std.StringHashMapUnmanaged(void) = .empty;
+            for (hit.evidence) |id| {
+                const pos = findEvidence(active, id) orelse return error.Forbidden;
+                const name = active[pos][4].string;
+                if (!std.mem.eql(u8, name, hit.label)) try aliases.put(a, name, {});
+            }
+            const labels = try a.alloc(S, aliases.count());
+            var it = aliases.keyIterator();
+            for (labels) |*out| out.* = it.next().?.*;
+            std.mem.sort(S, labels, {}, labelLess);
+            hit.aliases = labels;
+        }
+        result.hits = hits;
+    };
     if (@import("builtin").is_test) {
         if (restricted) std.debug.print("tenant_access visible={d} directories={d}/{d}\n", .{ visible, fetched_pages, manifest.pages.len });
         std.debug.print("tenant_vector_blocks exact={} fetched={d} total={d}\n", .{ result.exact, reader.fetched, blocks.items.len });
     }
     return result;
+}
+
+fn labelLess(_: void, l: S, r: S) bool {
+    return std.mem.lessThan(u8, l, r);
+}
+
+fn findEvidence(rows: []const []const Json, id: S) ?usize {
+    var lo: usize = 0;
+    var hi = rows.len;
+    while (lo < hi) {
+        const m = lo + (hi - lo) / 2;
+        switch (std.mem.order(u8, rows[m][2].string, id)) {
+            .lt => lo = m + 1,
+            .gt => hi = m,
+            .eq => return m,
+        }
+    }
+    return null;
 }

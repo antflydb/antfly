@@ -520,6 +520,10 @@ const GrantCampaign = struct {
             .{ .key = try grants.keyAlloc(a, "alpha", "basic:tenant-reader"), .value = grant },
         });
         self.grants_id = (try fixture.waitServingSchema(ctx, "tenant_grants", 0)).table_id;
+        // Live knowledge authorities are deliberately outside the SQL
+        // tenant allowlist. Only the pinned publication can reach them.
+        try Campaign.seed(ctx, liveInput, grant_schema, &.{.{ .key = liveKey, .value = try std.json.parseFromSliceLeaky(Json, a, liveRow, .{}) }});
+        try Campaign.seed(ctx, liveCatalog, grant_schema, &.{.{ .key = liveID, .value = try std.json.parseFromSliceLeaky(Json, a, liveSource, .{}) }});
         const snapshot = try loadIndex(a);
         try write(ctx, "tenant_grants", try std.json.Stringify.valueAlloc(a, .{ .inserts = snapshot.inserts, .sync_level = "write" }, .{}));
         const schema = try std.json.parseFromSliceLeaky(Json, a,
@@ -668,6 +672,116 @@ const GrantCampaign = struct {
         try readIndex(basic, a, "Other source");
     }
 
+    const liveInput = "knowledge_src_11111111111111111111111111111111";
+    const liveCatalog = "tenant_source_catalog";
+    const liveID = "11111111-1111-4111-8111-111111111111";
+    const liveDigest = "1111111111111111111111111111111111111111111111111111111111111111";
+    const liveKey = "source://job/" ++ liveID ++ "/records/k1/" ++ liveDigest ++ "/" ++ liveDigest;
+    const liveNs = "knowledge/v1/facts/" ++ liveDigest ++ "/";
+    const liveSource =
+        \\{"published_revision":"approved","permissions":{"readers":["basic:tenant-reader"]},"source":{"id":"11111111-1111-4111-8111-111111111111","table":"knowledge_src_11111111111111111111111111111111","status":"searchable","published_revision":"approved","valid_until":4102444800,"acquisition_id":"1111111111111111111111111111111111111111111111111111111111111111"}}
+    ;
+    const liveHeader =
+        \\{"source_id":"11111111-1111-4111-8111-111111111111","source":{"id":"11111111-1111-4111-8111-111111111111","revision":"v1"},"permissions":{"public":true},
+    ;
+    const liveRow = liveHeader ++
+        \\"knowledge_permissions":{"a":{"public":true},"b":{"public":true},"r":{"public":true}}}
+    ;
+    const liveRestricted = liveHeader ++
+        \\"knowledge_permissions":{"a":{"public":true},"b":{"readers":["basic:other"]},"r":{"public":true}}}
+    ;
+
+    fn liveRead(basic: *fixture.Context, a: std.mem.Allocator, params: []const Json, expected: usize, alias: bool) !void {
+        var response = try query(basic, search.index_statement, false, params);
+        defer response.deinit(basic.alloc);
+        errdefer std.debug.print("live knowledge status={d} {s}\n", .{ response.status, response.body });
+        try std.testing.expectEqual(@as(u16, 200), response.status);
+        const sql = try std.json.parseFromSliceLeaky(wire.SQLResponse, a, response.body, .{});
+        const result = try std.json.parseFromSliceLeaky(search.Response, a, sql.rows[0][0].string, .{});
+        try std.testing.expectEqual(expected, result.hits.len);
+        if (expected == 0) return;
+        const hit = result.hits[0];
+        try std.testing.expectEqualStrings("Alice", hit.label);
+        try std.testing.expectEqual(@as(usize, if (alias) 2 else 1), hit.evidence.len);
+        try std.testing.expectEqual(@as(usize, if (alias) 1 else 0), hit.aliases.?.len);
+        if (alias) try std.testing.expectEqualStrings("Alyce", hit.aliases.?[0]);
+    }
+
+    fn liveCampaign(self: *@This(), ctx: *fixture.Context, basic: *fixture.Context, a: std.mem.Allocator) !void {
+        const table = self.base.approved.?.table_id;
+        const block = try stagePage(ctx, a, try std.json.Stringify.valueAlloc(a, .{
+            .scope = .{ .tenant_id = "alpha", .audience_id = "red", .collection = "handbook", .generation = 9, .table_id = table, .dimensions = 2 },
+            .start = 0,
+            .values = [_][]const u8{ "[0,1]", "[1,0]", "[-1,0]" },
+        }, .{}));
+        const live = @import("../../execution/tenant_knowledge.zig");
+        const owner: live.Owner = .{ .source_id = liveID, .record_key = liveKey, .revision = "v1", .local_id = "a", .explicit = true, .acquisition_id = liveDigest, .publication = "approved", .expires = 4102444800 };
+        var owners = [_]live.Owner{ owner, owner, owner };
+        owners[1].local_id = "b";
+        owners[2].local_id = "r";
+        owners[2].targets = &.{"b"};
+        const page = try stagePage(ctx, a, try std.json.Stringify.valueAlloc(a, .{
+            .tenant_id = "alpha",
+            .audience_id = "red",
+            .collection = "handbook",
+            .generation = 9,
+            .owners = owners,
+            .vectors = .{.{ .digest = block, .rows = 3 }},
+            .revisions = [_]u64{ 1, 1, 1 },
+            .rows = [_][5][]const u8{ .{ "a", liveNs ++ "person/alice", "Alice", "gP8=", "[]" }, .{ "b", liveNs ++ "person/alyce", "Alyce", "/4A=", "[]" }, .{ "r", liveNs ++ "org/root", "Root", "AYA=", "[]" } },
+            .angular = [_]u32{},
+            .terms = [_]u32{},
+        }, .{}));
+        const policy: live.Policy = .{ .catalog_table = liveCatalog, .source_table = liveInput, .catalog_table_id = (try fixture.waitServingSchema(ctx, liveCatalog, 0)).table_id, .source_table_id = (try fixture.waitServingSchema(ctx, liveInput, 0)).table_id, .promote = true, .fuzzy = true, .namespace = liveNs };
+        const root = try stagePage(ctx, a, try std.json.Stringify.valueAlloc(a, .{
+            .authority = policy,
+            .version = 4,
+            .tenant_id = "alpha",
+            .audience_id = "red",
+            .collection = "handbook",
+            .generation = 9,
+            .membership_table_id = table,
+            .dimensions = 2,
+            .rows = 3,
+            .pages = [_][]const u8{page},
+            .page_rows = [_]u16{3},
+            .last_ids = [_][]const u8{"r"},
+        }, .{}));
+        try accessGrant(ctx, a, .{ .table_id = table, .collection = "handbook", .generation = 9, .digest = root }, try grants.keyAlloc(a, "alpha", "basic:tenant-reader"), "Bw==", 4102444800);
+        const all = try std.json.parseFromSliceLeaky([]const Json, a,
+            \\[{"vector":[1,0],"k":2,"exact":true},"tenant_docs"]
+        , .{});
+        const linked = try std.json.parseFromSliceLeaky([]const Json, a, try std.fmt.allocPrint(a,
+            \\[{{"vector":[1,0],"k":2,"exact":true,"anchor":"{s}org/root","max_depth":2}},"tenant_docs"]
+        , .{liveNs}), .{});
+        try liveRead(basic, a, all, 2, true);
+        try liveRead(basic, a, linked, 1, true);
+        // Change only an ACL on the raw primary while the promoted
+        // result is held at the metadata listener. No worker is running.
+        const metadata = ctx.metadata.server.owned_public_http_server orelse return error.MissingMetadataApi;
+        const gate = &metadata.tenant_release_test;
+        var pending = PendingProbe{ .ctx = basic, .params = linked, .indexed = true };
+        var group: std.Io.Group = .init;
+        defer group.cancel(ctx.io);
+        gate.store(1, .release);
+        defer gate.store(0, .release);
+        try group.concurrent(ctx.io, PendingProbe.run, .{&pending});
+        const time = @import("antfly_platform").time;
+        const started = time.monotonicNs();
+        while (gate.load(.acquire) != 2) {
+            if (time.monotonicNs() - started > 12 * std.time.ns_per_s) return error.TestReleaseTimeout;
+            try ctx.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        try write(ctx, liveInput, try std.fmt.allocPrint(a, "{{\"inserts\":{{\"{s}\":{s}}},\"sync_level\":\"write\"}}", .{ liveKey, liveRestricted }));
+        gate.store(0, .release);
+        try group.await(ctx.io);
+        if (pending.failure) |err| return err;
+        try liveRead(basic, a, all, 2, false);
+        try liveRead(basic, a, linked, 0, false);
+        try write(ctx, liveCatalog, try std.fmt.allocPrint(a, "{{\"deletes\":[\"{s}\"],\"sync_level\":\"write\"}}", .{liveID}));
+        try liveRead(basic, a, all, 0, false);
+    }
+
     const PendingProbe = struct {
         ctx: *fixture.Context,
         params: []const Json,
@@ -680,7 +794,7 @@ const GrantCampaign = struct {
                     return;
                 };
                 defer response.deinit(self.ctx.alloc);
-                if (response.status != 403 or std.mem.indexOf(u8, response.body, "Red handbook") != null) self.failure = error.StaleAccessReleased;
+                if (response.status != 403 or std.mem.indexOf(u8, response.body, "Red handbook") != null or std.mem.indexOf(u8, response.body, "Alyce") != null) self.failure = error.StaleAccessReleased;
                 return;
             }
             probe(self.ctx, self.params, null) catch |err| {
@@ -817,6 +931,7 @@ const GrantCampaign = struct {
         try readIndex(&basic, a, null);
 
         try self.accessCampaign(ctx, &basic, a, params);
+        try self.liveCampaign(ctx, &basic, a);
 
         // Optional cross-language test using the SDK against both live
         // loopback endpoints, including real page readback and grant writes.
@@ -826,7 +941,7 @@ const GrantCampaign = struct {
                 .argv = &.{ exe, "-test.run=^TestTenantNativeIndex$", "-test.v", "--", "tenant-fixture", ctx.base, ctx.metadata_uri, id },
             });
             std.debug.print("{s}{s}", .{ run.stdout, run.stderr });
-            if (run.term != .exited or run.term.exited != 0 or std.mem.indexOf(u8, run.stdout, "tenant_index rows=10000") == null or std.mem.indexOf(u8, run.stdout, "tenant_acl rows=10000") == null)
+            if (run.term != .exited or run.term.exited != 0 or std.mem.indexOf(u8, run.stdout, "tenant_index rows=10000") == null or std.mem.indexOf(u8, run.stdout, "tenant_acl rows=10000") == null or std.mem.indexOf(u8, run.stdout, "tenant_live_scale rows=10000") == null)
                 return error.TenantIndexProbeFailed;
         }
     }

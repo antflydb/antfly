@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -43,6 +44,7 @@ type projectionSource struct {
 	source   Source
 	domain   KnowledgeDomain
 	revision string
+	expires  int64
 	field    string
 }
 type contribution struct {
@@ -53,7 +55,7 @@ type contribution struct {
 	Neighbors []string  `json:"neighbors"`
 }
 
-// Primary authorization fields are never serialized into tenant pages.
+// Only the operator and the live reader use these primary references.
 type contributionOwner struct {
 	key, sourceID, revision, localID string
 	explicit                         bool
@@ -95,6 +97,7 @@ func (r *contributionRecord) permits(owner contributionOwner, principal string) 
 }
 
 type knowledgeEvent struct {
+	targets    []string
 	owner      contributionOwner
 	Tenant     string       `json:"tenant_id"`
 	Audience   string       `json:"audience_id"`
@@ -110,6 +113,8 @@ type KnowledgeProjection struct {
 	client                       Publisher
 	catalog                      string
 	tenant, audience, collection string
+	input, namespace             string
+	promote, fuzzy               bool
 	owners                       map[string]projectionSource
 	events                       []knowledgeEvent
 	seen                         map[string]bool
@@ -192,8 +197,17 @@ func (index *KnowledgeProjector) Open(ctx context.Context, group, tenant, audien
 		return nil, errors.New("invalid knowledge projection scope")
 	}
 	q := &KnowledgeProjection{client: index.client, catalog: index.catalog, tenant: tenant, audience: audience, collection: collection, owners: map[string]projectionSource{}, readers: map[string]map[string][]int{}, seen: map[string]bool{}}
+	first := sources[0]
+	q.input = first.source.Table
+	q.namespace = first.source.Knowledge.Entities[0].Namespace
+	q.fuzzy = first.domain.Fuzzy
+	resolver := first.source.Processing.Indexes[0].Config["resolvers"].([]any)[0].(map[string]any)
+	q.promote = resolver["promote"] == true
 	ids := make([]string, len(sources))
 	for i, s := range sources {
+		if s.source.Table != q.input || s.source.Knowledge.Entities[0].Namespace != q.namespace {
+			return nil, errors.New("inconsistent knowledge scope")
+		}
 		ids[i] = s.source.ID
 	}
 	records, err := (CatalogStore{Client: &q.client, Table: q.catalog}).Read(ctx, ids)
@@ -204,6 +218,7 @@ func (index *KnowledgeProjector) Open(ctx context.Context, group, tenant, audien
 		id := owner.source.ID
 		if owner.current(records[id]) {
 			owner.revision = records[id].PublishedRevision
+			owner.expires = *records[id].Source.ValidUntil
 			q.owners[id] = owner
 		}
 	}
@@ -330,22 +345,27 @@ func (q *KnowledgeProjection) AddRecord(ctx context.Context, sourceID, relativeK
 	}
 	events := make([]knowledgeEvent, len(mentions))
 	ids := make([]string, len(mentions))
+	idFor := func(local string) string {
+		identity, _ := json.Marshal([]string{"knowledge-contribution-v1", key, e.Name, local})
+		return fmt.Sprintf("%x", sha256.Sum256(identity))
+	}
 	for i, m := range mentions {
 		r := resolved[m.LocalID]
-		identity, _ := json.Marshal([]string{"knowledge-contribution-v1", key, e.Name, m.LocalID})
-		id := fmt.Sprintf("%x", sha256.Sum256(identity))
+		id := idFor(m.LocalID)
 		if q.seen[id] {
 			return nil, errors.New("duplicate contribution")
 		}
 		ids[i] = id
 		item := contribution{id, r.Ref.Key, primary[m.LocalID][1], slices.Clone(m.Embedding), nil}
+		var targets []string
 		for _, target := range m.Targets {
 			if !selected[target] || !edges[edge{m.LocalID, target}] {
 				return nil, errors.New("non-local relationship")
 			}
 			item.Neighbors = append(item.Neighbors, resolved[target].Ref.Key)
+			targets = append(targets, idFor(target))
 		}
-		events[i] = knowledgeEvent{owner: contributionOwner{key, sourceID, sourceRevision, m.LocalID, record.Mentions != nil}, Tenant: q.tenant, Audience: q.audience, Collection: q.collection, Revision: revision, Evidence: item}
+		events[i] = knowledgeEvent{targets: targets, owner: contributionOwner{key, sourceID, sourceRevision, m.LocalID, record.Mentions != nil}, Tenant: q.tenant, Audience: q.audience, Collection: q.collection, Revision: revision, Evidence: item}
 	}
 	again, err := q.client.call(ctx, "GET", path, nil)
 	if err != nil || !slices.Equal(again, raw) {
@@ -377,6 +397,53 @@ func (q *KnowledgeProjection) TenantEvents(tenant, audience, collection string) 
 		return nil, errors.New("projection scope changed")
 	}
 	return json.Marshal(q.events)
+}
+
+// TenantAuthority binds every evidence ordinal to the exact source
+// snapshot. Only the issuer and the native authorization layer see these
+// keys. Tenant search never accepts table names or owners from callers.
+func (q *KnowledgeProjection) TenantAuthority(ctx context.Context, tenant, audience, collection string) ([]byte, error) {
+	if tenant != q.tenant || audience != q.audience || collection != q.collection {
+		return nil, errors.New("projection scope changed")
+	}
+	tableID := func(name string) (uint64, error) {
+		raw, err := q.client.call(ctx, "GET", tablePath(name), nil)
+		if err != nil {
+			return 0, err
+		}
+		var status struct {
+			ID string `json:"table_id"`
+		}
+		if json.Unmarshal(raw, &status) != nil {
+			return 0, errors.New("invalid source table status")
+		}
+		id, err := strconv.ParseUint(status.ID, 10, 64)
+		if err != nil || id == 0 {
+			return 0, errors.New("unbound source table")
+		}
+		return id, nil
+	}
+	catalog := (CatalogStore{Table: q.catalog}).table()
+	inputID, err := tableID(q.input)
+	if err != nil {
+		return nil, err
+	}
+	catalogID, err := tableID(catalog)
+	if err != nil {
+		return nil, err
+	}
+	owners := make(map[string]any, len(q.events))
+	for _, ev := range q.events {
+		o := ev.owner
+		binding := q.owners[o.sourceID]
+		witness := map[string]any{"source_id": o.sourceID, "record_key": o.key, "local_id": o.localID, "revision": o.revision, "explicit": o.explicit, "publication": binding.revision, "expires": binding.expires, "acquisition_id": binding.domain.AcquisitionID}
+		if len(ev.targets) > 0 {
+			witness["targets"] = ev.targets
+		}
+		owners[ev.Evidence.ID] = witness
+	}
+	policy := map[string]any{"source_table": q.input, "source_table_id": inputID, "catalog_table": catalog, "catalog_table_id": catalogID, "namespace": q.namespace, "promote": q.promote, "fuzzy": q.fuzzy}
+	return json.Marshal(map[string]any{"policy": policy, "owners": owners})
 }
 
 // TenantAllow checks the currently published source fences for this
