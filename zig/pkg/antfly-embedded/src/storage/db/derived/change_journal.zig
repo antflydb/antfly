@@ -837,6 +837,7 @@ pub const RecordFields = struct {
     overwritten_doc_keys: bool = true,
     changed_artifact_keys: bool = true,
     asset_roots_only: bool = false,
+    receipts_only: bool = false,
 };
 
 pub fn decodeBinaryRecordBorrowedScratch(alloc: Allocator, raw: []const u8, scratch: *BorrowedBinaryRecordScratch) !Record {
@@ -852,7 +853,7 @@ fn decodeSelectedList(alloc: Allocator, cursor: *BinaryCursor, list: *std.ArrayL
 }
 
 fn decodeSelectedArtifacts(alloc: Allocator, cursor: *BinaryCursor, list: *std.ArrayListUnmanaged([]const u8), present: bool, fields: RecordFields) ![]const []const u8 {
-    if (!fields.asset_roots_only or !fields.changed_artifact_keys)
+    if ((!fields.asset_roots_only and !fields.receipts_only) or !fields.changed_artifact_keys)
         return decodeSelectedList(alloc, cursor, list, present, fields.changed_artifact_keys);
     if (!present) return &.{};
     const count = try cursor.readInt(u32);
@@ -860,7 +861,7 @@ fn decodeSelectedArtifacts(alloc: Allocator, cursor: *BinaryCursor, list: *std.A
     // or graph edge in a large publication. Still validate every encoded key.
     for (0..count) |_| {
         const key = try cursor.readBytes(try cursor.readInt(u32));
-        if (internal_keys.isAssetArtifactKey(key)) try list.append(alloc, key);
+        if (if (fields.receipts_only) internal_keys.isAssetReprocessReceiptKey(key) else internal_keys.isAssetArtifactKey(key)) try list.append(alloc, key);
     }
     return list.items;
 }
