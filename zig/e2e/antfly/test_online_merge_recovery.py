@@ -2053,6 +2053,134 @@ def test_native_cdc_snapshot_and_stream_survive_cold_metadata_quorum(
 
 
 @backups._replication_backends(shared_document_artifacts=True)
+def test_hosted_lake_commit_outcome_survives_cold_quorums(
+    three_by_three_backup_cluster, tmp_path
+):
+    cluster = three_by_three_backup_cluster
+    table = f"lake_replay_{time.time_ns()}"
+    with requests.Session() as session:
+        session.headers["Connection"] = "close"
+        backups._create_cluster_table_when_admitted(
+            cluster, session, table, cdc._writable_iceberg_table(tmp_path / "warehouse")
+        )
+        path = f"/tables/{table}"
+        created = session.post(
+            cluster.data_api_urls[0] + path + "/lake/catalog",
+            json=cdc._initialize_iceberg_catalog(),
+            timeout=15,
+        )
+        assert created.status_code == 200, created.text
+        receipt = created.json()
+        assert receipt["state"] == "lake_committed", receipt
+        assert receipt["commit_id"] == "initialize"
+
+        def update(commit_id, previous, owner):
+            return {
+                "commit_id": commit_id,
+                "expected_metadata_location": previous,
+                "requirements": [],
+                "updates": [{"action": "set-properties", "updates": {"owner": owner}}],
+            }
+
+        commits = cluster.data_api_urls[0] + path + "/lake/commits"
+        original = update("assign", receipt["metadata_location"], "first")
+        response = session.post(commits, json=original, timeout=10)
+        assert response.status_code == 200, response.text
+        first = response.json()
+        digest = first["request_hash"]
+        assert first["state"] == "lake_committed" and len(digest) == 64
+        # Advance the catalog before resolving the earlier lost reply.
+        response = session.post(
+            commits,
+            json=update("replace", first["metadata_location"], "second"),
+            timeout=10,
+        )
+        assert response.status_code == 200, response.text
+        current = response.json()
+        assert current["metadata_location"] != first["metadata_location"]
+
+        def verify(gateway):
+            base = cluster.data_api_urls[gateway] + path
+            outcome = base + "/lake/commits/assign"
+            wrong = ("1" if digest[0] == "0" else "0") + digest[1:]
+            conflict = session.get(outcome, params={"request_hash": wrong}, timeout=10)
+            assert conflict.status_code == 409, conflict.text
+            assert "LakeCommitIdReused" in conflict.text
+            resolved = session.get(outcome, params={"request_hash": digest}, timeout=10)
+            assert resolved.status_code == 200, resolved.text
+            assert resolved.json() == {
+                "state": "committed",
+                "commit_id": "assign",
+                "request_hash": digest,
+            }
+            replay = session.post(base + "/lake/commits", json=original, timeout=10)
+            assert replay.status_code == 200, replay.text
+            assert replay.json() == first
+            changed = update("assign", receipt["metadata_location"], "other")
+            rejected = session.post(base + "/lake/commits", json=changed, timeout=10)
+            assert rejected.status_code == 409, rejected.text
+            assert "LakeCommitIdReused" in rejected.text
+            loaded = session.get(base + "/lake/catalog", timeout=10)
+            assert loaded.status_code == 200, loaded.text
+            assert loaded.json()["metadata_location"] == current["metadata_location"]
+            assert loaded.json()["metadata"]["properties"]["owner"] == "second"
+            managed = session.get(base + "/sources/managed", timeout=10)
+            assert managed.status_code == 200, managed.text
+            assert managed.json()["cdc_supported"]
+            return managed.json()["table_id"]
+
+        identity = verify(0)
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        assert verify(1) == identity
+
+        # Replay one accepted change through the other surviving gateway.
+        # A new WAL position would apply the batch twice.
+        change = {
+            "batch_id": "insert-one",
+            "source": "hosted",
+            "epoch": "1",
+            "checkpoint": "1",
+            "key_fields": ["id"],
+            "changes": [
+                {"op": "upsert", "row": {"id": "1", "name": "Alice", "tier": "gold"}}
+            ],
+        }
+
+        def accept(gateway):
+            url = cluster.data_api_urls[gateway] + path + "/lake/changes"
+            result = session.post(url, json=change, timeout=15)
+            assert result.status_code == 202, result.text
+            assert result.json()["state"] == "accepted", result.text
+            return result.json()["read_receipt"]
+
+        accepted = accept(1)
+        assert accepted["wal_lsn"] > 0
+        assert accept(2) == accepted
+        base = cluster.data_api_urls[2]
+        maintenance = session.post(
+            base + path + "/lake/maintenance", json={"action": "status"}, timeout=10
+        )
+        assert maintenance.status_code == 200, maintenance.text
+        assert "policy" in maintenance.json()
+
+        def visible():
+            result = session.post(
+                base + "/sql",
+                json={"statement": f"SELECT id, name FROM {table} ORDER BY id"},
+                timeout=5,
+            )
+            if result.status_code == 503:
+                return False
+            assert result.status_code == 200, result.text
+            rows = result.json()["rows"]
+            assert rows in ([], [["1", "Alice"]]), rows
+            return bool(rows)
+
+        assert wait_until(visible, timeout_s=60), cluster.debug_logs()
+
+
+@backups._replication_backends(shared_document_artifacts=True)
 def test_hosted_iceberg_cdc_recovers_after_cold_metadata_majority(
     cdc_replication_spool, pg_cdc_source, three_by_three_backup_cluster, tmp_path
 ):
