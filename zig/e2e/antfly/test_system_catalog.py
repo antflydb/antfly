@@ -36,7 +36,7 @@ from conftest import (
     internal_service_headers,
     setting_authority_header,
 )
-from helpers import wait_until
+from helpers import read_committed_document, wait_until
 from test_backup_restore import (
     _create_cluster_table_when_admitted,
     _is_metadata_not_leader_response,
@@ -2898,7 +2898,19 @@ def test_catalog_restore_to_qualified_destination(backup_api, long_names):
 
 
 def test_catalog_scope_indexes_and_placement_overrides(stateful_api):
-    api = stateful_api
+    _assert_scoped_placement(stateful_api, replicas=1)
+
+
+@both_replication_backends
+def test_distributed_scope_indexes_and_placement_overrides(
+    three_by_three_backup_cluster, replicated_api
+):
+    _assert_scoped_placement(
+        replicated_api, replicas=len(three_by_three_backup_cluster.data_urls)
+    )
+
+
+def _assert_scoped_placement(api, *, replicas):
     database = "scopes_" + uuid.uuid4().hex[:12]
     root = f"/databases/{database}"
     assert (
@@ -2916,7 +2928,7 @@ def test_catalog_scope_indexes_and_placement_overrides(stateful_api):
             f"/tablespaces/{name}",
             {
                 "placement_policy_json": json.dumps(
-                    {"min_ranges": ranges, "desired_replica_count": 1}
+                    {"min_ranges": ranges, "desired_replica_count": replicas}
                 )
             },
         )
@@ -2926,16 +2938,45 @@ def test_catalog_scope_indexes_and_placement_overrides(stateful_api):
     api.put(left + "/tablespace", {"tablespace_name": database + "_ns"})
     left_table = left + "/tables/events"
     right_table = right + "/tables/events"
-    left_created = api.post(left_table, {})
-    right_created = api.post(right_table, {})
+
+    def create_scoped_table(path, options):
+        response = api._request("POST", path, options)
+        if response.status_code != 202:
+            assert response.status_code in (200, 201), response.text
+            return response.json()
+        assert response.json()["status"] in (
+            "committed_visibility_pending",
+            "committed_repair_required",
+        ), response.text
+
+        # Both namespaces use the same table name. Observe the original path
+        # so a pending create cannot be satisfied by its sibling.
+        def observe():
+            observed = api._request("GET", path)
+            if observed.status_code in (404, 503):
+                return None
+            assert observed.status_code == 200, observed.text
+            return observed.json()
+
+        table = wait_until(observe, timeout_s=30)
+        assert table is not None, f"committed table not visible at {path}"
+        return table
+
+    left_created = create_scoped_table(left_table, {})
+    right_created = create_scoped_table(right_table, {})
     assert len(left_created["shards"]) == 3
     assert len(right_created["shards"]) == 2
     assert left_created["table_id"] != right_created["table_id"]
-    override = api.post(
+    nonempty = api._request("DELETE", left)
+    assert nonempty.status_code == 409, nonempty.text
+    assert nonempty.json()["code"] == "NamespaceNotEmpty", nonempty.text
+    override = create_scoped_table(
         left + "/tables/override", {"tablespace_name": database + "_table"}
     )
     assert len(override["shards"]) == 1
     for path, scope in ((left_table, "left"), (right_table, "right")):
+        if replicas > 1:
+            read_committed_document(api, path + "/documents/same_key", 404)
         api.post(
             path + "/batch",
             {"inserts": {"same_key": {"scope": scope}}, "sync_level": "full_index"},
@@ -2966,7 +3007,9 @@ def test_catalog_scope_indexes_and_placement_overrides(stateful_api):
         ]
         == renamed_policy
     )
-    assert api._request("DELETE", "/tablespaces/" + renamed_policy).status_code == 409
+    in_use = api._request("DELETE", "/tablespaces/" + renamed_policy)
+    assert in_use.status_code == 409, in_use.text
+    assert in_use.json()["code"] == "TablespaceInUse", in_use.text
     api.delete(left + "/tablespace")
     inherited = api.post(left + "/tables/inherited", {})
     assert len(inherited["shards"]) == 2
@@ -3277,7 +3320,10 @@ def test_concurrent_catalog_drop_never_reclassifies_private_tables(stateful_api)
 
 
 def test_catalog_pagination_preserves_scope_order_and_detects_ddl(stateful_api):
-    api = stateful_api
+    _assert_catalog_pagination(stateful_api, [stateful_api.url])
+
+
+def _assert_catalog_pagination(api, gateways):
     database = "pages_" + uuid.uuid4().hex[:12]
     api.post(f"/databases/{database}", {})
     path = f"/databases/{database}/namespaces/public/tables"
@@ -3287,14 +3333,19 @@ def test_catalog_pagination_preserves_scope_order_and_detects_ddl(stateful_api):
     try:
         for name in names:
             api.post(path + "/" + quote(name, safe=""), {"num_shards": 1})
+        rejected = api._request("DELETE", f"/databases/{database}")
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["code"] == "DatabaseNotEmpty", rejected.text
         seen = []
         cursor = None
         first_cursor = None
-        for _ in range(len(names) + 1):
+        for page in range(len(names) + 1):
             params = {"limit": 2, "prefix": "item_"}
             if cursor:
                 params["cursor"] = cursor
-            response = api.s.get(api.url + path, params=params, timeout=30)
+            response = api.s.get(
+                gateways[page % len(gateways)] + path, params=params, timeout=30
+            )
             assert response.status_code == 200, response.text
             rows = response.json()
             assert len(rows) <= 2
@@ -3319,7 +3370,7 @@ def test_catalog_pagination_preserves_scope_order_and_detects_ddl(stateful_api):
             assert response.status_code == 400, response.text
         api.post(path + "/new", {"num_shards": 1})
         response = api.s.get(
-            api.url + path,
+            gateways[-1] + path,
             params={"cursor": first_cursor, "prefix": "item_"},
             timeout=30,
         )
@@ -3334,7 +3385,10 @@ def test_catalog_pagination_preserves_scope_order_and_detects_ddl(stateful_api):
 
 
 def test_catalog_failures_use_shared_error_contract(stateful_api):
-    api = stateful_api
+    _assert_catalog_errors(stateful_api)
+
+
+def _assert_catalog_errors(api):
     name = "catalog_errors_" + uuid.uuid4().hex[:10]
     response = api._request("GET", f"/databases/{name}")
     assert response.status_code == 404
@@ -3349,23 +3403,6 @@ def test_catalog_failures_use_shared_error_contract(stateful_api):
         }
     finally:
         api.delete(f"/databases/{name}")
-
-
-def _read_committed_document(api, path, expected_status=200):
-    # A cold process can serve catalog requests before its shard has a
-    # quorum read proof. Never retry an incorrect value or a missing row.
-    def read():
-        response = api._request("GET", path + "?consistency=read_index")
-        if response.status_code == 503:
-            return None
-        assert response.status_code == expected_status, response.text
-        return response
-
-    response = wait_until(
-        read, timeout_s=40, ready_when=lambda result: result is not None
-    )
-    assert response is not None, f"quorum read unavailable for {path}"
-    return response.json() if expected_status == 200 else None
 
 
 def test_catalog_relational_rows_keep_scope_and_identity_after_rename(stateful_api):
@@ -3409,8 +3446,8 @@ def _assert_scoped_relational_rows(api, *, cluster=None):
     literal = f"{database}.public.rows"
     api.post(f"/tables/{literal}", {})
     if cluster is not None:
-        _read_committed_document(api, path + "/documents/row1", 404)
-        _read_committed_document(api, f"/tables/{literal}/documents/row1", 404)
+        read_committed_document(api, path + "/documents/row1", 404)
+        read_committed_document(api, f"/tables/{literal}/documents/row1", 404)
     api.post(
         f"/tables/{literal}/batch",
         {"inserts": {"row1": {"scope": "literal"}}, "sync_level": "full_index"},
@@ -3452,8 +3489,8 @@ def _assert_scoped_relational_rows(api, *, cluster=None):
         cluster.restart_cold_majority(metadata=False)
         api = type(api)(api.s, cluster.data_api_urls[1], None)
     assert api.get(destination)["table_id"] == created["table_id"]
-    assert _read_committed_document(api, destination + "/documents/row1") == row
-    assert _read_committed_document(api, f"/tables/{literal}/documents/row1") == {
+    assert read_committed_document(api, destination + "/documents/row1") == row
+    assert read_committed_document(api, f"/tables/{literal}/documents/row1") == {
         "scope": "literal"
     }
     if cluster is None:
@@ -3533,7 +3570,21 @@ def test_catalog_constraint_drop_rejection_preserves_durable_identity(
 
 
 def test_catalog_mutation_results_keep_resource_and_binding_identities(stateful_api):
-    api = stateful_api
+    _assert_catalog_identities(stateful_api)
+
+
+@both_replication_backends
+def test_distributed_catalog_receipts_and_pagination(
+    three_by_three_backup_cluster, replicated_api
+):
+    cluster = three_by_three_backup_cluster
+    api = replicated_api
+    _assert_catalog_errors(api)
+    _assert_catalog_identities(api)
+    _assert_catalog_pagination(api, cluster.data_api_urls)
+
+
+def _assert_catalog_identities(api):
     suffix = uuid.uuid4().hex[:12]
     database, space = "receipt_" + suffix, "space_" + suffix
     first = api.post(f"/databases/{database}", {})
@@ -3751,16 +3802,16 @@ def _assert_schema_validation(api, editor, reader, *, cluster=None):
         assert invalid.status_code == 400, invalid.text
 
     def assert_contents(gateway):
-        assert _read_committed_document(gateway, path + "/documents/good") == {
+        assert read_committed_document(gateway, path + "/documents/good") == {
             "value": "current"
         }
         for key in ("bad", "partial"):
-            _read_committed_document(gateway, path + f"/documents/{key}", 404)
+            read_committed_document(gateway, path + f"/documents/{key}", 404)
 
     api.post(path, {"schema": schema("integer"), "num_shards": 1})
     try:
         if cluster is not None:
-            _read_committed_document(api, path + "/documents/warm", 404)
+            read_committed_document(api, path + "/documents/warm", 404)
         api.post(
             path + "/batch",
             {"inserts": {"warm": {"value": 1}}, "sync_level": "full_index"},

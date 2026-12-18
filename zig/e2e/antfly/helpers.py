@@ -239,3 +239,20 @@ def run_readonly_psql_with_retry(command, *, input, timeout=45, **kwargs):
             return result
         time.sleep(delay)
         delay = min(delay * 2, 0.5)
+
+
+def read_committed_document(api, path, expected_status=200):
+    # A cold process can serve catalog requests before its shard has a
+    # quorum read proof. Never retry an incorrect value or a missing row.
+    def read():
+        response = api._request("GET", path + "?consistency=read_index")
+        if response.status_code == 503:
+            return None
+        assert response.status_code == expected_status, response.text
+        return response
+
+    response = wait_until(
+        read, timeout_s=40, ready_when=lambda result: result is not None
+    )
+    assert response is not None, f"quorum read unavailable for {path}"
+    return response.json() if expected_status == 200 else None
