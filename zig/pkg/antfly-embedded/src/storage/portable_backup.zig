@@ -3110,16 +3110,17 @@ pub fn importStagedReaderPage(alloc: Allocator, store: *DocStore, raw: *backup_c
             if (state.row != 0) return error.InvalidRestoreSourceCheckpoint;
             // Only logical, document-owned artifacts cross the restore boundary.
             // In particular, never import source identities or index projections.
-            const entries = try decodeCohortArtifacts(owned, block.block_type, block.payload);
-            var offset: usize = 0;
-            while (offset < entries.len or offset == 0) {
+            var reader = try CohortArtifacts.init(block.block_type, block.payload);
+            const rows = reader.remaining();
+            var page: u32 = 0;
+            while (true) : (page += 1) {
                 try cancellation.check();
-                const end = @min(entries.len, offset + 128);
-                try writes.append(owned, .{ .key = try cohortPageKey(owned, @intCast(offset / 128)), .value = try backup_codec.encodeKeyValueBatch(owned, entries[offset..end]) });
-                offset = end;
-                if (end == entries.len) break;
+                const value = try reader.encodePage(alloc, owned);
+                try writes.append(owned, .{ .key = try cohortPageKey(owned, page), .value = value });
+                if (reader.remaining() == 0) break;
             }
-            try writes.append(owned, .{ .key = cohort_import_cache_key, .value = try std.json.Stringify.valueAlloc(owned, CohortCachedBlock{ .ordinal = state.ordinal, .rows = @intCast(entries.len) }, .{}) });
+            try writes.append(owned, .{ .key = cohort_import_cache_key, .value = try std.json.Stringify.valueAlloc(owned, CohortCachedBlock{ .ordinal = state.ordinal, .rows = rows }, .{}) });
+            try cancellation.check();
             try store.putBatch(writes.items, &.{});
             try syncImportCheckpoint(store);
             return false;
@@ -3205,47 +3206,72 @@ fn isCohortArtifactBlock(kind: backup_codec.BlockType) bool {
     };
 }
 
-/// The allocator is the bounded object decoder's arena. Portable embeddings
-/// deliberately have no producer hash: configured producers must regenerate
-/// them; external vectors remain authoritative user data.
-fn decodeCohortArtifacts(alloc: Allocator, kind: backup_codec.BlockType, payload: []const u8) ![]backup_codec.KeyValueEntry {
-    var entries: std.ArrayListUnmanaged(backup_codec.KeyValueEntry) = .empty;
-    switch (kind) {
-        .embedding_batch => {
-            const decoded = try backup_codec.decodeEmbeddingBatch(alloc, payload);
-            for (decoded.entries) |entry| try entries.append(alloc, .{
-                .key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, entry.doc_key, decoded.index_name),
-                .value = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, null, entry.vector),
-            });
-        },
-        .sparse_batch => {
-            const decoded = try backup_codec.decodeSparseBatch(alloc, payload);
-            for (decoded.entries) |entry| try entries.append(alloc, .{
-                .key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, entry.doc_key, decoded.index_name),
-                .value = try enrichment_artifact_codec.encodeSparseEmbeddingAlloc(alloc, null, entry.indices, entry.values),
-            });
-        },
-        .edge_batch => {
-            const decoded = try decodeEdgeBatch(alloc, payload);
-            for (decoded.entries) |entry| try entries.append(alloc, .{
-                .key = try internal_keys.graphEdgeArtifactKeyAlloc(alloc, entry.source_key, decoded.index_name, entry.edge_type, entry.target_key),
-                .value = try graphArtifactValueFromPortableEdgeValueAlloc(alloc, entry.value),
-            });
-        },
-        .artifact_lineage_batch => return decodeArchivedLineageBatch(alloc, payload),
-        .chunk_batch, .artifact_batch => {
-            var decoded = try backup_codec.KeyValueBatchReader.init(payload);
-            try entries.ensureTotalCapacity(alloc, decoded.remaining);
-            while (try decoded.next()) |entry| {
-                const ref = (try artifact_ids.decodeArtifactPublicIdAlloc(alloc, entry.key)) orelse return error.InvalidBackupRequest;
-                try validatePortableArtifactEntry(alloc, ref, entry.value, if (kind == .chunk_batch) .chunk else .asset);
-                try entries.append(alloc, .{ .key = try artifact_ids.internalKeyForArtifactRefAlloc(alloc, ref), .value = entry.value });
-            }
-        },
-        else => return error.InvalidBackupRequest,
+/// Borrow the immutable object. Only encoded pages survive until the atomic
+/// cache transaction. Never import source identities or index projections.
+const CohortArtifacts = union(enum) {
+    vector: backup_codec.VectorBatchReader,
+    edge: backup_codec.EdgeBatchReader,
+    chunk: backup_codec.KeyValueBatchReader,
+    asset: backup_codec.KeyValueBatchReader,
+    lineage: backup_codec.KeyValueBatchReader,
+
+    fn init(kind: backup_codec.BlockType, payload: []const u8) !@This() {
+        return switch (kind) {
+            .embedding_batch, .sparse_batch => .{ .vector = try backup_codec.VectorBatchReader.init(kind, payload) },
+            .edge_batch => .{ .edge = try backup_codec.EdgeBatchReader.init(payload) },
+            .chunk_batch => .{ .chunk = try backup_codec.KeyValueBatchReader.init(payload) },
+            .artifact_batch => .{ .asset = try backup_codec.KeyValueBatchReader.init(payload) },
+            .artifact_lineage_batch => .{ .lineage = try archivedLineageReader(payload) },
+            else => error.InvalidBackupRequest,
+        };
     }
-    return entries.toOwnedSlice(alloc);
-}
+
+    fn remaining(self: *const @This()) u32 {
+        return switch (self.*) {
+            inline else => |reader| reader.remaining,
+        };
+    }
+
+    fn encodePage(self: *@This(), scratch: Allocator, owned: Allocator) ![]u8 {
+        var arena = std.heap.ArenaAllocator.init(scratch);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const entries = try alloc.alloc(backup_codec.KeyValueEntry, @min(self.remaining(), 128));
+        for (entries) |*entry| entry.* = try self.next(alloc);
+        return backup_codec.encodeKeyValueBatch(owned, entries);
+    }
+
+    fn next(self: *@This(), alloc: Allocator) !backup_codec.KeyValueEntry {
+        switch (self.*) {
+            .vector => |*reader| {
+                const row = (try reader.next()).?;
+                // Producer hashes are absent, so configured producers regenerate.
+                return .{
+                    .key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, row.doc_key, reader.index_name),
+                    .value = try enrichment_artifact_codec.encodeImportedVectorAlloc(alloc, null, row.indices, row.values),
+                };
+            },
+            .edge => |*reader| {
+                const row = (try reader.next()).?;
+                return .{
+                    .key = try internal_keys.graphEdgeArtifactKeyAlloc(alloc, row.source_key, reader.index_name, row.edge_type, row.target_key),
+                    .value = try graphArtifactValueFromPortableEdgeValueAlloc(alloc, row.value),
+                };
+            },
+            .chunk, .asset => |*reader| {
+                const entry = (try reader.next()).?;
+                const ref = (try artifact_ids.decodeArtifactPublicIdAlloc(alloc, entry.key)) orelse return error.InvalidBackupRequest;
+                try validatePortableArtifactEntry(alloc, ref, entry.value, if (self.* == .chunk) .chunk else .asset);
+                return .{ .key = try artifact_ids.internalKeyForArtifactRefAlloc(alloc, ref), .value = entry.value };
+            },
+            .lineage => |*reader| {
+                const entry = (try reader.next()).?;
+                try context_dependency.validateArchivedLineageEntry(alloc, entry.key, entry.value);
+                return entry;
+            },
+        }
+    }
+};
 
 /// Import AFB data into the DocStore.
 pub fn importPortable(alloc: Allocator, store: *DocStore, data: []const u8) !void {
@@ -3978,8 +4004,8 @@ fn validateAndImportPortableStagingAfterHeader(
                 try validateArchivedLineageBatch(alloc, block.payload, &archive);
             },
             .resolution_batch => if (opts.import_derived_indexes) try importMappedArtifactBatch(alloc, store, block.payload, .resolution_batch),
-            .embedding_batch => if (opts.import_derived_indexes) try importEmbeddingBatch(alloc, store, block.payload, opts.embedding_source_fields),
-            .sparse_batch => if (opts.import_derived_indexes) try importSparseBatch(alloc, store, block.payload, opts.embedding_source_fields),
+            .embedding_batch => if (opts.import_derived_indexes) try importVectorBatch(.embedding_batch, alloc, store, block.payload, opts.embedding_source_fields),
+            .sparse_batch => if (opts.import_derived_indexes) try importVectorBatch(.sparse_batch, alloc, store, block.payload, opts.embedding_source_fields),
             .edge_batch => if (opts.import_derived_indexes) try importEdgeBatch(alloc, store, block.payload),
             .graph_relationship_batch => try importRelationshipBatch(alloc, store, block.payload, opts.import_derived_indexes),
             .shard_header, .shard_footer, .file_footer => try validatePortableImportBlockPayload(alloc, block.block_type, block.payload, opts, &archive),
@@ -4210,8 +4236,8 @@ fn importPortableDerivedBlocks(alloc: Allocator, store: *DocStore, reader: anyty
             .chunk_batch => try importMappedArtifactBatch(alloc, store, block.payload, .chunk_batch),
             .artifact_batch => try importMappedArtifactBatch(alloc, store, block.payload, .artifact_batch),
             .resolution_batch => try importMappedArtifactBatch(alloc, store, block.payload, .resolution_batch),
-            .embedding_batch => try importEmbeddingBatch(alloc, store, block.payload, opts.embedding_source_fields),
-            .sparse_batch => try importSparseBatch(alloc, store, block.payload, opts.embedding_source_fields),
+            .embedding_batch => try importVectorBatch(.embedding_batch, alloc, store, block.payload, opts.embedding_source_fields),
+            .sparse_batch => try importVectorBatch(.sparse_batch, alloc, store, block.payload, opts.embedding_source_fields),
             .edge_batch => try importEdgeBatch(alloc, store, block.payload),
             .graph_relationship_batch => try importRelationshipBatch(alloc, store, block.payload, true),
             else => {},
@@ -4875,9 +4901,12 @@ fn validatePortableImportBlockPayload(
         .artifact_batch => if (opts.import_derived_indexes) try validatePublicArtifactBatchPayload(alloc, payload, .asset),
         .artifact_lineage_batch => try validateArchivedLineageBatch(alloc, payload, archive),
         .resolution_batch => if (opts.import_derived_indexes) try validateResolutionArtifactBatchPayload(alloc, payload),
-        .embedding_batch => if (opts.import_derived_indexes) try validateEmbeddingBatchPayload(alloc, payload),
-        .sparse_batch => if (opts.import_derived_indexes) try validateSparseBatchPayload(alloc, payload),
-        .edge_batch => if (opts.import_derived_indexes) try validateEdgeBatchPayload(alloc, payload),
+        .embedding_batch, .sparse_batch => if (opts.import_derived_indexes) {
+            _ = try backup_codec.VectorBatchReader.init(block_type, payload);
+        },
+        .edge_batch => if (opts.import_derived_indexes) {
+            _ = try backup_codec.EdgeBatchReader.init(payload);
+        },
         .graph_relationship_batch => try validateRelationshipBatchPayload(alloc, payload, opts.import_derived_indexes),
         .shard_header => {
             const header = try backup_codec.decodeShardHeader(alloc, payload);
@@ -4892,20 +4921,18 @@ fn validatePortableImportBlockPayload(
     }
 }
 
-fn decodeArchivedLineageBatch(alloc: Allocator, payload: []const u8) ![]backup_codec.KeyValueEntry {
+fn archivedLineageReader(payload: []const u8) !backup_codec.KeyValueBatchReader {
     if (payload.len > context_dependency.max_archived_lineage_batch_bytes) return error.BackupBlockTooLarge;
-    const entries = try backup_codec.decodeKeyValueBatch(alloc, payload);
-    errdefer freeKeyValueEntries(alloc, entries);
-    if (entries.len == 0) return error.InvalidBackupRequest;
-    for (entries) |entry| try context_dependency.validateArchivedLineageEntry(alloc, entry.key, entry.value);
-    return entries;
+    const reader = try backup_codec.KeyValueBatchReader.init(payload);
+    if (reader.remaining == 0) return error.InvalidBackupRequest;
+    return reader;
 }
 
 fn validateArchivedLineageBatch(alloc: Allocator, payload: []const u8, archive: *const PortableArchiveValidation) !void {
     if (archive.min_afb_reader < backup_bundle.artifact_lineage_reader_version or archive.source_copy != null)
         return error.InvalidBackupManifest;
-    const entries = try decodeArchivedLineageBatch(alloc, payload);
-    defer freeKeyValueEntries(alloc, entries);
+    var reader = try archivedLineageReader(payload);
+    while (try reader.next()) |entry| try context_dependency.validateArchivedLineageEntry(alloc, entry.key, entry.value);
 }
 
 fn validateSourceArtifactBatch(alloc: Allocator, payload: []const u8, archive: *PortableArchiveValidation, store: ?*DocStore) !void {
@@ -5056,7 +5083,9 @@ test "portable lineage blocks require reader support and decode to passive archi
     try validateArchivedLineageBatch(alloc, payload, &archive);
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const entries = try decodeCohortArtifacts(arena.allocator(), .artifact_lineage_batch, payload);
+    var artifacts = try CohortArtifacts.init(.artifact_lineage_batch, payload);
+    const page = try artifacts.encodePage(alloc, arena.allocator());
+    const entries = try backup_codec.decodeKeyValueBatch(arena.allocator(), page);
     try std.testing.expectEqual(@as(usize, 1), entries.len);
     try std.testing.expectEqualStrings(key, entries[0].key);
     try std.testing.expectEqualStrings(manifest, entries[0].value);
@@ -6029,45 +6058,6 @@ fn validateResolutionArtifactBatchPayload(alloc: Allocator, payload: []const u8)
     }
 }
 
-fn validateEmbeddingBatchPayload(alloc: Allocator, payload: []const u8) !void {
-    const result = try backup_codec.decodeEmbeddingBatch(alloc, payload);
-    defer {
-        alloc.free(result.index_name);
-        for (result.entries) |entry| {
-            alloc.free(entry.doc_key);
-            alloc.free(entry.vector);
-        }
-        alloc.free(result.entries);
-    }
-}
-
-fn validateSparseBatchPayload(alloc: Allocator, payload: []const u8) !void {
-    const result = try backup_codec.decodeSparseBatch(alloc, payload);
-    defer {
-        alloc.free(result.index_name);
-        for (result.entries) |entry| {
-            alloc.free(entry.doc_key);
-            alloc.free(entry.indices);
-            alloc.free(entry.values);
-        }
-        alloc.free(result.entries);
-    }
-}
-
-fn validateEdgeBatchPayload(alloc: Allocator, payload: []const u8) !void {
-    const result = try decodeEdgeBatch(alloc, payload);
-    defer {
-        alloc.free(result.index_name);
-        for (result.entries) |entry| {
-            alloc.free(entry.source_key);
-            alloc.free(entry.target_key);
-            alloc.free(entry.edge_type);
-            alloc.free(entry.value);
-        }
-        alloc.free(result.entries);
-    }
-}
-
 fn validateImportedIdentityNamespace(store: *DocStore, opts: ImportOptions) !void {
     const expected = opts.identity_namespace orelse return;
     if (opts.prefer_existing_identity_namespace) return;
@@ -6184,93 +6174,30 @@ fn freeKeyValueEntries(alloc: Allocator, entries: []backup_codec.KeyValueEntry) 
     alloc.free(entries);
 }
 
-fn importEmbeddingBatch(
+fn importVectorBatch(
+    kind: backup_codec.BlockType,
     alloc: Allocator,
     store: *DocStore,
     payload: []const u8,
     source_fields: []const ImportOptions.EmbeddingSourceField,
 ) !void {
-    const result = try backup_codec.decodeEmbeddingBatch(alloc, payload);
-    defer {
-        alloc.free(result.index_name);
-        for (result.entries) |e| {
-            alloc.free(e.doc_key);
-            alloc.free(e.vector);
-        }
-        alloc.free(result.entries);
+    var reader = try backup_codec.VectorBatchReader.init(kind, payload);
+    const writes = try alloc.alloc(KVPair, reader.remaining);
+    defer alloc.free(writes);
+    var used: usize = 0;
+    defer for (writes[0..used]) |write| {
+        alloc.free(write.key);
+        alloc.free(write.value);
+    };
+    while (try reader.next()) |row| {
+        const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, row.doc_key, reader.index_name);
+        errdefer alloc.free(key);
+        const hash = try embeddingSourceHashForDocument(alloc, store, row.doc_key, reader.index_name, source_fields);
+        const value = try enrichment_artifact_codec.encodeImportedVectorAlloc(alloc, hash, row.indices, row.values);
+        writes[used] = .{ .key = key, .value = value };
+        used += 1;
     }
-
-    var writes = std.ArrayListUnmanaged(KVPair).empty;
-    defer writes.deinit(alloc);
-    var owned_keys = std.ArrayListUnmanaged([]u8).empty;
-    defer {
-        for (owned_keys.items) |k| alloc.free(k);
-        owned_keys.deinit(alloc);
-    }
-    var owned_vals = std.ArrayListUnmanaged([]u8).empty;
-    defer {
-        for (owned_vals.items) |v| alloc.free(v);
-        owned_vals.deinit(alloc);
-    }
-
-    for (result.entries) |e| {
-        const store_key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, e.doc_key, result.index_name);
-        try owned_keys.append(alloc, store_key);
-
-        const source_hash = try embeddingSourceHashForDocument(alloc, store, e.doc_key, result.index_name, source_fields);
-        const artifact_value = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, source_hash, e.vector);
-        try owned_vals.append(alloc, artifact_value);
-        try writes.append(alloc, .{ .key = store_key, .value = artifact_value });
-    }
-
-    if (writes.items.len > 0) {
-        try store.putBatch(writes.items, &.{});
-    }
-}
-
-fn importSparseBatch(
-    alloc: Allocator,
-    store: *DocStore,
-    payload: []const u8,
-    source_fields: []const ImportOptions.EmbeddingSourceField,
-) !void {
-    const result = try backup_codec.decodeSparseBatch(alloc, payload);
-    defer {
-        alloc.free(result.index_name);
-        for (result.entries) |e| {
-            alloc.free(e.doc_key);
-            alloc.free(e.indices);
-            alloc.free(e.values);
-        }
-        alloc.free(result.entries);
-    }
-
-    var writes = std.ArrayListUnmanaged(KVPair).empty;
-    defer writes.deinit(alloc);
-    var owned_keys = std.ArrayListUnmanaged([]u8).empty;
-    defer {
-        for (owned_keys.items) |k| alloc.free(k);
-        owned_keys.deinit(alloc);
-    }
-    var owned_vals = std.ArrayListUnmanaged([]u8).empty;
-    defer {
-        for (owned_vals.items) |v| alloc.free(v);
-        owned_vals.deinit(alloc);
-    }
-
-    for (result.entries) |e| {
-        const store_key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, e.doc_key, result.index_name);
-        try owned_keys.append(alloc, store_key);
-
-        const source_hash = try embeddingSourceHashForDocument(alloc, store, e.doc_key, result.index_name, source_fields);
-        const artifact_value = try enrichment_artifact_codec.encodeSparseEmbeddingAlloc(alloc, source_hash, e.indices, e.values);
-        try owned_vals.append(alloc, artifact_value);
-        try writes.append(alloc, .{ .key = store_key, .value = artifact_value });
-    }
-
-    if (writes.items.len > 0) {
-        try store.putBatch(writes.items, &.{});
-    }
+    if (used != 0) try store.putBatch(writes, &.{});
 }
 
 fn embeddingSourceHashForDocument(
@@ -6351,39 +6278,22 @@ fn importRelationshipBatch(alloc: Allocator, store: *DocStore, payload: []const 
 }
 
 fn importEdgeBatch(alloc: Allocator, store: *DocStore, payload: []const u8) !void {
-    const result = try decodeEdgeBatch(alloc, payload);
-    defer {
-        alloc.free(result.index_name);
-        for (result.entries) |e| {
-            alloc.free(e.source_key);
-            alloc.free(e.target_key);
-            alloc.free(e.edge_type);
-            alloc.free(e.value);
-        }
-        alloc.free(result.entries);
+    var reader = try backup_codec.EdgeBatchReader.init(payload);
+    const writes = try alloc.alloc(KVPair, reader.remaining);
+    defer alloc.free(writes);
+    var used: usize = 0;
+    defer for (writes[0..used]) |write| {
+        alloc.free(write.key);
+        alloc.free(write.value);
+    };
+    while (try reader.next()) |row| {
+        const key = try internal_keys.graphEdgeArtifactKeyAlloc(alloc, row.source_key, reader.index_name, row.edge_type, row.target_key);
+        errdefer alloc.free(key);
+        const value = try graphArtifactValueFromPortableEdgeValueAlloc(alloc, row.value);
+        writes[used] = .{ .key = key, .value = value };
+        used += 1;
     }
-
-    var writes = std.ArrayListUnmanaged(KVPair).empty;
-    defer writes.deinit(alloc);
-    var owned = std.ArrayListUnmanaged([]u8).empty;
-    defer {
-        for (owned.items) |item| alloc.free(item);
-        owned.deinit(alloc);
-    }
-
-    for (result.entries) |e| {
-        const owned_key = try internal_keys.graphEdgeArtifactKeyAlloc(alloc, e.source_key, result.index_name, e.edge_type, e.target_key);
-        errdefer alloc.free(owned_key);
-        const owned_value = try graphArtifactValueFromPortableEdgeValueAlloc(alloc, e.value);
-        errdefer alloc.free(owned_value);
-        try owned.append(alloc, owned_key);
-        try owned.append(alloc, owned_value);
-        try writes.append(alloc, .{ .key = owned_key, .value = owned_value });
-    }
-
-    if (writes.items.len > 0) {
-        try store.putBatch(writes.items, &.{});
-    }
+    if (used != 0) try store.putBatch(writes, &.{});
 }
 
 fn graphArtifactValueFromPortableEdgeValueAlloc(alloc: Allocator, value: []const u8) ![]u8 {
@@ -6435,79 +6345,6 @@ test "portable graph conversion accepts generation-less v1 edge artifacts" {
 }
 
 /// Decode an edge batch payload (mirrors backup_codec.encodeEdgeBatch).
-fn decodeEdgeBatch(alloc: Allocator, data: []const u8) !struct {
-    index_name: []u8,
-    entries: []backup_codec.EdgeEntry,
-} {
-    if (data.len < 4) return error.BatchTooShort;
-    var off: usize = 0;
-
-    const name_len = std.mem.readInt(u32, data[off..][0..4], .little);
-    off += 4;
-    if (off + name_len > data.len) return error.Truncated;
-    const index_name = try alloc.dupe(u8, data[off..][0..name_len]);
-    errdefer alloc.free(index_name);
-    off += name_len;
-
-    if (off + 4 > data.len) return error.Truncated;
-    const count = std.mem.readInt(u32, data[off..][0..4], .little);
-    off += 4;
-
-    var entries = try std.ArrayListUnmanaged(backup_codec.EdgeEntry).initCapacity(alloc, count);
-    errdefer {
-        for (entries.items) |e| {
-            alloc.free(e.source_key);
-            alloc.free(e.target_key);
-            alloc.free(e.edge_type);
-            alloc.free(e.value);
-        }
-        entries.deinit(alloc);
-    }
-
-    var i: u32 = 0;
-    while (i < count) : (i += 1) {
-        if (off + 4 > data.len) return error.Truncated;
-        const src_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-        if (off + src_len > data.len) return error.Truncated;
-        const source_key = try alloc.dupe(u8, data[off..][0..src_len]);
-        off += src_len;
-
-        if (off + 4 > data.len) return error.Truncated;
-        const tgt_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-        if (off + tgt_len > data.len) return error.Truncated;
-        const target_key = try alloc.dupe(u8, data[off..][0..tgt_len]);
-        off += tgt_len;
-
-        if (off + 4 > data.len) return error.Truncated;
-        const etype_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-        if (off + etype_len > data.len) return error.Truncated;
-        const edge_type = try alloc.dupe(u8, data[off..][0..etype_len]);
-        off += etype_len;
-
-        if (off + 4 > data.len) return error.Truncated;
-        const val_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-        if (off + val_len > data.len) return error.Truncated;
-        const value = try alloc.dupe(u8, data[off..][0..val_len]);
-        off += val_len;
-
-        try entries.append(alloc, .{
-            .source_key = source_key,
-            .target_key = target_key,
-            .edge_type = edge_type,
-            .value = value,
-        });
-    }
-
-    return .{
-        .index_name = index_name,
-        .entries = try entries.toOwnedSlice(alloc),
-    };
-}
-
 // ============================================================================
 // Tests
 // ============================================================================
@@ -9361,4 +9198,87 @@ test "portable document cursor bounds inspection of 65536 tiny rows" {
         pages += 1;
     }
     try std.testing.expectEqual(@as(usize, 512), pages);
+}
+
+test "portable vector cursor checks wire boundaries and preserves artifact bytes" {
+    const a = std.testing.allocator;
+    const indices = [_]u32{ 17, 0xfedcba98 };
+    const values = [_]f32{ -1.25, 9.5 };
+    inline for (.{ backup_codec.BlockType.embedding_batch, backup_codec.BlockType.sparse_batch }) |kind| {
+        const sparse = kind == .sparse_batch;
+        inline for (.{ true, false }) |empty| {
+            const v = values[0..if (empty) 0 else values.len];
+            const idx = indices[0..v.len];
+            const payload = if (sparse)
+                try backup_codec.encodeSparseBatch(a, "idx", &.{.{ .doc_key = "item", .hash_id = 123, .indices = idx, .values = v }})
+            else
+                try backup_codec.encodeEmbeddingBatch(a, "idx", @intCast(v.len), &.{.{ .doc_key = "item", .hash_id = 123, .vector = v }});
+            defer a.free(payload);
+            for (0..payload.len) |n| {
+                const result = backup_codec.VectorBatchReader.init(kind, payload[0..n]);
+                if (n < 4) try std.testing.expectError(error.BatchTooShort, result) else try std.testing.expectError(error.Truncated, result);
+            }
+            var reader = try backup_codec.VectorBatchReader.init(kind, payload);
+            const row = (try reader.next()).?;
+            try std.testing.expectEqualStrings("item", row.doc_key);
+            try std.testing.expectEqual(@as(u64, 123), row.hash_id);
+            try std.testing.expect((try reader.next()) == null);
+            for ([_]?u64{ null, 987 }) |hash| {
+                const actual = try enrichment_artifact_codec.encodeImportedVectorAlloc(a, hash, row.indices, row.values);
+                defer a.free(actual);
+                const expected = if (sparse) try enrichment_artifact_codec.encodeSparseEmbeddingAlloc(a, hash, idx, v) else try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(a, hash, v);
+                defer a.free(expected);
+                try std.testing.expectEqualSlices(u8, expected, actual);
+            }
+            if (sparse) {
+                @memset(payload[27..31], 0xff);
+                try std.testing.expectError(error.Truncated, backup_codec.VectorBatchReader.init(kind, payload));
+            }
+            const count_offset = if (sparse) 7 else 9;
+            @memset(payload[count_offset..][0..4], 0);
+            try std.testing.expectError(error.TrailingData, backup_codec.VectorBatchReader.init(kind, payload));
+            @memset(payload[count_offset..][0..4], 0xff);
+            try std.testing.expectError(error.Truncated, backup_codec.VectorBatchReader.init(kind, payload));
+        }
+    }
+}
+
+test "portable vector cursor bounds page scratch across large batches" {
+    const a = std.testing.allocator;
+    const one = try backup_codec.encodeEmbeddingBatch(a, "idx", 2, &.{.{ .doc_key = "item", .hash_id = 7, .vector = &.{ -1, 1 } }});
+    defer a.free(one);
+    const count = 65537;
+    const payload = try a.alloc(u8, 13 + (one.len - 13) * count);
+    defer a.free(payload);
+    @memcpy(payload[0..13], one[0..13]);
+    std.mem.writeInt(u32, payload[9..13], count, .little);
+    for (0..count) |i| @memcpy(payload[13 + i * (one.len - 13) ..][0 .. one.len - 13], one[13..]);
+    var reader = try CohortArtifacts.init(.embedding_batch, payload);
+    var buffer: [65536]u8 = undefined;
+    var seen: usize = 0;
+    while (reader.remaining() != 0) {
+        var scratch = std.heap.FixedBufferAllocator.init(&buffer);
+        const page = try reader.encodePage(scratch.allocator(), a);
+        defer a.free(page);
+        const batch = try backup_codec.KeyValueBatchReader.init(page);
+        try std.testing.expectEqual(@min(count - seen, 128), batch.remaining);
+        seen += batch.remaining;
+    }
+    try std.testing.expectEqual(count, seen);
+}
+
+test "portable vector cursor and graph pages reject invalid tails before staging" {
+    const a = std.testing.allocator;
+    const edge = backup_codec.EdgeEntry{ .source_key = "a", .target_key = "b", .edge_type = "link", .value = "{}" };
+    const payload = try backup_codec.encodeEdgeBatch(a, "idx", &.{ edge, edge });
+    defer a.free(payload);
+    for (4..payload.len) |n| try std.testing.expectError(error.Truncated, CohortArtifacts.init(.edge_batch, payload[0..n]));
+    var reader = try CohortArtifacts.init(.edge_batch, payload);
+    const page = try reader.encodePage(a, a);
+    defer a.free(page);
+    const batch = try backup_codec.KeyValueBatchReader.init(page);
+    try std.testing.expectEqual(2, batch.remaining);
+    try std.testing.expectEqual(0, reader.remaining());
+    payload[7] = 1;
+    try std.testing.expectError(error.TrailingData, CohortArtifacts.init(.edge_batch, payload));
 }

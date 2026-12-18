@@ -749,6 +749,21 @@ Restore still holds the decoded block and pending cache writes until
 commit. Document decompression, index updates and the destination store
 have separate memory costs.
 
+Dense vectors, sparse vectors and graph edges also pass a complete
+framing check before restore consumes the first record. The readers
+borrow unaligned little-endian bytes. Lite preflight reads the index and
+document identities without allocating vector arrays. Standalone data
+sync converts one dense vector at a time to native floats for validation
+and scratch staging. Ordinary import retains the final writes for a whole
+block to preserve atomicity.
+
+Cohort and repository snapshot restore convert vectors, graph edges,
+chunks, assets and lineage records in pages of up to 128 records. Page
+scratch is released after encoding. A regression test converts 65,537
+two-component vectors in 513 pages using a reusable 64 KiB scratch buffer.
+This bound applies to that fixture. Encoded pages and the cache marker
+stay together through commit, and larger vectors need more page scratch.
+
 - The Go OpenAPI remains the public contract source.
 - Zig uses the same public request and response structure as the Go
   implementation.

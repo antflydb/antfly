@@ -460,16 +460,14 @@ const Copy = struct {
                 try self.document_blocks.append(self.directory, span);
             },
             .embedding_batch => {
-                const batch = try codec.decodeEmbeddingBatch(self.a, payload);
-                defer {
-                    self.a.free(batch.index_name);
-                    for (batch.entries) |entry| {
-                        self.a.free(entry.doc_key);
-                        self.a.free(entry.vector);
-                    }
-                    self.a.free(batch.entries);
+                var reader = try codec.VectorBatchReader.init(.embedding_batch, payload);
+                if (reader.remaining == 0) return;
+                const vector = try self.a.alloc(f32, reader.dimension.?);
+                defer self.a.free(vector);
+                while (try reader.next()) |entry| {
+                    entry.copyValues(vector);
+                    try self.stageVector(reader.index_name, entry.doc_key, vector);
                 }
-                for (batch.entries) |entry| try self.stageVector(batch.index_name, entry.doc_key, entry.vector);
             },
             .artifact_batch => {
                 var reader = try codec.KeyValueBatchReader.init(payload);
@@ -1031,6 +1029,50 @@ test "data sync archive replay authenticates seeks across scratch pages" {
     // the first page must authenticate its bytes again.
     try file.writePositionalAll(io, &.{first ^ 1}, 0);
     try std.testing.expectError(error.AuthenticationFailed, reader.readAt(&bytes, 0));
+}
+
+test "data sync borrows dense rows and stages independent values with one vector buffer" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(directory);
+    var spool = try Scratch.create(a, std.testing.io, directory);
+    defer spool.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    var indexes: Value = .{ .object = .empty };
+    var definition: Value = .{ .object = .empty };
+    try definition.object.put(owned, "dimension", .{ .integer = 2 });
+    try indexes.object.put(owned, "idx", definition);
+    var buffer: [2]f32 = undefined;
+    var scratch = std.heap.FixedBufferAllocator.init(std.mem.asBytes(&buffer));
+    var copy: Copy = .{
+        .a = scratch.allocator(),
+        .directory = owned,
+        .spool = &spool,
+        .target = undefined,
+        .definition = .{ .schema = .null, .indexes = indexes },
+        .options = .{},
+    };
+    const entries = [_]codec.EmbeddingEntry{
+        .{ .doc_key = "first", .hash_id = 0, .vector = &.{ 1, -2 } },
+        .{ .doc_key = "second", .hash_id = 0, .vector = &.{ -3, 4 } },
+    };
+    const payload = try codec.encodeEmbeddingBatch(a, "idx", 2, &entries);
+    defer a.free(payload);
+    try std.testing.expectError(error.Truncated, copy.visit(.embedding_batch, payload[0 .. payload.len - 1]));
+    try std.testing.expectEqual(0, spool.length);
+    try copy.visit(.embedding_batch, payload);
+    @memset(payload, 0);
+    @memset(&buffer, 0);
+    for (entries) |entry| {
+        const group = copy.pending_vectors.get(entry.doc_key).?;
+        const staged = try group.first.?.values.read(f32, a, &spool);
+        defer a.free(staged);
+        try std.testing.expectEqualSlices(f32, entry.vector, staged);
+    }
 }
 
 test "data sync bounds grouped vectors before building a document mutation" {

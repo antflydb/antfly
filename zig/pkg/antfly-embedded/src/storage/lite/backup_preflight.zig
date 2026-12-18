@@ -470,32 +470,11 @@ pub const Inspector = struct {
                     }
                 }
             },
-            .embedding_batch => {
-                const batch = try codec.decodeEmbeddingBatch(self.allocator, payload);
-                defer {
-                    self.allocator.free(batch.index_name);
-                    for (batch.entries) |e| {
-                        self.allocator.free(e.doc_key);
-                        self.allocator.free(e.vector);
-                    }
-                    self.allocator.free(batch.entries);
-                }
-                for (batch.entries) |e| try self.storedModel(batch.index_name, e.doc_key);
-                self.report.artifact_records += batch.entries.len;
-            },
-            .sparse_batch => {
-                const batch = try codec.decodeSparseBatch(self.allocator, payload);
-                defer {
-                    self.allocator.free(batch.index_name);
-                    for (batch.entries) |e| {
-                        self.allocator.free(e.doc_key);
-                        self.allocator.free(e.indices);
-                        self.allocator.free(e.values);
-                    }
-                    self.allocator.free(batch.entries);
-                }
-                for (batch.entries) |e| try self.storedModel(batch.index_name, e.doc_key);
-                self.report.artifact_records += batch.entries.len;
+            .embedding_batch, .sparse_batch => {
+                var reader = try codec.VectorBatchReader.init(kind, payload);
+                const vector_count = reader.remaining;
+                while (try reader.next()) |e| try self.storedModel(reader.index_name, e.doc_key);
+                self.report.artifact_records += vector_count;
             },
             else => {}, // Integrity and the remaining inert records are validated by the core reader.
         }
@@ -2030,9 +2009,18 @@ test "backup preflight stored vectors alone cannot establish a model contract" {
     defer inspector.deinit();
     try inspector.indexCatalogJson("{\"known\":{\"type\":\"embeddings\",\"dimension\":3,\"embedder\":{\"model\":\"exact-model\"}}}");
     const before = count(report, .model);
-    try inspector.storedModel("known", "d");
+    const dense = try codec.encodeEmbeddingBatch(a, "known", 3, &.{.{ .doc_key = "d", .hash_id = 0, .vector = &.{ 1, 2, 3 } }});
+    defer a.free(dense);
+    try inspector.visit(.embedding_batch, dense);
+    try std.testing.expectEqual(1, report.artifact_records);
     try std.testing.expectEqual(before, count(report, .model));
-    try inspector.storedModel("missing", "d");
+    const sparse = try codec.encodeSparseBatch(a, "missing", &.{.{ .doc_key = "d", .hash_id = 0, .indices = &.{42}, .values = &.{1} }});
+    defer a.free(sparse);
+    try std.testing.expectError(error.Truncated, inspector.visit(.sparse_batch, sparse[0 .. sparse.len - 1]));
+    try std.testing.expectEqual(1, report.artifact_records);
+    try std.testing.expectEqual(before, count(report, .model));
+    try inspector.visit(.sparse_batch, sparse);
+    try std.testing.expectEqual(2, report.artifact_records);
     const requirement = &report.requirements.items[report.requirements.items.len - 1];
     const caps = [_]Capability{.{ .requirement_sha256 = &requirement.sha256, .supported = true, .query_embedding = true, .future_ingestion = true, .model_revision_verified = true, .preprocessing_verified = true, .vector_space_verified = true, .dimensions = 3 }};
     const result = evaluate(requirement, .{ .version = 1, .configuration_id = "current", .requirements = &caps });
