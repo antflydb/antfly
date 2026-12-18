@@ -25,6 +25,7 @@ from hbc_lifecycle import (
     lifecycle_costs,
     lifecycle_failures,
     member_chain,
+    suffix_costs,
     summarize,
 )
 
@@ -75,6 +76,68 @@ def receipt(arms=("defaults", "rows")):
 
 
 class Lifecycle(unittest.TestCase):
+    def test_suffix_includes_searches_and_rewrite(self):
+        def sample(logical):
+            lines = [
+                "checkpoint_fixture rows=20",
+                "checkpoint_order queries=8 boundaries=5 sha256=" + "ab" * 32,
+            ]
+            for i, cut in enumerate((14, 16, 18, 20)):
+                last = i == 3
+                for n in range(i + 1):
+                    lines.append(
+                        f"checkpoint_evicted through={cut} segment={n} pages=4"
+                    )
+                for n in range(1 if last else i + 2):
+                    lines.append(
+                        f"checkpoint_search_evicted through={cut} segment={n} pages=4"
+                    )
+                if not last:
+                    kind = "base" if logical else "quantized_directory"
+                    lines.append(
+                        f"checkpoint_component layout=delta through={cut} kind={kind} bytes=30"
+                    )
+                tag = "flatten" if last else "layout layout=delta"
+                lines.extend(
+                    [
+                        f"checkpoint_{tag} through={cut} written=30 build_ns=10 publish_ns=4",
+                        f"checkpoint_cold through={cut} reads=2 read_bytes=8192 write_bytes=4096 wall_ns=14",
+                        f"checkpoint_after_publish through={cut} collapsed={str(last).lower()} logical_only={str(logical and not last).lower()} queries=8 ns=5 reads=1 read_bytes=4096",
+                        f"checkpoint_suffix_warm through={cut} queries=32 p95_ns=4",
+                        "checkpoint_device arm=delta phase=suffix_warm reads=0 read_bytes=0",
+                    ]
+                )
+            lines.extend(
+                [
+                    "checkpoint_suffix arm=delta apply_ns=10 wal=90 reopen_ns=10 written=120 build_ns=40 publish_ns=16 recall_hits=740 recall_total=800",
+                    "1 passed; 0 skipped; 0 failed; 0 leaked.",
+                ]
+            )
+            return "\n".join(lines)
+
+        a, b = sample(False), sample(True)
+        control = suffix_costs(a, False)
+        candidate = suffix_costs(b, True)
+        self.assertEqual(control["identity"], candidate["identity"])
+        self.assertEqual(candidate["totals"]["checkpoint_ns"], 56)
+        self.assertEqual(candidate["totals"]["search_reads"], 4)
+        restart = "\ncheckpoint_suffix_restart through=18 ns=4 pending=true"
+        resumed = suffix_costs(b + restart, True)
+        self.assertNotEqual(resumed["identity"], control["identity"])
+        self.assertEqual(resumed["suffix_restart_ns"], 4)
+        for invalid in (
+            a,
+            b + restart.replace("pending=true", "pending=false"),
+            b + restart.replace("through=18", "through=16"),
+            b.replace("wall_ns=14", "wall_ns=15", 1),
+            b.replace("through=20 queries=32", "through=16 queries=32"),
+            b.replace("checkpoint_search_evicted", "missing", 1),
+            b.replace("written=120", "written=90"),
+            b.replace("collapsed=true", "collapsed=false"),
+        ):
+            with self.assertRaises(ValueError):
+                suffix_costs(invalid, True)
+
     def test_rewrite_phases_must_balance_and_match_the_boundary(self):
         from hbc_flatten import phase_costs
 

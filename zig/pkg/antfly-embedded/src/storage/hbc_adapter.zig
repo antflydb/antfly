@@ -7262,6 +7262,7 @@ const CheckpointPatchStats = struct {
     scan_edge_bytes: usize = 0,
     scan_padding_bytes: usize = 0,
     retained_row_base_bytes: u64 = 0,
+    deferred_scan_build: bool = false,
     delta_prime_calls: usize = 0,
     delta_prime_bytes: usize = 0,
     delta_group_calls: usize = 0,
@@ -7302,6 +7303,7 @@ const CheckpointPatchStats = struct {
         try w.print("page_plan_calls={} page_plan_bytes={} directory_plan_calls={} directory_plan_bytes={}", .{
             self.page_plan_calls, self.page_plan_bytes, self.directory_plan_calls, self.directory_plan_bytes,
         });
+        if (self.deferred_scan_build) try w.writeAll(" deferred_scan_build=1");
         if (self.retained_row_base_bytes != 0) try w.print(" retained_row_base_bytes={}", .{self.retained_row_base_bytes});
         if (self.member_hints != 0) try w.print(" member_hints={}", .{self.member_hints});
         if (self.scan_plan_calls != 0) try w.print(" scan_plan_calls={} scan_plan_bytes={}", .{ self.scan_plan_calls, self.scan_plan_bytes });
@@ -7544,6 +7546,7 @@ const ExperimentalPostingCheckpointBuild = struct {
     scan_only: bool = false,
     ingest_repack: bool = false,
     allow_tail_repack: bool = false,
+    defer_scan_build: bool = false,
     idle_repack: bool = false,
     wal_generation: u64,
     staging_store: posting_segment_store_mod.Store,
@@ -7894,7 +7897,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.projection_source,
             &writer,
             self.kind == .compact_deltas,
-            if (self.scan_only) null else .{ .generation = self.segment_generation, .ingest = self.ingest_repack, .idle = self.idle_repack, .tail = self.allow_tail_repack, .wal_bytes = self.flattened_wal_bytes },
+            if (self.scan_only) null else .{ .generation = self.segment_generation, .ingest = self.ingest_repack, .idle = self.idle_repack, .tail = self.allow_tail_repack, .logical = self.defer_scan_build, .wal_bytes = self.flattened_wal_bytes },
         );
         self.delta_append_ns = elapsedSince(append_start);
         result.patch_stats.edge_hint_bytes = writer.sink.retainedEdgeBytes();
@@ -8145,6 +8148,24 @@ fn shouldFoldPostingSuffix(state: ?*const ExperimentalPostingReadState, delta_co
 /// This decision runs under admission, so it must not walk maps or do I/O.
 // A checkpoint can inherit a full WAL prefix from writes during the
 // previous build. The worker that noticed the debt does not change its cost.
+fn permitsLogicalDelta(kind: ExperimentalPostingCheckpointKind, trigger: HBCIndex.CheckpointTrigger, broad_eligible: bool, required_projection: bool) bool {
+    return kind == .delta and trigger == .wal and broad_eligible and !required_projection;
+}
+
+test "checkpoint patch window restricts logical publication to broad WAL deltas" {
+    try std.testing.expect(permitsLogicalDelta(.delta, .wal, true, false));
+    try std.testing.expect(!permitsLogicalDelta(.delta, .wal, true, true));
+    try std.testing.expect(!permitsLogicalDelta(.delta, .wal, false, false));
+    try std.testing.expect(!permitsLogicalDelta(.full, .wal, true, false));
+    try std.testing.expect(!permitsLogicalDelta(.compact_deltas, .wal, true, false));
+    inline for (std.meta.tags(HBCIndex.CheckpointTrigger)) |trigger| {
+        if (trigger != .wal) try std.testing.expect(!permitsLogicalDelta(.delta, trigger, true, false));
+    }
+    var buf: [256]u8 = undefined;
+    const stats = CheckpointPatchStats{ .deferred_scan_build = true };
+    try std.testing.expect(std.mem.endsWith(u8, try std.fmt.bufPrint(&buf, "{f}", .{stats}), " deferred_scan_build=1"));
+}
+
 fn broadCheckpointPrefix(trigger: HBCIndex.CheckpointTrigger, wal_bytes: u64) bool {
     return switch (trigger) {
         .wal, .idle_wal, .acceleration => wal_bytes >= managedPostingDeltaCheckpointWalBytes,
@@ -13193,6 +13214,14 @@ pub const HBCIndex = struct {
             .flattened_wal_bytes = source_wal_bytes,
             .scan_only = scan_only,
             .idle_repack = kind != .compact_deltas and (trigger == .idle_wal or trigger == .row_idle or trigger == .row_burst),
+            // A broad WAL checkpoint can persist just the logical mutations.
+            // Keep required projection builds and all idle/repair work intact.
+            // Existing delta shadows force normal logical resolution until
+            // stable-tip acceleration or a full rewrite installs fresh scans.
+            .defer_scan_build = (permitsLogicalDelta(kind, trigger, broad_eligible, self.external_vector_projection_build_required) and
+                @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_LOGICAL_WAL_DELTAS")) or
+                (builtin.is_test and kind == .delta and trigger == .explicit and !self.external_vector_projection_build_required and
+                    platform.env.getenvBool("ANTFLY_BENCH_FLATTEN_CHAIN") and platform.env.getenvBool("ANTFLY_BENCH_LOGICAL_DELTAS")),
             .allow_tail_repack = kind == .delta and trigger == .wal and
                 @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_REPACK_APPEND_TAIL"),
             .ingest_repack = kind == .delta and (trigger == .wal or trigger == .row_ingest) and
@@ -16067,7 +16096,7 @@ pub const HBCIndex = struct {
         projection_source: ?vectorindex_hbc_runtime.NativeProjectionBuildSource,
         writer: anytype,
         compact_deltas: bool,
-        row_repack: ?struct { generation: u64, ingest: bool = false, idle: bool = false, tail: bool = false, wal_bytes: u64 = 0 },
+        row_repack: ?struct { generation: u64, ingest: bool = false, idle: bool = false, tail: bool = false, logical: bool = false, wal_bytes: u64 = 0 },
     ) !ExperimentalPostingCheckpointBuildResult {
         var scan: PostingCheckpointScan = .{ .manager = foreground_manager, .pacing = pacing };
         const filter_anchors = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CHECKPOINT_ANCHOR_FILTER");
@@ -16363,7 +16392,11 @@ pub const HBCIndex = struct {
         if (builtin.is_test) if (pacing) |worker| worker.samplePhase(0);
         if (streaming and writer.retain_edges) writer.sink.reserveStreamEdges(0);
         const prior_hints = if (streaming) writer.sink.retainedEdgeBytes() else 0;
-        const scan_build = if (metadata) |index_metadata| try appendExperimentalDeltaScanBlocks(
+        const logical_only = !compact_deltas and row_repack != null and row_repack.?.logical and
+            row_repack.?.wal_bytes != 0 and metadata != null and metadata.?.use_quantization and
+            (projection_source == null or !projection_source.?.required) and root.row_manifests.count() == 0;
+        patch_stats.deferred_scan_build = logical_only;
+        const scan_build = if (logical_only) ExperimentalPostingScanBuildStats{} else if (metadata) |index_metadata| try appendExperimentalDeltaScanBlocks(
             alloc,
             writer,
             generation,
@@ -45763,10 +45796,19 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
         // growing row chain, evict every retained immutable segment. Keep
         // the captured WAL and application caches intact in both profiles.
         pub fn coldBase(idx: *HBCIndex, through: usize, chain: bool) !device_io.Device {
+            return evictFiles(idx, through, chain, "evicted");
+        }
+
+        pub fn evictFiles(idx: *HBCIndex, through: usize, chain: bool, comptime tag: []const u8) !device_io.Device {
             if (comptime builtin.os.tag != .linux) return error.RequiresLinux;
             const gen = idx.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoGeneration;
             defer gen.release();
             const root = experimentalPostingRootState(gen) orelse return error.NoGeneration;
+            // An exact-sequence read activation may leave the writer unopened.
+            // Acquire it outside the timed eviction interval, as a subsequent
+            // append would, then verify it names the pinned segment chain.
+            if (idx.experimental_posting_write_store == null)
+                idx.experimental_posting_write_store = try idx.openExperimentalPostingStore();
             const store = &idx.experimental_posting_write_store.?;
             const checkpoint = root.peer_checkpoint orelse return error.WrongCheckpointBoundary;
             const current = store.checkpoint orelse return error.WrongCheckpointBoundary;
@@ -45784,7 +45826,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 const mapping = segment.mappedBytes() orelse return error.MissingMappedBase;
                 try file.sync(std.testing.io);
                 const pages = try device_io.evictSyncedFixture(idx.alloc, file, mapping);
-                std.debug.print("checkpoint_evicted through={} pages={} bytes={} segment={}\n", .{ through, pages, mapping.len, i });
+                std.debug.print("checkpoint_" ++ tag ++ " through={} pages={} bytes={} segment={}\n", .{ through, pages, mapping.len, i });
             }
             return try device_io.Device.baseline() orelse error.MissingBenchmarkDevice;
         }
@@ -45794,7 +45836,8 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             const kind: ExperimentalPostingCheckpointKind = if (layout == .full) .full else .delta;
             const cold_chain = layout == .delta and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN");
             const transition = layout == .rows and platform.env.getenvBool("ANTFLY_BENCH_ROW_TRANSITION") and idx.experimental_posting_write_store.?.deltaSegmentCount() == 3;
-            const initial = if (cold_chain or transition or (collapse and platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN")))
+            const cold_suffix = layout == .delta and platform.env.getenvBool("ANTFLY_BENCH_COLD_SUFFIX");
+            const initial = if (cold_chain or transition or cold_suffix or (collapse and platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN")))
                 try coldBase(idx, through, true)
             else if ((layout == .delta or (layout == .rows and idx.test_row_promotion_limit != null)) and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE"))
                 try coldBase(idx, through, false)
@@ -45826,7 +45869,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             if (initial) |first| {
                 const last_io = try device_io.Device.sample() orelse return error.MissingBenchmarkDevice;
                 const delta = try last_io.difference(first);
-                if (delta.reads == 0 or delta.bytes == 0) return error.MissingColdBaseReads;
+                if (!cold_suffix and (delta.reads == 0 or delta.bytes == 0)) return error.MissingColdBaseReads;
                 if (collapse) {
                     var prior = first;
                     for (phase_io ++ [_]?device_io.Device{last_io}, [_][]const u8{ "overlay", "topology", "scans", "directory", "seal_readers_publish" }) |sample, name| {
