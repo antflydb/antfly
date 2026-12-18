@@ -1,0 +1,229 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Kill elected processes in a private loopback Raft cluster with durable roots."""
+
+import base64
+import hmac
+import json
+import os
+import secrets
+import time
+from pathlib import Path
+
+import pytest
+import requests
+from conftest import (
+    ANTFLY_PUBLIC_API_ROOT,
+    AUTH_BOOTSTRAP_PASSWORD,
+    DEFAULT_ANTFLY_BIN,
+    antfly_public_api_url,
+    resolve_binary_path,
+)
+from e2e_scheduler import e2e_resource
+from helpers import wait_until
+from test_backup_restore import (
+    ThreeByThreeBackupCluster,
+    _create_cluster_table_when_admitted,
+    _seed_cluster_docs_when_writable,
+)
+
+
+class TenantCluster(ThreeByThreeBackupCluster):
+    auth_enabled = True
+
+    def _data_command(self, index):
+        return [*super()._data_command(index), "--auth", "true"]
+
+
+@pytest.fixture
+@e2e_resource("antfly_process")
+def tenant_cluster(request, monkeypatch):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    if not Path(binary).is_file():
+        pytest.skip("build antfly for the six-process tenant test")
+    monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
+    monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_SECRET", secrets.token_hex(32))
+    monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_ISSUER", "tenant-e2e")
+    cluster = TenantCluster(binary)
+    try:
+        yield cluster
+    finally:
+        report = getattr(request.node, "rep_call", None)
+        cluster.stop(test_failed=bool(report and report.failed))
+
+
+def _encode(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _headers(tenant):
+    now = int(time.time())
+    claims = {
+        "iss": "tenant-e2e",
+        "sub": "reader",
+        "principal_kind": "user",
+        "aud": "antfly:tenant",
+        "auth_revision": 1,
+        "iat": now,
+        "exp": now + 120,
+        "metadata": {"tenant_id": tenant, "tenant_ids": [tenant]},
+        "operations": ["read"],
+        "tables": ["tenant_reference"],
+    }
+    payload = (
+        _encode(b'{"alg":"HS256","typ":"JWT"}')
+        + "."
+        + _encode(json.dumps(claims).encode())
+    )
+    signature = hmac.digest(
+        os.environ["ANTFLY_TRUSTED_PRINCIPAL_SECRET"].encode(),
+        payload.encode(),
+        "sha256",
+    )
+    return {"X-Antfly-Trusted-Principal": payload + "." + _encode(signature)}
+
+
+def _stop(cluster, metadata, index):
+    proc = (cluster.metadata_procs if metadata else cluster.data_procs)[index]
+    assert proc.poll() is None
+    proc.kill()
+    proc.wait(timeout=10)
+
+
+def test_tenant_quota_process_loss(tenant_cluster):
+    c = tenant_cluster
+    key = "v1/" + _encode(b"alpha") + "/" + _encode(b"trusted:tenant-e2e:reader")
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(
+            c, admin, "tenant_grants", {"num_shards": 1}
+        )
+        _seed_cluster_docs_when_writable(
+            c,
+            admin,
+            "tenant_grants",
+            {key: {"enabled": True, "revision": 1, "audience_id": "red"}},
+        )
+    table_id = c.table_ids["tenant_grants"]
+    # Pin the real table identity before starting any tenant traffic.
+    config = json.loads(c.config_path.read_text())
+    config["enable_auth"] = True
+    config["tenant_isolation"] = {
+        "tables": [],
+        "grants_table_id": table_id,
+        "cluster_quota": {
+            "concurrent": 1,
+            "lease_ms": 60000,
+            "requests_per_minute": 60,
+        },
+    }
+    c.config_path.write_text(json.dumps(config))
+    for metadata in (False, True):
+        for index in range(3):
+            _stop(c, metadata, index)
+            c.restart_crashed_node(metadata=metadata, index=index)
+            assert c.metadata_stable_leader_id(timeout_s=30)
+            assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    urls = [
+        antfly_public_api_url(url, root=ANTFLY_PUBLIC_API_ROOT)
+        for url in c.metadata_admin_urls
+    ]
+
+    observed_version = None
+
+    def verify(index):
+        nonlocal observed_version
+
+        # No tables are classified for tenant reads. A constant SELECT
+        # exercises admission and result release without exposing the ledger.
+        def probe(tenant):
+            return requests.post(
+                urls[index] + "/sql",
+                headers=_headers(tenant),
+                json={"statement": "SELECT 1 AS ok"},
+                timeout=15,
+            )
+
+        before = time.monotonic()
+        while True:
+            response = probe("alpha")
+            if response.status_code == 200:
+                break
+            assert response.status_code == 503 and time.monotonic() - before < 30, (
+                response.status_code,
+                response.text[:400],
+            )
+            time.sleep(0.2)
+        assert response.json()["rows"] == [["1"]], response.text[:400]
+        hidden = probe("beta")
+        assert hidden.status_code == 403 and "rows" not in hidden.json(), hidden.text[
+            :400
+        ]
+
+        # Verify the reservation actually committed, and its slot was
+        # released through the elected group, independently of the SQL result.
+        ledger = requests.get(
+            c.metadata_public_urls[index]
+            + "/tables/tenant_grants/documents/q1%2F"
+            + _encode(b"alpha"),
+            timeout=10,
+        )
+        assert ledger.status_code == 200, (ledger.status_code, ledger.text[:150])
+        value = ledger.json()
+        version = int(ledger.headers["X-Antfly-Version"])
+        assert (
+            version > 0
+            and version != observed_version
+            and value["requests"] >= 1
+            and value["slots"] == []
+        )
+        observed_version = version
+
+    leader = c.metadata_stable_leader_id(timeout_s=30)
+    assert leader
+    group = next(
+        int(row["group_id"])
+        for row in c.metadata_snapshot(leader - 1)["ranges"]
+        if int(row["table_id"]) == table_id
+    )
+    old = int(c.wait_for_group_leader(group)["leader_store_id"])
+    verify(leader - 1)
+    _stop(c, False, old - 4)
+
+    def successor():
+        return next(
+            (
+                int(s["leader_store_id"])
+                for s in c.metadata_snapshot(leader - 1)["merged_group_statuses"]
+                if int(s["group_id"]) == group
+                and s["leader_known"]
+                and int(s["leader_store_id"]) not in (old, 0)
+            ),
+            None,
+        )
+
+    new = wait_until(successor, timeout_s=60)
+    assert new
+    verify(leader - 1)
+    c.restart_crashed_node(metadata=False, index=old - 4)
+    assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    _stop(c, True, leader - 1)
+    next_leader = c.metadata_leader_id(timeout_s=45)
+    assert next_leader and next_leader != leader
+    verify(next_leader - 1)
+    c.restart_crashed_node(metadata=True, index=leader - 1)
+    assert c.metadata_stable_leader_id(timeout_s=45)
+    c.assert_processes_alive()
