@@ -2513,13 +2513,31 @@ const OwnedRead = struct {
                 .id = graph.graph.incarnation,
                 .graph_revision = graph.graph.revision,
             };
-            return .{
+            const read_authority = @import("../execution/read_authority.zig");
+            var policy: Policy = .{
                 .resource = try a.dupe(u8, table.physical_name),
-                .filter = try http.resolveEffectiveRowFilterJson(a, identity, table.physical_name),
+                .filter = try read_authority.filter(a, table, identity),
                 .id = table.id,
                 .schema_version = table.schema_version,
                 .name = if (table.scope) |scope| .{ .database = try a.dupe(u8, scope.database), .namespace = try a.dupe(u8, scope.namespace), .table = try a.dupe(u8, scope.name) } else null,
             };
+            // A base table reached through an owner view is read under the
+            // view's pinned authority, not a direct grant to the caller. Keep
+            // that authority so revalidation checks the same filters again.
+            if (read_authority.context(table)) |value| {
+                var capsule = table;
+                capsule.physical_name = policy.resource;
+                capsule.columns = &.{};
+                capsule.read_authority = try read_authority.clone(a, value);
+                if (policy.name) |name| capsule.scope = .{
+                    .database = name.database.?,
+                    .namespace = name.namespace.?,
+                    .name = name.table,
+                    .revision = table.scope.?.revision,
+                };
+                policy.authority_table = capsule;
+            }
+            return policy;
         }
     };
 
@@ -2682,29 +2700,8 @@ const OwnedRead = struct {
         const policies = try arena.alloc(Policy, if (binding.relation) |relation| relation.scans.len else if (binding.table != null) 1 else 0);
         for (policies, 0..) |*policy, i| {
             const table = if (binding.relation) |relation| relation.scans[i].table else binding.table.?;
-            if (table.graph != null) {
-                policy.* = try Policy.capture(arena, self.identity, table);
-                continue;
-            }
-            policy.* = .{ .resource = try arena.dupe(u8, table.physical_name), .filter = try @import("../execution/read_authority.zig").filter(arena, table, self.identity), .sql_authorization = try @import("../execution/authorization_runtime.zig").transactionIntent(&self.native_adapter, table) };
-            if (@import("../execution/read_authority.zig").context(table)) |value| {
-                var capsule = table;
-                capsule.physical_name = policy.resource;
-                capsule.columns = &.{};
-                capsule.read_authority = try @import("../execution/read_authority.zig").clone(arena, value);
-                if (table.scope) |scope| capsule.scope = .{
-                    .database = try arena.dupe(u8, scope.database),
-                    .namespace = try arena.dupe(u8, scope.namespace),
-                    .name = try arena.dupe(u8, scope.name),
-                    .revision = scope.revision,
-                };
-                policy.authority_table = capsule;
-            }
-            if (table.scope) |scope| {
-                policy.name = .{ .database = try arena.dupe(u8, scope.database), .namespace = try arena.dupe(u8, scope.namespace), .table = try arena.dupe(u8, scope.name) };
-                policy.id = table.id;
-                policy.schema_version = table.schema_version;
-            }
+            policy.* = try Policy.capture(arena, self.identity, table);
+            if (table.graph == null) policy.sql_authorization = try @import("../execution/authorization_runtime.zig").transactionIntent(&self.native_adapter, table);
         }
         self.policies = policies;
         const columns = try arena.alloc(wire.Column, self.stream.context.binding.columns.len);

@@ -532,3 +532,25 @@ test "row-policy coupled schema and ordinary publication recover their committed
         try std.testing.expectEqual(@as(u64, 21), receipt.applied_index);
     }
 }
+
+test "row-policy coupled schema pairs ignore binding history stamps but not row shape" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // SQL-created tables stamp column lineage; a trigger-only change advances
+    // that stamp with the version and must still form a pair.
+    const stamped =
+        \\{"version":2,"x-antfly-column-lineage":{"version":2,"start":0},"storage_mode":"relational","default_type":"row","enforce_types":true,"document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"keyword"}},"required":["id"],"additionalProperties":false}}}}
+    ;
+    var accepted = try pair(a);
+    accepted.after_schema_json = stamped;
+    accepted.after_schema_digest = try typedDigest(a, stamped);
+    _ = try accepted.materialize(a);
+    const widened =
+        \\{"version":2,"x-antfly-column-lineage":{"version":2,"start":0},"storage_mode":"relational","default_type":"row","enforce_types":true,"document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"keyword"},"n":{"type":"keyword"}},"required":["id"],"additionalProperties":false}}}}
+    ;
+    var refused = try pair(a);
+    refused.after_schema_json = widened;
+    refused.after_schema_digest = try typedDigest(a, widened);
+    try std.testing.expectError(error.RowPolicyUnsupported, refused.materialize(a));
+}

@@ -508,6 +508,21 @@ pub const Owner = struct {
         const backing = self.backing;
         backing.destroy(self);
     }
+    /// Trigger expansion is bound to the generations captured here and cannot
+    /// rebind later. Integrity preparation must read a catalog holding them;
+    /// a cached catalog from before TRUNCATE still names the prior table id.
+    pub fn capturedIn(self: *const Owner, records: anytype) bool {
+        for (self.captured) |maybe| {
+            const binding = maybe orelse return false;
+            for (records) |record| {
+                if (std.mem.eql(u8, record.name, binding.name)) {
+                    if (record.table_id != binding.table_id) return false;
+                    break;
+                }
+            } else return false;
+        }
+        return true;
+    }
     pub fn deinit(self: *Owner) void {
         if (self.broker) |broker| broker.deinit();
         self.clearSchemaAbsent();

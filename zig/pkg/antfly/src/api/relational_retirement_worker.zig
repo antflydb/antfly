@@ -90,7 +90,7 @@ const Status = struct { catalog: []const u8, progress: ?[]const u8, owner: [32]u
 fn readStatus(alloc: Allocator, reader: reads.TableReadSource, table: []const u8, start: []const u8, control: Control, include_catalog: bool) !std.json.Parsed(Status) {
     try control.ensureActive();
     const request_json = if (include_catalog) "{\"kind\":\"retirement\",\"mode\":\"status\"}" else "{\"kind\":\"retirement\",\"mode\":\"status\",\"include_catalog\":false}";
-    var response = (try reader.lookup(alloc, table, start, .{ .relational_integrity_jobs_json = request_json, .execution_deadline_ns = control.deadline_ns, .cancellation = control.cancellation }, .read_index)) orelse return error.IntegrityCatalogUnavailable;
+    var response = (try reader.lookup(alloc, table, start, .{ .relational_integrity_jobs_json = request_json, .execution_deadline_ns = control.deadline_ns, .execution_io = control.deadline_io, .cancellation = control.cancellation }, .read_index)) orelse return error.IntegrityCatalogUnavailable;
     defer response.deinit(alloc);
     return std.json.parseFromSlice(Status, alloc, response.json, .{ .allocate = .alloc_always });
 }

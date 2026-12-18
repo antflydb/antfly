@@ -5530,8 +5530,13 @@ test "resolver curation query execution uses ready nodes without loading oversiz
     const prepared = (try store.prepareQuery(template, .{ .id = "oversized-profile", .ptr = &ready, .load = Ready.load, .estimated_bytes = 100000 * 4096, .lookup = .{ .ptr = &ready, .expand = Ready.expand, .seek_node = Ready.seek } }, false)).?;
     defer prepared.release();
     try std.testing.expect(prepared.indexed and prepared.lease == null);
+    var max_capacity: usize = 0;
     for (0..10) |_| {
-        var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+        // Arena nodes grow in place only within the backing page, which is
+        // 16 KiB on Apple silicon and 4 KiB on most Linux; refuse resizes so
+        // the capacity bound is the same everywhere.
+        var no_resize = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
+        var scratch = std.heap.ArenaAllocator.init(no_resize.allocator());
         defer scratch.deinit();
         var page_store = store;
         page_store.a = scratch.allocator();
@@ -5541,10 +5546,11 @@ test "resolver curation query execution uses ready nodes without loading oversiz
         try target.installQueryProjection(scratch.allocator(), prepared.profile_id, "", snapshot.namespace.merges, try encode(scratch.allocator(), snapshot.namespace.state), &.{"entity/a"});
         try std.testing.expectEqualStrings("entity/root", target.alias_index.?.canonical("entity/a"));
         try std.testing.expectEqual(@as(usize, 0), target.query_policy_lease.?.aliases().len);
+        max_capacity = @max(max_capacity, scratch.queryCapacity());
         try std.testing.expect(scratch.queryCapacity() < 32 * 1024);
     }
     try std.testing.expectEqual(@as(usize, 20), ready.calls);
-    std.debug.print("OVERSIZED PROJECTION phases=10 full_profile_loads=0 point_expansions=20\n", .{});
+    std.debug.print("OVERSIZED PROJECTION phases=10 full_profile_loads=0 point_expansions=20 max_request_arena={d}\n", .{max_capacity});
 }
 
 test "resolver curation ready query indexes bound alternating profiles independently of graph cache residency" {

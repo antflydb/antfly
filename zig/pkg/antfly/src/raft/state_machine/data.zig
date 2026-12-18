@@ -116,7 +116,9 @@ pub const DataStateMachine = struct {
     fn isApplyRetryable(_: *anyopaque, _: u64, err: anyerror) bool {
         // Prepared-owner admission may yield before the ordered adapter runs.
         // Both that contract and normalized writer contention are replay-safe.
-        return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending;
+        // A group outside the committed placement (staged, or awaiting its
+        // replica removal) keeps its Ready until placement settles.
+        return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending or err == error.ApplyStoreGroupRetired;
     }
 
     fn retireGroup(ptr: *anyopaque, group_id: raft_engine.core.types.GroupId) void {

@@ -2025,7 +2025,7 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
         .visibility => record.visibility,
         else => 0,
     };
-    const abort_on_version_conflict = record.identity.kind == .session_commit and switch (operation) {
+    const abort_on_definite_vote = record.identity.kind == .session_commit and switch (operation) {
         .vote, .vote_ordinary, .vote_capture, .vote_dag_source, .vote_dag_authority => true,
         else => false,
     };
@@ -2048,7 +2048,7 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
             // A definite no vote closes this preparing revision. Publish it
             // before another batch can consume the deadline. Lost replies
             // alone may hide a successful vote.
-            if (abort_on_version_conflict and err == error.VersionConflict) {
+            if (abort_on_definite_vote and (err == error.VersionConflict or constraintConflict(err) != null)) {
                 const version = try authority.next_version(authority.ptr, record.identity.begin_timestamp);
                 _ = try authority.advance(authority.ptr, a, record, .{ .abort = version });
                 return err;
@@ -3103,10 +3103,11 @@ fn executeMultiTableCommitOnce(
                 abort_on_error = false;
                 return reason;
             }
-            if (participant.source_producer != .unlabelled and err != error.DecisionConflict) {
+            if (options.retain_terminal and participant.source_producer != .unlabelled and err != error.DecisionConflict) {
                 // An older peer can reject the envelope while still exposing
                 // an unlabelled committed record. Plain status is not origin
                 // evidence. Retry BEGIN until the original class is checked.
+                // An ephemeral ID is fresh, so no older execution can exist.
                 abort_on_error = false;
                 return error.CommitDecisionUnknown;
             }
@@ -3160,6 +3161,9 @@ fn executeMultiTableCommitOnce(
             // use this invocation's contact evidence to elide phase two.
             abort_on_error = false;
             try abortParticipantsWithOptions(alloc, worker, txn_id, commit_version, participants.items, participant_ids, if (options.retain_terminal) participants.items.len else 1, fanout_slots, options);
+            // The abort is durable and a fresh ID has no older execution, so
+            // a moved range stays a definite refusal callers can re-prepare.
+            if (!options.retain_terminal and err == error.TopologyChanged) return error.TopologyChanged;
             std.log.warn("transaction begin failed table={s} group_id={} err={s}", .{
                 participant.table_name, participant.group_id, @errorName(err),
             });
@@ -6255,13 +6259,17 @@ fn runAbortFollowerFanout(
     }
 }
 
-fn participantConflict(participant: ParticipantTxn, cause: anyerror) CommitConflict {
-    const reason: ?contract.CommitConflictReason = switch (cause) {
+pub fn constraintConflict(cause: anyerror) ?contract.CommitConflictReason {
+    return switch (cause) {
         error.UniqueConstraintViolation => .unique_constraint_violation,
         error.ForeignKeyParentMissing => .foreign_key_parent_missing,
         error.ForeignKeyReferenced => .foreign_key_referenced,
         else => null,
     };
+}
+
+fn participantConflict(participant: ParticipantTxn, cause: anyerror) CommitConflict {
+    const reason = constraintConflict(cause);
     if (reason != null or participant.integrity.items.len != 0 or participant.integrity_commands.items.len != 0 or participant.relational_activation != null or participant.relational_retirement != null or participant.relational_index_maintenance != null) return .{
         .table_name = participant.table_name,
         .key = "",
@@ -8287,6 +8295,7 @@ fn consumerTests() type {
             const Recorder = struct {
                 reject_origin: bool = false,
                 ambiguous_labelled_begin: bool = false,
+                topology_changed_begin: bool = false,
                 status_calls: usize = 0,
                 begins: std.ArrayListUnmanaged(u64) = .empty,
                 prepares: std.ArrayListUnmanaged(u64) = .empty,
@@ -8314,7 +8323,7 @@ fn consumerTests() type {
 
                 fn worker(self: *@This()) ParticipantWorker {
                     return .{
-                        .supports_transaction_producers = self.ambiguous_labelled_begin,
+                        .supports_transaction_producers = self.ambiguous_labelled_begin or self.topology_changed_begin,
                         .ptr = self,
                         .vtable = &.{
                             .begin_group = begin,
@@ -8330,6 +8339,7 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (self.reject_origin) return error.SourceTransactionIdentityConflict;
                     if (self.ambiguous_labelled_begin) return error.UnexpectedHttpStatus;
+                    if (self.topology_changed_begin) return error.TopologyChanged;
                     try std.testing.expectEqual(@as(usize, if (self.includes_audit) 3 else 2), req.participants.len);
                     if (self.includes_audit) {
                         try std.testing.expectEqualStrings("table2:00000004:docs:7002", req.participants[0]);
@@ -8442,6 +8452,20 @@ fn consumerTests() type {
                     try std.testing.expectEqual(@as(usize, 0), ambiguous.status_calls);
                     try std.testing.expectEqual(@as(usize, 0), ambiguous.prepares.items.len);
                     try std.testing.expectEqual(@as(usize, 0), ambiguous.resolves.items.len);
+                }
+                {
+                    // A fresh ephemeral ID has no older execution, so a moved
+                    // range stays a definite refusal after the abort instead
+                    // of an unknown outcome; a stable retained ID still
+                    // probes its origin.
+                    var moved: Recorder = .{ .topology_changed_begin = true };
+                    defer moved.deinit(a);
+                    try std.testing.expectError(error.TopologyChanged, executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), moved.worker(), @splat(30), 10, 11, &labelled, .write, null, .{}));
+                    try std.testing.expectError(error.CommitDecisionUnknown, executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), moved.worker(), @splat(31), 10, 11, &labelled, .write, null, .{ .retain_terminal = true }));
+                    try std.testing.expectEqual(@as(usize, 0), moved.prepares.items.len);
+                    // Only the fresh attempt aborts its coordinator.
+                    try std.testing.expectEqual(@as(usize, 1), moved.resolves.items.len);
+                    try std.testing.expectEqual(db_mod.types.TxnStatus.aborted, moved.resolves.items[0].status);
                 }
                 var untouched = Recorder{};
                 defer untouched.deinit(a);
@@ -10417,9 +10441,9 @@ test "distributed txn external coordinator freezes authority and resumes every l
         try std.testing.expectEqual(external_registry.Phase.retired, recovered.phase);
         try std.testing.expectEqual(.aborted, recovered.decision.?.status);
     }
-    {
-        var rejected: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest }, .vote_failures = .{ error.VersionConflict, error.ConnectionResetByPeer } };
-        try std.testing.expectError(error.VersionConflict, preparation.prepare(a, rejected.worker(), rejected.authority(), session_identity, .{}));
+    for ([_]anyerror{ error.VersionConflict, error.UniqueConstraintViolation, error.ForeignKeyParentMissing, error.ForeignKeyReferenced }) |failure| {
+        var rejected: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest }, .vote_failures = .{ failure, error.ConnectionResetByPeer } };
+        try std.testing.expectError(failure, preparation.prepare(a, rejected.worker(), rejected.authority(), session_identity, .{}));
         try std.testing.expectEqual(@as(usize, 1), rejected.votes);
         try std.testing.expectEqual(.aborted, rejected.record.decision.?.status);
     }

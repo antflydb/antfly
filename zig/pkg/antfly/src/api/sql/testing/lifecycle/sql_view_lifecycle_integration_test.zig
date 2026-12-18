@@ -25,7 +25,7 @@ fn execute(ctx: *fixture.Context, statement: []const u8, reader: bool) !@import(
     var authenticated = ctx.*;
     authenticated.headers = if (reader) ctx.reader_headers else ctx.admin_headers;
     authenticated.base = ctx.metadata_uri;
-    return client.execute(&authenticated, statement, .read) catch |err| {
+    return client.execute(&authenticated, statement, if (reader) .read else .write_admission) catch |err| {
         std.debug.print("view SQL transport failure err={s} sql={s}\n", .{ @errorName(err), statement });
         return err;
     };

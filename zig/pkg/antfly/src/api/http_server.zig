@@ -141,6 +141,9 @@ const internal_group_operations = @import("internal_group_operations.zig");
 const contextual_operations = @import("contextual_operations.zig");
 const http_route_helpers = @import("http_route_helpers.zig");
 var batch_conflict_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
+/// Public batches re-prepare a definite moved-range BEGIN refusal this often.
+const public_batch_topology_attempts: u8 = 3;
+const public_batch_topology_retry_ns: u64 = 10 * std.time.ns_per_ms;
 var batch_backpressure_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
 const transactions_api = @import("transactions.zig");
 const docstore_mod = if (builtin.is_test) @import("antfly_local_sources").storage_docstore else struct {};
@@ -6924,7 +6927,13 @@ pub const ApiHttpServer = struct {
         const table = for (snapshot.tables) |entry| {
             if (entry.table_id == owner_range.table_id) break entry.name;
         } else return;
-        const control = (try reader.lookup(a, table, "control", .{}, .read_index)) orelse return;
+        // Upkeep probes each table for a memory space without a principal.
+        // A row-policy table refuses that read; it is not a space this
+        // probe can maintain, so skip it rather than fail the job each pass.
+        const control = (reader.lookup(a, table, "control", .{}, .read_index) catch |err| switch (err) {
+            error.RowPolicyAuthenticationRequired, error.RowPolicyDenied => return,
+            else => return err,
+        }) orelse return;
         const control_json = module.engine.decodeRow(a, control.json) catch return;
         const state = std.json.parseFromSliceLeaky(module.memory.types.State, a, control_json, .{}) catch return;
         if (state.space.len == 0) return;
@@ -16991,7 +17000,7 @@ pub const ApiHttpServer = struct {
         defer if (raw) |owner| owner.deinit();
         const incoming = if (raw) |owner| owner.tables else tables;
         if (raw) |owner| preparation_request = owner.context;
-        const selected = (self.selectIntegritySnapshot(alloc, incoming, request) catch |err| return raw_api.captureFailure(.select_integrity, err)) orelse {
+        const selected = (self.selectIntegritySnapshot(alloc, incoming, raw, request) catch |err| return raw_api.captureFailure(.select_integrity, err)) orelse {
             if (hasRowPolicyWritePrincipal(request)) return error.RowPolicyCatalogChanged;
             var prepared: integrity.Prepared = .{ .arena = std.heap.ArenaAllocator.init(alloc), .tables = incoming };
             errdefer prepared.deinit();
@@ -17146,7 +17155,7 @@ pub const ApiHttpServer = struct {
         coordinated: bool,
     };
 
-    pub fn selectIntegritySnapshot(self: *ApiHttpServer, alloc: std.mem.Allocator, tables: []const distributed_txn.TableCommitRequest, request: api_operation.RequestContext) !?IntegritySnapshotSelection {
+    pub fn selectIntegritySnapshot(self: *ApiHttpServer, alloc: std.mem.Allocator, tables: []const distributed_txn.TableCommitRequest, triggers: ?*const @import("sql/triggers/raw.zig").Owner, request: api_operation.RequestContext) !?IntegritySnapshotSelection {
         const integrity = @import("antfly_local_sources").api_relational_integrity_commit;
         var snapshot_opt = try self.source.cachedAdminSnapshot();
         if (snapshot_opt == null) snapshot_opt = try self.source.adminSnapshot();
@@ -17157,6 +17166,13 @@ pub const ApiHttpServer = struct {
             return null;
         };
         errdefer self.source.freeAdminSnapshot(&snapshot);
+        if (triggers) |owner| if (!owner.capturedIn(snapshot.tables)) {
+            // Trigger effects cannot rebind after a PreparedGenerationChanged
+            // preparation, so prepare them against the captured generation.
+            const authoritative = try self.authoritativeIntegritySnapshot(request);
+            self.source.freeAdminSnapshot(&snapshot);
+            snapshot = authoritative;
+        };
         var coordinated = integrity.metadataRequiresCoordination(alloc, snapshot.tables, tables) catch |err| blk: {
             if (err != error.PreparedGenerationChanged) return err;
             const authoritative = try self.authoritativeIntegritySnapshot(request);
@@ -17249,7 +17265,7 @@ pub const ApiHttpServer = struct {
         defer if (raw) |owner| owner.deinit();
         const incoming = if (raw) |owner| owner.tables else tables;
         if (raw) |owner| preparation_request = owner.context;
-        const selected = (self.selectIntegritySnapshot(alloc, incoming, request) catch |err| return raw_api.captureFailure(.select_integrity, err)) orelse {
+        const selected = (self.selectIntegritySnapshot(alloc, incoming, raw, request) catch |err| return raw_api.captureFailure(.select_integrity, err)) orelse {
             if (raw != null) {
                 retained_preparation.* = .{ .arena = std.heap.ArenaAllocator.init(alloc), .tables = incoming };
                 raw_api.finishPreparation(&raw, &retained_preparation.*.?) catch |err| return raw_api.captureFailure(.finish, err);
@@ -17444,7 +17460,20 @@ pub const ApiHttpServer = struct {
         defer if (retained_preparation) |*prepared| prepared.deinit();
         db_mod.types.write_stall_trace.phase(stall_batch, "public_commit");
         if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=commit", .{id});
-        const outcome = (self.commitPublicTableBatchWithIntegrity(alloc, source, &tables, req.sync_level, request, &retained_preparation) catch |err| switch (err) {
+        var attempt: u8 = 0;
+        const batch_result: anyerror!?distributed_txn.CommitOutcome = while (true) : (attempt += 1) {
+            const result = self.commitPublicTableBatchWithIntegrity(alloc, source, &tables, req.sync_level, request, &retained_preparation);
+            // A moving range refuses before any commit decision and the
+            // attempt is aborted. Re-prepare against the current topology;
+            // a transition that outlasts these retries is still a definite,
+            // retryable refusal rather than a data conflict.
+            if (result) |_| break result else |err| if (err != error.TopologyChanged) break result else if (attempt + 1 >= public_batch_topology_attempts) break error.IntegrityTopologyBusy;
+            if (retained_preparation) |*prepared| prepared.deinit();
+            retained_preparation = null;
+            try ensureTableOperationActive(request);
+            sleepNs(public_batch_topology_retry_ns << @intCast(attempt));
+        };
+        const outcome = (batch_result catch |err| switch (err) {
             error.GraphCycle, error.TransactionPrepareAbortedGraphCycle => return error.GraphCycle,
             error.GraphConstraintCapacity, error.TransactionPrepareAbortedGraphCapacity => return error.GraphConstraintCapacity,
             error.GraphConstraintNotReady, error.GraphConstraintBusy, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged, error.TransactionPrepareAbortedGraphUnavailable => return error.GraphConstraintNotReady,

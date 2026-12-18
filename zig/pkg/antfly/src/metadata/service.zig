@@ -25966,7 +25966,9 @@ test "metadata http service catalog cache is independent from volatile projectio
     try std.testing.expectEqual(live_raft.votes_rejected, fallback_status.metadata_raft_votes_rejected);
     try std.testing.expectEqual(live_raft.votes_unknown, fallback_status.metadata_raft_votes_unknown);
 
-    var large_schema: [65536]u8 = @splat(' ');
+    // Leave headroom for variable-width status fields in the 10x wire
+    // size check. With 64 KiB, a few extra decimal digits flip the result.
+    var large_schema: [72 * 1024]u8 = @splat(' ');
     large_schema[0] = '{';
     large_schema[1] = '}';
     const table_receipt = try svc.proposeTransitionCommandWithReceipt(.{ .upsert_table = .{ .table_id = 777, .name = "compact-view", .schema_json = &large_schema } });
@@ -25992,9 +25994,9 @@ test "metadata http service catalog cache is independent from volatile projectio
     defer std.testing.allocator.free(peers_bytes);
     const planning_bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, planning_view, .{});
     defer std.testing.allocator.free(planning_bytes);
+    std.debug.print("compact-view bytes full={d} peers={d} planning={d}\n", .{ full_bytes.len, peers_bytes.len, planning_bytes.len });
     try std.testing.expect(peers_bytes.len * 10 < full_bytes.len);
     try std.testing.expect(planning_bytes.len * 10 < full_bytes.len);
-    std.debug.print("compact-view bytes full={d} peers={d} planning={d}\n", .{ full_bytes.len, peers_bytes.len, planning_bytes.len });
 
     // Teardown closes callback admission permanently. A concurrent catalog
     // reader must observe cancellation instead of silently proceeding after

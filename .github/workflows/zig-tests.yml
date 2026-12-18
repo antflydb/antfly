@@ -1667,6 +1667,16 @@ jobs:
           antfly-integration-test -Dstrip=true
           --maxrss ${{ steps.cpus.outputs.max_rss }}
 
+      # Every selection of a test binary built above that no other gate runs:
+      # focused suites that would otherwise never reach CI.
+      - name: Run gated test selections
+        working-directory: zig
+        run: >-
+          taskset -c ${{ steps.cpus.outputs.list }}
+          python3 tools/run_bounded_zig_build.py --zig zig -- build
+          antfly-gated-selections-test -Dstrip=true
+          --maxrss ${{ steps.cpus.outputs.max_rss }}
+
       # Recall datasets are hash-pinned in zig/testdata/vectorsets.manifest.json
       # and cached on the runner PVC, so they download once per manifest.
       - name: Run Zig recall conformance
