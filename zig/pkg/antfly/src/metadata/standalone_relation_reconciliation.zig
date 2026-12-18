@@ -44,7 +44,7 @@ pub const Coordinator = struct {
             self.next_round_at_ns = now_ns +| worker.round_interval_ns;
         }
         try store.expireRelationPublicationProofs(now_ns);
-        const activation: protocol.Activation = .{
+        var activation: protocol.Activation = .{
             // Standalone has one binary and one metadata/data membership.
             // Advertise its current decoder cohort, not the original relation
             // mutation floor: later view, role-default and sequence records
@@ -57,6 +57,18 @@ pub const Coordinator = struct {
             .membership_fingerprint = @import("reallocation_request.zig").membershipFingerprint(&.{node_id}),
         };
         const admitted = try store.topologyActivation(group);
+        // The physical owner resumes an interrupted registration after this
+        // startup barrier acquires its catalog cut. Keep the previous proof
+        // policy until that exact cursor finishes under its original lease
+        // requirements. Fresh admission runs only after the upgrade below.
+        if (admitted) |prior| {
+            if (!@import("hybrid_proof.zig").Policy.native_reporter.active(prior.version)) {
+                if (try store.standaloneNativeOwnerBinding(group)) |owner| {
+                    if (try store.nativeReporterRestartProgress(group, owner.store_id) != null)
+                        activation.version = prior.version;
+                }
+            }
+        }
         if (admitted == null or !admitted.?.satisfies(activation)) {
             const bytes = try std.json.Stringify.valueAlloc(alloc, activation, .{});
             defer alloc.free(bytes);

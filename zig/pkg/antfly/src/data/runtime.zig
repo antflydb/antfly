@@ -35053,7 +35053,7 @@ pub const DataServer = struct {
             defer self.reporter_incarnation_mutex.unlock();
             break :blk self.native_reporter_registration orelse return error.StoreRegistrationRequired;
         };
-        if (!std.mem.eql(u8, &try pinned.message(), &try request.message())) return error.StoreRootEnrollmentChanged;
+        if (!std.meta.eql(pinned, request)) return error.StoreRootEnrollmentChanged;
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         const physical = try @import("antfly_local_sources").storage_db_root_identity.load(self.alloc, io, self.write_source.replica_root_dir);

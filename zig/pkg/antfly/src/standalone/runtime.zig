@@ -2744,6 +2744,17 @@ const LocalStandaloneMetadata = struct {
             try self.applyNativeRestartStep(.{ .request = progress.request, .progress = progress.digest }, context, cancellation);
             try io.sleep(.fromNanoseconds(1), .awake);
         }
+        // Startup may have deferred activation for the predecessor's
+        // durable cursor. Upgrade before signing any fresh reporter.
+        const policy = @import("../metadata/hybrid_proof.zig").Policy.native_reporter;
+        const group = group_ids.main_metadata_group_id;
+        if (!policy.active(((try store.topologyActivation(group)) orelse return error.TableTopologyProtocolUpgradeRequired).version)) {
+            try context.ensureActive();
+            if (cancellation) |token| try token.check();
+            _ = try self.reconcileRelationsRound(.startup);
+            if (!policy.active(((try store.topologyActivation(group)) orelse return error.TableTopologyProtocolUpgradeRequired).version))
+                return error.IndexBuildPending;
+        }
         try context.ensureActive();
         if (cancellation) |token| try token.check();
         try store.flushHotStandbyOutbox();
@@ -15042,6 +15053,8 @@ test "standalone native startup activates actual root and fresh reporter after i
         try std.testing.expectEqual(revision, try metadata.lifecycle_store.?.standaloneRevision());
         if (previous) |prior| {
             try std.testing.expectEqualDeep(prior.identity, current.request.identity);
+            try std.testing.expect(prior.reporter_mldsa87 == null and current.request.reporter_mldsa87 != null);
+            try std.testing.expectEqual(@import("../metadata/topology_protocol.zig").current_version, (try metadata.lifecycle_store.?.topologyActivation(group_ids.main_metadata_group_id)).?.version);
             try std.testing.expect(current.request.reporter_incarnation != prior.reporter_incarnation);
             try std.testing.expect(current.request.reporter_incarnation != interrupted_reporter);
             try std.testing.expectEqual(interrupted_reporter, current.request.expected_reporter_incarnation.?);
@@ -15054,6 +15067,24 @@ test "standalone native startup activates actual root and fresh reporter after i
             if (interrupted.reporter_incarnation == 0) interrupted.reporter_incarnation = 1;
             interrupted_reporter = interrupted.reporter_incarnation;
             const signing = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, std.testing.io, root);
+            // Model a predecessor with an enrolled ML-DSA key whose reporter
+            // cursor was written before hybrid admission was activated.
+            const store = metadata.lifecycle_store.?;
+            const group = group_ids.main_metadata_group_id;
+            var prior_activation = (try store.topologyActivation(group)).?;
+            prior_activation.version = @import("../metadata/hybrid_proof.zig").Policy.native_reporter.version() - 1;
+            {
+                var txn = try store.store.beginWriteTxn();
+                errdefer txn.abort();
+                var key_buf: [160]u8 = undefined;
+                try txn.put(try @import("../metadata/topology_protocol.zig").activationKey(&key_buf, group), try std.json.Stringify.valueAlloc(scratch, prior_activation, .{}));
+                try txn.commit();
+            }
+            const enrollment_http = @import("../api/store_root_enrollment_http.zig");
+            var pq = try @import("antfly_local_sources").storage_db_root_signing_identity.preparePqIdentity(a, std.testing.io, root);
+            defer std.crypto.secureZero(u8, &pq.seed);
+            const envelope = try std.json.parseFromSliceLeaky(enrollment_http.Request, scratch, try enrollment_http.encodePqEnrollmentAlloc(scratch, interrupted.identity, signing, pq), .{});
+            try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, try envelope.toDomain(), .{}) });
             interrupted = try interrupted.sign(signing);
             const observed = try metadata.lifecycle_store.?.observeStandaloneNativeReporter(group_ids.main_metadata_group_id, interrupted);
             try metadata.lifecycle_store.?.updateStandaloneCatalog(group_ids.main_metadata_group_id, observed.revision, .{ .native_restart = .{ .request = interrupted, .expected = observed } });
