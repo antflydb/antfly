@@ -1646,6 +1646,64 @@ def checkpoint_work(path):
     }
 
 
+def effort_query_order(raw, order):
+    """Restore the original query positions in legacy pass-ordered receipts."""
+    if order == "query_v1":
+        return raw
+    if order != "pass_v0":
+        raise ValueError("unknown effort sample order")
+    # Legacy writers appended each effort's results as they executed
+    # (turn, query) with effort index (turn + query) % 3.
+    result = {}
+    for j, key in enumerate(("0.50", "0.55", "0.60")):
+        rows = raw[key]
+        positions = [
+            i for turn in range(3) for i in range((j - turn) % 3, len(rows), 3)
+        ]
+        aligned = [None] * len(rows)
+        for i, row in zip(positions, rows, strict=True):
+            aligned[i] = row
+        result[key] = aligned
+    return result
+
+
+def replacement_drift(base, trial):
+    """Count changes at default effort without exporting per-query digests."""
+    a, b = base["_ranking_proof"], trial["_ranking_proof"]
+    pairs = list(zip(a["before"], b["before"], a["after"], b["after"], strict=True))
+    check(bool(pairs), "empty replacement comparison")
+    out = {
+        "queries": len(pairs),
+        "stable_in_both_but_different": sum(
+            x == u and y == v and x != y for x, y, u, v in pairs
+        ),
+        "changed_on_either_restart": sum(x != u or y != v for x, y, u, v in pairs),
+    }
+    # The default-effort sweep runs after restart. Counts at other efforts
+    # cannot be joined to these digests.
+    if "_default_hits" in base and "_default_hits" in trial:
+        aligned = list(
+            zip(pairs, base["_default_hits"], trial["_default_hits"], strict=True)
+        )
+        check(
+            all(u != v or left == right for (_, _, u, v), left, right in aligned),
+            "same ordered results have different hit counts",
+        )
+        for j, label in enumerate(("recall_at_10", "recall_at_100")):
+            changes = [right[j] - left[j] for _, left, right in aligned]
+            out[label] = {
+                "gained": sum(d > 0 for d in changes),
+                "lost": sum(d < 0 for d in changes),
+                "net_hits": sum(changes),
+                "min_hit_delta": min(changes),
+                "max_hit_delta": max(changes),
+            }
+        out["different_ordered_results_equal_hit_counts"] = sum(
+            u != v and left == right for (_, _, u, v), left, right in aligned
+        )
+    return out
+
+
 def paired_effort(raw):
     """Resample whole query pairs, keeping the same draws for both cutoffs."""
     import numpy as np
@@ -3605,11 +3663,17 @@ def read(root, device, *, replay_probe=False):
     if "effort_sweep" in r:
         raw = load("effort.json")
         check(set(raw) == {"0.50", "0.55", "0.60"}, "unexpected effort sweep")
+        # Verify the original receipt before correcting legacy pairings.
+        original = effort_summary({float(k): rows for k, rows in raw.items()}, 1000)
+        check(original == r["effort_sweep"], "effort mismatch")
+        order = r.get("effort_sample_order", "pass_v0")
+        raw = effort_query_order(raw, order)
+        metrics["effort_sample_order_read"] = order
         metrics["effort_sweep"] = effort_summary(
             {float(k): rows for k, rows in raw.items()}, 1000
         )
-        check(metrics["effort_sweep"] == r["effort_sweep"], "effort mismatch")
         metrics["paired_effort"] = paired_effort(raw)
+        r["_default_hits"] = [(h10, h100) for _, h10, h100 in raw["0.50"]]
     if "replacement_rankings" in r:
         per_query = load("restart-rankings.json")
         ranking = restart_rankings(
@@ -5473,6 +5537,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     else "checkpoint_policy_not_exercised"
                 )
         if "_ranking_proof" in base and "_ranking_proof" in r:
+            report["replacement_drift_vs_shipping"] = replacement_drift(base, r)
             report["replacement_changes_vs_shipping"] = {
                 phase: sum(
                     a != b

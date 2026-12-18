@@ -353,7 +353,11 @@ class Revisions(unittest.TestCase):
                 rev,
                 "read",
                 side_effect=[
-                    ({"_ranking_proof": [x]}, {"effort_sweep": {}}) for x in (1, 2)
+                    (
+                        {"_ranking_proof": {"before": [x], "after": [x]}},
+                        {"effort_sweep": {}},
+                    )
+                    for x in (1, 2)
                 ],
             ),
             patch.object(
@@ -366,6 +370,9 @@ class Revisions(unittest.TestCase):
             ),
         ):
             result = rev.compare(Path("a"), "a", Path("b"), "b")
+        self.assertEqual(
+            result["replacement_drift_vs_base"]["stable_in_both_but_different"], 1
+        )
         for k in (
             "steady_state_within_budget",
             "ingestion_within_budget",

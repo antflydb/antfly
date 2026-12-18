@@ -28,6 +28,7 @@ from vdb_compare import (
     paired_warm_p95,
     read,
     recovery_evidence,
+    replacement_drift,
     serving_progress_review,
     verified_cap,
 )
@@ -296,6 +297,7 @@ def compare(base_path, base_sha, pr_path, pr_sha):
         "base": a,
         "pr": b,
         "ordered_equal": same,
+        "replacement_drift_vs_base": replacement_drift(runs[0][0], runs[1][0]),
         "pr_over_base": ratios,
         "both_valid": all(
             x["passed"] and not x["watchdogs"] and not x["errors"] and not x["skips"]

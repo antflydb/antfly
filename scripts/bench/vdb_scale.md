@@ -3394,6 +3394,49 @@ p95 and serial throughput, then check concurrent serving before changing
 the policy. Preserve monotonic effort, explicit and implicit 0.50 parity,
 and exhaustive coverage at 1.0.
 
+New receipts declare `effort_sample_order=query_v1`. Earlier drivers
+appended samples in execution order even though the restart digests were
+already in query order. For these unmarked receipts the comparator first
+verifies the original summary, then inverts the three-pass rotation before
+computing paired statistics. Use the corrected comparison for win counts
+and paired confidence intervals. Per-effort aggregate recall and latency
+percentiles are unaffected. Keep the original receipt intact.
+
+`replacement_drift_vs_shipping` separates cross-arm differences stable
+through both restarts from within-arm restart changes. It also reports
+query-level gains and losses against the common oracle at effort 0.50.
+Equal counts at both cutoffs do not establish equal hit membership.
+On the 1M + 250K asynchronous runs at `37e6297d2a`, 132 of 1,000
+ordered top-100 lists differed between shipping and planned reads, with
+zero changes across either restart. At depth 100 the planned arm gained
+hits on 69 queries and lost hits on 54. This fails the storage equivalence
+gate even though the net change was +21 hits out of 100,000.
+
+### Isolate checkpoint timing from replay grouping
+
+Run the focused fixture from `zig/` on each branch.
+
+```sh
+zig build install-checkpoint-layout-bench
+ANTFLY_BENCH_CHECKPOINT_SCHEDULES=1 ANTFLY_BENCH_DB_POLICY=1 \
+ANTFLY_BENCH_SYNTHETIC_DIMS=1536 ANTFLY_BENCH_SYNTHETIC_ROWS=2048 \
+ANTFLY_BENCH_SCHEDULE_BATCH=32 zig-out/bin/checkpoint-layout-bench \
+  --suite-filter 'segmented HBC compares checkpoint layouts'
+```
+
+This checks every vector's leaf assignment and the native ordered top
+100 at the common base and four mutation boundaries. Each arm starts
+and ends with a full checkpoint. At the three intermediate boundaries
+it publishes full checkpoints, leaves the WAL searchable, publishes
+deltas, or interleaves deltas with a full rewrite. Each schedule must
+match the full reference, then reproduce its final order on reopen.
+`ANTFLY_BENCH_SCHEDULE_BATCH` additionally varies just the suffix batch
+size from 128 while keeping full checkpoints. Inspect the separate
+`regroup` rows for placement and ranking changes. This diagnostic only
+requires identical base and successful reproduction of its own final
+ranking on reopen. Synthetic equality does not establish equality for
+concurrent replay of the retained snapshot.
+
 ### Compare staged trials
 
 Run the comparison on the benchmark host after all three trials finish.

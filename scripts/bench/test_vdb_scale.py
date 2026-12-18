@@ -744,6 +744,40 @@ class ScaleTests(unittest.TestCase):
             rec["observation_s"], {"dense": [2, 5], "vector_probe": [6, 16]}
         )
 
+    def test_rotated_effort_preserves_query_position_for_uneven_passes(self):
+        from vdb_scale import effort_sweep
+        from vdb_compare import effort_query_order
+
+        truth = list(range(100))
+
+        def search(_, i, *, effort):
+            return truth[i:] + list(range(100, 100 + i))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "effort.json"
+            result = effort_sweep(
+                [(i, truth) for i in range(7)],
+                search,
+                iter(range(42)).__next__,
+                output=path,
+            )
+            actual = json.loads(path.read_text())
+        for key, rows in actual.items():
+            self.assertEqual([r[2] for r in rows], list(range(100, 93, -1)))
+            self.assertEqual(result[key]["better_at_100"], 0)
+            self.assertEqual(result[key]["worse_at_100"], 0)
+        self.assertEqual(effort_query_order(actual, "query_v1"), actual)
+        legacy = {
+            "0.50": [0, 3, 6, 2, 5, 1, 4],
+            "0.55": [1, 4, 0, 3, 6, 2, 5],
+            "0.60": [2, 5, 1, 4, 0, 3, 6],
+        }
+        self.assertEqual(
+            effort_query_order(legacy, "pass_v0"), {k: list(range(7)) for k in actual}
+        )
+        with self.assertRaises(ValueError):
+            effort_query_order(legacy, "unknown")
+
     def test_effort_balances_query_order_and_pairs_by_query(self):
         from vdb_scale import effort_sweep
 
