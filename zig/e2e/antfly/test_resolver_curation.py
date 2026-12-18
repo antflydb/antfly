@@ -1083,3 +1083,34 @@ def _assert_retired_resolver(api, *, cluster=None):
     assert stopped["phase"] == "cancelled" and stopped["scanned"] == 0
     assert coordinator.post(job + "/advance", {}) == stopped
     assert coordinator.get(job) == stopped
+
+    api.post(
+        f"/tables/{source}/batch",
+        {
+            "inserts": {f"replay/{key}": {"kg": extraction} for key in "abc"},
+            "sync_level": "full_index",
+        },
+    )
+    queued = coordinator.post(
+        jobs,
+        {"from_key": "replay/0", "to_key": "replay/z", "limit": 1, "advance": False},
+    )
+    job = f"{jobs}/{queued['job_id']}"
+    for scanned, key in enumerate("abc", 1):
+        deadline = time.monotonic() + 15
+        while True:
+            response = coordinator._request("POST", job + "/advance", {})
+            assert response.status_code == 202, (response.text, coordinator.get(job))
+            page = response.json()
+            if page["scanned"] != scanned - 1:
+                break
+            assert page["phase"] == "queued" and page["pending_shards"] == 1, page
+            assert time.monotonic() < deadline, page
+            time.sleep(0.1)
+        assert page["scanned"] == page["reprocessed"] == scanned, page
+        assert page["failed"] == 0, page
+        if scanned < 3:
+            assert page["phase"] == "queued" and page["pending_shards"] == 1, page
+            assert page["next_key"] == f"replay/{key}", page
+    assert page["phase"] == "succeeded" and page["pending_shards"] == 0, page
+    assert coordinator.post(job + "/advance", {}) == page

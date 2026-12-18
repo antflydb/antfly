@@ -926,13 +926,82 @@ fn mergeDocumentArtifactTableReprocessResult(
     }
 }
 
+fn reprocessArtifactPages(
+    self: anytype,
+    alloc: std.mem.Allocator,
+    table_name: []const u8,
+    artifact_name: []const u8,
+    req: db_mod.types.DocumentArtifactTableReprocessRequest,
+) !?db_mod.types.DocumentArtifactTableReprocessResult {
+    var result = db_mod.types.DocumentArtifactTableReprocessResult{};
+    errdefer result.deinit(alloc);
+    var failures = std.ArrayListUnmanaged(db_mod.types.DocumentArtifactReprocessFailure).empty;
+    var shard_cursors = std.ArrayListUnmanaged(db_mod.types.DocumentArtifactReprocessShardCursor).empty;
+    errdefer {
+        for (failures.items) |*failure| failure.deinit(alloc);
+        failures.deinit(alloc);
+        for (shard_cursors.items) |*cursor| cursor.deinit(alloc);
+        shard_cursors.deinit(alloc);
+    }
+
+    var handled_any = false;
+    const group_ids = if (req.shard_cursors.len > 0) blk: {
+        const ids = try alloc.alloc(u64, req.shard_cursors.len);
+        errdefer alloc.free(ids);
+        for (req.shard_cursors, ids) |cursor, *id| id.* = cursor.group_id orelse return error.InvalidArgument;
+        break :blk ids;
+    } else blk: {
+        break :blk try resolveCatalogGroupsEventually(
+            alloc,
+            self.catalog,
+            table_name,
+            req.from_key,
+            req.to_key,
+            5 * std.time.ns_per_s,
+            10,
+        );
+    };
+    defer alloc.free(group_ids);
+    if (group_ids.len == 0) return null;
+
+    for (group_ids, 0..) |group_id, i| {
+        const group_req = if (req.shard_cursors.len > 0)
+            documentArtifactReprocessRequestForCursor(req, req.shard_cursors[i])
+        else
+            req;
+        var group_result = (self.reprocessArtifactPage(alloc, group_id, table_name, artifact_name, group_req) catch |err| {
+            // Only a definite rejection before admission can be deferred.
+            // A lost reply does not prove that replay never started.
+            if (err != error.ArtifactPublicationPending or !req.defer_unassigned) return err;
+            const bound = try alloc.dupe(u8, group_req.from_key);
+            errdefer alloc.free(bound);
+            try shard_cursors.append(alloc, .{
+                .group_id = group_id,
+                .initial_bound = if (group_req.resume_from_key) null else true,
+                .next_key = bound,
+                .limit = group_req.limit,
+            });
+            result.limit += group_req.limit;
+            handled_any = true;
+            continue;
+        }) orelse continue;
+        defer group_result.deinit(alloc);
+        handled_any = true;
+        try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
+    }
+    if (!handled_any) return null;
+    result.failures = try failures.toOwnedSlice(alloc);
+    result.shard_cursors = try shard_cursors.toOwnedSlice(alloc);
+    return result;
+}
+
 fn documentArtifactReprocessRequestForCursor(
     req: db_mod.types.DocumentArtifactTableReprocessRequest,
     cursor: db_mod.types.DocumentArtifactReprocessShardResume,
 ) db_mod.types.DocumentArtifactTableReprocessRequest {
     return .{
         .from_key = cursor.next_key,
-        .resume_from_key = true,
+        .resume_from_key = !(cursor.initial_bound orelse false),
         .to_key = req.to_key,
         .selection = req.selection,
         .limit = if (cursor.limit != 0) cursor.limit else req.limit,
@@ -25564,51 +25633,18 @@ pub const ProvisionedTableWriteSource = struct {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         if (self.routed_maintenance_source) |routed| return try routed.reprocessDocumentArtifactRange(alloc, table_name, artifact_name, req);
         if (self.localWriteOwnerSource()) |owner| return try owner.reprocessDocumentArtifactRange(alloc, table_name, artifact_name, req);
-        var result = db_mod.types.DocumentArtifactTableReprocessResult{};
-        errdefer result.deinit(alloc);
-        var failures = std.ArrayListUnmanaged(db_mod.types.DocumentArtifactReprocessFailure).empty;
-        var shard_cursors = std.ArrayListUnmanaged(db_mod.types.DocumentArtifactReprocessShardCursor).empty;
-        errdefer {
-            for (failures.items) |*failure| failure.deinit(alloc);
-            failures.deinit(alloc);
-            for (shard_cursors.items) |*cursor| cursor.deinit(alloc);
-            shard_cursors.deinit(alloc);
-        }
+        return reprocessArtifactPages(self, alloc, table_name, artifact_name, req);
+    }
 
-        var handled_any = false;
-        if (req.shard_cursors.len > 0) {
-            for (req.shard_cursors) |cursor| {
-                const group_id = cursor.group_id orelse return error.InvalidArgument;
-                const group_req = documentArtifactReprocessRequestForCursor(req, cursor);
-                var group_result = (try reprocessDocumentArtifactRangeGroupLocal(ptr, alloc, group_id, table_name, artifact_name, group_req)) orelse continue;
-                defer group_result.deinit(alloc);
-                handled_any = true;
-                try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
-            }
-        } else {
-            const group_ids = try resolveCatalogGroupsEventually(
-                alloc,
-                self.catalog,
-                table_name,
-                req.from_key,
-                req.to_key,
-                5 * std.time.ns_per_s,
-                10,
-            );
-            defer alloc.free(group_ids);
-            if (group_ids.len == 0) return null;
-
-            for (group_ids) |group_id| {
-                var group_result = (try reprocessDocumentArtifactRangeGroupLocal(ptr, alloc, group_id, table_name, artifact_name, req)) orelse continue;
-                defer group_result.deinit(alloc);
-                handled_any = true;
-                try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
-            }
-        }
-        if (!handled_any) return null;
-        result.failures = try failures.toOwnedSlice(alloc);
-        result.shard_cursors = try shard_cursors.toOwnedSlice(alloc);
-        return result;
+    fn reprocessArtifactPage(
+        self: *@This(),
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        artifact_name: []const u8,
+        req: db_mod.types.DocumentArtifactTableReprocessRequest,
+    ) !?db_mod.types.DocumentArtifactTableReprocessResult {
+        return reprocessDocumentArtifactRangeGroupLocal(self, alloc, group_id, table_name, artifact_name, req);
     }
 
     fn listArtifactRepairIssues(
@@ -28830,71 +28866,33 @@ pub const HostedProvisionedTableWriteSource = struct {
         req: db_mod.types.DocumentArtifactTableReprocessRequest,
     ) !?db_mod.types.DocumentArtifactTableReprocessResult {
         const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        var result = db_mod.types.DocumentArtifactTableReprocessResult{};
-        errdefer result.deinit(alloc);
-        var failures = std.ArrayListUnmanaged(db_mod.types.DocumentArtifactReprocessFailure).empty;
-        var shard_cursors = std.ArrayListUnmanaged(db_mod.types.DocumentArtifactReprocessShardCursor).empty;
-        errdefer {
-            for (failures.items) |*failure| failure.deinit(alloc);
-            failures.deinit(alloc);
-            for (shard_cursors.items) |*cursor| cursor.deinit(alloc);
-            shard_cursors.deinit(alloc);
-        }
+        return reprocessArtifactPages(self, alloc, table_name, artifact_name, req);
+    }
 
-        var handled_any = false;
-        const group_ids = if (req.shard_cursors.len > 0) blk: {
-            const ids = try alloc.alloc(u64, req.shard_cursors.len);
-            errdefer alloc.free(ids);
-            for (req.shard_cursors, ids) |cursor, *id| id.* = cursor.group_id orelse return error.InvalidArgument;
-            break :blk ids;
-        } else blk: {
-            break :blk try resolveCatalogGroupsEventually(
-                alloc,
-                self.catalog,
-                table_name,
-                req.from_key,
-                req.to_key,
-                5 * std.time.ns_per_s,
-                10,
-            );
-        };
-        defer alloc.free(group_ids);
-        if (group_ids.len == 0) return null;
-
-        for (group_ids, 0..) |group_id, i| {
-            const group_req = if (req.shard_cursors.len > 0)
-                documentArtifactReprocessRequestForCursor(req, req.shard_cursors[i])
-            else
-                req;
-            const body = try std.json.Stringify.valueAlloc(alloc, group_req, .{});
-            defer alloc.free(body);
-
-            var resolved_route = try self.artifactReplayRoute(alloc, group_id);
-            if (resolved_route) |*route| {
-                defer route.deinit(alloc);
-                var group_result = switch (route.*) {
-                    .local => (try reprocessDocumentArtifactRangeGroupLocal(ptr, alloc, group_id, table_name, artifact_name, group_req)) orelse return error.NotFound,
-                    .remote => |remote| blk: {
-                        var client = self.httpClient(alloc);
-                        var response = try client.fetchGroupDocumentArtifactRangeReprocess(remote.base_uri, group_id, table_name, artifact_name, body);
-                        defer response.deinit(alloc);
-                        break :blk try parseStorageKernelDocumentArtifactTableReprocessResult(alloc, response.body);
-                    },
-                };
-                defer group_result.deinit(alloc);
-                handled_any = true;
-                try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
-                continue;
+    fn reprocessArtifactPage(
+        self: *@This(),
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        artifact_name: []const u8,
+        req: db_mod.types.DocumentArtifactTableReprocessRequest,
+    ) !?db_mod.types.DocumentArtifactTableReprocessResult {
+        var resolved = try self.artifactReplayRoute(alloc, group_id);
+        if (resolved) |*route| {
+            defer route.deinit(alloc);
+            switch (route.*) {
+                .local => {},
+                .remote => |remote| {
+                    const body = try std.json.Stringify.valueAlloc(alloc, req, .{});
+                    defer alloc.free(body);
+                    var client = self.httpClient(alloc);
+                    var response = try client.fetchGroupDocumentArtifactRangeReprocess(remote.base_uri, group_id, table_name, artifact_name, body);
+                    defer response.deinit(alloc);
+                    return try parseStorageKernelDocumentArtifactTableReprocessResult(alloc, response.body);
+                },
             }
-            var group_result = (try reprocessDocumentArtifactRangeGroupLocal(ptr, alloc, group_id, table_name, artifact_name, group_req)) orelse return error.NotFound;
-            defer group_result.deinit(alloc);
-            handled_any = true;
-            try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
         }
-        if (!handled_any) return null;
-        result.failures = try failures.toOwnedSlice(alloc);
-        result.shard_cursors = try shard_cursors.toOwnedSlice(alloc);
-        return result;
+        return (try reprocessDocumentArtifactRangeGroupLocal(self, alloc, group_id, table_name, artifact_name, req)) orelse error.NotFound;
     }
 
     fn listArtifactRepairIssues(
@@ -43358,6 +43356,51 @@ fn implementationTests() type {
                 try std.testing.expectError(error.OnlineSourceScopeChanged, owner.bindNativeHistoryRoot(a, "docs", group));
             }
         }
+        test "artifact replay defers only unassigned shards and preserves empty bounds" {
+            const a = std.testing.allocator;
+            const Fake = struct {
+                catalog: table_catalog.CatalogSource = undefined, // Resuming uses the pinned shard set.
+                failure: anyerror = error.ArtifactPublicationPending,
+
+                fn reprocessArtifactPage(self: *@This(), _: std.mem.Allocator, group: u64, _: []const u8, _: []const u8, req: db_mod.types.DocumentArtifactTableReprocessRequest) anyerror!?db_mod.types.DocumentArtifactTableReprocessResult {
+                    if (group != 1) return self.failure;
+                    return .{ .scanned = 1, .reprocessed = 1, .limit = req.limit };
+                }
+            };
+            var source = Fake{};
+            var req = db_mod.types.DocumentArtifactTableReprocessRequest{
+                .selection = .incomplete,
+                .to_key = "z",
+                .shard_cursors = &.{
+                    .{ .group_id = 1, .next_key = "a", .limit = 1 },
+                    .{ .group_id = 2, .next_key = "", .limit = 2, .initial_bound = true },
+                    .{ .group_id = 3, .next_key = "", .limit = 3 },
+                },
+            };
+            try std.testing.expectError(error.ArtifactPublicationPending, reprocessArtifactPages(&source, a, "docs", "asset", req));
+            req.defer_unassigned = true;
+            var pass = (try reprocessArtifactPages(&source, a, "docs", "asset", req)).?;
+            defer pass.deinit(a);
+            try std.testing.expectEqual(1, pass.reprocessed);
+            try std.testing.expectEqual(2, pass.shard_cursors.len);
+            for (pass.shard_cursors, 2..) |cursor, id| {
+                try std.testing.expectEqual(id, cursor.group_id.?);
+                const resumed = documentArtifactReprocessRequestForCursor(req, .{
+                    .group_id = cursor.group_id,
+                    .initial_bound = cursor.initial_bound,
+                    .next_key = cursor.next_key,
+                    .limit = cursor.limit,
+                });
+                try std.testing.expectEqual(id == 3, resumed.resume_from_key);
+                try std.testing.expectEqualStrings("", resumed.from_key);
+                try std.testing.expectEqualStrings("z", resumed.to_key);
+                try std.testing.expectEqual(id, resumed.limit);
+                try std.testing.expectEqual(.incomplete, resumed.selection);
+            }
+            source.failure = error.ConnectionResetByPeer;
+            try std.testing.expectError(error.ConnectionResetByPeer, reprocessArtifactPages(&source, a, "docs", "asset", req));
+        }
+
         test "privacy reprocess continuations preserve empty IDs across shard and owner transport" {
             const a = std.testing.allocator;
             for ([_][]const u8{ "", "\x00", "after" }) |key| {

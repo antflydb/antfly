@@ -29772,12 +29772,15 @@ pub const ApiHttpServer = struct {
         defer self.alloc.free(shard_resumes);
         for (running_state.shard_cursors, shard_resumes) |cursor, *out_resume| {
             out_resume.* = .{
+                .initial_bound = cursor.initial_bound,
                 .group_id = cursor.group_id,
                 .next_key = cursor.next_key,
                 .limit = cursor.limit,
             };
         }
         const req = db_mod.types.DocumentArtifactTableReprocessRequest{
+            .defer_unassigned = true,
+            .resume_from_key = shard_resumes.len == 0 and running_state.next_key != null,
             .from_key = if (shard_resumes.len > 0) "" else (running_state.next_key orelse running_state.from_key),
             .to_key = running_state.to_key,
             .selection = running_state.selection,

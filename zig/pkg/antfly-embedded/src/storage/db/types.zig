@@ -2050,6 +2050,9 @@ pub const ScanResult = struct {
 };
 
 pub const DocumentArtifactReprocessShardResume = struct {
+    /// A job deferred before the first admitted page. Preserve the original
+    /// scan semantics even when the bound is the empty identifier.
+    initial_bound: ?bool = null,
     group_id: ?u64 = null,
     next_key: []const u8,
     limit: u32 = 0,
@@ -2058,6 +2061,8 @@ pub const DocumentArtifactReprocessShardResume = struct {
 pub const ArtifactReprocessSelection = enum { all, incomplete };
 
 pub const DocumentArtifactTableReprocessRequest = struct {
+    /// Coordinator only. A job can persist unadmitted shards for another pass.
+    defer_unassigned: bool = false,
     selection: ArtifactReprocessSelection = .all,
     from_key: []const u8 = "",
     to_key: []const u8 = "",
@@ -2072,6 +2077,7 @@ pub const DocumentArtifactTableReprocessRequest = struct {
         // Preserve the legacy initial-request envelope. Only actual resumes
         // add the marker; an empty cursor remains distinct from an open bound.
         inline for (comptime std.meta.fieldNames(@This())) |name| {
+            if (comptime std.mem.eql(u8, name, "defer_unassigned")) continue;
             const emit = if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else if (comptime std.mem.eql(u8, name, "selection")) self.selection != .all else true;
             if (emit) {
                 try writer.objectField(name);
@@ -2094,6 +2100,9 @@ pub const DocumentArtifactReprocessFailure = struct {
 };
 
 pub const DocumentArtifactReprocessShardCursor = struct {
+    /// A job deferred before the first admitted page. Preserve the original
+    /// scan semantics even when the bound is the empty identifier.
+    initial_bound: ?bool = null,
     group_id: ?u64 = null,
     next_key: []u8,
     scanned: usize = 0,
