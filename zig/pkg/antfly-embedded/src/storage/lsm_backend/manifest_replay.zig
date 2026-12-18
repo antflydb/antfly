@@ -62,6 +62,7 @@ const Reader = struct {
     size: u64,
     offset: u64 = 0,
     buffer: []u8,
+    diagnostic: *set.Diagnostic,
     used: usize = 0,
     filled: usize = 0,
     remaining: ?u64 = null,
@@ -157,21 +158,27 @@ const Reader = struct {
     /// Returns false only for an incomplete final frame. Header corruption is
     /// never treated as a torn tail. Check complete length before any mutation.
     fn frame(self: *Reader, catalog: *Catalog, checkpoint: bool, sealed: bool) !bool {
+        self.diagnostic.offset = self.offset;
+        self.diagnostic.check = "frame_length";
         if (self.size - self.offset < 24) {
             if (sealed and self.offset != self.size) return error.InvalidManifest;
             return false;
         }
         var header: [24]u8 = undefined;
         try self.read(&header);
-        if (Crc32.hash(header[0..20]) != std.mem.readInt(u32, header[20..24], .little) or
-            std.mem.readInt(u64, header[8..16], .little) != catalog.next_sequence or
+        self.diagnostic.check = "frame_header_checksum";
+        if (Crc32.hash(header[0..20]) != std.mem.readInt(u32, header[20..24], .little)) return error.InvalidManifest;
+        self.diagnostic.check = "frame_sequence_or_kind";
+        if (std.mem.readInt(u64, header[8..16], .little) != catalog.next_sequence or
             std.mem.readInt(u32, header[16..20], .little) != @intFromBool(checkpoint)) return error.InvalidManifest;
+        self.diagnostic.check = "frame_length";
         const len = std.mem.readInt(u64, header[0..8], .little);
         if (len > std.math.maxInt(u32)) return error.InvalidManifest;
         if (len + 4 > self.size - self.offset) {
             if (sealed) return error.InvalidManifest;
             return false;
         }
+        self.diagnostic.check = "frame_records";
         self.remaining = len;
         self.outer = Crc32.init();
         const removed_runs = try self.int(u32);
@@ -218,6 +225,7 @@ const Reader = struct {
             slot.key_ptr.* = path;
             slot.value_ptr.* = .{ .path = path, .delete_after_ns = deadline };
         }
+        self.diagnostic.check = "frame_payload_checksum";
         const inner = self.inner.?.final();
         self.inner = null;
         if (try self.int(u32) != inner or self.remaining.? != 0) return error.InvalidManifest;
@@ -230,6 +238,12 @@ const Reader = struct {
 };
 
 pub fn load(allocator: Allocator, storage: storage_io.Storage, root: []const u8, descriptor: set.Descriptor, limit: usize) !Catalog {
+    var diagnostic: set.Diagnostic = .{};
+    return loadWithDiagnostic(allocator, storage, root, descriptor, limit, &diagnostic);
+}
+
+pub fn loadWithDiagnostic(allocator: Allocator, storage: storage_io.Storage, root: []const u8, descriptor: set.Descriptor, limit: usize, diagnostic: *set.Diagnostic) !Catalog {
+    diagnostic.* = .{ .checkpoint = descriptor.checkpoint, .file = .checkpoint, .id = descriptor.checkpoint, .check = "read_checkpoint" };
     var catalog: Catalog = .{ .next_sequence = descriptor.sequence, .recovery = .{ .descriptor = descriptor } };
     errdefer catalog.deinit(allocator);
     const buffer = try allocator.alloc(u8, 64 * 1024);
@@ -238,10 +252,13 @@ pub fn load(allocator: Allocator, storage: storage_io.Storage, root: []const u8,
     defer allocator.free(checkpoint);
     const size = try storage.fileSize(checkpoint);
     if (size > limit) return error.FileTooBig;
-    var reader = Reader{ .storage = storage, .allocator = allocator, .path = checkpoint, .size = size, .buffer = buffer };
+    var reader = Reader{ .storage = storage, .allocator = allocator, .path = checkpoint, .size = size, .buffer = buffer, .diagnostic = diagnostic };
     var magic: [8]u8 = undefined;
     try reader.read(&magic);
-    if (!std.mem.eql(u8, &magic, manifest.journal_magic) or !try reader.frame(&catalog, true, true) or reader.offset != size) return error.InvalidManifest;
+    diagnostic.check = "checkpoint_magic";
+    if (!std.mem.eql(u8, &magic, manifest.journal_magic) or !try reader.frame(&catalog, true, true)) return error.InvalidManifest;
+    diagnostic.check = "checkpoint_trailing_bytes";
+    if (reader.offset != size) return error.InvalidManifest;
     catalog.bytes_read = size;
     catalog.recovery.?.checkpoint_bytes = size;
     catalog.recovery.?.valid_bytes = size;
@@ -250,12 +267,16 @@ pub fn load(allocator: Allocator, storage: storage_io.Storage, root: []const u8,
         // NEXT is observed before the segment length: a sealed segment cannot
         // change underneath this read. An active append is bounded by its size
         // snapshot, and only its last incomplete frame may be ignored.
+        diagnostic.* = .{ .checkpoint = descriptor.checkpoint, .file = .next, .id = id, .check = "segment_link" };
         const next = try set.nextSegment(allocator, storage, root, id);
+        diagnostic.file = .journal;
+        diagnostic.check = "read_journal";
         const path = try set.pathAlloc(allocator, root, id, .journal);
         defer allocator.free(path);
         const segment_size = try storage.fileSize(path);
         if (segment_size > limit -| catalog.bytes_read) return error.FileTooBig;
-        reader = .{ .storage = storage, .allocator = allocator, .path = path, .size = segment_size, .buffer = buffer };
+        reader = .{ .storage = storage, .allocator = allocator, .path = path, .size = segment_size, .buffer = buffer, .diagnostic = diagnostic };
+        diagnostic.check = "journal_header";
         var header: [set.header_len]u8 = undefined;
         try reader.read(&header);
         if (!std.mem.eql(u8, header[0..8], "ALSMSEG1") or std.mem.readInt(u64, header[8..16], .little) != id or std.mem.readInt(u64, header[16..24], .little) != catalog.next_sequence or Crc32.hash(header[0..24]) != std.mem.readInt(u32, header[24..28], .little)) return error.InvalidManifest;
@@ -273,7 +294,14 @@ pub fn load(allocator: Allocator, storage: storage_io.Storage, root: []const u8,
         catalog.bytes_read += segment_size;
         catalog.active_segment = id;
         catalog.segments += 1;
-        id = next orelse return catalog;
+        id = next orelse {
+            // Both online open and offline inspection require another file ID.
+            if (@max(descriptor.checkpoint, catalog.active_segment) == std.math.maxInt(u64)) {
+                diagnostic.check = "file_id_exhausted";
+                return error.InvalidManifest;
+            }
+            return catalog;
+        };
     }
     return error.ManifestJournalBacklogExceeded;
 }
