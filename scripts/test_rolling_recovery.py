@@ -56,7 +56,8 @@ def checkpoint(count, final=False):
         reads,
     )
     return {
-        "version": 2,
+        "version": 3,
+        "retirement_blockers": {"keys": {}, "archive_ciphers": {}},
         "status": "rotation_progress",
         "rotation_sha256": digest(RECOVERY),
         "plan_sha256": digest([RECOVERY, report]),

@@ -5275,6 +5275,18 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
         )
         entry["retiring_archive_ciphers"] = ["xchacha20-poly1305"]
         assert repin() == evidence.DEPENDENCY
+        progress = reconcile(rotation_progress=True)
+        blockers = progress["retirement_blockers"]
+        assert progress["retained_dependency"] is True
+        assert blockers["archive_ciphers"]["xchacha20-poly1305"] == [
+            dict(
+                scope_id="gcs",
+                name=source["name"],
+                generation=source["generation"],
+                state=source["state"],
+                format="managed_afe",
+            )
+        ]
         return
     lite = restore["lite_restore"]["file_protection"]
     lite["key_dependency"] = dict(
@@ -6080,7 +6092,7 @@ def test_rotation_progress_requires_a_contiguous_recovered_prefix(
         assert progress["status"] == evidence.PROGRESS
         assert "fleet" not in progress and "scopes" not in progress
         assert progress["report_sha256"] == plan["voter_recovery"]["sha256"]
-        assert progress["version"] == 2
+        assert progress["version"] == 3
         assert progress["voter_key_index"] == {
             "new": [
                 {
@@ -7588,3 +7600,83 @@ def test_mounted_repository_rechecks_registered_objects(tmp_path, fault):
     else:
         result = evidence.verify_mounted_files(*args, inventory=pins)
         assert result["verified_payloads"] == 2
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["missing", "extra", "empty", "duplicate", "old", "alias", "old_version", "null"],
+)
+def test_pending_keyring_must_be_approved_before_first_restart(rolling_plan, fault):
+    plan, reports, document, reconcile = rolling_plan
+    pin = plan["voter_recovery"]["rolling"]["cluster-1"]
+    kms = reports["gcs"]["retiring_keys"][0]
+    document.update(voters=[], final={})
+    rings = pin["keyrings"] = {v: ["new"] for v in pin["order"]}
+    if fault == "missing":
+        del rings["3"]
+    elif fault == "extra":
+        rings["4"] = ["new"]
+    elif fault == "empty":
+        rings["3"] = []
+    elif fault == "duplicate":
+        rings["3"].append("new")
+    elif fault == "old":
+        rings["3"].append("old")
+    elif fault == "alias":
+        rings["3"].append(kms.replace("/123/", "/tenant/"))
+    elif fault == "old_version":
+        rings["3"].append(kms + "/cryptoKeyVersions/2")
+    else:
+        pin["keyrings"] = None
+    result = reconcile(rotation_progress=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "clusters" not in result
+
+
+def test_exact_keyring_reconciles_observed_and_planned_stores(rolling_plan, tmp_path):
+    plan, _, document, reconcile = rolling_plan
+    pin = plan["voter_recovery"]["rolling"]["cluster-1"]
+    pin["keyrings"] = {v: ["shared", "new"] for v in pin["order"]}
+    complete = deepcopy(document)
+    document.update(voters=[], final={})
+    previous = reconcile(rotation_progress=True)
+    first = previous["clusters"]["cluster-1"]
+    assert first["required_keys"] == ["new"]
+    assert first["expected_available_keys"] == ["new", "shared"]
+    assert previous["retirement_blockers"] == {"keys": {}, "archive_ciphers": {}}
+    document.update(complete)
+    assert reconcile()["status"] == evidence.UNVERIFIED
+    for row in document["voters"]:
+        row["restart"]["available_keys"].append("shared")
+    checkpoint = tmp_path / "progress.json"
+    checkpoint.write_text(json.dumps(previous))
+    assert (
+        reconcile(rotation_progress=True, resume_from=checkpoint)["status"]
+        == evidence.PROGRESS
+    )
+    assert reconcile()["status"] == evidence.CLEAR
+    first["expected_available_keys"].remove("shared")
+    checkpoint.write_text(json.dumps(previous))
+    with pytest.raises(ValueError, match="checkpoint"):
+        reconcile(rotation_progress=True, resume_from=checkpoint)
+    document["voters"][0]["restart"]["available_keys"].append("unexpected")
+    assert reconcile()["status"] == evidence.UNVERIFIED
+
+
+def test_progress_binds_cross_scope_retirement_blockers(rolling_plan, tmp_path):
+    _, reports, _, reconcile = rolling_plan
+    key = reports["gcs"]["retiring_keys"][0]
+    reports["local"]["copies"][0]["wrapping_key_id"] = key + "/cryptoKeyVersions/3"
+    progress = reconcile(rotation_progress=True)
+    blockers = progress["retirement_blockers"]
+    assert blockers["keys"] == {
+        key: [dict(scope_id="local", ref="generation", format="directory_key")]
+    }
+    assert progress["retained_dependency"] is True
+    checkpoint = tmp_path / "progress.json"
+    blockers["keys"][key][0]["ref"] = "different-generation"
+    checkpoint.write_text(json.dumps(progress))
+    with pytest.raises(ValueError, match="checkpoint"):
+        reconcile(rotation_progress=True, resume_from=checkpoint)
+    with pytest.raises(ValueError, match="checkpoint"):
+        reconcile(resume_from=checkpoint)

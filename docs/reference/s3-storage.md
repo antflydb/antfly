@@ -693,6 +693,11 @@ achievable with one voter offline. Use one rollout ID per cluster.
     "tenant-a-incarnation-9": {
       "membership_sha256": "<SHA-256 of the membership export>",
       "order": ["4", "5", "6"],
+      "keyrings": {
+        "4": ["table-next", "wal-4-next"],
+        "5": ["table-next", "wal-5-next"],
+        "6": ["table-next", "wal-6-next"]
+      },
       "groups": {
         "catalog": {"voters": ["4", "5", "6"], "quorum": 2},
         "shard-7": {"voters": ["4", "5", "6"], "quorum": 2}
@@ -714,10 +719,18 @@ look like this.
     "ready_before": ["4", "5", "6"],
     "ready_during": ["5", "6"],
     "ready_after": ["4", "5", "6"],
-    "available_keys": ["table-next"]
+    "available_keys": ["table-next", "wal-4-next"]
   }
 }
 ```
+
+For exact keyring verification, add a `keyrings` map beside `groups`
+in each rolling cluster plan. Use every voter ID exactly once.
+Before recommending the first restart, the verifier checks every pinned
+ring for all required store keys and rejects retiring or unresolved keys.
+The next step lists the exact `expected_available_keys`. Each restart
+receipt must report that set, including any approved shared keys.
+Omitting `keyrings` allows extra keys that pass the retirement checks.
 
 Record all available key identifiers, including Cloud KMS versions.
 Every planned replacement key must be available and every retiring
@@ -776,7 +789,7 @@ from the resume input. Only accept a checkpoint after exit 3. Operators
 using a separate durable store can omit the flag and persist stdout
 after checking the exit status.
 
-Version 2 progress checkpoints include `voter_key_index`. Look up a
+Version 3 progress checkpoints include `voter_key_index`. Look up a
 successor wrapping key ID to see every live voter store that needs it.
 Each entry identifies the cluster, voter, inventory scope, copy reference,
 store ID and envelope digest. Resolve its zero-based `restart_index` in
@@ -784,7 +797,15 @@ store ID and envelope digest. Resolve its zero-based `restart_index` in
 matching `receipt_sha256` entry identifies the verified restart. Otherwise
 that voter is pending. The verifier rechecks the entire index on resume.
 Regenerate checkpoints from earlier PR builds using the approved plan and
-receipt history. Retained copies are covered by the full dependency manifest.
+receipt history.
+
+Use `retirement_blockers.keys` to locate copies that still depend on
+each retiring key across scopes and `retirement_blockers.archive_ciphers`
+to locate uses of the ciphers selected in each scope. Each list names
+the audit scope and retained resource, including the version or generation
+for a cloud object. The verifier rechecks these lists on resume and at
+final verification. Even empty lists give no retirement approval during
+rotation. Use the full dependency manifest for all live and retained keys.
 
 Each cluster advances independently in its pinned order.
 

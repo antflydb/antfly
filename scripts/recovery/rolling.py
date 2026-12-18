@@ -112,6 +112,20 @@ def rotation_digest(plan, results):
     )
 
 
+def rotation_blockers(keys, reports):
+    """Identify blockers without publishing any clearance on a partial cut."""
+    by_cipher = {}
+    for scope, (_, _, scan) in reports.items():
+        for cipher, resource in scan.cipher_matches:
+            by_cipher.setdefault(cipher, []).append({"scope_id": scope, **resource})
+    return {
+        "keys": {
+            row["key"]: row["dependencies"] for row in keys if row["dependencies"]
+        },
+        "archive_ciphers": by_cipher,
+    }
+
+
 def rotation_step(cluster, pin, planned, receipts, final_sha256):
     """Project one verified receipt prefix onto the pinned restart plan."""
     order = pin["order"]
@@ -139,6 +153,8 @@ def rotation_step(cluster, pin, planned, receipts, final_sha256):
                 name: group["quorum"] for name, group in pin["groups"].items()
             },
         )
+        if "keyrings" in pin:
+            step["expected_available_keys"] = sorted(pin["keyrings"][voter])
     elif final_sha256 is None:
         step.update(next_check="final_local_reads", required_ready=sorted(order))
     else:
@@ -156,6 +172,8 @@ def require_continuation(previous, current, recovery):
         or previous["status"] != current["status"]
         or previous["rotation_sha256"] != current["rotation_sha256"]
         or digest(previous["voter_key_index"]) != digest(current["voter_key_index"])
+        or digest(previous["retirement_blockers"])
+        != digest(current["retirement_blockers"])
         or previous["retained_dependency"] is not current["retained_dependency"]
         or any(
             not isinstance(previous[key], str)
@@ -268,13 +286,26 @@ def check_rolling_recovery(
         pin = pins[cluster]
         if (
             not isinstance(pin, dict)
-            or pin.keys() != {"membership_sha256", "order", "groups"}
+            or pin.keys() - {"keyrings"} != {"membership_sha256", "order", "groups"}
             or not re.fullmatch("[0-9a-f]{64}", pin["membership_sha256"])
             or string_set(pin["order"]) != voters
             or not isinstance(pin["groups"], dict)
             or not pin["groups"]
         ):
             raise ValueError("invalid rolling cluster plan")
+        # A pinned ring describes the entire approved set, including KMS
+        # versions and any shared keys. Check pending voters before advising
+        # the first restart, not only when their receipts eventually arrive.
+        if "keyrings" in pin:
+            rings = pin["keyrings"]
+            if not isinstance(rings, dict) or rings.keys() != voters:
+                raise ValueError("incomplete voter keyring coverage")
+            for voter, ring in rings.items():
+                approved = string_set(ring)
+                used, unknown = retiring.application(approved)
+                required = set(planned[cluster, voter]["stores"].values())
+                if used or unknown or not required <= approved:
+                    raise ValueError("invalid successor keyring for voter")
         groups = []
         covered = set()
         for name, group in pin["groups"].items():
@@ -327,6 +358,8 @@ def check_rolling_recovery(
                 raise ValueError("stale, overlapping or out-of-order voter restart")
             previous = recovered
             available = string_set(restart["available_keys"])
+            if "keyrings" in pin and available != set(pin["keyrings"][voter]):
+                raise ValueError("observed voter keyring differs from approved keys")
             used, unknown = retiring.application(available)
             if (
                 used

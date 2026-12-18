@@ -31,6 +31,7 @@ against an independently pinned operator report. List every other retained
 directory_key under voter_recovery.retained_directories by scope ID.
 Pin voter_recovery.rolling for a version 2 voter report with per-group
 quorum checks, successor-only restarts and a final cluster-wide check.
+Pin keyrings in each cluster for an exact available-key set per voter.
 Version 5 further requires
 restore, cold reopen and read evidence for retained local backup payloads
 and every audited S3 object version. Use stable, unique key identifiers
@@ -83,6 +84,7 @@ from recovery.rolling import (
     digest as checkpoint_digest,
     publish_checkpoint,
     require_continuation,
+    rotation_blockers,
     rotation_digest,
     voter_rows,
 )
@@ -497,7 +499,7 @@ def read_plan(raw, base):
 class FleetEvidence:
     """Collect matches while independently validating one report's components."""
 
-    def __init__(self, targets, *, manifest=False):
+    def __init__(self, targets, *, manifest=False, retiring_ciphers=()):
         self.resources = [] if manifest else None
         self.receipts = RecoveryReceiptIndex() if manifest else None
         self.targets = (
@@ -505,6 +507,8 @@ class FleetEvidence:
             if isinstance(targets, RetirementTargets)
             else RetirementTargets(targets)
         )
+        self.retiring_ciphers = set(retiring_ciphers)
+        self.cipher_matches = []
         self.matches = []
         self.unresolved = []
         self.envelope_bindings = []
@@ -513,6 +517,8 @@ class FleetEvidence:
         self.snapshot_paths = SnapshotPaths()
 
     def components(self, dependencies, *, digest, **resource):
+        for cipher in sorted(self.retiring_ciphers.intersection(dependencies.ciphers)):
+            self.cipher_matches.append((cipher, resource))
         row = self._observe(
             dependencies.components,
             resource,
@@ -2307,7 +2313,11 @@ def reconcile(
                 raise ValueError("audit digest differs from plan")
             report = json.loads(evidence, object_pairs_hook=unique_fields)
             fleet = (
-                FleetEvidence(retiring, manifest=dependency_manifest)
+                FleetEvidence(
+                    retiring,
+                    manifest=dependency_manifest,
+                    retiring_ciphers=entry["retiring_archive_ciphers"],
+                )
                 if targets
                 else None
             )
@@ -2555,7 +2565,8 @@ def reconcile(
         voters = fleet_result["voter_recovery"]
         progress = {
             "status": PROGRESS,
-            "version": 2,
+            "version": 3,
+            "retirement_blockers": rotation_blockers(fleet_result["keys"], reports),
             "voter_key_index": voters["rolling"].pop("voter_key_index"),
             "rotation_sha256": rotation_digest(json.loads(raw), results),
             "plan_sha256": plan_digest,
@@ -2593,7 +2604,7 @@ def main(argv=None):
     parser.add_argument(
         "--rotation-progress",
         action="store_true",
-        help="verify the completed rolling restart prefix and report voter key dependencies and next checks (exit 3, never clearance)",
+        help="verify the completed rolling restart prefix and report voter keys, retirement blockers and next checks (exit 3, never clearance)",
     )
     parser.add_argument(
         "--resume-from",
