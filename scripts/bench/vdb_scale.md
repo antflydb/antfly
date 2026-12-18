@@ -5797,6 +5797,21 @@ or isolate shared device stalls. Keep absolute latency, throughput and
 correctness gates separate. Historical receipts without raw samples
 retain point-estimate review flags only.
 
+### Isolating witness scheduling
+
+Run `python vdb_revisions.py compare-probes SYNC_ARCHIVE ASYNC_ARCHIVE FULL_SHA`
+on two sealed, completed lifecycle trials of the same arm. The binary,
+driver, seed, limits, workload and rankings must match. Both receipts
+must include actual probe and write intervals. Inspect probe count and
+overlap, skipped arrivals and errors alongside both throughput ratios.
+Asynchronous probes can skip a dispatch when busy. They also share the
+device with writes. Subtracting synchronous probe duration cannot predict
+the speedup. A faster writer may simply move time into the final drain.
+
+This comparison is diagnostic only. Keep the witness schedule fixed for
+all checkpoint comparisons and both branch baselines. If a historical
+control uses another binary or driver, report its timing separately.
+
 ### Restart audit
 
 Use `--recovery-audit documents` on every arm to scan the replacement

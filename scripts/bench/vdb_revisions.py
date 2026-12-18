@@ -71,6 +71,54 @@ def receipt(path, revision):
     return r
 
 
+def compare_probes(sync_path, async_path, revision):
+    """Isolate witness scheduling without relaxing the release comparison."""
+    sync, background = (receipt(path, revision) for path in (sync_path, async_path))
+    a, b = key(sync), key(background)
+    check(
+        a.pop("async_witness") is False and b.pop("async_witness") is True,
+        "expected synchronous then asynchronous witnesses",
+    )
+    check(a == b and sync["arm"] == background["arm"], "different probe controls")
+    check(
+        sync.get("ordered_sha256")
+        and sync["ordered_sha256"] == background.get("ordered_sha256"),
+        "changed serving rankings",
+    )
+    report = {"diagnostic_only": True, "revision": revision, "arm": sync["arm"]}
+    proofs = []
+    for mode, path in (("sync", sync_path), ("async", async_path)):
+        r, m = read(path, a["cap"]["device"])
+        timing = m["source_progress"]["driver_timing"]
+        lane = "independent_operations_s" if mode == "async" else "by_operation_s"
+        other = "by_operation_s" if mode == "async" else "independent_operations_s"
+        check(
+            (timing.get(lane) or {}).get("vector_probe", 0) > 0
+            and "vector_probe" not in (timing.get(other) or {})
+            and "vector_probe_writes" in timing,
+            "missing or mixed probe timing",
+        )
+        proofs.append(r.get("_ranking_proof"))
+        report[mode] = {
+            "ingestion_s": r["ingestion_s"],
+            "catchup_s": r["catchup_s"],
+            "rows_s": m["rows_per_s"],
+            "searchable_rows_s": m["rows_per_s_through_catchup"],
+            "driver_timing": timing,
+            "checkpoint_bytes_per_row": m["checkpoint_bytes_per_row"],
+            "skips": r["skips"],
+            "errors": r["errors"],
+            "arrivals": r["arrivals"],
+            "complete": r["complete"],
+        }
+    check(proofs[0] and proofs[0] == proofs[1], "missing or changed ranking proof")
+    report["async_over_sync"] = {
+        metric: report["async"][metric] / report["sync"][metric]
+        for metric in ("rows_s", "searchable_rows_s")
+    }
+    return report
+
+
 def check_pair(base, candidate):
     check(base["arm"] == "shipping", "expected shipping base")
     a, b = key(base), key(candidate)
@@ -348,7 +396,19 @@ if __name__ == "__main__":
         action="store_true",
         help="Require a byte-verified embedding for every recovered document",
     )
+    probes = commands.add_parser("compare-probes")
+    probes.add_argument("sync_path", type=Path)
+    probes.add_argument("async_path", type=Path)
+    probes.add_argument("revision")
     args = parser.parse_args()
+    if args.action == "compare-probes":
+        print(
+            json.dumps(
+                compare_probes(args.sync_path, args.async_path, args.revision),
+                allow_nan=False,
+            )
+        )
+        raise SystemExit(0)
     if args.action == "compare-bases":
         report = compare_bases(
             args.main,
