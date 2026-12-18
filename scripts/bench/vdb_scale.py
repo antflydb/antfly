@@ -1132,7 +1132,7 @@ def effort_sweep(
         raise ValueError("empty query plan")
     if recovered is not None:
         recovered.extend([""] * len(questions))
-    samples = {e: [] for e in EFFORTS}
+    samples = {e: [None] * len(questions) for e in EFFORTS}
     for turn in range(len(EFFORTS)):
         for i, (vec, truth) in enumerate(
             validation_pass(questions, f"effort_pass_{turn + 1}", progress)
@@ -1150,12 +1150,11 @@ def effort_sweep(
                 raise ValueError("invalid effort probe")
             if recovered is not None and effort == 0.50:
                 recovered[i] = ranking_digest(ids)
-            samples[effort].append(
-                (
-                    ms,
-                    len(set(ids[:10]) & set(truth[:10])),
-                    len(set(ids) & set(truth[:100])),
-                )
+            # Execution order rotates across passes. Pair by query position.
+            samples[effort][i] = (
+                ms,
+                len(set(ids[:10]) & set(truth[:10])),
+                len(set(ids) & set(truth[:100])),
             )
     if output is not None:
         output.write_text(json.dumps({f"{e:.2f}": rows for e, rows in samples.items()}))
@@ -2242,6 +2241,7 @@ def run(a):
                     )
                 ]
             else:
+                receipt["effort_sample_order"] = "query_v1"
                 receipt["effort_sweep"] = effort_sweep(
                     q,
                     search,

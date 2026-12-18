@@ -29,6 +29,7 @@ from vdb_compare import (
     diagnose,
     ingestion_windows,
     paired_effort,
+    replacement_drift,
     paired_warm_p95,
     publication_windows,
     read,
@@ -774,6 +775,35 @@ class CompareTests(unittest.TestCase):
                 )
                 self.assertEqual(checkpoint_work(path)["matched_layouts"], {})
                 self.assertEqual(checkpoint_summary(path)["wal_comparison"]["pairs"], 0)
+
+    def test_replacement_drift_separates_restart_from_search_differences(self):
+        a = {
+            "_ranking_proof": {
+                "before": ["a", "b", "c", "d"],
+                "after": ["a", "b", "c", "d"],
+            },
+            "_default_hits": [(10, 99)] * 4,
+        }
+        b = {
+            "_ranking_proof": {
+                "before": ["a", "w", "x", "d"],
+                "after": ["a", "w", "x", "z"],
+            },
+            "_default_hits": [(10, 99), (9, 98), (10, 100), (10, 99)],
+        }
+        report = replacement_drift(a, b)
+        self.assertEqual(report["stable_in_both_but_different"], 2)
+        self.assertEqual(report["changed_on_either_restart"], 1)
+        self.assertEqual(report["different_ordered_results_equal_hit_counts"], 1)
+        self.assertEqual(report["recall_at_100"]["net_hits"], 0)
+        self.assertEqual(report["recall_at_100"]["lost"], 1)
+        self.assertEqual(report["recall_at_100"]["gained"], 1)
+        b["_default_hits"][0] = (9, 99)
+        with self.assertRaisesRegex(ValueError, "same ordered"):
+            replacement_drift(a, b)
+        b["_default_hits"].pop()
+        with self.assertRaises(ValueError):
+            replacement_drift(a, b)
 
     def test_full_staging_requires_exact_worker_and_extent(self):
         tag = "sequence=6 generation=5 kind=full attempt=2_1"

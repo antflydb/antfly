@@ -882,6 +882,101 @@ fn probePostingResidency(comptime Driver: type, idx: *hbc.HBCIndex, data: *const
     }
 }
 
+// Preserve the native result order, including ties. The independent
+// segment benchmark merges sorted candidates and would hide tie changes.
+fn scheduleRank(idx: *hbc.HBCIndex, query: []const f32, rows: usize) !Top {
+    var result = try idx.searchWithRequest(request(idx, query, 0.5, k));
+    defer result.deinit();
+    if (result.getHits().len != k) return error.ShortRanking;
+    var ids: Top = undefined;
+    for (result.getHits(), 0..) |hit, i| {
+        if (hit.vector_id == 0 or hit.vector_id > rows or !std.math.isFinite(hit.distance)) return error.InvalidSegmentHit;
+        if (std.mem.indexOfScalar(u64, ids[0..i], hit.vector_id) != null) return error.DuplicateHit;
+        ids[i] = hit.vector_id;
+    }
+    return ids;
+}
+
+// Vary the consolidation schedule independently of capture boundaries.
+// A checkpoint cannot change placement, even for later insertions.
+fn checkSchedules(comptime Layout: type, comptime Driver: type, alloc: std.mem.Allocator, runtime_io: std.Io, config: hbc.HBCConfig, data: *const Data, items: []hbc.BatchInsertItem, base: usize) !void {
+    const count = data.truth.len;
+    const step = (items.len - base) / 4;
+    const expected = try alloc.alloc(Top, 5 * count);
+    defer alloc.free(expected);
+    var placement: [5][32]u8 = undefined;
+    const Schedule = enum { every, final_only, deltas, alternate, regroup };
+    const regroup = if (platform.env.getenv("ANTFLY_BENCH_SCHEDULE_BATCH")) |raw| try std.fmt.parseInt(usize, raw, 10) else 0;
+    if (regroup > 8192 or regroup == 128) return error.BadScheduleBatch;
+    for ([_]Schedule{ .every, .final_only, .deltas, .alternate, .regroup }) |schedule| {
+        if (schedule == .regroup and regroup == 0) continue;
+        const final = try alloc.alloc(Top, count);
+        defer alloc.free(final);
+        var slot = CheckpointArm{
+            .dir = try Directory.init("schedule"),
+            .resources = @import("resource_manager.zig").ResourceManager.init(.{}),
+            .source = .{ .items = items, .first_id = 1, .visible = .init(0) },
+        };
+        defer slot.close(alloc);
+        const idx = try slot.open(alloc, config, runtime_io, false);
+        idx.manual_checkpoint_test = true;
+        idx.setExperimentalPostingAuthorityTransitionPermitted(true);
+        try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
+        var offset: usize = 0;
+        for (0..5) |cut| {
+            const through = base + step * cut;
+            try idx.beginExperimentalPostingMutationCapture();
+            while (offset < through) {
+                const width = if (schedule == .regroup and cut != 0) regroup else 128;
+                const end = @min(through, offset + width);
+                slot.source.visible.store(end, .release);
+                try idx.batchApplyOptions(items[offset..end], &.{}, .{ .skip_vector_store = true, .assume_absent_ids = true });
+                offset = end;
+            }
+            try idx.persistExperimentalPostingSidecarAtAppliedSequence(through, .{});
+            const layout: ?Layout = if (cut == 0 or cut == 4) .full else switch (schedule) {
+                .every, .regroup => .full,
+                .final_only => null,
+                .deltas => .delta,
+                .alternate => if (cut == 2) .full else .delta,
+            };
+            if (layout) |kind| _ = try Driver.publish(idx, kind, through, false);
+            var digest = std.crypto.hash.sha2.Sha256.init(.{});
+            {
+                var txn = try idx.beginRuntimeReadTxn();
+                defer txn.abort();
+                for (items[0..through]) |item| {
+                    var bytes: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &bytes, try idx.getVecLeaf(&txn, item.vector_id), .little);
+                    digest.update(&bytes);
+                }
+            }
+            const leaves = digest.finalResult();
+            if (schedule == .every) placement[cut] = leaves;
+            const same = std.mem.eql(u8, &placement[cut], &leaves);
+            var changed: usize = 0;
+            for (expected[cut * count ..][0..count], 0..) |*reference, q| {
+                const hits = try scheduleRank(idx, data.queries[q * data.dims ..][0..data.dims], through);
+                if (cut == 4) final[q] = hits;
+                if (schedule == .every) reference.* = hits;
+                changed += @intFromBool(!std.mem.eql(u64, reference, &hits));
+            }
+            std.debug.print("checkpoint_schedule schedule={s} cut={} through={} placement={} queries={} changed={}\n", .{ @tagName(schedule), cut, through, same, count, changed });
+            // Different replay grouping is a separate diagnostic. Compare its
+            // reopened results with its own live order, even when it diverges.
+            if ((schedule != .regroup or cut == 0) and (!same or changed != 0)) return error.CheckpointScheduleDivergence;
+        }
+        idx.close();
+        slot.opened = false;
+        const reopened = try slot.open(alloc, config, runtime_io, false);
+        try reopened.activateExperimentalPostingReads(items.len);
+        for (final, 0..) |*reference, q| {
+            const hits = try scheduleRank(reopened, data.queries[q * data.dims ..][0..data.dims], items.len);
+            try std.testing.expectEqualSlices(u64, reference, &hits);
+        }
+    }
+}
+
 pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     var state: @import("test_allocator.zig").TestAllocator = .{};
     defer state.deinit();
@@ -911,6 +1006,8 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     var runtime = std.Io.Threaded.init(alloc, .{});
     defer runtime.deinit();
     const count: usize = @min(8, data.truth.len);
+    if (platform.env.getenvBool("ANTFLY_BENCH_CHECKPOINT_SCHEDULES"))
+        return checkSchedules(Layout, Driver, alloc, runtime.io(), config, &data, items, base);
     // Separate migrating an established tree from maintaining one that
     // has used native blocks since the first capture.
     const native_base = platform.env.getenvBool("ANTFLY_BENCH_ROW_BASE");
