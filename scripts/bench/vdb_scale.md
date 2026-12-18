@@ -4062,11 +4062,22 @@ requested bytes, leaf order, generation or scoring. For an injected test
 run `zig build antfly-checkpoint-layout-test` from `zig/`. With two
 milliseconds of synthetic delay per leaf the existing control queued the
 reader for 16 flat leaves or 17 progressive tree leaves. Tree admission
-acquires the initial permit inside the first leaf. The control counted
-only subsequent boundaries. In local Debug tests across both branches,
+acquires the initial permit inside the first leaf. The historical
+control counted only subsequent boundaries. In local Debug tests across both branches,
 the reader waited 43.7–46.5 ms with ordinary rotation versus 2.2–3.1 ms
 with timed handoff after one leaf. This tests the admission mechanism
 independently of physical disk behavior.
+
+Progressive tree scans now count that first leaf toward the same 16-leaf
+limit. A separate regression queues a competing reader behind a 16-byte
+grant. At the next timed handoff the selected work grows to 72 bytes on
+a 64-byte budget. The original code made three reservations including
+the initial one. It reacquired 16 bytes before requesting the larger
+grant. The new path releases capacity, resolves the next cost against
+the pinned generation and makes a single 64-byte reservation. The test
+requires the competitor to run first and checks the member IDs after
+handoff. This is an admission test. It does not predict device latency
+or qualify either rotation setting for use by default.
 
 On Linux, the timed variant also checks the queue between ordered
 posting reads, before scoring begins. Each read covers at most one

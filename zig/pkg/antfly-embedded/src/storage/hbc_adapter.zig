@@ -24684,12 +24684,10 @@ pub const HBCIndex = struct {
             lease.scan_bandwidth_queue_ns +|= lease.bandwidth.queue_ns;
         }
         if (lease.bandwidth.manager) |manager| {
-            if (manager.dense_timed_scan_rotation) {
-                lease.scan_slice_start_ns = nowNs();
-                // A progressive reservation happens inside admission for
-                // this leaf. The first leaf already belongs to the slice.
-                if (lease.progressive_tree_bandwidth) lease.scan_slice_leaves = 1;
-            }
+            if (manager.dense_timed_scan_rotation) lease.scan_slice_start_ns = nowNs();
+            // A progressive grant happens inside admission for the first
+            // leaf of this slice, including count-only rotation.
+            if (lease.progressive_tree_bandwidth) lease.scan_slice_leaves = 1;
         }
         lease.scan_credit_bytes = bytes;
         lease.peak_reserved_scan_bytes = @max(lease.peak_reserved_scan_bytes, lease.bandwidth.bytes);
@@ -24723,10 +24721,12 @@ pub const HBCIndex = struct {
         return @min(requested, @max(floor, lease.largest_scan_leaf *| scan_window_leaves));
     }
 
-    fn rotatePinnedScanPermit(self: *HBCIndex, lease: *SearchAdmissionLease, req: SearchRequest) !bool {
-        const manager = lease.bandwidth.manager orelse return false;
+    const ScanTurn = enum { keep, quantum, timed };
+
+    fn advanceScanSlice(lease: *SearchAdmissionLease) ScanTurn {
+        const manager = lease.bandwidth.manager orelse return .keep;
         const timed = manager.dense_timed_scan_rotation;
-        if (!manager.dense_scan_rotation and !manager.dense_scan_windows and !timed) return false;
+        if (!manager.dense_scan_rotation and !manager.dense_scan_windows and !timed) return .keep;
         // Keep a complete leaf indivisible. While a waiter exists, a cold
         // scan yields at the first boundary after one millisecond of work,
         // even if the ordinary 16-leaf quantum hasn't expired. Never read
@@ -24734,15 +24734,21 @@ pub const HBCIndex = struct {
         // can only delay or trigger a voluntary rejoin of the same FIFO.
         const full = lease.scan_slice_leaves >= scan_window_leaves;
         lease.scan_slice_leaves = if (full) 1 else lease.scan_slice_leaves + 1;
-        if (!full and !timed) return false;
+        if (!full and !timed) return .keep;
         if (manager.dense_search_queued_queries.load(.acquire) == 0) {
             if (timed and full) lease.scan_slice_start_ns = nowNs();
-            return false;
+            return .keep;
         }
-        if (!full and (lease.scan_slice_leaves == 1 or lease.scan_slice_start_ns == 0 or elapsedSince(lease.scan_slice_start_ns) < std.time.ns_per_ms)) return false;
+        if (!full and (lease.scan_slice_leaves == 1 or lease.scan_slice_start_ns == 0 or elapsedSince(lease.scan_slice_start_ns) < std.time.ns_per_ms)) return .keep;
         lease.scan_slice_leaves = 1;
+        return if (full) .quantum else .timed;
+    }
+
+    fn rotatePinnedScanPermit(self: *HBCIndex, lease: *SearchAdmissionLease, req: SearchRequest) !bool {
+        const turn = advanceScanSlice(lease);
+        if (turn == .keep) return false;
         try self.reserveSelectedScanBandwidth(lease, lease.scan_credit_bytes, req);
-        if (!full) lease.timed_scan_yields +|= 1;
+        if (turn == .timed) lease.timed_scan_yields +|= 1;
         return true;
     }
 
@@ -24765,9 +24771,9 @@ pub const HBCIndex = struct {
         const generation = experimentalPostingGenerationFromTxn(txn) orelse
             return error.PostingWalMutationStoreUnavailable;
         if (lease.generation_identity != generation) return error.StalePublishedSnapshot;
-        _ = try self.rotateScanPermit(lease, req);
-        if (!lease.progressive_tree_bandwidth) return;
-        if (vectorindex_search_types.requiresExhaustiveCoverage(req)) {
+        if (!lease.progressive_tree_bandwidth or vectorindex_search_types.requiresExhaustiveCoverage(req)) {
+            _ = try self.rotateScanPermit(lease, req);
+            if (!lease.progressive_tree_bandwidth) return;
             // Exact scoring loads authoritative f32 vectors, not just codes.
             // Reserve the full scan once rather than upgrading every posting.
             if (lease.scan_credit_bytes == 0) {
@@ -24776,18 +24782,27 @@ pub const HBCIndex = struct {
             }
             return;
         }
+        // A handoff and a progressive upgrade may coincide. Give queued
+        // work its turn before inspecting immutable metadata. Rejoin once,
+        // with the final charge, before loading any candidate payload.
+        const turn = advanceScanSlice(lease);
+        const prior = lease.scan_credit_bytes;
+        if (turn != .keep) {
+            lease.bandwidth.release();
+            lease.scan_credit_bytes = 0;
+        }
         const leaf_bytes = try selectedLeafScanBytes(generation, probe, requestNeedsProjectionScan(req), lease);
         lease.selected_scan_bytes +|= leaf_bytes;
         lease.largest_scan_leaf = @max(lease.largest_scan_leaf, leaf_bytes);
         if (lease.selected_scan_bytes <= lease.scan_credit_bytes) return;
-        var target = @max(lease.selected_scan_bytes, lease.scan_credit_bytes *| 2);
-        if (lease.scan_credit_bytes == 0) if (self.resource_manager) |manager| {
+        var target = if (lease.selected_scan_bytes <= prior) prior else @max(lease.selected_scan_bytes, prior *| 2);
+        if (prior == 0) if (self.resource_manager) |manager| {
             if (manager.dense_scan_prediction) {
                 const predicted = generation.scan_prediction[@intFromBool(requestNeedsProjectionScan(req))].load(.monotonic);
                 target = @max(target, @min(predicted, lease.estimated_scan_bytes));
             }
         };
-        target = self.scanWindowCharge(lease, req, target);
+        target = @max(prior, self.scanWindowCharge(lease, req, target));
         if (target <= lease.scan_credit_bytes) return;
         // An oversized request already owns the entire bandwidth capacity.
         // More work cannot require stronger isolation or another queue turn.
@@ -24798,6 +24813,7 @@ pub const HBCIndex = struct {
             }
         }
         try self.reserveSelectedScanBandwidth(lease, target, req);
+        if (turn == .timed) lease.timed_scan_yields +|= 1;
     }
 
     pub fn noteSearchAdmissionProfile(self: *HBCIndex, lease: *const SearchAdmissionLease, profile: *SearchProfile) void {
@@ -30532,6 +30548,53 @@ test "native flat admission sums authenticated selected leaf costs" {
         try std.testing.expectEqual(resource_manager.dense_search_bandwidth_capacity_bytes, lease.bandwidth.bytes);
     }
 
+    // The next leaf needs a larger reservation at the same boundary at
+    // which a queued reader is due a turn. Do not requeue at the old
+    // weight, only to release it and go to the back of the FIFO again.
+    {
+        idx.config.centroid_directory_mode = .hbc;
+        defer idx.config.centroid_directory_mode = .flat_exact;
+        resource_manager.dense_search_bandwidth_capacity_bytes = 64;
+        defer resource_manager.dense_search_bandwidth_capacity_bytes = 1024;
+        resource_manager.dense_timed_scan_rotation = true;
+        defer resource_manager.dense_timed_scan_rotation = false;
+        const request = SearchRequest{ .query = &.{ 0, 0 }, .k = 1 };
+        var admission = try idx.acquireSearchAdmission(9, 3, request);
+        defer idx.releaseSearchAdmission(&admission);
+        var txn = try idx.beginRuntimeSearchTxnForCoverageWithAdmission(&admission, false);
+        defer txn.abort();
+        try idx.admitTreeLeafScan(&admission, &txn, &probes[0], request);
+        try std.testing.expectEqual(16, admission.bandwidth.bytes);
+        const Competitor = struct {
+            fn run(manager: *resource_manager_mod.ResourceManager, completed: *std.atomic.Value(bool)) void {
+                var grant = manager.acquireDenseSearchBandwidth(64, null, null) catch return;
+                defer grant.release();
+                completed.store(true, .release);
+            }
+        };
+        var completed = std.atomic.Value(bool).init(false);
+        const reader = try std.Thread.spawn(.{}, Competitor.run, .{ &resource_manager, &completed });
+        defer {
+            admission.bandwidth.release();
+            reader.join();
+        }
+        const deadline = nowNs() +| 5 * std.time.ns_per_s;
+        while (resource_manager.dense_search_queued_queries.load(.acquire) == 0) {
+            if (nowNs() >= deadline) return error.TestUnexpectedResult;
+            platform_time.yieldBriefly();
+        }
+        admission.scan_slice_start_ns = nowNs() -| 2 * std.time.ns_per_ms;
+        try idx.admitTreeLeafScan(&admission, &txn, &probes[1], request);
+        try std.testing.expect(completed.load(.acquire));
+        try std.testing.expectEqual(72, admission.selected_scan_bytes);
+        try std.testing.expectEqual(64, admission.bandwidth.bytes);
+        try std.testing.expectEqual(1, admission.timed_scan_yields);
+        try std.testing.expectEqual(2, admission.scan_reservations);
+        const scan = (try idx.loadNativeLeafScanViewFromHandle(&txn, 22, probes[1].native_scan_handle.?)).?;
+        defer scan.lease.release();
+        try std.testing.expectEqualSlices(u64, &.{ 3, 4, 5, 6, 7, 8, 9 }, scan.member_ids);
+    }
+
     // Simulate an expensive replacement query competing with another
     // reader of the same manager. Use real flat and progressive transactions and prove
     // that the verified handle remains usable after a FIFO handoff.
@@ -30587,7 +30650,7 @@ test "native flat admission sums authenticated selected leaf costs" {
                 leaves += 1;
             }
             try std.testing.expect(granted.load(.acquire) > 0);
-            if (timed) try std.testing.expectEqual(1, leaves) else try std.testing.expectEqual(HBCIndex.scan_window_leaves + @as(usize, @intFromBool(tree)), leaves);
+            if (timed) try std.testing.expectEqual(1, leaves) else try std.testing.expectEqual(HBCIndex.scan_window_leaves, leaves);
             try std.testing.expectEqual(capacity, admission.bandwidth.bytes);
             try std.testing.expectEqual(2, admission.scan_reservations);
             var profile = SearchProfile{};
