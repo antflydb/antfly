@@ -1125,6 +1125,23 @@ def checkpoint_work(path):
                     counts["invalid_delta_prime"] = (
                         counts.get("invalid_delta_prime", 0) + 1
                     )
+            if name == "published" and fields.get("kind") == "full":
+                values = [
+                    fields.get("window_" + key, "0")
+                    for key in ("calls", "entries", "bytes")
+                ]
+                if any(v != "0" for v in values):
+                    patches = fields.get("deferred_patches", "")
+                    if not (
+                        all(v.isdecimal() for v in values)
+                        and patches.isdecimal()
+                        and 0 < int(values[0]) <= int(values[1]) <= int(patches)
+                        and int(values[1]) <= 129 * int(values[0])
+                        and int(values[1]) <= int(values[2]) <= int(values[0]) * 1024**2
+                    ):
+                        counts["invalid_scan_window"] = (
+                            counts.get("invalid_scan_window", 0) + 1
+                        )
             if name == "published" and (
                 "scan_plan_calls" in fields or "scan_plan_bytes" in fields
             ):
@@ -2754,6 +2771,7 @@ def grouped_reads(work):
 
 POLICY_PARENT = {
     "flatten_scans": "flatten_defer",
+    "flatten_window": "flatten_defer",
     "broad_flatten": "broad",
     "broad_directory": "broad_flatten",
     "broad_refill": "broad_directory",
@@ -3724,7 +3742,12 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         break
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
                     report["review"].append("missing_ordered_comparison")
-            elif arm in ("flatten_nodes", "flatten_defer", "flatten_scans"):
+            elif arm in (
+                "flatten_nodes",
+                "flatten_defer",
+                "flatten_scans",
+                "flatten_window",
+            ):
                 work = counters.get("work", {})
                 prefix = "published.full."
                 hits = work.get(prefix + "node_reuse_hits", {}).get("total", 0)
@@ -3734,8 +3757,13 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 triggered = hits if arm == "flatten_nodes" else deferred
                 if counters.get("events", {}).get("invalid_scan_plan"):
                     report["review"].append("invalid_scan_plan")
-                if arm == "flatten_scans":
-                    triggered = deferred and plans
+                windows = work.get(prefix + "window_calls", {}).get("total", 0)
+                if counters.get("events", {}).get("invalid_scan_window"):
+                    report["review"].append("invalid_scan_window")
+                if arm in ("flatten_scans", "flatten_window"):
+                    triggered = deferred and (
+                        plans if arm == "flatten_scans" else windows
+                    )
                     if parent is None:
                         report["review"].append("missing_defer_control")
                     else:
@@ -3750,11 +3778,13 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                                 published.get(prefix + key, {}).get("total")
                                 for key in (
                                     "scan_plan_calls",
+                                    "window_calls",
                                     "node_reuse_hits",
                                     "node_reuse_peak_bytes",
                                 )
                             )
                             or prior.get("events", {}).get("invalid_scan_plan")
+                            or prior.get("events", {}).get("invalid_scan_window")
                         ):
                             report["review"].append("invalid_defer_control")
                         if "_ranking_proof" not in previous:
@@ -3776,6 +3806,8 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     and arm != "flatten_nodes"
                     or plans
                     and arm != "flatten_scans"
+                    or windows
+                    and arm != "flatten_window"
                 ):
                     report["review"].append("mixed_flatten_policy")
                 reference = control.get("checkpoint_work", {}).get("work", {})
@@ -3787,6 +3819,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         "node_reuse_hits",
                         "node_reuse_peak_bytes",
                         "scan_plan_calls",
+                        "window_calls",
                         "deferred_patches",
                     )
                 ):
@@ -3797,6 +3830,12 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("invalid_scan_plan")
                 ):
                     report["review"].append("invalid_scan_plan_control")
+                if (
+                    control.get("checkpoint_work", {})
+                    .get("events", {})
+                    .get("invalid_scan_window")
+                ):
+                    report["review"].append("invalid_scan_window_control")
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
                     report["review"].append("missing_ordered_comparison")
                 for field in (

@@ -3021,12 +3021,18 @@ class CompareTests(unittest.TestCase):
             hints = "scan_plan_calls=2 scan_plan_bytes=16384"
             patches = "deferred_patches=12"
 
-            def issues(plan=hints, parent=patches, reads=1, reorder=False):
+            def issues(
+                plan=hints,
+                parent=patches,
+                reads=1,
+                reorder=False,
+                policy="flatten_scans",
+            ):
                 trials = {}
                 for arm, marker, count in (
                     ("shipping", "", 3),
                     ("flatten_defer", parent, 2),
-                    ("flatten_scans", patches + " " + plan, reads),
+                    (policy, patches + " " + plan, reads),
                 ):
                     trials[arm] = fixture(arm)
                     if arm == "flatten_defer" and reorder:
@@ -3040,14 +3046,31 @@ class CompareTests(unittest.TestCase):
                     m["guest_reads_per_row"] = m["reads_per_row_through_validation"] = (
                         count
                     )
-                return compare(trials, policy="flatten_scans")["arms"]["flatten_scans"][
-                    "review"
-                ]
+                return compare(trials, policy=policy)["arms"][policy]["review"]
 
             self.assertEqual([], issues())
             self.assertIn("checkpoint_policy_not_exercised", issues(""))
             self.assertIn("invalid_defer_control", issues(parent=""))
             self.assertIn("replacement_order_vs_defer", issues(reorder=True))
+            window = "window_calls=2 window_entries=6 window_bytes=131072"
+            self.assertEqual([], issues(window, policy="flatten_window"))
+            self.assertIn(
+                "mixed_flatten_policy",
+                issues(window + " " + hints, policy="flatten_window"),
+            )
+            self.assertIn(
+                "invalid_scan_window",
+                issues(window.replace("131072", "2097153"), policy="flatten_window"),
+            )
+            self.assertIn(
+                "invalid_scan_window",
+                issues(
+                    window.replace("entries=6", "entries=13"), policy="flatten_window"
+                ),
+            )
+            self.assertIn(
+                "checkpoint_policy_not_exercised", issues("", policy="flatten_window")
+            )
             self.assertIn("invalid_defer_control", issues(parent=patches + " " + hints))
             self.assertIn("invalid_scan_plan", issues(hints.replace("16384", "8192")))
             self.assertIn("no_parent_saving_guest_reads_per_row", issues(reads=2))

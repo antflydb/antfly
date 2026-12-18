@@ -847,6 +847,7 @@ POLICY_FLAGS = {
     "flatten_nodes": ("FLATTEN_NODES",),
     "flatten_defer": ("DEFER_CHECKPOINT_PATCHES",),
     "flatten_scans": ("DEFER_CHECKPOINT_PATCHES", "FLATTEN_SCAN_PLAN"),
+    "flatten_window": ("DEFER_CHECKPOINT_PATCHES", "FLATTEN_SCAN_WINDOW"),
     "planned_reserved": (
         "CHECKPOINT_PAGE_PLAN",
         "DELTA_SCAN_EDGES",
