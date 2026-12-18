@@ -581,6 +581,23 @@ node against the lesser of 64 MiB and 1/16 of the sealed WAL bytes.
 `direct_node_bytes` reports this charge, which bounds foregone patch
 savings before file framing and alignment. This policy does not bypass
 quantized lookups or inherited patch resolution during compaction.
+For a synthetic screen, run `scripts/bench/run_hbc_node_budget.sh BINARY OUT`
+with the Linux `checkpoint-layout-bench` binary. Append the Docker VM's
+volume device and cgroup identifier (for example `/dev/vda 254:0`) for
+cold trials at 300 read IOPS. The cold run uses two pairs in opposite
+orders and writes `cold.json`. It checks 4,096 synthetic 1,536-dimensional
+vectors, starting at 3,840 rows and adding four batches of 64. Compare
+the identical WAL cuts, ordered results at five boundaries, recovered
+rankings and recall before interpreting the physical counters.
+
+On local Linux containers, the four cold trials on each branch produced
+4,122 reads per control and 4,067 per bypass across the four checkpoints.
+Delta output grew from 16,291,661 to 16,301,069 bytes. Across both branches
+the four checkpoints took 13.67–13.69 seconds for the controls and
+13.36–13.39 seconds for the bypass. These are fixture totals without
+concurrent search traffic. A lower device read count here does not
+establish a sustained ingestion benefit.
+
 For the database comparison, run `--arm shipping` and `--arm node_budget`
 from the same stopped seed and compare with `--policy node_budget`.
 Require a published delta with a positive charge within the per-checkpoint
@@ -7990,6 +8007,38 @@ each individual setting. Deferring wide work excludes obsolete-scan
 rewrites. Investigate the latter separately with `defer_obsolete`.
 A matched diagnostic cannot authorize a default change. Retain the
 cross-branch, consolidation, latency and exhaustive recovery gates.
+
+### Identify work that moves across the searchable cutoff
+
+`checkpoint_work.installed_worker_windows` groups published segments by
+the worker's execution interval on the guest clock. The load interval
+ends at the device sample after the final replacement witness. Workers
+that span this point are in `crosses_drain`. Their overlap times can be
+measured, but attributing bytes in proportion to elapsed time would
+miscount pauses. Compare guest counters separately. Check excluded
+publications and the completed segment totals for unsuccessful work.
+
+`worker_windows.saturation.simultaneous_by_worker` starts at the latest
+dispatch of the eight requests occupying the client slots and ends at
+the skip decision. A single worker must bracket that interval to receive
+a specific trigger label. Compare the oldest request age with the time
+all eight slots were busy. Simultaneous activity alone cannot establish
+which operation caused the wait.
+
+To test whether adaptive full rewrites avoid long delta chains while
+planned reads help the remaining deltas, compare four trials from one
+binary, driver and seed using the same asynchronous probe schedule.
+
+```sh
+python3 vdb_compare.py --require-matched --device 253:16 --policy broad_plan \
+  shipping broad checkpoint_plan broad_plan
+```
+
+Use the actual cgroup device number for the trial. Require eligible full
+publications and nonzero delta planning in the combination. Compare
+reads through convergence and validation, checkpoint output, write
+amplification, search performance and ranking against both isolated
+settings and shipping defaults. Keep earlier driver versions separate.
 
 ### Screen isolated checkpoint changes before combining them
 
