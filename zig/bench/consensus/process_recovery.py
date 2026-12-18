@@ -327,11 +327,58 @@ def exercise_five_voters(binary, root):
         for peer in nodes:
             peer.state("inspect", 4, after_cut, applications=0)
             peer.check("write 104 0 put:uncertain=four", "ok 4")
+
+        # Visit every three-of-five quorum. Only one voter from the previous
+        # write survives each cold restart. Read before writing so a new write
+        # cannot conceal a lost or stale value.
+        majorities = (
+            (a, b, c),
+            (a, d, e),
+            (b, c, d),
+            (a, c, e),
+            (b, d, e),
+            (a, c, d),
+            (a, b, e),
+            (c, d, e),
+            (a, b, d),
+            (b, c, e),
+        )
+        expect(len(set(map(frozenset, majorities))), 10)
+        rows = dict(after_cut)
+        previous = nodes
+        receipts = []
+        for index, majority in enumerate(majorities, start=5):
+            for peer in previous:
+                peer.kill()
+            start(*majority)
+            writer = next((p for p in majority if p not in previous), majority[0])
+            writer.state("read", index - 1, rows)
+            if receipts:
+                expect(len(set(previous).intersection(majority)), 1)
+                last_id, last_index = receipts[-1]
+                writer.check(
+                    f"write {last_id} 0 put:counter={last_index}", f"ok {last_index}"
+                )
+                writer.check(
+                    f"write {last_id} 0 put:counter=changed", "error RequestConflict"
+                )
+            request_id = index + 100
+            writer.check(f"write {request_id} 32 put:counter={index}", f"ok {index}")
+            receipts.append((request_id, index))
+            rows["counter"] = str(index)
+            previous = majority
+        for peer in previous:
+            peer.kill()
+        start(*nodes)
+        for peer in nodes:
+            peer.state("read", 4 + len(majorities), rows)
+            for request_id, index in receipts:
+                peer.check(f"write {request_id} 0 put:counter={index}", f"ok {index}")
     finally:
         for peer in nodes:
             peer.kill(verify=False)
 
-    print("Five-voter recovery passed across two cold majority changes.")
+    print("Five-voter recovery passed across all ten cold majorities.")
 
 
 def exercise_stalled_voter(binary, root):

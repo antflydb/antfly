@@ -1141,6 +1141,11 @@ the original payloads. The controller then kills the next proposer after
 it syncs a decision and before it announces the result. A different cold
 majority recovers that decision and its exact request receipt. All five
 voters converge and retain the same projection after a full cold restart.
+The test then visits all ten three-voter majorities, restarting processes
+between writes. Each consecutive pair shares one voter. A returning voter
+reads the last value and retries the previous request before overwriting
+the same key. After a final restart all five voters must return the last
+value and the original receipt for each of the ten writes.
 Run `zig build quepaxa-five-voter-process-test -Dstrip=true` to exercise
 this scenario. It also runs under `quepaxa-process-test`.
 
