@@ -8888,3 +8888,56 @@ The 75-second worker case models fewer builds at higher peak WAL occupancy.
 The 115-second case checks immediate fallback. The 140-second overload
 control must exceed the format limit for both schedules. These are
 deterministic timing assumptions, not measured server latencies.
+
+## Native Mac comparison
+
+Run on one otherwise idle Mac, sequentially, with pinned ReleaseFast macOS
+binaries. Stop timed VM work on the same storage before starting. Use the
+same boot, data volume, verified Parquet inputs and driver for every arm.
+The server binds to loopback with authentication disabled. Each invocation
+creates a new database under its output directory and keeps it after restart.
+Allow space for the inputs, all retained databases, WAL and staging files.
+Use the same Python dependencies as the Linux driver.
+
+The optional synthetic check exercises ingestion, search, restart and a
+full audit of 512 documents and vectors. It uses a separate manifest and
+cannot serve as a scale receipt.
+
+```sh
+ANTFLY_NATIVE_SMOKE_BINARY="$PR_BIN" python -m unittest test_vdb_scale.NativeTests.test_native_lifecycle
+```
+
+For the 2M comparison, set WINNER to the policy selected on the constrained
+VM. The PR defaults and treatment must use the same executable. Preserve
+the main and PR commit IDs and binary hashes with the report.
+
+```sh
+set -eu
+python vdb_prefix.py "$DATA" 2000000 "$OUT/oracle.json"
+native_trial() {
+  python vdb_scale.py --native-macos --dataset "$DATA" --async-witness \
+    --recovery-audit vectors --binary "$1" --arm "$2" --output "$OUT/$3" \
+    --rows 2000000 --prefix-oracle "$OUT/oracle.json"
+}
+native_trial "$MAIN_BIN" shipping main
+native_trial "$PR_BIN" shipping defaults
+native_trial "$PR_BIN" "$WINNER" proposed
+python vdb_native_compare.py "$OUT/main" "$OUT/defaults" "$OUT/proposed"
+```
+
+Only after reviewing the 2M comparison, use fresh directories at 5M,
+omit both `--rows` and `--prefix-oracle`, and use the full dataset oracle.
+At 5M the PR control is optional. Pass main and the selected build as
+two positional arguments when the selected settings have become defaults.
+
+Review both comparison reports, including skipped arrivals, checkpoint
+output per inserted row, throughput through catch-up, repeatable ordered
+rankings, recall at each effort, recovery and paired warm p95 intervals.
+A confidence interval spanning +5% leaves the regression question open.
+A successful comparison command indicates usable evidence, not release
+approval. Separate native results from VM results. There are no cgroup or
+device caps in native mode. Process-attributed disk bytes and page-ins
+come from Darwin proc_pid_rusage v4 and cannot establish device IOPS.
+CPU counters use raw Mach time units. Peak physical footprint is sampled
+before each shutdown. Load through drain, validation, restart after the
+first query and the final exhaustive recovery audit have separate counters.
