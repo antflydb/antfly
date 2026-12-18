@@ -145,6 +145,8 @@ func TestMigrationCutover(t *testing.T) {
 						t.Error("scanned before checking candidate indexes")
 					}
 					json.NewEncoder(w).Encode(doc)
+				case path == "/query":
+					servePDFUnits(w, doc["url"].(string), []int{1})
 				case path == "/documents/doc/artifacts/document_units_v2":
 					if r.URL.Query().Get("detail") != "raw" {
 						t.Error("missing raw manifest")

@@ -498,3 +498,77 @@ func TestAnyPublicCollectionCanContinue(t *testing.T) {
 		t.Fatal(w.Code, body)
 	}
 }
+
+func TestCompareRetainedManifestAndFailedPublication(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && strings.Contains(r.URL.Path, "/artifacts/document_units_") {
+			if r.Header.Get("Authorization") != "Bearer restricted" {
+				t.Error("manifest missing operator context")
+			}
+			fmt.Fprint(w, `{"merge_status":"converged","source_url":"source","generation":3,"unit_count":1}`)
+			return
+		}
+		if r.Method != "POST" || r.URL.Path != "/tables/docs/query" || r.Header.Get("Authorization") == "Bearer restricted" {
+			t.Error("unexpected operator request")
+		}
+		b, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(b), "match_all") {
+			fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"doc:1"},{"_id":"doc:2"}]}}]}`)
+			return
+		}
+		if strings.Contains(string(b), "document_units_v1") && strings.Contains(string(b), "doc:1") {
+			w.WriteHeader(409)
+			fmt.Fprint(w, `{"code":"document_artifact_publication_failed"}`)
+			return
+		}
+		servePDFUnits(w, "source", []int{1})
+	}))
+	defer srv.Close()
+	o := adminOps{client: srv.Client(), collection: explorerCollection{tableURL: srv.URL + "/tables/docs"}, operator: "restricted"}
+	result, err := o.execute(t.Context(), operation{Action: "compare", ID: "doc:1"}, false)
+	b, _ := json.Marshal(result)
+	if err != nil || !strings.Contains(string(b), `"publication":"failed"`) || !strings.Contains(string(b), `"publication":"readable"`) {
+		t.Fatal(err, string(b))
+	}
+	p, _ := selectPipeline("v1")
+	result, err = o.discover(t.Context(), p, "")
+	b, _ = json.Marshal(result)
+	if err != nil || !strings.Contains(string(b), `"publication_failed":1`) || !strings.Contains(string(b), "doc:2") {
+		t.Fatal(err, string(b))
+	}
+}
+
+func TestDiscoveryMarksTruncatedInventoryAndRejectsPartialResponses(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(b), "match_all") {
+				fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"doc:1"}]}}]}`)
+				return
+			}
+			if partial {
+				fmt.Fprint(w, `{"responses":[{"status":200,"errors":["partial"],"hits":{"hits":[]}}]}`)
+				return
+			}
+			pages := make([]int, 101)
+			for i := range pages {
+				pages[i] = i + 1
+			}
+			servePDFUnits(w, "source", pages)
+		}))
+		o := adminOps{client: srv.Client(), collection: explorerCollection{tableURL: srv.URL}}
+		p, _ := selectPipeline("v1")
+		result, err := o.discover(t.Context(), p, "")
+		srv.Close()
+		if partial {
+			if err == nil {
+				t.Fatal("accepted partial response")
+			}
+			continue
+		}
+		b, _ := json.Marshal(result)
+		if err != nil || !strings.Contains(string(b), `"partial_inventory":1`) || !strings.Contains(string(b), `"unknown":100`) {
+			t.Fatal(err, string(b))
+		}
+	}
+}
