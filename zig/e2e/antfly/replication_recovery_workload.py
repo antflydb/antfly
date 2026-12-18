@@ -240,6 +240,37 @@ def assert_strong_scan(
     assert wait_until(visible, timeout_s=30), (url, last)
 
 
+def assert_recovered_scan_pages(
+    session: requests.Session, api_url: str, table: str
+) -> None:
+    """Verify the recovered primary-key order and projection at each page boundary."""
+    url = f"{api_url}/tables/{table}/documents"
+
+    def scan(**options):
+        def read():
+            response = session.post(url, json=options, timeout=10)
+            if response.status_code in (503, 504):
+                return None
+            assert response.status_code == 200, response.text
+            return [json.loads(line) for line in response.text.splitlines() if line]
+
+        page = wait_until(read, timeout_s=30, ready_when=lambda rows: rows is not None)
+        assert page is not None, (url, options)
+        return page
+
+    first, last = sorted(UPDATED_ROWS)
+    # The deleted key sorts before both survivors. It must not consume the
+    # first page, and a cursor names the last returned key exclusively.
+    assert scan(limit=1) == [{"_id": first}]
+    assert scan(**{"from": first, "to": last}, fields=["title"], limit=1) == [
+        {"_id": last, **UPDATED_ROWS[last]}
+    ]
+    assert scan(**{"from": last}, limit=1) == []
+    assert scan(
+        **{"from": first, "to": last}, inclusive_from=True, exclusive_to=True
+    ) == [{"_id": first}]
+
+
 def assert_workload_state(
     session: requests.Session,
     api_url: str,
@@ -300,6 +331,7 @@ def assert_recovered_workload(
         deleted_keys=(*DELETED_KEYS, *extra_deleted_keys),
     )
     assert_strong_scan(session, api_url, table, UPDATED_ROWS)
+    assert_recovered_scan_pages(session, api_url, table)
     assert_recovery_index(
         session,
         api_url,
