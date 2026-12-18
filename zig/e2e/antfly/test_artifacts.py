@@ -245,6 +245,16 @@ def test_malformed_pdf_reprocess_publishes_terminal_manifest(
     _assert_terminal_pdf(stateful_api, objects, error_code)
 
 
+def _manifest_failure(api, path, cluster, reason):
+    try:
+        detail = api._request("GET", f"{path}?detail=raw")
+        observed = f"{detail.status_code} {detail.text[:2000]}"
+    except requests.RequestException as exc:
+        observed = str(exc)
+    logs = cluster.debug_logs() if cluster is not None else ""
+    pytest.fail(f"{reason}\n{observed}\n{logs}")
+
+
 def _request_artifact_replay(api, path, cluster):
     reply = api._request("POST", f"{path}/reprocess", {})
     if not reply.ok:
@@ -256,19 +266,42 @@ def _request_artifact_replay(api, path, cluster):
     return response
 
 
-def _assert_terminal_pdf(stateful_api, objects, error_code, cluster=None):
+def test_failed_extraction_retains_published_units(stateful_api):
+    _assert_terminal_pdf(stateful_api, (), "MissingRoot", retain=True)
+
+
+def _assert_terminal_pdf(
+    stateful_api, objects, error_code, cluster=None, *, retain=False
+):
     table_name = f"malformed_pdf_{time.time_ns()}"
-    stateful_api.post(
-        f"/tables/{table_name}",
-        {
-            "num_shards": 1,
-            "indexes": {"document_units_graph": _document_units_index_config()},
-        },
+    stateful_api.create_table(
+        table_name, indexes={"document_units_graph": _document_units_index_config()}
     )
     if cluster is not None:
         read_committed_document(
             stateful_api, f"/tables/{table_name}/documents/doc", 404
         )
+    prior = None
+    if retain:
+        stateful_api.batch_write(
+            table_name,
+            inserts={
+                "doc": {
+                    "filename": "prior.txt",
+                    "mime_type": "text/plain",
+                    "version": "0",
+                    "url": "data:text/plain;base64,YWxwaGEgYmV0YSBnYW1tYQ==",
+                }
+            },
+            sync_level="full_index",
+        )
+        prior = wait_until(
+            lambda: _manifest_ready(stateful_api, table_name, "doc"), timeout_s=60
+        )
+        if prior is None and cluster is not None:
+            pytest.fail(f"Initial text extraction unavailable\n{cluster.debug_logs()}")
+        assert prior is not None and prior["unit_count"] == 1
+        assert prior["state_json"]
     pdf = _pdf_from_objects(objects)
     stateful_api.batch_write(
         table_name,
@@ -299,16 +332,21 @@ def _assert_terminal_pdf(stateful_api, objects, error_code, cluster=None):
         retry_not_found=True,
     )
     if manifest is None:
-        detail = stateful_api._request("GET", f"{path}?detail=raw")
-        logs = cluster.debug_logs() if cluster is not None else ""
-        pytest.fail(
-            f"Replay {response} did not publish: {detail.status_code} {detail.text[:2000]}\n{logs}"
+        _manifest_failure(
+            stateful_api, path, cluster, f"Replay {response} did not publish"
         )
     assert manifest["merge_status"] == "failed"
-    assert manifest["unit_count"] == 0
+    if prior is None:
+        assert manifest["unit_count"] == 0
+    else:
+        assert manifest["generation"] > prior["generation"]
+        assert manifest["unit_count"] == prior["unit_count"]
+        assert json.loads(manifest["state_json"]) == json.loads(prior["state_json"])
     failure = json.loads(manifest["manifest_json"])["last_error"]
     assert failure["code"] == error_code
     assert failure["stage"] == "pdf_structure"
+    if prior is not None:
+        return path, manifest
     response = stateful_api._request(
         "POST",
         f"/tables/{table_name}/query",
@@ -338,14 +376,8 @@ def test_document_artifact_manifest_and_reprocess_job_e2e(stateful_api):
 
 def _assert_manifest_and_reprocess_job(stateful_api, cluster=None):
     table_name = f"document_artifacts_{time.time_ns()}"
-    created = stateful_api.post(
-        f"/tables/{table_name}",
-        {
-            "num_shards": 1,
-            "indexes": {
-                "document_units_graph": _document_units_index_config(),
-            },
-        },
+    created = stateful_api.create_table(
+        table_name, indexes={"document_units_graph": _document_units_index_config()}
     )
     assert created.get("name") == table_name or created.get("table_name") == table_name
 
@@ -382,11 +414,7 @@ def _assert_manifest_and_reprocess_job(stateful_api, cluster=None):
     )
     if first_manifest is None and cluster is not None:
         path = _document_artifact_path(table_name, first_doc, DOCUMENT_UNITS_ARTIFACT)
-        detail = stateful_api._request("GET", f"{path}?detail=raw")
-        pytest.fail(
-            f"Initial manifest unavailable {detail.status_code} {detail.text[:2000]}\n"
-            f"{cluster.debug_logs()}"
-        )
+        _manifest_failure(stateful_api, path, cluster, "Initial manifest unavailable")
     assert first_manifest is not None
     assert first_manifest["document_id"] == first_doc
     assert first_manifest["artifact_name"] == DOCUMENT_UNITS_ARTIFACT
@@ -400,9 +428,14 @@ def _assert_manifest_and_reprocess_job(stateful_api, cluster=None):
     assert first_manifest["state_json"] is not None
     assert "document_extraction_state_v1" in first_manifest["state_json"]
 
-    artifact_list = stateful_api.get(
-        f"{_artifact_list_path(table_name, first_doc)}?detail=raw"
+    artifact_list = wait_until(
+        lambda: stateful_api.get(
+            f"{_artifact_list_path(table_name, first_doc)}?detail=raw"
+        ),
+        timeout_s=15,
+        ready_when=lambda result: result is not None,
     )
+    assert artifact_list is not None
     assert artifact_list["document_id"] == first_doc
     artifact_names = {
         artifact["artifact_name"] for artifact in artifact_list["artifacts"]
@@ -436,10 +469,8 @@ def _assert_manifest_and_reprocess_job(stateful_api, cluster=None):
     )
     if reprocessed_manifest is None and cluster is not None:
         path = _document_artifact_path(table_name, first_doc, DOCUMENT_UNITS_ARTIFACT)
-        detail = stateful_api._request("GET", f"{path}?detail=raw")
-        pytest.fail(
-            f"Replay {reprocess} unavailable {detail.status_code} {detail.text[:2000]}\n"
-            f"{cluster.debug_logs()}"
+        _manifest_failure(
+            stateful_api, path, cluster, f"Replay {reprocess} unavailable"
         )
     assert reprocessed_manifest is not None
     assert reprocessed_manifest["generation"] > first_manifest["generation"]

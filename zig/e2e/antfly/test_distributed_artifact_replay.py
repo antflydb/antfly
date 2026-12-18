@@ -15,8 +15,20 @@
 
 """Artifact replay through distributed metadata and data servers."""
 
+import base64
+import json
+import time
+
 import pytest
-from test_artifacts import _assert_manifest_and_reprocess_job, _assert_terminal_pdf
+from helpers import read_committed_document, wait_until
+from test_artifacts import (
+    DOCUMENT_UNITS_ARTIFACT,
+    _assert_manifest_and_reprocess_job,
+    _assert_terminal_pdf,
+    _document_artifact_path,
+    _document_units_index_config,
+    _manifest_ready,
+)
 from test_backup_restore import both_replication_backends
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 
@@ -34,3 +46,67 @@ def test_distributed_terminal_pdf(three_by_three_backup_cluster, replicated_api)
 @both_replication_backends
 def test_distributed_manifest_and_job(three_by_three_backup_cluster, replicated_api):
     _assert_manifest_and_reprocess_job(replicated_api, three_by_three_backup_cluster)
+
+
+@both_replication_backends
+def test_distributed_failed_replacement(three_by_three_backup_cluster, replicated_api):
+    cluster = three_by_three_backup_cluster
+    path, selected = _assert_terminal_pdf(
+        replicated_api, (), "MissingRoot", cluster, retain=True
+    )
+    # Only the other gateways return. Neither can use a result cached by
+    # the gateway that admitted the replay.
+    cluster.restart_cold_majority(metadata=True)
+    cluster.restart_cold_majority(metadata=False)
+    recovered = type(replicated_api)(replicated_api.s, cluster.data_api_urls[1], None)
+    source = read_committed_document(recovered, path.split("/artifacts/")[0])
+    assert source["version"] == "1"
+    observed = wait_until(
+        lambda: recovered.get(f"{path}?detail=raw"),
+        timeout_s=15,
+        ready_when=lambda result: result is not None,
+    )
+    assert observed is not None
+    assert observed["generation"] == selected["generation"]
+    assert json.loads(observed["manifest_json"]) == json.loads(
+        selected["manifest_json"]
+    )
+    assert json.loads(observed["state_json"]) == json.loads(selected["state_json"])
+
+
+@both_replication_backends
+def test_distributed_extraction_recreate(three_by_three_backup_cluster, replicated_api):
+    api = replicated_api
+    table = f"extraction_recreate_{time.time_ns()}"
+    api.create_table(table, indexes={"units": _document_units_index_config()})
+    read_committed_document(api, f"/tables/{table}/documents/doc", 404)
+    path = _document_artifact_path(table, "doc", DOCUMENT_UNITS_ARTIFACT)
+
+    def publish(body):
+        source = "data:text/plain;base64," + base64.b64encode(body).decode("ascii")
+        api.batch_write(
+            table,
+            inserts={
+                "doc": {
+                    "url": source,
+                    "filename": "input.txt",
+                    "mime_type": "text/plain",
+                    "version": body.decode("ascii"),
+                },
+            },
+            sync_level="full_index",
+        )
+        current = wait_until(
+            lambda: _manifest_ready(api, table, "doc"),
+            ready_when=lambda m: m is not None and m["source_url"] == source,
+            timeout_s=45,
+        )
+        assert current is not None, three_by_three_backup_cluster.debug_logs()
+        return current["source_fingerprint"]
+
+    first = publish(b"before")
+    api.batch_write(table, deletes=["doc"], sync_level="full_index")
+    read_committed_document(api, f"/tables/{table}/documents/doc", 404)
+    removed = api._request("GET", f"{path}?detail=raw")
+    assert removed.status_code == 404, removed.text[:1000]
+    assert first != publish(b"after")
