@@ -5318,7 +5318,9 @@ const Binder = struct {
                 // the opcode, never the binding user's value, in the catalog.
                 if (call.args.len != 1 or call.args[0].* != .literal or call.args[0].literal != .string or
                     !std.mem.eql(u8, call.args[0].literal.string, "tenant_id")) return error.UnsupportedSqlShape;
-                _ = self.settings orelse return error.SettingCatalogUnavailable;
+                // SQL syntax analysis runs before any caller is bound.
+                // Keep the symbolic opcode through that pass. Only the
+                // evaluator may resolve it against the verified claim.
                 break :blk .{ .call = .{ .function = function, .args = &.{} } };
             }
             if (function == .@"$current_user") {

@@ -153,6 +153,26 @@ const Campaign = struct {
         try expectPair(ctx, sql, "u2", null);
         try manager.setRowFilter("pk-reader", "customer_records", "{\"term\":{\"tenant_id\":\"t2\"}}");
         try expectPair(ctx, sql, "u2", "ad_user");
+        // Narrow only the right table. A left row with no authorized
+        // matching customer must survive, even without a left filter.
+        try manager.removeRowFilter("pk-reader", "usage_records");
+        try expectPair(ctx, "SELECT o.id, c.name FROM usage_records o LEFT JOIN customer_records c ON o.customer_id=c.id WHERE o.id='u1'", "u1", null);
+
+        const users = @import("../../../../usermgr/mod.zig");
+        var left_only = try users.Permission.initOwned(ctx.alloc, .table, "usage_records", .read);
+        defer left_only.deinit(ctx.alloc);
+        var key = try manager.createApiKey("pk-reader", "left-table-only", &.{left_only}, &.{}, null);
+        defer key.deinit(manager.alloc);
+        var buffer: [192]u8 = undefined;
+        var narrowed = ctx.*;
+        narrowed.reader_headers = &.{.{ .name = "authorization", .value = try std.fmt.bufPrint(&buffer, "ApiKey {s}", .{key.encoded}) }};
+        var denied = try query(&narrowed, sql, false, &.{});
+        defer denied.deinit(ctx.alloc);
+        errdefer std.debug.print("left-only grant returned {d} {s}\n", .{ denied.status, denied.body });
+        try std.testing.expect(denied.status != 200);
+        var diagnostic = try std.json.parseFromSlice(struct { code: []const u8 }, ctx.alloc, denied.body, .{ .ignore_unknown_fields = true });
+        defer diagnostic.deinit();
+        try std.testing.expectEqualStrings("42501", diagnostic.value.code);
     }
     fn expectPair(ctx: *fixture.Context, sql: []const u8, id: []const u8, name: ?[]const u8) !void {
         var response = try query(ctx, sql, false, &.{});
@@ -209,6 +229,12 @@ const Campaign = struct {
         var tenant = ctx.*;
         tenant.reader_headers = &.{.{ .name = "authorization", .value = self.tenant_authorization }};
         try expectPair(&tenant, "SELECT tenant_id, label FROM tenant_docs ORDER BY label", "alpha", "visible");
+        var visible = try fixture.document(ctx.alloc, ctx.transport, tenant.reader_headers, ctx.base, "tenant_docs", "a");
+        defer visible.deinit(ctx.alloc);
+        try std.testing.expectEqual(@as(u16, 200), visible.status);
+        var hidden = try fixture.document(ctx.alloc, ctx.transport, tenant.reader_headers, ctx.base, "tenant_docs", "b");
+        defer hidden.deinit(ctx.alloc);
+        try std.testing.expectEqual(@as(u16, 404), hidden.status);
     }
 
     pub fn beforeRestart(self: *@This(), ctx: *fixture.Context) !void {
