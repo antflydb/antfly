@@ -141,7 +141,7 @@ class Revisions(unittest.TestCase):
             "lower_checkpoint_bytes_per_row": True,
             "consolidation_proven_on_both": True,
             "warm_latency_evidence": "pass",
-            "base": {"checkpoint_bytes_per_row": 5},
+            "base": {"checkpoint_bytes_per_row": 5, "progress_review": []},
             "pr": {
                 "passed": True,
                 "watchdogs": 0,
@@ -150,6 +150,7 @@ class Revisions(unittest.TestCase):
                 "checkpoint_bytes_per_row": 3,
                 "recovery_audit": {"documents": 1250000},
                 "latency_failures": [],
+                "progress_review": [],
                 "replacement_p95_ms": 49.99,
                 "reopened_p95_ms": 49.99,
             },
@@ -171,6 +172,24 @@ class Revisions(unittest.TestCase):
                 "inconclusive",
             ),
             ({"pr": {**success["pr"], "recovery_audit": None}}, "inconclusive"),
+            ({"pr": {**success["pr"], "progress_review": ["probe_errors"]}}, "fail"),
+            (
+                {"pr": {**success["pr"], "progress_review": ["frontier_regressions"]}},
+                "fail",
+            ),
+            (
+                {
+                    "pr": {
+                        **success["pr"],
+                        "progress_review": ["no_concurrent_progress_sample"],
+                    }
+                },
+                "inconclusive",
+            ),
+            (
+                {"base": {**success["base"], "progress_review": ["probe_errors"]}},
+                "inconclusive",
+            ),
             (
                 {"pr": {**success["pr"], "latency_failures": ["restart_latency"]}},
                 "fail",

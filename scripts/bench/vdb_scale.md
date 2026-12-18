@@ -2847,6 +2847,27 @@ apply groups can change batching and the resulting ANN tree.
 
 ### Write and search intervals during consolidation
 
+At each replacement load sample the driver saves `last_write_window`
+before making status and witness requests. It contains the zero-based
+first batch, count, total request time, slowest request start and duration,
+and last acknowledgement time. Only committed writes enter this window.
+In particular, the elapsed time between two lines of `progress.jsonl`
+includes diagnostic and client work. It is an upper bound on request
+time, even when exactly one batch was acknowledged.
+
+Each completed load observation records the same window. After the
+trial the comparator recomputes it from the request intervals. A transport
+failure may leave a final acknowledged prefix without a completed
+observation. In that case the driver records the prefix and unconfirmed
+request separately before joining outstanding search requests.
+
+A local delayed-response regression held the first replacement vector
+response for two seconds with 4,096 synthetic inserts. The synchronous
+arm committed zero additional batches during the hold. The independent
+arm committed 27. Both recovered every supplied vector and document
+after a clean restart, with identical ordered serving results and zero
+skipped arrivals. This verifies driver behavior only.
+
 The driver retains the start and acknowledgement time of each successful
 replacement write in memory. It writes `write_intervals_s.json` after the
 scheduled window. The comparator checks the intervals against the write
@@ -5620,7 +5641,10 @@ Require warm p95 below 50 ms at both serving widths, write p95 below
 two seconds after restart. Apply the same warm limit to replacement
 and reopened searches when both trials prove consolidation. A failed
 absolute limit remains a failure even when the branch comparison is
-inconclusive.
+inconclusive. A failed replacement probe, unavailable active index
+or backwards frontier fails the candidate even if final search succeeds.
+Missing evidence of concurrent progress leaves the comparison inconclusive.
+A baseline with a failed probe cannot establish a clean comparison.
 
 A single asynchronous probe may still be active at the last readiness
 sample. In this case `final_probe_busy` means there was no new dispatch.

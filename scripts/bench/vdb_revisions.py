@@ -27,6 +27,7 @@ from vdb_compare import (
     paired_warm_p95,
     read,
     recovery_evidence,
+    serving_progress_review,
     verified_cap,
 )
 from vdb_control import RECEIPTS, checked, key, load, prefix_metrics, seal
@@ -87,6 +88,7 @@ def check_pair(base, candidate):
 def performance(r, m):
     return {
         "passed": r["complete"],
+        "progress_review": serving_progress_review(r, m),
         "acknowledged": r["acknowledged"],
         "ingestion_rows_s": m["rows_per_s"],
         "searchable_rows_s": m["rows_per_s_through_catchup"],
@@ -252,6 +254,21 @@ def compare_bases(main, main_sha, release, release_sha, pr, pr_sha):
             missing.append(f"{name}:incomplete")
             continue
         candidate = report["pr"]
+        for issue in candidate["progress_review"]:
+            bucket = (
+                missing
+                if issue
+                in (
+                    "unknown_source_gap",
+                    "no_concurrent_progress_sample",
+                    "missing_final_coverage",
+                    "missing_text_coverage",
+                )
+                else failed
+            )
+            bucket.append(f"{name}:{issue}")
+        for issue in report["base"]["progress_review"]:
+            missing.append(f"{name}:baseline_{issue}")
         for issue in candidate["latency_failures"]:
             failed.append(f"{name}:{issue}")
         if not report["both_valid"]:

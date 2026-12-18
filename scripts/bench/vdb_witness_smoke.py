@@ -30,7 +30,12 @@ from unittest.mock import patch
 import httpx
 import numpy as np
 import vdb_scale as scale
-from vdb_compare import driver_timing, post_drain_evidence, recovery_evidence
+from vdb_compare import (
+    check_write_windows,
+    driver_timing,
+    post_drain_evidence,
+    recovery_evidence,
+)
 
 
 def smoke(binary, output, *, control=False, delayed=False):
@@ -69,6 +74,13 @@ def smoke(binary, output, *, control=False, delayed=False):
             and "embeddings" in kw["json"]
             and not waiting.is_set()
         ):
+            current = json.loads((output / "summary.json").read_text())
+            window = current["last_write_window"]
+            if (
+                current["acknowledged"]
+                != (window["first_batch"] + window["batches"]) * current["batch"]
+            ):
+                raise AssertionError("acknowledgements missing during witness")
             if delayed:
                 if (threading.current_thread() is writer) != control:
                     raise AssertionError("wrong probe thread")
@@ -152,6 +164,9 @@ def smoke(binary, output, *, control=False, delayed=False):
     if control and not delayed:
         raise AssertionError("failed to reproduce synchronous probe")
     meta = json.loads((output / "summary.json").read_text())
+    check_write_windows(
+        output, meta, json.loads((output / "write_intervals_s.json").read_text())
+    )
     records = [
         json.loads(line)
         for line in (output / "progress.jsonl").read_text().splitlines()

@@ -19,6 +19,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import re
 import select
 import shutil
@@ -692,6 +693,24 @@ def device_difference(first, last):
             raise ValueError("device counters reset during ingestion")
         result[device] = delta
     return result
+
+
+def write_window(intervals, start, stop=None):
+    """Summarize only acknowledgements since the prior load observation."""
+    if stop is None:
+        stop = len(intervals)
+    if not 0 <= start < stop <= len(intervals):
+        raise ValueError("empty or invalid write window")
+    batches = intervals[start:stop]
+    duration, index = max((stop - begin, i) for i, (begin, stop) in enumerate(batches))
+    return {
+        "first_batch": start,
+        "batches": len(batches),
+        "request_s": math.fsum(end - begin for begin, end in batches),
+        "slowest_begin_s": batches[index][0],
+        "slowest_ms": duration * 1000,
+        "last_ack_s": batches[-1][1],
+    }
 
 
 def sample_load(last_finished, final, now, observe, *args):
@@ -1485,7 +1504,10 @@ def run(a):
         with (root / "progress.jsonl").open("a") as f:
             print(json.dumps(rec), file=f)
 
+    write_cursor = 0
+
     def record_load(table, rows, prefix, started, draining=False):
+        nonlocal write_cursor
         rec = {
             "table": table,
             "rows": rows,
@@ -1493,6 +1515,13 @@ def run(a):
         }
         if draining:
             rec["phase"] = "drain"
+        elif table == "replacement" and not a.seed_only:
+            # Persist the existing periodic summary before any blocking
+            # status call. The write loop never flushes per request.
+            rec["write_window"] = write_window(write_intervals, write_cursor)
+            receipt["last_write_window"] = rec["write_window"]
+            write_cursor = len(write_intervals)
+            save()
         rec["dense"] = observe(rec, started, "dense", lambda: status(table))
         rec["text"] = observe(
             rec,
@@ -1512,7 +1541,8 @@ def run(a):
             rec["text"].get("total_indexed"),
             flush=True,
         )
-        save()
+        if table != "replacement" or a.seed_only or draining:
+            save()
         if min(rec["host_free"], rec["system"]["disk_free"]) < 18 * 2**30:
             raise OSError("disk reserve")
 
@@ -1776,6 +1806,17 @@ def run(a):
             stop_read.set()
             if "unconfirmed_batch" in receipt:
                 receipt["failure_observation"] = failure_observation(sample, t)
+                # A failed write can be followed by another full request
+                # timeout while the scheduler drains outstanding searches.
+                # Preserve the unknown outcome before joining those readers.
+                if len(write_intervals) > write_cursor:
+                    receipt["last_write_window"] = write_window(
+                        write_intervals, write_cursor
+                    )
+                try:
+                    save()
+                except OSError as exc:
+                    receipt["failure_save_error"] = type(exc).__name__
             scheduler.shutdown(wait=True)
             measured_end = clock()
             receipt["writes_ms"] = summary(writes)
