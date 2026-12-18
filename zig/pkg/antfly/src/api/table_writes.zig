@@ -930,6 +930,14 @@ fn mergeDocumentArtifactTableReprocessResult(
     }
 }
 
+// Catalog spans have an exclusive end. Artifact scans include their
+// upper bound, including when it is the first key of the next shard.
+fn resolveArtifactGroups(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, table_name: []const u8, req: db_mod.types.DocumentArtifactTableReprocessRequest) ![]u64 {
+    const end = if (req.to_key.len == 0) "" else try std.mem.concat(alloc, u8, &.{ req.to_key, "\x00" });
+    defer if (end.len != 0) alloc.free(end);
+    return resolveCatalogGroupsEventually(alloc, catalog, table_name, req.from_key, end, 5 * std.time.ns_per_s, 10);
+}
+
 fn documentArtifactReprocessRequestForCursor(
     req: db_mod.types.DocumentArtifactTableReprocessRequest,
     cursor: db_mod.types.DocumentArtifactReprocessShardResume,
@@ -25516,15 +25524,7 @@ pub const ProvisionedTableWriteSource = struct {
                 try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
             }
         } else {
-            const group_ids = try resolveCatalogGroupsEventually(
-                alloc,
-                self.catalog,
-                table_name,
-                req.from_key,
-                req.to_key,
-                5 * std.time.ns_per_s,
-                10,
-            );
+            const group_ids = try resolveArtifactGroups(alloc, self.catalog, table_name, req);
             defer alloc.free(group_ids);
             if (group_ids.len == 0) return null;
 
@@ -28722,15 +28722,7 @@ pub const HostedProvisionedTableWriteSource = struct {
             for (req.shard_cursors, ids) |cursor, *id| id.* = cursor.group_id orelse return error.InvalidArgument;
             break :blk ids;
         } else blk: {
-            break :blk try resolveCatalogGroupsEventually(
-                alloc,
-                self.catalog,
-                table_name,
-                req.from_key,
-                req.to_key,
-                5 * std.time.ns_per_s,
-                10,
-            );
+            break :blk try resolveArtifactGroups(alloc, self.catalog, table_name, req);
         };
         defer alloc.free(group_ids);
         if (group_ids.len == 0) return null;
@@ -43202,6 +43194,18 @@ fn implementationTests() type {
                 try std.testing.expectEqualStrings(key, decoded.value.request.from_key);
                 try std.testing.expectEqualStrings("end", decoded.value.request.to_key);
             }
+            var catalog = StructuralReconcileTestCatalog{ .mode = .stable };
+            catalog.expand_now.store(true, .release);
+            const target = db_mod.types.DocumentArtifactTableReprocessRequest{ .selection = .needs_review, .from_key = "doc:m", .to_key = "doc:m", .exact = true, .limit = 1 };
+            const groups = try resolveArtifactGroups(a, catalog.fencedIface(), "docs", target);
+            defer a.free(groups);
+            try std.testing.expectEqualSlices(u64, &.{7002}, groups);
+            const raw_target = try encodeStorageKernelArtifactRangeRequest(a, "document_units_v1", target);
+            defer a.free(raw_target);
+            var parsed_target = try std.json.parseFromSlice(StorageKernelArtifactRangeRequest, a, raw_target, .{});
+            defer parsed_target.deinit();
+            try std.testing.expect(parsed_target.value.request.exact);
+            try std.testing.expectEqual(.needs_review, parsed_target.value.request.selection);
             const initial = try encodeStorageKernelArtifactRangeRequest(a, "_privacy_document", .{});
             defer a.free(initial);
             try std.testing.expect(std.mem.indexOf(u8, initial, "resume_from_key") == null);

@@ -12,3 +12,6 @@
 !examples/grepstein/go.sum
 !examples/grepstein/explorer.html
 !examples/grepstein/explorer.js
+
+!examples/grepstein/admin.js
+!examples/grepstein/review.js

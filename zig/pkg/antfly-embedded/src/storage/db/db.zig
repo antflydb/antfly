@@ -25708,6 +25708,7 @@ pub const DB = struct {
         req: types.DocumentArtifactTableReprocessRequest,
     ) !types.DocumentArtifactTableReprocessResult {
         if (comptime storage_engine.enabled) return storage_engine.call("reprocessDocumentArtifactRange", .{ self, alloc, requested_name, req });
+        if (req.exact and (req.from_key.len == 0 or !std.mem.eql(u8, req.from_key, req.to_key) or req.resume_from_key or req.shard_cursors.len != 0 or req.limit != 1 or @import("../../privacy/document.zig").isArtifactName(requested_name))) return error.InvalidArgument;
         // Reject invalid previews before dispatching any catalog activation.
         if (req.selection != .all and @import("../../privacy/document.zig").isArtifactName(requested_name)) return error.InvalidArgument;
         if (@import("../../privacy/document.zig").isArtifactName(requested_name) and try self.maintenanceRequiresOrderedApply()) {
@@ -25766,6 +25767,7 @@ pub const DB = struct {
         if (@import("../../privacy/document.zig").isArtifactName(artifact_name)) return self.reprocessPrivacyRange(alloc, artifact_name, effective_req);
         const scan_limit = if (limit == std.math.maxInt(u32)) limit else limit + 1;
         var scanned = try self.scan(alloc, effective_req.from_key, effective_req.to_key, .{
+            .inclusive_from = effective_req.exact,
             .include_documents = false,
             .limit = scan_limit,
             .resume_from_key = effective_req.resume_from_key,
@@ -108820,6 +108822,16 @@ test "db document extraction manifest inspection and reprocess API" {
         .sync_level = .full_index,
     });
 
+    for ([_][]const u8{ "doc:a", "doc:a0", "doc:b" }, [_]usize{ 1, 0, 1 }) |key, expected| {
+        var selected = try db.reprocessDocumentArtifactRange(alloc, "document_units_v1", .{ .selection = .incomplete, .exact = true, .from_key = key, .to_key = key, .limit = 1 });
+        defer selected.deinit(alloc);
+        try std.testing.expectEqual(expected, selected.scanned);
+        try std.testing.expectEqual(expected, selected.skipped);
+        try std.testing.expectEqual(0, selected.reprocessed);
+        try std.testing.expect(selected.next_key == null);
+    }
+    try std.testing.expectError(error.InvalidArgument, db.reprocessDocumentArtifactRange(alloc, "document_units_v1", .{ .exact = true, .from_key = "doc:a", .to_key = "doc:b", .limit = 1 }));
+
     var range_first = try db.reprocessDocumentArtifactRange(alloc, "document_units_v1", .{ .limit = 1 });
     defer range_first.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), range_first.scanned);
@@ -108907,6 +108919,25 @@ test "db document extraction manifest inspection and reprocess API" {
     const partial_bytes = try std.json.Stringify.valueAlloc(alloc, partial.value, .{});
     defer alloc.free(partial_bytes);
     try db.core.store.put(partial_key, partial_bytes);
+    // A shadow extraction on the same row must not retry or replace
+    // the partially published serving producer.
+    try db.addEnrichment(.{
+        .name = "document_units_v2",
+        .kind = .asset,
+        .field = "url",
+        .content_type = "application/json",
+        .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}",
+    });
+    try std.testing.expect(try db.reprocessDocumentArtifactWithCompletionWait(alloc, "doc:b", "document_units_v2", false, true));
+    try std.testing.expect(try db.reprocessDocumentArtifactWithCompletionWait(alloc, "doc:b", "document_units_v2", false, true));
+    try db.runUntilIdle();
+    var shadow = (try db.getDocumentArtifactManifest(alloc, "doc:b", "document_units_v2")).?;
+    defer shadow.deinit(alloc);
+    try std.testing.expectEqual(.published, shadow.reprocess.?.status);
+    const preserved = try db.core.store.get(alloc, partial_key);
+    defer alloc.free(preserved);
+    try std.testing.expectEqualStrings(partial_bytes, preserved);
+
     var retry = try db.reprocessDocumentArtifactRange(alloc, "document_units_v1", .{ .selection = .incomplete });
     defer retry.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), retry.skipped);
@@ -108924,6 +108955,13 @@ test "db document extraction manifest inspection and reprocess API" {
     try std.testing.expectEqual(@as(usize, 1), corrupt.failed);
     try std.testing.expectEqual(@as(usize, 1), corrupt.skipped);
     try std.testing.expectEqualStrings("InvalidDocumentExtractionManifest", corrupt.failures[0].error_code);
+
+    // A targeted retry cannot hide the preceding ordinary insert.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:new", .value = "{\"url\":\"data:text/plain;base64,ZGVsdGEgZXBzaWxvbg==\"}" }}, .sync_level = .write });
+    try std.testing.expect(try db.reprocessDocumentArtifactWithCompletionWait(alloc, "doc:new", "document_units_v2", false, true));
+    try db.runUntilIdle();
+    var inserted = (try db.getDocumentArtifactManifest(alloc, "doc:new", "document_units_v1")) orelse return error.TestUnexpectedResult;
+    defer inserted.deinit(alloc);
 }
 
 test "db generic artifact repair queue reprocesses document asset artifacts" {

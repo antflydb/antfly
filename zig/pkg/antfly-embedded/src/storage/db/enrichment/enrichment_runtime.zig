@@ -17230,6 +17230,10 @@ const DocumentPreparationPipeline = struct {
         } else return;
         if (!self.canStartNext(current.doc_key, next.doc_key)) return;
         const requests = try getOrCreatePlannedRequests(self.runtime, next.doc_key, plans);
+        // A missing sibling must not start speculative OCR before the
+        // receipt-bound replay plan has selected the requested root.
+        var checked_scope = false;
+        var target: ?[]const u8 = null;
         for (requests) |request| {
             if (!eligible(request)) continue;
             var cfg = asset_producer_mod.parseProducerConfig(self.runtime.alloc, request.producer_json) catch continue;
@@ -17241,6 +17245,21 @@ const DocumentPreparationPipeline = struct {
             const manifest = try storeGetOptionalAllocWithRetry(self.runtime, key);
             defer if (manifest) |v| self.runtime.alloc.free(v);
             if (manifest != null) continue; // Preserve the zero-fetch replay/repair fast paths.
+            if (next.first_target_sequence != 0) {
+                const generation = try extractionReceiptSequence(self.runtime, request.doc_key, requestArtifactName(request), request.producer_json);
+                if (!next.targets(generation orelse 0)) continue;
+            } else if (!checked_scope and requests.len > 1 and next.sequence != 0 and !next.coalesced) {
+                checked_scope = true;
+                for (requests) |candidate| {
+                    if (candidate.kind != .asset) continue;
+                    const receipt = try extractionReceiptSequence(self.runtime, candidate.doc_key, requestArtifactName(candidate), candidate.producer_json);
+                    if (receipt == next.sequence) {
+                        target = requestArtifactName(candidate);
+                        break;
+                    }
+                }
+            }
+            if (target) |name| if (!std.mem.eql(u8, name, requestArtifactName(request))) continue;
             // Speculative OCR would render seeded pages of a partial
             // extraction seed; the foreground pass skips them (#1791).
             {
@@ -18837,6 +18856,38 @@ fn prepareDocumentRequests(runtime: *EnrichmentRuntime, pending: enrichment_work
     return planned;
 }
 
+// The thin journal names a document, but an extraction receipt identifies
+// the specific producer forced at this sequence. Narrow before shared PDF
+// scheduling, retaining downstream consumers and independently owed retries.
+// The caller owns the original allocation and has reconciled ALL definitions
+// with the ticket ledger before we compact its borrowed request descriptors.
+fn scopeExtractionReplay(runtime: *EnrichmentRuntime, pending: enrichment_worker.PendingDocumentGroup, requests: []enrichment_types.GeneratedEnrichmentRequest) ![]enrichment_types.GeneratedEnrichmentRequest {
+    if (pending.sequence == 0) return requests;
+    const targeted = pending.first_target_sequence != 0 or for (requests) |request| {
+        if (request.kind == .asset and pending.targets(request.reprocess_generation)) break true;
+    } else false;
+    if (!targeted) return requests;
+    var outputs: std.StringHashMapUnmanaged(void) = .empty;
+    defer outputs.deinit(runtime.alloc);
+    var count: usize = 0;
+    for (requests) |request| {
+        const dependent = outputs.contains(request.upstream_artifact_name) or (request.input_kind != .document and outputs.contains(request.artifact_name));
+        const target = request.kind == .asset and pending.targets(request.reprocess_generation);
+        if (!target and !dependent) {
+            const scheduler = runtime.retry_scheduler orelse continue;
+            const io = concurrencyIo(runtime);
+            scheduler.mutex.lockUncancelable(io);
+            defer scheduler.mutex.unlock(io);
+            if (!try scheduler.state.hasLogical(runtime.alloc, logicalRequestFingerprint(request))) continue;
+        }
+        const output = if (request.kind == .dense_embedding or request.kind == .sparse_embedding) requestEmbeddingName(request) else requestArtifactName(request);
+        if (output.len != 0) try outputs.put(runtime.alloc, output, {});
+        requests[count] = request;
+        count += 1;
+    }
+    return requests[0..count];
+}
+
 fn processPendingDocumentGroup(
     runtime: *EnrichmentRuntime,
     pending: enrichment_worker.PendingDocumentGroup,
@@ -18853,13 +18904,14 @@ fn processPendingDocumentGroup(
     try guard.check();
     try servicePendingArtifactUnitJobs(runtime, pending.doc_key, guard);
     const templates = try getOrCreatePlannedRequests(runtime, pending.doc_key, request_plan_cache);
-    const planned = try prepareDocumentRequests(runtime, pending, templates);
-    defer runtime.alloc.free(planned);
+    const all_requests = try prepareDocumentRequests(runtime, pending, templates);
+    defer runtime.alloc.free(all_requests);
     const delayed_requests = if (runtime.retry_scheduler) |scheduler|
-        try scheduler.prepareDocument(runtime, pending, planned)
+        try scheduler.prepareDocument(runtime, pending, all_requests)
     else
         try runtime.alloc.alloc(u64, 0);
     defer runtime.alloc.free(delayed_requests);
+    const planned = try scopeExtractionReplay(runtime, pending, all_requests);
     var shared_windows = SharedPdfWindowScheduler.init(runtime, planned, pending.sequence);
     shared_windows.prepared_sources = prepared_sources;
     shared_windows.delayed_requests = delayed_requests;

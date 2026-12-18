@@ -127,7 +127,7 @@ func TestMigrationCutover(t *testing.T) {
 		t.Fatal("graph marker crossed pipelines")
 	}
 	var writes, creates atomic.Int32
-	for _, problem := range []string{"retrying", "digest", "producer", "miswired", "partial", "pending", "wrong", "replayed", "attach", "ok", "restore"} {
+	for _, problem := range []string{"retrying", "digest", "producer", "miswired", "partial", "pending", "wrong", "replayed", "attach", "validate", "ok", "restore"} {
 		t.Run(problem, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				path := strings.TrimPrefix(r.URL.Path, "/tables/grepstein_corpus")
@@ -227,11 +227,11 @@ func TestMigrationCutover(t *testing.T) {
 			if problem == "restore" {
 				action, pipeline, expected = "restore", "v1", "document_text_v2"
 			}
-			if problem == "attach" {
-				action = "attach"
+			if problem == "attach" || problem == "validate" {
+				action = problem
 			}
 			err := migrateCmd([]string{"--url", server.URL, "--table", "grepstein_corpus", "--state", state, "--pipeline", pipeline, "--action", action, "--expected-index", expected, "--idempotency-key", "request"})
-			if (err == nil) != (problem == "ok" || problem == "attach" || problem == "restore") {
+			if (err == nil) != (problem == "ok" || problem == "validate" || problem == "attach" || problem == "restore") {
 				t.Fatal(problem, err)
 			}
 		})

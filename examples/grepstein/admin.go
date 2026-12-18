@@ -1,0 +1,610 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"bytes"
+	"context"
+	_ "embed"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/oauth2/google"
+	"google.golang.org/api/idtoken"
+)
+
+//go:embed admin.js
+var adminJS string
+
+// IAP authorizes the engineering group on this backend. Preserve each
+// signed principal for attribution and reject non-workspace identities.
+var workspaceEmail = regexp.MustCompile(`^[a-z0-9][a-z0-9._+-]*@antfly[.]io$`)
+
+func iapActor(ctx context.Context) string {
+	email, _ := ctx.Value(iapIdentity{}).(string)
+	if !workspaceEmail.MatchString(email) {
+		return ""
+	}
+	return email
+}
+
+var adminLog = slog.New(slog.NewJSONHandler(os.Stdout, nil))
+
+type iapIdentity struct{}
+type verifyAssertion func(context.Context, string, string) (*idtoken.Payload, error)
+
+var audiencePattern = regexp.MustCompile(`^/projects/[1-9][0-9]*/global/backendServices/[1-9][0-9]*$`)
+
+// Accept only the IAP signing algorithm and its fixed-width P-256 signature.
+func verifyIAP(ctx context.Context, jwt, audience string) (*idtoken.Payload, error) {
+	parts := strings.SplitN(jwt, ".", 3)
+	var header struct{ Alg string }
+	if len(parts) == 3 {
+		raw, e := base64.RawURLEncoding.DecodeString(parts[0])
+		sig, se := base64.RawURLEncoding.DecodeString(parts[2])
+		if e == nil && se == nil && len(sig) == 64 && json.Unmarshal(raw, &header) == nil && header.Alg == "ES256" {
+			return idtoken.Validate(ctx, jwt, audience)
+		}
+	}
+	return nil, errors.New("invalid IAP assertion")
+}
+
+func behindIAP(aud string, verify verifyAssertion, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		denied := func() { http.Error(w, "Private Grepstein administration", 403) }
+		jwt := r.Header.Get("X-Goog-IAP-JWT-Assertion")
+		if jwt == "" || !audiencePattern.MatchString(aud) || r.Host != "admin.grepstein.io" {
+			denied()
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		p, err := verify(ctx, jwt, aud)
+		now := time.Now().Unix()
+		if err != nil || p == nil || p.Audience != aud || p.Issuer != "https://cloud.google.com/iap" || p.Subject == "" || p.IssuedAt > now+30 || p.Expires <= now || p.Expires <= p.IssuedAt || p.Expires-p.IssuedAt > 660 {
+			denied()
+			return
+		}
+		email, _ := p.Claims["email"].(string)
+		email = strings.ToLower(email)
+		if !workspaceEmail.MatchString(email) {
+			denied()
+			return
+		}
+		if r.Method != "GET" && r.Method != "HEAD" {
+			if r.Method != "POST" || r.Header.Get("Origin") != adminURL || !validAdminAction(r) {
+				denied()
+				return
+			}
+			adminLog.Info("Grepstein administrative request", "actor", email, "subject", p.Subject, "path", r.URL.Path)
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), iapIdentity{}, email)))
+	})
+}
+func validAdminAction(r *http.Request) bool {
+	action := r.Header.Get("X-Grepstein-Action")
+	return r.URL.Path == "/api/reviews" && action == "review" || r.URL.Path == "/api/operations" && action == "operate"
+}
+
+func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Handler) (http.Handler, error) {
+	seen := map[string]bool{}
+	for _, name := range []string{"ANTFLY_API_KEY", "GREPSTEIN_REVIEW_API_KEY", "GREPSTEIN_OPERATOR_KEY", "GREPSTEIN_CLOUD_TOKEN"} {
+		key := os.Getenv(name)
+		if name == "GREPSTEIN_CLOUD_TOKEN" && key == "" {
+			continue
+		}
+		if strings.TrimSpace(key) == "" || seen[key] {
+			return nil, errors.New("admin requires distinct read, review and operation credentials")
+		}
+		seen[key] = true
+	}
+	aud := os.Getenv("GREPSTEIN_IAP_AUDIENCE")
+	var c explorerCollection
+	for _, v := range cs {
+		if v.Profile == "pdf" {
+			if c.ID != "" {
+				return nil, errors.New("ambiguous PDF collection")
+			}
+			c = v
+		}
+	}
+	if !audiencePattern.MatchString(aud) || c.ID == "" || reviewHandler(c.tableURL, client) == nil || os.Getenv("GREPSTEIN_REVIEWERS") != "" {
+		return nil, errors.New("admin requires IAP, a dedicated reviewer key and a private journal")
+	}
+	ops := adminOps{collection: c, client: client, operator: os.Getenv("GREPSTEIN_OPERATOR_KEY"), jobs: os.Getenv("GREPSTEIN_RUN_JOBS")}
+	if ops.jobs != "" {
+		if !regexp.MustCompile(`^projects/[a-z0-9-]+/locations/[a-z0-9-]+/jobs/grepstein-$`).MatchString(ops.jobs) {
+			return nil, errors.New("invalid job prefix")
+		}
+		run, err := google.DefaultClient(context.Background(), "https://www.googleapis.com/auth/cloud-platform")
+		if err != nil {
+			return nil, err
+		}
+		run.Timeout = 30 * time.Second
+		run.CheckRedirect = client.CheckRedirect
+		ops.run = run
+	}
+	m := http.NewServeMux()
+	m.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'; base-uri 'none'")
+		fmt.Fprint(w, strings.Replace(strings.Replace(explorerHTML, "<h1>Grepstein</h1>", `<small>PRIVATE · `+html.EscapeString(iapActor(r.Context()))+`</small><h1>Grepstein operations</h1><section id="operations"></section><h2>Find a document</h2>`, 1), "</html>", `<script src="/admin.js"></script></html>`, 1))
+	})
+	m.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/javascript")
+		fmt.Fprint(w, "globalThis.grepsteinAdmin=true;\n", explorerJS, "\n", reviewJS)
+	})
+	m.HandleFunc("GET /admin.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/javascript")
+		fmt.Fprint(w, adminJS)
+	})
+	m.Handle("/api/operations", ops)
+	m.Handle("/", viewer)
+	return behindIAP(aud, verifyIAP, boundExplorerRequests(m, 4)), nil
+}
+
+type adminOps struct {
+	collection     explorerCollection
+	client, run    *http.Client
+	operator, jobs string
+}
+type operation struct{ Action, Pipeline, ID, From, To, Selection, Job, Confirm string }
+
+func (o adminOps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var cmd operation
+	switch r.Method {
+	case "GET":
+		q := r.URL.Query()
+		cmd = operation{Action: q.Get("action"), ID: q.Get("id"), Pipeline: q.Get("pipeline"), Job: q.Get("job"), From: q.Get("from")}
+	case "POST":
+		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+		d.DisallowUnknownFields()
+		if d.Decode(&cmd) != nil || d.Decode(new(any)) != io.EOF || cmd.Action == "" || cmd.Confirm != cmd.Action || r.Header.Get("X-Grepstein-Action") != "operate" {
+			http.Error(w, "Confirm action", 400)
+			return
+		}
+	default:
+		w.WriteHeader(405)
+		return
+	}
+	actor := iapActor(r.Context())
+	if actor == "" {
+		w.WriteHeader(403)
+		return
+	}
+	start := time.Now()
+	result, err := o.execute(r.Context(), cmd, r.Method == "POST")
+	adminLog.Info("Grepstein operation", "actor", actor, "action", cmd.Action, "pipeline", cmd.Pipeline, "job", cmd.Job, "document_hash", reviewHash([]byte(cmd.ID)), "accepted", err == nil, "elapsed_ms", time.Since(start).Milliseconds())
+	if err != nil {
+		if errors.Is(err, errOperation) {
+			http.Error(w, "Unsupported operation, scope or missing configuration", 400)
+			return
+		}
+		var upstream *corpusHTTPError
+		if cmd.Action == "retry" && errors.As(err, &upstream) && upstream.StatusCode == 400 {
+			http.Error(w, "Selective retry rejected. Check the producer and Antfly exact_key support. No full retry attempted.", 400)
+			return
+		}
+		if errors.As(err, &upstream) && upstream.StatusCode == 409 {
+			http.Error(w, "State changed. Refresh before retrying.", 409)
+			return
+		}
+		http.Error(w, "Operation unconfirmed. Inspect current state before retrying.", 502)
+		return
+	}
+	// Native job IDs are uint64. JSON numbers would lose precision in JS.
+	if raw, ok := result.(json.RawMessage); ok {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &fields) == nil && positiveJob(string(fields["job_id"])) {
+			fields["job_id"], _ = json.Marshal(string(fields["job_id"]))
+			result = fields
+		}
+	}
+	sendJSON(w, result)
+}
+
+var errOperation = errors.New("invalid operation")
+var publicationActions = []string{"attach", "validate", "promote", "restore"}
+
+func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, error) {
+	c := o.collection
+	if cmd.Pipeline != "" && cmd.Pipeline != "v1" && cmd.Pipeline != "v2" {
+		return nil, errOperation
+	}
+	p, _ := selectPipeline(cmd.Pipeline)
+	get := func(path string) (json.RawMessage, error) {
+		return corpusRequestWithContext(ctx, o.client, "GET", c.tableURL+path, nil)
+	}
+	if !write {
+		switch cmd.Action {
+		case "overview":
+			out := map[string]any{"collection": c.ID, "reviewer": iapActor(ctx), "jobs": o.jobs != "", "operator": o.operator != "", "text_index": c.TextIndex}
+			for _, name := range []string{"v1", "v2"} {
+				pipeline, _ := selectPipeline(name)
+				for _, idx := range []string{pipeline.pages, pipeline.text} {
+					data, err := get("/indexes/" + idx)
+					var v struct{ Status json.RawMessage }
+					if err != nil || json.Unmarshal(data, &v) != nil {
+						out[idx] = "unavailable"
+						continue
+					}
+					out[idx] = v.Status
+				}
+			}
+			if c.TextIndex == "document_search" {
+				if raw, err := get("/index-aliases/document_search"); err == nil {
+					out["alias"] = raw
+				} else {
+					out["alias"] = "unavailable"
+				}
+			}
+			return out, nil
+		case "compare":
+			if !validDocumentID(cmd.ID) {
+				return nil, errOperation
+			}
+			out := map[string]any{}
+			for _, name := range []string{"v1", "v2"} {
+				raw, e := get("/documents/" + url.PathEscape(cmd.ID) + "/artifacts/document_units_" + name + "?detail=raw")
+				var manifest map[string]json.RawMessage
+				if e != nil || json.Unmarshal(raw, &manifest) != nil {
+					out[name] = "unavailable"
+					continue
+				}
+				var embedded string
+				var counts map[string]json.RawMessage
+				if json.Unmarshal(manifest["manifest_json"], &embedded) == nil && json.Unmarshal([]byte(embedded), &counts) == nil {
+					for _, key := range []string{"quality_counts", "ocr_failed_page_numbers", "ocr_attempted_count", "ocr_failed_count", "incomplete_unit_count"} {
+						if value, ok := counts[key]; ok {
+							manifest[key] = value
+						}
+					}
+				}
+				view := map[string]json.RawMessage{}
+				for _, key := range []string{"generation", "quality_counts", "merge_status", "unit_count", "ocr_failed_page_numbers", "ocr_attempted_count", "ocr_failed_count", "last_error_code", "reprocess", "incomplete_unit_count"} {
+					if v, ok := manifest[key]; ok {
+						view[key] = v
+					}
+				}
+				if generation := string(view["generation"]); positiveJob(generation) {
+					view["generation"], _ = json.Marshal(generation)
+				}
+				out[name] = view
+			}
+			return out, nil
+		case "status":
+			if !positiveJob(cmd.Job) {
+				return nil, errOperation
+			}
+			return get("/artifacts/" + p.units + "/reprocess-jobs/" + cmd.Job)
+		case "executions":
+			if !slices.Contains(publicationActions, cmd.Job) {
+				return nil, errOperation
+			}
+			return o.cloudJob(ctx, cmd.Job, false)
+		case "usage", "cost", "imports":
+			return o.metrics(ctx, cmd.Action)
+		case "audit":
+			return o.audit(ctx, cmd.From)
+		case "discover":
+			return o.discover(ctx, p, cmd.From)
+		}
+		return nil, errOperation
+	}
+	if slices.Contains(publicationActions, cmd.Action) {
+		if cmd.Pipeline == "" || (cmd.Pipeline == "v1") != (cmd.Action == "restore") {
+			return nil, errOperation
+		}
+		return o.cloudJob(ctx, cmd.Action, true)
+	}
+	if o.operator == "" || cmd.Pipeline == "" {
+		return nil, errOperation
+	}
+	writeCtx := context.WithValue(ctx, reviewCredential{}, o.operator)
+	post := func(path string, body any) (json.RawMessage, error) {
+		return corpusRequestWithContext(writeCtx, o.client, "POST", c.tableURL+path, body)
+	}
+	jobs := "/artifacts/" + p.units + "/reprocess-jobs"
+	switch cmd.Action {
+	case "start":
+		if cmd.Selection != "" && cmd.Selection != "incomplete" || !backfillRange(cmd.From, cmd.To) {
+			return nil, errOperation
+		}
+		return post(jobs, map[string]any{"selection": "incomplete", "advance": false, "from_key": cmd.From, "to_key": cmd.To, "limit": 20})
+	case "advance", "cancel":
+		if !positiveJob(cmd.Job) {
+			return nil, errOperation
+		}
+		path := jobs + "/" + cmd.Job
+		raw, err := get(path)
+		if err != nil {
+			return nil, err
+		}
+		if !boundedJob(raw, cmd.Job, c.Table, p.units) {
+			return nil, errOperation
+		}
+		return post(path+"/"+cmd.Action, map[string]any{})
+	case "retry":
+		if !validDocumentID(cmd.ID) || cmd.Selection != "incomplete" && cmd.Selection != "needs_review" {
+			return nil, errOperation
+		}
+		// The single-document route forces regeneration and ignores selection.
+		raw, err := post("/artifacts/"+p.units+"/reprocess", map[string]any{"selection": cmd.Selection, "exact_key": cmd.ID, "limit": 1})
+		if err != nil {
+			return nil, err
+		}
+		var result struct {
+			Status                       string `json:"reprocess_status"`
+			Artifact                     string `json:"artifact_name"`
+			Scanned                      *uint
+			Reprocessed, Skipped, Failed uint
+		}
+		if json.Unmarshal(raw, &result) != nil || result.Status != "complete" || result.Artifact != p.units || result.Scanned == nil || *result.Scanned > 1 || result.Reprocessed+result.Skipped+result.Failed != *result.Scanned {
+			return nil, errors.New("unexpected retry result")
+		}
+		return raw, nil
+	}
+	return nil, errOperation
+}
+func backfillRange(from, to string) bool {
+	return validDocumentID(to) && from < to && (from == "" || validDocumentID(from))
+}
+
+// Job bounds and selection are immutable. After a sharded pass the top-level
+// limit is the sum, and each continuation carries its own per-shard limit.
+func boundedJob(raw []byte, id, table, artifact string) bool {
+	var job struct {
+		ID        json.Number `json:"job_id"`
+		Table     string      `json:"table_name"`
+		Artifact  string      `json:"artifact_name"`
+		Selection string
+		From      string `json:"from_key"`
+		To        string `json:"to_key"`
+		Limit     uint
+		Cursors   []struct{ Limit uint } `json:"shard_cursors"`
+	}
+	if json.Unmarshal(raw, &job) != nil || job.ID.String() != id || job.Table != table || job.Artifact != artifact || job.Selection != "incomplete" || !backfillRange(job.From, job.To) {
+		return false
+	}
+	if len(job.Cursors) == 0 {
+		return job.Limit > 0 && job.Limit <= 20
+	}
+	for _, cursor := range job.Cursors {
+		if cursor.Limit == 0 || cursor.Limit > 20 {
+			return false
+		}
+	}
+	return true
+}
+func positiveJob(v string) bool { n, e := strconv.ParseUint(v, 10, 64); return e == nil && n > 0 }
+func (o adminOps) cloudJob(ctx context.Context, action string, start bool) (any, error) {
+	if o.run == nil || o.jobs == "" || !slices.Contains(publicationActions, action) {
+		return nil, errOperation
+	}
+	path := "https://run.googleapis.com/v2/" + o.jobs + action
+	method := "GET"
+	if start {
+		path += ":run"
+		method = "POST"
+	} else {
+		path += "/executions?pageSize=5"
+	}
+	req, err := http.NewRequestWithContext(ctx, method, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := o.run.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var data map[string]any
+	if resp.StatusCode/100 != 2 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&data) != nil {
+		return nil, errors.New("execution unavailable")
+	}
+	if start {
+		return pick(data, "name", "done"), nil
+	}
+	rows, _ := data["executions"].([]any)
+	out := []any{}
+	for _, row := range rows {
+		out = append(out, pick(object(row), "name", "startTime", "completionTime", "succeededCount", "failedCount", "runningCount", "logUri"))
+	}
+	return out, nil
+}
+func (o adminOps) metrics(ctx context.Context, action string) (any, error) {
+	root := os.Getenv("GREPSTEIN_METRICS_ROOT")
+	instance := os.Getenv("GREPSTEIN_INSTANCE_ID")
+	token := os.Getenv("GREPSTEIN_CLOUD_TOKEN")
+	if !regexp.MustCompile(`^https://platform\.antfly\.io/api/v1/organizations/[0-9a-f-]{36}/cloud$`).MatchString(root) || !regexp.MustCompile(`^[0-9a-f-]{36}$`).MatchString(instance) || token == "" {
+		return nil, errOperation
+	}
+	path := map[string]string{"usage": "/antfly-inference-usage-summary?cloud_instance_id=" + instance, "cost": "/antfly-inference-daily-cost?days=7&cloud_instance_id=" + instance, "imports": "/instances/" + instance + "/import-jobs"}[action]
+	raw, err := corpusRequestWithContext(context.WithValue(ctx, reviewCredential{}, token), o.client, "GET", root+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if action != "imports" {
+		var envelope struct {
+			Instance string `json:"cloud_instance_id"`
+		}
+		if json.Unmarshal(raw, &envelope) != nil || envelope.Instance != instance {
+			return nil, errOperation
+		}
+		return raw, nil
+	}
+	var data struct{ Data []map[string]any }
+	if json.Unmarshal(raw, &data) != nil {
+		return nil, errOperation
+	}
+	rows := []any{}
+	for _, row := range data.Data {
+		if row["cloud_instance_id"] == instance && row["table_name"] == o.collection.Table {
+			view := pick(row, "name", "status", "next_run_at")
+			if run := object(row["last_run"]); run != nil {
+				last := pick(run, "status", "started_at", "completed_at")
+				d := object(run["diagnostics"])
+				progress := pick(d, "phase", "error_count", "failed_source_count", "last_observed_progress_at")
+				progress["summary"] = pick(object(d["summary"]), "loaded_records", "mapped_records", "source_rows_loaded", "skipped_records")
+				last["diagnostics"] = progress
+				view["last_run"] = last
+			}
+			rows = append(rows, view)
+		}
+	}
+	return rows, nil
+}
+func (o adminOps) audit(ctx context.Context, cursor string) (any, error) {
+	if cursor != "" && !reviewDigest.MatchString(cursor) {
+		return nil, errOperation
+	}
+	prefix := "ocr:" + reviewHash([]byte(o.collection.Table)) + ":event:"
+	base, _, _ := strings.Cut(o.collection.tableURL, "/tables/")
+	raw, e := corpusRawRequestContext(context.WithValue(ctx, reviewCredential{}, os.Getenv("GREPSTEIN_REVIEW_API_KEY")), o.client, "POST", base+"/tables/"+os.Getenv("GREPSTEIN_REVIEW_TABLE")+"/documents", map[string]any{"from": prefix + cursor, "to": strings.TrimSuffix(prefix, ":") + ";", "exclusive_to": true, "fields": []string{"id", "action", "page", "reviewer", "at", "event"}, "limit": 50}, nil)
+	if e != nil {
+		return nil, e
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	events := []reviewEvent{}
+	next := ""
+	for {
+		var event reviewEvent
+		err := dec.Decode(&event)
+		if err == io.EOF {
+			break
+		}
+		if err != nil || !reviewDigest.MatchString(event.Event) {
+			return nil, errOperation
+		}
+		events = append(events, event)
+		next = event.Event
+	}
+	if len(events) < 50 {
+		next = ""
+	}
+	return map[string]any{"events": events, "cursor": next}, nil
+}
+func publicationJob() error {
+	action := os.Getenv("GREPSTEIN_JOB")
+	execution := os.Getenv("CLOUD_RUN_EXECUTION")
+	if !slices.Contains(publicationActions, action) || execution == "" || os.Getenv("ANTFLY_API_KEY") == "" {
+		return errOperation
+	}
+	p, _ := selectPipeline("v2")
+	suffix, expected := "v2", corpusTextIndex
+	if action == "restore" {
+		suffix, expected = "v1", p.text
+	}
+	args := []string{"--action", action, "--pipeline", suffix, "--state", "/publication", "--url", os.Getenv("GREPSTEIN_DB_URL"), "--table", os.Getenv("GREPSTEIN_PDF_TABLE"), "--expected-index", expected, "--idempotency-key", execution}
+	if err := migratePipeline(args, os.Stdout, true); err != nil {
+		var response *corpusHTTPError
+		if errors.As(err, &response) {
+			return fmt.Errorf("publication %s rejected with status %d", action, response.StatusCode)
+		}
+		return err
+	}
+	return nil
+}
+
+// Traverse a small keyset page, never an unbounded corpus scan on the request path.
+func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) (any, error) {
+	if after != "" && !validDocumentID(after) {
+		return nil, errOperation
+	}
+	query := func(body map[string]any) ([]map[string]any, error) {
+		raw, e := corpusRequestWithContext(ctx, o.client, "POST", o.collection.tableURL+"/query", body)
+		var batch struct {
+			Errors    json.RawMessage
+			Responses []struct {
+				Status int
+				Error  json.RawMessage
+				Hits   struct{ Hits []map[string]any }
+			}
+		}
+		if e != nil {
+			return nil, e
+		}
+		if json.Unmarshal(raw, &batch) != nil || hasQueryErrors(batch.Errors) || len(batch.Responses) != 1 || batch.Responses[0].Status != 200 || hasQueryErrors(batch.Responses[0].Error) || batch.Responses[0].Hits.Hits == nil {
+			return nil, errors.New("incomplete inventory")
+		}
+		return batch.Responses[0].Hits.Hits, nil
+	}
+	body := map[string]any{"query": map[string]any{"match_all": map[string]any{}}, "fields": []string{"version", "metadata.page_start"}, "limit": 4, "order_by": []any{map[string]string{"field": "_id"}}}
+	if after != "" {
+		body["search_after"] = []string{after}
+	}
+	docs, e := query(body)
+	if e != nil {
+		return nil, e
+	}
+	items := []any{}
+	cursor := ""
+	counts := map[string]int{}
+	for _, doc := range docs {
+		id, _ := doc["_id"].(string)
+		if !validDocumentID(id) || id <= after || id <= cursor {
+			return nil, errOperation
+		}
+		cursor = id
+		src := object(doc["_source"])
+		first, _ := object(src["metadata"])["page_start"].(float64)
+		units, e := query(map[string]any{"hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": p.units, "parent": map[string]string{"level": "source", "id": id}}}, "fields": []string{"provenance.page_number", "provenance.quality", "provenance.extraction_warning"}, "order_by": []any{map[string]string{"field": "_hierarchy.position"}}, "limit": 100})
+		if e != nil {
+			return nil, e
+		}
+		if len(units) == 0 {
+			counts["missing"]++
+			items = append(items, map[string]any{"id": id, "status": "missing"})
+		}
+		for _, u := range units {
+			prov := object(object(u["_source"])["provenance"])
+			quality := object(prov["quality"])
+			state, _ := quality["status"].(string)
+			if state == "" || quality["version"] != float64(1) {
+				state = "unknown"
+			}
+			counts[state]++
+			if state == "accepted" || state == "recovered" {
+				continue
+			}
+			page, _ := prov["page_number"].(float64)
+			if page < 1 {
+				continue
+			}
+			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"]})
+		}
+	}
+	if len(docs) < 4 {
+		cursor = ""
+	}
+	return map[string]any{"items": items, "cursor": cursor, "counts": counts, "records": len(docs), "collection": o.collection.ID}, nil
+}
