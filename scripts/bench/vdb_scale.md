@@ -4844,3 +4844,36 @@ write pressure and successful delta workers actually took shorter pauses
 only in the experimental arm. Compare throughput through catch-up,
 ordered results, skipped arrivals, read and write tails and restart.
 A reduction in intentional sleep alone does not justify a default change.
+
+For a local pressure reproduction, run from the repository root.
+
+```sh
+for setting in 0 1 1 0; do
+  OPTIMIZE=ReleaseFast ANTFLY_BENCH_HBC_WRITE_PRESSURE=1 \
+    ANTFLY_BENCH_HBC_CYCLES=3 ANTFLY_EXPERIMENT_DELTA_WRITE_SLICE=$setting \
+    bash scripts/bench/run_hbc_quick.sh HEAD 24576 mixed local memory 256
+done
+```
+
+This holds a foreground write lease during each delta checkpoint. It
+exercises the scheduling signal without a second concurrent WAL writer.
+The search loop checks the ranking during publication. Compare all three
+`quick_cycle end` hashes and the reopened hash across runs. Check
+`quick_pressure` for actual shortened slices and compare the sum of
+the three delta `quick_checkpoint` build times separately from sleep.
+
+A local arm64 screen at 154e20ba8f yielded the following totals.
+Other compilation ran concurrently. All three ordered hashes agreed
+across the four trials, and reopening preserved the final hash.
+
+| Trial | Shortened slices | Write sleep (s) | Delta builds (s) |
+|---|---:|---:|---:|
+| Control 1 | 0 | 4.195 | 4.573 |
+| Short 1 | 90 | 0.406 | 1.955 |
+| Short 2 | 84 | 0.382 | 6.713 |
+| Control 2 | 0 | 4.910 | 5.367 |
+
+The second short trial spent 5.655 s finishing its first delta. This
+measurement includes several operations and cannot isolate sync latency.
+The screen confirms the policy changes time spent yielding. It leaves
+total checkpoint time and concurrent serving performance inconclusive.
