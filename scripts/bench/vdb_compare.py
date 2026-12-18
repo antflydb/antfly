@@ -689,10 +689,14 @@ def publication_costs(attempts, blockers):
                 "source_capture_overlap_ns",
                 "maintenance_capture_overlap_ns",
                 "rebase_stage_ns",
+                "first_attempt_delay_ns",
             ):
                 raw = overlap[0].get(name, "")
                 if raw.isdecimal() and int(raw) <= sample["wait_ns"]:
                     sample[name] = int(raw)
+            sweep = overlap[0].get("first_attempt_sweep")
+            if "first_attempt_delay_ns" in sample and sweep in ("0", "1"):
+                sample["first_attempt_sweep"] = sweep == "1"
         group = ".".join(
             (
                 kind,
@@ -883,6 +887,7 @@ def checkpoint_work(path):
             "source_capture_overlap",
             "maintenance_capture_overlap",
             "rebase_stage",
+            "first_attempt_delay",
         ),
         "handoff": ("completed_wait", "prepare", "install"),
         "install": ("readers", "rebase", "durable", "swap", "cleanup"),
@@ -913,6 +918,7 @@ def checkpoint_work(path):
         "completion blockers": (
             "lock_deferrals",
             "during_source_capture",
+            "first_attempt_sweep",
             "skipped_observations",
             "replay_prepared",
             "replay_install",

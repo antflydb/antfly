@@ -630,7 +630,7 @@ class CompareTests(unittest.TestCase):
                 f"dense posting checkpoint build started {tag} trigger=obsolete wal_prefix_bytes={prefix}",
                 f"dense checkpoint worker {tag} success=true build_wall_ns={build}",
                 f"dense checkpoint handoff {tag} completed_wait_ns={wait} prepare_ns=2 install_ns=3 written_bytes=120",
-                f"dense checkpoint completion blockers generation=5 attempt={attempt} source_capture_overlap_ns={wait - 1} rebase_stage_ns={wait + 1}",
+                f"dense checkpoint completion blockers generation=5 attempt={attempt} first_attempt_delay_ns={wait - 2} first_attempt_sweep=1 source_capture_overlap_ns={wait - 1} rebase_stage_ns={wait + 1}",
             ]
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -646,6 +646,8 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(row["totals"]["wait_ns"], 74)
             self.assertEqual(row["slowest_wait"]["build_ns"], 1)
             self.assertEqual(row["slowest_wait"]["source_capture_overlap_ns"], 70)
+            self.assertEqual(row["slowest_wait"]["first_attempt_delay_ns"], 69)
+            self.assertIs(row["slowest_wait"]["first_attempt_sweep"], True)
             self.assertNotIn("rebase_stage_ns", row["slowest_wait"])
             self.assertEqual(
                 result["groups"]["full.obsolete.no_wal"]["totals"]["written_bytes"], 120

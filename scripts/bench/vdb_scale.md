@@ -3280,6 +3280,24 @@ and catch-up times, serving order and recovered identities in
 The injected delay is outside the server and cannot predict large-scale
 throughput.
 
+### Measuring completed checkpoint handoff
+
+For each matched publication, compare `completed_wait_ns` with
+`first_attempt_delay_ns` on the same generation and attempt. The first
+interval runs from the original build completion to receipt preparation.
+The second ends when a publisher first observes the finished build under
+the build mutex. It includes any earlier scheduling, catalog and lock
+delays. `first_attempt_sweep=1` identifies the opportunistic publication
+sweep. Other paths can claim the build first, including replay itself.
+
+The linked kernel and server have separate resource managers. The kernel
+forwards completion to the server worker, which still needs the normal
+owner, backup, apply and WAL checks. Check for a reduction in the time
+to first attempt separately from any deferrals after the attempt.
+Capture overlap and staged rebase may overlap these intervals. Do not
+sum them or attribute an entire gap to an absent wakeup. Older binaries
+omit both first-attempt fields.
+
 ### Diagnosing slow writes independently of checkpoint timing
 
 For a separate diagnostic, restore the same verified seed on a fresh volume.

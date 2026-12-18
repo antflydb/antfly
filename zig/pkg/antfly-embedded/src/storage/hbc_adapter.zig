@@ -7442,6 +7442,10 @@ const ExperimentalPostingCheckpointBuild = struct {
     admission_pause_test_ns: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
     heated_test: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     completed_ns: u64 = 0, // published by completed's release store
+    // Only the publisher touches these under the build mutex. Measure the
+    // first opportunity before any capture, rebase or WAL fence can defer it.
+    first_attempt_delay_ns: ?u64 = null,
+    first_attempt_sweep: bool = false,
     build_error: ?anyerror = null,
     result: ?ExperimentalPostingCheckpointBuildResult = null,
     staged: ?posting_segment_store_mod.StagedCheckpointSegment = null,
@@ -13155,6 +13159,7 @@ pub const HBCIndex = struct {
     ) !bool {
         const build = self.experimental_posting_checkpoint_build orelse return false;
         if (!build.completed.load(.acquire)) return false;
+        if (build.first_attempt_delay_ns == null) build.first_attempt_delay_ns = nowNs() -| build.completed_ns;
         // Test-only synchronization point used to prove that teardown cannot
         // reclaim a build after a publisher has acquired its pointer.
         self.notifyCheckpointBuildClaimedForTest();
@@ -13262,11 +13267,10 @@ pub const HBCIndex = struct {
             result.segment_len,                       posting_store.segment_bytes -| result.segment_len, build.queued_ns,
             build.attempt,
         });
-        std.log.info("dense checkpoint completion blockers generation={} source_capture_overlap_ns={} maintenance_capture_overlap_ns={} rebase_stage_ns={} lock_deferrals={} during_source_capture={} skipped_observations={} replay_prepared={} replay_install={} attempt={}_{}", .{
-            build.segment_generation,                                                                          build.source_capture_overlap_ns,                                                           build.maintenance_capture_overlap_ns,
-            build.rebase_stage_ns,                                                                             self.posting_publication_lock_deferrals.load(.monotonic) -| build.lock_deferrals_at_start, @intFromBool(during_source_capture),
-            self.posting_capture_observations_skipped.load(.monotonic) -| build.skipped_observations_at_start, @intFromBool(build.replay_prepared),                                                       @intFromBool(build.replay_install),
-            build.queued_ns,                                                                                   build.attempt,
+        std.log.info("dense checkpoint completion blockers generation={} first_attempt_delay_ns={} first_attempt_sweep={} source_capture_overlap_ns={} maintenance_capture_overlap_ns={} rebase_stage_ns={} lock_deferrals={} during_source_capture={} skipped_observations={} replay_prepared={} replay_install={} attempt={}_{}", .{
+            build.segment_generation,           build.first_attempt_delay_ns.?,                                                            @intFromBool(build.first_attempt_sweep), build.source_capture_overlap_ns,                                                                   build.maintenance_capture_overlap_ns,
+            build.rebase_stage_ns,              self.posting_publication_lock_deferrals.load(.monotonic) -| build.lock_deferrals_at_start, @intFromBool(during_source_capture),     self.posting_capture_observations_skipped.load(.monotonic) -| build.skipped_observations_at_start, @intFromBool(build.replay_prepared),
+            @intFromBool(build.replay_install), build.queued_ns,                                                                           build.attempt,
         });
         self.native_acceleration_retry = .{};
         self.row_repack_retry = .{};
@@ -13729,6 +13733,10 @@ pub const HBCIndex = struct {
         defer self.experimental_posting_checkpoint_build_mu.unlock();
         const build = self.experimental_posting_checkpoint_build orelse return .idle;
         if (!build.completed.load(.acquire)) return .idle;
+        if (build.first_attempt_delay_ns == null) {
+            build.first_attempt_delay_ns = nowNs() -| build.completed_ns;
+            build.first_attempt_sweep = opportunistic;
+        }
         if (!self.experimental_posting_sidecar_managed or
             !self.experimental_posting_wal_authoritative.load(.acquire) or
             self.experimental_posting_maintenance_capture_active)
@@ -33719,7 +33727,12 @@ fn testCheckpointDuringCapture(commit: bool) !void {
             try std.testing.expectEqual(skipped + 1, idx.posting_capture_observations_skipped.load(.monotonic));
         }
         manager.dense_checkpoint_during_capture = false;
+        try std.testing.expect(try idx.tryPublishPostingCheckpoint() == .deferred);
+        const first_attempt = idx.experimental_posting_checkpoint_build.?.first_attempt_delay_ns.?;
+        try std.testing.expect(idx.experimental_posting_checkpoint_build.?.first_attempt_sweep);
         try std.testing.expect(!try idx.publishReadyExperimentalPostingCheckpointForRecovery());
+        try std.testing.expectEqual(first_attempt, idx.experimental_posting_checkpoint_build.?.first_attempt_delay_ns.?);
+        try std.testing.expect(idx.experimental_posting_checkpoint_build.?.first_attempt_sweep);
         manager.dense_checkpoint_during_capture = true;
         idx.experimental_posting_capture_base_source_sequence += 1;
         try std.testing.expect(!try idx.publishReadyExperimentalPostingCheckpointForRecovery());
