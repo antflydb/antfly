@@ -18222,7 +18222,7 @@ pub const IndexManager = struct {
         const entry = self.textIndexEntry(name) orelse return null;
         entry.analysis_mutex.lockShared();
         defer entry.analysis_mutex.unlockShared();
-        const snapshot = entry.persistent.acquireSnapshot();
+        const snapshot = entry.persistent.acquireQuerySnapshot();
         errdefer snapshot.release();
 
         const analyzers = try alloc.alloc(OwnedFieldAnalyzer, fields.len);
@@ -21992,6 +21992,14 @@ pub const IndexManager = struct {
 
     pub fn graphIndexes(self: *const IndexManager) []const GraphIndex {
         return self.graph_indexes.items;
+    }
+
+    /// Replay can catch up on the empty canonical namespace while a managed
+    /// generation is still building. Only the published namespace may serve
+    /// queries. Maintenance still needs algebraicIndex to access blocked entries.
+    pub fn servingAlgebraicIndex(self: *IndexManager, name: ?[]const u8) ?*AlgebraicIndex {
+        const entry = self.algebraicIndex(name) orelse return null;
+        return if (self.repairUnavailable(entry.config.name)) null else entry;
     }
 
     pub fn algebraicIndex(self: *IndexManager, name: ?[]const u8) ?*AlgebraicIndex {

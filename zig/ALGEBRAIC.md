@@ -583,6 +583,23 @@ access paths, lifecycle state, and constraints prove the request exact. Exact
 `sumsquares`; exact cardinality uses canonical distinct-value partials rather
 than a sketch.
 
+A managed index is eligible only after its generation is published. Replay
+freshness alone cannot certify a backfill. While the index is unavailable the
+planner can collect the exact source rows within the normal query budget.
+An over-budget fallback returns an error. A ready index can legitimately
+produce an empty histogram.
+
+For temporal queries, `planner_selected` counts individual successful planner
+selections. A covered histogram can increment it before a later histogram
+forces the whole request to scan. Use the response's
+`profile.aggregation_execution` to identify the route that returned the result.
+
+Distributed queries capture a generation per shard. They do not guarantee a
+single cross-shard batch snapshot. During a replacement, different shards can
+contribute different versions, so individual histogram bins may change. If
+every version has one timestamp in the requested interval, each key still
+contributes once to the exact count and once to the histogram.
+
 The typed IR includes tensor dimensions, fragments, physical access-path proofs,
 `TensorExpr` fingerprints, and `TensorProgram` envelopes. Materialized terms and
 date-histogram executors consume proven multi-output tensor programs for bucket
