@@ -1112,6 +1112,41 @@ python3 scripts/bench/embedded_archive_restore.py prepare "$FIXTURE" \
 python3 scripts/bench/embedded_archive_restore.py restore "$FIXTURE"
 ```
 
+### Post-merge qualification on macOS arm64
+
+Stripped ReleaseFast library `c29ead3bb207` and stripped Debug CLI
+`5fbe0fb171ee` passed 45 embedded [released-store upgrade](../py/packages/embedded/tests/test_released_plaintext_upgrade.py)
+and [file encryption](../py/packages/embedded/tests/test_file_encryption.py)
+tests on disposable encrypted APFS. The following measurements used
+only the ReleaseFast library on the same shared host. Other jobs were
+active, so these figures are observations for these fixtures.
+
+Three runs of the encrypted-source archive benchmark above added
+`--index-searches 64`. Each exported 43.05 MiB and checked restored
+rows and two passes of indexed queries. Median export was 0.50 s
+(85.5 MiB/s), with a range of 0.37–3.36 s. Median restore was 8.37 s
+(5.14 MiB/s), with a range of 7.46–24.14 s. Median process peak RSS
+through import was 865 MiB. Large indexed restores still need memory
+and throughput qualification.
+
+The [directory benchmark](../scripts/bench/directory_primary_encryption.py)
+alternated four trials per mode using `--isolate --rows 4096 --value-bytes
+512 --lookups 256 --searches 64 --trials 4`. Both modes used encrypted
+APFS. Medians include the following measurements.
+
+| Operation | Volume only | Volume and managed directory |
+|---|---:|---:|
+| Write and close | 567 ms | 541 ms |
+| Reopen | 12.1 ms | 18.5 ms |
+| 256 lookups | 106 ms | 184 ms |
+| First 64 searches | 16.3 ms | 9.7 ms |
+| Repeat 64 searches | 6.6 ms | 5.0 ms |
+| Read peak RSS | 52.8 MiB | 60.9 MiB |
+
+The median reopened segment counts differed (6 and 9). The short
+search timings cannot isolate the cost of encryption from the effects
+of segment layout or concurrent host load.
+
 ### Index queries after an encrypted volume remount
 
 The [two-volume trial](../scripts/bench/test_embedded_volume_recovery.py)
@@ -6595,7 +6630,18 @@ The six-process [managed enrollment test](e2e/antfly/test_managed_enrollment.py)
 revokes read and write roles at the issuing node while another voter
 requests confirmation. It checks that the rejected batch leaves the
 original row intact and that regranting access cannot revive an old
-request. The [encrypted Raft retrieval test](e2e/antfly/test_context_sources_auth.py)
+request. Stripped Debug package `5fbe0fb171ee` also rejected a stale
+conditional delete with HTTP 412 after a regrant on the last coordinator.
+The rejected plan left all three assignments intact. Applying a refreshed
+plan twice denied document reads on all three. Resuming a scoped table
+revocation after the first deletion denied batches on every coordinator.
+The same package passed all twelve [released store migrations](e2e/antfly/test_backup_restore.py)
+from the v0.3.10 plaintext Raft writer to encrypted Raft and QuePaxa on
+encrypted APFS, using native and portable archives for document and
+relational tables. It also passed both [standby promotion cases](e2e/antfly/test_standby.py)
+for context vectors and artifact source permissions.
+
+The [encrypted Raft retrieval test](e2e/antfly/test_context_sources_auth.py)
 removes the reader's table permission while a local model fixture is
 answering. The client receives HTTP 403 without the source or answer.
 
@@ -7553,6 +7599,32 @@ past the pre-write watermark. It checked every history and suffix row
 and sampled public redaction. The 257-row run took 143 seconds and the
 4,097-row run took 535 seconds, including setup and teardown. Retained
 copies still have their own key dependencies.
+
+Stripped Debug package `decae1018581` passed live replica rotation with
+quorum loss and the document checkpoint catch-up drill using HAProxy
+3.2.28 and OpenSSL 3.5.9. In the strict relational AES drill the
+`checkpoint-after-restore` insert returned an unknown transaction
+outcome after a voter restarted. Package `5fbe0fb171ee` reached the subsequent
+suffix writes before encountering the same ambiguity. Neither run
+replayed an untracked insert. The drill now prepares one managed-write
+ticket per pgwire insert and observes the same ticket after an ambiguous
+response. A committed receipt must report an applied operation, a positive
+term and a positive index. This does not resolve an untracked write
+whose client has already lost the completion tag.
+
+After cold restart, receipt checks acquire a fresh observation grant
+under the current authorization revision. They check the table identity,
+policy ID and write role before comparing the original operation's
+term, index and outcome. A grant from before role edits was rejected
+with HTTP 403 during the first ticket-based run. The next run verified
+the receipt but encountered a SQL scope change preparing a new write
+after failover. The drill now opens a fresh writer for that operation
+and retains the existing sessions for prepared reads and revocation.
+With these checks, the strict relational AES checkpoint drill passed
+in 566.95 s on `5fbe0fb171ee` with HAProxy 3.2.28 and OpenSSL 3.5.9.
+This qualifies the local proxy fixture only. Hosted transport, cloud
+key access and recovery from retained provider copies require separate
+evidence.
 
 Stripped package `bc184f3f6b8d` passed the six-process strict post-quantum TLS
 compaction drill in 447.33 seconds with HAProxy 3.2.28 and OpenSSL 3.5.9.

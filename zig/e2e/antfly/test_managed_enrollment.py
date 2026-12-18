@@ -796,19 +796,24 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             "key_hex": key.encode().hex(),
             "require_serving": True,
         }
-        route = wait_until(
-            lambda: self.catalog_read(
-                {
-                    "managed_table_point_route": {
-                        **lookup,
-                        "include_data_urls": True,
-                        "include_grant_authority": True,
+
+        def current_route():
+            route = wait_until(
+                lambda: self.catalog_read(
+                    {
+                        "managed_table_point_route": {
+                            **lookup,
+                            "include_data_urls": True,
+                            "include_grant_authority": True,
+                        }
                     }
-                }
-            ),
-            timeout_s=30,
-        )
-        assert route, self.debug_logs()
+                ),
+                timeout_s=30,
+            )
+            assert route, self.debug_logs()
+            return route
+
+        route = current_route()
         # This fixture injects its own grant through the loopback listeners.
         # The actual pgwire and HTTP SQL calls use the advertised peer URLs.
         local_urls = [url.removesuffix("/db/v1") for url in self.data_api_urls]
@@ -989,6 +994,21 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         )
 
         def verify_receipt():
+            # Role edits between seeding and recovery can advance the
+            # authorization revision. Issue a fresh observation grant for
+            # the original table and operation, never a replacement receipt.
+            nonlocal route
+            fresh = current_route()
+            assert fresh["scope"]["table_id"] == route["scope"]["table_id"]
+            assert (
+                fresh["scope"]["managed_table"]["policy_id"]
+                == route["scope"]["managed_table"]["policy_id"]
+            )
+            assert (
+                fresh["grant_authority"]["write_role"]
+                == route["grant_authority"]["write_role"]
+            )
+            route = fresh
             committed = wait_until(lambda: observe(operation), timeout_s=20)
             assert committed is not None and committed[0] == (
                 4,
@@ -3837,15 +3857,12 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                                 "checkpoint-after-"
                             ):
                                 with connect(origin, writer, password) as conn:
-                                    assert (
-                                        select(
-                                            conn,
-                                            pg_insert,
-                                            (key, 31, notes),
-                                            prepare=True,
-                                        ).statusmessage
-                                        == "INSERT 0 1"
-                                    ), key
+                                    _verified_managed_write(
+                                        conn,
+                                        pg_insert,
+                                        (key, 31, notes),
+                                        tag="INSERT 0 1",
+                                    )
                                 return
 
                             operation = {
@@ -4034,7 +4051,10 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 reader_conn, prepared_query, ("visit-1",), prepare=True
             ).fetchall() == [(notes,)]
             assert select(reader_conn, public_query).fetchall() == [(7,)]
-            _verified_managed_update(writer_conn, pg_update, (8, "visit-1"))
+            # Capture the new write's SQL scope after failover. Keep the
+            # original reader and writer for prepared reads and revocation.
+            with connect(origin, writer, password) as successor_writer:
+                _verified_managed_write(successor_writer, pg_update, (8, "visit-1"))
             assert select(reader_conn, public_query).fetchall() == [(8,)]
             assert select(
                 reader_conn, prepared_query, ("visit-1",), prepare=True
@@ -5686,7 +5706,7 @@ def test_clustered_relational_column_replacement(
         )
 
 
-def _verified_managed_update(writer, statement, params):
+def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
     """Require a durable one-row receipt even if pgwire loses the completion tag."""
     psycopg = pytest.importorskip("psycopg")
 
@@ -5730,10 +5750,10 @@ def _verified_managed_update(writer, statement, params):
         nonlocal acknowledged, observe_first, ambiguous, unknown
         if not observe_first:
             try:
-                assert command(f"EXECUTE '{ticket}'").statusmessage == "UPDATE 1"
+                assert command(f"EXECUTE '{ticket}'").statusmessage == tag
             except psycopg.errors.StatementCompletionUnknown:
                 # Observe before resubmitting. Never mint a fresh ticket or
-                # replay the bare UPDATE after an ambiguous completion.
+                # replay the bare statement after an ambiguous completion.
                 ambiguous += 1
             else:
                 acknowledged = True
@@ -5749,17 +5769,30 @@ def _verified_managed_update(writer, statement, params):
 
     index = wait_until(lambda: available(resolve), timeout_s=30, interval_s=0.25)
     assert index is not None, (
-        f"managed update did not yield a committed receipt {attempts=} "
+        f"managed write did not yield a committed receipt {attempts=} "
         f"{retryable=} {ambiguous=} {acknowledged=} {unknown=}"
     )
     return index
 
 
-def test_managed_update_ticket_recovery():
+@pytest.mark.parametrize(
+    "statement,params,tag",
+    [
+        (
+            "UPDATE range_records SET visits = %s WHERE _id = %s",
+            (5, "z-upper"),
+            "UPDATE 1",
+        ),
+        (
+            "INSERT INTO enrolled_records (_id, visits, notes) VALUES (%s, %s, %s)",
+            ("checkpoint-after-restore", 31, b"notes"),
+            "INSERT 0 1",
+        ),
+    ],
+)
+def test_managed_update_ticket_recovery(statement, params, tag):
     """Script lost replies and terminal outcomes independently of election timing."""
     psycopg = pytest.importorskip("psycopg")
-    statement = "UPDATE range_records SET visits = %s WHERE _id = %s"
-    params = (5, "z-upper")
 
     def receipt(state, **fields):
         cursor = Mock()
@@ -5772,10 +5805,10 @@ def test_managed_update_ticket_recovery():
         writer = Mock()
         writer.execute.side_effect = [result for _, result in steps]
         if error is None:
-            assert _verified_managed_update(writer, statement, params) == 7
+            assert _verified_managed_write(writer, statement, params, tag=tag) == 7
         else:
             with pytest.raises(error):
-                _verified_managed_update(writer, statement, params)
+                _verified_managed_write(writer, statement, params, tag=tag)
         assert writer.execute.call_args_list == [
             call(f"MANAGED WRITE {prefix} {statement}", params, prepare=True)
             for prefix, _ in steps
@@ -5783,7 +5816,7 @@ def test_managed_update_ticket_recovery():
 
     prepare = ("PREPARE", receipt("prepared", ticket="original"))
     lost = ("EXECUTE 'original'", psycopg.errors.StatementCompletionUnknown())
-    acknowledged = ("EXECUTE 'original'", Mock(statusmessage="UPDATE 1"))
+    acknowledged = ("EXECUTE 'original'", Mock(statusmessage=tag))
     observe = "OBSERVE 'original'"
     unknown = (observe, receipt("unknown"))
     applied = (observe, receipt("committed", outcome="applied", term="3", index="7"))
@@ -7143,7 +7176,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         )
         assert replay.status_code == 409, replay.text
         update = "UPDATE range_records SET visits = %s WHERE _id = %s"
-        changed = _verified_managed_update(writes, update, (11, "z-upper"))
+        changed = _verified_managed_write(writes, update, (11, "z-upper"))
         assert reads.execute(
             "SELECT visits FROM range_records WHERE _id = 'z-upper'"
         ).fetchone() == (11,)
@@ -7153,7 +7186,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             sequence += 1
         closed = retained({"page": {"token": token, "sequence": sequence, "rows": 1}})
         assert closed.status_code == 409, closed.text
-        restored = _verified_managed_update(writes, update, (5, "z-upper"))
+        restored = _verified_managed_write(writes, update, (5, "z-upper"))
         assert restored > changed
         assert reads.execute(
             "SELECT visits FROM range_records WHERE _id = 'z-upper'"
