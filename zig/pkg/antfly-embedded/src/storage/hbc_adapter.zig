@@ -3126,13 +3126,19 @@ const ExperimentalPostingReadState = struct {
     // Resolve WAL and delta shadows exactly as a search would. This does not
     // expose scores or members and never marks payloads as verified.
     fn hasCurrentScan(self: *ExperimentalPostingReadState, id: u64, require_projection: bool) !bool {
-        return self.hasCurrentScanDiagnosed(id, require_projection, null);
+        return self.hasCurrentScanDiagnosed(id, require_projection, null, null);
     }
 
-    fn hasCurrentScanDiagnosed(self: *ExperimentalPostingReadState, id: u64, require_projection: bool, payload_checks: ?*u64) !bool {
+    fn hasCurrentScanDiagnosed(self: *ExperimentalPostingReadState, id: u64, require_projection: bool, payload_checks: ?*u64, member_hints: ?*u64) !bool {
         var reason: vectorindex_search_types.NativeLeafMiss = .no_row;
-        const directory = try self.resolveLeafScanDirectory(id, &reason) orelse return false;
-        return directory.hasScanMembersDiagnosed(id, require_projection, payload_checks);
+        const source = try self.resolveScanSource(id, &reason) orelse return false;
+        if (source.singleton != null) {
+            if (try source.directory.resolvedSingletonMembership(require_projection)) |known| {
+                if (member_hints) |count| count.* += 1;
+                return known;
+            }
+        }
+        return source.directory.hasScanMembersDiagnosed(id, require_projection, payload_checks);
     }
 
     fn leafScanViewIfUnmodified(self: *ExperimentalPostingReadState, posting_id: u64) !?vectorindex_quantized_directory.View {
@@ -3218,6 +3224,7 @@ const ExperimentalPostingReadState = struct {
                 build.reader_prior_rows +|= pending.len;
             }
         };
+        const capture_members = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DELTA_MEMBER_HINT");
         const hint_edges = builtin.os.tag == .linux and mapped and worker != null and
             @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DELTA_METADATA_PAGES");
         for (pending, 0..) |item, pos| {
@@ -3241,6 +3248,7 @@ const ExperimentalPostingReadState = struct {
             if (directory.reader.dims != dims or directory.reader.metric != metric or
                 directory.reader.posting_count != 1 or directory.resolveIndex(item.id) != 0)
                 return error.InvalidQuantizedDirectory;
+            if (capture_members) try directory.captureSingletonMembership(item.id);
             try self.delta_scan_blocks.putNoClobber(self.alloc, item.id, .{
                 .segment_index = index,
                 .directory = directory,
@@ -7197,6 +7205,7 @@ const CheckpointPatchStats = struct {
     delta_prime_calls: usize = 0,
     delta_prime_bytes: usize = 0,
     delta_group_calls: usize = 0,
+    member_hints: u64 = 0,
     scan_plan_calls: usize = 0,
     scan_plan_bytes: usize = 0,
     node_reuse_hits: usize = 0,
@@ -7233,6 +7242,7 @@ const CheckpointPatchStats = struct {
         try w.print("page_plan_calls={} page_plan_bytes={} directory_plan_calls={} directory_plan_bytes={}", .{
             self.page_plan_calls, self.page_plan_bytes, self.directory_plan_calls, self.directory_plan_bytes,
         });
+        if (self.member_hints != 0) try w.print(" member_hints={}", .{self.member_hints});
         if (self.scan_plan_calls != 0) try w.print(" scan_plan_calls={} scan_plan_bytes={}", .{ self.scan_plan_calls, self.scan_plan_bytes });
         if (self.node_reuse_peak_bytes != 0 or self.deferred_patches != 0) {
             try w.print(" node_reuse_hits={} node_reuse_peak_bytes={} deferred_patches={}", .{ self.node_reuse_hits, self.node_reuse_peak_bytes, self.deferred_patches });
@@ -7262,6 +7272,7 @@ const ExperimentalPostingScanBuildStats = struct {
     discovery_ns: u64 = 0,
     source_begin_ns: u64 = 0,
     rebuild_ns: u64 = 0,
+    member_hints: u64 = 0,
     pending_checked: u64 = 0,
     retained_manifests: u64 = 0,
     changed_leaves: u64 = 0,
@@ -15538,6 +15549,7 @@ pub const HBCIndex = struct {
         reuse_delta_rows: bool,
     ) !ExperimentalPostingScanBuildStats {
         const discovery_start = nowNs();
+        var member_hints: u64 = 0;
         var pending_checked: u64 = 0;
         var retained_manifests: u64 = 0;
         var changed = std.AutoHashMapUnmanaged(u64, void).empty;
@@ -15575,7 +15587,7 @@ pub const HBCIndex = struct {
                     continue;
                 }
                 const required = projection_source != null and projection_source.?.required;
-                if (try generation.leafScanEntryUnmodified(id) and try root.hasCurrentScanDiagnosed(id, required, if (builtin.is_test) &payload_checks else null)) continue;
+                if (try generation.leafScanEntryUnmodified(id) and try root.hasCurrentScanDiagnosed(id, required, if (builtin.is_test) &payload_checks else null, &member_hints)) continue;
                 try changed.put(alloc, id, {});
             }
             if (builtin.is_test and @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_METRICS"))
@@ -15583,6 +15595,7 @@ pub const HBCIndex = struct {
         }
         var scan_stats: ExperimentalPostingScanBuildStats = .{
             .changed_leaves = changed.count(),
+            .member_hints = member_hints,
             .pending_checked = pending_checked,
             .retained_manifests = retained_manifests,
             .discovery_ns = elapsedSince(discovery_start),
@@ -16041,6 +16054,7 @@ pub const HBCIndex = struct {
             compact_deltas,
         ) else ExperimentalPostingScanBuildStats{};
         if (streaming) patch_stats.scan_edge_bytes = writer.sink.retainedEdgeBytes() - prior_hints;
+        patch_stats.member_hints = scan_build.member_hints;
         patch_stats.page_plan_calls = pages.calls;
         patch_stats.page_plan_bytes = pages.bytes;
         patch_stats.direct_node_bytes = node_budget.spent;
@@ -32071,9 +32085,26 @@ test "immutable posting delta embeds exact centroid replacements and checkpoint 
             .filtered = singleton.scanBytes(id, true).?,
             .unfiltered = singleton.scanBytes(id, false).?,
         };
+        try std.testing.expectError(error.InvalidQuantizedDirectory, singleton.captureSingletonMembership(id + 1));
+        try singleton.captureSingletonMembership(id);
+        var pinned = try singleton.reopenPinned(alloc);
+        defer pinned.deinit();
         const saved = singleton.reader.data;
         singleton.reader.data = saved[0..0];
         defer singleton.reader.data = saved;
+        var hints: u64 = 0;
+        try std.testing.expect(try reopened.hasCurrentScanDiagnosed(id, false, null, &hints));
+        try std.testing.expectEqual(1, hints);
+        try std.testing.expect(!try reopened.hasCurrentScan(id, true));
+        try std.testing.expectEqual(@as(?bool, true), try pinned.resolvedSingletonMembership(false));
+        const loc = pinned.entryLocation(id).?;
+        const bad = try alloc.alignedAlloc(u8, .fromByteUnits(64), loc.len);
+        defer alloc.free(bad);
+        @memcpy(bad, saved[@intCast(loc.offset)..][0..loc.len]);
+        bad[0] ^= 1;
+        try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, pinned.decodeBorrowedEntry(id, bad));
+        try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, pinned.resolvedSingletonMembership(false));
+        try std.testing.expect(try reopened.hasCurrentScan(id, false));
         try reopened.rebuildScanAdmission(metadata.dims, scanQuantizationBits(metadata));
         try std.testing.expectEqualDeep(expected, reopened.leaf_scan_bytes.get(id).?.bytes);
         try std.testing.expectEqual(expected.filtered, (try reopened.leafScanBytes(id, true)).?);
@@ -32129,6 +32160,9 @@ test "immutable posting delta embeds exact centroid replacements and checkpoint 
     }
     try reopened.set(id, .base, base);
     try std.testing.expect((try reopened.leafScanViewIfUnmodified(id)) == null);
+    var shadow_hints: u64 = 0;
+    try std.testing.expect(!try reopened.hasCurrentScanDiagnosed(id, false, null, &shadow_hints));
+    try std.testing.expectEqual(0, shadow_hints);
     // The previously leased view remains valid after invalidating new lookups.
     try std.testing.expectEqualSlices(u64, &members, scan.member_ids);
     const newer = try buildTestExperimentalPostingSegment(alloc, id, .base, 3, base);

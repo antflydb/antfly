@@ -931,6 +931,7 @@ def checkpoint_work(path):
             "patches",
             "patched_value_bytes",
             "encoded_patch_bytes",
+            "member_hints",
             "window_calls",
             "window_entries",
             "window_bytes",
@@ -3742,6 +3743,24 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         break
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
                     report["review"].append("missing_ordered_comparison")
+            elif arm == "delta_members":
+                key = "published.delta.member_hints"
+                triggered = counters.get("work", {}).get(key, {}).get("total", 0)
+                if (
+                    control.get("checkpoint_work", {})
+                    .get("work", {})
+                    .get(key, {})
+                    .get("total")
+                ):
+                    report["review"].append("contaminated_membership_control")
+                if "_ranking_proof" not in base or "_ranking_proof" not in r:
+                    report["review"].append("missing_ordered_comparison")
+                for field in (
+                    "guest_reads_per_row",
+                    "reads_per_row_through_validation",
+                ):
+                    if not 0 < m.get(field, 0) < control.get(field, 0):
+                        report["review"].append("no_saving_" + field)
             elif arm in (
                 "flatten_nodes",
                 "flatten_defer",
