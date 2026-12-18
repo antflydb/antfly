@@ -147585,6 +147585,23 @@ test "db updateRange constrains index backfill" {
     try std.testing.expectEqual(@as(u32, 2), text_index.snapshot().liveDocCount());
 }
 
+test "db document SQL exact count requires the pinned owner range" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("document-range-count");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    const opts: types.ScanOptions = .{ .limit = 2, .relational_query = .{ .fields = &.{} } };
+    try db.batch(.{ .writes = &.{ .{ .key = "a", .value = "{}" }, .{ .key = "b", .value = "{}" } } });
+    const pinned = try db.openDocumentReadSession(a, "", "", opts);
+    defer pinned.deinit();
+    try db.updateRange(.{ .start = "b", .end = "" });
+    try std.testing.expectEqual(@as(?u64, 2), try pinned.countRows());
+    const current = try db.openDocumentReadSession(a, "", "", opts);
+    defer current.deinit();
+    try std.testing.expectEqual(@as(?u64, 1), try current.countRows());
+}
+
 test "db document SQL exact count uses the pinned unfiltered range only" {
     const a = std.testing.allocator;
     const lite = @import("../lite/backend.zig");

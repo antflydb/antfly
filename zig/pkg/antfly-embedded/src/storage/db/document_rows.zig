@@ -215,6 +215,15 @@ pub const Implementation = struct {
             self.conditions.len != 0 or self.filter != null or self.privacy != null or self.range_proofs != null or
             self.include_document or self.include_primary_digest) return null;
         if (self.schema) |schema| if (schema.visibilityTtlDurationNs() != 0) return null;
+        // A late-opened scan may pair newer ownership bounds with a
+        // statement's older transaction. Its counter belongs to the range
+        // in the transaction. Decline if the cursor would clip that range.
+        const raw = self.txn.get(Source.range_state.range_key) catch |err| switch (err) {
+            error.NotFound => null, // The implicit owner range is unbounded.
+            else => return err,
+        };
+        const pinned = if (raw) |bytes| try Source.range_state.decodeRangeBorrowed(bytes) else types.ByteRange{ .start = "", .end = "" };
+        if (!std.mem.eql(u8, pinned.start, self.range.start) or !std.mem.eql(u8, pinned.end, self.range.end)) return null;
         const count = try Source.range_cardinality.loadOrProveEmptyFromTxn(&self.txn);
         try self.checkpoint();
         return count;
