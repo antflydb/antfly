@@ -861,6 +861,7 @@ def scan_profile(response, *, exact=False):
 POLICY_FLAGS = {
     "rotation": ("SCAN_ROTATION",),
     "storage_io": ("STORAGE_IO",),
+    "append_snapshot": ("APPEND_SNAPSHOT",),
     "query_scope": ("STORAGE_IO", "REPLAY_QUERY_SCOPE"),
     "timed_rotation": ("SCAN_ROTATION", "TIMED_SCAN_ROTATION"),
     "apply": ("DENSE_APPLY_BUDGET",),
