@@ -324,6 +324,8 @@ func registerDocs(m *http.ServeMux) {
 		}
 		switch path {
 		case "search":
+			op["description"] = "Full text searches one passage for all words. Use double quotes for phrases, uppercase AND, OR and NOT, parentheses and trailing * for prefixes of at least two characters."
+			op["responses"].(map[string]any)["400"] = map[string]string{"description": "Invalid search syntax or parameters. The response body contains a correction hint."}
 			add("q", "query", true)
 			for _, k := range []string{"collection", "mode", "page"} {
 				add(k, "query", false)
@@ -349,7 +351,7 @@ func registerDocs(m *http.ServeMux) {
 	m.HandleFunc("GET /docs", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'")
-		io.WriteString(w, `<!doctype html><title>Grepstein API</title><style>body{max-width:54rem;margin:5rem auto;font:18px/1.6 system-ui;color:#204e40;background:#f8f7f3}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>Grepstein API</h1><a href="/openapi.json">OpenAPI</a> · <a href="/v1/collections">Collections</a> · <a href="/v1/grep.json">Download grep.json</a><p>Run grepaf --table-config grep.json PATTERN to search PDF text. Custom filters are disabled.</p><h2>Try GET /v1/search</h2><p>Up to 20 matches shared across collections per page. Pages 1–50. Rankings may change during updates. Use an id and collection with /v1/document or /v1/original. Include the source version and original page number for corrections or /v1/page-regions.</p><form><input name="q" required maxlength="2048" placeholder="Search text"><input name="collection" value="all"><select name="mode"><option>text</option><option>semantic</option></select><input name="page" value="1" type="number" min="1" max="50"><button>Run</button></form><pre></pre><script src="/docs.js"></script>`)
+		io.WriteString(w, `<!doctype html><title>Grepstein API</title><style>body{max-width:54rem;margin:5rem auto;font:18px/1.6 system-ui;color:#204e40;background:#f8f7f3}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>Grepstein API</h1><a href="/openapi.json">OpenAPI</a> · <a href="/v1/collections">Collections</a> · <a href="/v1/grep.json">Download grep.json</a><p>Run grepaf --table-config grep.json PATTERN to search PDF text. Custom filters are disabled.</p><h2>Try GET /v1/search</h2><p>Full text requires all words in a passage. Try <code>"Eric Trump"</code>, <code>Eric OR Trump</code> or <code>("Palm Beach" OR Manhattan) AND flight*</code>. Use uppercase operators and at least two characters before *.</p><p>Up to 20 matches shared across collections per page. Pages 1–50. Rankings may change during updates. Use an id and collection with /v1/document or /v1/original. Include the source version and original page number for corrections or /v1/page-regions.</p><form><input name="q" required maxlength="2048" placeholder="Search text"><input name="collection" value="all"><select name="mode"><option>text</option><option>semantic</option></select><input name="page" value="1" type="number" min="1" max="50"><button>Run</button></form><pre></pre><script src="/docs.js"></script>`)
 	})
 	m.HandleFunc("GET /docs.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")

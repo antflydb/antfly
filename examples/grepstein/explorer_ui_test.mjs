@@ -56,7 +56,7 @@ function hit(title, provenance, metadata = {}) {
   };
 }
 function fixture(search, globals = {}) {
-  const ids = new Map(["status", "results", "collection", "search", "query", "mode", "viewer"].map(id => ["#" + id, new Element()]));
+  const ids = new Map(["status", "results", "collection", "search", "query", "mode", "viewer", "syntax"].map(id => ["#" + id, new Element()]));
   ids.get("#collection").value = "all";
   ids.get("#mode").value = "text";
   ids.get("#query").value = "records";
@@ -379,6 +379,8 @@ test("a passage opens in steps and marks matched words without making HTML", asy
 test("semantic search leaves passages unmarked", async () => {
   const f = fixture(async () => reply({ hits: [hit("Plain", [{page_number:1}])] }));
   f.ids.get("#mode").value = "semantic";
+  f.ids.get("#mode").onchange();
+  assert.equal(f.ids.get("#syntax").hidden, true);
   f.ids.get("#query").value = "transcript";
   await flush();
   await f.submit();
@@ -398,6 +400,7 @@ test("the address restores a search and paging keeps it current", async () => {
   await flush(); await flush(); await flush();
   const sent = new URL(f.calls[0].url).searchParams;
   assert.deepEqual([sent.get("q"), sent.get("collection"), sent.get("mode"), sent.get("page")], ["ledger", "pdf", "text", "3"]);
+  assert.equal(f.ids.get("#syntax").hidden, false);
   assert.deepEqual(pushed, []);
   assert.equal(f.ids.get("#status").textContent, "Page 3 · 1 result.");
   const nav = f.results.children.at(-1);

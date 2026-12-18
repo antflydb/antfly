@@ -20,6 +20,11 @@ const queryInput = document.querySelector("#query"), modePicker = document.query
 const platform = globalThis.grepsteinPlatform || "";
 const admin = globalThis.grepsteinAdmin === true;
 const api = path => platform ? platform + "/v1/" + path : "/api/" + path;
+// The syntax hint describes full text only.
+modePicker.onchange = () => {
+  document.querySelector("#syntax").hidden = modePicker.value !== "text";
+};
+modePicker.onchange();
 let request, page = 1;
 fetch(api("collections")).then(async response => {
   if (!response.ok) throw Error("Collections unavailable");
@@ -441,6 +446,7 @@ function restore() {
     picker.value = value || fallback;
     if (picker.value !== (value || fallback)) picker.value = fallback;
   }
+  modePicker.onchange();
   const n = Number(params.get("page"));
   page = platform && Number.isSafeInteger(n) && n >= 1 && n <= 50 ? n : 1;
   return search(false);

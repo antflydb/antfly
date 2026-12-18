@@ -124,7 +124,8 @@
       font-weight: 600;
     }
     #search button:hover { opacity: .88; }
-    #top .note { max-width: 46rem; margin-top: .75rem; }
+    #syntax { display: block; margin-top: .75rem; }
+    #top .note { max-width: 46rem; margin-top: .25rem; }
     #status { min-height: 1.5rem; margin: 1.5rem 0 .5rem; font-size: .875rem; color: var(--quiet); }
 
     /* Before a search the page is only the search. */
@@ -135,7 +136,7 @@
     .searched #top .lede { display: none; }
     .searched body:not(:has(#operations)) #top { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 1.5rem; align-items: center; }
     .searched body:not(:has(#operations)) #top h1 { margin: 0; }
-    .searched body:not(:has(#operations)) #top .note { grid-column: 2; }
+    .searched body:not(:has(#operations)) #top :is(#syntax, .note) { grid-column: 2; }
 
     /* Results read as one column until a passage is selected. Then the page
        widens: results on the left, the selected page on the right. */
@@ -253,7 +254,7 @@
     </p>
     <form id="search" role="search">
       <input
-        id="query"
+        id="query" aria-describedby="syntax"
         aria-label="Search records"
         placeholder="Name, place, or phrase"
         maxlength="2048"
@@ -265,6 +266,7 @@
         <option value="graph">Graph evidence</option></select
       ><button>Search</button>
     </form>
+    <small id="syntax">By default, all words must occur in one passage. Use quotes for a phrase, OR for alternatives, and * for a word prefix.</small>
     <p class="note quiet">
       Inclusion in a record does not establish wrongdoing. Text is machine-read and can contain errors, so check it
       against the original.<span id="graph-note"> Extracted relationships are model outputs, not verified claims.</span>

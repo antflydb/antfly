@@ -53,7 +53,8 @@ fn liteEntry(context: *const bridge.Context) callconv(.c) c_int {
     return runtimeEntry(context, "lite", runLite);
 }
 
-fn runStorage(init: std.process.Init, _: []const u8, args: *std.process.Args.Iterator) !void {
+fn runStorage(init: std.process.Init, command: []const u8, args: *std.process.Args.Iterator) !void {
+    if (std.mem.eql(u8, command, "doctor")) return @import("cmd/storage.zig").runDoctor(init, args);
     return @import("cmd/storage.zig").runFromIterator(init, args);
 }
 

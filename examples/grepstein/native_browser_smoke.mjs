@@ -66,6 +66,18 @@ try {
  await page.getByRole('button', {name:'Search',exact:true}).click();
  await page.waitForFunction(()=>document.querySelector('#status').textContent.startsWith('0 results.'));
  assert.equal(await cards.count(),0);
+ if (profile === 'pdf') {
+  const box = page.getByRole('textbox', {name:'Search records'});
+  const submit = page.getByRole('button', {name:'Search',exact:true});
+  assert.ok(await page.locator('#syntax').isVisible());
+  await box.fill('("Native GCS" OR Manhattan) AND extrac*');
+  await submit.click();
+  await page.waitForFunction(()=>document.querySelector('#status').textContent.startsWith('2 results.'));
+  await box.fill('flight OR');
+  await submit.click();
+  await page.waitForFunction(()=>document.querySelector('#status').textContent.includes('Add a word or phrase after OR.'));
+  assert.equal(await cards.count(),0);
+ }
  for (const mode of ['semantic', 'graph']) {
   await page.getByRole('combobox', {name:'Search mode'}).selectOption(mode);
   await page.getByRole('textbox', {name:'Search records'}).fill(query);

@@ -234,7 +234,7 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 				})
 			}
 			if err := work.Wait(); err != nil {
-				writeExplorerSearchError(w, err)
+				writeExplorerSearchError(w, mode, err)
 				return
 			}
 			groups := []map[string]json.RawMessage{}
