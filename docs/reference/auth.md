@@ -1,10 +1,9 @@
 # Antfly Authorization
 
-This document describes Antfly's data-plane authorization model: what is
-implemented today, then the design for join-aware enforcement that is still
-planned. The model is provider-neutral: Antfly can receive principal context
-from its built-in user manager, a trusted gateway, a managed control plane, or
-a self-hosted deployment.
+Antfly checks access to each table participating in a request. Credential
+filters can narrow a grant. Enabled row-level security (RLS) also requires an
+applicable table policy. See [tenant policies](#tenant-policies) for the
+experimental shared-table subset and its limits.
 
 ## Secure Deployment
 
@@ -211,6 +210,105 @@ Missing, incompatible, or over-budget identity values deny the entire predicate.
 Queries, document scans, lookups, and retrieval-agent queries apply these
 filters. In a join, the right table's filter is applied as well.
 
+## Tenant policies
+
+The shared-table implementation is experimental. Keep traffic on separately
+permissioned tables or deployments until the required paths in
+[issue #2189](https://github.com/antflydb/antfly/issues/2189) have been qualified.
+An enabled policy set denies access when no applicable permissive policy
+grants it. Every applicable restrictive policy must pass. An applicable
+credential filter is still mandatory on each input to a join. A left join
+can therefore produce a row with a NULL right side even when a matching
+record exists in another tenant.
+
+### Installing a boundary
+
+1. Require authentication at every public listener. Keep all tenant traffic
+   off the target table during setup. Classify shared reference tables
+   separately. Restrict policy administration and metadata changes to
+   trusted operators.
+2. Store a single nonempty string in the account's admin-controlled
+   `metadata.tenant_id`. API keys inherit their owner's tenant on proof
+   issuance. Do not put tenant identity in a writable session setting.
+3. Use a declared, top-level string field on each document table. Validate
+   ownership against a trusted source before backfilling existing rows.
+   Quarantine conflicting, missing or malformed values. Choose tenant-local
+   uniqueness and reference constraints to avoid disclosing foreign keys.
+4. As an administrator with the table offline to clients, grant an
+   application role access, restrict every grant to the signed tenant and
+   enable enforcement.
+
+```sql
+CREATE POLICY app_access ON documents AS PERMISSIVE FOR ALL TO app_user
+  USING (true) WITH CHECK (true);
+CREATE POLICY tenant_boundary ON documents AS RESTRICTIVE FOR ALL TO PUBLIC
+  USING (tenant_id = auth_attribute('tenant_id'))
+  WITH CHECK (tenant_id = auth_attribute('tenant_id'));
+ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+```
+
+5. Wait for the active generation on every owner. A pending DDL receipt
+   is insufficient. Verify reads, joins and writes as two tenants with
+   colliding local IDs and as a caller without a claim. Check the stored
+   state independently before granting application traffic.
+6. For rollback, withdraw traffic and grants first. Restore the last safe
+   policy set, wait for publication and repeat the checks. Never disable
+   RLS on a table that tenants can still access.
+
+`auth_attribute` only accepts the literal `'tenant_id'`. The storage owner
+checks a short-lived signed scope tied to the table, operation, policy
+generation and catalog epoch. Local identity and authorization are
+rechecked on issuance. Previously issued proofs have a bounded lifetime
+of up to 30 seconds. Do not assume instantaneous revocation on a disconnected
+owner. Use separate credentials for an audit account. A restrictive
+`PUBLIC` policy applies to that account too.
+
+The Go SDK's `TenantPolicyRequest("documents", policyJSON)` validates the
+following restricted JSON form and returns a definition request for
+`ExecuteSQL`. It uses the same SQL binder and publication steps as above.
+It does not grant access or enable RLS.
+
+```json
+{
+  "name": "tenant_boundary",
+  "mode": "restrictive",
+  "operations": ["select", "insert", "update", "delete"],
+  "using": {"term": {"tenant_id": {"$auth": "metadata.tenant_id"}}},
+  "with_check": {"term": {"tenant_id": {"$auth": "metadata.tenant_id"}}}
+}
+```
+
+### Coverage and limits
+
+| Path | Scope and current qualification |
+| --- | --- |
+| Native SQL over HTTP | Local Basic and API-key proofs use the owner evaluator. Each base relation needs its own grant. The join regression covers independent credential filters, outer join NULLs and restart. |
+| Document owners | Primary lookup, bounded scan and SQL document sessions check the complete stored document before projecting fields. The document evaluator supports top-level string columns. Missing or non-string required values deny the row. Batch and transaction gates check existing and proposed images. Distributed mutation recovery still needs qualification. |
+| Verified gateway | Ordinary read proofs require the configured issuer and secret, `aud=antfly:tenant`, `principal_kind=user`, positive integer `auth_revision`, `iat`, `exp`, a lifetime of at most 300 seconds and `metadata.tenant_id`. An optional `tenant` must agree. The proof expires with the token or earlier. The policy principal is `trusted:<issuer>:<subject>` with no local roles. Gateway writes and delegated view proofs remain denied. Strip untrusted principal and internal headers at ingress. |
+| Search and graph | Document policy publication rejects unsupported indexes, graph artifacts and external sources. Text, vector and hybrid retrieval require pre-ranking enforcement before use. Do not rely on filtering a shared top-k response. |
+| Remote and forwarded requests | Participating owners need the signed proof and current generation. Rolling upgrades, remote fallbacks, restore and failover are unqualified. Upgrade every participant before creating these policies. Older readers can reject the new proof, policy program or protected document catalog. |
+| pgwire, MCP, agents and serverless | No end-to-end tenant qualification. Keep these paths inaccessible to untrusted tenants until the applicable credential, query and mutation cases are tested. |
+| Embedded and Lite | The host owns the files, configuration and signing material. Only trusted application code may access that boundary. |
+| Exports, backup and jobs | Keep operator-only. Recheck authorization on retries, cursors and changefeed delivery before offering tenant-scoped services. |
+
+### Key layout and source knowledge
+
+For document locality, use `sdk.NewTenantPartition(tenantID)`, then
+`Key(localID)` on every mutation and `Scan(request)` to restrict a
+`ScanKeys` request to the same range. Tenant and local IDs use separate
+base64url components. Existing pagination bounds must stay within the
+range. This layout is optional. The owner still evaluates RLS. Changing
+layouts requires rekeying existing documents and dependent references.
+On relational tables, consider a composite primary key starting with
+`tenant_id`. No automatic shard placement or capacity figure is implied.
+
+Set `KnowledgePreset.ScopeByAudience` for new single-audience deployments
+to qualify canonical keys, candidate prefixes, recipe identities and edge
+provenance with the deployment audience. Rebuild derived data before
+switching discovery. Quarantine older mixed evidence. Keep a separate
+instance per audience. The `instance_one_audience` requirement remains in
+force pending [mixed-audience enforcement](https://github.com/antflydb/antfly/issues/1710).
+
 ## Goals
 
 Antfly should enforce authorization at the data-plane boundary where queries are
@@ -229,12 +327,10 @@ The authorization system should support:
   retrieval workflows.
 - Fail-closed behavior when policy context is missing or invalid.
 
-## Planned: Join-Aware Enforcement
+## Join-aware enforcement design
 
-The rest of this document is the design for enforcing authorization inside the
-query planner, for cross-table queries such as SQL joins, subqueries, and views.
-It is not implemented yet. Where it differs from the current behavior above,
-the current behavior is what Antfly does today.
+The following proposals describe the broader target for joins, subqueries
+and views. The coverage table above identifies the currently tested subset.
 
 ### Principal Context
 
