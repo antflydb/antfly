@@ -19402,8 +19402,9 @@ pub const IndexManager = struct {
                 if (self.native_backup_pin_mu.tryLock()) {
                     defer self.native_backup_pin_mu.unlock();
                     if (required) {
-                        const published = try entry.index.publishReadyExperimentalPostingCheckpointForRecovery();
-                        if (!published and entry.index.experimentalPostingCheckpointBuildPresent())
+                        // Avoid waiting on a concurrent publisher under apply.
+                        // A required tail rebase can also take a second turn.
+                        if (try entry.index.tryPublishPostingCheckpoint() == .deferred)
                             return error.PostingRowBackpressure;
                     } else {
                         try entry.index.tryAdvanceReplayCheckpoint();
@@ -53439,6 +53440,7 @@ test "completed native publication defers to capture ownership without starting 
     try entry.index.beginExperimentalPostingMutationCapture();
     try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 2, .vector = &.{ 1, 0 }, .metadata = "doc:2" }}, .{ .skip_vector_store = true });
     try entry.index.persistExperimentalPostingSidecarAtAppliedSequence(2, .{});
+    resources.dense_checkpoint_during_capture = true;
     try std.testing.expect(try entry.index.requestExperimentalPostingFullCheckpointForReadiness());
     const pending = entry.index.experimental_posting_checkpoint_build.?;
     const stop_at = platform_time.monotonicNs() +| 10 * std.time.ns_per_s;
@@ -53447,22 +53449,34 @@ test "completed native publication defers to capture ownership without starting 
         try runtime.io().sleep(.fromMilliseconds(1), .awake);
     }
     try std.testing.expect(pending.flattened_wal_bytes > 0);
+    try std.testing.expect(pending.staged_readers != null);
+    resources.dense_checkpoint_during_capture = false;
+    // Hold completion until another vector is durable on the old root.
+    pending.completed.store(false, .release);
+    {
+        defer pending.completed.store(true, .release);
+        try entry.index.beginExperimentalPostingMutationCapture();
+        try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 3, .vector = &.{ 1, 0 }, .metadata = "doc:3" }}, .{ .skip_vector_store = true });
+        try entry.index.persistExperimentalPostingSidecarAtAppliedSequence(3, .{});
+    }
+    const tail = entry.index.experimental_posting_write_store.?.wal_committed_bytes - pending.flattened_wal_bytes;
+    try std.testing.expect(tail > 0);
     // A failed append must force publication even with predictive
     // headroom disabled. Inject a capacity rejection after completion,
     // retaining the previously sealed file and committed vector state.
     resources.dense_replay_headroom = false;
     resources.dense_checkpoint_yield = false;
     try entry.index.beginExperimentalPostingMutationCapture();
-    try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 3, .vector = &.{ 1, 0 }, .metadata = "doc:3" }}, .{ .skip_vector_store = true });
+    try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 4, .vector = &.{ 1, 0 }, .metadata = "doc:4" }}, .{ .skip_vector_store = true });
     {
         const wal_store = &entry.index.experimental_posting_write_store.?;
         const actual = wal_store.wal_committed_bytes;
         defer wal_store.wal_committed_bytes = actual;
         wal_store.wal_committed_bytes = posting_segment_store_mod.max_wal_bytes;
-        try std.testing.expectError(error.PostingWalTooLarge, entry.index.persistExperimentalPostingSidecarAtAppliedSequence(3, .{}));
+        try std.testing.expectError(error.PostingWalTooLarge, entry.index.persistExperimentalPostingSidecarAtAppliedSequence(4, .{}));
     }
     try std.testing.expect(entry.index.posting_wal_rejected.load(.acquire));
-    try std.testing.expectEqual(@as(?u64, 2), entry.index.experimentalPostingDurableAppliedSequence());
+    try std.testing.expectEqual(@as(?u64, 3), entry.index.experimentalPostingDurableAppliedSequence());
     const replay: IndexManager.DensePostingCaptureOptions = .{ .replay_window = true };
     try std.testing.expect(entry.apply_mutex.tryLock());
     defer entry.apply_mutex.unlock();
@@ -53478,21 +53492,36 @@ test "completed native publication defers to capture ownership without starting 
         try std.testing.expectEqual(pending, entry.index.experimental_posting_checkpoint_build.?);
     }
     {
+        try std.testing.expect(entry.index.experimental_posting_read_generation_mu.tryLock());
+        defer entry.index.experimental_posting_read_generation_mu.unlock();
+        try std.testing.expectError(error.PostingRowBackpressure, manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay));
+    }
+    try std.testing.expectError(error.PostingRowBackpressure, manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay));
+    try std.testing.expect(pending.replay_prepared and pending.future != null);
+    try std.testing.expect(!entry.index.experimentalPostingMutationCaptureActive());
+    const rebase_deadline = platform_time.monotonicNs() +| 10 * std.time.ns_per_s;
+    while (!pending.completed.load(.acquire)) {
+        if (platform_time.monotonicNs() >= rebase_deadline) return error.TestUnexpectedResult;
+        try runtime.io().sleep(.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(pending.staged_rebase != null);
+    {
         const fresh = (try manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay)).?;
         defer manager.cancelDensePostingSidecarCaptureLeaseByName("completion", fresh) catch unreachable;
         try std.testing.expect(fresh.ownsLifecycle());
+        try std.testing.expectEqual(@as(u64, 3), fresh.capture.base_coverage);
     }
     try std.testing.expect(entry.index.experimental_posting_checkpoint_build == null);
-    try std.testing.expectEqual(@as(u64, 0), entry.index.experimental_posting_write_store.?.wal_committed_bytes);
-    try std.testing.expectEqual(@as(?u64, 2), entry.index.experimentalPostingDurableAppliedSequence());
+    try std.testing.expectEqual(tail, entry.index.experimental_posting_write_store.?.wal_committed_bytes);
+    try std.testing.expectEqual(@as(?u64, 3), entry.index.experimentalPostingDurableAppliedSequence());
 
     // The worker finishes before the next replay samples the notification
     // epoch. No second notification, maintenance tick or WAL pressure follows.
     resources.dense_replay_headroom = false;
     resources.dense_checkpoint_during_capture = true;
     try entry.index.beginExperimentalPostingMutationCapture();
-    try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 3, .vector = &.{ 1, 0 }, .metadata = "doc:3" }}, .{ .skip_vector_store = true });
-    try entry.index.persistExperimentalPostingSidecarAtAppliedSequence(3, .{});
+    try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 4, .vector = &.{ 1, 0 }, .metadata = "doc:4" }}, .{ .skip_vector_store = true });
+    try entry.index.persistExperimentalPostingSidecarAtAppliedSequence(4, .{});
     const before = resources.dense_checkpoint_ready.snapshot();
     try std.testing.expect(try entry.index.requestExperimentalPostingFullCheckpointForReadiness());
     const ready = entry.index.experimental_posting_checkpoint_build.?;
@@ -53523,8 +53552,8 @@ test "completed native publication defers to capture ownership without starting 
     defer manager.cancelDensePostingSidecarCaptureLeaseByName("completion", next) catch unreachable;
     if (entry.index.experimental_posting_checkpoint_build != null) return error.MissedReadyCheckpointBeforeReplay;
     try std.testing.expectEqual(@as(u64, 0), entry.index.experimental_posting_write_store.?.wal_committed_bytes);
-    try std.testing.expectEqual(@as(u64, 3), next.capture.base_coverage);
-    try std.testing.expectEqual(@as(?u64, 3), entry.index.experimentalPostingDurableAppliedSequence());
+    try std.testing.expectEqual(@as(u64, 4), next.capture.base_coverage);
+    try std.testing.expectEqual(@as(?u64, 4), entry.index.experimentalPostingDurableAppliedSequence());
 }
 
 test "read-only vector generation load preserves unpublished writer files" {

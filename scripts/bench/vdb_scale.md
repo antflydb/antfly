@@ -3199,6 +3199,15 @@ Each experimental arm changes one setting from shipping.
   another replay window. If a backup owns the publication fence, retry
   without opening a mutation capture. Discarding or consuming the builder
   clears the rejection. The 512 MiB append limit remains authoritative.
+
+  When the completed checkpoint covers only a prefix, the replay and
+  completion paths can schedule preparation of the remaining committed
+  tail against the staged reader. Replay retries without opening a capture.
+  The next handoff rechecks the WAL and generation before installing it.
+  Explicit recovery, inline storage and runtimes without a worker retain
+  the synchronous fallback. Run the focused test filtered by
+  `completed native publication defers to capture` to exercise a committed
+  tail, rejected batch, backup fence and busy generation lock together.
 * **broad** enables `ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE`. Compare a
   full native rewrite with patch reconstruction when distinct scan keys
   changed across the uncheckpointed prefix reach three quarters of the
@@ -3222,6 +3231,19 @@ first deferred), `broad_rewrite_started` and `wal_capacity_rejection`
 inconclusive. Compare committed bytes per row, worker time, scheduled
 reads, write p95, catch-up, restart, and ranking against shipping. A
 larger full checkpoint may save random reads at the cost of more writes.
+
+`checkpoint_work.wal_rejections` groups publication failures by index name
+and source sequence in the trial log. The repeated count excludes the first
+failure for each pair. It cannot distinguish shards with identical names and
+sequence numbers, or prove that a checkpoint was ready. Use worker and
+handoff events to establish that timing independently.
+
+If the writer finishes but the drain reaches its deadline, compare-bases
+retains the last observed backlog, elapsed drain, WAL failures, device I/O
+and serving phases. Elapsed drain is a lower bound on observation time.
+A candidate deadline fails. A baseline deadline leaves the corresponding
+performance comparison inconclusive. Neither supplies a convergence time,
+ordered replacement comparison or successful restart proof.
 
 For the broad policy, compare `checkpoint_work.broad_eligible_layouts`
 across arms. The same eligibility check runs on shipping. Require a

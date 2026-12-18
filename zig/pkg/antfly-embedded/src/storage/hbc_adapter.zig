@@ -14397,7 +14397,7 @@ pub const HBCIndex = struct {
         defer if (drain_legacy) self.drainLegacyLsmDetachAfterNativeActivationBestEffort();
         defer self.experimental_posting_checkpoint_build_mu.unlock();
         const build = self.experimental_posting_checkpoint_build orelse return .idle;
-        if (!build.completed.load(.acquire)) return .idle;
+        if (!build.completed.load(.acquire)) return if (self.posting_wal_rejected.load(.acquire)) .deferred else .idle;
         if (build.first_attempt_delay_ns == null) {
             build.first_attempt_delay_ns = nowNs() -| build.completed_ns;
             build.first_attempt_sweep = opportunistic;
@@ -14416,9 +14416,21 @@ pub const HBCIndex = struct {
         if (self.experimental_posting_write_store == null) {
             self.experimental_posting_write_store = try self.openExperimentalPostingStore();
         }
-        const progressed = try self.publishCompletedPostingCheckpointLocked(
-            &self.experimental_posting_write_store.?,
-        );
+        const store = &self.experimental_posting_write_store.?;
+        // A forced checkpoint cannot yield to another capture on a full
+        // WAL. A long committed suffix still belongs on the builder lane.
+        // Close and explicit recovery retain their synchronous contract.
+        if (opportunistic and !capturing and self.posting_wal_rejected.load(.acquire) and
+            build.build_error == null and build.staged != null and build.rebase_source == null and
+            store.wal_generation == build.wal_generation and store.wal_committed_bytes > build.flattened_wal_bytes)
+        {
+            switch (self.replayCheckpointAction(store, build, true)) {
+                .prepare => |live| if (startReplayRebase(build, live, store)) return .deferred,
+                .busy => return .deferred,
+                .skip, .publish => {},
+            }
+        }
+        const progressed = try self.publishCompletedPostingCheckpointLocked(store);
         drain_legacy = !capturing;
         if (progressed) return .published;
         return if (self.experimental_posting_checkpoint_build != null) .deferred else .idle;
@@ -14839,13 +14851,13 @@ pub const HBCIndex = struct {
         self.experimental_posting_capture_started_ns = nowNs();
     }
 
-    const ReplayCheckpointAction = union(enum) { skip, prepare: *ExperimentalPostingReadGeneration, publish };
+    const ReplayCheckpointAction = union(enum) { skip, busy, prepare: *ExperimentalPostingReadGeneration, publish };
 
     // Called under apply and builder ownership. Sequence equality alone is
     // insufficient: collapsing an overlay can change the live generation.
     fn replayCheckpointAction(self: *HBCIndex, store: *posting_segment_store_mod.Store, build: *ExperimentalPostingCheckpointBuild, pin: bool) ReplayCheckpointAction {
-        if (build.staged_readers == null or self.generationRepairPending() or
-            !self.experimental_posting_read_generation_mu.tryLock()) return .skip;
+        if (build.staged_readers == null or self.generationRepairPending()) return .skip;
+        if (!self.experimental_posting_read_generation_mu.tryLock()) return .busy;
         defer self.experimental_posting_read_generation_mu.unlock();
         if (!self.experimental_posting_reads_enabled.load(.acquire)) return .skip;
         const live = self.experimental_posting_read_generation orelse return .skip;
@@ -14856,9 +14868,11 @@ pub const HBCIndex = struct {
         // A completion predating replay's epoch will never look like a new
         // wakeup. Give a covered but lagging build a chance to prepare its
         // suffix without walking it on the replay thread.
-        const manager = self.resource_manager orelse return .skip;
-        if (!manager.dense_checkpoint_during_capture or build.pacing.forced.load(.acquire) or
-            postingCheckpointRunsInline(store.storage) or build.stopping() or
+        if (!self.posting_wal_rejected.load(.acquire)) {
+            const manager = self.resource_manager orelse return .skip;
+            if (!manager.dense_checkpoint_during_capture or build.pacing.forced.load(.acquire)) return .skip;
+        }
+        if (postingCheckpointRunsInline(store.storage) or build.stopping() or
             build.flattened_wal_bytes > store.wal_committed_bytes or
             build.covered_source_sequence > store.covered_source_sequence or
             live.covered_source_sequence.load(.acquire) != store.covered_source_sequence or
@@ -14892,29 +14906,32 @@ pub const HBCIndex = struct {
             self.write_session_depth != 0 or store.poisoned or !self.experimental_posting_sidecar_managed or
             !self.experimental_posting_wal_authoritative.load(.acquire)) return;
         switch (self.replayCheckpointAction(store, build, true)) {
-            .skip => return,
+            .skip, .busy => return,
             .publish => {
                 build.replay_install = true;
                 drain_legacy = try self.publishCompletedPostingCheckpointLocked(store);
             },
-            .prepare => |live| {
-                build.awaitCompletion();
-                // This only pins an immutable view. Failure to obtain a
-                // worker leaves the original staged checkpoint publishable.
-                build.rebase_source = live;
-                build.rebase_sequence = store.covered_source_sequence;
-                build.rebase_wal_bytes = store.wal_committed_bytes;
-                build.completed.store(false, .release);
-                build.future = build.io.concurrent(ExperimentalPostingCheckpointBuild.runRebase, .{build}) catch {
-                    build.rebase_source = null;
-                    live.release();
-                    build.completed.store(true, .release);
-                    if (build.resource_manager) |manager| manager.dense_checkpoint_ready.notify();
-                    return;
-                };
-                build.replay_prepared = true;
-            },
+            .prepare => |live| _ = startReplayRebase(build, live, store),
         }
+    }
+
+    // Consumes the pin even if the runtime cannot dispatch. A mandatory
+    // handoff then uses the ordinary publication path to guarantee progress.
+    fn startReplayRebase(build: *ExperimentalPostingCheckpointBuild, live: *ExperimentalPostingReadGeneration, store: *posting_segment_store_mod.Store) bool {
+        build.awaitCompletion();
+        build.rebase_source = live;
+        build.rebase_sequence = store.covered_source_sequence;
+        build.rebase_wal_bytes = store.wal_committed_bytes;
+        build.completed.store(false, .release);
+        build.future = build.io.concurrent(ExperimentalPostingCheckpointBuild.runRebase, .{build}) catch {
+            build.rebase_source = null;
+            live.release();
+            build.completed.store(true, .release);
+            if (build.resource_manager) |manager| manager.dense_checkpoint_ready.notify();
+            return false;
+        };
+        build.replay_prepared = true;
+        return true;
     }
 
     /// Called with index apply admission before a new replay window owns
@@ -14940,8 +14957,10 @@ pub const HBCIndex = struct {
         // error is visible and it cannot occupy the slot forever.
         if (completed and !hard and (build.build_error != null or build.staged == null)) return .capture;
         if (!hard and (!predictive or (!build.replay_deferred and !store.replayNeedsHeadroom()))) {
-            if (yield_ready and completed and
-                self.replayCheckpointAction(store, build, false) != .skip) return .publish_if_ready;
+            if (yield_ready and completed) switch (self.replayCheckpointAction(store, build, false)) {
+                .prepare, .publish => return .publish_if_ready,
+                .skip, .busy => {},
+            };
             return .capture;
         }
         if (!build.replay_deferred) {
