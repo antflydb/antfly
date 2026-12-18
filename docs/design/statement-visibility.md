@@ -423,6 +423,33 @@ loopback and unrelated timelines. The owner of the receiving range has
 its own physical incarnation. It must not inherit the coordinator's local
 receipt position.
 
+The coordinator entry carries votes in BEGIN order. Its chosen logical
+time equals the maximum verified reservation. A follower receives the
+stored decision without votes and validates its own reservation. Neither
+the transport nor a retry supplies a new commit time. PREPARE never
+projects user rows. A committed participant invalidates the raw split
+projection proof in the same batch as the raw cursor. Before handoff,
+reconcile the projection from the applied native owner, including deletes.
+An active split must exclude new enlistment before append.
+
+A lost BEGIN requires a durable negative decision at the participant.
+An authenticated abort records the terminal state and roster, prevents
+late enlistment and advances the visibility receipt atomically. Only an
+exact terminal outcome at every enlisted owner permits retiring delivery
+debt. An append receipt alone cannot establish that fact. After replacement
+reconstruct completion from the durable outcomes. Keep enough evidence to
+reject late deliveries until the transaction identity can no longer recur.
+
+The coordinator seals delivery at an ordered position before issuing
+any follower release. A 29-byte coordinator outcome adds a certification
+byte covered by the checksum, retaining the original logical time and
+ordinal zero. A seal advances the ordered cursor and leaves the roster
+unresolved so ordinary GC cannot remove it. Restarted delivery reads
+the seal without requiring a follower that has already retired to
+reconstruct its terminal state. Release followers first and retire the
+coordinator last. A covered immutable Raft entry can skip mutation after
+cleanup. A new acknowledgement still requires its exact local outcome.
+
 At admission, the baseline drain and atomic prohibition on unstamped
 prepares allow a ranked owner to verify the oldest debt once per root.
 An activated owner must still prove its interval from the actual pin.
@@ -448,10 +475,29 @@ the durable transaction outcome, logical commit and document version.
 If the evidence has been reclaimed, return an error. Recovery must use
 the durable transaction protocol rather than infer an outcome.
 
+The leader reads participant state through a deadline-bound, authenticated
+internal request. Bind the reply to the request digest, table, group,
+transaction, timeline and route. Revalidate the read barrier after the
+owner returns. The primary read includes the ordered roster, ordinal,
+vote or decision, and the resolved participant set. A terminal record
+without resolution entries still owes acknowledgments. A missing
+transaction never counts as a vote or a delivery receipt.
+
+A COMMIT uses the maximum durable reservation on the exact BEGIN roster.
+A follower verifies its slot and the coordinator decision before local
+delivery. An ABORT can arrive before a follower's BEGIN. Persist a
+negative outcome at that slot to reject a delayed BEGIN. After verifying
+delivery everywhere, persist a coordinator seal. A follower can then
+retire its own recovery debt. The coordinator requires evidence of each
+follower's retirement before it can release its own record. A lost reply
+between follower cleanup and coordinator retirement still requires a
+durable retirement proof or coordinated retention. Keep activation off
+until the recovery worker can finish that case after a fresh election.
+
 The gated maintenance worker visits up to eight ranges per turn with
 a 100 ms admission budget. Its cursor is only a discovery hint. Take an
-authoritative route, borrow the matching resident owner for a short
-probe, and release the loan before proposal. Acquire ordinary routed
+authoritative route, acquire a matching owner lease within the
+remaining deadline, and release it before peer I/O or proposal. Acquire ordinary routed
 write admission and revalidate the catalog. Under proposal serialization
 require a current-term barrier, an unchanged mount, an empty Raft suffix
 and the exact replicated target. Compare the canonical descriptor and

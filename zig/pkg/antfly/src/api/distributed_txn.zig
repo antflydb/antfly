@@ -123,6 +123,173 @@ pub const TxnPrepareRequest = struct {
 
 pub const TxnResolveRequest = contract.TxnResolveRequest;
 
+const StatementFence = @import("antfly_local_sources").metadata_catalog_route_contract.CatalogRouteFence;
+const StatementResult = @import("kernel_owner_abi").StatementParticipantResult;
+
+/// Only a live leader read-index callback may supply a participant observation.
+/// The callback must revalidate the supplied catalog fence at the read boundary.
+pub const StatementParticipantReader = struct {
+    ptr: *anyopaque,
+    read: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, [16]u8, StatementFence, u64) anyerror!StatementResult,
+};
+
+// Distinct from legacy status even if a peer ignores the version header.
+const StatementParticipantRequest = struct {
+    table: []const u8,
+    participant_id_hex: [32]u8,
+    fence: StatementFence,
+
+    fn validate(self: @This(), group_id: u64, table_name: []const u8) ![16]u8 {
+        if (!std.mem.eql(u8, self.table, table_name) or table_name.len == 0 or
+            std.mem.eql(u8, table_name, ".") or std.mem.eql(u8, table_name, "..") or
+            std.mem.indexOfAny(u8, table_name, "/\\?#%") != null or
+            self.fence.route.group_id != group_id or self.fence.statement_timeline == null)
+            return error.InvalidParticipantRequest;
+        for (table_name) |byte| if (byte <= 0x20 or byte == 0x7f) return error.InvalidParticipantRequest;
+        if (comptime @hasField(@TypeOf(self.fence.route), "execution")) {
+            if (self.fence.route.execution != .raft) return error.InvalidParticipantRequest;
+        }
+        self.fence.validate() catch return error.InvalidParticipantRequest;
+        var id: [16]u8 = undefined;
+        _ = std.fmt.hexToBytes(&id, &self.participant_id_hex) catch return error.InvalidParticipantRequest;
+        if (!std.mem.eql(u8, &self.participant_id_hex, &std.fmt.bytesToHex(id, .lower))) return error.InvalidParticipantRequest;
+        return id;
+    }
+};
+
+fn participantRequestDigest(body: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(body, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+pub const StatementParticipantResponse = struct {
+    request_digest: [64]u8,
+    phase: u32,
+    ordinal: u32,
+    count: u32,
+    certified: u32,
+    retired: u32,
+    groups: [64]u64,
+    timestamp: u64,
+    logical_hex: [32]u8,
+
+    fn decode(self: @This(), group_id: u64, body: []const u8) !StatementResult {
+        if (!std.mem.eql(u8, &self.request_digest, &participantRequestDigest(body)) or self.certified > 1 or
+            self.count > self.groups.len) return error.InvalidParticipantResponse;
+        var result: StatementResult = .{
+            .phase = @fromBackingInt(@intCast(self.phase)),
+            .ordinal = self.ordinal,
+            .count = self.count,
+            .certified = self.certified,
+            .retired = self.retired,
+            .groups = self.groups,
+            .timestamp = self.timestamp,
+        };
+        _ = std.fmt.hexToBytes(&result.logical, &self.logical_hex) catch return error.InvalidParticipantResponse;
+        result.validate(group_id) catch return error.InvalidParticipantResponse;
+        return result;
+    }
+};
+
+pub fn readStatementParticipant(reader: StatementParticipantReader, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, deadline_ns: u64) !StatementParticipantResponse {
+    const parsed = std.json.parseFromSlice(StatementParticipantRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
+    defer parsed.deinit();
+    const id = try parsed.value.validate(group_id, table_name);
+    _ = try remainingDeadlineTimeoutMs(deadline_ns);
+    const result = try reader.read(reader.ptr, alloc, group_id, table_name, id, parsed.value.fence, deadline_ns);
+    _ = try remainingDeadlineTimeoutMs(deadline_ns);
+    const response: StatementParticipantResponse = .{
+        .request_digest = participantRequestDigest(body),
+        .phase = @backingInt(result.phase),
+        .ordinal = result.ordinal,
+        .count = result.count,
+        .certified = result.certified,
+        .retired = result.retired,
+        .groups = result.groups,
+        .timestamp = result.timestamp,
+        .logical_hex = std.fmt.bytesToHex(result.logical, .lower),
+    };
+    _ = try response.decode(group_id, body);
+    return response;
+}
+
+pub fn fetchStatementParticipant(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: StatementFence, deadline_ns: u64) !StatementResult {
+    const request: StatementParticipantRequest = .{ .table = table_name, .participant_id_hex = std.fmt.bytesToHex(txn_id, .lower), .fence = fence };
+    _ = try request.validate(group_id, table_name);
+    const body = try std.json.Stringify.valueAlloc(client.alloc, request, .{});
+    defer client.alloc.free(body);
+    var response = try client.fetchGroupStatementParticipant(base_uri, group_id, table_name, body, try remainingDeadlineTimeoutMs(deadline_ns));
+    defer response.deinit(client.alloc);
+    const parsed = try std.json.parseFromSlice(StatementParticipantResponse, client.alloc, response.body, .{});
+    defer parsed.deinit();
+    const result = try parsed.value.decode(group_id, body);
+    _ = try remainingDeadlineTimeoutMs(deadline_ns);
+    return result;
+}
+
+test "retained read client search cohort binds participant readback to transaction, table, destination and live deadline" {
+    const a = std.testing.allocator;
+    const Probe = struct {
+        calls: usize = 0,
+
+        fn read(ptr: *anyopaque, _: std.mem.Allocator, group_id: u64, table: []const u8, id: [16]u8, fence: StatementFence, deadline: u64) anyerror!StatementResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqual(group_id, fence.route.group_id);
+            try std.testing.expectEqual(@as([16]u8, @splat(0xff)), id);
+            try std.testing.expect(deadline > platform_time.monotonicNs());
+            var result: StatementResult = .{ .phase = .prepared, .ordinal = 1, .count = 2, .timestamp = 11 };
+            result.groups[0] = 5;
+            result.groups[1] = group_id;
+            std.mem.writeInt(u128, &result.logical, 19, .big);
+            return result;
+        }
+    };
+    var probe: Probe = .{};
+    const reader: StatementParticipantReader = .{ .ptr = &probe, .read = Probe.read };
+    const incarnation: [32]u8 = @splat('a');
+    const Timeline = @typeInfo(@FieldType(StatementFence, "statement_timeline")).optional.child;
+    const req: StatementParticipantRequest = .{
+        .table = "docs",
+        .participant_id_hex = @splat('f'),
+        .fence = .{
+            .metadata_group_id = 1,
+            .metadata_incarnation = incarnation,
+            .catalog_revision = 2,
+            .table_id = 3,
+            .topology_epoch = 4,
+            .statement_timeline = try Timeline.derive(incarnation, 3, 1),
+            .route = .{ .group_id = 6, .range_id = 6, .identity_namespace = .{ .table_id = 3, .shard_id = 6, .range_id = 6 } },
+        },
+    };
+    const bytes = try std.json.Stringify.valueAlloc(a, req, .{});
+    defer a.free(bytes);
+    const deadline = platform_time.monotonicNs() + std.time.ns_per_s;
+    try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(reader, a, 5, "docs", bytes, deadline));
+    try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(reader, a, 6, "other", bytes, deadline));
+    try std.testing.expectError(error.Timeout, readStatementParticipant(reader, a, 6, "docs", bytes, 0));
+    const response = try readStatementParticipant(reader, a, 6, "docs", bytes, deadline);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    const wire = try std.json.Stringify.valueAlloc(a, response, .{});
+    defer a.free(wire);
+    const parsed = try std.json.parseFromSlice(StatementParticipantResponse, a, wire, .{});
+    defer parsed.deinit();
+    try std.testing.expect((try parsed.value.decode(6, bytes)).phase == .prepared);
+    try std.testing.expectError(error.InvalidParticipantResponse, parsed.value.decode(5, bytes));
+    var malformed = parsed.value;
+    malformed.retired = 1;
+    try std.testing.expectError(error.InvalidParticipantResponse, malformed.decode(6, bytes));
+    malformed = parsed.value;
+    malformed.certified = 1;
+    try std.testing.expectError(error.InvalidParticipantResponse, malformed.decode(6, bytes));
+    malformed = parsed.value;
+    malformed.logical_hex = @splat('0');
+    try std.testing.expectError(error.InvalidParticipantResponse, malformed.decode(6, bytes));
+    try std.testing.expectError(error.InvalidParticipantResponse, parsed.value.decode(6, "other transaction"));
+}
+
 pub const TxnStatusResponse = struct {
     status: db_mod.types.TxnStatus,
 };
@@ -2501,7 +2668,7 @@ const ParticipantRouting = struct {
             return .{ .compact = cut, .native_pin = native_pin, .execution = cut.execution, .ranges = cut.ranges, .topology_epoch = cut.topology_epoch, .metadata_group_id = cut.snapshot.value.metadata_group_id, .metadata_incarnation = cut.snapshot.value.metadata_incarnation };
         }
         var cut = (try table_catalog.transactionRoutingSnapshotWithBudget(a, catalog, name, budget)) orelse return null;
-        for (cut.snapshot.tables) |table| if (std.mem.eql(u8, table.name, name) and table.sql_persistence != null) {
+        for (cut.snapshot.tables) |table| if (std.mem.eql(u8, table.name, name) and (table.sql_persistence != null or table.statement_timeline != null)) {
             cut.deinit(a);
             return init(a, catalog, name, true, budget);
         };
@@ -2748,6 +2915,7 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
                 const range_id = manager.rangeDocIdentityRangeId(range.*);
                 const fence: @import("../metadata/api.zig").CatalogRouteFence = .{
                     .metadata_group_id = routing.metadata_group_id,
+                    .statement_timeline = if (routing.compact) |cut| cut.statement_timeline else null,
                     .metadata_incarnation = routing.metadata_incarnation,
                     .catalog_revision = 0,
                     .table_id = range.table_id,
@@ -2756,6 +2924,7 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
                 };
                 if (participant.route_fence) |observed| {
                     if (observed.table_id != fence.table_id or observed.route.range_id != range_id or
+                        !std.meta.eql(observed.statement_timeline, fence.statement_timeline) or
                         !std.meta.eql(observed.route.identity_namespace, fence.route.identity_namespace)) return error.TopologyChanged;
                 } else if (bound_incarnation != null) {
                     participant.route_fence = fence;
@@ -4154,11 +4323,12 @@ fn validateParticipantEpochs(alloc: std.mem.Allocator, catalog: table_catalog.Ca
     }
 }
 
-fn bindParticipantRoute(participant: *ParticipantTxn, identity: RoutingIdentity, topology_epoch: u64, range: *const TableRoutes.manager.RangeRecord, bound: bool) !void {
+fn bindParticipantRoute(participant: *ParticipantTxn, identity: RoutingIdentity, topology_epoch: u64, range: *const TableRoutes.manager.RangeRecord, timeline: @FieldType(StatementFence, "statement_timeline"), bound: bool) !void {
     const manager = @import("../metadata/table_manager.zig");
     const range_id = manager.rangeDocIdentityRangeId(range.*);
     const fence: @import("../metadata/api.zig").CatalogRouteFence = .{
         .metadata_group_id = identity.group_id,
+        .statement_timeline = timeline,
         .metadata_incarnation = identity.incarnation,
         .catalog_revision = 0,
         .table_id = range.table_id,
@@ -4167,6 +4337,7 @@ fn bindParticipantRoute(participant: *ParticipantTxn, identity: RoutingIdentity,
     };
     if (participant.route_fence) |observed| {
         if (observed.table_id != fence.table_id or observed.route.range_id != range_id or
+            !std.meta.eql(observed.statement_timeline, fence.statement_timeline) or
             !std.meta.eql(observed.route.identity_namespace, fence.route.identity_namespace)) return error.TopologyChanged;
     } else if (bound) {
         participant.route_fence = fence;
@@ -4351,14 +4522,15 @@ fn routeParticipants(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSou
                 for (groups.values()) |index| {
                     const participant = &participants.items[index];
                     const range = try generation.?.indexed.rangeForGroup(routes.ranges[0].table_id, participant.group_id, budget);
-                    try bindParticipantRoute(participant, identity, topology_epoch, range, bound_incarnation != null);
+                    const participant_route = try table_catalog.generationDecisionRoute(generation.?, table.table_name, participant.group_id, budget);
+                    try bindParticipantRoute(participant, identity, topology_epoch, range, participant_route.statement_timeline, bound_incarnation != null);
                 }
             } else {
                 var remaining = groups.count();
                 for (routes.ranges) |range| {
                     if (remaining == 0) break;
                     const index = groups.get(range.group_id) orelse continue;
-                    try bindParticipantRoute(&participants.items[index], identity, topology_epoch, range, bound_incarnation != null);
+                    try bindParticipantRoute(&participants.items[index], identity, topology_epoch, range, routes.descriptor.?.statement_timeline, bound_incarnation != null);
                     remaining -= 1;
                 }
                 if (remaining != 0) return error.TopologyChanged;

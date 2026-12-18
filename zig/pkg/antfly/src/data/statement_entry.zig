@@ -72,18 +72,27 @@ const Wire = struct {
     statement_rows: ?[]const u8,
 };
 
-// A phase-one command never contains a projected row batch. BEGIN and
+// Participant commands never contain a projected row batch. BEGIN and
 // PREPARE are private to the replicated owner until a durable decision.
 pub const Participant = struct {
+    const Write = struct { key: []const u8, value: []const u8 };
     id: [16]u8,
     groups: []const u64,
     operation: union(enum) {
         begin: struct { timestamp: u64, created: u64 },
+        complete: struct { seal: bool, timestamp: u64, commit: ?[16]u8 },
+        // Only the coordinator consumes votes. Other owners replay a
+        // delivery derived from its durable outcome, never a local timeout.
+        decision: struct {
+            timestamp: u64,
+            commit: ?[16]u8,
+            votes: []const [16]u8,
+        },
         prepare: struct {
             physical: u64,
             dependency: [16]u8,
             proposed: [16]u8,
-            writes: []const struct { key: []const u8, value: []const u8 },
+            writes: []const Write,
             deletes: []const []const u8,
         },
     },
@@ -98,6 +107,30 @@ pub const Participant = struct {
             if (candidate == group) ordinal = @intCast(i);
         }
         switch (self.operation) {
+            .complete => |c| {
+                if (c.timestamp == 0 or (c.seal and ordinal != 0)) return error.InvalidTimelineDecision;
+                if (c.commit) |value| {
+                    const at = std.mem.readInt(u128, &value, .big);
+                    if (at == 0 or at == std.math.maxInt(u128)) return error.InvalidTimelineDecision;
+                }
+            },
+            .decision => |d| {
+                const index = ordinal orelse return error.InvalidTimelineOwner;
+                if (d.timestamp == 0) return error.InvalidTimelineDecision;
+                const required = if (index == 0 and d.commit != null) self.groups.len else 0;
+                if (d.votes.len != required) return error.IncompletePrepare;
+                if (d.commit) |raw| {
+                    const at = std.mem.readInt(u128, &raw, .big);
+                    if (at == 0 or at == std.math.maxInt(u128)) return error.InvalidTimelineDecision;
+                    var greatest: u128 = 0;
+                    for (d.votes) |encoded| {
+                        const vote = std.mem.readInt(u128, &encoded, .big);
+                        if (vote == 0) return error.InvalidTimelineVote;
+                        greatest = @max(greatest, vote);
+                    }
+                    if (index == 0 and greatest != at) return error.InvalidTimelineDecision;
+                }
+            },
             .begin => |b| if (b.timestamp == 0 or b.created == 0) return error.InvalidTimelineVote,
             .prepare => |p| {
                 const proposed = std.mem.readInt(u128, &p.proposed, .big);
@@ -146,6 +179,26 @@ pub const Participant = struct {
         const roster = try scratch.alloc([]const u8, self.groups.len);
         for (self.groups, roster) |group, *name| name.* = try local.api_local_transaction_contract.participantIdForGroup(scratch, table, group);
         switch (self.operation) {
+            .complete => |c| try db.acknowledgeTimelineDecision(self.id, c.timestamp, c.seal, .{
+                .entry = .{ .owner = current.progress.owner, .term = receipt.term, .index = receipt.index, .predecessor = current.progress.position.index },
+                .route = .{ .ordinal = ordinal, .roster = roster },
+                .commit = if (c.commit) |value| @fromBackingInt(std.mem.readInt(u128, &value, .big)) else null,
+            }),
+            .decision => |d| {
+                const votes = try scratch.alloc(local.storage_transactions.TimelineVote, d.votes.len);
+                for (votes, d.votes, 0..) |*vote, encoded, i| vote.* = .{
+                    .id = self.id,
+                    .participant = roster[i],
+                    .at = @fromBackingInt(std.mem.readInt(u128, &encoded, .big)),
+                };
+                try db.resolveTimelineDecision(self.id, d.timestamp, .{
+                    .fence_unstarted = ordinal != 0 and d.commit == null,
+                    .entry = .{ .owner = current.progress.owner, .term = receipt.term, .index = receipt.index, .predecessor = current.progress.position.index },
+                    .route = .{ .ordinal = ordinal, .roster = roster },
+                    .commit = if (d.commit) |value| @fromBackingInt(std.mem.readInt(u128, &value, .big)) else null,
+                    .votes = votes,
+                });
+            },
             .begin => |b| {
                 if (comptime @hasDecl(@TypeOf(db.*), "beginReplicatedProducerTransactionScoped")) {
                     _ = try db.beginReplicatedProducerTransactionScoped(self.id, b.timestamp, b.created, roster, ordinal == 0, false, receipt, null, .ordinary);
@@ -181,6 +234,141 @@ pub fn proposeParticipant(a: std.mem.Allocator, target: Target, before: Proof, p
 }
 
 pub fn encodeParticipant(a: std.mem.Allocator, target: Target, command: Participant) ![]u8 {
+    if (command.operation == .decision or command.operation == .complete) return error.InvalidTimelineDecision;
+    return encodeCommand(a, target, command);
+}
+
+const transactions = local.storage_transactions;
+const Time = @FieldType(visibility.Progress, "closed");
+
+fn encodeTime(value: Time) [16]u8 {
+    return @bitCast(std.mem.nativeToBig(u128, @backingInt(value)));
+}
+
+/// Called with the coordinator's authenticated, ordered participant replies.
+/// A null vote set means a fenced abort. An empty commit cannot be an abort.
+pub fn encodeCoordinatorDecision(a: std.mem.Allocator, target: Target, id: [16]u8, groups: []const u64, timestamp: u64, replies: ?[]const transactions.TimelineVote) ![]u8 {
+    if (groups.len == 0 or groups.len > 64 or groups[0] != target.fence.route.group_id) return error.InvalidTimelineOwner;
+    var times: [64][16]u8 = undefined;
+    var logical: ?[16]u8 = null;
+    if (replies) |votes| {
+        if (votes.len != groups.len) return error.IncompletePrepare;
+        var instants: [64]Time = undefined;
+        for (votes, groups, 0..) |vote, group, i| {
+            const participant = try local.api_local_transaction_contract.participantIdForGroup(a, target.table, group);
+            defer a.free(participant);
+            if (!std.meta.eql(id, vote.id) or !std.mem.eql(u8, participant, vote.participant)) return error.InvalidTimelineVote;
+            instants[i] = vote.at;
+            times[i] = encodeTime(vote.at);
+        }
+        logical = encodeTime(try local.storage_statement_read_fence.timeline.decision(groups.len, instants[0..groups.len]));
+    }
+    return encodeCommand(a, target, .{ .id = id, .groups = groups, .operation = .{ .decision = .{
+        .timestamp = timestamp,
+        .commit = logical,
+        .votes = if (replies != null) times[0..groups.len] else &.{},
+    } } });
+}
+
+fn resolveRoster(a: std.mem.Allocator, table: []const u8, roster: []const []const u8, groups: *[64]u64) !void {
+    if (roster.len == 0 or roster.len > groups.len) return error.InvalidTimelineDecision;
+    for (roster, 0..) |member, i| {
+        const ref = local.api_local_transaction_contract.parseParticipantRef(member) orelse return error.InvalidTimelineDecision;
+        const expected = try local.api_local_transaction_contract.participantIdForGroup(a, table, ref.group_id);
+        defer a.free(expected);
+        if (!std.mem.eql(u8, expected, member)) return error.InvalidTimelineDecision;
+        groups[i] = ref.group_id;
+    }
+}
+
+/// Do not accept a caller-supplied status, logical time, or roster on
+/// participant recovery. All three come from the same durable decision.
+pub fn encodeDelivery(a: std.mem.Allocator, target: Target, authority: transactions.RecoveryOwner, recovered: transactions.CoordinatorDecision) ![]u8 {
+    const timeline = target.fence.statement_timeline orelse return error.MissingTimelineBaseline;
+    const destination = try local.api_local_transaction_contract.participantIdForGroup(a, target.table, target.fence.route.group_id);
+    defer a.free(destination);
+    _ = try recovered.recipientOrdinal(authority, destination, timeline.lineage);
+    var groups: [64]u64 = undefined;
+    try resolveRoster(a, target.table, recovered.participants, &groups);
+    return encodeCommand(a, target, .{ .id = recovered.id, .groups = groups[0..recovered.participants.len], .operation = .{ .decision = .{
+        .timestamp = recovered.resolutionTimestamp(),
+        .commit = if (recovered.logical) |value| encodeTime(value) else null,
+        .votes = &.{},
+    } } });
+}
+
+/// Ephemeral reduction of authenticated applied replies. A replacement
+/// coordinator can reconstruct every reply from a durable terminal record.
+/// No reply is inferred from successful proposal or transport acceptance.
+pub const Completion = struct {
+    decision: transactions.CoordinatorDecision,
+    delivered: u64 = 0,
+    retired: u64 = 0,
+
+    /// Only a fenced applied reply may retire a participant. Recovery must
+    /// re-read each follower after sealing, even for an aborted transaction.
+    pub fn observeFollower(self: *Completion, a: std.mem.Allocator, table: []const u8, group: u64, reader: anytype) !void {
+        const evidence = self.decision;
+        var groups: [64]u64 = undefined;
+        try resolveRoster(a, table, evidence.participants, &groups);
+        const roster = groups[0..evidence.participants.len];
+        const ordinal = std.mem.indexOfScalar(u64, roster, group) orelse return error.InvalidTimelineOwner;
+        if (ordinal == 0) return error.InvalidTimelineOwner;
+        const state = try reader.read(group, evidence.id);
+        try state.validate(group);
+        if (state.phase == .absent) return error.IncompleteDelivery;
+        if (state.count != roster.len or state.ordinal != ordinal or !std.mem.eql(u64, roster, state.groups[0..state.count]) or
+            state.timestamp != evidence.resolutionTimestamp()) return error.InvalidTimelineDecision;
+        if (evidence.logical) |commit| {
+            if (state.phase != .committed or !std.meta.eql(state.logical, encodeTime(commit))) return error.InvalidTimelineDecision;
+        } else if (state.phase != .aborted) return error.InvalidTimelineDecision;
+        const bit = @as(u64, 1) << @intCast(ordinal);
+        self.delivered |= bit;
+        if (state.retired != 0 and evidence.certified) self.retired |= bit;
+    }
+
+    pub fn observe(self: *Completion, a: std.mem.Allocator, target: Target, db: anytype) !void {
+        try target.validate();
+        const evidence = self.decision;
+        const lineage = (target.fence.statement_timeline orelse return error.MissingTimelineBaseline).lineage;
+        const probe = try db.probeTimeline(lineage) orelse return error.RaftApplyWriterUnavailable;
+        const ns = target.fence.route.identity_namespace;
+        if (!probe.binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }) or
+            !std.meta.eql(lineage, evidence.owner.lineage)) return error.InvalidTimelineOwner;
+        const member = try local.api_local_transaction_contract.participantIdForGroup(a, target.table, target.fence.route.group_id);
+        defer a.free(member);
+        if (evidence.participants.len == 0 or evidence.participants.len > 64) return error.InvalidTimelineDecision;
+        const ordinal: u32 = if (std.mem.eql(u8, member, evidence.participants[0])) blk: {
+            if (!std.meta.eql(evidence.owner, probe.progress.owner)) return error.InvalidTimelineOwner;
+            break :blk 0;
+        } else try evidence.recipientOrdinal(evidence.owner, member, lineage);
+        try transactions.verifyDecisionReplay(db.core.store, evidence.id, evidence.resolutionTimestamp(), .{
+            .entry = .{ .owner = probe.progress.owner, .term = probe.progress.position.term, .index = probe.progress.position.index, .predecessor = 0 },
+            .route = .{ .ordinal = ordinal, .roster = evidence.participants },
+            .commit = evidence.logical,
+        });
+        self.delivered |= @as(u64, 1) << @intCast(ordinal);
+    }
+
+    pub fn encodeComplete(self: Completion, a: std.mem.Allocator, target: Target) ![]u8 {
+        const evidence = self.decision;
+        if (evidence.participants.len == 0 or evidence.participants.len > 64 or
+            (!evidence.certified and @popCount(self.delivered) != evidence.participants.len)) return error.IncompleteDelivery;
+        const timeline = target.fence.statement_timeline orelse return error.MissingTimelineBaseline;
+        if (!std.meta.eql(timeline.lineage, evidence.owner.lineage)) return error.InvalidTimelineOwner;
+        var groups: [64]u64 = undefined;
+        try resolveRoster(a, target.table, evidence.participants, &groups);
+        if (evidence.certified and target.fence.route.group_id == groups[0] and
+            @popCount(self.retired) != evidence.participants.len - 1) return error.IncompleteDelivery;
+        return encodeCommand(a, target, .{ .id = evidence.id, .groups = groups[0..evidence.participants.len], .operation = .{ .complete = .{
+            .seal = !evidence.certified,
+            .timestamp = evidence.resolutionTimestamp(),
+            .commit = if (evidence.logical) |value| encodeTime(value) else null,
+        } } });
+    }
+};
+
+fn encodeCommand(a: std.mem.Allocator, target: Target, command: Participant) ![]u8 {
     try target.validate();
     _ = try command.validate(a, target.fence.route.group_id);
     const body = try std.json.Stringify.valueAlloc(a, command, .{});
@@ -200,11 +388,33 @@ pub fn applyParticipant(a: std.mem.Allocator, db: anytype, table: []const u8, fe
     if (payload != .participant) return error.UnsupportedTimelineEffect;
     const parsed = try Participant.parse(a, fence, payload.participant, body);
     defer parsed.deinit();
-    return parsed.value.applyTo(a, db, table, fence, receipt);
+    if (parsed.value.operation != .prepare) return parsed.value.applyTo(a, db, table, fence, receipt) catch |err| {
+        if (err == error.IntentConflict) return error.InvalidTimelineDecision;
+        return err;
+    };
+    const lineage = (fence.statement_timeline orelse return error.MissingTimelineBaseline).lineage;
+    if (try db.timelineConflict(receipt, lineage)) return error.IntentConflict;
+    parsed.value.applyTo(a, db, table, fence, receipt) catch |err| {
+        if (err != error.IntentConflict) return err;
+        try db.recordTimelineConflict(receipt, lineage);
+        return error.IntentConflict;
+    };
+}
+
+pub fn applyMutation(db: anytype, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, rows: ?Request, bypass: bool) !void {
+    if (rows == null) return Stamp.apply(db, fence, receipt, stamp, null, bypass);
+    const lineage = (fence.statement_timeline orelse return error.MissingTimelineBaseline).lineage;
+    if (try db.timelineConflict(receipt, lineage)) return error.IntentConflict;
+    Stamp.apply(db, fence, receipt, stamp, rows, bypass) catch |err| {
+        if (err != error.IntentConflict) return err;
+        try db.recordTimelineConflict(receipt, lineage);
+        return error.IntentConflict;
+    };
 }
 
 pub const Owned = struct {
     participant_body: ?[]u8 = null,
+    committed_participant: bool = false,
     stamp: Stamp.Bytes,
     rows: ?batch.OwnedBatchRequest,
 
@@ -259,6 +469,152 @@ const Proof = local.storage_read_consistency.ReadSafetyBarrier.FrozenProof;
 /// the append, never send an ordinary unstamped write to an activated root.
 /// Apply recomputes the assignment after all preceding entries, including
 /// those accepted after the observed primary receipt.
+pub const ParticipantProbe = @import("kernel_owner_abi").StatementParticipantResult;
+
+/// Build phase two from authenticated durable owner reads made before
+/// taking the proposal mutex. Votes are immutable while unresolved. The
+/// destination's original leader proof must still hold at append.
+pub const DecisionPlan = struct {
+    id: [16]u8,
+    timestamp: u64,
+    groups: [64]u64,
+    count: u32,
+    ordinal: u32,
+    votes: [64][16]u8 = undefined,
+    logical: ?[16]u8 = null,
+
+    pub fn collect(id: [16]u8, commit: bool, version: u64, local_state: ParticipantProbe, reader: anytype) !DecisionPlan {
+        const count = local_state.count;
+        const index = local_state.ordinal;
+        if (count == 0 or count > 64 or index >= count or version == 0) return error.InvalidTimelineDecision;
+        if (local_state.phase == .committed or local_state.phase == .aborted) return error.DecisionConflict;
+        if (local_state.phase != .prepared and (commit or local_state.phase != .begun)) return error.IncompletePrepare;
+        var result = DecisionPlan{ .id = id, .timestamp = version, .groups = local_state.groups, .count = count, .ordinal = index };
+        if (index == 0 and !commit) return result;
+        var times: [64]Time = undefined;
+        const required: usize = if (index == 0) count else 1;
+        for (0..required) |i| {
+            const sample = if (index == i) local_state else try reader.read(local_state.groups[i], id);
+            if (sample.count != count or sample.ordinal != i or
+                !std.mem.eql(u64, sample.groups[0..count], local_state.groups[0..count])) return error.InvalidTimelineDecision;
+            const instant = std.mem.readInt(u128, &sample.logical, .big);
+            if (index != 0) {
+                if (sample.timestamp != version or (if (commit) sample.phase != .committed else sample.phase != .aborted)) return error.InvalidTimelineDecision;
+                if (commit) {
+                    const reservation = std.mem.readInt(u128, &local_state.logical, .big);
+                    if (reservation == 0 or instant < reservation or instant == std.math.maxInt(u128)) return error.InvalidTimelineDecision;
+                    result.logical = sample.logical;
+                } else if (instant != 0) return error.InvalidTimelineDecision;
+                return result;
+            }
+            if (sample.phase != .prepared or instant == 0 or instant == std.math.maxInt(u128)) return error.IncompletePrepare;
+            result.votes[i] = sample.logical;
+            times[i] = @fromBackingInt(instant);
+        }
+        result.logical = encodeTime(try local.storage_statement_read_fence.timeline.decision(count, times[0..count]));
+        return result;
+    }
+
+    pub fn encode(self: *const DecisionPlan, a: std.mem.Allocator, target: Target) ![]u8 {
+        if (self.ordinal >= self.count or self.count > 64 or self.groups[self.ordinal] != target.fence.route.group_id) return error.InvalidTimelineOwner;
+        return encodeCommand(a, target, .{ .id = self.id, .groups = self.groups[0..self.count], .operation = .{ .decision = .{
+            .timestamp = self.timestamp,
+            .commit = self.logical,
+            .votes = if (self.ordinal == 0 and self.logical != null) self.votes[0..self.count] else &.{},
+        } } });
+    }
+};
+
+/// Convert only the literal document subset of routed 2PC. Never silently
+/// remove another producer's authority, locks, predicates, or schema work.
+fn requireLiteralControl(control: anytype) !void {
+    inline for (@typeInfo(@TypeOf(control)).@"struct".field_names) |name| {
+        if (comptime std.mem.eql(u8, name, "txn_id") or std.mem.eql(u8, name, "topology_epoch") or
+            std.mem.eql(u8, name, "begin_timestamp") or std.mem.eql(u8, name, "created_at_ns") or
+            std.mem.eql(u8, name, "participants") or std.mem.eql(u8, name, "status") or std.mem.eql(u8, name, "commit_version")) continue;
+        const field = @field(control, name);
+        if (comptime std.mem.eql(u8, name, "ordinary_producer")) {
+            if (!field) return error.InvalidSourceAdmission;
+            continue;
+        }
+        switch (@typeInfo(@TypeOf(field))) {
+            .optional => if (field != null) return error.UnsupportedTimelineEffect,
+            .pointer => if (field.len != 0) return error.UnsupportedTimelineEffect,
+            .bool => if (field) return error.UnsupportedTimelineEffect,
+            .int => if (field != 0) return error.UnsupportedTimelineEffect,
+            else => @compileError("classify timeline transaction control " ++ name),
+        }
+    }
+}
+
+pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, probe: visibility.TimelineProbe, now: admission.Admission, last_index: u64, clock: visibility.RowClock, rows: Request, readback: ?ParticipantProbe, plan: ?*const DecisionPlan) ![]u8 {
+    const transaction = rows.transaction orelse return proposeRows(a, target, before, probe, now, clock, rows);
+    const observed = readback orelse return error.ReadUnavailable;
+    if (!std.meta.eql(clock.lineage, probe.progress.owner.lineage)) return error.IncompatibleTimeline;
+    if (before.applied_index != now.completed or last_index != now.completed or !try admission.admitsProposal(target.fence, before, probe.binding, probe.progress, now))
+        return error.ReadUnavailable;
+    var ordinary = rows;
+    ordinary.transaction = null;
+    if (comptime @hasField(Request, "source_producer")) {
+        if (ordinary.source_producer != .ordinary and ordinary.source_producer != .unlabelled) return error.InvalidSourceAdmission;
+        ordinary.source_producer = .ordinary;
+    }
+    switch (transaction) {
+        .resolve => |resolution| {
+            try requireLiteralControl(resolution);
+            try visibility.MetadataReceipt.requireEnvelope(&ordinary);
+            if (ordinary.writes.len != 0 or ordinary.deletes.len != 0 or ordinary.transforms.len != 0 or ordinary.predicates.len != 0 or ordinary.schema_version != null or
+                ordinary.row_policy_principal_proof.len != 0 or ordinary.row_policy_database.len != 0 or ordinary.row_policy_admitted_at_seconds != 0) return error.UnsupportedTimelineEffect;
+            const selected = plan orelse return error.TimelineDecisionRequired;
+            if (!std.meta.eql(resolution.txn_id, selected.id) or resolution.status == .pending or
+                (resolution.status == .committed) != (selected.logical != null) or resolution.commit_version != selected.timestamp or
+                selected.count != observed.count or selected.ordinal != observed.ordinal or selected.count > 64 or
+                !std.mem.eql(u64, selected.groups[0..selected.count], observed.groups[0..observed.count])) return error.InvalidTimelineDecision;
+            try observed.validate(target.fence.route.group_id);
+            if (selected.logical) |instant| {
+                if (observed.phase != .prepared or std.mem.order(u8, &instant, &observed.logical) == .lt or
+                    (selected.ordinal == 0 and !std.meta.eql(selected.votes[0], observed.logical))) return error.InvalidTimelineVote;
+            } else if (observed.phase != .begun and observed.phase != .prepared) return error.InvalidTimelineDecision;
+            return selected.encode(a, target);
+        },
+        .begin => |begin| {
+            try requireLiteralControl(begin);
+            if (begin.topology_epoch != target.fence.topology_epoch) return error.TopologyChanged;
+            if (observed.phase != .absent) return error.DecisionConflict;
+            if (ordinary.writes.len != 0 or ordinary.deletes.len != 0) return error.UnsupportedTimelineEffect;
+            try visibility.MetadataReceipt.requireEnvelope(&ordinary);
+            if (ordinary.transforms.len != 0 or ordinary.predicates.len != 0 or ordinary.schema_version != null or
+                ordinary.row_policy_principal_proof.len != 0 or ordinary.row_policy_database.len != 0 or ordinary.row_policy_admitted_at_seconds != 0)
+                return error.UnsupportedTimelineEffect;
+            var groups: [64]u64 = undefined;
+            try resolveRoster(a, target.table, begin.participants, &groups);
+            return encodeParticipant(a, target, .{ .id = begin.txn_id, .groups = groups[0..begin.participants.len], .operation = .{ .begin = .{ .timestamp = begin.begin_timestamp, .created = begin.created_at_ns } } });
+        },
+        .prepare => |p| {
+            try requireLiteralControl(p);
+            if (p.topology_epoch != target.fence.topology_epoch) return error.TopologyChanged;
+            if (observed.phase != .begun or observed.count == 0 or observed.count > 64 or observed.ordinal >= observed.count or observed.groups[observed.ordinal] != now.group_id) return error.InvalidTimelineVote;
+            try check(.{ .rows = clock }, ordinary);
+            const assignment = try probe.progress.propose(clock.physical, clock.dependency);
+            const writes = try a.alloc(Participant.Write, rows.writes.len);
+            defer a.free(writes);
+            for (rows.writes, writes) |row, *out| {
+                if (row.json_null_fields.len != 0) return error.UnsupportedTimelineEffect;
+                if (comptime @hasField(@TypeOf(row), "prepared_domain")) if (row.prepared_domain != null) return error.UnsupportedTimelineEffect;
+                out.* = .{ .key = row.key, .value = row.value };
+            }
+            return encodeParticipant(a, target, .{ .id = p.txn_id, .groups = observed.groups[0..observed.count], .operation = .{ .prepare = .{
+                .physical = assignment.physical,
+                .dependency = encodeTime(assignment.dependency),
+                .proposed = encodeTime(assignment.proposed),
+                .writes = writes,
+                .deletes = rows.deletes,
+            } } });
+        },
+        else => return error.TimelineDecisionRequired,
+    }
+}
+
 pub fn proposeRows(
     a: std.mem.Allocator,
     target: Target,
@@ -345,7 +701,7 @@ pub fn decode(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned {
         defer phase.deinit();
         // Leave .rows empty. The split projector and changefeed must
         // never observe an intent as a committed row.
-        return .{ .stamp = wire.statement_v1, .rows = null, .participant_body = try a.dupe(u8, body) };
+        return .{ .stamp = wire.statement_v1, .rows = null, .participant_body = try a.dupe(u8, body), .committed_participant = phase.value.operation == .decision and phase.value.operation.decision.commit != null };
     }
     return .{ .stamp = wire.statement_v1, .rows = try decodeRows(a, payload, wire.statement_rows) };
 }
@@ -357,7 +713,7 @@ pub fn apply(a: std.mem.Allocator, db: anytype, target: Target, receipt: local.s
     defer owned.deinit(a);
     if (owned.participant_body) |body| return applyParticipant(a, db, target.table, target.fence, receipt, &owned.stamp, body);
     const rows = if (owned.rows) |value| value.req else null;
-    try Stamp.apply(db, target.fence, receipt, &owned.stamp, rows, bypass);
+    try applyMutation(db, target.fence, receipt, &owned.stamp, rows, bypass);
 }
 
 pub fn checkOrderedEnvelope() !void {

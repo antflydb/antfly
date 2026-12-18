@@ -1701,6 +1701,7 @@ test "cold serving session maintenance activation follows current range leadersh
 }
 
 pub const ApiHttpServerConfig = struct {
+    statement_participant: ?@import("distributed_txn.zig").StatementParticipantReader = null,
     /// Optional query-role distributed SQL service; scoped by authenticated capabilities.
     distributed_sql: ?@import("../serverless/sql/runtime.zig").Factory = null,
     sql_deployment: ?@import("../serverless/sql/deployment.zig").Config = null,

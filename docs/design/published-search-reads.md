@@ -36,6 +36,31 @@ results apply only to the tested revision. **Activation is disabled.**
 
 ## Release evidence and remaining cases
 
+- December 18, leader readback and retirement. The storage suites passed
+  127 checks on v0.3.x and 136 on main before the conflict receipt changes.
+  The participant readback fixture exercises authenticated request binding,
+  missing votes, changed votes, invalid rosters, sealed outcomes and
+  follower retirement. The v0.3.x run exposed a missing resolution index
+  before the first acknowledgment. The corrected reader accepts an empty
+  set and rejects orphaned entries. Both branches passed 47 focused
+  cohort checks. The compiled owner on v0.3.x also passed conflict replay
+  and baseline receipt recovery after a fixed-source rebuild. An earlier
+  run during ABI edits returned InvalidArgument. Still require replicated
+  installation, automatic recovery after lost retirement receipts,
+  compacted-prefix verification and live qualification.
+- December 18, phase-two delivery. From `zig/`, run
+  `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1 --summary all`.
+  Both branches passed 4 + 42 checks on the initial COMMIT and ABORT
+  envelope change. The two-owner fixture rejected missing and reordered
+  votes, replayed decisions at unequal Raft positions, and reconstructed
+  delivery from the stored outcome. Repeated all 46 checks per branch
+  after adding abort-before-BEGIN, late BEGIN rejection and completion
+  recovery across follower cleanup. Main initially returned a producer
+  identity error for a delayed BEGIN. Persisting the ordinary producer
+  on the synthesized terminal record restored the expected decision
+  conflict. Still require authenticated live proposals, topology repair,
+  automatic leader recovery and the activated #2164 run on both branches.
+
 - From `zig/`, run `zig build antfly-storage-owner-source-test -Dstorage-owner-source-test-filter="compiled timeline owner" -Dstrip=true -j1`.
   A close-only mount without a control worker returned StorageBusy on
   transition to PREPARE. With the normal worker enabled both branches

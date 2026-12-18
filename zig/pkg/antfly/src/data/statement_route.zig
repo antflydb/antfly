@@ -26,6 +26,7 @@ const Position = local.storage_db_apply_receipts.OrderedApplyReceipt;
 pub const Record = struct {
     version: u8 = 1,
     installed: Position,
+    logical_digest: ?[32]u8 = null,
     // The prepared logical interval, independent of first-open hints.
     bounds: [32]u8,
     table: []const u8,
@@ -46,6 +47,7 @@ pub const Record = struct {
         const bounds = try preparationBounds(a, intent, accepted_digest, current);
         const record = Record{
             .installed = position,
+            .logical_digest = intent.logicalDigest(),
             .bounds = bounds,
             .table = current.table,
             .descriptor = current.descriptor,
@@ -74,6 +76,14 @@ pub const Record = struct {
             if (fence.route.execution != .raft) return error.InvalidTimelineOwner;
         }
         return range.bounds;
+    }
+
+    pub fn verifyPreparation(self: *const Record, a: std.mem.Allocator, intent: Intent, accepted: [32]u8) !void {
+        try self.validate(self.fence.route.group_id);
+        const digest = self.logical_digest orelse return error.InvalidTableTransitionFence;
+        if (!std.meta.eql(digest, intent.logicalDigest())) return error.InvalidTableTransitionFence;
+        const bounds = try preparationBounds(a, intent, accepted, self.target());
+        if (!std.meta.eql(self.bounds, bounds)) return error.InvalidTimelineOwner;
     }
 
     pub fn target(self: *const Record) Target {

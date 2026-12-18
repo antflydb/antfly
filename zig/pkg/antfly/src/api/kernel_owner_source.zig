@@ -3822,6 +3822,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var lease = try self.acquireOrderedApplyLease(alloc, group_id, target.table, target.descriptor, rows != null or decoded.participant_body != null, position);
         defer lease.deinit();
         lease.owner().statementAtRaftEntry(target.table, fence, decoded.stamp, decoded.participant_body orelse rows orelse "", position.term, position.index) catch |err| {
+            if (err == error.IntentConflict) lease.entry.apply_handoff_until_ns.store(0, .release);
             if (decoded.rows) |r| {
                 if (err == error.HistoryFull or terminal_failure(err, r.req)) lease.entry.apply_handoff_until_ns.store(0, .release);
             }
@@ -10084,13 +10085,28 @@ pub const ProvisionedKernelOwnerSource = struct {
         return self.borrowObservation(group_id, table_name, descriptor);
     }
 
-    /// Read progress only from an existing owner. Metadata discovery and
-    /// native I/O both run outside proposal serialization.
-    pub fn probeResidentTimeline(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8) !?@import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe {
-        var lease = try self.borrowObservation(group, table, descriptor) orelse return null;
+    pub const StatementObservation = struct {
+        progress: @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe,
+        participant: ?abi.StatementParticipantResult = null,
+    };
+
+    /// Admission may join a cold open. Keep one descriptor-matched lease
+    /// for both probes, never across peer I/O or proposal serialization.
+    pub fn observeStatement(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, deadline: u64) !StatementObservation {
+        const controls = ReadControls{ .execution_deadline_ns = deadline, .recovery = .join };
+        try controls.check();
+        var lease = try self.acquireWithControls(group, table, controls);
         defer lease.deinit();
+        {
+            lock(&self.mutex.state);
+            defer self.mutex.unlock();
+            if (lease.entry.frozen_population_scope != null or !residentObservationMatches(lease.entry, &descriptor)) return error.InvalidTimelineOwner;
+        }
         const timeline = try lease.owner().timelineOwner(table, group);
-        return timeline.probeTimeline(lineage);
+        const progress = try timeline.probeTimeline(lineage) orelse return error.MissingTimelineBaseline;
+        const participant = if (id) |key| try timeline.participant(lineage, key) else null;
+        try controls.check();
+        return .{ .progress = progress, .participant = participant };
     }
 
     fn borrowObservation(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, descriptor: LoadedDescriptor) !?Lease {

@@ -27,6 +27,18 @@ const state_key = prefix ++ [_]u8{0};
 const intent_prefix = prefix ++ [_]u8{1};
 const debt_prefix = prefix ++ [_]u8{2};
 const decision_prefix = prefix ++ [_]u8{3};
+
+// A replay of the current ordered entry must reproduce an intent conflict.
+// One slot per range suffices because apply publishes receipts in order.
+pub const rejection_key = prefix ++ [_]u8{4};
+
+pub fn rejected(txn: anytype, position: ReceiptPosition) !bool {
+    const bytes = try raw(txn, &rejection_key) orelse return false;
+    if (bytes.len != 16) return error.InvalidTimelineRecord;
+    if (std.mem.readInt(u64, bytes[8..16], .big) != position.index) return false;
+    if (std.mem.readInt(u64, bytes[0..8], .big) != position.term) return error.InvalidTimelinePosition;
+    return true;
+}
 const Id = [16]u8;
 
 pub fn decisionKey(id: Id) [decision_prefix.len + 16]u8 {
@@ -42,12 +54,20 @@ pub const Outcome = struct {
     // Old 24-byte outcomes have no such evidence.
     ordinal: ?u32 = null,
 
-    fn encode(self: Outcome, id: Id, bytes: *[28]u8) []const u8 {
+    /// Set only by the coordinator after observing all terminal owners.
+    certified: bool = false,
+
+    pub fn encode(self: Outcome, id: Id, bytes: *[29]u8) []const u8 {
         std.mem.writeInt(u128, bytes[0..16], if (self.commit) |t| @backingInt(t) else 0, .big);
         if (self.ordinal) |index| {
             std.mem.writeInt(u32, bytes[16..20], index, .big);
             std.mem.writeInt(u64, bytes[20..28], std.hash.XxHash64.hash(0, &(id ++ bytes[0..20].*)), .big);
-            return bytes;
+            if (self.certified) {
+                bytes[20] = 1;
+                std.mem.writeInt(u64, bytes[21..29], std.hash.XxHash64.hash(0, &(id ++ bytes[0..21].*)), .big);
+                return bytes;
+            }
+            return bytes[0..28];
         }
         std.mem.writeInt(u64, bytes[16..24], std.hash.XxHash64.hash(0, &(id ++ bytes[0..16].*)), .big);
         return bytes[0..24];
@@ -56,13 +76,15 @@ pub const Outcome = struct {
 
 pub fn outcome(txn: anytype, id: Id) !?Outcome {
     const bytes = (try raw(txn, &decisionKey(id))) orelse return null;
-    if (bytes.len != 24 and bytes.len != 28) return error.InvalidTimelineRecord;
+    if (bytes.len != 24 and bytes.len != 28 and bytes.len != 29) return error.InvalidTimelineRecord;
     const t = try decodeTime(bytes[0..16]);
     const value = Outcome{
         .commit = if (@backingInt(t) == 0) null else t,
-        .ordinal = if (bytes.len == 28) std.mem.readInt(u32, bytes[16..20], .big) else null,
+        .certified = bytes.len == 29,
+        .ordinal = if (bytes.len >= 28) std.mem.readInt(u32, bytes[16..20], .big) else null,
     };
-    var buffer: [28]u8 = undefined;
+    if (value.certified and value.ordinal != 0) return error.InvalidTimelineRecord;
+    var buffer: [29]u8 = undefined;
     if (!std.mem.eql(u8, bytes, value.encode(id, &buffer))) return error.InvalidTimelineRecord;
     return value;
 }
@@ -326,6 +348,10 @@ pub const MetadataReceipt = struct {
     pub fn requireRowEffect(batch: *const @import("db/types.zig").BatchRequest) !void {
         if (batch.writes.len == 0 and batch.deletes.len == 0 and batch.transforms.len == 0) return error.UnsupportedTimelineEffect;
         if (batch.timestamp_ns == 0) return error.MissingTimelineClock;
+        try requireEnvelope(batch);
+    }
+
+    pub fn requireEnvelope(batch: *const @import("db/types.zig").BatchRequest) !void {
         @setEvalBranchQuota(10000);
         inline for (@typeInfo(@TypeOf(batch.*)).@"struct".field_names) |name| {
             if (comptime allowedField(name)) continue;
@@ -608,7 +634,7 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
             try txn.delete(&key);
             try txn.delete(&(intent_prefix ++ r.id));
             const terminal = Outcome{ .commit = r.commit, .ordinal = vote.ordinal };
-            var buffer: [28]u8 = undefined;
+            var buffer: [29]u8 = undefined;
             try txn.put(&decisionKey(r.id), terminal.encode(r.id, &buffer));
         },
         .abort_unprepared => |aborted| {
@@ -616,7 +642,7 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
             if (try raw(txn, &intentKey(id)) != null or try outcome(txn, id) != null)
                 return error.InvalidTimelineDecision;
             const terminal = Outcome{ .commit = null, .ordinal = aborted.ordinal };
-            var buffer: [28]u8 = undefined;
+            var buffer: [29]u8 = undefined;
             try txn.put(&decisionKey(id), terminal.encode(id, &buffer));
         },
         .confirm => |r| {
