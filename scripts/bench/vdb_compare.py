@@ -551,6 +551,11 @@ def checkpoint_layouts(
             growth = resumes[0].get("growth_window_ns", "0")
             if not growth.isdecimal() or int(growth) > 90 * 10**9:
                 continue
+            held = resumes[0].get("held_above_delta", "0")
+            if not held.isdecimal():
+                continue
+            held = int(held)
+            held_seq = resumes[0].get("held_sequence", "")
             prior = resumes[0].get("deferred_prefix", "")
             seq = resumes[0].get("deferred_sequence", "")
             current = start.get("sequence", "")
@@ -558,7 +563,17 @@ def checkpoint_layouts(
                 not prior.isdecimal()
                 or not seq.isdecimal()
                 or not current.isdecimal()
-                or not 64 * 2**20 <= int(prior) < 128 * 2**20
+                or not 64 * 2**20 <= int(prior) < (192 if held else 128) * 2**20
+                or (
+                    held
+                    and (
+                        kind != "full"
+                        or not 128 * 2**20 <= held < 192 * 2**20
+                        or not int(prior) <= held <= prefix
+                        or not held_seq.isdecimal()
+                        or not int(seq) <= int(held_seq) <= int(current)
+                    )
+                )
                 or int(prior) > prefix
                 or int(seq) > int(current)
                 or publications[0].get("bytes") != str(written)
@@ -619,6 +634,17 @@ def checkpoint_layouts(
         )
         row["count"] += 1
         if resumed_only:
+            if held:
+                row["held_above_delta"] = row.get("held_above_delta", 0) + 1
+                if (
+                    held < prefix
+                    and int(held_seq) < int(current)
+                    and group == "advanced"
+                ):
+                    row["full_cost_advances"] = row.get("full_cost_advances", 0) + 1
+                    row["bytes_after_delta_threshold"] = (
+                        row.get("bytes_after_delta_threshold", 0) + prefix - held
+                    )
             if int(growth):
                 row["extended"] = row.get("extended", 0) + 1
                 row["max_extension_ns"] = max(
@@ -3834,6 +3860,7 @@ POLICY_PARENT = {
     "flatten_stages": "flatten_scans",
     "flatten_inputs": "flatten_stages",
     "coalesce_growth": "defer_obsolete",
+    "obsolete_full_cost": "coalesce_growth",
     "flatten_prefix": "flatten_centroids",
     "flatten_centroids": "flatten_inputs",
     "flatten_window": "flatten_defer",
@@ -3964,6 +3991,7 @@ def comparison_arms(checkpoint_policies, policy):
             "record_prefix_plan",
             "record_handoff",
             "record_shared_prefix",
+            "obsolete_full_cost",
             "record_shared_plan",
         ):
             return (*comparison_arms(False, POLICY_PARENT[policy]), policy)
@@ -5306,6 +5334,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 "broad_defer",
                 "defer_obsolete",
                 "coalesce_growth",
+                "obsolete_full_cost",
             ):
                 resumed = counters.get(
                     "resumed_obsolete_layouts"
@@ -5356,17 +5385,34 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         report[f"review_vs_{label}"] = isolated["review"]
                         if isolated["review"]:
                             report["review"].append(f"review_vs_{label}")
-                if arm == "coalesce_growth":
-                    triggered = resumed.get("advanced", {}).get("extended", 0)
-                    fixed = receipts["defer_obsolete"][1]
-                    prior = fixed.get("checkpoint_work", {}).get(
-                        "resumed_obsolete_layouts", {}
+                if arm != "obsolete_full_cost" and any(
+                    v.get("held_above_delta") for v in resumed.values()
+                ):
+                    report["review"].append("unexpected_full_cost_delay")
+                if arm in ("coalesce_growth", "obsolete_full_cost"):
+                    full_cost = arm == "obsolete_full_cost"
+                    evidence = "full_cost_advances" if full_cost else "extended"
+                    triggered = resumed.get("advanced", {}).get(evidence, 0)
+                    reference = POLICY_PARENT[arm]
+                    prior = (
+                        receipts[reference][1]
+                        .get("checkpoint_work", {})
+                        .get("resumed_obsolete_layouts", {})
                     )
-                    if not prior.get("advanced", {}).get("count") or any(
+                    if full_cost:
+                        if not prior.get("advanced", {}).get("extended") or any(
+                            v.get("held_above_delta") for v in prior.values()
+                        ):
+                            report["review"].append("missing_growth_control")
+                    elif not prior.get("advanced", {}).get("count") or any(
                         v.get("extended") for v in prior.values()
                     ):
                         report["review"].append("missing_fixed_delay_control")
-                    for label in ("shipping", "defer_obsolete"):
+                    for label in (
+                        ("shipping", "defer_obsolete", "coalesce_growth")
+                        if full_cost
+                        else ("shipping", "defer_obsolete")
+                    ):
                         previous, metrics = receipts[label]
                         if not r.get("_ranking_proof") or r[
                             "_ranking_proof"

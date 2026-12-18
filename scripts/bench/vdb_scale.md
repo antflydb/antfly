@@ -7166,6 +7166,44 @@ and device write bytes per insert through validation, faster convergence
 and unchanged rankings against both controls. Use separate gates for
 availability, warm latency and recovery.
 
+### Charging an obsolete-scan rewrite at the full checkpoint threshold
+
+The matched planned-read run at `37e6297d2a` started full rewrites at
+123.7, 83.8, 87.4 and 68.3 MB of WAL. Each followed a delta that left
+enough obsolete scan data to warrant rebuilding the base. The last
+rewrite emitted 1,489.9 MB. The following acceleration delta emitted
+900.0 MB for an additional 84.4 MB of WAL. The effect of combining them
+is unknown because a different schedule also changes the available
+prefix and the cost of maintaining a longer WAL.
+
+The `obsolete_full_cost` arm uses
+`ANTFLY_EXPERIMENT_OBSOLETE_FULL_COST=1`. After a delta leaves measured
+obsolete scan debt, an automatic 128 MiB WAL request can already require
+a full rewrite. Allow the same bounded growth interval as
+`coalesce_growth` until the WAL reaches the existing 192 MiB full
+checkpoint threshold. A quiet interval expires within 30 seconds of the
+last source commit. The total interval is at most 120 seconds from
+arming the first deadline. The 256 MiB promotion threshold, explicit
+requests, readiness and capacity work retain priority. Ordinary delta
+checkpoints keep their existing threshold.
+
+The standalone `posting_rewrite_window.zig` test uses the last two WAL
+volumes with 80 seconds of synthetic uniform arrivals and a preceding
+build costing at least 30 seconds. It permits dispatch at second 63
+under the growing policy and second 110 under full-cost scheduling.
+This reproduces the scheduling decision only. It does not predict
+elapsed build time or saved segment bytes.
+
+Use `vdb_compare.py --require-matched --policy obsolete_full_cost` with
+`shipping`, `defer_obsolete`, `coalesce_growth`, `obsolete_full_cost` in
+that order. A successful full publication must include more WAL bytes
+and a higher source sequence than the first refusal in [128, 192) MiB.
+An ordinary delay below 128 MiB or a request that wakes without progress
+does not exercise the treatment. Check for faster convergence, lower
+published and staged bytes per row, lower device writes through
+validation and identical ordered results against all three references.
+Check replay and restart cost separately before considering a default.
+
 ### Checking segment output and device pressure
 
 `checkpoint_bytes_per_row` counts worker handoffs. For instrumented

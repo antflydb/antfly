@@ -4569,6 +4569,7 @@ const RowCheckpointSchedule = struct {
     // probes can read the active deadline but never start or extend it.
     rewrite_after_ns: AtomicU64 = .init(0),
     rewrite_wal_generation: AtomicU64 = .init(0),
+    rewrite_limit_bytes: AtomicU64 = .init(RewriteWindow.limit_bytes),
     rewrite: RewriteWindow = .{},
 
     fn armRewrite(self: *@This(), installed: u64, generation: u64, tail: u64, mode: RewriteWindow.Mode) void {
@@ -4576,25 +4577,31 @@ const RowCheckpointSchedule = struct {
         // Only then suppress maintenance polling until the next deadline.
         self.rewrite_after_ns.store(0, .release);
         self.rewrite = RewriteWindow.arm(mode, installed, generation, tail, self.last_build_ns.load(.acquire));
+        self.rewrite_limit_bytes.store(RewriteWindow.limit(self.rewrite.mode), .release);
         self.rewrite_wal_generation.store(generation, .release);
     }
 
-    fn optionalRewrite(wal: u64, trigger: HBCIndex.CheckpointTrigger) bool {
+    fn optionalRewrite(wal: u64, trigger: HBCIndex.CheckpointTrigger, limit: u64) bool {
+        if (wal < RewriteWindow.min_bytes or wal >= limit) return false;
         return switch (trigger) {
-            .obsolete, .acceleration, .idle_wal => RewriteWindow.eligible(wal),
+            .obsolete, .acceleration, .idle_wal => true,
+            // Only a delta-sized automatic request with measured obsolete
+            // scan debt qualifies. Capacity, readiness and explicit work
+            // bypass this policy even for a small prefix.
+            .wal => limit == RewriteWindow.full_bytes and wal >= RewriteWindow.limit_bytes,
             else => false,
         };
     }
 
     fn deferRewriteLocked(self: *@This(), generation: u64, wal: u64, trigger: HBCIndex.CheckpointTrigger, at: u64) bool {
-        if (!optionalRewrite(wal, trigger) or generation != self.rewrite.generation) return false;
+        if (!optionalRewrite(wal, trigger, RewriteWindow.limit(self.rewrite.mode)) or generation != self.rewrite.generation) return false;
         const deadline = self.rewrite.deadline(generation, wal, self.last_commit.load(.acquire), at);
         self.rewrite_after_ns.store(deadline, .release);
         return deadline != 0;
     }
 
     fn delayObsoleteRewrite(self: *const @This(), generation: u64, wal: u64, trigger: HBCIndex.CheckpointTrigger, at: u64) bool {
-        return optionalRewrite(wal, trigger) and
+        return optionalRewrite(wal, trigger, self.rewrite_limit_bytes.load(.acquire)) and
             at < self.rewrite_after_ns.load(.acquire) and generation == self.rewrite_wal_generation.load(.acquire);
     }
 
@@ -8578,7 +8585,7 @@ const managedPostingOverlayCollapseBytes: u64 = 32 * 1024 * 1024;
 const managedPostingMaxLiveOverlayDepth: u32 = 16;
 const managedPostingIdleCheckpointWalBytes: u64 = RewriteWindow.min_bytes;
 const managedPostingDeltaCheckpointWalBytes: u64 = RewriteWindow.limit_bytes;
-const managedPostingFullCheckpointWalBytes: u64 = 192 * 1024 * 1024;
+const managedPostingFullCheckpointWalBytes: u64 = RewriteWindow.full_bytes;
 const managedPostingCheckpointHardWalBytes: u64 = 256 * 1024 * 1024;
 // Patched deltas are much smaller than full generations. Use the complete
 // bounded chain supported by the durable checkpoint format so sustained
@@ -8876,6 +8883,8 @@ pub const HBCIndex = struct {
     row_checkpoint_schedule: RowCheckpointSchedule = .{},
     // Serialized by experimental_posting_checkpoint_build_mu.
     wide_maintenance_deferred: ?struct {
+        held_above_delta: u64 = 0,
+        held_sequence: u64 = 0,
         wal_generation: u64,
         prefix: u64,
         sequence: u64,
@@ -13364,6 +13373,7 @@ pub const HBCIndex = struct {
             return error.PostingCheckpointSourceBoundaryMismatch;
         }
         const delay_rewrite = compact_obsolete_scans and kind_override == null and
+            posting_store.wal_committed_bytes < managedPostingFullCheckpointWalBytes and
             self.row_checkpoint_schedule.rewrite.mode != .off and
             self.row_checkpoint_schedule.deferRewriteLocked(source_wal_generation, source_wal_bytes, trigger, nowNs());
         if (delay_rewrite or (!compact_obsolete_scans and kind_override == null and
@@ -13379,6 +13389,12 @@ pub const HBCIndex = struct {
                     .prefix = source_wal_bytes,
                     .sequence = source_sequence,
                 };
+            if (delay_rewrite and source_wal_bytes >= managedPostingDeltaCheckpointWalBytes and
+                self.wide_maintenance_deferred.?.held_above_delta == 0)
+            {
+                self.wide_maintenance_deferred.?.held_above_delta = source_wal_bytes;
+                self.wide_maintenance_deferred.?.held_sequence = source_sequence;
+            }
             source_generation.release();
             return false;
         }
@@ -13543,8 +13559,8 @@ pub const HBCIndex = struct {
         if (self.wide_maintenance_deferred) |pending| {
             self.wide_maintenance_deferred = null;
             if (pending.wal_generation == source_wal_generation and pending.prefix <= build.flattened_wal_bytes and pending.sequence <= build.covered_source_sequence)
-                std.log.info("dense posting checkpoint resumed generation={} sequence={} kind={s} attempt={}_{} deferred_prefix={} deferred_sequence={} growth_window_ns={}", .{
-                    build.segment_generation, build.covered_source_sequence, @tagName(build.kind), build.queued_ns, build.attempt, pending.prefix, pending.sequence, self.row_checkpoint_schedule.rewrite.extension_ns,
+                std.log.info("dense posting checkpoint resumed generation={} sequence={} kind={s} attempt={}_{} deferred_prefix={} deferred_sequence={} growth_window_ns={} held_above_delta={} held_sequence={}", .{
+                    build.segment_generation, build.covered_source_sequence, @tagName(build.kind), build.queued_ns, build.attempt, pending.prefix, pending.sequence, self.row_checkpoint_schedule.rewrite.extension_ns, pending.held_above_delta, pending.held_sequence,
                 });
         }
         std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s} broad_rewrite={} broad_eligible={} changed_scan_keys={} node_count={} attempt={}_{}", .{
@@ -13686,6 +13702,8 @@ pub const HBCIndex = struct {
         const experiments = @import("dense_perf_experiments.zig");
         const mode: RewriteWindow.Mode = if (build.kind != .delta)
             .off
+        else if (experiments.enabled("ANTFLY_EXPERIMENT_OBSOLETE_FULL_COST"))
+            .full_cost
         else if (experiments.enabled("ANTFLY_EXPERIMENT_COALESCE_OBSOLETE_GROWTH"))
             .growing
         else if (experiments.enabled("ANTFLY_EXPERIMENT_DEFER_OBSOLETE_REWRITE"))
@@ -34781,6 +34799,24 @@ test "native posting row integration survives a newer shadow without admission m
         try next.recordChangedLeafAdmission(41, .{});
         try std.testing.expectEqual(0, next.capturedLeafScan(41).?.vector_count);
         try std.testing.expectEqualDeep(cost, prior.capturedLeafScan(41).?);
+    }
+}
+
+test "checkpoint patch window coalesces only soft WAL requests on an obsolete full rewrite" {
+    const t = 200 * std.time.ns_per_s;
+    var s = RowCheckpointSchedule{};
+    s.recordPublication(0, t, 0);
+    for ([_]RewriteWindow.Mode{ .off, .fixed, .growing, .full_cost }) |mode| {
+        s.armRewrite(t, 54, managedPostingDeltaCheckpointWalBytes, mode);
+        const wal = managedPostingDeltaCheckpointWalBytes;
+        try std.testing.expectEqual(mode == .full_cost, s.deferRewriteLocked(54, wal, .wal, t));
+        try std.testing.expectEqual(mode == .full_cost, s.delayObsoleteRewrite(54, wal, .obsolete, t));
+        for ([_]HBCIndex.CheckpointTrigger{ .capacity, .readiness, .explicit, .row_ingest, .row_idle, .row_space, .row_burst }) |trigger|
+            try std.testing.expect(!s.deferRewriteLocked(54, wal, trigger, t));
+        try std.testing.expect(!s.deferRewriteLocked(55, wal, .wal, t));
+        try std.testing.expect(!s.deferRewriteLocked(54, managedPostingFullCheckpointWalBytes, .wal, t));
+        try std.testing.expect(!s.delayObsoleteRewrite(54, managedPostingFullCheckpointWalBytes, .obsolete, t));
+        try std.testing.expect(!s.deferRewriteLocked(54, managedPostingCheckpointHardWalBytes, .wal, t));
     }
 }
 

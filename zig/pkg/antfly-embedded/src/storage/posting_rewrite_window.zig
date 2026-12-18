@@ -19,9 +19,14 @@ const std = @import("std");
 const sec = std.time.ns_per_s;
 const Window = @This();
 
-pub const Mode = enum { off, fixed, growing };
+pub const Mode = enum { off, fixed, growing, full_cost };
 pub const min_bytes = 64 * 1024 * 1024;
 pub const limit_bytes = 128 * 1024 * 1024;
+pub const full_bytes = 192 * 1024 * 1024;
+
+pub fn limit(mode: Mode) u64 {
+    return if (mode == .full_cost) full_bytes else limit_bytes;
+}
 
 mode: Mode = .off,
 generation: u64 = 0,
@@ -31,7 +36,7 @@ first_deadline: u64 = 0,
 extension_ns: u64 = 0,
 
 pub fn arm(mode: Mode, installed: u64, generation: u64, tail: u64, cost_ns: u64) Window {
-    if (mode == .off or tail >= limit_bytes or cost_ns == 0) return .{};
+    if (mode == .off or tail >= limit(mode) or cost_ns == 0) return .{};
     const quiet = @min(cost_ns, 30 * sec);
     return .{
         .mode = mode,
@@ -42,14 +47,10 @@ pub fn arm(mode: Mode, installed: u64, generation: u64, tail: u64, cost_ns: u64)
     };
 }
 
-pub fn eligible(wal: u64) bool {
-    return wal >= min_bytes and wal < limit_bytes;
-}
-
 /// Only call for optional work. A zero deadline admits the request.
 /// A quiet or exhausted generation cannot restart its timer on another write.
 pub fn deadline(self: *Window, generation: u64, wal: u64, last_commit: u64, now: u64) u64 {
-    if (self.mode == .off or generation != self.generation or !eligible(wal)) return 0;
+    if (self.mode == .off or generation != self.generation or wal < min_bytes or wal >= limit(self.mode)) return 0;
     if (self.first_deadline == 0) {
         // A small rebased suffix crossed the floor later. Credit quiet time
         // since the source commit even if maintenance did not poll promptly.
@@ -61,7 +62,7 @@ pub fn deadline(self: *Window, generation: u64, wal: u64, last_commit: u64, now:
     }
     const first = self.first_deadline;
     if (now < first) return first;
-    if (self.mode == .growing and last_commit <= now) {
+    if ((self.mode == .growing or self.mode == .full_cost) and last_commit <= now) {
         const until = @min(first +| (3 * self.quiet_ns), last_commit +| self.quiet_ns);
         if (now < until) {
             self.extension_ns = until - first;
@@ -109,4 +110,34 @@ test "checkpoint patch window never renews after quiet or on the wrong generatio
     }
     try std.testing.expectEqual(0, win.deadline(7, min_bytes + 20, t + 20 * sec, t + 20 * sec));
     try std.testing.expectEqual(15 * sec, win.extension_ns);
+}
+
+// The last two planner checkpoints started at these two WAL sizes.
+// Replay the same volume at a synthetic cadence. This tests admission
+// only, not how much time or physical I/O the resulting build consumes.
+test "checkpoint patch window full cost absorbs terminal suffix without delaying quiet or hard pressure" {
+    const prefix = 68_336_604;
+    const suffix = 84_445_433;
+    const t = 500 * sec;
+    for ([_]Mode{ .growing, .full_cost }) |mode| {
+        var window = arm(mode, t, 54, prefix, 300 * sec);
+        var first: usize = 0;
+        for (0..111) |i| {
+            const committed: u64 = @min(i, 80);
+            const bytes = prefix + @as(u64, suffix) * committed / 80;
+            if (window.deadline(54, bytes, t + committed * sec, t + i * sec) == 0) {
+                first = i;
+                break;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, if (mode == .growing) 63 else 110), first);
+        try std.testing.expectEqual(0, window.deadline(54, prefix + suffix, t + 111 * sec, t + 111 * sec));
+    }
+    var full = arm(.full_cost, t, 9, limit_bytes, 300 * sec);
+    try std.testing.expectEqual(0, full.deadline(10, limit_bytes, t, t));
+    try std.testing.expectEqual(t + 30 * sec, full.deadline(9, full_bytes - 1, t, t));
+    try std.testing.expectEqual(0, full.deadline(9, full_bytes, t, t));
+    try std.testing.expectEqual(Mode.off, arm(.full_cost, t, 9, full_bytes, 300 * sec).mode);
+    try std.testing.expectEqual(Mode.off, arm(.growing, t, 9, limit_bytes, 300 * sec).mode);
+    try std.testing.expectEqual(0, full.deadline(9, full_bytes - 1, t + 120 * sec, t + 120 * sec));
 }
