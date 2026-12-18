@@ -1257,6 +1257,7 @@ def segment_output(attempts, direct, observed):
 def checkpoint_work(path):
     """Summarize worker attempts independently of published byte totals."""
     replay_pressure = []
+    worker_failures = Counter()
     direct_outputs = []
     observed = Counter()
     events = {
@@ -1444,6 +1445,15 @@ def checkpoint_work(path):
                         for phase, begin in sorted(closing.values())
                     ]
                     closing.clear()
+            if "derived worker failed worker=" in line:
+                # recordError reports a terminal worker failure. Keep it
+                # separate from recoverable admission retries and discard
+                # worker names, which can include application identifiers.
+                failed = re.search(
+                    r"derived worker failed worker=.* stage=([a-z_]+): ([A-Za-z0-9_]+)(?:\s|$)",
+                    line,
+                )
+                worker_failures[".".join(failed.groups()) if failed else "unknown"] += 1
             if (
                 "dense posting WAL publication failed before applied watermark" in line
                 and "err=PostingWalTooLarge" in line
@@ -1899,6 +1909,7 @@ def checkpoint_work(path):
         },
         "segment_output": segment_output(attempts, direct_outputs, observed),
         "replay_pressure_ns": replay_pressure,
+        "derived_worker_failures": dict(worker_failures),
         "watchdog_exits": shutdown_timeouts,
         "close_phases_ms": {
             phase: {"count": len(values), "max": max(values), "total": sum(values)}
@@ -4044,6 +4055,8 @@ def replay_probe_comparison(trials, device):
             issues.append(label + "_serving")
         if m["replacement_rankings"]["changed"]:
             issues.append(label + "_restart_rankings")
+        if m["checkpoint_work"].get("derived_worker_failures"):
+            issues.append(label + "_derived_worker_failure")
         if m["checkpoint_work"].get("watchdog_exits"):
             issues.append(label + "_watchdog")
         if not m["checkpoints"]["written_bytes"]:
@@ -6282,6 +6295,8 @@ def absolute_latency_limits(m):
 def serving_progress_review(r, m):
     """Keep concurrent visibility and replay checks independent of final recall."""
     flags = []
+    if m.get("checkpoint_work", {}).get("derived_worker_failures"):
+        flags.append("derived_worker_failure")
     progress = m["source_progress"]
     for field in (
         "probe_errors",
