@@ -146,7 +146,20 @@ pub const Read = struct {
                 return from(raw).pin.componentStats(alloc, i);
             }
             fn rank(raw: *anyopaque, alloc: Allocator, lists: []const Stats) !types.SearchResult {
-                const page = try from(raw).pin.searchShard(alloc, lists);
+                const pin = &from(raw).pin;
+                pin.routed_reduction = true;
+                defer pin.routed_reduction = false;
+                var page = try pin.searchShard(alloc, lists);
+                errdefer page.result.deinit();
+                if (page.request.hierarchy_grouped_matches and page.request.hierarchy_group_level == .source) {
+                    // Source parents have disjoint owners. With common
+                    // statistics and ordering every global winner must be
+                    // in its owner's prefix. Expand from that same pin.
+                    if (!types.canonicalHierarchyExecutionWithinBudget(page.request)) return error.QueryCandidateBudgetExceeded;
+                    const count = @min(page.request.limit, page.result.hits.len);
+                    for (page.result.hits[0..count]) |*hit| try pin.expandShardWinner(alloc, hit, lists);
+                    try pin.validateCurrent();
+                }
                 return page.result;
             }
             fn background(raw: *anyopaque, alloc: Allocator, candidates: ?[]const u8) ![]u8 {

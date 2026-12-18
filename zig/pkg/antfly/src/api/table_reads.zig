@@ -6011,7 +6011,8 @@ pub const ProvisionedTableReadSource = struct {
     ) !?query_api.QueryResponse {
         const local = origin.local_read_source orelse return null;
         if ((!local.remote_statement_fences_safe and !local.standalone_statement_owner) or (span.group_ids.len < 2 and !local.remote_statement_fences_safe and req.minimum_shard_revisions.len == 0 and !statementRelations(req)) or
-            req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or
+            req.hierarchy_group_level == .unit or
+            (req.hierarchy_grouped_matches and (req.order_by.len != 0 or req.field_projection_json.len != 0 or req.dense_queries.len != 0)) or
             (req.relation_aggregations_json.len != 0 and !statementRelations(req)) or
             (req.field_projection_json.len != 0 and !query_contract.fieldProjectionStorageEligible(req)) or
             req.include_stored != (req.include_all_fields or req.fields.len != 0 or req.field_projection_json.len != 0)) return null;
@@ -11326,7 +11327,7 @@ fn statementProjectionInput(req: db_mod.types.SearchRequest) db_mod.types.Search
     return input;
 }
 
-fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
+pub fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
     if (req.dense_queries.len != 0 or req.relation_aggregations_json.len != 0) return rankedShardRequest(a, req);
     if (req.aggregations_json.len == 0 or primaryReduction(req) or try temporalReduction(a, req)) return rankedShardRequest(a, req);
     const requests = try query_api.parseAggregationRequestsJson(a, req.aggregations_json);
@@ -11341,6 +11342,18 @@ fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest
     collection.fields = &.{};
     collection.include_all_fields = true;
     collection.include_stored = true;
+    // Keep the explicit source projection and evidence budget on the
+    // wire. The owner widens only its internal parent reduction.
+    if (req.hierarchy_grouped_matches) {
+        if (req.hierarchy_group_level != .source or req.order_by.len != 0 or req.include_all_fields) return null;
+        collection.fields = req.fields;
+        collection.include_all_fields = false;
+        collection.limit = req.limit;
+        collection.offset = req.offset;
+        var grouped = (try rankedShardRequest(a, collection)) orelse return null;
+        grouped.aggregations_json = req.aggregations_json;
+        return grouped;
+    }
     return rankedShardRequest(a, collection);
 }
 
@@ -11808,7 +11821,7 @@ fn executeRankedStatement(alloc: std.mem.Allocator, group_ids: []const u64, req:
         if (try scanPinnedHistograms(alloc, req, group_ids, readers, requested_limit, temporal, &transfer, if (temporal) meta.aggregation_execution else "scan", out)) |result| return result;
     }
     const routed_pins = @TypeOf(readers[0].value) == RoutedRankedPin;
-    if (routed_pins and (req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit))
+    if (routed_pins and req.hierarchy_group_level == .unit)
         return error.UnsupportedQueryRequest;
     // Merge only corresponding lists across shards. Two logical lists can
     // target the same field, even on indexes with different analyzers.
@@ -11869,7 +11882,8 @@ fn executeRankedStatement(alloc: std.mem.Allocator, group_ids: []const u64, req:
         if (!std.mem.eql(u8, results[0].read_projection orelse "", results[i].read_projection orelse ""))
             return error.CatalogGenerationChanged;
         if (aggregate and !fuse_lists) try aggregation_plan.requireCompleteAggregationFullResult(page.request, results[i], "ranked shard");
-        if (routed_pins and !fuse_lists and results[i].hits.len > page.request.limit) return error.InvalidRemoteResponse;
+        const page_budget = if (aggregate and req.hierarchy_grouped_matches) aggregationFullResultBudget() else page.request.limit;
+        if (routed_pins and !fuse_lists and results[i].hits.len > page_budget) return error.InvalidRemoteResponse;
         if (results[i].hits.len > candidate_limit - total) return error.QueryCandidateBudgetExceeded;
         if (routed_pins) for (results[i].hits) |hit| {
             try checkQueryDeadline(req);
@@ -11989,6 +12003,12 @@ fn executeRankedStatement(alloc: std.mem.Allocator, group_ids: []const u64, req:
         }
     }
     if (relation) |r| try r.reduce(alloc, results, &merged, &meta);
+    if (routed_pins and req.hierarchy_grouped_matches) {
+        for (merged.hits) |hit| {
+            if (hit.chunk_hits.len == 0 or hit.chunk_hits.len > req.max_chunks_per_parent)
+                return error.InvalidRemoteResponse;
+        }
+    }
     if (results.len != 0 and merged.read_projection == null) {
         if (results[0].read_projection) |projection| merged.read_projection = try alloc.dupe(u8, projection);
     }
@@ -35033,6 +35053,7 @@ fn implementationTests() type {
                         }
                     }
                 }
+                pub const Pins = @import("search_cohort.zig").Cohort(RoutedRankedPin);
                 pub fn acquire(source: *ProvisionedTableReadSource, a: std.mem.Allocator, shard: db_mod.types.SearchRequest, remote_first: bool) !@import("search_cohort.zig").Cohort(RoutedRankedPin) {
                     return acquireAt(source, a, shard, remote_first, null);
                 }

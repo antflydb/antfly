@@ -61786,6 +61786,7 @@ pub const DB = struct {
     }
 
     pub const RankedStatement = struct {
+        routed_reduction: bool = false,
         retain_lists: bool = false,
         vector_only: bool = false,
         owner_range: types.ByteRange,
@@ -63041,7 +63042,9 @@ pub const DB = struct {
             selection = plan.aggregationCollectionRequest(selection, limit, reader.generation);
             selection.dense_queries = &.{};
             selection.merge_config = null;
-            selection.include_stored = !aggregations_mod.NumericMetric.supports(statement.aggregates);
+            // The routed reducer needs complete parent rows even for sums.
+            selection.include_stored = (request.hierarchy_grouped_matches and statement.routed_reduction and request.hierarchy_group_level == .source) or
+                !aggregations_mod.NumericMetric.supports(statement.aggregates);
             // Report the actual shard payload to the reducer. The original
             // reader request still owns the final evidence projection.
             if (collect_parents) request.include_stored = selection.include_stored;
