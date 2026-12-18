@@ -151091,6 +151091,28 @@ test "primary scan skips external vectors unless explicitly projected" {
     store.configurePayloadPolicy(.{ .ptr = &payload, .vtable = &.{ .retain = Payload.retain, .release = Payload.release, .prepare = Payload.prepare, .resolve = Payload.resolve } }, false, null);
     defer store.configurePayloadPolicy(null, false, null);
 
+    // A logical seek without the prefix guard resolves the next external
+    // value even though the requested field is absent.
+    const absent = try internal_keys.artifactNamedPrefixAlloc(alloc, "a", "embedding", "cense");
+    defer alloc.free(absent);
+    {
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        var unbounded = try txn.openCursor();
+        defer unbounded.close();
+        const neighbor = (try unbounded.seekAtOrAfter(absent)).?;
+        try std.testing.expectEqualSlices(u8, key, neighbor.key);
+        try std.testing.expectEqual(@as(usize, 1), payload.resolves);
+    }
+    payload.resolves = 0;
+    const missing = try store.scanPrefix(alloc, absent);
+    defer docstore_mod.DocStore.freeResults(alloc, missing);
+    try std.testing.expectEqual(@as(usize, 0), missing.len);
+    const page = try store.scanPrefixPage(alloc, absent, null, 8);
+    defer docstore_mod.DocStore.freeResults(alloc, page);
+    try std.testing.expectEqual(@as(usize, 0), page.len);
+    try std.testing.expectEqual(@as(usize, 0), payload.resolves);
+
     var docs = try db.scan(alloc, "", "", .{ .include_documents = true, .include_all_fields = false, .fields = &.{"title"} });
     defer docs.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), docs.documents.len);

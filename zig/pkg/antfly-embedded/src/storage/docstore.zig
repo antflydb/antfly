@@ -1365,9 +1365,17 @@ pub const DocStore = struct {
         }
 
         fn openCursorAdapter(self: *Txn) !CursorAdapter {
+            return self.openForwardPrefixCursor(null);
+        }
+
+        /// Borrow the prefix until close. The caller must seek at or above
+        /// the prefix and still check keys on raw backends. Guard logical
+        /// resolution before reading a heap row or external artifact beyond
+        /// the scan, including on backends without upper-bound support.
+        pub fn openForwardPrefixCursor(self: *Txn, prefix: ?[]const u8) !CursorAdapter {
             var cursor_adapter = try self.openBackendCursorAdapter();
             errdefer cursor_adapter.close();
-            return try wrapPayloadCursor(self.alloc, .logical, cursor_adapter, self.payload_session, self.current_scan != null or self.probe != null or self.heapActive(), self.rowHeapReader());
+            return try wrapPayloadCursor(self.alloc, .logical, cursor_adapter, self.payload_session, self.current_scan != null or self.probe != null or self.heapActive(), self.rowHeapReader(), prefix);
         }
 
         pub fn hasPrefix(self: *Txn, prefix: []const u8) !bool {
@@ -1398,7 +1406,7 @@ pub const DocStore = struct {
             // Backend snapshots/physical GC use runtime_store directly.
             var cursor = try self.openBackendCursorAdapter();
             errdefer cursor.close();
-            return wrapPayloadCursor(self.alloc, .physical, cursor, null, self.heapActive(), self.rowHeapReader());
+            return wrapPayloadCursor(self.alloc, .physical, cursor, null, self.heapActive(), self.rowHeapReader(), null);
         }
 
         fn openBackendCursorAdapter(self: *Txn) !CursorAdapter {
@@ -1682,7 +1690,7 @@ pub const DocStore = struct {
             pub fn openCursor(self: @This()) !backend_erased.Cursor {
                 var physical = try self.openPhysicalCursorAdapter();
                 errdefer physical.close();
-                return try wrapPayloadCursor(self.alloc, .logical, physical, self.payload_session, self.row_heap_active, row_heap.Reader.from(backend_erased.Batch, self.runtime.?));
+                return try wrapPayloadCursor(self.alloc, .logical, physical, self.payload_session, self.row_heap_active, row_heap.Reader.from(backend_erased.Batch, self.runtime.?), null);
             }
 
             pub fn openPhysicalCursorAdapter(self: @This()) !backend_erased.Cursor {
@@ -2137,6 +2145,7 @@ pub const DocStore = struct {
         physical: backend_erased.Cursor,
         session: ?*artifact_payload.Session,
         heap_reader: ?row_heap.Reader,
+        forward_prefix: ?[]const u8,
         keys_only: bool = false,
         arena: std.heap.ArenaAllocator,
 
@@ -2149,6 +2158,9 @@ pub const DocStore = struct {
             _ = self.arena.reset(.retain_capacity);
             var current = entry;
             while (current) |value| {
+                if (self.forward_prefix) |prefix| {
+                    if (!std.mem.startsWith(u8, value.key, prefix)) return null;
+                }
                 if (row_heap.isPhysicalKey(value.key) or row_heap.isPhysicalMetadata(value.key)) {
                     current = if (reverse) try self.physical.prev() else try self.physical.next();
                     continue;
@@ -2192,7 +2204,7 @@ pub const DocStore = struct {
         }
     };
 
-    fn wrapPayloadCursor(alloc: Allocator, mode: PayloadMode, physical: backend_erased.Cursor, session: ?*artifact_payload.Session, live: bool, heap_reader: ?row_heap.Reader) !backend_erased.Cursor {
+    fn wrapPayloadCursor(alloc: Allocator, mode: PayloadMode, physical: backend_erased.Cursor, session: ?*artifact_payload.Session, live: bool, heap_reader: ?row_heap.Reader, prefix: ?[]const u8) !backend_erased.Cursor {
         if (session == null and !live) return physical;
         if (session) |owner| owner.retain();
         errdefer if (session) |owner| owner.release();
@@ -2201,6 +2213,7 @@ pub const DocStore = struct {
             .physical = physical,
             .session = session,
             .heap_reader = heap_reader,
+            .forward_prefix = prefix,
             .arena = std.heap.ArenaAllocator.init(alloc),
         });
     }
@@ -4617,7 +4630,7 @@ pub const DocStore = struct {
 
     /// Scan a prefix from an existing point-in-time read transaction.
     pub fn scanPrefixTxn(alloc: Allocator, txn: *Txn, prefix: []const u8) ![]OwnedKVPair {
-        var cur = try txn.openCursor();
+        var cur = try txn.openForwardPrefixCursor(prefix);
         defer cur.close();
 
         var results = std.ArrayListUnmanaged(OwnedKVPair).empty;
@@ -4676,7 +4689,7 @@ pub const DocStore = struct {
         var txn = try self.beginReadTxn();
         defer txn.abort();
 
-        var cur = try txn.openCursor();
+        var cur = try txn.openForwardPrefixCursor(prefix);
         defer cur.close();
 
         var results = std.ArrayListUnmanaged(OwnedKVPair).empty;
