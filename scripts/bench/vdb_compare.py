@@ -778,6 +778,46 @@ def publication_costs(attempts, blockers):
             )
         )
         row = groups.setdefault(group, {"count": 0, "totals": {}, "slowest_wait": None})
+        # Stage costs belong to this handoff only when the full worker
+        # produced the same extent. A sequence can be retried or shared.
+        staging = records.get("staging", ())
+        if kind == "full" and len(staging) == 1 and sample["written_bytes"]:
+            stage = staging[0]
+            names = (
+                "overlay_ns",
+                "topology_ns",
+                "scans_ns",
+                "directory_ns",
+                "sync_ns",
+                "total_ns",
+            )
+            if stage.get("bytes") == handoff["written_bytes"] and all(
+                stage.get(k, "").isdecimal() for k in names
+            ):
+                durations = {k: int(stage[k]) for k in names}
+                if (
+                    sum(durations[k] for k in names[:-1])
+                    <= durations["total_ns"]
+                    <= sample["build_ns"]
+                ):
+                    for name in (
+                        "centroid_ns",
+                        "scan_node_ns",
+                        "scan_projection_ns",
+                        "scan_logical_ns",
+                        "scan_private_ns",
+                        "deferred_patches",
+                    ):
+                        if stage.get(name, "").isdecimal():
+                            durations[name] = int(stage[name])
+                    row["staged_count"] = row.get("staged_count", 0) + 1
+                    totals = row.setdefault("staging_totals", {})
+                    for name in names:
+                        totals[name] = totals.get(name, 0) + durations[name]
+                    if durations["total_ns"] > row.get("slowest_staging", {}).get(
+                        "total_ns", -1
+                    ):
+                        row["slowest_staging"] = {**sample, **durations}
         row["count"] += 1
         for name in fields:
             row["totals"][name] = row["totals"].get(name, 0) + sample[name]
@@ -1276,6 +1316,7 @@ def checkpoint_work(path):
                 "worker",
                 "handoff",
                 "published",
+                "staging",
                 "delta scan",
                 "patch costs",
             ):

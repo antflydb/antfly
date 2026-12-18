@@ -8363,6 +8363,7 @@ const ExperimentalPostingCheckpointBuild = struct {
                 self.projection_source,
                 &self.staging_store,
                 self.segment_generation,
+                .{ self.queued_ns, self.attempt },
                 if (self.idle_repack and !self.scan_only) self.flattened_wal_bytes else 0,
                 null,
                 null,
@@ -15878,6 +15879,7 @@ pub const HBCIndex = struct {
         projection_source: ?vectorindex_hbc_runtime.NativeProjectionBuildSource,
         posting_store: *posting_segment_store_mod.Store,
         segment_generation: u64,
+        worker_tag: ?[2]u64,
         idle_wal_bytes: u64,
         check: ?*const fn (*anyopaque) anyerror!void,
         context: ?*anyopaque,
@@ -16475,7 +16477,14 @@ pub const HBCIndex = struct {
             });
         }
         if (plan_topology) std.log.info("dense_flatten_plan sequence={} calls={} hint_bytes={}", .{ covered_source_sequence, pages.hints.calls, pages.hints.bytes });
-        std.log.info("dense posting checkpoint staging sequence={} bytes={} overlay_ns={} topology_ns={} scans_ns={} directory_ns={} sync_ns={} total_ns={} deferred_patches={} node_reuse_hits={} node_reuse_peak_bytes={} centroid_ns={} centroid_ranges={} centroid_calls={} centroid_hint_bytes={} scan_node_ns={} scan_projection_ns={} scan_logical_ns={} scan_private_ns={} scan_scalar_reads={}", .{
+        // Direct builds have no worker. Only attribute asynchronous stages
+        // to the exact attempt that prepared them, including retried cuts.
+        var tag_buf: [128]u8 = undefined;
+        const stage_tag = if (worker_tag) |tag|
+            std.fmt.bufPrint(&tag_buf, " generation={} kind=full attempt={}_{}", .{ segment_generation, tag[0], tag[1] }) catch unreachable
+        else
+            "";
+        std.log.info("dense posting checkpoint staging sequence={} bytes={} overlay_ns={} topology_ns={} scans_ns={} directory_ns={} sync_ns={} total_ns={} deferred_patches={} node_reuse_hits={} node_reuse_peak_bytes={} centroid_ns={} centroid_ranges={} centroid_calls={} centroid_hint_bytes={} scan_node_ns={} scan_projection_ns={} scan_logical_ns={} scan_private_ns={} scan_scalar_reads={}{s}", .{
             covered_source_sequence,                   staged.bytes,
             overlay_finished_ns -| stage_started_ns,   topology_finished_ns -| overlay_finished_ns,
             scans_finished_ns -| topology_finished_ns, directory_finished_ns -| scans_finished_ns,
@@ -16486,6 +16495,7 @@ pub const HBCIndex = struct {
             centroid_pages.hints.bytes,                node_ns,
             projection_ns,                             logical_ns,
             cold_rows.elapsed_ns,                      cold_rows.scalar,
+            stage_tag,
         });
         return .{
             .result = .{
@@ -17541,6 +17551,7 @@ pub const HBCIndex = struct {
                 null,
             &posting_store,
             generation,
+            null,
             0,
             check,
             context,

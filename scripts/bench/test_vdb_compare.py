@@ -775,6 +775,39 @@ class CompareTests(unittest.TestCase):
                 self.assertEqual(checkpoint_work(path)["matched_layouts"], {})
                 self.assertEqual(checkpoint_summary(path)["wal_comparison"]["pairs"], 0)
 
+    def test_full_staging_requires_exact_worker_and_extent(self):
+        tag = "sequence=6 generation=5 kind=full attempt=2_1"
+        records = [
+            f"dense posting checkpoint build started {tag} trigger=obsolete wal_prefix_bytes=12",
+            f"dense checkpoint worker {tag} success=true build_wall_ns=100",
+            f"dense checkpoint handoff {tag} completed_wait_ns=1 prepare_ns=2 install_ns=3 written_bytes=120",
+        ]
+        stage = f"dense posting checkpoint staging {tag} bytes=120 overlay_ns=1 topology_ns=15 scans_ns=70 directory_ns=5 sync_ns=1 total_ns=92 deferred_patches=3"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+
+            def report(*events):
+                path.write_text("\n".join([*events, *records]))
+                return checkpoint_work(path)["publication_costs"]["groups"][
+                    "full.obsolete.wal"
+                ]
+
+            retry = stage.replace("2_1", "2_2")
+            direct = stage.replace(tag, "sequence=6")
+            row = report(retry, stage, direct)
+            self.assertEqual(row["staged_count"], 1)
+            self.assertEqual(row["staging_totals"]["scans_ns"], 70)
+            self.assertEqual(row["slowest_staging"]["deferred_patches"], 3)
+            for events in [
+                (direct,),
+                (retry,),
+                (stage, stage),
+                (stage.replace("120", "121"),),
+                (stage.replace("92", "91"),),
+                (stage.replace("92", "101"),),
+            ]:
+                self.assertNotIn("staged_count", report(*events))
+
     def test_publication_wait_is_paired_with_its_own_worker(self):
         def markers(sequence, attempt, prefix, build, wait):
             tag = f"generation=5 sequence={sequence} kind=full attempt={attempt}"
