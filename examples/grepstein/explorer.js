@@ -185,6 +185,7 @@ function pagePanel(info, url, offset, transcript, version) {
   let view;
   panel.ontoggle = () => {
     view?.close();
+    view = null;
     panel.replaceChildren(title);
     if (!panel.open) return;
     view = pageView(info, url, offset, transcript, version);

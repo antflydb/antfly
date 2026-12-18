@@ -239,13 +239,13 @@
       #viewer > header button { margin-left: auto; }
       .compare iframe { height: 70vh; }
     }
-    @media (max-width: 40rem) {
+    @media (max-width: 52rem) {
       html:not(.searched) body:not(:has(#operations)) { padding-top: 2.5rem; }
       .searched body:not(:has(#operations)) #top { display: block; }
       .searched body:not(:has(#operations)) #top h1 { margin-bottom: .75rem; }
       #search { flex-wrap: wrap; }
       #search input { flex-basis: 100%; }
-      #search select { flex: 1 1 0; min-width: 0; border-top: 1px solid var(--rule); margin-top: .25rem; }
+      #search select { flex: 1 1 11rem; max-width: 100%; min-width: 0; border-top: 1px solid var(--rule); margin-top: .25rem; }
       #search input + select { border-left: 0; }
       #search button { flex-basis: 100%; margin: .25rem 0 0; }
       :root { --gutter: 3.75rem; }

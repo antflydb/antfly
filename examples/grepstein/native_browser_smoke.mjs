@@ -69,6 +69,15 @@ try {
   assert.ok(await reader.evaluate(el => el.scrollWidth <= el.clientWidth));
   await reader.getByRole('button', {name:'Close',exact:true}).click();
   assert.ok(await cards.first().locator('button.hit').first().evaluate(el => el === document.activeElement));
+  for (const width of [320, 390, 641, 840]) {
+   await page.setViewportSize({width,height:844});
+   assert.ok(await page.locator('#search select').evaluateAll(controls => controls.every(el => {
+    const style = getComputedStyle(el);
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.font = style.font;
+    return ctx.measureText(el.selectedOptions[0].text).width <= el.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+   })), 'selected search controls must fit at ' + width);
+  }
   await page.setViewportSize({width:1280,height:720});
  }
  await page.screenshot({path:join(artifacts,'native-'+profile+'.png'),fullPage:true});
