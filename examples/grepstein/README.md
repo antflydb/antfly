@@ -343,7 +343,7 @@ the failure page number is relative to the current document window.
 
 A converged manifest can survive a failed publication. For PDFs, `qualify`
 also walks the selected producer's unit children in batches of 100, requesting
-only the source URL and page number. It checks consecutive window-relative
+the source URL, page number and extraction status. It checks consecutive window-relative
 pages, then checks the generation and source version again. Blank pages count.
 A `document_artifact_publication_failed` conflict blocks qualification. Inspect
 the producer's repair issues and compare the requested generation with the
@@ -360,7 +360,7 @@ their stored classifications until refreshed.
 With a pinned reader, alternate OCR model and positive region budget, eligible
 contact sheets get one full-page alternate read within that budget. Existing
 native tables and grounded spans are protected. Acceptance requires preserving
-the original transcript in order and adding visible numbered labels. If
+the original tokens in order and a visible numbered label for each image. If
 the alternate rewrites cells, keep the original for review.
 
 Inspect the unit's `provenance.ocr_recovery` for the latest pass. It records
@@ -369,6 +369,14 @@ Compare the digest to the exact configured string without a trailing newline.
 It does not attest which weights served a request. An absent record gives no
 evidence of an alternate invocation. New units with this metadata use the
 `duf11` fingerprint. Upgrade readers before writing them.
+
+#### Rolling out OCR recovery diagnostics
+
+Upgrade all replicas before relying on per-page recovery diagnostics. Ordered
+publication gates the new unit fingerprint (duf11) on catalog protocol 23.
+During a rolling upgrade the existing transcript and warnings remain available.
+Older pages retain their recorded diagnostics and retry counts. Reprocessing
+creates fresh diagnostics. No corpus rewrite is required for the upgrade.
 
 #### Qualify the OCR ladder
 
@@ -1647,11 +1655,3 @@ grid checks. Sample prior successes alongside failures. Block expansion on
 any lost text, identifier mismatch, missing redaction, grid regression,
 unexpected read on a blank control or budget overrun. Record model calls,
 peak memory and latency against the serving generation before promotion.
-
-### Rolling out OCR recovery diagnostics
-
-Upgrade all replicas before relying on per-page recovery diagnostics. Ordered
-publication gates the new unit fingerprint (duf11) on catalog protocol 23.
-During a rolling upgrade the existing transcript and warnings remain available.
-Older pages retain their recorded diagnostics and retry counts. Reprocessing
-creates fresh diagnostics. No corpus rewrite is required for the upgrade.
