@@ -1431,6 +1431,52 @@ token. An f32 row GEMV was slower (70 tok/s). The lever is a Q4_K×q8_1
 dp4a projection, like the Gemma q8_1 kernels, plus fused norm-quantize
 steps.
 
+## Inkling 2 on ComputeBackend ops
+
+`architectures/inkling2_ops.zig` runs Inkling 2's decode step on
+`ComputeBackend` ops, following the resident CUDA decoder
+(`inkling2_decoder_cuda.zig`) visit for visit, and `inkling2-ops <model dir>
+<prompt> --backend metal|cuda` prints its greedy ids for a token-by-token
+comparison with the session. On a GB10 it gives the session's
+(`chat`) text over 32 tokens at 25.0 tok/s against the session's 28.0, one
+token per step without graph replay; uploading its 19 GB of weights from the
+mapped checkpoint takes about 25 minutes cold on that host.
+
+- The residual is a stack of five BF16 blocks. The 48 visits of the
+  checkpoint schedule run layers 0-5, three passes over the core layers
+  6-17, then 18-23. A block completes at every sixth layer. The core passes
+  save the stack top before the first pass and restore it before each later
+  one, banking the two blocks the previous pass completed.
+- Each sublayer reads a softmax mix over the stack (`residualDepthMix`)
+  against a per-layer query; later passes blend that mix with the banked
+  blocks through a gated rank-64 controller (`gatedResidual`).
+- Attention is one op (`pagedRelativeAttention`): the keys' and values'
+  four-tap causal convolution and per-head norm, the write into the paged
+  planes of the shared hybrid page table (`runtime/kv/hybrid_paged.zig`),
+  and the paged attention with relative-position logits, per-head sinks and
+  an output gate. Queries and relative queries go through
+  `logScaledHeadNorm`, with the length scale on global layers only.
+- Attention and expert outputs pass a four-tap convolution
+  (`causalTapConv`) and join the stack through `residualSum3`. The experts
+  are the generic `moeSelectRoutesTensor` (biased sigmoid) and
+  `moeRoutedExperts` with block-scaled NVFP4/MXFP8 weights and capped SwiGLU.
+- Four small generic ops carry the rest: `bf16Linear` (BF16-weight
+  projection with an optional F32 softcap output), `elementView` and
+  `copyElements` (rows of device tensors in place), and `indexedRowRms`
+  (an embedding row with its norm).
+
+The kernels behind these ops are `lib/tile` descriptions rendered for both
+backends, with the shared arithmetic as fragments: `head_norm.zig`,
+`causal_conv.zig`, `decode_attention_online.zig` (the `online_per_key`
+order of decode attention: one key at a time through a running softmax,
+which rounds differently from the chunked order and stays a separate
+declared order), `prefill_attention.zig`'s `cuda_paged_relative_tiles`,
+`block_scaled.zig` (E2M1/E4M3/E8M0 decoders and the capped SwiGLU) and
+`residual.zig`. The regenerated CUDA images keep every entry's
+floating-point instruction sequence; `row_gemv` gained NVFP4 and MXFP8
+formats over repacked 32-value blocks, rendered only where an entry uses
+them.
+
 ## Not done
 
 - **Decoders beyond the plain step.** A planned decode step serves the
@@ -1542,10 +1588,16 @@ steps.
   prompt 19.3 -> 2.2 s and of 14.4k 238 -> 15.4 s (llama.cpp: about 0.9 and
   7.5 s). Prefill attention is still most of a long prompt; four query tiles
   sharing each K/V chunk were slower, so the per-chunk work is the limit.
-- **Servers.** A Metal server prefills Qwen3 through the compiled
-  whole-model runtime, whose KV is not in the paged pool, so planned steps
-  decline there (`NativeGenerationPipeline.compiledWholeModel`); with
-  `"mode": "eager"` requests take planned steps. With
+- **Servers.** The server chose Metal's live whole-model executor for every
+  model it supports, while the CLI keeps it for the families it is tuned for
+  (Gemma, Qwen3-VL, DeepSeek V4); both now ask
+  `metal_executor.liveExecutorServes`. The executor's KV is not in the
+  paged pool, so planned steps declined behind it, and a request sharing the
+  model (an execution lock) was also kept off the planned step. It now claims
+  the scheduler's decode turn for each step, as direct decode does. On an M4
+  Max with Qwen3-0.6B, four sequential 64-token server requests take 1.32 s
+  instead of 16.8 s, and four concurrent ones 1.30 s instead of 19.3 s, with
+  the same text; one 64-token request takes 0.35 s against 4.3 s. With
   `ANTFLY_INFERENCE_PLANNED_BATCH=1`, concurrent Metal requests for a model
   a planned step serves are admitted together: setup, steps and cleanup take
   the model's step lane, and the scheduler hands several sequences' decode
@@ -1554,12 +1606,10 @@ steps.
   request-built compute holds the shared provider for its life, so before
   this the second concurrent request failed with `QueueFull`. It stays
   alive between requests, and an ordinary request retires it while it is
-  idle. On the M4 Max, four concurrent Qwen3 requests finish in 5.3 s with
-  the same text as four sequential ones. A lone cooperative request still
-  takes the scheduled step instead of the plain planned step (about 94 ms a
-  token), so the switch stays off by default until it does. On CUDA
-  the same admission failed concurrent requests with
-  `InvalidBatchDecodeState`, so CUDA keeps its cooperative path.
+  idle. The four concurrent requests give the same text in 3.07 s, slower
+  than turn-taking planned steps, so the switch stays off. On CUDA the same
+  admission failed concurrent requests with `InvalidBatchDecodeState`, so
+  CUDA keeps its cooperative path.
 - **Requests after the first.** The pipeline keeps its plain-KV step
   across requests and matched it by sequence id. A server makes a KV manager
   per request, so ids repeat; the step is now keyed by the request's decode
