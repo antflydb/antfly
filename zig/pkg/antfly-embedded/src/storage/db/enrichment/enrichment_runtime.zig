@@ -16432,11 +16432,17 @@ fn verifySharedPdfWindowConsumers(alloc: Allocator, batch: document_extraction_m
         try std.testing.expect(try tail_cache.load_fn(tail_cache.ptr, alloc, 1) == null);
         try tail_cache.store_fn(tail_cache.ptr, 1, sample);
         // Short documents flush through onEnd before generated work. With no
-        // pending generated units, this path touches only these three fields.
+        // pending generated units, this path touches only these fields: the
+        // spool, coordinator and the OCR resume accounting it verifies first.
         var collection: RuntimeDocumentExtractionCollectContext = undefined;
         collection.page_text_spool = &tail;
         collection.pending_generated_units = .empty;
         collection.pdf_coordinator = null;
+        collection.resumed = 0;
+        collection.expected_resumed = 0;
+        collection.reconciled_failed_pages = 0;
+        collection.expected_failed_pages = 0;
+        collection.remaining_review = 0;
         try RuntimeDocumentExtractionCollectContext.onEnd(&collection);
         try std.testing.expect(tail.segment == null);
         try std.testing.expect(scheduler.spool_registered);
