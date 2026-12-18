@@ -5138,7 +5138,17 @@ fn searchHitHierarchyOpenApiValue(
         if (hierarchy.matches) |matches| {
             // The parser just allocated this array in the response arena.
             for (@constCast(matches), hit.chunk_hits) |*out, chunk| {
-                out._highlights = try highlightsJsonValue(alloc, chunk.highlights);
+                const source = out._source orelse continue;
+                const text = source.map.get("text") orelse continue;
+                if (text != .string or chunk.highlights.len != 1) continue;
+                const field = chunk.highlights[0];
+                if (!std.mem.eql(u8, field.field, "text")) continue;
+                // Bind evidence to the final projection even after remote
+                // hydration, redaction or mixed-version shard responses.
+                for (field.fragments) |fragment| {
+                    if (fragment.item != null or fragment.offset > text.string.len or
+                        !std.mem.startsWith(u8, text.string[fragment.offset..], fragment.text)) break;
+                } else out._highlights = try highlightsJsonValue(alloc, chunk.highlights);
             }
         }
     }
@@ -21864,4 +21874,7 @@ test "api query contract grouped passage highlight survives shard round trip and
     restricted.hierarchy_match_fields = &.{};
     const hidden = (try searchHitHierarchyOpenApiValue(a, restricted, hit)).?;
     try std.testing.expect(hidden.matches.?[0]._highlights == null);
+    chunks[0].stored_data = @constCast("{\"text\":\"redacted\"}");
+    const redacted = (try searchHitHierarchyOpenApiValue(a, request.req, hit)).?;
+    try std.testing.expect(redacted.matches.?[0]._highlights == null);
 }

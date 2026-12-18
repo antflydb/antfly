@@ -199,12 +199,12 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 				}
 			}
 			// Rankings remain independent; total source results are bounded to twenty.
-			results := make([][]map[string]json.RawMessage, len(selected))
+			results := make([]map[string]json.RawMessage, len(selected))
 			work, ctx := errgroup.WithContext(r.Context())
 			for i, c := range selected {
 				if payloads[i] == nil {
 					identity, _ := json.Marshal(c.public())
-					results[i] = []map[string]json.RawMessage{{"collection": identity, "hits": json.RawMessage(`{"hits":[]}`)}}
+					results[i] = map[string]json.RawMessage{"collection": identity, "hits": json.RawMessage(`{"hits":[]}`)}
 					continue
 				}
 				work.Go(func() error {
@@ -215,50 +215,20 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 					if err != nil {
 						return err
 					}
-					var response map[string]json.RawMessage
-					if err = json.Unmarshal(raw, &response); err != nil {
+					g, err := collectionResult(raw)
+					if err != nil {
 						return err
 					}
-					if response == nil {
-						return fmt.Errorf("invalid query response")
-					}
-					if hasQueryErrors(response["errors"]) {
-						return fmt.Errorf("native query failed")
-					}
-					groups := []map[string]json.RawMessage{response}
-					if batch, ok := response["responses"]; ok {
-						if err = json.Unmarshal(batch, &groups); err != nil {
+					if public {
+						clean, err := publicHits(g["hits"], payloads[i]["limit"].(int))
+						if err != nil {
 							return err
 						}
+						clear(g)
+						g["hits"] = clean
 					}
-					if len(groups) == 0 {
-						return fmt.Errorf("missing query response")
-					}
-					for _, g := range groups {
-						if g == nil {
-							return fmt.Errorf("invalid query response")
-						}
-						if failure := bytes.TrimSpace(g["error"]); len(failure) > 0 && !bytes.Equal(failure, []byte("null")) && !bytes.Equal(failure, []byte(`""`)) {
-							return fmt.Errorf("native query failed")
-						}
-						if _, ok := g["hits"]; !ok {
-							return fmt.Errorf("missing query hits")
-						}
-						if public {
-							if len(groups) != 1 || g["status"] != nil && string(g["status"]) != "200" || hasQueryErrors(g["errors"]) {
-								return fmt.Errorf("incomplete public response")
-							}
-							clean, err := publicHits(g["hits"], payloads[i]["limit"].(int))
-							if err != nil {
-								return err
-							}
-							clear(g)
-							g["hits"] = clean
-						}
-						delete(g, "responses") // Native responses repeat the same hits per shard.
-						g["collection"], _ = json.Marshal(c.public())
-					}
-					results[i] = groups
+					g["collection"], _ = json.Marshal(c.public())
+					results[i] = g
 					return nil
 				})
 			}
@@ -266,20 +236,16 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 				writeExplorerSearchError(w, mode, err)
 				return
 			}
-			groups := []map[string]json.RawMessage{}
-			for _, result := range results {
-				groups = append(groups, result...)
-			}
 			w.Header().Set("Content-Type", "application/json")
 			more := false
 			if mode != "graph" {
-				more, err = trimCollectionPage(groups)
+				more, err = trimCollectionPage(results)
 				if err != nil {
 					http.Error(w, "Invalid query response", 502)
 					return
 				}
 			}
-			json.NewEncoder(w).Encode(map[string]any{"responses": groups, "has_more": more && page+1 < maxPublicPages})
+			json.NewEncoder(w).Encode(map[string]any{"responses": results, "has_more": more && page+1 < maxPublicPages})
 			return
 		}
 		if r.URL.Path == "/api/page-regions" || r.URL.Path == "/pdf" || r.URL.Path == "/original" || r.URL.Path == "/api/status" || r.URL.Path == "/api/reviews" {
@@ -303,6 +269,32 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 		handlers[cs[0].ID].ServeHTTP(w, r)
 	})
 	return boundExplorerRequests(router, 4)
+}
+
+// Both rank probes and pages issue one native query. A partial batch or
+// failed group must never count as the end of a collection.
+func collectionResult(raw json.RawMessage) (map[string]json.RawMessage, error) {
+	failed := func(row map[string]json.RawMessage) bool {
+		failure := bytes.TrimSpace(row["error"])
+		return row == nil || row["status"] != nil && string(row["status"]) != "200" ||
+			hasQueryErrors(row["errors"]) || len(failure) > 0 && !bytes.Equal(failure, []byte("null")) && !bytes.Equal(failure, []byte(`""`))
+	}
+	var row map[string]json.RawMessage
+	if json.Unmarshal(raw, &row) != nil || failed(row) {
+		return nil, fmt.Errorf("invalid native response")
+	}
+	if batch, ok := row["responses"]; ok {
+		var responses []map[string]json.RawMessage
+		if json.Unmarshal(batch, &responses) != nil || len(responses) != 1 || failed(responses[0]) {
+			return nil, fmt.Errorf("incomplete native response")
+		}
+		row = responses[0]
+	}
+	if row["hits"] == nil {
+		return nil, fmt.Errorf("missing query hits")
+	}
+	delete(row, "responses")
+	return row, nil
 }
 
 // Allocate one rank at a time, recycling exhausted collections' slots.
@@ -358,26 +350,24 @@ func collectionOffsets(ctx context.Context, client *http.Client, cs []explorerCo
 			if err != nil {
 				return err
 			}
-			type result struct {
-				Hits          struct{ Hits []json.RawMessage }
-				Status        int
-				Error, Errors json.RawMessage
+			row, err := collectionResult(raw)
+			if err != nil {
+				return err
 			}
-			var envelope struct {
-				result
-				Responses []result
+			var hits struct {
+				Hits []struct {
+					ID string `json:"_id"`
+				}
 			}
-			if json.Unmarshal(raw, &envelope) != nil || hasQueryErrors(envelope.Errors) || hasQueryErrors(envelope.Error) || len(envelope.Responses) > 1 {
-				return fmt.Errorf("invalid rank probe")
-			}
-			row := envelope.result
-			if len(envelope.Responses) == 1 {
-				row = envelope.Responses[0]
-			}
-			if row.Status != 0 && row.Status != 200 || hasQueryErrors(row.Errors) || hasQueryErrors(row.Error) || row.Hits.Hits == nil || len(row.Hits.Hits) > skip {
+			if json.Unmarshal(row["hits"], &hits) != nil || hits.Hits == nil || len(hits.Hits) > skip {
 				return fmt.Errorf("incomplete rank probe")
 			}
-			counts[i] = len(row.Hits.Hits)
+			for _, hit := range hits.Hits {
+				if hit.ID == "" {
+					return fmt.Errorf("invalid rank probe identity")
+				}
+			}
+			counts[i] = len(hits.Hits)
 			return nil
 		})
 	}
@@ -389,6 +379,7 @@ func collectionOffsets(ctx context.Context, client *http.Client, cs []explorerCo
 	}
 	return offsets, nil
 }
+
 func trimCollectionPage(groups []map[string]json.RawMessage) (bool, error) {
 	counts := make([]int, len(groups))
 	rows := make([][]json.RawMessage, len(groups))
