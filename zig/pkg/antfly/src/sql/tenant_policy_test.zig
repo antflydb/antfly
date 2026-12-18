@@ -48,3 +48,22 @@ test "SQL privileges tenant policy analysis preserves symbolic authority before 
         try std.testing.expect(!(try program.evaluate(a, &row, &.{}, .{})).value.bool);
     }
 }
+
+test "SQL privileges exact hybrid ranking binds JSONB, text and NULLs" {
+    const a = std.testing.allocator;
+    var compiled = try local.sql_compiler.compileScalar(a, "cosine_similarity(embedding, '[1,0]') + term_coverage(label, 'blue car')", .{});
+    defer compiled.deinit();
+    var program = try scalar.bind(a, compiled.expression, &.{
+        .{ .name = "embedding", .type = .json, .element_type = .jsonb },
+        .{ .name = "label", .type = .string },
+    }, &.{}, .{});
+    defer program.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const vector = try std.json.parseFromSliceLeaky(std.json.Value, scratch, "[3,4]", .{});
+    const label = scalar.Datum.json(.{ .string = "blue" });
+    const ranked = try program.evaluate(scratch, &.{ scalar.Datum.json(vector), label }, &.{}, .{});
+    try std.testing.expectApproxEqAbs(@as(f64, 1.1), ranked.value.float, 1e-12);
+    try std.testing.expect((try program.evaluate(scratch, &.{ .{}, label }, &.{}, .{})).sql_null);
+}
