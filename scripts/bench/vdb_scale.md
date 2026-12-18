@@ -2795,7 +2795,12 @@ larger full checkpoint may save random reads at the cost of more writes.
 For the broad policy, compare `checkpoint_work.broad_eligible_layouts`
 across arms. The same eligibility check runs on shipping. Require a
 published eligible delta in shipping and an eligible full rewrite in
-the broad arm. The report checks the WAL trigger, prefix size and count
+the broad arm. A previous checkpoint can leave a large WAL suffix
+when writes continue during preparation. The opt-in policy accepts
+`wal`, `acceleration` and `idle_wal` at the same 128 MiB minimum.
+Explicit, capacity, readiness, obsolete and row operations remain excluded.
+Older builds tagged only `wal` as eligible. Keep the original eligibility
+tag when analyzing their receipts. The report checks the trigger, prefix size and count
 of distinct changed scan keys against the node count. It includes the minimum and
 maximum changed keys per node across those publications. Retired keys
 can make this ratio exceed one. Older logs without those fields cannot
@@ -4268,6 +4273,19 @@ python vdb_revisions.py capture "$base_run" "$base_archive" "$base_sha" "$base_b
 python vdb_revisions.py capture "$pr_run" "$pr_archive" "$pr_sha" "$pr_binary" "$driver"
 python vdb_revisions.py compare "$base_archive" "$base_sha" "$pr_archive" "$pr_sha"
 ```
+
+For a single candidate against both archived shipping branches, run
+
+```sh
+python vdb_revisions.py compare-bases "$main_archive" "$main_sha" "$release_archive" "$release_sha" "$pr_archive" "$pr_sha"
+```
+
+The cross-branch comparison exits 0 on success, 1 on a failed check and
+2 for inconclusive evidence. Missing consolidation, sampled recovery alone,
+or a latency interval spanning the 5% boundary cannot establish a win.
+This check covers relative performance and document recovery. Run the
+same-binary policy checks, absolute latency gates and full vector audit
+separately before changing defaults.
 
 Repeat for each target branch. Compare both PR arms with the same
 archived base. This command requires distinct binaries and checks the

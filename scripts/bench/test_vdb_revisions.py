@@ -110,6 +110,58 @@ class Revisions(unittest.TestCase):
             rev.warm_evidence(base, candidate)["replacement"]["decision"], "regression"
         )
 
+    def test_both_bases_require_convergence_and_ordered_recovered_results(self):
+        success = {
+            "diagnostic_only": False,
+            "both_valid": True,
+            "ordered_equal": True,
+            "faster_searchable_convergence": True,
+            "ingestion_within_budget": True,
+            "lower_checkpoint_bytes_per_row": True,
+            "consolidation_proven_on_both": True,
+            "warm_latency_evidence": "pass",
+            "base": {"checkpoint_bytes_per_row": 5},
+            "pr": {
+                "passed": True,
+                "watchdogs": 0,
+                "errors": 0,
+                "skips": 0,
+                "checkpoint_bytes_per_row": 3,
+                "recovery_audit": {"documents": 1250000},
+            },
+        }
+        for changes, expected in (
+            ({}, "pass"),
+            ({"diagnostic_only": True}, "inconclusive"),
+            ({"faster_searchable_convergence": False}, "fail"),
+            ({"ordered_equal": False}, "fail"),
+            ({"lower_checkpoint_bytes_per_row": False}, "fail"),
+            ({"consolidation_proven_on_both": False}, "inconclusive"),
+            ({"warm_latency_evidence": "inconclusive"}, "inconclusive"),
+            ({"warm_latency_evidence": "regression"}, "fail"),
+            (
+                {
+                    "warm_latency_evidence": "regression",
+                    "consolidation_proven_on_both": False,
+                },
+                "inconclusive",
+            ),
+            ({"pr": {**success["pr"], "recovery_audit": None}}, "inconclusive"),
+            ({"both_valid": False, "pr": {**success["pr"], "skips": 1}}, "fail"),
+        ):
+            with (
+                self.subTest(changes=changes),
+                patch.object(
+                    rev, "compare", side_effect=[success, {**success, **changes}]
+                ),
+            ):
+                self.assertEqual(
+                    rev.compare_bases("a", "1", "b", "2", "p", "3")["decision"],
+                    expected,
+                )
+        with self.assertRaises(ValueError):
+            rev.compare_bases("a", "1", "b", "1", "p", "3")
+
     def test_gate(self):
         m = {
             "ingestion_rows_s": 100,

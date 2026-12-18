@@ -506,7 +506,7 @@ def checkpoint_layouts(
                 continue
             keys, nodes = map(int, counts)
             if (
-                start.get("trigger") != "wal"
+                start.get("trigger") not in ("wal", "acceleration", "idle_wal")
                 or prefix < 128 * 2**20
                 or nodes <= 1
                 or keys < nodes - nodes // 4

@@ -231,6 +231,65 @@ def compare(base_path, base_sha, pr_path, pr_sha):
     }
 
 
+def compare_bases(main, main_sha, release, release_sha, pr, pr_sha):
+    """Evaluate the same sealed candidate against both shipping baselines."""
+    check(main_sha != release_sha, "duplicate base revision")
+    reports = {
+        name: compare(path, sha, pr, pr_sha)
+        for name, path, sha in (
+            ("main", main, main_sha),
+            ("v0.3.x", release, release_sha),
+        )
+    }
+    failed, missing = [], []
+    for name, report in reports.items():
+        if report["diagnostic_only"]:
+            missing.append(f"{name}:incomplete")
+            continue
+        candidate = report["pr"]
+        if not report["both_valid"]:
+            missing.append(f"{name}:invalid_pair")
+        if (
+            not candidate["passed"]
+            or candidate["watchdogs"]
+            or candidate["errors"]
+            or candidate["skips"]
+        ):
+            failed.append(f"{name}:serving_or_recovery")
+        for metric in (
+            "ordered_equal",
+            "faster_searchable_convergence",
+            "ingestion_within_budget",
+        ):
+            if not report[metric]:
+                failed.append(f"{name}:{metric}")
+        if not report["lower_checkpoint_bytes_per_row"]:
+            bucket = (
+                failed
+                if all(
+                    report[side]["checkpoint_bytes_per_row"] > 0
+                    for side in ("base", "pr")
+                )
+                else missing
+            )
+            bucket.append(f"{name}:checkpoint_amplification")
+        if not report["consolidation_proven_on_both"]:
+            missing.append(f"{name}:consolidation")
+        elif report["warm_latency_evidence"] != "pass":
+            bucket = (
+                failed if report["warm_latency_evidence"] == "regression" else missing
+            )
+            bucket.append(f"{name}:warm_latency")
+        if not candidate["recovery_audit"]:
+            missing.append(f"{name}:document_audit")
+    return {
+        "comparisons": reports,
+        "failed": failed,
+        "inconclusive": missing,
+        "decision": "fail" if failed else "inconclusive" if missing else "pass",
+    }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -241,7 +300,22 @@ if __name__ == "__main__":
     for name in ("base", "pr"):
         pair.add_argument(name, type=Path)
         pair.add_argument(name + "_sha")
+    both = commands.add_parser("compare-bases")
+    for name in ("main", "release", "pr"):
+        both.add_argument(name, type=Path)
+        both.add_argument(name + "_sha")
     args = parser.parse_args()
+    if args.action == "compare-bases":
+        report = compare_bases(
+            args.main,
+            args.main_sha,
+            args.release,
+            args.release_sha,
+            args.pr,
+            args.pr_sha,
+        )
+        print(json.dumps(report, allow_nan=False))
+        raise SystemExit({"pass": 0, "fail": 1, "inconclusive": 2}[report["decision"]])
     if args.action == "capture":
         capture(args.trial, args.archive, args.revision, args.binary, args.driver)
         raise SystemExit(0)

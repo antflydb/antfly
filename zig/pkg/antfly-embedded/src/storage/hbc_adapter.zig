@@ -7815,6 +7815,15 @@ fn shouldFoldPostingSuffix(state: ?*const ExperimentalPostingReadState, delta_co
 /// Check breadth across the complete uncheckpointed prefix. Counting
 /// each touched scan key once avoids overestimating repeated hot writes.
 /// This decision runs under admission, so it must not walk maps or do I/O.
+// A checkpoint can inherit a full WAL prefix from writes during the
+// previous build. The worker that noticed the debt does not change its cost.
+fn broadCheckpointPrefix(trigger: HBCIndex.CheckpointTrigger, wal_bytes: u64) bool {
+    return switch (trigger) {
+        .wal, .idle_wal, .acceleration => wal_bytes >= managedPostingDeltaCheckpointWalBytes,
+        else => false,
+    };
+}
+
 fn broadPostingOverlay(generation: *const ExperimentalPostingReadGeneration) bool {
     const nodes = generation.search_view.node_count;
     return nodes > 1 and generation.changed_scan_keys >= nodes - nodes / 4;
@@ -12766,8 +12775,8 @@ pub const HBCIndex = struct {
         // recovery, readiness, incremental rows and small deltas retain
         // their own policies. The full writer needs a native base directory.
         const would_append_delta = checkpoint.delta_segment_count < managedPostingMaxDeltaSegments and !compact_obsolete_scans;
-        const broad_eligible = would_append_delta and kind_override == null and trigger == .wal and
-            source_wal_bytes >= managedPostingDeltaCheckpointWalBytes and
+        const broad_eligible = would_append_delta and kind_override == null and
+            broadCheckpointPrefix(trigger, source_wal_bytes) and
             root != null and root.?.vector_directory != null and
             self.resource_manager != null and !self.resource_manager.?.dense_posting_row_deltas and
             broadPostingOverlay(source_generation);
@@ -34109,6 +34118,16 @@ test "checkpoint patch window defers only optional wide seals between source bat
         try std.testing.expect(!deferWide(&schedule, reason, wal, 0, 9877, 5697, 259 * sec));
     schedule.recordPublication(1, 253 * sec + 1, 252 * sec);
     try std.testing.expect(!deferWide(&schedule, .idle_wal, wal, 0, 9877, 5697, 257 * sec));
+}
+
+test "checkpoint patch window broad layout accepts sustained WAL inherited by maintenance" {
+    for ([_]HBCIndex.CheckpointTrigger{ .wal, .idle_wal, .acceleration }) |trigger| {
+        try std.testing.expect(broadCheckpointPrefix(trigger, 175963095));
+        try std.testing.expect(broadCheckpointPrefix(trigger, managedPostingDeltaCheckpointWalBytes));
+        try std.testing.expect(!broadCheckpointPrefix(trigger, managedPostingDeltaCheckpointWalBytes - 1));
+    }
+    for ([_]HBCIndex.CheckpointTrigger{ .explicit, .row_ingest, .row_idle, .row_burst, .row_space, .obsolete, .readiness, .capacity }) |trigger|
+        try std.testing.expect(!broadCheckpointPrefix(trigger, 175963095));
 }
 
 test "independent maintenance broad checkpoint selection never sums repeated overlay keys" {
