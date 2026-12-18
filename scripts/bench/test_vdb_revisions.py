@@ -176,6 +176,20 @@ class Revisions(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "wrong artifact"):
                 rev.receipt(archive, "b" * 40)
 
+    def test_single_arm_passes_keep_early_tail_and_validate_summary(self):
+        from vdb_scale import summary
+
+        raw = [1100] * 32 + [406] * 32 + [22] * 64
+        wave = {"ordered_ms": raw, "ms": summary(raw)}
+        result = rev.warm_passes(rev.warm_samples(wave, 4))
+        self.assertEqual(
+            [p["ms"]["p95"] for p in result["passes"]], [1100, 406, 22, 22]
+        )
+        self.assertEqual(result["positions_slow_multiple_passes"], 32)
+        wave["ms"] = summary(raw[-64:])
+        with self.assertRaisesRegex(ValueError, "invalid paired warm samples"):
+            rev.warm_samples(wave, 4)
+
     def test_cross_revision_has_no_implied_consolidation(self):
         from vdb_scale import summary
 
@@ -259,6 +273,9 @@ class Revisions(unittest.TestCase):
                 "performance",
                 return_value=dict(
                     passed=True,
+                    warm_consolidated={"replacement": True, "reopened": False},
+                    replacement_p95_ms=49,
+                    reopened_p95_ms=100,
                     progress_review=[],
                     latency_failures=[],
                     errors=0,
@@ -275,6 +292,11 @@ class Revisions(unittest.TestCase):
             self.assertEqual(main["base"]["observed_drain_s"], 7195)
             self.assertEqual(main["base"]["wal_rejections"]["repeated"], 11)
             self.assertNotIn("faster_searchable_convergence", main)
+            metrics.return_value["replacement_p95_ms"] = 50
+            report = rev.compare_bases("m", "1", "r", "2", "p", "3")
+            self.assertEqual(report["decision"], "fail")
+            self.assertIn("main:replacement_warm_latency", report["failed"])
+            self.assertNotIn("main:reopened_warm_latency", report["failed"])
             metrics.return_value.update(skips=1, latency_failures=["write_latency"])
             report = rev.compare_bases(
                 "m", "1", "r", "2", "p", "3", require_vector_audit=True
@@ -313,6 +335,7 @@ class Revisions(unittest.TestCase):
                 "recovery_audit": {"documents": 1250000},
                 "latency_failures": [],
                 "progress_review": [],
+                "warm_consolidated": {"replacement": True, "reopened": True},
                 "replacement_p95_ms": 49.99,
                 "reopened_p95_ms": 49.99,
             },
@@ -335,6 +358,13 @@ class Revisions(unittest.TestCase):
                 "fail",
             ),
             ({"consolidation_proven_on_both": False}, "inconclusive"),
+            (
+                {
+                    "consolidation_proven_on_both": False,
+                    "pr": {**success["pr"], "reopened_p95_ms": 50},
+                },
+                "fail",
+            ),
             ({"warm_latency_evidence": "inconclusive"}, "inconclusive"),
             ({"warm_latency_evidence": "regression"}, "fail"),
             (

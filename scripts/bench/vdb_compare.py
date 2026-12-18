@@ -6226,38 +6226,43 @@ def consolidated_wave(wave, *, require_scan_proof=False):
     )
 
 
+def warm_samples(wave, repetitions):
+    """Validate the fixed query schedule even when the other arm timed out."""
+    raw = wave.get("ordered_ms")
+    check(
+        isinstance(raw, list)
+        and len(raw) == 32 * repetitions
+        and all(type(x) in (float, int) and math.isfinite(x) and x > 0 for x in raw)
+        and summary(raw) == wave["ms"],
+        "invalid paired warm samples",
+    )
+    return raw
+
+
+def warm_passes(raw):
+    return {
+        "passes": [
+            {
+                "ms": summary(raw[pos : pos + 32]),
+                "at_or_above_50ms": sum(t >= 50 for t in raw[pos : pos + 32]),
+            }
+            for pos in range(0, len(raw), 32)
+        ],
+        "positions_slow_multiple_passes": sum(
+            sum(t >= 50 for t in raw[i::32]) > 1 for i in range(32)
+        ),
+    }
+
+
 def paired_warm_p95(reference, candidate, repetitions):
     """Resample 32 fixed query positions, keeping repeats and arms together."""
     import numpy as np
 
-    waves = []
-    for wave in (reference, candidate):
-        raw = wave.get("ordered_ms")
-        check(
-            isinstance(raw, list)
-            and len(raw) == 32 * repetitions
-            and all(type(x) in (float, int) and math.isfinite(x) and x > 0 for x in raw)
-            and summary(raw) == wave["ms"],
-            "invalid paired warm samples",
-        )
-        waves.append(np.asarray(raw, dtype=np.float64).reshape(repetitions, 32).T)
-
-    # Keep the full measured interval for the gate. Adjacent passes can
-    # have very different tails even after a priming pass and consolidation.
-    def describe(matrix):
-        return {
-            "passes": [
-                {
-                    "ms": summary(row.tolist()),
-                    "at_or_above_50ms": int(np.count_nonzero(row >= 50)),
-                }
-                for row in matrix.T
-            ],
-            "positions_slow_multiple_passes": int(
-                np.count_nonzero(np.count_nonzero(matrix >= 50, axis=1) > 1)
-            ),
-        }
-
+    # Retain the full interval, including slow passes after priming.
+    raw = [warm_samples(w, repetitions) for w in (reference, candidate)]
+    waves = [
+        np.asarray(row, dtype=np.float64).reshape(repetitions, 32).T for row in raw
+    ]
     values = np.stack(waves, axis=-1)
     rank = math.ceil(32 * repetitions * 0.95) - 1
     rng = np.random.default_rng(104729)
@@ -6271,8 +6276,8 @@ def paired_warm_p95(reference, candidate, repetitions):
     return {
         "queries": 32,
         "repetitions": repetitions,
-        "reference_passes": describe(waves[0]),
-        "candidate_passes": describe(waves[1]),
+        "reference_passes": warm_passes(raw[0]),
+        "candidate_passes": warm_passes(raw[1]),
         "ci95_pct": [(lo - 1) * 100, (hi - 1) * 100],
         "decision": "regression"
         if lo > 1.05

@@ -32,6 +32,8 @@ from vdb_compare import (
     replacement_drift,
     serving_progress_review,
     verified_cap,
+    warm_samples,
+    warm_passes,
 )
 from vdb_control import RECEIPTS, checked, key, load, prefix_metrics, seal
 from vdb_scale import arm_args
@@ -182,6 +184,17 @@ def performance(r, m):
         "latency_failures": [
             issue for issue, exceeded in absolute_latency_limits(m).items() if exceeded
         ],
+        # A stalled baseline cannot supply a paired wave. Record each
+        # candidate phase independently for the absolute latency gates.
+        "warm_passes": {
+            phase: warm_passes(warm_samples(m[phase + "_warm"], 4))
+            for phase in ("replacement", "reopened")
+            if "ordered_ms" in m[phase + "_warm"]
+        },
+        "warm_consolidated": {
+            phase: consolidated_wave(m[phase + "_warm"])
+            for phase in ("replacement", "reopened")
+        },
         "replacement_p95_ms": r["replacement_warm"]["ms"]["p95"],
         "reopened_p95_ms": r["reopened_warm"]["ms"]["p95"],
         "skips": r["skips"],
@@ -431,6 +444,12 @@ def compare_bases(
             missing.append(f"{name}:document_audit")
         elif require_vector_audit and audit.get("vectors") != audit["documents"]:
             missing.append(f"{name}:vector_audit")
+        for phase in ("replacement", "reopened"):
+            if (
+                candidate["warm_consolidated"][phase]
+                and candidate[phase + "_p95_ms"] >= 50
+            ):
+                failed.append(f"{name}:{phase}_warm_latency")
         if report.get("incomplete_drain"):
             continue
         for issue in report["base"]["progress_review"]:
@@ -479,10 +498,6 @@ def compare_bases(
             missing.append(f"{name}:scan_coverage")
         if not report["consolidation_proven_on_both"]:
             missing.append(f"{name}:consolidation")
-        else:
-            for phase in ("replacement", "reopened"):
-                if candidate[phase + "_p95_ms"] >= 50:
-                    failed.append(f"{name}:{phase}_warm_latency")
         if (
             report["consolidation_proven_on_both"]
             and report["warm_latency_evidence"] != "pass"
