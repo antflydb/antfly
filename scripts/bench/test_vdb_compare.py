@@ -4558,6 +4558,35 @@ class CompareTests(unittest.TestCase):
                 "no_saving_guest_reads_per_row", issues("flatten_nodes", nodes, reads=2)
             )
 
+    def test_record_replay_isolates_page_plan_and_retains_shipping_gate(self):
+        arms = ("shipping", "record_replay", "record_plan")
+        self.assertEqual(comparison_arms(False, "record_plan"), arms)
+        trials = {a: fixture(a) for a in arms}
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            log.write_text(
+                "dense replay record boundaries windows=4 records=4 items=128 apply_ns=145\n"
+            )
+            for arm in arms[1:]:
+                trials[arm][1]["checkpoint_work"] = checkpoint_work(log)
+
+        def review():
+            return compare(trials, policy="record_plan")["arms"]["record_plan"][
+                "review"
+            ]
+
+        self.assertIn("missing_valid_record_plan", review())
+        trials["record_plan"][1]["checkpoint_work"]["work"][
+            "published.delta.page_plan_calls"
+        ] = {"total": 8}
+        self.assertNotIn("missing_valid_record_plan", review())
+        trials["record_plan"][0]["_ranking_proof"]["before"].reverse()
+        self.assertIn("replacement_order_vs_record_replay", review())
+        self.assertIn("replacement_order_vs_shipping", review())
+        trials["record_replay"][0]["_ranking_proof"]["before"].reverse()
+        self.assertNotIn("replacement_order_vs_record_replay", review())
+        self.assertIn("replacement_order_vs_shipping", review())
+
     def test_checkpoint_plan_requires_published_savings(self):
         self.assertEqual(
             arm_args("checkpoint_plan"),

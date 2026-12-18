@@ -905,11 +905,31 @@ fn checkSchedules(comptime Layout: type, comptime Driver: type, alloc: std.mem.A
     const expected = try alloc.alloc(Top, 5 * count);
     defer alloc.free(expected);
     var placement: [5][32]u8 = undefined;
-    const Schedule = enum { every, final_only, deltas, alternate, regroup };
+    const streaming = platform.env.getenvBool("ANTFLY_BENCH_SCHEDULE_REPLAY");
+    const options: hbc.BatchInsertOptions = if (streaming)
+        @import("db/catalog/index_manager.zig").IndexManager.externalReplayOptionsForTest()
+    else
+        .{ .skip_vector_store = true, .assume_absent_ids = true };
+    std.debug.print("checkpoint_schedule_options streaming={} bulk={} coalesce={} deferred_splits={} deferred_codes={}\n", .{
+        streaming, options.bulk_ingest, options.coalesce_leaf_writes, options.defer_leaf_splits_to_batch_finish, options.defer_quantized_rebuild,
+    });
+    const Schedule = enum { every, final_only, deltas, alternate, regroup, records };
     const regroup = if (platform.env.getenv("ANTFLY_BENCH_SCHEDULE_BATCH")) |raw| try std.fmt.parseInt(usize, raw, 10) else 0;
     if (regroup > 8192 or regroup == 128) return error.BadScheduleBatch;
-    for ([_]Schedule{ .every, .final_only, .deltas, .alternate, .regroup }) |schedule| {
+    const journal = streaming and regroup > 128 and regroup % 128 == 0;
+    const worker = @import("db/derived/derived_worker.zig");
+    const records = (step + 127) / 128;
+    const joined = if (journal) try worker.replayCutsForTest(alloc, records, regroup / 128, false) else &.{};
+    defer alloc.free(joined);
+    const separated = if (journal) try worker.replayCutsForTest(alloc, records, regroup / 128, true) else &.{};
+    defer alloc.free(separated);
+    if (journal) {
+        if (separated.len != records or joined.len >= records) return error.MissingReplayContrast;
+        std.debug.print("checkpoint_record_cuts records={} joined={} separated={}\n", .{ records, joined.len, separated.len });
+    }
+    for ([_]Schedule{ .every, .final_only, .deltas, .alternate, .regroup, .records }) |schedule| {
         if (schedule == .regroup and regroup == 0) continue;
+        if (schedule == .records and !journal) continue;
         const final = try alloc.alloc(Top, count);
         defer alloc.free(final);
         var slot = CheckpointArm{
@@ -926,16 +946,35 @@ fn checkSchedules(comptime Layout: type, comptime Driver: type, alloc: std.mem.A
         for (0..5) |cut| {
             const through = base + step * cut;
             try idx.beginExperimentalPostingMutationCapture();
-            while (offset < through) {
+            var session_open = false;
+            defer if (session_open) idx.abortStreamingReplaySession();
+            if (streaming) {
+                try idx.beginStreamingReplaySession();
+                session_open = true;
+            }
+            const cuts: []const u64 = if (journal and cut != 0 and schedule == .regroup)
+                joined
+            else if (cut != 0 and schedule == .records)
+                separated
+            else
+                &.{};
+            const start = offset;
+            var batch: usize = 0;
+            while (offset < through) : (batch += 1) {
                 const width = if (schedule == .regroup and cut != 0) regroup else 128;
-                const end = @min(through, offset + width);
+                const end = @min(through, if (cuts.len == 0) offset + width else start + @as(usize, @intCast(cuts[batch])) * 128);
+                if (end <= offset) return error.InvalidReplayCut;
                 slot.source.visible.store(end, .release);
-                try idx.batchApplyOptions(items[offset..end], &.{}, .{ .skip_vector_store = true, .assume_absent_ids = true });
+                try idx.batchApplyOptions(items[offset..end], &.{}, options);
                 offset = end;
+            }
+            if (session_open) {
+                try idx.finishStreamingReplaySessionWithOptions(.{ .compact = false });
+                session_open = false;
             }
             try idx.persistExperimentalPostingSidecarAtAppliedSequence(through, .{});
             const layout: ?Layout = if (cut == 0 or cut == 4) .full else switch (schedule) {
-                .every, .regroup => .full,
+                .every, .regroup, .records => .full,
                 .final_only => null,
                 .deltas => .delta,
                 .alternate => if (cut == 2) .full else .delta,

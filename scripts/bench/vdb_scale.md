@@ -3437,6 +3437,50 @@ requires identical base and successful reproduction of its own final
 ranking on reopen. Synthetic equality does not establish equality for
 concurrent replay of the retained snapshot.
 
+### Replay routing control
+
+The ordinary schedule fixture uses direct append options. Add
+`ANTFLY_BENCH_SCHEDULE_REPLAY=1` for the external dense replay settings
+from the index manager. Each cut opens a streaming session inside a
+source capture and finishes it before advancing the applied sequence.
+This enables grouped routing and deferred leaf splits, which make the
+number of vectors routed against the same tree significant.
+
+```sh
+ANTFLY_BENCH_CHECKPOINT_SCHEDULES=1 ANTFLY_BENCH_DB_POLICY=1 \
+ANTFLY_BENCH_SCHEDULE_REPLAY=1 ANTFLY_BENCH_SCHEDULE_BATCH=256 \
+ANTFLY_BENCH_SYNTHETIC_ROWS=4096 zig-out/bin/checkpoint-layout-bench \
+  --suite-filter 'segmented HBC compares checkpoint layouts' > replay-cuts.log 2>&1
+python3 ../scripts/bench/hbc_replay_cuts.py replay-cuts.log
+```
+
+With a multiple of 128 greater than 128, a matching journal cursor
+collects synthetic records. Each record stands for 128 external vectors
+(or the remaining partial group). The fixture replays its observed
+callback boundaries through HBC. The `regroup` control uses the joined
+cuts and the `records` arm preserves the source boundaries. Both use
+the same ordered inserts, four suffix captures and full publications.
+Require matching leaf assignments and ordered results for `records`
+at every cut, including equality of live and reopened results. The
+negative control is sensitive only when `regroup` differs. Inspect
+`checkpoint_record_cuts` and `checkpoint_schedule` together.
+This isolates routing from journal payload decoding, embedding
+materialization and live background activity.
+
+For a sustained diagnostic, compare `shipping`, `record_replay` and
+`record_plan` in that order using `vdb_compare.py --policy record_plan`.
+The latter two enable `ANTFLY_EXPERIMENT_DENSE_RECORD_BOUNDARIES=1`.
+Dense replay limits each collection to one matching journal record
+before deduplication. The existing outer session may still amortize
+durability across windows. Fewer records per collection may increase
+apply, publication and sync costs. This policy also limits opportunities
+to coalesce repeated updates. Measure throughput, convergence and
+checkpoint amplification before any default decision. The comparator
+retains both comparisons against shipping and checks ordered results
+against the record-preserving control. Only the last arm adds planned
+checkpoint reads. A difference against shipping remains a review item
+even when the two record-preserving arms match.
+
 ### Compare staged trials
 
 Run the comparison on the benchmark host after all three trials finish.

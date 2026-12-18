@@ -852,6 +852,8 @@ POLICY_FLAGS = {
     "timed_rotation": ("SCAN_ROTATION", "TIMED_SCAN_ROTATION"),
     "apply": ("DENSE_APPLY_BUDGET",),
     "slices": ("DENSE_REPLAY_SLICES",),
+    "record_replay": ("DENSE_RECORD_BOUNDARIES",),
+    "record_plan": ("DENSE_RECORD_BOUNDARIES", "CHECKPOINT_PAGE_PLAN"),
     "metadata_pages": ("DELTA_METADATA_PAGES",),
     "classic_inherit": ("INHERIT_DELTA_SCANS",),
     "scan_edges": ("SCAN_EDGES",),

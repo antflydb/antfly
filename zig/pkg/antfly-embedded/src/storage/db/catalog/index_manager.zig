@@ -33580,6 +33580,13 @@ pub const IndexManager = struct {
         logBenchHbcWrite(self.alloc, "batch_apply", entry, items.len, batch_options, all_vector_ids_new, before_stats, before_profile, before_lsm_stats, started);
     }
 
+    /// Exercise the replay options actually used for newly assigned external
+    /// vectors. Avoid a second, drifting copy of the HBC replay defaults.
+    pub fn externalReplayOptionsForTest() hbc_mod.BatchInsertOptions {
+        if (!builtin.is_test) @compileError("test-only replay options");
+        return denseHbcBatchOptions(.{ .mode = .bulk_ingest }, true, true);
+    }
+
     fn denseHbcBatchOptions(batch_options: StoreBatchOptions, all_vector_ids_new: bool, skip_vector_store: bool) hbc_mod.BatchInsertOptions {
         const bulk_ingest = batch_options.mode == .bulk_ingest;
         return .{
