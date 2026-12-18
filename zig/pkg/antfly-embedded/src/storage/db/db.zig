@@ -22019,6 +22019,42 @@ pub const DB = struct {
         return self.orderedIndexSourcesComplete(alloc, &read, plan.plan(), intent.index_name, sources);
     }
 
+    // An initial chunk-vector build needs a local artifact count even on
+    // replicas that never run providers. Only ordered outcomes for the full
+    // current range can substitute for this replica's source replay cursor.
+    fn replicaChunkVectorsComplete(self: *DB, alloc: Allocator, config: types.IndexConfig, intent: index_repair_state.IndexRepairIntent) !bool {
+        if (config.kind != .dense_vector or intent.kind != .dense_vector or
+            intent.work_class != .initial_build or intent.trigger != .catalog_admission or
+            !initialBuildCanRetireBeforeActivation(intent) or intent.candidate_relative_path != null or
+            config.coverage_generation == 0 or types.indexConfigHash(config) != intent.config_hash or
+            intent.root_generation != self.core.root_generation or intent.group_id != self.localRepairGroupId()) return false;
+        var pin = try self.core.index_manager.acquireWritePlanSnapshot();
+        defer pin.release();
+        const plan = pin.plan();
+        const generation = plan.coverageGeneration(intent.index_name) orelse return false;
+        if (generation != internal_keys.derivedCoverageGenerationForConfig(config.coverage_generation, config.config_json)) return false;
+        var found = false;
+        for (plan.generated_templates) |request| {
+            if (!std.mem.eql(u8, request.index_name, intent.index_name)) continue;
+            // Upstream asset and chunk templates may share the index name.
+            if (request.kind != .dense_embedding and request.kind != .sparse_embedding) continue;
+            if (request.kind != .dense_embedding or request.input_kind != .materialized_chunks) return false;
+            found = true;
+        }
+        if (!found) return false;
+        var read = try self.core.store.beginReadTxn();
+        defer read.abort();
+        const authority = (try @import("artifact_publication.zig").authority(&read)) orelse return false;
+        const namespace = @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace);
+        if (!std.mem.eql(u8, &authority.namespace, &namespace)) return false;
+        if (!try @import("artifact_producer_readiness.zig").matchesDurableCatalog(&read, plan, authority)) return false;
+        const counts = try DerivedCoverageCounters.load(alloc, &read, intent.index_name, generation);
+        const total = counts.source_total orelse return false;
+        const produced = counts.produced orelse return false;
+        const skipped = counts.skipped orelse return false;
+        return counts.terminal_failed == 0 and produced <= total and skipped == total - produced;
+    }
+
     fn isReplicaLocalIndexRepair(self: *DB, alloc: Allocator, config: types.IndexConfig) !bool {
         if (config.kind != .graph) return index_manager_mod.isReplicaLocalIndex(alloc, config);
         var graph = try index_manager_mod.parseGraphConfig(alloc, config.config_json);
@@ -22063,7 +22099,8 @@ pub const DB = struct {
             const config = self.core.index_manager.get(entry.intent.index_name);
             const local = if (config) |cfg|
                 (entry.intent.source_replay_state == .not_required and try self.isReplicaLocalIndexRepair(alloc, cfg.*)) or
-                    try self.replicaGraphSourcesComplete(alloc, cfg.*, entry.intent)
+                    try self.replicaGraphSourcesComplete(alloc, cfg.*, entry.intent) or
+                    try self.replicaChunkVectorsComplete(alloc, cfg.*, entry.intent)
             else
                 false;
             if (!local or effective_options.activation_check == null) {
@@ -22387,6 +22424,14 @@ pub const DB = struct {
         if (try self.retireServiceableInitialBuild(alloc, repair_id, entry.intent)) {
             result.attempted = true;
             result.repaired = true;
+            return result;
+        }
+
+        if (effective_options.replica_local_only and entry.intent.kind == .dense_vector) {
+            // Do not enter producer or shadow rebuild phases on a follower.
+            // Recheck coverage and the serving checkpoint next turn.
+            scheduleNativeProjectionMaintenance(self.async_context);
+            result.deferred = true;
             return result;
         }
 
@@ -100270,6 +100315,39 @@ test "db graph artifact source lifecycle reuses and protects asset enrichments" 
         tmp.deinit(alloc);
     }
     try std.testing.expectEqualStrings("relations", still_present.field);
+}
+
+test "ordered artifact inventory replica cannot substitute local vector counters for ordered source work" {
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("vector-follower");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    try db.addIndex(.{
+        .name = "semantic_idx",
+        .kind = .dense_vector,
+        .coverage_generation = 13,
+        .config_json =
+        \\{"field":"embedding","dims":3,"generator":{"kind":"dense_embedding","source_field":"body","chunk_name":"body_chunks_v1","chunk_size":8,"chunk_overlap":2,"embedding_name":"chunk_dense_v1"}}
+        ,
+    });
+    const cfg = db.core.index_manager.get("semantic_idx") orelse return error.TestUnexpectedResult;
+    const id = try db.createGenerationRepairIntentAtTarget(alloc, cfg.*, .catalog_admission, 0, 0, null, null, .pending, .initial_build);
+    var owner: u8 = 0;
+    const result = try db.advanceIndexRepairIntent(alloc, id, .{
+        .replica_local_only = true,
+        .owner_epoch = 3,
+        .activation_check = .{ .ptr = &owner, .is_current_owner = struct {
+            fn current(_: *anyopaque) !bool {
+                return true;
+            }
+        }.current },
+    });
+    try std.testing.expect(result.deferred and !result.repaired);
+    var entry = try db.loadIndexRepairEntryById(alloc, id);
+    defer entry.deinit(alloc);
+    try std.testing.expectEqual(index_repair_state.SourceReplayState.pending, entry.intent.source_replay_state);
+    try std.testing.expectEqual(@as(u64, 0), entry.intent.source_replay_reprocessed);
 }
 
 test "db query repair gate keeps graph source work pending without ordered authority" {

@@ -2729,10 +2729,20 @@ def test_artifact_chunk_embeddings_complete_background_publication(
     stateful_api, openai_embedder, index_after_chunks
 ):
     """#934: searchable chunk vectors must autonomously settle complete readiness."""
+    _assert_artifact_chunk_embeddings(stateful_api, openai_embedder, index_after_chunks)
+
+
+def _assert_artifact_chunk_embeddings(
+    stateful_api, openai_embedder, index_after_chunks, cluster=None
+):
     table_name = f"artifact_chunk_publication_{time.time_ns()}"
     index_name = "document_vectors"
     embedding_name = "document_chunk_dense_v1"
     stateful_api.create_table(table_name, num_shards=1)
+    if cluster is not None:
+        read_committed_document(
+            stateful_api, f"/tables/{table_name}/documents/doc", 404
+        )
     _provision_artifact_full_text(stateful_api, table_name, chunk_size=128)
 
     rows = {}
@@ -2756,10 +2766,18 @@ def test_artifact_chunk_embeddings_complete_background_publication(
         written = stateful_api.batch_write(table_name, inserts=rows, sync_level="write")
         assert written["inserted"] == len(rows)
 
+    observed_counts = {}
+
     def chunk_manifests():
         manifests = {
             key: _manifest_ready(stateful_api, table_name, key) for key in rows
         }
+        observed_counts.update(
+            {
+                key: value and value.get("chunk_count")
+                for key, value in manifests.items()
+            }
+        )
         if any(
             manifest is None or manifest.get("chunk_count", 0) <= 1
             for manifest in manifests.values()
@@ -2769,7 +2787,9 @@ def test_artifact_chunk_embeddings_complete_background_publication(
 
     if index_after_chunks:
         write_rows()
-        assert wait_until(chunk_manifests, timeout_s=90.0, interval_s=0.5) is not None
+        assert (
+            wait_until(chunk_manifests, timeout_s=90.0, interval_s=0.5) is not None
+        ), observed_counts
 
     stateful_api.put(
         f"{_table_artifact_path(table_name, embedding_name)}/enrichment",
@@ -2812,15 +2832,25 @@ def test_artifact_chunk_embeddings_complete_background_publication(
         write_rows()
 
     manifests = wait_until(chunk_manifests, timeout_s=90.0, interval_s=0.5)
-    assert manifests is not None
+    assert manifests is not None, observed_counts
     expected_vectors = sum(manifest["chunk_count"] for manifest in manifests.values())
     assert expected_vectors > len(rows)
+    started = time.monotonic()
+    progress = []
     last_observation = {}
 
     def complete_publication():
         detail = stateful_api.get_index(table_name, index_name)
         last_observation["detail"] = detail
         status = detail.get("status", {})
+        if cluster is not None:
+            counts = (
+                status.get("searchable_vectors"),
+                (status.get("coverage") or {}).get("covered"),
+                status.get("backfill_state"),
+            )
+            if not progress or progress[-1][1:] != counts:
+                progress.append((round(time.monotonic() - started, 1), *counts))
         if (
             status.get("backfill_state") == "ready"
             and status.get("readiness_state") == "ready"
@@ -2830,7 +2860,12 @@ def test_artifact_chunk_embeddings_complete_background_publication(
         return None
 
     detail = wait_until(complete_publication, timeout_s=120.0, interval_s=0.5)
-    assert detail is not None, json.dumps(last_observation, indent=2, sort_keys=True)
+    assert detail is not None, (
+        json.dumps(
+            {"progress": progress, **last_observation}, indent=2, sort_keys=True
+        ),
+        cluster.debug_logs() if cluster else "",
+    )
     status = detail["status"]
     assert status["backfill_active"] is False
     assert status["rebuilding"] is False
@@ -2871,9 +2906,19 @@ def test_artifact_chunk_embeddings_complete_background_publication(
 def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
     stateful_api, openai_embedder
 ):
+    _assert_artifact_chunk_vector_replacement(stateful_api, openai_embedder)
+
+
+def _assert_artifact_chunk_vector_replacement(
+    stateful_api, openai_embedder, distributed=False
+):
     table_name = f"artifact_backed_chunk_embeddings_{time.time_ns()}"
     created = stateful_api.create_table(table_name, num_shards=1)
     assert created.get("name") == table_name or created.get("table_name") == table_name
+    if distributed:
+        read_committed_document(
+            stateful_api, f"/tables/{table_name}/documents/doc-a", 404
+        )
 
     assert (
         stateful_api.put(

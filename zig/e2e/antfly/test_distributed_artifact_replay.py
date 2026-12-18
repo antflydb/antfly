@@ -23,6 +23,8 @@ import pytest
 from helpers import read_committed_document, wait_until
 from test_artifacts import (
     DOCUMENT_UNITS_ARTIFACT,
+    _assert_artifact_chunk_embeddings,
+    _assert_artifact_chunk_vector_replacement,
     _assert_artifact_full_text_three_shards,
     _assert_extraction_changed_units,
     _assert_manifest_and_reprocess_job,
@@ -147,4 +149,28 @@ def test_distributed_changed_units(three_by_three_backup_cluster, replicated_api
 def test_distributed_derived_chunks(three_by_three_backup_cluster, replicated_api):
     _assert_artifact_full_text_three_shards(
         replicated_api, three_by_three_backup_cluster
+    )
+
+
+@both_replication_backends
+@pytest.mark.parametrize(
+    "index_after_chunks", [False, True], ids=["before_rows", "after_chunks"]
+)
+def test_distributed_chunk_embeddings(
+    three_by_three_backup_cluster, replicated_api, openai_embedder, index_after_chunks
+):
+    _assert_artifact_chunk_embeddings(
+        replicated_api,
+        openai_embedder,
+        index_after_chunks,
+        three_by_three_backup_cluster,
+    )
+
+
+@both_replication_backends
+def test_distributed_chunk_vector_replacement(
+    three_by_three_backup_cluster, replicated_api, openai_embedder
+):
+    _assert_artifact_chunk_vector_replacement(
+        replicated_api, openai_embedder, distributed=True
     )
