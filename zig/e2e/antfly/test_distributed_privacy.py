@@ -80,9 +80,20 @@ def test_distributed_privacy_scan_survives_cold_majorities(
             denied = requests.request(method, url, json={}, timeout=5)
             assert denied.status_code in (401, 403), denied.text[:500]
 
+    short = f"/tables/{table}/privacy"
+    assert reader.post(short + "/findings", {"limit": 1})["findings"] == []
+    policy = {"mode": mode, "fields": ["body"]}
+    preview = reader.post(
+        path + "/preview", {"policy": policy, "sample": {"keys": ["null"]}}
+    )
+    assert preview["policy_version"] == saved["policy_version"], preview
+    assert reader.get(short)["etag"] == saved["etag"]
+
     # Cross the inline cursor limit to exercise the new owner's replicated
     # checkpoint store. The boundary sorts before the existing document.
-    restarted = reader.post(path + "/scans", {"limit": 1, "from_key": "a" * 8192})
+    # Submit through one address and observe the same job through the other.
+    submit = short if mode == "monitor" else path
+    restarted = reader.post(submit + "/scans", {"limit": 1, "from_key": "a" * 8192})
     assert "from_key" not in restarted
     assert restarted["scan_id"] != saved["scan_id"]
 
@@ -100,7 +111,6 @@ def test_distributed_privacy_scan_survives_cold_majorities(
     # Staging a checkpoint and advancing progress preserve the policy ETag.
     current = reader.get(path)
     assert current["etag"] == saved["etag"]
-    policy = {"mode": mode, "fields": ["body"]}
     for etag, expected in (('"stale"', 412), (current["etag"], 202)):
         response = reader.s.put(
             reader.url + path, json=policy, headers={"If-Match": etag}, timeout=30
