@@ -4268,3 +4268,128 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
     try std.testing.expect(reopened != null);
     abi.antfly_storage_owner_close(reopened);
 }
+
+test "compiled timeline owner survives remount and rejects obsolete apply" {
+    const a = std.testing.allocator;
+    const client = @import("kernel_owner_client.zig");
+    const imports = @import("antfly_local_sources");
+    // Maintenance can briefly hold apply admission after open. Only
+    // retry an absent sample. A storage error must propagate immediately.
+    const observe = struct {
+        fn run(lease: client.Owner.Timeline, lineage: [16]u8) !?imports.storage_db_apply_receipts.visibility.TimelineProbe {
+            for (0..1000) |_| {
+                if (try lease.probeTimeline(lineage)) |result| return result;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            return error.TimelineProbeTimeout;
+        }
+    }.run;
+    const Stamp = @import("../data/statement_close.zig").Stamp;
+    const T = @FieldType(imports.storage_db_apply_receipts.visibility.Progress, "closed");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "group-21/table-db");
+    const path = try std.fs.path.join(a, &.{ root, "group-21", "table-db" });
+    defer a.free(path);
+    const realm: [32]u8 = @splat('a');
+    const timeline = try imports.common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 2);
+    const fence: imports.metadata_catalog_route_contract.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = realm,
+        .catalog_revision = 8,
+        .table_id = 7,
+        .topology_epoch = 5,
+        .statement_timeline = timeline,
+        .route = .{ .group_id = 21, .range_id = 21, .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+    };
+    const route = try std.json.Stringify.valueAlloc(a, fence, .{});
+    defer a.free(route);
+    const open: abi.OpenRequest = .{ .path = .fromSlice(path), .table_name = .fromSlice("docs"), .group_id = 21, .has_identity_namespace = 1, .identity_table_id = 7, .identity_shard_id = 21, .identity_range_id = 21, .lsm_root_generation = 1 };
+    const close = try Stamp.encode(&fence, .{ .close = T.tick(11) });
+    {
+        var native = try client.Owner.open(open);
+        defer native.deinit();
+        var output: abi.StatementProgressResult = .{};
+        try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_owner_statement_progress(null, &.{ .version = abi.abi_version - 1 }, &output));
+        try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_owner_statement_at_raft_entry(null, &.{ .entry = .{ .version = abi.abi_version - 1 } }));
+        try std.testing.expectError(error.InvalidArgument, native.timelineOwner("docs", 22));
+        const held = try native.timelineOwner("docs", 21);
+        try std.testing.expectError(error.MissingTimelineBaseline, observe(held, timeline.lineage));
+        const domain = held.binding.domain() orelse return error.InvalidTimelineOwner;
+        var entry = imports.storage_db_apply_receipts.visibility.Entry{ .owner = .{ .lineage = timeline.lineage, .incarnation = domain }, .term = 1, .index = 1, .predecessor = 0 };
+        entry.owner.incarnation[0] ^= 1;
+        try std.testing.expectError(error.InvalidTimelineOwner, held.applyOrderedTimelineBaseline(entry, T.tick(4)));
+        entry.owner.incarnation = domain;
+        const migration = @import("../metadata/storage/statement_activation.zig");
+        const signer = try imports.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, root);
+        const range: migration.Range = .{
+            .group = 21,
+            .shard = 21,
+            .range = 21,
+            .bounds = imports.storage_statement_read_fence.RankedRead.rangeDigest("", ""),
+            .primary_root = held.binding.root,
+            .placement = .{ .node = 1, .store = 2, .replica = 21, .version = 1, .root = signer.root_incarnation },
+        };
+        const intent: migration.Intent = .{ .metadata_group = 1, .table = 7, .incarnation = realm, .generation = 1, .definition = @splat(7), .baseline = 4, .ranges = &.{range} };
+        const ack = try migration.Ack.install(a, intent, 21, range.placement, held, .{ .term = 1, .index = 1 }, 0, signer);
+        try ack.verify(try intent.digest(a), range, signer.public_key);
+        const installed = try held.applyOrderedTimelineBaseline(entry, T.tick(4));
+        try std.testing.expectError(error.IncompatibleTimeline, observe(held, @splat(6)));
+        try std.testing.expectEqualDeep(installed, try held.applyOrderedTimelineBaseline(entry, T.tick(4)));
+        var batch: db_mod.types.BatchRequest = .{ .timestamp_ns = 17, .writes = &.{.{ .key = "item", .value = "{}" }} };
+        if (comptime @hasField(db_mod.types.BatchRequest, "source_producer")) batch.source_producer = .ordinary;
+        const rows = try imports.api_internal_batch.encodeBatchRequest(a, batch);
+        defer a.free(rows);
+        const stamp = try Stamp.encode(&fence, .{ .rows = .{ .lineage = timeline.lineage, .physical = 6, .dependency = T.tick(8) } });
+        try native.statementAtRaftEntry("docs", route, stamp, rows, 1, 2);
+        try native.statementAtRaftEntry("docs", route, stamp, rows, 1, 2);
+        const after = (try observe(held, timeline.lineage)) orelse return error.ExpectedTimeline;
+        try std.testing.expectEqual(try T.tick(8).next(), after.progress.last);
+        // A committed row closes through its own assignment. The idle
+        // close below advances the floor without assigning another row.
+        try std.testing.expectEqual(after.progress.last, after.progress.closed);
+        var obsolete = fence;
+        obsolete.route.group_id = 22;
+        const wrong = try std.json.Stringify.valueAlloc(a, obsolete, .{});
+        defer a.free(wrong);
+        try std.testing.expectError(error.InvalidArgument, native.statementAtRaftEntry("docs", wrong, close, "", 1, 3));
+        // Even a duplicate receipt cannot certify a foreign timeline.
+        obsolete = fence;
+        obsolete.statement_timeline = try imports.common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 3);
+        const foreign = try std.json.Stringify.valueAlloc(a, obsolete, .{});
+        defer a.free(foreign);
+        const wrong_row = try Stamp.encode(&obsolete, .{ .rows = .{ .lineage = obsolete.statement_timeline.?.lineage, .physical = 6 } });
+        try std.testing.expectError(error.IncompatibleTimeline, native.statementAtRaftEntry("docs", foreign, wrong_row, rows, 1, 2));
+        const wrong_close = try Stamp.encode(&obsolete, .{ .close = T.tick(11) });
+        try std.testing.expectError(error.IncompatibleTimeline, native.statementAtRaftEntry("docs", foreign, wrong_close, "", 1, 2));
+        try std.testing.expectEqualDeep(after, (try observe(held, timeline.lineage)).?);
+    }
+    {
+        const ordered = @import("../data/statement_entry.zig");
+        const target: ordered.Target = .{
+            .table = "docs",
+            .fence = &fence,
+            .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+        };
+        var source = kernel_owner_source.ProvisionedKernelOwnerSource.init(a, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+        defer source.deinit();
+        const terminal = struct {
+            fn check(_: anyerror, _: db_mod.types.BatchRequest) bool {
+                return false;
+            }
+        }.check;
+        const bytes = try ordered.encode(a, target, .{ .close = T.tick(11) }, null);
+        defer a.free(bytes);
+        try std.testing.expectError(error.InvalidTimelinePosition, source.applyPreparedStatementAtRaftEntry(a, 22, target, .{ .term = 1, .index = 3 }, bytes, terminal));
+        try source.applyPreparedStatementAtRaftEntry(a, 21, target, .{ .term = 1, .index = 3 }, bytes, terminal);
+    }
+    var reopened = try client.Owner.open(open);
+    defer reopened.deinit();
+    const recovered = try reopened.timelineOwner("docs", 21);
+    const probe = (try observe(recovered, timeline.lineage)) orelse return error.ExpectedTimeline;
+    try std.testing.expectEqual(3, probe.progress.position.index);
+    try std.testing.expectEqual(T.tick(11), probe.progress.closed);
+    try std.testing.expectEqual(try T.tick(8).next(), probe.progress.last);
+}

@@ -1351,6 +1351,42 @@ pub const JsonOperationRequest = extern struct {
     request_json: BorrowedBytes = .{},
 };
 
+pub const StatementProgressRequest = extern struct {
+    version: u32 = abi_version,
+    operation: enum(u32) { binding, probe, install, _ } = .binding,
+    table_name: BorrowedBytes = .{},
+    group_id: u64 = 0,
+    lineage: [16]u8 = @splat(0),
+    domain: [16]u8 = @splat(0),
+    term: u64 = 0,
+    index: u64 = 0,
+    predecessor: u64 = 0,
+    baseline: [16]u8 = @splat(0),
+};
+
+pub const StatementProgressResult = extern struct {
+    root: [16]u8 = @splat(0),
+    table_id: u64 = 0,
+    shard_id: u64 = 0,
+    range_id: u64 = 0,
+    term: u64 = 0,
+    index: u64 = 0,
+    last: [16]u8 = @splat(0),
+    closed: [16]u8 = @splat(0),
+};
+
+pub extern fn antfly_storage_owner_statement_progress(owner: ?*anyopaque, request: *const StatementProgressRequest, result: *StatementProgressResult) callconv(.c) Status;
+
+/// Internal ordered apply only. The fence comes from the descriptor
+/// lease at this position, independently of the replicated stamp.
+pub const StatementAtRaftEntryRequest = extern struct {
+    entry: ReplicatedBatchAtRaftEntryRequest = .{},
+    fence_json: BorrowedBytes = .{},
+    stamp: [128]u8 = @splat(0),
+};
+
+pub extern fn antfly_storage_owner_statement_at_raft_entry(owner: ?*anyopaque, request: *const StatementAtRaftEntryRequest) callconv(.c) Status;
+
 /// One committed data-Raft mutation. The log identity is persisted atomically
 /// with the document mutation so replay after a crash is idempotent even for
 /// non-idempotent transforms and transaction state transitions.

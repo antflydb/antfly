@@ -4,6 +4,24 @@
 
 **Current cutover gates**
 
+- [x] On both branches, open a compiled owner, reject a swapped domain,
+  replay an ordered baseline and row twice, reject a different group,
+  close the range, reopen and verify exact time and receipt. Reject mixed
+  row and protocol-barrier envelopes before legacy dispatch.
+  Both branches passed 44 executions with
+  `zig build antfly-storage-owner-source-test antfly-api-ranked-cohort-test -Dstorage-owner-source-test-filter="compiled timeline owner" -Dstrip=true -j1`.
+  Running the resulting storage-owner-source-tests executable with
+  `--suite-filter "compiled timeline owner"` 100 times per branch
+  produced 200 passes and zero reported leaks. Foreign lineage retries
+  must return IncompatibleTimeline, including on duplicate positions.
+  Regenerate with `python3 tools/generate_engine_errors.py` from zig
+  when adding engine failures. A stale name table lost the rejection
+  reason at the private callback boundary on both branches.
+- [ ] Verify live search through the same authorized service catalog as
+  discovery. A combined production probe returned two shared Drive
+  hits with unretained consistency and no freshness data. Slack was
+  connected but unavailable. Require successful live results, private
+  Google readiness and a second-principal revocation test before rollout.
 - [x] Derive primary history from the latest installed row time, the
   durable close and the earliest unresolved vote. Cold two-owner tests
   require [1, 3) and [1, 6) before resolution and reject the mixed cut.
@@ -14,6 +32,16 @@
 - [x] Mount two independent database roots under one store signing key.
   Reject swapped owners, sign only the durable baseline and reproduce
   the ACK on retry. Both branches passed 46 focused tests each.
+- [x] Repeat the unchanged #2164 serving-path suite with phase diagnostics.
+  At 81096926cc and 662b8fd5a6 respectively, main and v0.3.x each
+  passed the five HTTP retention cases plus tagged, fallback, restart
+  and 120k-row distributed hourly tests. Four readers and 400 batches
+  over 16 shards yielded 388 and 466 validated searches with zero errors.
+  Read p99 was 903 and 2857 ms, batch p99 was 201 and 212 ms. These
+  binaries predate the base merges and compiled timeline integration.
+- [ ] Investigate the three 6.16–6.44 second pinned fallback scans on
+  v0.3.x. Repeat on merged candidates under controlled load. One clean
+  run cannot exclude the intermittent timeouts below.
 - [ ] Repeat the unchanged 400-batch hourly workload after admission
   changes. Serving build feeb1b7545 passed with 464 reads. Main
   6ac0baeba0 had 376 materialized reads and one HTTP 504 on admission
@@ -322,6 +350,20 @@ read-only controls. Keep the production gate open.
   response encoding, plus cancellation before dispatch and during handoff.
 
 ## Connector qualification
+
+At Antfly d01bb9f36a, 12 federation CLI tests passed. With a service
+profile, doctor and ranked search use the same authorized catalog.
+The old binary failed both new doctor cases by probing another database.
+The rebuilt binary reported five authorized sources, all three stale
+personal sources and exit status 2. A live connection only confirms
+discovery. The combined request returned two shared hits and a separate
+unavailable Slack outcome.
+
+Colony c76cf3c61 passed the focused Cloud, organizations and importjobs
+suites. The Slack stage and redaction checks passed twice. Observe
+`colony_slack_search_failures_total` by stage and class after deployment.
+A recovered capability failure increments the counter too. Compare with
+the fallback counter before attributing an unavailable result to it.
 
 Colony `939e7aa2b` passed the local PostgreSQL scheduling, renewal,
 permission and ranked-route tests and the Slack provider tests. The

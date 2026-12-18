@@ -423,6 +423,12 @@ pub const InstalledBaseline = struct {
     progress: Progress,
 };
 
+/// Read-only observations cannot attest installation of a migration cut.
+pub const TimelineProbe = struct {
+    binding: Binding,
+    progress: Progress,
+};
+
 pub const Progress = struct {
     owner: Owner,
     position: @import("db/types.zig").OrderedApplyReceipt,
