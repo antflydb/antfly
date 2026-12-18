@@ -42,7 +42,7 @@ try {
  const link = cards.first().getByRole('link', {name:/Open original/});
  const href = await link.getAttribute('href');
  assert.ok(href.includes('collection=fixture'));
- if (profile === 'images') assert.equal(await link.textContent(), 'Open original image');
+ if (profile === 'images') assert.match(await link.getAttribute('aria-label'), /^Open original image, /);
  else assert.ok(href.includes(profile === 'transcription' ? '#t=' : '#page='));
  const original = await page.request.get(new URL(href, url).href);
  assert.equal(original.status(),200);
@@ -55,9 +55,12 @@ try {
   await page.waitForFunction(() => {const p=document.querySelector('audio');return p && p.readyState >= 1;});
   assert.ok(await player.evaluate(p=>Number.isFinite(p.duration) && p.duration>0));
  }
- await cards.first().locator('summary').click();
- assert.ok(await cards.first().locator('pre').isVisible());
- await cards.first().locator('summary').click();
+ // PDF record details sit in the reader with the selected page.
+ if (profile === 'pdf') await cards.first().locator('button.hit').first().click();
+ const details = (profile === 'pdf' ? page.locator('#viewer') : cards.first()).locator('details').last();
+ await details.locator('summary').click();
+ assert.ok(await details.locator('pre').isVisible());
+ await details.locator('summary').click();
  await page.screenshot({path:join(artifacts,'native-'+profile+'.png'),fullPage:true});
  await page.getByRole('textbox', {name:'Search records'}).fill('zzznomatchfixture');
  await page.getByRole('button', {name:'Search',exact:true}).click();

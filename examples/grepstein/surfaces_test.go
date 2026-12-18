@@ -247,11 +247,16 @@ func TestWebAssets(t *testing.T) {
 	}
 	for _, path := range []string{"/", "/explorer.js"} {
 		w := callSurface(h, "GET", path, "")
-		for _, private := range []string{"X-Grepstein-Reviewer", "/api/reviews", "/api/operations", "Reviewer token", "Graph evidence</option>"} {
+		for _, private := range []string{"X-Grepstein-Reviewer", "/api/reviews", "/api/operations", "Reviewer token", "Graph evidence</option>", "Extracted relationships"} {
 			if strings.Contains(w.Body.String(), private) {
 				t.Fatal(path, private)
 			}
 		}
+	}
+	// The public page builds on exact fragments of the explorer markup.
+	if page := callSurface(h, "GET", "/", "").Body.String(); !strings.Contains(page, `</div>
+  <footer><a href="https://platform.grepstein.io/docs">Developer API</a>`) || strings.Count(page, "<script") != 1 {
+		t.Fatal(page)
 	}
 }
 

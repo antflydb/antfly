@@ -157,7 +157,7 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 	m.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'; base-uri 'none'")
-		fmt.Fprint(w, strings.Replace(strings.Replace(explorerHTML, "<h1>Grepstein</h1>", `<small>PRIVATE · `+html.EscapeString(iapActor(r.Context()))+`</small><h1>Grepstein operations</h1><section id="operations"></section><h2>Find a document</h2>`, 1), "</html>", `<script src="/admin.js"></script></html>`, 1))
+		fmt.Fprint(w, strings.Replace(strings.Replace(explorerHTML, `<h1><a href="/">grepstein</a></h1>`, `<small>PRIVATE · `+html.EscapeString(iapActor(r.Context()))+`</small><h1>grepstein operations</h1><section id="operations"></section><h2>Find a document</h2>`, 1), "</html>", `<script src="/admin.js"></script></html>`, 1))
 	})
 	m.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")

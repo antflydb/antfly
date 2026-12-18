@@ -47,9 +47,8 @@ func webHandler() http.Handler {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src "+platformURL+"; img-src 'self' "+platformURL+"; media-src "+platformURL+"; frame-src "+platformURL+"; frame-ancestors 'none'; base-uri 'none'")
 		html := strings.Replace(explorerHTML, `<option value="graph">Graph evidence</option>`, "", 1)
-		html = strings.Replace(html, " and explore extracted\n    relationships", "", 1)
-		html = strings.Replace(html, "<button>Search", `<label>Page <input id="page" type="number" value="1" min="1" max="50" required></label><button>Search`, 1)
-		fmt.Fprint(w, strings.Replace(html, "<main", `<nav><a href="https://platform.grepstein.io/docs">Developer API</a> · <a href="https://platform.grepstein.io/v1/grep.json">GrepAF configuration</a></nav><main`, 1))
+		html = strings.Replace(html, `<span id="graph-note"> Extracted relationships are model outputs, not verified claims.</span>`, "", 1)
+		fmt.Fprint(w, strings.Replace(html, "<script", `<footer><a href="https://platform.grepstein.io/docs">Developer API</a> · <a href="https://platform.grepstein.io/v1/grep.json">GrepAF configuration</a></footer><script`, 1))
 	})
 	m.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
