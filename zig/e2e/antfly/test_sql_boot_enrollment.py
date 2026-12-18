@@ -1121,6 +1121,8 @@ def test_encrypted_fk_distinct_owners(three_by_three_backup_cluster):
         "local-parent",
         "remote-parent",
         "both-lost",
+        "three-lost",
+        "mixed-parents",
         pytest.param(
             "before-stamp",
             marks=pytest.mark.skipif(
@@ -1139,7 +1141,7 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
         cluster._enroll_store_roots()
     cluster._enroll_store_roots(prepare_pq=True)
     remote = scenario != "local-parent"
-    both_lost = scenario == "both-lost"
+    multiple_parents = scenario in {"three-lost", "mixed-parents"}
     before_stamp = scenario == "before-stamp"
     parent_index = int(remote)
     if remote:
@@ -1175,6 +1177,39 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
 
     parent_api = cluster.data_api_urls[parent_index]
     parent_node = cluster.data_node_ids[parent_index]
+    # Place the second parent on the third data node while both lower IDs are offline.
+    # Track each table separately even when cancellation visits them in a
+    # different order than their creation.
+    parent_owners = {}
+    if multiple_parents:
+        owner = cluster.data_procs[parent_index]
+        owner.send_signal(signal.SIGTERM)
+        assert owner.wait(timeout=30) == 0, cluster.debug_logs()
+        other_node = cluster.data_node_ids[2]
+        other_api = cluster.data_api_urls[2]
+        if cluster.backend == "quepaxa":
+            other = cluster.data_procs[2]
+            other.send_signal(signal.SIGTERM)
+            assert other.wait(timeout=30) == 0, cluster.debug_logs()
+            cluster.restart_crashed_node(metadata=False, index=2)
+        other_boot = wait_until(lambda: ready(node=other_node), timeout_s=60)
+        assert other_boot, cluster.debug_logs()
+        result = _sql(
+            cluster,
+            "CREATE UNLOGGED TABLE other_parent (id BIGINT PRIMARY KEY)",
+            api_url=other_api,
+        )
+        other_id = int(result["ddl_receipt"]["table_id"])
+        _sql(cluster, "INSERT INTO other_parent VALUES (31)", api_url=other_api)
+        other_image = _boot_observation(metadata, other_id, node=other_node)[
+            "initialized"
+        ]
+        assert (
+            other_image["version"] == 2
+            and other_image["identity"]["node_id"] == other_node
+        )
+        parent_owners[other_id] = (2, other_boot, other_image, "other_parent", 31)
+        cluster.restart_crashed_node(metadata=False, index=parent_index)
     parent_boot = wait_until(lambda: ready(node=parent_node), timeout_s=60)
     assert parent_boot, cluster.debug_logs()
     created = _sql(
@@ -1189,6 +1224,13 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
     ]
     assert parent_image["version"] == 2
     assert parent_image["identity"]["node_id"] == parent_node
+    parent_owners[parent_id] = (
+        parent_index,
+        parent_boot,
+        parent_image,
+        "lost_parent",
+        21,
+    )
     if remote:
         # Only the first child process should stop at the signed binding.
         if before_stamp:
@@ -1199,9 +1241,15 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
             cluster.process_env.pop("ANTFLY_TEST_HOLD_FK_BEFORE_STAMP", None)
     before = wait_until(ready, timeout_s=60)
     assert before, cluster.debug_logs()
+    extra_column = "other_id BIGINT, " if multiple_parents else ""
+    extra_fk = (
+        ", CONSTRAINT other_fk FOREIGN KEY (other_id) REFERENCES other_parent(id)"
+        if multiple_parents
+        else ""
+    )
     statement = (
         "CREATE UNLOGGED TABLE lost_child (id BIGINT PRIMARY KEY, "
-        "parent_id BIGINT, CONSTRAINT lost_fk FOREIGN KEY (parent_id) REFERENCES lost_parent(id))"
+        f"parent_id BIGINT, {extra_column}CONSTRAINT lost_fk FOREIGN KEY (parent_id) REFERENCES lost_parent(id){extra_fk})"
     )
     _sql(cluster, statement, api_url=writer)
 
@@ -1230,12 +1278,16 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
     owner = cluster.data_procs[0]
     owner.kill()
     assert owner.wait(timeout=15) == -signal.SIGKILL
-    if both_lost:
-        parent = cluster.data_procs[parent_index]
-        parent.kill()
-        assert parent.wait(timeout=15) == -signal.SIGKILL
     query = {"fk_initial_create_status": child}
     job = _catalog_read(metadata, query)
+    pending_tables = [parent["table"]["table_id"] for parent in job["plan"]["parents"]]
+    assert set(pending_tables) == set(parent_owners)
+    lost_count = {"both-lost": 1, "three-lost": 2, "mixed-parents": 1}.get(scenario, 0)
+    lost_tables = pending_tables[:lost_count]
+    for table_id in lost_tables:
+        parent = cluster.data_procs[parent_owners[table_id][0]]
+        parent.kill()
+        assert parent.wait(timeout=15) == -signal.SIGKILL
     image = job["native_initialized"]
     if before_stamp:
         assert job["phase"] == "provisioning_child"
@@ -1269,8 +1321,10 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
     # Pause the surviving parent so no worker can obtain its retirement
     # receipt. Neither the hidden group nor its journal can disappear.
     with ExitStack() as held:
-        if remote and not both_lost:
-            parent_process = cluster.data_procs[parent_index]
+        for table_id in pending_tables:
+            if not remote or table_id in lost_tables:
+                continue
+            parent_process = cluster.data_procs[parent_owners[table_id][0]]
             parent_process.send_signal(signal.SIGSTOP)
             held.callback(parent_process.send_signal, signal.SIGCONT)
         cluster.restart_crashed_node(metadata=False, index=0)
@@ -1305,8 +1359,30 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
             assert wait_until(recovering, timeout_s=30), cluster.debug_logs()
             assert wait_until(canceling, timeout_s=30) == blocked
             assert waiting.is_file() and directory.is_dir()
-    if both_lost:
-        cluster.restart_crashed_node(metadata=False, index=parent_index)
+            for count, table_id in enumerate(lost_tables, start=1):
+                cluster.restart_crashed_node(
+                    metadata=False, index=parent_owners[table_id][0]
+                )
+                if count < len(pending_tables):
+                    # One authenticated loss cannot release another owner's ranges.
+                    def partial(expected=count):
+                        state = canceling()
+                        if (
+                            state
+                            and len(state.get("lost_parent_boots", [])) == expected
+                        ):
+                            return state
+                        return None
+
+                    progress = wait_until(partial, timeout_s=45)
+                    assert progress, cluster.debug_logs()
+                    assert [
+                        loss["table_id"] for loss in progress["lost_parent_boots"]
+                    ] == pending_tables[:count]
+                    assert not progress["parent_canceled"]
+                    assert progress["native_initialized"] == image
+                    assert waiting.is_file() and directory.is_dir()
+                    assert not ready(before["record"]["generation"])
     after = wait_until(lambda: ready(before["record"]["generation"]), timeout_s=120)
     assert after, cluster.debug_logs()
     assert after["record"]["unclean_restart"]
@@ -1318,12 +1394,13 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
         assert not terminal["child_provisioned"]
     if remote:
         assert terminal["lost_native_boot"] == blocked["lost_native_boot"]
-    if not both_lost:
+    if not lost_tables:
         assert "lost_parent_boots" not in terminal
-    if remote and not both_lost:
+    if remote:
         assert {receipt["group_id"] for receipt in terminal["parent_canceled"]} == {
             owner_range["group_id"]
             for parent in job["plan"]["parents"]
+            if parent["table"]["table_id"] not in lost_tables
             for owner_range in parent["ranges"]
         }
     else:
@@ -1358,34 +1435,44 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
     assert wait_until(lambda: not directory.parent.exists(), timeout_s=30), (
         cluster.debug_logs()
     )
-    if both_lost:
-        recovered_parent = wait_until(
-            lambda: ready(parent_boot["record"]["generation"], parent_node),
-            timeout_s=120,
+    losses = terminal.get("lost_parent_boots", [])
+    assert [loss["table_id"] for loss in losses] == lost_tables
+    for table_id, (index, old_boot, old_image, name, row) in parent_owners.items():
+        owner_node = cluster.data_node_ids[index]
+        if table_id in lost_tables:
+            loss = losses[lost_tables.index(table_id)]
+            recovered_parent = wait_until(
+                lambda prior=old_boot, owner=owner_node: ready(
+                    prior["record"]["generation"], owner
+                ),
+                timeout_s=120,
+            )
+            assert recovered_parent and recovered_parent["record"]["unclean_restart"], (
+                cluster.debug_logs()
+            )
+            assert (
+                recovered_parent["sql_binding_pq_key_id"]
+                == old_boot["sql_binding_pq_key_id"]
+            )
+            assert loss["generation"] == recovered_parent["record"]["generation"]
+            assert loss["claim_digest"] == recovered_parent["record"]["claim_digest"]
+            assert any(loss["image_digest"])
+        elif remote:
+            assert ready(node=owner_node)["record"] == old_boot["record"]
+            assert (
+                _boot_observation(metadata, table_id, node=owner_node)["initialized"]
+                == old_image
+            )
+        surviving = remote and table_id not in lost_tables
+        assert _sql(cluster, f"SELECT id FROM {name}", api_url=writer)["rows"] == (
+            [[str(row)]] if surviving else []
         )
-        assert recovered_parent and recovered_parent["record"]["unclean_restart"], (
-            cluster.debug_logs()
-        )
-        assert (
-            recovered_parent["sql_binding_pq_key_id"]
-            == parent_boot["sql_binding_pq_key_id"]
-        )
-        (loss,) = terminal["lost_parent_boots"]
-        assert loss["table_id"] == parent_id
-        assert loss["generation"] == recovered_parent["record"]["generation"]
-        assert loss["claim_digest"] == recovered_parent["record"]["claim_digest"]
-        assert any(loss["image_digest"])
-    elif remote:
-        assert ready(node=parent_node)["record"] == parent_boot["record"]
-        assert (
-            _boot_observation(metadata, parent_id, node=parent_node)["initialized"]
-            == parent_image
-        )
-    assert _sql(cluster, "SELECT id FROM lost_parent", api_url=writer)["rows"] == (
-        [["21"]] if remote and not both_lost else []
-    )
-    if both_lost:
-        _sql(cluster, "INSERT INTO lost_parent VALUES (21)", api_url=parent_api)
+        if remote and not surviving:
+            _sql(
+                cluster,
+                f"INSERT INTO {name} VALUES ({row})",
+                api_url=cluster.data_api_urls[index],
+            )
     _sql(cluster, statement, api_url=writer)
 
     def published():
@@ -1405,19 +1492,30 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
         assert wait_until(
             lambda: _single_range_enforced(writer, "lost_child"), timeout_s=30
         ), cluster.debug_logs()
+        suffix = ", 31" if multiple_parents else ""
         assert (
-            _sql(cluster, "INSERT INTO lost_child VALUES (1, 21)", api_url=writer)[
-                "rows_affected"
-            ]
+            _sql(
+                cluster,
+                f"INSERT INTO lost_child VALUES (1, 21{suffix})",
+                api_url=writer,
+            )["rows_affected"]
             == 1
         )
         _reject_fk_mutations(
             cluster,
             writer,
             parent_api,
-            "INSERT INTO lost_child VALUES (2, 22)",
+            f"INSERT INTO lost_child VALUES (2, 22{suffix})",
             "DELETE FROM lost_parent WHERE id = 21",
         )
+        if multiple_parents:
+            _reject_fk_mutations(
+                cluster,
+                writer,
+                other_api,
+                "INSERT INTO lost_child VALUES (3, 21, 32)",
+                "DELETE FROM other_parent WHERE id = 31",
+            )
         assert _sql(cluster, "SELECT parent_id FROM lost_child", api_url=writer)[
             "rows"
         ] == [["21"]]

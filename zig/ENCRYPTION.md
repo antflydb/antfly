@@ -11645,9 +11645,40 @@ The test holds only the first child process at this boundary. It kills
 that process, checks the signed empty binding, interrupts cancellation
 again with a remote parent paused, then replays cleanup after a cold
 metadata majority restart. The surviving parent retains its row and
-the recreated child rejects invalid references. Crashes before binding
-acceptance, more than two lost owners and rolling upgrades still need
-qualification.
+the recreated child rejects invalid references.
+
+The same build exercised three encrypted data owners on both backends.
+The `three-lost` drill kills the child and two remote parents. The
+`mixed-parents` drill kills the child and one remote parent and pauses
+the other parent. After the first parent restarts, the job still holds
+the child's binding and retirement journal. The second parent's signed
+range receipts or its own registered loss must arrive before cleanup.
+Cold restart must preserve the exact decisions. Each surviving parent
+retains its row and signed binding. Each crashed parent resets. The
+replacement child must enforce both references and reject deletes from
+both parents.
+
+Repeated mixed Raft runs on the earlier build completed private
+cancellation but exceeded 120 seconds waiting for the crashed public
+parent to recover. The owner reported `RestoreValidationPending` at
+native empty-image acceptance. A traced run also encountered an intent
+conflict during constraint validation.
+
+Native lost-image and schema-only resets can retain the schema's initial
+constraint coverage when the staging transaction proves the target empty
+and the enforced coverage matches the active catalog. The scope must
+exclude imports, population and rewrites. A missing or stale proof still
+requires validation. Ordinary imports always restart coverage for active
+constraints. Unresolved transactions still block acceptance, and the
+owner must install its receipt before publication. The change does not
+repair a previously interrupted validation transaction.
+
+Stripped Debug CLI `5c23e3fa7ef8` passed all 14 packaged Raft and
+QuePaxa owner-loss and distinct-owner scenarios. Three additional fresh
+Raft runs of the mixed-parent scenario passed in 63.73, 79.85 and
+65.70 seconds including setup and teardown, with the original 120-second
+recovery deadline. These runs do not cover failure before the signed
+binding is accepted or a rolling upgrade during recovery.
 
 At topology version 341, an enrolled Raft or native physical root must countersign
 new [relational index publication acknowledgments](pkg/antfly/src/metadata/relational_index/publication.zig)

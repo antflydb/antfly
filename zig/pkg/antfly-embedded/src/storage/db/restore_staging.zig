@@ -309,9 +309,16 @@ pub fn validateImport(alloc: Allocator, txn: anytype, admission: BatchAdmission,
     }
 }
 
-pub fn initialCoverage(alloc: Allocator, txn: anytype, catalog: catalog_mod.Catalog) !?[]u8 {
+pub fn initialCoverage(alloc: Allocator, txn: anytype, catalog: catalog_mod.Catalog, scope: Scope) !?[]u8 {
     if (!activation.hasActive(catalog)) return null;
     var progress = try activation.status(txn, catalog);
+    // Native empty generations have already proven the primary, identity
+    // summary and secondary namespaces pristine in this transaction. They
+    // admit no import pages. Preserve the schema bootstrap's exact owner
+    // and generation proof instead of opening a distributed validation
+    // transaction during recovery. Missing or stale coverage still validates.
+    if (scope.empty_generation and scope.native_empty_origin != null and scope.population == null and scope.rewrite == null and
+        progress.state == .enforced and progress.rows_scanned == 0 and progress.cursor.len == 0 and progress.failure.len == 0) return null;
     progress.state = .validating;
     progress.cursor = "";
     progress.rows_scanned = 0;

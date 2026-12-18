@@ -53361,7 +53361,7 @@ pub const DB = struct {
         if (raw_catalog) |bytes| {
             var catalog = try @import("relational/integrity/catalog.zig").decode(alloc, bytes);
             defer catalog.deinit();
-            if (try staging.initialCoverage(alloc, &txn, catalog)) |coverage| {
+            if (try staging.initialCoverage(alloc, &txn, catalog, scope)) |coverage| {
                 defer alloc.free(coverage);
                 try txn.put(@import("relational/integrity/activation.zig").key, coverage);
             }
@@ -180335,7 +180335,7 @@ fn qualifyNativeEmptyTarget(schema_only: bool) !void {
     const staging = @import("restore_staging_contract.zig");
     const loss = @import("native_empty_generation.zig");
     const schema_json =
-        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+        \\{"version":1,"storage_mode":"relational","default_type":"row","unique_constraints":[{"name":"pk","columns":["id"]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
     ;
     var public_schema = try public_table_schema.parseValidatedTableSchema(a, schema_json);
     defer public_schema.deinit(a);
@@ -180389,6 +180389,28 @@ fn qualifyNativeEmptyTarget(schema_only: bool) !void {
         try target.reserveRestoreStagingScoped(a, scope);
         try target.installRestoreStagingBootstrap(a, bootstrap);
         try target.beginRestoreStaging(a, scope);
+        {
+            // An empty native target with a matching schema bootstrap can
+            // finish without creating any validation transaction or intents.
+            var read = try target.core.store.beginReadTxn();
+            defer read.abort();
+            const integrity = @import("relational/integrity/catalog.zig");
+            const activation = @import("relational/integrity/activation.zig");
+            var catalog = try integrity.decode(a, try read.get(integrity.key));
+            defer catalog.deinit();
+            try std.testing.expect(activation.hasActive(catalog));
+            try std.testing.expect((try activation.status(&read, catalog)).state == .enforced);
+            try std.testing.expect(!try transactions_mod.hasAnyTransactionStateInView(&read));
+
+            // The same bootstrap cannot certify a restore that can import rows.
+            var ordinary = scope;
+            ordinary.native_empty_origin = null;
+            ordinary.empty_generation = false;
+            const coverage = (try @import("restore_staging.zig").initialCoverage(a, &read, catalog, ordinary)) orelse return error.TestUnexpectedResult;
+            defer a.free(coverage);
+            const progress = try @import("relational/integrity/activation_contract.zig").Progress.decode(coverage);
+            try std.testing.expect(progress.state == .validating);
+        }
         try std.testing.expectError(error.RestoreValidationPending, target.lookup(a, "", finalization_options));
         {
             // Real retained transaction state, not a fabricated counter or ACK.
