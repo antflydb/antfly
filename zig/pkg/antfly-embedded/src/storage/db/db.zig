@@ -20307,6 +20307,7 @@ pub const DB = struct {
         req: types.DocumentArtifactTableReprocessRequest,
     ) !types.DocumentArtifactTableReprocessResult {
         if (comptime storage_engine.enabled) return storage_engine.call("reprocessDocumentArtifactRange", .{ self, alloc, artifact_name, req });
+        if (req.exact and (req.from_key.len == 0 or !std.mem.eql(u8, req.from_key, req.to_key) or req.resume_from_key or req.shard_cursors.len != 0 or req.limit != 1 or @import("../../privacy/document.zig").isArtifactName(artifact_name))) return error.InvalidArgument;
         // Reject invalid previews before dispatching any catalog activation.
         if (req.selection != .all and @import("../../privacy/document.zig").isArtifactName(artifact_name)) return error.InvalidArgument;
         if (@import("../../privacy/document.zig").isArtifactName(artifact_name) and try self.maintenanceRequiresOrderedApply()) {
@@ -20362,6 +20363,7 @@ pub const DB = struct {
         if (@import("../../privacy/document.zig").isArtifactName(artifact_name)) return self.reprocessPrivacyRange(alloc, artifact_name, effective_req);
         const scan_limit = if (limit == std.math.maxInt(u32)) limit else limit + 1;
         var scanned = try self.scan(alloc, effective_req.from_key, effective_req.to_key, .{
+            .inclusive_from = effective_req.exact,
             .include_documents = false,
             .limit = scan_limit,
             .resume_from_key = effective_req.resume_from_key,
@@ -94295,6 +94297,16 @@ test "db document extraction manifest inspection and reprocess API" {
         }},
         .sync_level = .full_index,
     });
+
+    for ([_][]const u8{ "doc:a", "doc:a0", "doc:b" }, [_]usize{ 1, 0, 1 }) |key, expected| {
+        var selected = try db.reprocessDocumentArtifactRange(alloc, "document_units_v1", .{ .selection = .incomplete, .exact = true, .from_key = key, .to_key = key, .limit = 1 });
+        defer selected.deinit(alloc);
+        try std.testing.expectEqual(expected, selected.scanned);
+        try std.testing.expectEqual(expected, selected.skipped);
+        try std.testing.expectEqual(0, selected.reprocessed);
+        try std.testing.expect(selected.next_key == null);
+    }
+    try std.testing.expectError(error.InvalidArgument, db.reprocessDocumentArtifactRange(alloc, "document_units_v1", .{ .exact = true, .from_key = "doc:a", .to_key = "doc:b", .limit = 1 }));
 
     var range_first = try db.reprocessDocumentArtifactRange(alloc, "document_units_v1", .{ .limit = 1 });
     defer range_first.deinit(alloc);

@@ -3077,6 +3077,15 @@ pub fn handleReprocessDocumentArtifactRange(
         dry_run: bool = false,
         selection: db_mod.types.ArtifactReprocessSelection = .all,
         reasons: []const db_mod.types.ReviewReason = &.{},
+        // A present but invalid key must never become an unrestricted range.
+        exact_key: struct {
+            value: ?[]const u8 = null,
+
+            pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+                if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
+                return .{ .value = try std.json.innerParse([]const u8, allocator, source, options) };
+            }
+        } = .{},
         from_key: []const u8 = "",
         to_key: []const u8 = "",
         limit: u32 = 100,
@@ -3119,13 +3128,18 @@ pub fn handleReprocessDocumentArtifactRange(
     if (parsed.value.reasons.len != 0 and parsed.value.selection != .needs_review) return .{ .status = 400, .body = try alloc.dupe(u8, "reasons require needs_review") };
     if (parsed.value.dry_run and parsed.value.selection != .needs_review) return .{ .status = 400, .body = try alloc.dupe(u8, "dry_run requires needs_review") };
     if (parsed.value.selection == .preview_review) return .{ .status = 400, .body = try alloc.dupe(u8, "use dry_run with needs_review") };
+    if (parsed.value.exact_key.value) |key| {
+        if (key.len == 0 or parsed.value.from_key.len != 0 or parsed.value.to_key.len != 0 or parsed.value.shard_cursors.len != 0)
+            return .{ .status = 400, .body = try alloc.dupe(u8, "exact_key requires one nonempty key without bounds or cursors") };
+    }
     const preview = parsed.value.dry_run;
     var result = api.executeReprocessDocumentArtifactRange(alloc, table_name, artifact_name, .{
         .selection = if (preview) .preview_review else parsed.value.selection,
         .reasons = parsed.value.reasons,
-        .from_key = parsed.value.from_key,
-        .to_key = parsed.value.to_key,
-        .limit = parsed.value.limit,
+        .exact = parsed.value.exact_key.value != null,
+        .from_key = parsed.value.exact_key.value orelse parsed.value.from_key,
+        .to_key = parsed.value.exact_key.value orelse parsed.value.to_key,
+        .limit = if (parsed.value.exact_key.value != null) 1 else parsed.value.limit,
         .shard_cursors = parsed.value.shard_cursors,
     }) catch |err| switch (err) {
         error.Canceled, error.DeadlineExceeded => return err,
@@ -6841,6 +6855,10 @@ test "public document artifact range reprocess handler returns bounded summary" 
             if (!std.mem.eql(u8, table_name, "docs")) return error.InternalFailure;
             if (!std.mem.eql(u8, artifact_name, "document_units_v1")) return error.InternalFailure;
             if (req.selection != expected_selection) return error.InternalFailure;
+            if (req.exact) {
+                if (req.limit != 1 or !std.mem.eql(u8, req.from_key, "doc:b") or !std.mem.eql(u8, req.to_key, req.from_key)) return error.InternalFailure;
+                return .{ .scanned = 1, .skipped = 1, .limit = 1 };
+            }
             if (req.selection == .preview_review) {
                 if (req.reasons.len != 1 or req.reasons[0] != .footer_only) return error.InternalFailure;
                 return .{ .review_preview = .{ .pages = 3 } };
@@ -6942,6 +6960,30 @@ test "public document artifact range reprocess handler returns bounded summary" 
     var bad = try handleReprocessDocumentArtifactRange(std.testing.allocator, "docs", "document_units_v1", "{\"dry_run\":true}", Backend.iface());
     defer bad.deinit(std.testing.allocator);
     try std.testing.expectEqual(400, bad.status);
+    Backend.expected_selection = .needs_review;
+    var exact = try handleReprocessDocumentArtifactRange(std.testing.allocator, "docs", "document_units_v1",
+        \\{"selection":"needs_review","exact_key":"doc:b"}
+    , Backend.iface());
+    defer exact.deinit(std.testing.allocator);
+    try std.testing.expectEqual(202, exact.status);
+    for ([_][]const u8{
+        \\{"exact_key":null}
+        ,
+        \\{"exact_key":[65]}
+        ,
+        \\{"exact_key":""}
+        ,
+        \\{"exact_key":"doc:b","from_key":"doc:a"}
+        ,
+        \\{"exact_key":"doc:b","to_key":"doc:c"}
+        ,
+        \\{"exact_key":"doc:b","shard_cursors":[{"next_key":"doc:a"}]}
+        ,
+    }) |body| {
+        var rejected = try handleReprocessDocumentArtifactRange(std.testing.allocator, "docs", "document_units_v1", body, Backend.iface());
+        defer rejected.deinit(std.testing.allocator);
+        try std.testing.expectEqual(400, rejected.status);
+    }
     // Omitted selection keeps the all default; unknown policies must not be
     // silently interpreted as a request to regenerate accepted artifacts.
     Backend.expected_selection = .all;

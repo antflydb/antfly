@@ -10,6 +10,7 @@ from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
     from ..models.document_artifact_child_range import DocumentArtifactChildRange
+    from ..models.document_artifact_manifest_quality_counts_type_0 import DocumentArtifactManifestQualityCountsType0
     from ..models.document_artifact_reprocess_status import DocumentArtifactReprocessStatus
 
 
@@ -44,6 +45,8 @@ class DocumentArtifactManifest:
             merge_operation_granularity (str): Granularity used when computing merge-plan operations.
             merge_operation_count (int): Number of merge operations recorded for this artifact.
             unsupported_reason (None | str | Unset): Reason extraction was skipped, when the source type is unsupported.
+            quality_counts (DocumentArtifactManifestQualityCountsType0 | None | Unset): Versioned page quality counts for
+                this generation. Missing legacy evidence is unknown.
             ocr_attempted_count (int | Unset): Number of pages for which OCR was attempted.
             ocr_selected_count (int | Unset): Number of pages where OCR text was selected over embedded text.
             ocr_retained_embedded_count (int | Unset): Number of attempted pages where embedded text remained preferable.
@@ -83,6 +86,7 @@ class DocumentArtifactManifest:
     merge_operation_granularity: str
     merge_operation_count: int
     unsupported_reason: None | str | Unset = UNSET
+    quality_counts: DocumentArtifactManifestQualityCountsType0 | None | Unset = UNSET
     ocr_attempted_count: int | Unset = UNSET
     ocr_selected_count: int | Unset = UNSET
     ocr_retained_embedded_count: int | Unset = UNSET
@@ -97,6 +101,8 @@ class DocumentArtifactManifest:
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        from ..models.document_artifact_manifest_quality_counts_type_0 import DocumentArtifactManifestQualityCountsType0
+
         document_id = self.document_id
 
         artifact_name = self.artifact_name
@@ -141,6 +147,14 @@ class DocumentArtifactManifest:
             unsupported_reason = UNSET
         else:
             unsupported_reason = self.unsupported_reason
+
+        quality_counts: dict[str, Any] | None | Unset
+        if isinstance(self.quality_counts, Unset):
+            quality_counts = UNSET
+        elif isinstance(self.quality_counts, DocumentArtifactManifestQualityCountsType0):
+            quality_counts = self.quality_counts.to_dict()
+        else:
+            quality_counts = self.quality_counts
 
         ocr_attempted_count = self.ocr_attempted_count
 
@@ -206,6 +220,8 @@ class DocumentArtifactManifest:
         )
         if unsupported_reason is not UNSET:
             field_dict["unsupported_reason"] = unsupported_reason
+        if quality_counts is not UNSET:
+            field_dict["quality_counts"] = quality_counts
         if ocr_attempted_count is not UNSET:
             field_dict["ocr_attempted_count"] = ocr_attempted_count
         if ocr_selected_count is not UNSET:
@@ -234,6 +250,7 @@ class DocumentArtifactManifest:
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.document_artifact_child_range import DocumentArtifactChildRange
+        from ..models.document_artifact_manifest_quality_counts_type_0 import DocumentArtifactManifestQualityCountsType0
         from ..models.document_artifact_reprocess_status import DocumentArtifactReprocessStatus
 
         d = dict(src_dict)
@@ -286,6 +303,23 @@ class DocumentArtifactManifest:
             return cast(None | str | Unset, data)
 
         unsupported_reason = _parse_unsupported_reason(d.pop("unsupported_reason", UNSET))
+
+        def _parse_quality_counts(data: object) -> DocumentArtifactManifestQualityCountsType0 | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                quality_counts_type_0 = DocumentArtifactManifestQualityCountsType0.from_dict(data)
+
+                return quality_counts_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(DocumentArtifactManifestQualityCountsType0 | None | Unset, data)
+
+        quality_counts = _parse_quality_counts(d.pop("quality_counts", UNSET))
 
         ocr_attempted_count = d.pop("ocr_attempted_count", UNSET)
 
@@ -355,6 +389,7 @@ class DocumentArtifactManifest:
             merge_operation_granularity=merge_operation_granularity,
             merge_operation_count=merge_operation_count,
             unsupported_reason=unsupported_reason,
+            quality_counts=quality_counts,
             ocr_attempted_count=ocr_attempted_count,
             ocr_selected_count=ocr_selected_count,
             ocr_retained_embedded_count=ocr_retained_embedded_count,
