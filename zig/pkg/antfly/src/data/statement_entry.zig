@@ -80,6 +80,12 @@ fn check(payload: Stamp.Payload, rows: ?Request) !void {
                 if (req.source_producer != .ordinary) return error.InvalidSourceAdmission;
             }
             try visibility.MetadataReceipt.requireRowEffect(&req);
+            // A raw-first projection may only contain literal effects.
+            // Conditional writes need a durable outcome and transforms
+            // need their resolved post-images before split projection.
+            if (req.transforms.len != 0 or req.predicates.len != 0 or req.schema_version != null or
+                req.row_policy_principal_proof.len != 0 or req.row_policy_database.len != 0 or
+                req.row_policy_admitted_at_seconds != 0) return error.UnsupportedTimelineEffect;
         },
     }
 }
@@ -148,8 +154,19 @@ pub fn encode(a: std.mem.Allocator, target: Target, payload: Stamp.Payload, rows
 /// decoder still verifies every field and the independent binding.
 /// Noncanonical forms are rejected by the legacy envelope parser.
 pub fn looksLikeEntry(data: []const u8) bool {
-    return std.mem.startsWith(u8, data, "{\"table\":") and
-        std.mem.indexOf(u8, data[0..@min(data.len, 7 * 1024)], ",\"batch\":null,\"statement_v1\":") != null;
+    const prefix = "{\"table\":\"";
+    if (!std.mem.startsWith(u8, data, prefix)) return false;
+    // At most six encoded bytes per byte of a validated table name.
+    // A nested lookalike in a legacy row never selects this dispatcher.
+    var i = prefix.len;
+    while (i < @min(data.len, prefix.len + 6 * 1024 + 1)) : (i += 1) {
+        switch (data[i]) {
+            '\\' => i += 1,
+            '"' => return std.mem.startsWith(u8, data[i + 1 ..], ",\"batch\":null,\"statement_v1\":"),
+            else => {},
+        }
+    }
+    return false;
 }
 
 pub fn decode(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned {
@@ -197,8 +214,13 @@ pub fn checkOrderedEnvelope() !void {
     const close: Stamp.Payload = .{ .close = @fromBackingInt(1 << 99) };
     var req: Request = .{ .timestamp_ns = 17, .writes = &.{.{ .key = "x", .value = "{}" }} };
     if (comptime @hasField(Request, "source_producer")) req.source_producer = .ordinary;
+    var conditional = req;
+    conditional.predicates = &.{.{ .key = "x", .expected_version = 9 }};
+    try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, payload, conditional));
+    try std.testing.expect(!looksLikeEntry("{\"table\":\"docs\",\"batch\":{\"x\":0,\"batch\":null,\"statement_v1\":0}}"));
     const encoded = try encode(a, target, payload, req);
     defer a.free(encoded);
+    try std.testing.expect(looksLikeEntry(encoded));
     if (@import("raft_batch.zig").decode(a, encoded)) |legacy| {
         var unsafe = legacy;
         unsafe.deinit(a);

@@ -803,6 +803,8 @@ pub const DataApplyProjectionKind = enum(u32) {
     group_state_keys_page = 7,
     topology_rejection = 8,
     merge_membership = 9,
+    /// after_sequence=index, through_sequence=term, after_key=exact projected entry.
+    statement_route = 16,
     /// Raw retained normal entry; after_sequence=index, through_sequence=term.
     committed_normal_entry = 10,
     quepaxa_work_assignment = 11,

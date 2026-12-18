@@ -2145,6 +2145,24 @@ pub const RaftTableApplyStateMachine = struct {
         };
     }
 
+    /// Raw apply has already validated the ordered entry and durably
+    /// recorded its identity. Reopen only that binding, never a live route.
+    fn applyStatementEntry(self: *RaftTableApplyStateMachine, group_id: u64, entry: raft_engine.core.Entry) !void {
+        if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+        const projection = self.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+        const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+        var record = try projection.statementRouteForEntry(self.alloc, group_id, entry.term, entry.index, entry.data);
+        defer record.deinit();
+        const target = record.value.target();
+        var decoded = try owner.applyReturningStatementAtRaftEntry(self.alloc, group_id, target, .{ .term = entry.term, .index = entry.index }, entry.data, struct {
+            fn isTerminal(err: anyerror, batch: antfly.db.types.BatchRequest) bool {
+                return ExpectedApplyFailure.forRequest(err, batch) != null;
+            }
+        }.isTerminal);
+        defer decoded.deinit(self.alloc);
+        if (decoded.rows) |rows| self.write_source.publishStorageOwnerDataChange(target.table, rows.req);
+    }
+
     fn applyDocumentBatchForEntry(
         self: *RaftTableApplyStateMachine,
         group_id: u64,
@@ -2899,6 +2917,24 @@ pub const RaftTableApplyStateMachine = struct {
                     // Only the kernel's exact durable outcome can produce this
                     // status; generic validation/corruption errors are fatal.
                     self.recordApplyFailure(group_id, entry.index, entry.term, .SchemaValidationCommandRejected);
+                };
+                completed_index = entry.index;
+                self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, true);
+                continue;
+            }
+            if (entry.entry_type == .normal and @import("statement_entry.zig").looksLikeEntry(entry.data)) {
+                self.applyStatementEntry(group_id, entry) catch |err| switch (err) {
+                    error.ArtifactCatalogDrift, error.HistoryFull, error.RowPolicyReadersActive, error.OnlineSourcePinPending => return error.RaftApplyWriterUnavailable,
+                    error.SplitSourceProjectionNotReady,
+                    error.StorageBusy,
+                    error.WriterLocked,
+                    error.StorageOwnerAdmissionPending,
+                    error.RestoreProjectionCatchUpPending,
+                    error.ResourceBudgetExceeded,
+                    error.RetainedEffectsFull,
+                    error.StorageReadTemporarilyUnavailable,
+                    => return error.RaftApplyWriterUnavailable,
+                    else => return err,
                 };
                 completed_index = entry.index;
                 self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, true);

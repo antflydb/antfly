@@ -4213,6 +4213,19 @@ pub fn dataApplyStoreProjection(
     const handle = asDataApplyStore(store_ptr) orelse return .invalid_argument;
     const alloc = handle.alloc;
     const encoded = switch (request.kind) {
+        .statement_route => blk: {
+            if (request.after_key.ptr == null or request.after_key.len == 0 or
+                request.after_key.len > @import("../data/statement_entry.zig").max_bytes or
+                !std.meta.eql(request.*, kernel_owner_abi.DataApplyProjectionRequest{
+                    .kind = .statement_route,
+                    .group_id = request.group_id,
+                    .after_sequence = request.after_sequence,
+                    .through_sequence = request.through_sequence,
+                    .after_key = request.after_key,
+                })) return .invalid_argument;
+            break :blk handle.store.statementRouteBytesForEntry(alloc, request.group_id, request.through_sequence, request.after_sequence, request.after_key.slice()) catch |err|
+                return storageOwnerStatusFromError(err);
+        },
         .verify_native_raft_import => blk: {
             if (request.group_id == 0 or request.after_sequence == 0 or request.after_key.ptr == null or request.after_key.len != 32 or
                 request.through_sequence != 0 or request.max_entries != 0 or request.max_bytes != 0 or
@@ -8825,6 +8838,11 @@ fn prepareNativeStorageSnapshotWithOrigin(request: *const kernel_owner_abi.Snaps
         defer db.close();
         try @import("../storage/server_db_adapter.zig").verifySnapshot(&db, expected);
         try snapshot_mod.persistInstalledOrigin(alloc, io, staged.path(), expected, native[native.len - 32 ..][0..32].*, db.root_incarnation);
+        const statement_route = @import("../data/statement_route.zig");
+        const binding = try shard_state_store.snapshotStatementRoute(alloc, request.group_id, raw_state, expected.through_index);
+        var installed = if (binding) |bytes| try statement_route.decode(alloc, request.group_id, bytes) else null;
+        defer if (installed) |*record| record.deinit();
+        try statement_route.verifyPrimary(if (installed) |*record| &record.value else null, request.group_id, expected.through_index, &db);
         const native_range = db.getRange();
         if (!std.mem.eql(u8, native_range.start, raw_state.byte_range.start) or !std.mem.eql(u8, native_range.end, raw_state.byte_range.end)) return error.InvalidSnapshot;
         if (origin) |approved| {

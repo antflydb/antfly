@@ -824,6 +824,27 @@ pub const RaftApplyStore = struct {
     /// Request-path protocol observation must never wait behind a generation
     /// import. The caller cannot safely treat a busy or failed lookup as an
     /// absent marker, because the marker is an irreversible log-format floor.
+    /// Require the durable normal-entry identity. Passing coverage_start=0
+    /// forbids the compatibility fallback for pruned or untracked positions.
+    pub fn statementRouteBytesForEntry(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, bytes: []const u8) ![]u8 {
+        if (!self.native_source_delegate) return error.StorageKernelOwnerUnavailable;
+        if (group_id == 0 or term == 0 or index == 0 or bytes.len > @import("../statement_entry.zig").max_bytes or
+            !@import("../statement_entry.zig").looksLikeEntry(bytes)) return error.InvalidDataApplyBatch;
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group_id);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        try self.requireTransitionReadyLocked(shard, group_id);
+        const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingTimelineBaseline;
+        if (!try persistedEntryIdentityMatches(&group_store.store, alloc, group_id, 0, .{
+            .term = term,
+            .index = index,
+            .entry_type = .normal,
+            .data = bytes,
+        })) return error.ConflictingDataApplyBatch;
+        return shard_state_store.statementRouteBytes(&group_store.store, alloc, group_id);
+    }
+
     pub fn raftBatchProtocolVersionForRequest(self: *RaftApplyStore, group_id: u64) !u16 {
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
@@ -3940,7 +3961,7 @@ test "data raft apply store persists batches across reopen" {
 }
 
 /// Exercise the real projection fold against a recovered native control.
-pub fn checkStatementSuffix(store: *docstore.DocStore, route: *const @import("../statement_route.zig").Record) !void {
+pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, native: *docstore.DocStore, route: *const @import("../statement_route.zig").Record) !void {
     const alloc = std.testing.allocator;
     const ordered = @import("../statement_entry.zig");
     const target = route.target();
@@ -3964,6 +3985,34 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, route: *const @import("..
     try std.testing.expectEqualStrings("a", metadata.operations[0].put.key);
     try std.testing.expectEqualStrings("b", metadata.operations[1].delete);
     try std.testing.expectEqual(31, metadata.operations[2].flush_split_delta);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/installed-apply", .{tmp.sub_path});
+    defer alloc.free(root);
+    const cfg: RaftApplyStoreConfig = .{ .root_dir = root, .native_source_delegate = true };
+    {
+        var owner = try RaftApplyStore.init(alloc, cfg);
+        defer owner.deinit();
+        try owner.installSnapshotWithNativeSource(alloc, 91, 30, snapshot, native);
+        const suffix = try replication_apply.encodeCommittedEntries(alloc, &.{
+            .{ .term = 2, .index = 31, .entry_type = .normal, .data = bytes },
+            .{ .term = 2, .index = 32, .entry_type = .normal, .data = close },
+        });
+        defer alloc.free(suffix);
+        try owner.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = 32, .entries_bytes = suffix });
+    }
+    var reopened = try RaftApplyStore.init(alloc, cfg);
+    defer reopened.deinit();
+    try std.testing.expectError(error.ConflictingDataApplyBatch, reopened.statementRouteBytesForEntry(alloc, 91, 3, 31, bytes));
+    try std.testing.expectError(error.ConflictingDataApplyBatch, reopened.statementRouteBytesForEntry(alloc, 91, 2, 31, close));
+    const persisted = try reopened.statementRouteBytesForEntry(alloc, 91, 2, 31, bytes);
+    defer alloc.free(persisted);
+    var recovered = try @import("../statement_route.zig").decode(alloc, 91, persisted);
+    defer recovered.deinit();
+    const resolved = try recovered.value.forEntry(91, .{ .term = 2, .index = 31 });
+    try std.testing.expectEqualStrings(target.table, resolved.table);
+    try std.testing.expectEqualDeep(target.descriptor, resolved.descriptor);
 }
 
 test "data raft protocol barrier persists and transfers in snapshots" {

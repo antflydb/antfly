@@ -440,9 +440,27 @@ before it may change this binding. Recovery of an older prefix requires
 its matching snapshot. Current routing caches cannot supply missing
 history. Query execution never writes this record.
 
-Route decoding and leader admission have direct tests. Production
-activation requires integrated projection, native apply, snapshot transfer,
-ordered topology transitions and all-member decoder negotiation.
+The raw projection retains the entry identity with its applied watermark.
+Private projection operation 16 accepts a group, term, index and exact
+normal-entry bytes. Missing or pruned identities fail closed. A matching
+entry may recover only the installed route effective at that position.
+The native owner rechecks the stamp, table and descriptor before applying
+the ordered receipt. A close has no split delta or document notification.
+
+On snapshot transfer, verify the installation position against the
+snapshot cursor. Before publishing either owner, open the staged primary
+and compare its durable head, ordered receipt, namespace and physical
+visibility domain with the route. A legacy pair may have neither head
+nor binding. A one-sided migration must fail even on a fresh follower.
+
+Activation still requires coordinated baseline installation, explicit
+all-member decoder negotiation and ordered topology transitions. Limit
+raw-first row projection to literal changes. Conditional writes, policy
+checks and transforms require the durable native outcome, including
+rejections and resolved post-images, before publishing split deltas.
+A deterministic refusal cannot be treated as successful replay or
+retried indefinitely. Keep the capability off until the in-flight
+outcome survives a crash between the two stores.
 
 Recover the pending record from the metadata owner under a bounded read
 transaction. Check the logical cover even if a signer has moved. Rebind

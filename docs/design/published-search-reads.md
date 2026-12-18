@@ -2,32 +2,79 @@
 
 ## Release acceptance checklist (both main and v0.3.x)
 
-**Current cutover gates**
+Use one candidate per branch. Check a gate only after **both** branches
+pass, with commands and revisions in the evidence below. Historical
+results apply only to the tested revision. **Activation is disabled.**
 
-- [x] Exercise one leader admission check for ordered rows and idle
+- [ ] **Distributed visibility (#2172).** Persist one timeline in Raft
+  metadata. Order ordinary writes, prepares, decisions and idle closes.
+  Cold coordinators must discover a safe interval from durable owners
+  across failover, unresolved votes, split, restore and recreation.
+  Require zero query-driven metadata writes or remembered witnesses.
+- [ ] **Statement execution.** Use one native transaction across primary,
+  indexes, scopes, hybrid ranking, exact fallback, aggregations, joins,
+  highlights and hydration on Lite, LSM, Lake and distributed owners.
+  Prove coverage separately from freshness. Check revision floors,
+  expiring scoped snapshots and current authority through delivery.
+- [ ] **Lifetime.** Keep writers and publication advancing under slow
+  reads and replacement. Retain the last compatible generation within
+  measured page, segment, file and compaction budgets. Show complete
+  reclamation after rerank failure, cancellation and revocation.
+- [ ] **Qualification (#2164, #2165).** Run the hourly suite including
+  120k rows on 16 shards and four readers under activated writes.
+  Require exact UTC buckets, zero mixed batches, avoidable 503s or
+  timeouts, eventual convergence and comparable throughput and p99.
+  Repeat under owner replacement and investigate slow exact scans.
+- [ ] **Applications.** Use one ordinary ranked request on qualified
+  Sources deployments. Prove JobsAF recovery and fair scheduling.
+  Show accurate freshness in grepaf and Nectar, with provider checks
+  before delivery and no private data returned after revocation.
+- [ ] **Release.** After qualification merge and release, roll through
+  development, upgrade Nectar and verify Engineering and personal Drive,
+  Gmail, Calendar and Slack. Run positive, cross-account and revocation
+  checks with AJ and Boris before declaring production ready.
+
+## Release evidence and remaining cases
+
+- Verified. Reopen a projected suffix and reject the wrong term or body.
+  Require the staged native head and recovered route to agree on the
+  mounted domain, group, lineage and receipt interval. Reject missing
+  evidence and a stale snapshot cursor. The snapshot fixture and real
+  database head tests are separate. A full live transfer remains open.
+  From `zig/`, main passed 180 and v0.3.x passed 171 executions with
+  no skips or reported leaks using
+  `zig build antfly-api-ranked-cohort-test antfly-data-storage-test antfly-storage-owner-source-test -Dstorage-owner-source-test-filter="compiled timeline owner" -Dstrip=true -j1`.
+  Both Go Sources modules passed the published read, distributed grepaf
+  and Calendar grant revocation regressions.
+- Open. Wire ordered installation to a fully negotiated source of
+  placement authority. Conditional writes and transforms must have
+  durable outcome projection before activation. Test interrupted
+  native replay and delivery after permanent rejection.
+
+- Verified. Exercise one leader admission check for ordered rows and idle
   closes. Reject an absent current-term barrier, a remount and an
   incompatible dependency lineage. Decode the route independently of
   the row and reject earlier positions, foreign groups and corruption.
   `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1` passed
   43 executions per branch with no reported leaks.
-- [x] Restore the group control from a native-format snapshot with
+- Verified. Restore the group control from a native-format snapshot with
   a fixture primary. Reject an earlier watermark, wrong group and
   conflicting installation. Fold a write, delete and idle close through
   the raw projection and require one split delta boundary at the row.
   `zig build antfly-data-storage-test -Dstrip=true -j1` passed 136
   main and 127 v0.3.x executions, zero reported leaks.
-- [ ] Exercise native transfer and suffix replay with a real replacement
+- Open. Exercise native transfer and suffix replay with a real replacement
   owner. Verify raw split deltas and native receipts agree across a crash
   between them and reject a conflicting committed entry after reopen.
 
-- [x] In the native cohort regression, install a matching logical cut on
+- Verified. In the native cohort regression, install a matching logical cut on
   another physical replica. Reject swapped bounds and roots. Require
   placement rebind before the successor can sign. Reject the stale digest.
   Both branches passed the ranked cohort and metadata targets with
   `-Dstrip=true -j1`. This exercises installation and acknowledgment
   directly. Live leader transfer remains a separate gate.
 
-- [x] On both branches, open a compiled owner, reject a swapped domain,
+- Verified. On both branches, open a compiled owner, reject a swapped domain,
   replay an ordered baseline and row twice, reject a different group,
   close the range, reopen and verify exact time and receipt. Reject mixed
   row and protocol-barrier envelopes before legacy dispatch.
@@ -40,32 +87,32 @@
   Regenerate with `python3 tools/generate_engine_errors.py` from zig
   when adding engine failures. A stale name table lost the rejection
   reason at the private callback boundary on both branches.
-- [ ] Verify live search through the same authorized service catalog as
+- Open. Verify live search through the same authorized service catalog as
   discovery. A combined production probe returned two shared Drive
   hits with unretained consistency and no freshness data. Slack was
   connected but unavailable. Require successful live results, private
   Google readiness and a second-principal revocation test before rollout.
-- [x] Derive primary history from the latest installed row time, the
+- Verified. Derive primary history from the latest installed row time, the
   durable close and the earliest unresolved vote. Cold two-owner tests
   require [1, 3) and [1, 6) before resolution and reject the mixed cut.
   Verify conservative STL1 and STL2 upgrade with checksums. Both branches
   passed 51 focused executions, including timeline, recovery and cohort
   tests. This proof alone does not activate clocked serving.
 
-- [x] Mount two independent database roots under one store signing key.
+- Verified. Mount two independent database roots under one store signing key.
   Reject swapped owners, sign only the durable baseline and reproduce
   the ACK on retry. Both branches passed 46 focused tests each.
-- [x] Repeat the unchanged #2164 serving-path suite with phase diagnostics.
+- Verified. Repeat the unchanged #2164 serving-path suite with phase diagnostics.
   At 81096926cc and 662b8fd5a6 respectively, main and v0.3.x each
   passed the five HTTP retention cases plus tagged, fallback, restart
   and 120k-row distributed hourly tests. Four readers and 400 batches
   over 16 shards yielded 388 and 466 validated searches with zero errors.
   Read p99 was 903 and 2857 ms, batch p99 was 201 and 212 ms. These
   binaries predate the base merges and compiled timeline integration.
-- [ ] Investigate the three 6.16–6.44 second pinned fallback scans on
+- Open. Investigate the three 6.16–6.44 second pinned fallback scans on
   v0.3.x. Repeat on merged candidates under controlled load. One clean
   run cannot exclude the intermittent timeouts below.
-- [ ] Repeat the unchanged 400-batch hourly workload after admission
+- Open. Repeat the unchanged 400-batch hourly workload after admission
   changes. Serving build feeb1b7545 passed with 464 reads. Main
   6ac0baeba0 had 376 materialized reads and one HTTP 504 on admission
   after 5,006 ms with two busy captures and 3,202 queue polls. Keep
@@ -77,14 +124,14 @@
   five-second deadline. Record the owner and phase of failed captures
   before attributing remaining stalls to contention or transaction debt.
 
-- [x] Replay prepare and activation on both branches. Restore a pending
+- Verified. Replay prepare and activation on both branches. Restore a pending
   intent on another metadata owner, reject stale signers, malformed
   coverage, incomplete receipts and a changed baseline. Rebind only by
   predecessor and preserve the original epoch. Never activate on a probe.
   The focused suites passed 151 test executions on main and 129 on
   v0.3.x. These exercise metadata apply with test signing keys. Live
   proposal dispatch and automatic owner installation remain gated.
-- [x] Recheck rerank cleanup on both stripped servers after the first-page
+- Verified. Recheck rerank cleanup on both stripped servers after the first-page
   fencing change. Run both native retention HTTP modules together. A
   capacity rejection before reservation must leave no marker, and a late
   publisher must fail before charging either linked or chunk inventory.
@@ -92,21 +139,21 @@
   Both rebuilt servers passed all five HTTP cases, including three
   consecutive rejections and resumption of the original cursor.
 
-- [ ] Admit a fresh coordinator solely from durable owner progress. Keep
+- Open. Admit a fresh coordinator solely from durable owner progress. Keep
   timeline advertisement off until replicated prepare, owner drain,
   activation CAS, all writer paths, idle closes, split and restore pass
   together. A successful legacy hourly run cannot close this gate.
-- [x] Exercise routed source groups with two changed owners, projected
+- Verified. Exercise routed source groups with two changed owners, projected
   evidence and both significant terms and a hidden sum input. Require
   the original version throughout and zero leaked readers on both branches.
-- [x] Release both native leaf reservations on a fully drained union and
+- Verified. Release both native leaf reservations on a fully drained union and
   count. Preserve both on a delivered cursor through subsequent writes.
   Both previous binaries retained both slots after a two-hit RRF
   union with limit ten and no continuation. Reproduce with
   `test_native_retention_lifecycle.py -k composed_cursor`. Both stripped
   servers passed after per-leaf ownership transfer. The same runs passed
   87 Zig cases on main and 69 on v0.3.x before the activation edits.
-- [ ] Before release, repeat #2164 on the activated writer path during
+- Open. Before release, repeat #2164 on the activated writer path during
   coordinator replacement and qualify authorization revocation with two
   identities. Then verify the five live sources and native diagnostics.
 
@@ -135,7 +182,7 @@ lineage, idle leader admission, mismatched recovery evidence and refusal
 of version-only resolution. The Raft sender, elected recovery adapter and
 background close scheduler still gate activation.
 
-- [x] **Equal-revision admission.** Hold text and namespace-vector readers
+- Verified. **Equal-revision admission.** Hold text and namespace-vector readers
   across an idle close. New readers must observe the later close while the
   original proof stays unchanged. At identical vote and replay positions
   a resolved abort may restore coverage. A committed row change must
@@ -146,7 +193,7 @@ background close scheduler still gate activation.
   The cold coordinator regression exposed a missing transaction ID in
   the v0.3.x legacy prepare guard. Both branches now reject unclocked
   prepare under the durable activation head before staging any intents.
-- [ ] **Snapshot authority.** Reject an activated table from a different
+- Open. **Snapshot authority.** Reject an activated table from a different
   incarnation on cold install. Under the install lock reject missing or
   changed activation on a surviving ID. Prove cold install, upgrade and
   drop/recreation through the Raft snapshot API on each branch.
@@ -154,39 +201,36 @@ background close scheduler still gate activation.
   the same rejected log position passed. The test seeds an active owner
   record directly. Proving drop and recreation through live activation
   remains outstanding.
-- [ ] **Ordered transport.** Reject stale ranges, unsupported formats,
+- Open. **Ordered transport.** Reject stale ranges, unsupported formats,
   malformed clocks and wrong physical owners without moving the receipt.
   Exercise both linked and embedded dispatch after leader replacement.
 
-- [ ] **Commit ordering.** Fast writes and distributed decisions share
+- Open. **Commit ordering.** Fast writes and distributed decisions share
   a visibility timeline. Prove delayed resolution, clock rollback,
   stale proposals, restore and splits cannot reopen a closed instant.
-- [ ] **Owner progress.** Close idle ranges without reads. Show zero
+- Open. **Owner progress.** Close idle ranges without reads. Show zero
   ordinary query metadata writes and cold recovery without proof history.
-- [ ] **Readable history.** Intersect exact pins and proven intervals.
+- Open. **Readable history.** Intersect exact pins and proven intervals.
   Reject holes. Preserve a common readable instant during replacement.
-- [ ] **Cold acquisition.** After dropping coordinator state, prove the
+- Open. **Cold acquisition.** After dropping coordinator state, prove the
   same atomic cut from durable participant evidence with asymmetric
   lag. Repeat after owner replacement and unresolved decisions. Abort
   on changed ownership before admission or lose the whole statement.
   Never compare unrelated local sequence numbers.
-- [ ] **Coverage.** Each operator uses a complete reader, an exact scan
+- Open. **Coverage.** Each operator uses a complete reader, an exact scan
   of pinned rows, or a bounded delta with removals and supersessions.
   Compare text corpus statistics, vector candidates, temporal buckets
   and scalar predicates with an exact oracle during replacement.
-- [ ] **Revision identity.** Round-trip opaque read and write floors
+- Open. **Revision identity.** Round-trip opaque read and write floors
   across coordinators without retaining resources. Reject different
   database lineages and expired snapshots. Recheck authorization on
   every reuse and release every pin on remote failure.
 
-These gates supersede the historical experiment notes below. A check
-requires both branches and recorded evidence.
-
-- [ ] **Native execution.** All ranked shapes use a single compatible
+- Open. **Native execution.** All ranked shapes use a single compatible
   primary, schema and index cut through scoring, reduction, highlighting
   and hydration. No apply lease survives acquisition. Include scoped,
   hybrid, replacement, Lite, LSM and Lake.
-- [ ] **Aggregation-only (#2164, #2165).** Reuse the native statement
+- Open. **Aggregation-only (#2164, #2165).** Reuse the native statement
   for exact totals, scans, materialized temporal partials and reduction.
   Require exact UTC hourly keys and counts, not just conserved mass.
   Run `zig/e2e/antfly/test_hourly_statement.py` with four readers,
@@ -194,16 +238,16 @@ requires both branches and recorded evidence.
   120k-row 16-shard day. No mixed batches, spurious 503s or bounded
   query rejections. Preserve #2165 backfill readiness and replacement
   coverage. Test both orders of mixed supported and unsupported fields.
-- [ ] **Distributed frontier.** Exact fenced primary vectors survive
+- Open. **Distributed frontier.** Exact fenced primary vectors survive
   query-shape changes and lag. No mixed transfers, stale owner reuse,
   partial pins or query-count eviction. Exercise remote transport.
-- [ ] **Delivery.** Cancellation, deadline, revocation and user isolation
+- Open. **Delivery.** Cancellation, deadline, revocation and user isolation
   hold through final delivery. Minimum revision and retained snapshots
   expose accurate independent freshness.
-- [ ] **Sustained qualification.** Concurrent writes, deletes, replacement
+- Open. **Sustained qualification.** Concurrent writes, deletes, replacement
   and slow reads converge with zero mixed results or spurious 503s.
   Measure retention, reclamation, compaction, throughput and p99.
-- [ ] **Product integration.** One public search request per modern
+- Open. **Product integration.** One public search request per modern
   Sources query. Verify Colony policy, JobsAF recovery, grepaf and
   Nectar across Engineering, private Drive, Calendar, Gmail and Slack
   with positive and negative controls.

@@ -64,6 +64,34 @@ pub const Record = struct {
     }
 };
 
+/// Verify the raw control and the independently opened native checkpoint
+/// together. Missing evidence on either side of a migration is fatal.
+/// The applied index may include no-ops after the last primary receipt.
+pub fn verifyPrimary(record: ?*const Record, group: u64, applied: u64, db: anytype) !void {
+    const visibility = local.storage_db_apply_receipts.visibility;
+    var txn = try db.core.store.beginReadTxn();
+    defer txn.abort();
+    const owner = try visibility.recoveryOwner(&txn);
+    const route = record orelse {
+        if (owner != null) return error.MissingTimelineBaseline;
+        return;
+    };
+    try route.validate(group);
+    const mounted = db.statementBinding();
+    const ns = route.fence.route.identity_namespace;
+    if (!mounted.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }))
+        return error.InvalidTimelineOwner;
+    const expected = visibility.Owner{
+        .lineage = route.fence.statement_timeline.?.lineage,
+        .incarnation = mounted.domain() orelse return error.InvalidTimelineOwner,
+    };
+    if (!std.meta.eql(expected, owner orelse return error.MissingTimelineBaseline)) return error.InvalidTimelineOwner;
+    const progress = try visibility.Progress.load(&txn, expected);
+    const position = progress.position;
+    if (position.index > applied or position.index < route.installed.index or position.term < route.installed.term or
+        (position.index == route.installed.index and position.term != route.installed.term)) return error.InvalidTimelinePosition;
+}
+
 const max_body = 16 * 1024 * 1024;
 
 /// Own all slices after the borrowed control page is released.
