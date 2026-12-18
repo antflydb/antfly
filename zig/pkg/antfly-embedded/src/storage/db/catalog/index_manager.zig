@@ -20268,7 +20268,7 @@ pub const IndexManager = struct {
         }
         if (options.replay_window) switch (entry.index.postingReplayAdmission()) {
             .capture => {},
-            .retry => return error.PostingRowBackpressure,
+            .fence_busy => return error.PostingPublicationFenceBusy,
             .preparing => return error.PostingCheckpointInFlight,
             .publish, .publish_if_ready => |action| {
                 // Completion normally takes backup then apply. We already
@@ -20280,8 +20280,7 @@ pub const IndexManager = struct {
                     if (required) {
                         // Avoid waiting on a concurrent publisher under apply.
                         // A required tail rebase can also take a second turn.
-                        if (try entry.index.tryPublishPostingCheckpoint() == .deferred)
-                            return error.PostingRowBackpressure;
+                        try entry.index.publishRequiredReplayCheckpoint();
                     } else {
                         try entry.index.tryAdvanceReplayCheckpoint();
                     }
@@ -20290,6 +20289,7 @@ pub const IndexManager = struct {
                     // backup or another index's publication. No publication
                     // was attempted. Release apply and recheck the current
                     // builder on the next turn, without joining the owner.
+                    _ = entry.index.posting_publication_lock_deferrals.fetchAdd(1, .monotonic);
                     return error.PostingPublicationFenceBusy;
                 }
             },
@@ -56046,9 +56046,9 @@ fn exerciseNativePublication(idle_first: bool) !void {
         {
             try std.testing.expect(entry.index.experimental_posting_read_generation_mu.tryLock());
             defer entry.index.experimental_posting_read_generation_mu.unlock();
-            try std.testing.expectError(error.PostingRowBackpressure, manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay));
+            try std.testing.expectError(error.PostingPublicationFenceBusy, manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay));
         }
-        try std.testing.expectError(error.PostingRowBackpressure, manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay));
+        try std.testing.expectError(error.PostingCheckpointInFlight, manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay));
     }
     try std.testing.expect(pending.replay_prepared and pending.future != null);
     try std.testing.expect(!entry.index.experimentalPostingMutationCaptureActive());
@@ -56059,16 +56059,24 @@ fn exerciseNativePublication(idle_first: bool) !void {
     }
     try std.testing.expect(pending.staged_rebase != null);
     {
+        try std.testing.expect(entry.index.experimental_posting_checkpoint_build_mu.tryLock());
+        defer entry.index.experimental_posting_checkpoint_build_mu.unlock();
+        try std.testing.expectError(error.PostingPublicationFenceBusy, manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay));
+        try std.testing.expectError(error.PostingPublicationFenceBusy, entry.index.publishRequiredReplayCheckpoint());
+    }
+    {
         // Now the builder is definitely complete. Repeated failed fence
         // probes cannot re-enter capture or discard the rebased suffix.
         try std.testing.expect(manager.native_backup_pin_mu.tryLock());
         defer manager.native_backup_pin_mu.unlock();
+        const deferrals = entry.index.posting_publication_lock_deferrals.load(.monotonic);
         for (0..40) |_| {
             try std.testing.expectError(error.PostingPublicationFenceBusy, manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay));
             try std.testing.expect(!entry.index.experimentalPostingMutationCaptureActive());
             try std.testing.expectEqual(pending, entry.index.experimental_posting_checkpoint_build.?);
             try std.testing.expectEqual(committed, wal_store.wal_committed_bytes);
         }
+        try std.testing.expectEqual(deferrals + 40, entry.index.posting_publication_lock_deferrals.load(.monotonic));
     }
     {
         const fresh = (try manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay)).?;
