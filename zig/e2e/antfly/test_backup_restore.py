@@ -4127,6 +4127,15 @@ def test_distributed_partial_backup_reuses_id_after_cold_catalog(
 
 
 @both_replication_backends
+def test_distributed_cancel_running_restore_and_retry(
+    three_by_three_backup_cluster: ThreeByThreeBackupCluster,
+) -> None:
+    _three_by_three_cluster_backup_restore(
+        three_by_three_backup_cluster, cancel_first=True
+    )
+
+
+@both_replication_backends
 def test_three_by_three_restore_recovers_after_coordinator_crash(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
@@ -4212,6 +4221,7 @@ def _three_by_three_cluster_backup_restore(
     *,
     damage_sibling: bool = False,
     crash_coordinator: bool = False,
+    cancel_first: bool = False,
     overwrite: bool = False,
     cold_restart_after_backup: bool = False,
     session: requests.Session | None = None,
@@ -4435,7 +4445,7 @@ def _three_by_three_cluster_backup_restore(
             cluster.restart_cold_majority(metadata=metadata)
             cluster.restart_crashed_node(metadata=metadata, index=0)
 
-    def run_restore(restore_payload: dict, attempt: str) -> dict:
+    def run_restore(restore_payload: dict, attempt: str, *, cancel=False) -> dict:
         restore_coordinator_url = None
         last_response = None
         # A lost admission acknowledgement is not a rejected restore. Reuse one
@@ -4525,10 +4535,10 @@ def _three_by_three_cluster_backup_restore(
             return None
 
         # Pause the data endpoints before admission so the worker cannot
-        # complete the restore before the test kills the metadata owner.
+        # complete the restore before cancellation or coordinator loss.
         paused = []
         try:
-            if crash_coordinator:
+            if crash_coordinator or cancel:
                 for proc in cluster.data_procs:
                     proc.send_signal(signal.SIGSTOP)
                     paused.append(proc)
@@ -4549,6 +4559,14 @@ def _three_by_three_cluster_backup_restore(
                 assert anonymous.status_code in (401, 403), anonymous.text
             job_id = _check_response(restore_response).get("job_id")
             assert isinstance(job_id, str) and job_id
+            if cancel:
+                running = wait_until(started_restore, timeout_s=30, interval_s=0.1)
+                assert running is not None, cluster.debug_logs()
+                response = session.delete(
+                    f"{restore_coordinator_url}/restore/jobs/{job_id}", timeout=10
+                )
+                assert response.status_code == 200, response.text
+                assert response.json()["job_id"] == job_id
             if crash_coordinator:
                 before_crash = wait_until(started_restore, timeout_s=30, interval_s=0.1)
                 assert before_crash is not None, cluster.debug_logs()
@@ -4639,10 +4657,38 @@ def _three_by_three_cluster_backup_restore(
         assert damaged["error"] == "BackupIntegrityFailure", damaged
         restore_payload["table_names"] = [table_name]
 
+    if cancel_first:
+        cancelled = run_restore(restore_payload, "cancel", cancel=True)
+        assert cancelled["phase"] == "cancelled", cancelled
+        # Lose every in-memory attempt and retry cancellation through
+        # another process before admitting a new restore for the same table.
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_crashed_node(metadata=True, index=0)
+
+        def replay_cancellation():
+            for base in cluster.metadata_public_urls:
+                response = session.delete(
+                    f"{base}/restore/jobs/{cancelled['job_id']}", timeout=5
+                )
+                if response.status_code == 503:
+                    continue
+                assert response.status_code == 200, response.text
+                return response.json()
+            return None
+
+        replay = wait_until(replay_cancellation, timeout_s=30)
+        assert replay is not None, cluster.debug_logs()
+        for field in ("phase", "job_id", "attempt_id"):
+            assert replay[field] == cancelled[field], replay
+        absent = session.get(f"{data_api_url}/tables/{table_name}", timeout=10)
+        assert absent.status_code == 404, absent.text
+
     restore_job = run_restore(restore_payload, "healthy")
     assert restore_job["phase"] == "succeeded", (
         f"restore={restore_job}\n{cluster.debug_logs()}"
     )
+    if cancel_first:
+        assert restore_job["job_id"] != cancelled["job_id"]
     restore = restore_job["result"]
     assert restore["status"] == "completed"
     assert restore["committed_table_count"] == 1
