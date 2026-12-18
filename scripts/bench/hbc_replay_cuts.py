@@ -268,7 +268,9 @@ def paired_logical_scans(records, queries):
     return result
 
 
-def compare_record_plans(control, planned, inherited=None, *, focused=False):
+def compare_record_plans(
+    control, planned, inherited=None, *, focused=False, unplanned=None
+):
     """Compare installed bytes only for the identical records schedule."""
     identities = []
     reports = {}
@@ -276,7 +278,12 @@ def compare_record_plans(control, planned, inherited=None, *, focused=False):
     trials = (("control", control), ("planned", planned))
     if inherited is not None:
         trials = (("planned", control), ("edges", planned), ("inherit", inherited))
+    compose = unplanned is not None
+    if compose:
+        require(focused and inherited is None, "expected paired focused WAL logs")
+        trials = (("planned", control), ("composed", planned), ("unplanned", unplanned))
     for label, log in trials:
+        using_wal = label in ("composed", "unplanned")
         summary = check_schedule(log, require_costs=True, focused=focused)
         records = checkpoint_records(log)
         fixture = next(r for k, r in records if k == "fixture")
@@ -303,13 +310,20 @@ def compare_record_plans(control, planned, inherited=None, *, focused=False):
         calls = byte_count = 0
         reader_work = []
         pending = {}
+        audits = []
+        compositions = []
         for tag, r in suffix:
+            if tag == "composed":
+                require(using_wal, "unexpected patch composition")
+                compositions.append(r)
+            if tag == "patch_audit":
+                audits.append(r)
             if tag == "reader_work" and inherited is not None:
                 reader_work.append(r)
             if tag == "evicted":
                 evicted.append((int(r["through"]), int(r["segment"]), int(r["bytes"])))
             if tag == "chain":
-                if r["phase"] == "patch":
+                if r["phase"] == "patch" and not using_wal:
                     require(
                         int(r["reads"]) > 0 and int(r["read_bytes"]) > 0,
                         "no physical patch reads",
@@ -384,7 +398,9 @@ def compare_record_plans(control, planned, inherited=None, *, focused=False):
                 require(
                     advice["through"] == r["through"]
                     and (
-                        (n > 0 and size > 0) if label != "control" else n == size == 0
+                        (n > 0 and size > 0)
+                        if label not in ("control", "unplanned")
+                        else n == size == 0
                     ),
                     "missing planner contrast",
                 )
@@ -401,8 +417,8 @@ def compare_record_plans(control, planned, inherited=None, *, focused=False):
             cuts.append(
                 (
                     r["through"],
-                    h["bytes"],
-                    digests,
+                    None if compose and layout == "delta" else h["bytes"],
+                    digests[1:] if compose and layout == "delta" else digests,
                     tuple(
                         cost.get(k)
                         for k in ("wal", "cap", "captures", "batches", "inserted")
@@ -432,6 +448,55 @@ def compare_record_plans(control, planned, inherited=None, *, focused=False):
             hint_bytes=byte_count,
             delta_io=io,
         )
+        if compose:
+            # Each delta may encode the same values differently. Require
+            # decoder audits, matching logical boundaries and identical
+            # initial and final full segments.
+            boundaries = [c[0] for c in cuts[1:4]]
+            require(
+                [a["through"] for a in audits] == boundaries, "missing decoder audit"
+            )
+            counts = [(int(a["verified"]), int(a["full"])) for a in audits]
+            require(all(v > 0 and f >= 0 for v, f in counts), "invalid audit counts")
+            if coverage is None:
+                coverage = [v + f for v, f in counts]
+            require(
+                coverage == [v + f for v, f in counts], "different audited coverage"
+            )
+            reports[label]["audited_values"] = coverage
+            if label == "composed":
+                encoded_cuts = [
+                    (r["bytes"], r["sha256"]) for k, r in suffix if k == "record_hash"
+                ]
+            elif label == "unplanned":
+                require(
+                    compositions == reports["composed"]["reuse"]
+                    and encoded_cuts
+                    == [
+                        (r["bytes"], r["sha256"])
+                        for k, r in suffix
+                        if k == "record_hash"
+                    ],
+                    "planning changed WAL encoding",
+                )
+            if using_wal:
+                require(
+                    [c["through"] for c in compositions] == boundaries,
+                    "missing composition evidence",
+                )
+                for c, cut, (v, f) in zip(compositions, cuts[1:4], counts, strict=True):
+                    nodes, quant, direct = (
+                        int(c[k]) for k in ("nodes", "quantized", "direct")
+                    )
+                    require(
+                        c["wal"] == cut[3][0]
+                        and nodes >= 0
+                        and quant > 0
+                        and nodes + quant <= v
+                        and 0 <= direct <= f,
+                        "unverified WAL reuse",
+                    )
+                reports[label]["reuse"] = compositions
         if inherited is not None:
             require(
                 [w["through"] for w in reader_work] == [c[0] for c in cuts[1:4]],
@@ -650,6 +715,7 @@ if __name__ == "__main__":
     pair.add_argument("--logical-log", type=Path)
     pair.add_argument("--shared-capture-log", type=Path)
     pair.add_argument("--planned-log", type=Path)
+    pair.add_argument("--composed-logs", type=Path, nargs=2)
     pair.add_argument("--reader-logs", type=Path, nargs=2)
     parser.add_argument("--require-paired-scans", action="store_true")
     parser.add_argument(
@@ -658,12 +724,23 @@ if __name__ == "__main__":
         help="Require the three-schedule physical I/O screen",
     )
     args = parser.parse_args()
-    if args.focused and not (args.reader_logs or args.planned_log):
-        parser.error("--focused requires --reader-logs or --planned-log")
+    if args.focused and not (
+        args.reader_logs or args.planned_log or args.composed_logs
+    ):
+        parser.error(
+            "--focused requires --reader-logs, --planned-log or --composed-logs"
+        )
     log = args.log.read_text()
     if args.reader_logs:
         report = compare_record_plans(
             log, *(p.read_text() for p in args.reader_logs), focused=args.focused
+        )
+    elif args.composed_logs:
+        report = compare_record_plans(
+            log,
+            args.composed_logs[0].read_text(),
+            focused=args.focused,
+            unplanned=args.composed_logs[1].read_text(),
         )
     elif args.planned_log:
         report = compare_record_plans(
