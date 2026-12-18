@@ -1112,6 +1112,22 @@ python3 scripts/bench/embedded_archive_restore.py prepare "$FIXTURE" \
 python3 scripts/bench/embedded_archive_restore.py restore "$FIXTURE"
 ```
 
+For paired measurements, save a copy of the stripped baseline library
+before building the candidate with identical flags. Add `--index-searches 64`
+to the preparation command for the wide indexed fixture. Run the comparison
+with the same Python environment and an unchanged fixture.
+
+```sh
+python3 scripts/bench/embedded_archive_restore.py compare "$FIXTURE" \
+  --baseline "$BASELINE" --candidate "$ANTFLY_LIBRARY" --trials 4
+```
+
+Each trial restores once per library in fresh processes, alternating the
+order. The report includes the library and archive digests, raw phase events
+and medians. The benchmark checks the archive, metadata and keyrings for
+changes, then reports process high-water marks through import and close.
+Reopen, row checks and repeated searches follow those measurements.
+
 ### Post-merge qualification on macOS arm64
 
 Stripped ReleaseFast library `c29ead3bb207` and stripped Debug CLI
@@ -1146,6 +1162,42 @@ APFS. Medians include the following measurements.
 The median reopened segment counts differed (6 and 9). The short
 search timings cannot isolate the cost of encryption from the effects
 of segment layout or concurrent host load.
+
+### Paired encrypted restore measurements on macOS arm64
+
+The native catalog shares immutable records when a tree path changes.
+Pending writes pin values of at least 4 KiB until submission or abort,
+including values that a later mutation replaces or deletes. Smaller
+pending values use the transaction arena. This changes memory ownership
+without changing the archive format or index batch budget.
+
+Stripped ReleaseFast builds `c29ead3bb207` and `1a63d42074f0` restored
+AES-256-GCM archives on disposable encrypted APFS. The table shows
+medians across fresh processes per build. RSS covers the process through
+import. Elapsed and process CPU seconds cover creation through close.
+Each run reopened the encrypted file, checked every document and the
+index count, and repeated 64 or 512 distinct searches twice.
+
+| Rows × input size | Trials per build | Peak RSS MiB, before → after | Elapsed s, before → after | CPU s, before → after |
+| --- | ---: | ---: | ---: | ---: |
+| 1,024 × 32 KiB | 6 | 769 → 578 | 31.81 → 33.13 | 5.24 → 5.31 |
+| 32,768 × 2 KiB | 4 | 1,187 → 844 | 76.97 → 82.68 | 15.03 → 14.73 |
+
+The shared host was busy. The wide fixture always reopened with seven
+segments. The large fixture had 17 segments except for one baseline
+run with 122. An earlier round during compilation measured 920 → 585 MiB
+and 11.04 → 28.19 s across four wide trials, and 831 → 897 MiB and
+47.99 → 47.67 s across two large trials. Both large baseline runs and
+one candidate run in that round had 122 segments. Segment layout and
+host load affect measurements. The repeated trials show lower median
+memory with longer elapsed times. Large restores still require capacity
+for activation, index construction and compaction. These figures establish
+neither a fixed memory ceiling nor a throughput improvement.
+
+The candidate also passed 45 released-plaintext upgrade and encrypted
+file tests. Run `zig build native-catalog-payload-test -Dstrip=true -j1`
+from `zig/` for the focused transaction, allocation failure and snapshot
+checks.
 
 ### Index queries after an encrypted volume remount
 
@@ -2474,6 +2526,45 @@ export ANTFLY_PQ_CERT_PEM=/run/secrets/antfly-ingress.pem
 haproxy -c -f devops/haproxy/antfly-pq.cfg
 haproxy -db -f devops/haproxy/antfly-pq.cfg
 ```
+
+For a remote TLS terminator, the [strict relay](../devops/haproxy/antfly-pq-relay.cfg)
+adds a second authenticated TLS connection. Keep the public binds and
+certificate above. Set `ANTFLY_PQ_API_UPSTREAM` and `ANTFLY_PQ_PGWIRE_UPSTREAM`
+to TLS host and port pairs. Set `ANTFLY_PQ_UPSTREAM_CA` to the upstream CA
+file and `ANTFLY_PQ_UPSTREAM_NAME` to the shared upstream certificate DNS
+name for SNI and hostname verification. Use separate trust roots and
+ML-DSA-87 chains. Check the relay with `haproxy -c -f devops/haproxy/antfly-pq-relay.cfg`.
+Both connections require TLS 1.3, AES-256-GCM, SecP384r1MLKEM1024 and
+ML-DSA-87 handshake signatures. Verify certificate chains independently.
+The final sidecar still forwards to Antfly over loopback in this topology.
+
+The [relay test](e2e/antfly/test_post_quantum_ingress.py) ran the packaged
+CLI and PostgreSQL 18 client through two local HAProxy 3.2.28 processes
+with OpenSSL 3.5.9. Both TLS legs logged the expected group. Invalid
+upstream names, untrusted roots, a weaker group and a classical leaf
+failed. The [local S3 test](e2e/antfly/test_local_s3_transport.py) uses
+MinIO and the AWS CLI on PATH with disposable credentials. Point
+`ANTFLY_S3_TEST_TLS_PROXY` to the built [Go fixture](e2e/fixtures/s3_tls_proxy/main.go).
+The control endpoint and the proxy-to-MinIO connection use local HTTP.
+Only the Antfly-to-proxy leg exercises strict TLS.
+
+For deployment evidence run
+`python3 -m scripts.recovery.transport PLAN.json EVIDENCE.json` from the
+repository root with Python 3.11 or later. The [two-hop example](../scripts/test_transport.py)
+shows the version 1 fields. Pin an independent inventory per deployment and
+run, including each client, proxy, peer, storage and KMS connection in scope.
+List terminating proxies in `proxies`. Give each hop its own endpoint,
+channel and policy. Supply trusted observations with distinct connection
+IDs and the oldest UTC timestamp across the handshake and negative controls.
+All policies require peer verification and classical exchange rejection.
+Both ML-KEM-1024 policies also require rejection of ML-KEM-768. The strict
+signature policy additionally requires ML-DSA-87 chain and handshake
+evidence and rejection of classical signatures.
+
+The offline check emits a receipt with both input digests on success.
+The operator must authenticate the collector and establish inventory
+completeness. Local fixtures and a receipt alone cannot qualify a hosted
+deployment.
 
 Use libpq 17 or later built against a TLS library that supports the
 required group. The proxy expects a direct TLS handshake with the
