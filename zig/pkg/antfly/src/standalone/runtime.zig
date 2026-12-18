@@ -2748,7 +2748,7 @@ const LocalStandaloneMetadata = struct {
         // durable cursor. Upgrade before signing any fresh reporter.
         const policy = @import("../metadata/hybrid_proof.zig").Policy.native_reporter;
         const group = group_ids.main_metadata_group_id;
-        if (!policy.active(((try store.topologyActivation(group)) orelse return error.TableTopologyProtocolUpgradeRequired).version)) {
+        if (policy.active(self.relation_reconciliation.decoderVersion()) and !policy.active(((try store.topologyActivation(group)) orelse return error.TableTopologyProtocolUpgradeRequired).version)) {
             try context.ensureActive();
             if (cancellation) |token| try token.check();
             _ = try self.reconcileRelationsRound(.startup);
@@ -15019,6 +15019,7 @@ test "standalone native startup activates actual root and fresh reporter after i
         try std.testing.expectEqual(metadata.metadata_incarnation.?, catalog_identity.metadata_incarnation);
         try std.testing.expect(metadata.localFkPublicationSupported());
         var cancellation: antfly.common.runtime_lifecycle.CancellationSource = .{};
+        if (attempt == 0) metadata.relation_reconciliation.test_decoder_version = @import("../metadata/hybrid_proof.zig").Policy.native_reporter.version() - 1;
         try metadata.awaitInitialRelationPublication(std.testing.io, cancellation.token());
         {
             var locked = try metadata.lockMutation();
@@ -15071,15 +15072,7 @@ test "standalone native startup activates actual root and fresh reporter after i
             // cursor was written before hybrid admission was activated.
             const store = metadata.lifecycle_store.?;
             const group = group_ids.main_metadata_group_id;
-            var prior_activation = (try store.topologyActivation(group)).?;
-            prior_activation.version = @import("../metadata/hybrid_proof.zig").Policy.native_reporter.version() - 1;
-            {
-                var txn = try store.store.beginWriteTxn();
-                errdefer txn.abort();
-                var key_buf: [160]u8 = undefined;
-                try txn.put(try @import("../metadata/topology_protocol.zig").activationKey(&key_buf, group), try std.json.Stringify.valueAlloc(scratch, prior_activation, .{}));
-                try txn.commit();
-            }
+            try std.testing.expectEqual(metadata.relation_reconciliation.decoderVersion(), (try store.topologyActivation(group)).?.version);
             const enrollment_http = @import("../api/store_root_enrollment_http.zig");
             var pq = try @import("antfly_local_sources").storage_db_root_signing_identity.preparePqIdentity(a, std.testing.io, root);
             defer std.crypto.secureZero(u8, &pq.seed);

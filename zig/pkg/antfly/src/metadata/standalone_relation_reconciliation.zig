@@ -34,6 +34,11 @@ pub fn startupPublicationReady(work: r.Work) bool {
 pub const Coordinator = struct {
     next_round_at_ns: u64 = 0,
     prefer_gc: bool = false,
+    test_decoder_version: if (@import("builtin").is_test) u16 else void = if (@import("builtin").is_test) protocol.current_version else {},
+
+    pub fn decoderVersion(self: *const Coordinator) u16 {
+        return if (@import("builtin").is_test) self.test_decoder_version else protocol.current_version;
+    }
 
     /// Caller serializes this lane with catalog mutations and excludes HA
     /// owners. One durable intent at most per round; scans are bounded by the
@@ -51,7 +56,7 @@ pub const Coordinator = struct {
             // must not rely on a synthetic test-only activation. Feature
             // readiness, publication/owner ACKs and SQL ingress capabilities
             // remain separate gates. HA is excluded by the caller.
-            .version = protocol.current_version,
+            .version = self.decoderVersion(),
             .incarnation = identity,
             .member_count = 1,
             .membership_fingerprint = @import("reallocation_request.zig").membershipFingerprint(&.{node_id}),
