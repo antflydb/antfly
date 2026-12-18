@@ -7989,7 +7989,7 @@ pub const DataServer = struct {
         var budget = source.budget(null);
         budget.deadline_ns = budget.nowNs() +| 5 * std.time.ns_per_s;
         budget.cancellation = cancellation;
-        var fence = try captureQuePaxaWriteFence(server.alloc, source, job.group_id, job.table, budget);
+        var fence = try captureShardWriteFence(server.alloc, source, job.group_id, job.table, budget);
         antfly.public_api.table_catalog.narrowRouteFenceBudget(&fence, budget);
         var status = (try readGraphCleanupStatus(job, .read_index, budget)) orelse return;
         defer status.deinit();
@@ -9605,21 +9605,24 @@ pub const DataServer = struct {
         const req: antfly.db.types.BatchRequest = .{ .context_dependency = command, .sync_level = .write };
         const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&self.background_jobs_shutdown);
         const timeout = 5 * std.time.ns_per_s;
-        if (self.quepaxa_shards) |host| {
-            const route = host.route(group_id);
-            if (route != .raft or self.data_raft == null) {
-                const catalog = self.write_source.catalog;
-                var budget = catalog.budget(null);
-                budget.deadline_ns = budget.nowNs() +| timeout;
-                budget.cancellation = cancellation;
-                var fence = try captureQuePaxaWriteFence(alloc, catalog, group_id, table_name, budget);
-                antfly.public_api.table_catalog.narrowRouteFenceBudget(&fence, budget);
+        const route = if (self.quepaxa_shards) |host| host.route(group_id) else null;
+        const use_quepaxa = if (route) |mounted| mounted != .raft or self.data_raft == null else false;
+        // The destination deduplicates notices by digest. Both engines
+        // bind delivery to placement, while source acknowledgements also
+        // require the work token captured before planning.
+        var inbox_fence: ?antfly.metadata_api.CatalogRouteFence = null;
+        if (use_quepaxa or (work == null and self.data_raft != null and self.remote_metadata != null)) {
+            const catalog = self.write_source.catalog;
+            var budget = catalog.budget(null);
+            budget.deadline_ns = budget.nowNs() +| timeout;
+            budget.cancellation = cancellation;
+            var fence = try captureShardWriteFence(alloc, catalog, group_id, table_name, budget);
+            antfly.public_api.table_catalog.narrowRouteFenceBudget(&fence, budget);
+            if (use_quepaxa) {
                 if (work) |authority| {
-                    if (route != .mounted or authority != .quepaxa) return error.NotLeader;
-                    return route.mounted.batchOwned(alloc, fence, table_name, req, cancellation, authority.quepaxa);
+                    if (route.? != .mounted or authority != .quepaxa) return error.NotLeader;
+                    return route.?.mounted.batchOwned(alloc, fence, table_name, req, cancellation, authority.quepaxa);
                 }
-                // The destination deduplicates notices by digest. Only the
-                // source's eventual acknowledgement requires its work token.
                 _ = (try writeRoutedParticipantBatch(self, alloc, .{ .catalog = fence }, group_id, table_name, req, .{
                     .remaining_ms = timeout / std.time.ns_per_ms,
                     .forwards_remaining = 2,
@@ -9627,6 +9630,7 @@ pub const DataServer = struct {
                 }, .{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = cancellation })) orelse return error.GroupLeaderUnavailable;
                 return;
             }
+            inbox_fence = fence;
         }
         if (work) |authority| if (authority == .quepaxa) return error.NotLeader;
         if (self.data_raft == null) {
@@ -9638,6 +9642,7 @@ pub const DataServer = struct {
         if (work) |authority| if (authority != .raft) return error.NotLeader;
         return self.proposeRaftBatchGroupWithLeaderWait(alloc, group_id, table_name, req, .{
             .discovery = .cached,
+            .write_route_fence = inbox_fence,
             .allow_remote_forward = work == null,
             .required_local_work = if (work) |authority| authority.raft else null,
             .visibility_cancellation = cancellation,
@@ -9830,6 +9835,9 @@ pub const DataServer = struct {
                     };
                     for (batch) |d| try acks.append(a, d.ack);
                 }
+                // Replanning the identical undelivered outbox immediately
+                // only consumes the maintenance lane. Yield to the next pass.
+                if (acks.items.len == 0 and status.proposals.len == 0) return;
                 if (acks.items.len != 0) try server.submitContextCommand(a, job.group_id, job.table, .{ .acks = acks.items }, work);
             }
             if (!status.more) return;
@@ -9959,7 +9967,7 @@ pub const DataServer = struct {
             var route_budget = source.budget(null);
             route_budget.deadline_ns = route_budget.nowNs() +| 5 * std.time.ns_per_s;
             route_budget.cancellation = cancellation;
-            var route = try captureQuePaxaWriteFence(a, source, job.group_id, job.table, route_budget);
+            var route = try captureShardWriteFence(a, source, job.group_id, job.table, route_budget);
             antfly.public_api.table_catalog.narrowRouteFenceBudget(&route, route_budget);
             break :scoped route;
         } else null;
@@ -10803,7 +10811,7 @@ pub const DataServer = struct {
         var budget = source.budget(context.deadline_ns);
         budget.io = context.deadline_io;
         budget.cancellation = context.cancellation;
-        var fence = try captureQuePaxaWriteFence(alloc, source, group, table, budget);
+        var fence = try captureShardWriteFence(alloc, source, group, table, budget);
         fence.admission_deadline_ns = context.deadline_ns;
         fence.admission_deadline_io = context.deadline_io;
         fence.admission_cancellation = context.cancellation;
@@ -10922,7 +10930,7 @@ pub const DataServer = struct {
                     budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = self.deadline_ns });
                     budget.cancellation = cancellation;
                     try budget.checkpoint();
-                    var fence = try captureQuePaxaWriteFence(alloc, catalog, token.group, coordinator.table_name, budget);
+                    var fence = try captureShardWriteFence(alloc, catalog, token.group, coordinator.table_name, budget);
                     antfly.public_api.table_catalog.narrowRouteFenceBudget(&fence, budget);
                     fence.admission_cancellation = cancellation;
                     try mounted.batchOwned(alloc, fence, coordinator.table_name, scoped_request, cancellation, token);
@@ -16608,7 +16616,7 @@ pub const DataServer = struct {
                     budget.nowNs() +| 5 * std.time.ns_per_s,
                 );
                 budget.cancellation = context.cancellation;
-                var fence = try captureQuePaxaWriteFence(a, catalog, group, table, budget);
+                var fence = try captureShardWriteFence(a, catalog, group, table, budget);
                 fence.admission_deadline_ns = budget.deadline_ns;
                 fence.admission_deadline_io = budget.io;
                 fence.admission_cancellation = context.cancellation;
@@ -17578,7 +17586,7 @@ pub const DataServer = struct {
             var budget = catalog_source.budget(null);
             budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
             budget.cancellation = context.cancellation;
-            var fence = try captureQuePaxaWriteFence(alloc, catalog_source, group_id, table_name, budget);
+            var fence = try captureShardWriteFence(alloc, catalog_source, group_id, table_name, budget);
             fence.admission_deadline_ns = budget.deadline_ns;
             fence.admission_deadline_io = budget.io;
             fence.admission_cancellation = budget.cancellation;
@@ -18475,7 +18483,7 @@ pub const DataServer = struct {
             var budget = source.budget(context.deadline_ns);
             budget.io = context.deadline_io;
             budget.cancellation = context.cancellation;
-            var fence = try captureQuePaxaWriteFence(scratch, source, group_id, table_name, budget);
+            var fence = try captureShardWriteFence(scratch, source, group_id, table_name, budget);
             fence.admission_deadline_ns = context.deadline_ns;
             fence.admission_deadline_io = context.deadline_io;
             fence.admission_cancellation = context.cancellation;
@@ -19027,7 +19035,7 @@ pub const DataServer = struct {
         var budget = catalog.budget(null);
         budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
         budget.cancellation = context.cancellation;
-        var fence = try captureQuePaxaWriteFence(alloc, catalog, token.group, table, budget);
+        var fence = try captureShardWriteFence(alloc, catalog, token.group, table, budget);
         fence.admission_deadline_ns = budget.deadline_ns;
         fence.admission_deadline_io = budget.io;
         fence.admission_cancellation = context.cancellation;
@@ -19053,7 +19061,7 @@ pub const DataServer = struct {
         var budget = self.write_source.catalog.budget(null);
         budget.deadline_ns = budget.nowNs() +| 5 * std.time.ns_per_s;
         budget.cancellation = cancellation;
-        const fence = try captureQuePaxaWriteFence(a, self.write_source.catalog, source.group, source.table, budget);
+        const fence = try captureShardWriteFence(a, self.write_source.catalog, source.group, source.table, budget);
         var row = try self.read_source.source().lookupGroupLocal(a, source.group, source.table, source.key, .{
             .execution_deadline_ns = budget.deadline_ns,
             .execution_io = budget.io,
@@ -23506,7 +23514,7 @@ pub const DataServer = struct {
         }
     };
 
-    fn captureQuePaxaWriteFence(alloc: std.mem.Allocator, source: antfly.public_api.table_catalog.CatalogSource, group: u64, table: []const u8, budget: antfly.public_api.table_catalog.RoutingBudget) !antfly.metadata_api.CatalogRouteFence {
+    fn captureShardWriteFence(alloc: std.mem.Allocator, source: antfly.public_api.table_catalog.CatalogSource, group: u64, table: []const u8, budget: antfly.public_api.table_catalog.RoutingBudget) !antfly.metadata_api.CatalogRouteFence {
         var routing = (try antfly.public_api.table_catalog.tableRoutingSnapshotForWriteWithBudget(alloc, source, table, budget)) orelse return error.TableNotFound;
         defer routing.deinit(alloc);
         for (routing.ranges) |range| {
@@ -23553,7 +23561,7 @@ pub const DataServer = struct {
                 const backup_control = if (incoming_req.relational_topology) |command| command.fence.role == .backup_snapshot else false;
                 if (incoming_req.transaction == null and !incoming_req.activate_range_tracking and !backup_control)
                     return error.UnsupportedTableCommand;
-                const fence = route.write_route_fence orelse try captureQuePaxaWriteFence(alloc, source, group_id, table_name, budget);
+                const fence = route.write_route_fence orelse try captureShardWriteFence(alloc, source, group_id, table_name, budget);
                 var bounded = fence;
                 bounded.admission_deadline_ns = @min(source.routeFenceDeadline(fence) orelse std.math.maxInt(u64), budget.deadline_ns.?);
                 bounded.admission_deadline_io = budget.io;
@@ -26117,7 +26125,7 @@ pub const DataServer = struct {
                 return error.TopologyChanged;
         }
 
-        var fence = try captureQuePaxaWriteFence(self.alloc, source, group, table, budget);
+        var fence = try captureShardWriteFence(self.alloc, source, group, table, budget);
         if (fence.metadata_group_id != snapshot.status.metadata_group_id or !std.meta.eql(fence.metadata_incarnation, snapshot.status.metadata_incarnation))
             return error.TopologyChanged;
         antfly.public_api.table_catalog.narrowRouteFenceBudget(&fence, budget);
@@ -26537,7 +26545,7 @@ pub const DataServer = struct {
         var budget = source.budget(null);
         budget.cancellation = context.cancellation;
         budget.deadline_ns = budget.nowNs() +| 5 * std.time.ns_per_s;
-        const fence = try captureQuePaxaWriteFence(a, source, job.source_group_id, table, budget);
+        const fence = try captureShardWriteFence(a, source, job.source_group_id, table, budget);
         if (fence.metadata_group_id != snapshot.status.metadata_group_id or !std.meta.eql(fence.metadata_incarnation, snapshot.status.metadata_incarnation))
             return error.TopologyChanged;
         const endpoints = try quepaxaSplitDestinationEndpoints(a, snapshot, record.destination_group_id, token.node);
@@ -26609,7 +26617,7 @@ pub const DataServer = struct {
             if (current.phase != .finalizing or current.rollback_reason != null) return error.TopologyChanged;
         }
 
-        const fence = try captureQuePaxaWriteFence(self.alloc, source, group, record.table_contract.table_name, budget);
+        const fence = try captureShardWriteFence(self.alloc, source, group, record.table_contract.table_name, budget);
         if (fence.metadata_group_id != snapshot.status.metadata_group_id or !std.meta.eql(fence.metadata_incarnation, snapshot.status.metadata_incarnation))
             return error.TopologyChanged;
         if (rollback) {
@@ -30647,7 +30655,7 @@ pub const DataServer = struct {
                 budget.nowNs() +| 5 * std.time.ns_per_s,
             );
             budget.cancellation = context.cancellation;
-            var fence = try captureQuePaxaWriteFence(a, catalog, group, table, budget);
+            var fence = try captureShardWriteFence(a, catalog, group, table, budget);
             fence.admission_deadline_ns = budget.deadline_ns;
             fence.admission_deadline_io = budget.io;
             fence.admission_cancellation = budget.cancellation;
