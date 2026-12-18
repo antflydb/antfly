@@ -445,7 +445,7 @@ const IndexOwnerWork = struct {
 
 const IndexOwnerScope = struct {
     facts: @import("../metadata/relational_index/publication.zig").RaftLocalScope,
-    work: ?IndexOwnerWork = null,
+    work: union(enum) { raft: RaftLocalWork, quepaxa: IndexOwnerWork },
 };
 
 const IndexOwnerPermission = struct {
@@ -9520,7 +9520,7 @@ pub const DataServer = struct {
     }
 
     fn schemaRecoveryRaftScope(self: *DataServer, binding: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Binding, generation: u64, physical_root: u128, incarnation: [32]u8, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, context: antfly.public_api.operation.RequestContext) !@import("../metadata/schema_validation/attestation.zig").RaftScope {
-        const actual = try self.raftLocalOwnerScopeAtRoot(binding.fence.owner_group_id, binding.fence.namespace, generation, context);
+        const actual = (try self.raftLocalOwnerScopeAtRoot(binding.fence.owner_group_id, binding.fence.namespace, generation, context)).facts;
         return .{
             .metadata_incarnation = incarnation,
             .binding_digest = try @import("../metadata/schema_validation/attestation.zig").bindingDigest(binding),
@@ -17577,8 +17577,10 @@ pub const DataServer = struct {
         return .{
             .discovery = .cached,
             .admission_deadline_ns = self.dataRaftMonotonicNs() +| remaining_ns,
-            .required_local_term = if (scope.work == null) scope.facts.leader_term else null,
-            .index_owner_work = scope.work,
+            .required_local_work = if (scope.work == .raft) scope.work.raft else null,
+            .index_owner_work = if (scope.work == .quepaxa) scope.work.quepaxa else null,
+            .campaign_allowed = false,
+            .fail_on_remote_leader = true,
             .allow_remote_forward = false,
             .visibility_cancellation = context.cancellation,
             .index_owner_permission = permission,
@@ -17591,7 +17593,9 @@ pub const DataServer = struct {
         if (req.relational_index_owner_control) |command| {
             const permission = route.index_owner_permission orelse return error.UnsupportedNativeIndexOwner;
             try permission.context.ensureActive();
-            if ((route.required_local_term == null and route.index_owner_work == null) or route.allow_remote_forward or permission.root_generation == 0 or
+            const has_raft_owner = route.required_local_work != null;
+            const has_quepaxa_owner = route.index_owner_work != null;
+            if (has_raft_owner == has_quepaxa_owner or route.allow_remote_forward or permission.root_generation == 0 or
                 permission.request.group_id != group_id) return error.InvalidGenerationPublication;
             switch (command) {
                 .control => |control| try permission.decision.requireRaftProposal(alloc, table_name, permission.request, control),
@@ -17684,7 +17688,7 @@ pub const DataServer = struct {
                 _ = try self.availableShardWork(host, group);
                 break :raft try self.schemaQuePaxaSigner(host, group, table, request.namespace.table_id, request.metadata_incarnation, root);
             }
-            const actual = try self.raftLocalOwnerScopeAtRoot(group, request.namespace, before.root_generation, context);
+            const actual = (try self.raftLocalOwnerScopeAtRoot(group, request.namespace, before.root_generation, context)).facts;
             break :raft .{ .identity = .{ .metadata_incarnation = request.metadata_incarnation, .node_id = actual.reporter.node_id, .store_id = actual.reporter.store_id, .root_incarnation = root.root_incarnation, .public_key = root.public_key }, .reporter_incarnation = actual.reporter_incarnation, .authority = .{ .raft = actual.replica_id } };
         } else native: {
             if (try source.nativeGroupProofAtRoot(owner_alloc, group, table, context)) |proof| {
@@ -18358,16 +18362,16 @@ pub const DataServer = struct {
                         .completed_index = view.completed.applied_index,
                         .quepaxa_prefix = view.completed,
                     },
-                    .work = .{ .token = token, .mount_generation = cut.mount_generation },
+                    .work = .{ .quepaxa = .{ .token = token, .mount_generation = cut.mount_generation } },
                 };
             },
             .unavailable => return error.ReadUnavailable,
             .raft => {},
         };
-        return .{ .facts = try self.raftLocalOwnerScopeAtRoot(group_id, identity.namespace, root_generation, context) };
+        return self.raftLocalOwnerScopeAtRoot(group_id, identity.namespace, root_generation, context);
     }
 
-    fn raftLocalOwnerScopeAtRoot(self: *DataServer, group_id: u64, namespace: @import("antfly_local_sources").storage_db_doc_identity.Namespace, root_generation: u64, context: antfly.public_api.operation.RequestContext) !@import("../metadata/store_root_attestation.zig").RaftLocalScope {
+    fn raftLocalOwnerScopeAtRoot(self: *DataServer, group_id: u64, namespace: @import("antfly_local_sources").storage_db_doc_identity.Namespace, root_generation: u64, context: antfly.public_api.operation.RequestContext) !IndexOwnerScope {
         try context.ensureActive();
         if (group_id == 0 or root_generation == 0) return error.InvalidControlReceiptPosition;
         const registration = self.store_registration orelse return error.IndexOwnerReceiptChanged;
@@ -18378,6 +18382,8 @@ pub const DataServer = struct {
         if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
         const proof = try self.captureFrozenReadProofLocked(group_id);
+        const work = self.localRaftWorkLocked(group_id) orelse return error.NotLeader;
+        if (work.term != proof.term) return error.NotLeader;
         const host = self.data_raft.?.host.http_host.host;
         const status = host.raftStatus(group_id) orelse return error.UnknownGroup;
         if (host.cfg.local_node_id != registration.node_id or status.id != registration.node_id) return error.IndexOwnerReceiptChanged;
@@ -18386,7 +18392,7 @@ pub const DataServer = struct {
         const record = point.record orelse return error.ReplicaCatalogUnavailable;
         if (record.group_id != group_id or record.local_node_id != registration.node_id or record.replica_id == 0 or point.token.revision == 0) return error.IndexOwnerReceiptChanged;
         try context.ensureActive();
-        return .{ .group_id = group_id, .namespace = namespace, .reporter = .{ .node_id = registration.node_id, .store_id = registration.store_id }, .reporter_incarnation = reporter, .replica_id = record.replica_id, .replica_catalog_revision = point.token.revision, .root_generation = root_generation, .leader_term = proof.term, .completed_index = proof.applied_index };
+        return .{ .work = .{ .raft = work }, .facts = .{ .group_id = group_id, .namespace = namespace, .reporter = .{ .node_id = registration.node_id, .store_id = registration.store_id }, .reporter_incarnation = reporter, .replica_id = record.replica_id, .replica_catalog_revision = point.token.revision, .root_generation = root_generation, .leader_term = proof.term, .completed_index = proof.applied_index } };
     }
 
     fn signNativeIndexOwnerResult(self: *DataServer, alloc: std.mem.Allocator, result: anytype) void {
@@ -23658,13 +23664,13 @@ pub const DataServer = struct {
         try @import("antfly_local_sources").storage_db_artifact_publication_transport.validateBatchRequest(req);
         if (req.logical_publication_control) |control| {
             const context = route.publication_capture_context orelse return error.Forbidden;
-            if (route.required_local_term == null or route.allow_remote_forward or group_id != control.binding.owner_group_id)
+            if (route.required_local_work == null or route.allow_remote_forward or group_id != control.binding.owner_group_id)
                 return error.InvalidLogicalCaptureControl;
             try CaptureWorker.Capture.validateControlBatch(req);
             try self.requirePublicationCapturePermission(alloc, .{ .apply = control }, context);
         } else if (req.logical_publication_gc) |permission| {
             const context = route.publication_capture_context orelse return error.Forbidden;
-            if (route.required_local_term == null or route.allow_remote_forward or
+            if (route.required_local_work == null or route.allow_remote_forward or
                 group_id != permission.debt.reference.group_id or !std.mem.eql(u8, table_name, permission.debt.table_name))
                 return error.InvalidLogicalCaptureControl;
             try @import("antfly_local_sources").system_catalog_logical_replication_publisher.validateCollectionBatch(req);
@@ -30343,7 +30349,7 @@ pub const DataServer = struct {
         const observed = try source.observePublicationCollectionAtRoot(a, group, table, permission, context);
         const ownership = if (observed.value == null) try self.publicationCaptureProof(CaptureWorker.Proofs.CollectionProof, a, group, ref.namespace, observed.root_generation, permission.realm.incarnation, context) else null;
         const value = observed.value orelse blk: {
-            try self.submitPublicationControl(a, group, table, .{ .logical_publication_gc = permission }, ownership.?.scope.leader_term, ownership.?.work, context);
+            try self.submitPublicationControl(a, group, table, .{ .logical_publication_gc = permission }, ownership.?.work, context);
             const applied = try source.observePublicationCollectionAtRoot(a, group, table, permission, context);
             if (applied.root_generation != observed.root_generation) return error.LogicalCaptureControlChanged;
             break :blk applied.value orelse return error.LogicalCaptureReceiptPending;
@@ -30653,7 +30659,7 @@ pub const DataServer = struct {
                 const group = target.owner_group_id;
                 const observed = try source.observePublicationCaptureOwnerAtRoot(a, group, table, target, context);
                 const before = try self.publicationCaptureProof(CaptureWorker.Proofs.GuardProof, a, group, target.namespace, observed.root_generation, target.scope.realm.incarnation, context);
-                try self.submitPublicationControl(a, group, table, .{ .logical_publication_control = control }, before.scope.leader_term, before.work, context);
+                try self.submitPublicationControl(a, group, table, .{ .logical_publication_control = control }, before.work, context);
                 const applied = try source.observePublicationCaptureControlAtRoot(a, group, table, control, context);
                 const value = applied.value orelse return error.LogicalCaptureReceiptPending;
                 if (applied.root_generation != observed.root_generation) return error.LogicalCaptureControlChanged;
@@ -30668,15 +30674,15 @@ pub const DataServer = struct {
         }
     }
 
-    const PublicationWork = @import("quepaxa_table.zig").WorkToken;
-
-    fn requireSamePublicationWork(before: ?PublicationWork, after: ?PublicationWork) !void {
-        if (!std.meta.eql(before, after)) return error.NotLeader;
+    fn requireSamePublicationWork(before: ShardWork, after: ShardWork) !void {
+        if (before == .standalone or !std.meta.eql(before, after)) return error.NotLeader;
     }
 
-    fn submitPublicationControl(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, request: antfly.db.types.BatchRequest, term: u64, work: ?PublicationWork, input: antfly.public_api.operation.RequestContext) !void {
+    fn submitPublicationControl(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, request: antfly.db.types.BatchRequest, work: ShardWork, input: antfly.public_api.operation.RequestContext) !void {
         const context = try input.platformDeadline();
-        if (work) |token| {
+        if (work == .standalone) return error.NotLeader;
+        if (work == .quepaxa) {
+            const token = work.quepaxa;
             const host = self.quepaxa_shards orelse return error.NotLeader;
             const mounted = switch (host.route(group)) {
                 .mounted => |owner| owner,
@@ -30704,17 +30710,13 @@ pub const DataServer = struct {
         const now = platform_time.monotonicNs();
         const remaining = (context.deadline_ns orelse (now +| 5 * std.time.ns_per_s)) -| now;
         if (remaining == 0) return error.DeadlineExceeded;
-        return self.proposeRaftBatchGroupWithLeaderWait(a, group, table, request, .{
-            .admission_deadline_ns = self.dataRaftMonotonicNs() +| remaining,
-            .required_local_term = term,
-            .allow_remote_forward = false,
-            .discovery = .cached,
-            .visibility_cancellation = context.cancellation,
-            .publication_capture_context = context,
-        }, remaining);
+        var route = try self.raftMaintenanceRoute(work.raft, context);
+        route.admission_deadline_ns = self.dataRaftMonotonicNs() +| remaining;
+        route.publication_capture_context = context;
+        return self.proposeRaftBatchGroupWithLeaderWait(a, group, table, request, route, remaining);
     }
 
-    fn publicationCaptureProof(self: *DataServer, comptime Proof: type, a: std.mem.Allocator, group: u64, namespace: @import("antfly_local_sources").storage_db_doc_identity.Namespace, generation: u64, incarnation: [32]u8, context: antfly.public_api.operation.RequestContext) !struct { proof: Proof, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, work: ?PublicationWork = null, scope: @import("../metadata/store_root_attestation.zig").RaftLocalScope, completed: antfly.raft.ReadSafetyBarrier.FrozenProof } {
+    fn publicationCaptureProof(self: *DataServer, comptime Proof: type, a: std.mem.Allocator, group: u64, namespace: @import("antfly_local_sources").storage_db_doc_identity.Namespace, generation: u64, incarnation: [32]u8, context: antfly.public_api.operation.RequestContext) !struct { proof: Proof, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, work: ShardWork, scope: @import("../metadata/store_root_attestation.zig").RaftLocalScope, completed: antfly.raft.ReadSafetyBarrier.FrozenProof } {
         try context.ensureActive();
         const registration = self.store_registration orelse return error.StoreRegistrationRequired;
         const reporter = try self.reporterIncarnation();
@@ -30731,7 +30733,7 @@ pub const DataServer = struct {
                 if (!std.mem.eql(u8, &cut.incarnation, &incarnation)) return error.StoreRootEnrollmentChanged;
                 return .{
                     .root = root,
-                    .work = work,
+                    .work = .{ .quepaxa = work },
                     .scope = .{
                         .group_id = group,
                         .namespace = namespace,
@@ -30765,6 +30767,8 @@ pub const DataServer = struct {
         if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
         const completed = try self.captureFrozenReadProofLocked(group);
+        const owner = self.localRaftWorkLocked(group) orelse return error.NotLeader;
+        if (owner.term != completed.term) return error.NotLeader;
         const host = self.data_raft.?.host.http_host.host;
         const status = host.raftStatus(group) orelse return error.UnknownGroup;
         if (host.cfg.local_node_id != registration.node_id or status.id != registration.node_id) return error.StoreRootEnrollmentChanged;
@@ -30774,7 +30778,7 @@ pub const DataServer = struct {
         if (record.group_id != group or record.local_node_id != registration.node_id or record.replica_id == 0 or point.token.revision == 0 or generation == 0) return error.StoreRootEnrollmentChanged;
         const actual: @import("../metadata/store_root_attestation.zig").RaftLocalScope = .{ .group_id = group, .namespace = namespace, .reporter = .{ .node_id = registration.node_id, .store_id = registration.store_id }, .reporter_incarnation = reporter, .replica_id = record.replica_id, .replica_catalog_revision = point.token.revision, .root_generation = generation, .leader_term = completed.term, .completed_index = completed.applied_index };
         try context.ensureActive();
-        return .{ .root = root, .scope = actual, .completed = completed, .proof = .{
+        return .{ .root = root, .work = .{ .raft = owner }, .scope = actual, .completed = completed, .proof = .{
             .identity = .{ .metadata_incarnation = incarnation, .node_id = actual.reporter.node_id, .store_id = actual.reporter.store_id, .root_incarnation = root.root_incarnation, .public_key = root.public_key },
             .reporter_incarnation = actual.reporter_incarnation,
             .authority = .{ .raft = actual.replica_id },
@@ -62450,7 +62454,9 @@ fn consumerTests() type {
             try std.testing.expectError(error.NotLeader, server.raftIndexLocalScope(group, rooted, .{}));
             try host.runtime_host.campaignGroup(group);
             for (0..8) |_| _ = try host.runtime_host.processReady(group);
-            const actual = (try server.raftIndexLocalScope(group, rooted, .{})).facts;
+            const captured = try server.raftIndexLocalScope(group, rooted, .{});
+            const actual = captured.facts;
+            try std.testing.expectEqualDeep(server.localRaftWorkLocked(group).?, captured.work.raft);
             try std.testing.expectEqual(group, actual.group_id);
             try std.testing.expectEqualDeep(rooted.identity.namespace, actual.namespace);
             try std.testing.expectEqual(@as(u64, 2), actual.reporter.node_id);
@@ -62562,6 +62568,13 @@ fn consumerTests() type {
             for ([_]antfly.db.types.BatchRequest{ request, mixed }) |batch_request| {
                 try std.testing.expectError(error.UnsupportedNativeIndexOwner, server.proposeRaftBatchGroupWithLeaderWait(std.testing.allocator, 11, "docs", batch_request, .{ .discovery = .cached }, 0));
             }
+            // A term alone cannot distinguish a replacement replica.
+            try std.testing.expectError(error.InvalidGenerationPublication, DataServer.validateIndexOwnerProposal(std.testing.allocator, 11, "docs", request, .{
+                .discovery = .cached,
+                .required_local_term = 1,
+                .allow_remote_forward = false,
+                .index_owner_permission = .{ .decision = undefined, .request = .{ .table_id = 101, .group_id = 11, .id = @splat(1), .operation = .fence }, .root_generation = 1, .context = .{} },
+            }));
             var canceled = std.atomic.Value(bool).init(true);
             inline for (.{ antfly.public_api.operation.RequestContext{ .cancellation = .fromAtomic(&canceled) }, antfly.public_api.operation.RequestContext{ .deadline_ns = 0 } }) |context| {
                 const expected = if (context.deadline_ns != null) error.DeadlineExceeded else error.Canceled;
@@ -69990,6 +70003,9 @@ fn implementationTests() type {
                 };
                 try std.testing.expectError(error.ShardWorkChanged, maintenance.vtable.publish_generation_gc.?(maintenance.ptr, alloc, "docs", stale_page, scheduled.owned, .{}));
                 try std.testing.expectError(error.GenerationAdmissionPending, server.applyFkGenerationControl(alloc, group, "docs", .{}, .{ .raft = current }, .{ .retirement_work_token = &scheduled.owned }));
+                try DataServer.requireSamePublicationWork(.{ .raft = current }, .{ .raft = current });
+                try std.testing.expectError(error.NotLeader, DataServer.requireSamePublicationWork(.{ .raft = prior }, .{ .raft = current }));
+                try std.testing.expectError(error.NotLeader, DataServer.requireSamePublicationWork(.standalone, .standalone));
                 const route = try server.raftMaintenanceRoute(current, .{});
                 try std.testing.expectEqualDeep(current, route.required_local_work.?);
                 try std.testing.expect(!route.allow_remote_forward and !route.campaign_allowed and route.fail_on_remote_leader);
