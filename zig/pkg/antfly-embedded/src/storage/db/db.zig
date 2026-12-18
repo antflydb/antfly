@@ -105812,6 +105812,7 @@ test "db document extraction manifest inspection and reprocess API" {
         .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}",
     });
     try std.testing.expect(try db.reprocessDocumentArtifactWithCompletionWait(alloc, "doc:b", "document_units_v2", false, true));
+    try std.testing.expect(try db.reprocessDocumentArtifactWithCompletionWait(alloc, "doc:b", "document_units_v2", false, true));
     try db.runUntilIdle();
     var shadow = (try db.getDocumentArtifactManifest(alloc, "doc:b", "document_units_v2")).?;
     defer shadow.deinit(alloc);
@@ -105837,6 +105838,13 @@ test "db document extraction manifest inspection and reprocess API" {
     try std.testing.expectEqual(@as(usize, 1), corrupt.failed);
     try std.testing.expectEqual(@as(usize, 1), corrupt.skipped);
     try std.testing.expectEqualStrings("InvalidDocumentExtractionManifest", corrupt.failures[0].error_code);
+
+    // A targeted retry cannot hide the preceding ordinary insert.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:new", .value = "{\"url\":\"data:text/plain;base64,ZGVsdGEgZXBzaWxvbg==\"}" }}, .sync_level = .write });
+    try std.testing.expect(try db.reprocessDocumentArtifactWithCompletionWait(alloc, "doc:new", "document_units_v2", false, true));
+    try db.runUntilIdle();
+    var inserted = (try db.getDocumentArtifactManifest(alloc, "doc:new", "document_units_v1")) orelse return error.TestUnexpectedResult;
+    defer inserted.deinit(alloc);
 }
 
 test "db generic artifact repair queue reprocesses document asset artifacts" {

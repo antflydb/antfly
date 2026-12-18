@@ -17241,7 +17241,10 @@ const DocumentPreparationPipeline = struct {
             const manifest = try storeGetOptionalAllocWithRetry(self.runtime, key);
             defer if (manifest) |v| self.runtime.alloc.free(v);
             if (manifest != null) continue; // Preserve the zero-fetch replay/repair fast paths.
-            if (!checked_scope and requests.len > 1 and next.sequence != 0 and !next.coalesced) {
+            if (next.first_target_sequence != 0) {
+                const generation = try extractionReceiptSequence(self.runtime, request.doc_key, requestArtifactName(request), request.producer_json);
+                if (!next.targets(generation orelse 0)) continue;
+            } else if (!checked_scope and requests.len > 1 and next.sequence != 0 and !next.coalesced) {
                 checked_scope = true;
                 for (requests) |candidate| {
                     if (candidate.kind != .asset) continue;
@@ -18855,18 +18858,18 @@ fn prepareDocumentRequests(runtime: *EnrichmentRuntime, pending: enrichment_work
 // The caller owns the original allocation and has reconciled ALL definitions
 // with the ticket ledger before we compact its borrowed request descriptors.
 fn scopeExtractionReplay(runtime: *EnrichmentRuntime, pending: enrichment_worker.PendingDocumentGroup, requests: []enrichment_types.GeneratedEnrichmentRequest) ![]enrichment_types.GeneratedEnrichmentRequest {
-    if (pending.sequence == 0 or pending.coalesced or requests.len < 2) return requests;
-    const targeted = for (requests) |request| {
-        if (request.kind == .asset and request.reprocess_generation == pending.sequence) break true;
+    if (pending.sequence == 0) return requests;
+    const targeted = pending.first_target_sequence != 0 or for (requests) |request| {
+        if (request.kind == .asset and pending.targets(request.reprocess_generation)) break true;
     } else false;
     if (!targeted) return requests;
     var outputs: std.StringHashMapUnmanaged(void) = .empty;
     defer outputs.deinit(runtime.alloc);
     var count: usize = 0;
     for (requests) |request| {
-        const input = if (request.upstream_artifact_name.len != 0) request.upstream_artifact_name else if (request.input_kind != .document) request.artifact_name else "";
-        const target = request.kind == .asset and request.reprocess_generation == pending.sequence;
-        if (!target and !outputs.contains(input)) {
+        const dependent = outputs.contains(request.upstream_artifact_name) or (request.input_kind != .document and outputs.contains(request.artifact_name));
+        const target = request.kind == .asset and pending.targets(request.reprocess_generation);
+        if (!target and !dependent) {
             const scheduler = runtime.retry_scheduler orelse continue;
             const io = concurrencyIo(runtime);
             scheduler.mutex.lockUncancelable(io);
