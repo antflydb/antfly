@@ -283,7 +283,7 @@ def wait(check, seconds, *, observations=None):
         time.sleep(0.1)
 
 
-def wait_for_seed(receipt, ready, sample, timer=clock):
+def wait_for_seed(receipt, ready, sample, timer=clock, *, load_started=None):
     """Keep recording backlog after the final seed write until both indexes serve."""
     start = timer()
     last = None
@@ -297,6 +297,8 @@ def wait_for_seed(receipt, ready, sample, timer=clock):
             last = now
         if done:
             receipt["seed_drain_s"] = now - start
+            if load_started is not None:
+                receipt["seed_load_to_ready_s"] = now - load_started
         return done
 
     wait_for_drain(receipt, check)
@@ -1463,6 +1465,8 @@ def run(a):
                     prior_targets[rows] = target_before_batch
             if table == "replacement" and a.seed_only:
                 receipt["acknowledged"] = rows
+                if rows == count:
+                    receipt["seed_ack_s"] = clock() - started
             batch.clear()
             mark = sample_load(
                 mark, rows == count, clock, record_load, table, rows, prefix, started
@@ -1570,6 +1574,7 @@ def run(a):
                 receipt,
                 lambda: ready("replacement", a.rows),
                 lambda: record_load("replacement", a.rows, 0, started, draining=True),
+                load_started=started,
             )
             if not lexical("replacement", last) or last not in search(
                 "replacement", packed

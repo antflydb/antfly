@@ -52,8 +52,16 @@ def clone(source, destination, expected):
     if shutil.disk_usage(destination).free < expected["bytes"] + 18 * 2**30:
         raise OSError("insufficient snapshot headroom")
     shutil.copytree(source, destination, symlinks=True, dirs_exist_ok=True)
-    if fingerprint(destination) != expected:
-        raise ValueError("snapshot content mismatch")
+    observed = fingerprint(destination)
+    if observed != expected:
+        # Only reread the stopped source on failure. A bad copy alone does
+        # not establish that the seed must be rebuilt.
+        original = fingerprint(source)
+        reason = "source drift" if original != expected else "copy mismatch"
+        raise ValueError(
+            f"snapshot content mismatch ({reason}) "
+            f"expected={expected} source={original} destination={observed}"
+        )
 
 
 def volume(container, state):
