@@ -5138,3 +5138,21 @@ allocate up to 1 MiB of scratch for cold immutable quantized entries
 (four lanes maximum). Small or warm isolated entries use the existing mapping.
 Verification still authenticates every privately read payload. This
 switch leaves live suffix publication and checkpoint selection unchanged.
+
+To test whether the patch windows complement refill of evicted postings,
+reuse the three verified localized profiles from the same executable.
+Run only the two missing combined trials.
+
+```bash
+bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/hot-combined" \
+  /dev/vda 254:0 layouts-combined "$out/hot.f32"
+python3 -B scripts/bench/summarize_hbc_nodes.py layouts-combined --localized \
+  "$out/hot-combined" "$out/hot-layouts" "$out/hot-layouts-refill" \
+  "$out/hot-layouts-window"
+```
+
+The report groups trials by the refill setting. Within each group the
+last two rows use patch windows. Compare both installation and reader
+drain, then inspect per-cycle search counts, maxima, device operations
+and warm latency. Treat identical ordered results and checkpoint boundaries
+as prerequisites for interpreting timing differences.

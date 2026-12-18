@@ -23,7 +23,7 @@ id=${4:?expected major:minor}
 profile=${5:-screen}
 [[ -x "$bin" && "$bin" = /* && "$dev" = /dev/* && "$id" =~ ^[0-9]+:[0-9]+$ ]] || exit 2
 case "$profile" in
-  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-window|layouts-wal)
+  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-window|layouts-combined|layouts-wal)
     sample=${6:?expected absolute public 1536-dimensional sample path}
     [[ "$sample" = /* && -f "$sample" ]] || exit 2
     [[ $(wc -c < "$sample") -eq 177733632 ]] || exit 2
@@ -40,7 +40,7 @@ if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
     printf '%s\n' control batched batched control >"$out/order"
   elif [[ "$profile" == layouts-quality ]]; then
     printf '%s\n' delta full >"$out/order"
-  elif [[ "$profile" == layouts-window ]]; then
+  elif [[ "$profile" == layouts-window || "$profile" == layouts-combined ]]; then
     printf '%s\n' window window >"$out/order"
   elif [[ "$profile" == layouts || "$profile" == layouts-refill ]]; then
     printf '%s\n' delta full full delta >"$out/order"
@@ -67,7 +67,7 @@ for arm in $(cat "$out/order"); do
     case "$arm" in
       control|delta|full) ;;
       batched) [[ "$profile" == layouts-wal ]] || exit 2 ;;
-      window) [[ "$profile" == layouts-window ]] || exit 2 ;;
+      window) [[ "$profile" == layouts-window || "$profile" == layouts-combined ]] || exit 2 ;;
       budget) budget=1 ;;
       cache) cache=1 ;;
       *) exit 2 ;;
@@ -84,7 +84,7 @@ for arm in $(cat "$out/order"); do
     elif [[ "$profile" != nodes ]]; then
       extra+=(-e ANTFLY_BENCH_HBC_EVICT_BASES=1)
     fi
-    if [[ "$profile" == layouts-refill ]]; then
+    if [[ "$profile" == layouts-refill || "$profile" == layouts-combined ]]; then
       extra+=(-e ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1)
     fi
     if [[ "$arm" == window ]]; then

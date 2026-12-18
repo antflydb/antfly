@@ -218,6 +218,12 @@ class TestCycles(unittest.TestCase):
                 append_windows(result, folder, folder)
             append_windows(result, folder, folder, comparison_build=True)
             self.assertEqual(result["trials"][-1]["binary_sha256"], "c" * 64)
+            with self.assertRaisesRegex(
+                ValueError, "pinned publication reader|refill_evicted"
+            ):
+                append_windows(
+                    dict(result, refill=True), folder, folder, comparison_build=True
+                )
             metrics["cycles"][0]["output_bytes"] += 1
             metrics["cycles"][1]["output_bytes"] -= 1
             with self.assertRaisesRegex(ValueError, "output size"):
