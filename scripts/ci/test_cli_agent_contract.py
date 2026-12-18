@@ -26,12 +26,12 @@ import contextlib
 import http.server
 import json
 import os
-import subprocess
 import struct
+import subprocess
 import tempfile
-import zlib
 import threading
 import time
+import zlib
 from pathlib import Path
 
 
@@ -55,8 +55,10 @@ def server(body, status=200, delay=0):
             self.send_header("Connection", "close")
             if status == 307:
                 self.send_header("Location", "/redirected")
-            self.end_headers()
-            self.wfile.write(encoded)
+            # The transport timeout test deliberately disconnects before headers.
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                self.end_headers()
+                self.wfile.write(encoded)
 
         do_POST = do_GET
         do_DELETE = do_GET
@@ -472,7 +474,143 @@ def check_review_regressions(binary):
             )
 
 
+def check_load_contract(binary):
+    records = [json.dumps({"id": str(i)}).encode() + b"\n" for i in range(7)]
+    content = b"".join(records)
+
+    def load(path, *args, data=None, url=None, agent=True, success=True):
+        result = subprocess.run(
+            [
+                binary,
+                "--agent" if agent else "--no-agent",
+                "load",
+                "--table",
+                "docs",
+                "--file",
+                str(path),
+                "--id-field",
+                "id",
+                "--strict",
+                *args,
+            ],
+            input=data,
+            env=environment(url),
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+        require((result.returncode == 0) == success, str(result.stderr))
+        if not success or not agent:
+            return result.stderr + result.stdout
+        receipt = lines(result.stdout)[-1]
+        stats = receipt["data"]["load"]
+        expected = "complete" if stats["complete"] else "partial"
+        require(receipt["execution"]["status"] == expected, str(receipt))
+        return stats
+
+    dry = ("--dry-run", "--size", "2")
+    for n, cap, count, reason in [
+        (7, 2, 4, "max_batches"),
+        (4, 2, 4, "eof"),
+        (4, 3, 4, "eof"),
+    ]:
+        for tail in (b"", b"\n"):
+            data = b"".join(records[:n]).rstrip(b"\n") + tail
+            stats = load(
+                "-",
+                *dry,
+                "--read-buffer-bytes",
+                "3",
+                "--max-batches",
+                str(cap),
+                data=data,
+            )
+            require(
+                stats["stop_reason"] == reason
+                and stats["loaded"] == count
+                and stats["lines_seen"] == count
+                and stats["complete"] == (count == n),
+                str(stats),
+            )
+    partial = load("-", *dry, "--max-batches", "2", data=content, agent=False)
+    require(
+        b"partial" in partial
+        and b"stop_reason=max_batches" in partial
+        and b"successful" not in partial,
+        str(partial),
+    )
+    for args in [("--batches", "2"), ("--batches=2",)]:
+        error = load("-", *args, data=content, success=False, agent=False)
+        require(b"--max-batches" in error, str(error))
+    load("-", "--resume", data=content, success=False)
+    load("-", *dry, "--max-batches", "0", data=content, success=False)
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "input.ndjson"
+        path.write_bytes(content * 40)
+        stats = load(path, *dry)
+        require(stats["complete"] and stats["batch_count"] == 140, str(stats))
+        path.write_bytes(content)
+        checkpoint = Path(directory) / "checkpoint.json"
+        # Trigger a flush before adding the next line. The checkpoint must
+        # cover only the acknowledged line even when the entire file was read.
+        flags = (
+            "--batch-bytes",
+            "20",
+            "--checkpoint",
+            str(checkpoint),
+            "--max-batches",
+            "2",
+        )
+        with server({"inserted": 1}) as (url, calls):
+            stats = load(path, *flags, url=url)
+            require(stats["lines_seen"] == 2 and not stats["complete"], str(stats))
+            require(len(calls) == 2, str(calls))
+        saved = checkpoint.read_bytes()
+        require(json.loads(saved)["offset"] == len(b"".join(records[:2])), str(saved))
+        with server({"error": "busy"}, 503) as (url, calls):
+            load(path, *flags, "--resume", url=url, success=False)
+            require(len(calls) == 1 and saved == checkpoint.read_bytes(), str(calls))
+        with server({"inserted": 1}) as (url, calls):
+            for total in (4, 6, 7):
+                stats = load(path, *flags, "--resume", url=url)
+                require(
+                    stats["committed"] == stats["batch_count"] == total
+                    and stats["batches_this_run"] == (1 if total == 7 else 2)
+                    and stats["complete"] == (total == 7),
+                    str(stats),
+                )
+            require(
+                [list(json.loads(call[2])["inserts"]) for call in calls]
+                == [[str(i)] for i in range(2, 7)],
+                str(calls),
+            )
+
+
+def check_sql_transport(binary):
+    args = ["--agent", "--deadline-ms", "40", "sql", "--statement", "SELECT 1"]
+    # The server used its budget, then delivered diagnostics during the grace period.
+    with server({"code": "DeadlineExceeded"}, 408, delay=0.12) as (url, calls):
+        result, _ = invoke(binary, args, environment(url))
+        require(result.returncode != 0 and len(calls) == 1, str(calls))
+        error = lines(result.stderr)[-1]["error"]
+        require(
+            error["http_status"] == 408
+            and error["diagnostic"]["code"] == "DeadlineExceeded",
+            str(error),
+        )
+    # Past the margin the transport must time out, without a replay.
+    with server(sql([["1"]]), delay=2) as (url, calls):
+        result, _ = invoke(binary, args, environment(url))
+        require(result.returncode != 0 and len(calls) == 1, str(calls))
+        require(
+            lines(result.stderr)[-1]["error"]["code"] == "Timeout", str(result.stderr)
+        )
+
+
 def run(binary):
+    check_load_contract(binary)
+    check_sql_transport(binary)
     report = []
     # Token counts are measured only when a tokenizer is installed. Never use a
     # byte/4 heuristic as if it measured an agent's end-to-end token use.

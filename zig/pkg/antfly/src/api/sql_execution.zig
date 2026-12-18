@@ -1079,6 +1079,14 @@ pub const Adapter = struct {
             if (self.column_page) |*page| page.deinit();
             self.column_page = null;
         }
+        fn countRows(ptr: *anyopaque) !?u64 {
+            const self: *ReadCursor = @ptrCast(@alignCast(ptr));
+            try self.adapter.context.ensureActive();
+            if (self.require_primary_digest) return null;
+            const count = try self.view.countRows();
+            try self.adapter.context.ensureActive();
+            return count;
+        }
         fn nextColumns(ptr: *anyopaque, _: std.mem.Allocator, limit: u32) !catalog.ColumnPage {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             // Mutation reads need per-row version/digest metadata, which the
@@ -1870,7 +1878,7 @@ pub const Adapter = struct {
         errdefer projection.deinit(alloc);
         const cursor = try alloc.create(ReadCursor);
         cursor.* = .{ .alloc = alloc, .adapter = self, .schema_version = table.schema_version, .require_primary_digest = request.include_primary_digest, .view = view, .projection = projection };
-        return .{ .ptr = cursor, .next = ReadCursor.next, .next_columns = if (request.include_primary_digest) null else ReadCursor.nextColumns, .close = ReadCursor.close };
+        return .{ .ptr = cursor, .next = ReadCursor.next, .count_rows = ReadCursor.countRows, .next_columns = if (request.include_primary_digest) null else ReadCursor.nextColumns, .close = ReadCursor.close };
     }
 
     const StatementRead = struct {
@@ -1992,7 +2000,7 @@ pub const Adapter = struct {
             const logical = try (system_catalog.Target{ .database = scope.database, .namespace = scope.namespace, .table = scope.name }).resourceNameAlloc(temporary);
             try observed.observeRanges(self.server.alloc, logical, bound_table, request.table.schema_version, guarded.owner_proofs);
             wrapper.* = .{ .alloc = alloc, .adapter = self, .schema_version = request.table.schema_version, .require_primary_digest = request.request.include_primary_digest, .view = view.*, .projection = wrapper.projection };
-            cursor.* = .{ .ptr = wrapper, .next = ReadCursor.next, .next_columns = if (request.request.include_primary_digest) null else ReadCursor.nextColumns, .close = StatementRead.borrowedClose };
+            cursor.* = .{ .ptr = wrapper, .next = ReadCursor.next, .count_rows = ReadCursor.countRows, .next_columns = if (request.request.include_primary_digest) null else ReadCursor.nextColumns, .close = StatementRead.borrowedClose };
             if (if (overlay_staged) self.staged else null) |staged| {
                 const row_filter = try http_server.resolveEffectiveRowFilterJson(temporary, self.identity.*, bound_table);
                 cursor.* = try @import("sql_session_overlay.zig").open(alloc, cursor.*, staged, request.table, query, row_filter);
@@ -2547,7 +2555,7 @@ pub const Adapter = struct {
                 try observed.observeRanges(self.server.alloc, logical, request.table.physical_name, request.table.schema_version, proofs);
             }
             wrapper.* = .{ .alloc = alloc, .adapter = self, .schema_version = request.table.schema_version, .require_primary_digest = request.request.include_primary_digest, .view = view, .projection = wrapper.projection };
-            cursor.* = .{ .ptr = wrapper, .next = ReadCursor.next, .next_columns = if (request.request.include_primary_digest) null else ReadCursor.nextColumns, .close = StatementRead.borrowedClose };
+            cursor.* = .{ .ptr = wrapper, .next = ReadCursor.next, .count_rows = ReadCursor.countRows, .next_columns = if (request.request.include_primary_digest) null else ReadCursor.nextColumns, .close = StatementRead.borrowedClose };
             if (if (overlay_staged) self.staged else null) |staged| {
                 const row_filter = try http_server.resolveEffectiveRowFilterJson(temporary, self.identity.*, request.table.physical_name);
                 var ordered = request.request;

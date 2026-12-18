@@ -19,7 +19,6 @@ const cli = @import("mod.zig");
 const hbs = @import("handlebars");
 
 const default_batch_size: usize = 1000;
-const default_max_batches: usize = 100;
 // A successful load must establish a visibility boundary for commands that
 // immediately inspect the table (notably `index wait`). Raft `propose` only
 // acknowledges acceptance, so the API default could let a subsequent status
@@ -140,7 +139,7 @@ const LoadOptions = struct {
     table_name: []const u8,
     file_path: []const u8,
     batch_size: usize = default_batch_size,
-    max_batches: usize = default_max_batches,
+    max_batches: ?usize = null,
     id_field: ?[]const u8 = null,
     id_template: ?[]const u8 = null,
     sync_level: ?antfly_client.types.SyncLevel = null,
@@ -155,6 +154,9 @@ const LoadOptions = struct {
 };
 
 const LoadStats = struct {
+    stop_reason: enum { eof, max_batches } = .eof,
+    batches_this_run: u64 = 0,
+    complete: bool = false,
     lines_seen: u64 = 0,
     loaded: u64 = 0,
     committed: u64 = 0,
@@ -254,6 +256,7 @@ const LineScanner = struct {
                     self.discarded_len = 0;
                     rest = rest[newline_index + 1 ..];
                     rest_offset += newline_index + 1;
+                    self.pending_base_offset = rest_offset;
                 } else {
                     self.discarded_len += rest.len;
                     return;
@@ -403,8 +406,8 @@ const LoadProcessor = struct {
     opts: LoadOptions,
     file_meta: FileMetadata,
     stats: LoadStats = .{},
-    last_committed_offset: u64 = 0,
-    last_committed_line: u64 = 0,
+    processed_offset: u64 = 0,
+    processed_line: u64 = 0,
     checkpoint_path: ?[]const u8 = null,
     batch: BatchBuilder,
     line_arena: std.heap.ArenaAllocator,
@@ -425,8 +428,8 @@ const LoadProcessor = struct {
             .client = client,
             .opts = opts,
             .file_meta = file_meta,
-            .last_committed_offset = if (start) |cp| cp.offset else 0,
-            .last_committed_line = if (start) |cp| cp.line_number else 0,
+            .processed_offset = if (start) |cp| cp.offset else 0,
+            .processed_line = if (start) |cp| cp.line_number else 0,
             .checkpoint_path = checkpoint_path,
             .batch = BatchBuilder.init(alloc),
             .line_arena = std.heap.ArenaAllocator.init(alloc),
@@ -436,6 +439,7 @@ const LoadProcessor = struct {
             processor.id_template = try hbs.Template.init(alloc, template_source);
         }
         if (start) |cp| {
+            processor.stats.lines_seen = cp.line_number;
             processor.stats.loaded = cp.loaded;
             processor.stats.committed = cp.committed;
             processor.stats.invalid_json = cp.invalid_json;
@@ -455,18 +459,18 @@ const LoadProcessor = struct {
     }
 
     fn handleLine(self: *LoadProcessor, line: Line) !void {
-        if (self.stopForBatchLimit() and self.batch.docs == 0) return;
+        if (self.stopForBatchLimit()) return error.LoadBatchLimitReached;
+        if (line.bytes.len != 0 and self.batch.shouldFlushBeforeAdd(line.bytes.len, self.opts)) {
+            try self.flushBatch();
+            // The triggering line belongs to the next invocation.
+            if (self.stopForBatchLimit()) return error.LoadBatchLimitReached;
+        }
         self.stats.lines_seen = line.line_number;
         if (line.bytes.len == 0) {
             self.stats.empty_line += 1;
-            self.last_committed_offset = line.end_offset;
-            self.last_committed_line = line.line_number;
+            self.processed_offset = line.end_offset;
+            self.processed_line = line.line_number;
             return;
-        }
-
-        if (self.batch.shouldFlushBeforeAdd(line.bytes.len, self.opts)) {
-            try self.flushBatch();
-            if (self.stopForBatchLimit()) return;
         }
 
         _ = self.line_arena.reset(.retain_capacity);
@@ -477,8 +481,8 @@ const LoadProcessor = struct {
             error.OutOfMemory => return err,
             else => {
                 self.stats.invalid_json += 1;
-                self.last_committed_offset = line.end_offset;
-                self.last_committed_line = line.line_number;
+                self.processed_offset = line.end_offset;
+                self.processed_line = line.line_number;
                 try self.checkErrorLimit();
                 return;
             },
@@ -487,8 +491,8 @@ const LoadProcessor = struct {
         const batch_alloc = self.batch.allocator();
         const doc_id = self.documentId(batch_alloc, .{ .object = parsed_for_id.map }, line.bytes) catch |err| switch (err) {
             error.BadDocumentId => {
-                self.last_committed_offset = line.end_offset;
-                self.last_committed_line = line.line_number;
+                self.processed_offset = line.end_offset;
+                self.processed_line = line.line_number;
                 return;
             },
             else => return err,
@@ -503,8 +507,8 @@ const LoadProcessor = struct {
             error.OutOfMemory => return err,
             else => {
                 self.stats.invalid_json += 1;
-                self.last_committed_offset = line.end_offset;
-                self.last_committed_line = line.line_number;
+                self.processed_offset = line.end_offset;
+                self.processed_line = line.line_number;
                 try self.checkErrorLimit();
                 return;
             },
@@ -515,8 +519,8 @@ const LoadProcessor = struct {
             self.stats.loaded += 1;
         }
         self.batch.bytes += line.bytes.len + doc_id.len;
-        self.last_committed_offset = line.end_offset;
-        self.last_committed_line = line.line_number;
+        self.processed_offset = line.end_offset;
+        self.processed_line = line.line_number;
 
         if (self.batch.docs >= self.opts.batch_size or self.batch.bytes >= self.opts.batch_bytes) {
             try self.flushBatch();
@@ -524,10 +528,11 @@ const LoadProcessor = struct {
     }
 
     fn handleTooLong(self: *LoadProcessor, line: TooLongLine) !void {
+        if (self.stopForBatchLimit()) return error.LoadBatchLimitReached;
         self.stats.lines_seen = line.line_number;
         self.stats.too_long += 1;
-        self.last_committed_offset = line.end_offset;
-        self.last_committed_line = line.line_number;
+        self.processed_offset = line.end_offset;
+        self.processed_line = line.line_number;
         try self.checkErrorLimit();
     }
 
@@ -582,12 +587,13 @@ const LoadProcessor = struct {
     }
 
     fn stopForBatchLimit(self: *const LoadProcessor) bool {
-        return self.stats.batch_count >= self.opts.max_batches;
+        const limit = self.opts.max_batches orelse return false;
+        return self.stats.batches_this_run >= limit;
     }
 
     fn flushBatch(self: *LoadProcessor) !void {
         if (self.batch.docs == 0) return;
-        if (self.stopForBatchLimit()) return;
+        if (self.stopForBatchLimit()) return error.LoadBatchLimitReached;
 
         if (!self.opts.dry_run) {
             var resp = try self.client.?.batch(self.opts.table_name, .{
@@ -604,6 +610,7 @@ const LoadProcessor = struct {
 
         self.stats.sent += @intCast(self.batch.docs);
         self.stats.batch_count += 1;
+        self.stats.batches_this_run += 1;
         cli.output.notice("Batch {d}: loaded {d} items (total loaded: {d}, rejected: {d})\n", .{
             self.stats.batch_count,
             self.batch.docs,
@@ -622,8 +629,8 @@ const LoadProcessor = struct {
             .id_field = self.opts.id_field,
             .id_template = self.opts.id_template,
             .sync_level = syncLevelName(effectiveLoadSyncLevel(self.opts.sync_level)),
-            .offset = self.last_committed_offset,
-            .line_number = self.last_committed_line,
+            .offset = self.processed_offset,
+            .line_number = self.processed_line,
             .loaded = self.stats.loaded,
             .committed = self.stats.committed,
             .invalid_json = self.stats.invalid_json,
@@ -653,7 +660,7 @@ const LoadOption = enum {
     table,
     file,
     size,
-    batches,
+    max_batches,
     id_field,
     id_template,
     sync_level,
@@ -672,7 +679,7 @@ fn loadOption(arg: []const u8) ?LoadOption {
     if (std.mem.eql(u8, arg, "--table") or std.mem.eql(u8, arg, "-t")) return .table;
     if (std.mem.eql(u8, arg, "--file") or std.mem.eql(u8, arg, "-f")) return .file;
     if (std.mem.eql(u8, arg, "--size")) return .size;
-    if (std.mem.eql(u8, arg, "--batches")) return .batches;
+    if (std.mem.eql(u8, arg, "--max-batches")) return .max_batches;
     if (std.mem.eql(u8, arg, "--id-field")) return .id_field;
     if (std.mem.eql(u8, arg, "--id-template")) return .id_template;
     if (std.mem.eql(u8, arg, "--sync-level")) return .sync_level;
@@ -692,7 +699,7 @@ const LoadOptionValues = struct {
     table_name: ?[]const u8 = null,
     file_path: ?[]const u8 = null,
     batch_size: usize = default_batch_size,
-    max_batches: usize = default_max_batches,
+    max_batches: ?usize = null,
     id_field: ?[]const u8 = null,
     id_template: ?[]const u8 = null,
     sync_level: ?antfly_client.types.SyncLevel = null,
@@ -710,10 +717,12 @@ const LoadConflict = enum {
     id_selector,
     checkpoint_disabled,
     resume_without_checkpoint,
+    stdin_checkpoint,
     error_policy,
 };
 
 const LoadParseIssue = union(enum) {
+    legacy_batches,
     missing_value: []const u8,
     duplicate: []const u8,
     unknown: []const u8,
@@ -735,6 +744,7 @@ fn takeLoadOptionValue(args: *std.process.Args.Iterator, flag: []const u8) union
     // swallowing --dry-run can turn a validation-only invocation into a write.
     // Values that intentionally begin with '-' can be expressed with an
     // explicit relative path (for example ./--input.jsonl).
+    if (std.mem.eql(u8, raw, "-") and loadOption(flag) == .file) return .{ .value = raw };
     if (std.mem.startsWith(u8, raw, "-")) return .{ .issue = .{ .missing_value = flag } };
     return .{ .value = raw };
 }
@@ -745,6 +755,7 @@ fn parseLoadOptionsIterator(iterator: std.process.Args.Iterator) LoadParseResult
     var seen = std.EnumSet(LoadOption).empty;
 
     while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--batches") or std.mem.startsWith(u8, arg, "--batches=")) return .{ .issue = .legacy_batches };
         const option = loadOption(arg) orelse return .{ .issue = .{ .unknown = arg } };
         if (seen.contains(option)) return .{ .issue = .{ .duplicate = arg } };
         seen.insert(option);
@@ -771,7 +782,7 @@ fn parseLoadOptionsIterator(iterator: std.process.Args.Iterator) LoadParseResult
                 };
                 values.sync_level = parseSyncLevel(raw) orelse return .{ .issue = .{ .invalid_sync_level = raw } };
             },
-            .size, .batches, .read_buffer_bytes, .max_line_bytes, .batch_bytes => {
+            .size, .max_batches, .read_buffer_bytes, .max_line_bytes, .batch_bytes => {
                 const raw = switch (takeLoadOptionValue(&args, arg)) {
                     .value => |value| value,
                     .issue => |issue| return .{ .issue = issue },
@@ -781,7 +792,7 @@ fn parseLoadOptionsIterator(iterator: std.process.Args.Iterator) LoadParseResult
                 if (parsed == 0) return .{ .issue = .{ .non_positive = .{ .flag = arg, .value = raw } } };
                 switch (option) {
                     .size => values.batch_size = parsed,
-                    .batches => values.max_batches = parsed,
+                    .max_batches => values.max_batches = parsed,
                     .read_buffer_bytes => values.read_buffer_bytes = parsed,
                     .max_line_bytes => values.max_line_bytes = parsed,
                     .batch_bytes => values.batch_bytes = parsed,
@@ -809,6 +820,10 @@ fn parseLoadOptionsIterator(iterator: std.process.Args.Iterator) LoadParseResult
     if (seen.contains(.strict) and seen.contains(.max_errors)) return .{ .issue = .{ .conflict = .error_policy } };
     const table_name = values.table_name orelse return .{ .issue = .{ .missing_required = "--table" } };
     const file_path = values.file_path orelse return .{ .issue = .{ .missing_required = "--file" } };
+    if (isStdin(file_path)) {
+        if (values.resume_load or values.checkpoint_path != null) return .{ .issue = .{ .conflict = .stdin_checkpoint } };
+        values.checkpoint_enabled = false;
+    }
 
     return .{ .value = .{
         .table_name = table_name,
@@ -831,6 +846,7 @@ fn parseLoadOptionsIterator(iterator: std.process.Args.Iterator) LoadParseResult
 
 fn fatalLoadParseIssue(issue: LoadParseIssue) noreturn {
     switch (issue) {
+        .legacy_batches => cli.argumentError("--batches was ambiguous and has been removed. Use --max-batches N to limit this invocation or omit it to load through EOF", .{}),
         .missing_value => |flag| cli.argumentError("{s} requires a value", .{flag}),
         .duplicate => |flag| cli.argumentError("{s} may only be provided once", .{flag}),
         .unknown => |flag| cli.argumentError("unknown load flag: {s}", .{flag}),
@@ -841,6 +857,7 @@ fn fatalLoadParseIssue(issue: LoadParseIssue) noreturn {
         .conflict => |conflict| switch (conflict) {
             .id_selector => cli.argumentError("--id-field and --id-template are mutually exclusive", .{}),
             .checkpoint_disabled => cli.argumentError("--checkpoint cannot be used with --no-checkpoint", .{}),
+            .stdin_checkpoint => cli.argumentError("stdin cannot be checkpointed or resumed. Use a regular file", .{}),
             .resume_without_checkpoint => cli.argumentError("--resume cannot be used with --no-checkpoint", .{}),
             .error_policy => cli.argumentError("use only one of --strict or --max-errors", .{}),
         },
@@ -891,6 +908,36 @@ fn syncLevelName(level: antfly_client.types.SyncLevel) []const u8 {
     };
 }
 
+fn isStdin(path: []const u8) bool {
+    return std.mem.eql(u8, path, "-") or std.mem.eql(u8, path, "/dev/stdin");
+}
+
+fn readLoadInput(processor: *LoadProcessor, reader: *std.Io.Reader) !void {
+    var offset = processor.processed_offset;
+    var scanner = LineScanner.init(processor.alloc, processor.opts.max_line_bytes, offset, processor.processed_line + 1);
+    defer scanner.deinit();
+    const buffer = try processor.alloc.alloc(u8, processor.opts.read_buffer_bytes);
+    defer processor.alloc.free(buffer);
+
+    while (true) {
+        // A cap reached exactly at EOF is complete. Check buffered bytes
+        // first, then probe for just one byte, including on a pipe.
+        const capped = processor.stopForBatchLimit();
+        if (capped and offset > processor.processed_offset) return error.LoadBatchLimitReached;
+        var slices = [_][]u8{if (capped) buffer[0..1] else buffer};
+        const n = reader.readVec(&slices) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n == 0) continue;
+        if (capped) return error.LoadBatchLimitReached;
+        try scanner.feed(buffer[0..n], offset, processor);
+        offset += n;
+    }
+    try scanner.finish(processor);
+    try processor.flushBatch();
+}
+
 fn runLoad(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -898,7 +945,8 @@ fn runLoad(
     opts: LoadOptions,
     checkpoint_path: ?[]const u8,
 ) !LoadStats {
-    const file_meta = try statFile(io, opts.file_path);
+    const stdin = isStdin(opts.file_path);
+    const file_meta: FileMetadata = if (stdin) .{ .size = 0, .mtime_ns = 0 } else try statFile(io, opts.file_path);
     var checkpoint_parsed: ?std.json.Parsed(LoadCheckpoint) = null;
     defer if (checkpoint_parsed) |parsed| parsed.deinit();
 
@@ -910,39 +958,29 @@ fn runLoad(
     } else null;
 
     const start_offset = if (checkpoint) |cp| cp.offset else 0;
-    const start_line = if (checkpoint) |cp| cp.line_number + 1 else 1;
-
-    const file = if (std.fs.path.isAbsolute(opts.file_path))
+    const file = if (stdin)
+        std.Io.File.stdin()
+    else if (std.fs.path.isAbsolute(opts.file_path))
         try std.Io.Dir.openFileAbsolute(io, opts.file_path, .{})
     else
         try std.Io.Dir.cwd().openFile(io, opts.file_path, .{});
-    defer file.close(io);
+    defer if (!stdin) file.close(io);
 
-    var reader = file.reader(io, &.{});
-    try reader.seekTo(start_offset);
-
+    var reader = if (stdin) file.readerStreaming(io, &.{}) else file.reader(io, &.{});
+    if (start_offset != 0) try reader.seekTo(start_offset);
     var processor = try LoadProcessor.init(allocator, io, client, opts, file_meta, checkpoint_path, checkpoint);
     defer processor.deinit();
 
-    var scanner = LineScanner.init(allocator, opts.max_line_bytes, start_offset, start_line);
-    defer scanner.deinit();
-
-    const read_buf = try allocator.alloc(u8, opts.read_buffer_bytes);
-    defer allocator.free(read_buf);
-
-    var offset = start_offset;
-    while (!processor.stopForBatchLimit()) {
-        const n = try reader.interface.readSliceShort(read_buf);
-        if (n == 0) break;
-        try scanner.feed(read_buf[0..n], offset, &processor);
-        offset += n;
-    }
-    if (!processor.stopForBatchLimit()) try scanner.finish(&processor);
-    try processor.flushBatch();
-
+    readLoadInput(&processor, &reader.interface) catch |err| switch (err) {
+        error.LoadBatchLimitReached => processor.stats.stop_reason = .max_batches,
+        else => return err,
+    };
+    processor.stats.complete = processor.stats.stop_reason == .eof and processor.stats.rejected() == 0;
     cli.output.notice(
-        "Bulk load command successful. loaded={d} committed={d} sent={d} rejected={d} invalid_json={d} bad_id={d} too_long={d} empty={d} duplicate_in_batch={d}\n",
+        "Bulk load {s}. stop_reason={s} loaded={d} committed={d} sent={d} rejected={d} invalid_json={d} bad_id={d} too_long={d} empty={d} duplicate_in_batch={d}\n",
         .{
+            if (processor.stats.complete) "command successful" else "partial",
+            @tagName(processor.stats.stop_reason),
             processor.stats.loaded,
             processor.stats.committed,
             processor.stats.sent,
@@ -959,7 +997,7 @@ fn runLoad(
         defer cli.output.context = previous;
         cli.output.context = .{
             .scope = .operation,
-            .execution = if (processor.stats.rejected() == 0) .complete else .partial,
+            .execution = if (processor.stats.complete) .complete else .partial,
         };
         try cli.writeJson(allocator, io, .{
             .load = processor.stats,
@@ -1162,6 +1200,7 @@ test "line scanner handles split lines crlf final line and long lines" {
     const Sink = struct {
         lines: std.ArrayListUnmanaged([]u8) = .empty,
         too_long: u64 = 0,
+        last_end: u64 = 0,
 
         pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
             for (self.lines.items) |line| allocator.free(line);
@@ -1169,6 +1208,7 @@ test "line scanner handles split lines crlf final line and long lines" {
         }
 
         fn handleLine(self: *@This(), line: Line) !void {
+            self.last_end = line.end_offset;
             try self.lines.append(alloc, try alloc.dupe(u8, line.bytes));
         }
 
@@ -1185,7 +1225,10 @@ test "line scanner handles split lines crlf final line and long lines" {
     try scanner.feed("ab", 0, &sink);
     try scanner.feed("c\r\nde", 2, &sink);
     try scanner.feed("f\n012345", 7, &sink);
-    try scanner.feed("678\nz", 14, &sink);
+    // Enter discard mode before the newline. The next record must still
+    // checkpoint at its absolute byte position, including discarded bytes.
+    try scanner.feed("67", 15, &sink);
+    try scanner.feed("8\nz", 17, &sink);
     try scanner.finish(&sink);
 
     try std.testing.expectEqual(@as(usize, 3), sink.lines.items.len);
@@ -1193,6 +1236,7 @@ test "line scanner handles split lines crlf final line and long lines" {
     try std.testing.expectEqualStrings("def", sink.lines.items[1]);
     try std.testing.expectEqualStrings("z", sink.lines.items[2]);
     try std.testing.expectEqual(@as(u64, 1), sink.too_long);
+    try std.testing.expectEqual(@as(u64, 20), sink.last_end);
 }
 
 test "load processor allocates parsed strings independent of streaming buffer" {
@@ -1271,20 +1315,20 @@ test "load processor advances resume cursor for tolerated rejected and empty lin
     defer processor.deinit();
 
     try processor.handleLine(.{ .bytes = "{\"id\":\"ok\",\"v\":1}", .line_number = 1, .start_offset = 0, .end_offset = 17 });
-    try std.testing.expectEqual(@as(u64, 17), processor.last_committed_offset);
-    try std.testing.expectEqual(@as(u64, 1), processor.last_committed_line);
+    try std.testing.expectEqual(@as(u64, 17), processor.processed_offset);
+    try std.testing.expectEqual(@as(u64, 1), processor.processed_line);
 
     try processor.handleLine(.{ .bytes = "{", .line_number = 2, .start_offset = 18, .end_offset = 20 });
-    try std.testing.expectEqual(@as(u64, 20), processor.last_committed_offset);
-    try std.testing.expectEqual(@as(u64, 2), processor.last_committed_line);
+    try std.testing.expectEqual(@as(u64, 20), processor.processed_offset);
+    try std.testing.expectEqual(@as(u64, 2), processor.processed_line);
 
     try processor.handleLine(.{ .bytes = "{\"id\":7}", .line_number = 3, .start_offset = 21, .end_offset = 29 });
-    try std.testing.expectEqual(@as(u64, 29), processor.last_committed_offset);
-    try std.testing.expectEqual(@as(u64, 3), processor.last_committed_line);
+    try std.testing.expectEqual(@as(u64, 29), processor.processed_offset);
+    try std.testing.expectEqual(@as(u64, 3), processor.processed_line);
 
     try processor.handleLine(.{ .bytes = "", .line_number = 4, .start_offset = 30, .end_offset = 31 });
-    try std.testing.expectEqual(@as(u64, 31), processor.last_committed_offset);
-    try std.testing.expectEqual(@as(u64, 4), processor.last_committed_line);
+    try std.testing.expectEqual(@as(u64, 31), processor.processed_offset);
+    try std.testing.expectEqual(@as(u64, 4), processor.processed_line);
     try std.testing.expectEqual(@as(u64, 1), processor.stats.invalid_json);
     try std.testing.expectEqual(@as(u64, 1), processor.stats.bad_id);
     try std.testing.expectEqual(@as(u64, 1), processor.stats.empty_line);
@@ -1312,7 +1356,7 @@ test "load processor handles duplicate ids as last write wins without inflating 
     try std.testing.expectEqual(@as(usize, 1), processor.batch.docs);
     try std.testing.expectEqual(@as(u64, 1), processor.stats.duplicate_in_batch);
     try std.testing.expectEqual(@as(u64, 0), processor.stats.rejected());
-    try std.testing.expectEqual(@as(u64, 37), processor.last_committed_offset);
+    try std.testing.expectEqual(@as(u64, 37), processor.processed_offset);
     const doc = processor.batch.inserts.map.get("dup").?;
     try std.testing.expectEqual(@as(i64, 2), doc.map.get("v").?.integer);
 }
@@ -1540,8 +1584,7 @@ test "dry-run load streams boundary-straddling ndjson without bogus invalid json
     const stats = try runLoad(alloc, io, null, .{
         .table_name = "docs",
         .file_path = path,
-        .batch_size = 37,
-        .max_batches = 1000,
+        .batch_size = 17,
         .id_field = "id",
         .read_buffer_bytes = 31,
         .max_line_bytes = 1024,
@@ -1550,6 +1593,8 @@ test "dry-run load streams boundary-straddling ndjson without bogus invalid json
         .dry_run = true,
     }, null);
 
+    try std.testing.expect(stats.complete);
+    try std.testing.expect(stats.batch_count > 100);
     try std.testing.expectEqual(@as(u64, 2000), stats.loaded);
     try std.testing.expectEqual(@as(u64, 2000), stats.sent);
     try std.testing.expectEqual(@as(u64, 0), stats.committed);
