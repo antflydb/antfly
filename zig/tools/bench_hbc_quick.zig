@@ -531,6 +531,13 @@ pub fn main(init: std.process.Init) !void {
     if (quality and !mixed) return error.ExpectedMixed;
     // Isolate the initial full checkpoint from the measured delta. Change
     // the manager only before attaching it or after joining the full job.
+    const cycles = if (std.c.getenv("ANTFLY_BENCH_HBC_CYCLES")) |raw|
+        try std.fmt.parseInt(usize, std.mem.span(raw), 10)
+    else
+        1;
+    if (cycles == 0 or cycles > suffix / 128 or suffix % (128 * cycles) != 0) return error.InvalidCycles;
+    if (cycles > 1 and only_search) return error.ExpectedCheckpointComparison;
+    const cycle_rows = suffix / cycles;
     const normal_edges = resources.dense_scan_edges;
     const seed_override = std.c.getenv("ANTFLY_BENCH_HBC_SEED_EDGES");
     if (seed_override) |raw| {
@@ -555,10 +562,31 @@ pub fn main(init: std.process.Init) !void {
         try apply(&idx, items[0..prefix], prefix, null);
         try checkpoint(&idx, true, null, times);
         if (seed_override != null) resources.dense_scan_edges = normal_edges;
-        if (quality) {
+        if (quality and cycles > 1) {
+            // Keep the exhaustive oracle and forced consolidation outside timed trials.
+            for (0..cycles) |cycle| {
+                const boundary = prefix + cycle * cycle_rows;
+                const through = boundary + cycle_rows;
+                var offset = boundary;
+                while (offset < through) : (offset += 128)
+                    try apply(&idx, items[offset..][0..128], offset + 128, null);
+                const fragmented = try collect(&idx, through);
+                try checkpoint(&idx, false, null, times);
+                const published = try collect(&idx, through);
+                if (!std.meta.eql(fragmented, published)) return error.ChangedOrder;
+                std.debug.print("quick_quality through={} ordered_hash={x}\n", .{ through, std.hash.Wyhash.hash(0, std.mem.asBytes(&published)) });
+                if (through == items.len) {
+                    try reportRecall("published", data, &published, alloc, false);
+                    try settle(&idx, through);
+                    settled = try collect(&idx, through);
+                    if (!std.meta.eql(published, settled)) return error.ChangedOrder;
+                    try reportRecall("settled", data, &settled, alloc, false);
+                }
+            }
+        } else if (quality) {
             settled = try lifecycle(&idx, init.io, items, data, alloc);
         } else {
-            const base = try ranking(&idx);
+            var base = try ranking(&idx);
             try src.probe(&idx, base, "before");
             if (track) meter.sample("ready");
             try steady(&idx, base, "before", times[0..samples]);
@@ -569,63 +597,73 @@ pub fn main(init: std.process.Init) !void {
                 if (std.c.getenv("ANTFLY_BENCH_HBC_BATCH_TRACE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false
             else
                 false;
-            const traces = try alloc.alloc(BatchTrace, if (trace_enabled) suffix / 128 else 0);
-            defer alloc.free(traces);
-            try src.drop();
-            const incoming = try src.sample();
-            const loads = src.loads.load(.monotonic);
-            const capture_start = now();
-            {
-                var reader: Reader = undefined;
-                if (mixed) reader = .{ .snapshot = idx.captureQuerySnapshot() orelse return error.MissingSnapshot, .expected = base, .latency = Latency.init(times) };
-                defer if (mixed) reader.snapshot.deinit();
-                if (mixed and reader.snapshot.sourceSequence() != prefix) return error.InvalidBoundary;
-                var task = if (mixed) try init.io.concurrent(Reader.run, .{&reader}) else null;
-                defer if (task) |*f| {
-                    reader.stop.store(true, .release);
-                    f.await(init.io) catch {};
-                };
-                if (mixed) while (!reader.started.load(.acquire)) {
-                    std.atomic.spinLoopHint();
-                };
-                var batches: [65536 / 128]u64 = undefined;
-                const started = now();
-                var offset: usize = prefix;
-                while (offset < items.len) : (offset += 128) {
-                    const batch_start = now();
-                    try apply(&idx, items[offset..][0..128], offset + 128, if (trace_enabled) &traces[(offset - prefix) / 128] else null);
-                    batches[(offset - prefix) / 128] = now() - batch_start;
+            for (0..cycles) |cycle| {
+                const boundary = prefix + cycle * cycle_rows;
+                if (cycles > 1) std.debug.print("quick_cycle start={} rows={}\n", .{ boundary, cycle_rows });
+                const traces = try alloc.alloc(BatchTrace, if (trace_enabled) cycle_rows / 128 else 0);
+                defer alloc.free(traces);
+                try src.drop();
+                const incoming = try src.sample();
+                const loads = src.loads.load(.monotonic);
+                const capture_start = now();
+                {
+                    var reader: Reader = undefined;
+                    if (mixed) reader = .{ .snapshot = idx.captureQuerySnapshot() orelse return error.MissingSnapshot, .expected = base, .latency = Latency.init(times) };
+                    defer if (mixed) reader.snapshot.deinit();
+                    if (mixed and reader.snapshot.sourceSequence() != boundary) return error.InvalidBoundary;
+                    var task = if (mixed) try init.io.concurrent(Reader.run, .{&reader}) else null;
+                    defer if (task) |*f| {
+                        reader.stop.store(true, .release);
+                        f.await(init.io) catch {};
+                    };
+                    if (mixed) while (!reader.started.load(.acquire)) {
+                        std.atomic.spinLoopHint();
+                    };
+                    var batches: [65536 / 128]u64 = undefined;
+                    const started = now();
+                    var offset: usize = boundary;
+                    while (offset < boundary + cycle_rows) : (offset += 128) {
+                        const batch_start = now();
+                        try apply(&idx, items[offset..][0..128], offset + 128, if (trace_enabled) &traces[(offset - boundary) / 128] else null);
+                        batches[(offset - boundary) / 128] = now() - batch_start;
+                    }
+                    const end = now();
+                    if (task) |*f| {
+                        reader.stop.store(true, .release);
+                        const result = f.await(init.io);
+                        task = null;
+                        try result;
+                        if (reader.latency.n == 0) return error.NoOverlap;
+                        reader.latency.report("ingest");
+                    }
+                    stats("write_batch", batches[0 .. cycle_rows / 128]);
+                    std.debug.print("quick_ingest rows={} ns={} rows_s={}\n", .{ cycle_rows, end - started, cycle_rows * std.time.ns_per_s / @max(1, end - started) });
                 }
-                const end = now();
-                if (task) |*f| {
-                    reader.stop.store(true, .release);
-                    const result = f.await(init.io);
-                    task = null;
-                    try result;
-                    if (reader.latency.n == 0) return error.NoOverlap;
-                    reader.latency.report("ingest");
+                if (mapped) try src.report("capture", incoming, now() - capture_start, loads, false);
+                for (traces, 0..) |trace, i| trace.report(i);
+                if (track) meter.sample("inserted");
+                try memory(init.io, "inserted");
+                final = try ranking(&idx);
+                try src.probe(&idx, final, "fragmented");
+                try steady(&idx, final, "fragmented", times[0..samples]);
+                if (track) meter.sample("fragmented");
+                try memory(init.io, "fragmented");
+                const consolidation = try src.sample();
+                const prior_loads = src.loads.load(.monotonic);
+                const begin = now();
+                try checkpoint(&idx, false, if (mixed) final else null, times);
+                if (mapped) try src.report("checkpoint", consolidation, now() - begin, prior_loads, false);
+                try src.probe(&idx, final, "published");
+                try steady(&idx, final, "published", times[0..samples]);
+                if (track) meter.sample("published");
+                try memory(init.io, "published");
+                if (cycles > 1) {
+                    const seq = boundary + cycle_rows;
+                    if (idx.experimentalPostingDurableAppliedSequence() != seq or idx.stats().active_count != seq) return error.WrongSequence;
+                    std.debug.print("quick_cycle end={} ordered_hash={x}\n", .{ seq, std.hash.Wyhash.hash(0, std.mem.asBytes(&final)) });
+                    base = final;
                 }
-                stats("write_batch", batches[0 .. suffix / 128]);
-                std.debug.print("quick_ingest rows={} ns={} rows_s={}\n", .{ suffix, end - started, suffix * std.time.ns_per_s / @max(1, end - started) });
             }
-            if (mapped) try src.report("capture", incoming, now() - capture_start, loads, false);
-            for (traces, 0..) |trace, i| trace.report(i);
-            if (track) meter.sample("inserted");
-            try memory(init.io, "inserted");
-            final = try ranking(&idx);
-            try src.probe(&idx, final, "fragmented");
-            try steady(&idx, final, "fragmented", times[0..samples]);
-            if (track) meter.sample("fragmented");
-            try memory(init.io, "fragmented");
-            const consolidation = try src.sample();
-            const prior_loads = src.loads.load(.monotonic);
-            const begin = now();
-            try checkpoint(&idx, false, if (mixed) final else null, times);
-            if (mapped) try src.report("checkpoint", consolidation, now() - begin, prior_loads, false);
-            try src.probe(&idx, final, "published");
-            try steady(&idx, final, "published", times[0..samples]);
-            if (track) meter.sample("published");
-            try memory(init.io, "published");
         }
     }
     const restart = now();

@@ -1,0 +1,202 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Validate repeated HBC publication and summarize one observation per trial."""
+
+import hashlib
+from pathlib import Path
+import re
+from statistics import median
+import sys
+
+from summarize_hbc_edges import paired_interval, paired_order
+
+
+def one(lines, pattern):
+    matches = [m for line in lines if (m := re.fullmatch(pattern, line))]
+    if len(matches) != 1:
+        raise ValueError(f"expected one {pattern}")
+    return matches[0]
+
+
+def parse(text, arm):
+    parts = text.split("quick_cycle start=")
+    if len(parts) != 4:
+        raise ValueError("expected three cycles")
+    header = parts[0].splitlines()
+    one(header, r"\d+:\d+ .*riops=300 .*")
+    cpu = one(header, r"quota=(\d+) period=(\d+)")
+    if not int(cpu[2]) or int(cpu[1]) != 4 * int(cpu[2]):
+        raise ValueError("expected four CPUs")
+    one(header, "memory_limit=8589934592")
+    one(header, "quick_allocator process=true")
+    one(
+        header,
+        rf"(?:quick_edges seed=false delta={str(bool(arm)).lower()}|delta_policy={arm})",
+    )
+    one(
+        header,
+        r"info: dense posting checkpoint published .*kind=full .* edge_hint_bytes=0 .*",
+    )
+    stamps = []
+    metrics = []
+    for i, part in enumerate(parts[1:]):
+        lines = part.splitlines()
+        start = 4096 + 8192 * i
+        if lines[0] != f"{start} rows=8192":
+            raise ValueError("unexpected boundary")
+        end = start + 8192
+        stamps.append(one(lines, rf"quick_cycle end={end} ordered_hash=([0-9a-f]+)")[1])
+        checkpoint = one(
+            lines,
+            rf"info: dense posting checkpoint published .*sequence={end} bytes=(\d+) kind=delta .* edge_hint_bytes=(\d+) .*",
+        )
+        if bool(int(checkpoint[2])) != bool(arm):
+            raise ValueError("wrong retention policy")
+        row = {"output bytes": int(checkpoint[1])}
+        for phase in (
+            "write_batch",
+            "ingest",
+            "fragmented",
+            "consolidating",
+            "published",
+        ):
+            stat = one(
+                lines, rf"quick phase={phase} queries=([1-9]\d*) p95_us=(\d+) .*"
+            )
+            expected = {"write_batch": 64, "fragmented": 2048, "published": 2048}.get(
+                phase
+            )
+            if expected and int(stat[1]) != expected:
+                raise ValueError(f"short {phase}")
+            row[phase + " p95 us"] = int(stat[2])
+        cpu = one(lines, r"quick_cpu phase=published queries=2048 cpu_ns=([1-9]\d*)")
+        row["published CPU us/query"] = int(cpu[1]) / 2048000
+        for stage in ("capture", "checkpoint"):
+            io = one(
+                lines,
+                rf"quick_io stage={stage} elapsed_ns=(\d+) loads=\d+ reads=(\d+) read_bytes=\d+ writes=\d+ written_bytes=(\d+)",
+            )
+            row[stage + " ms"] = int(io[1]) / 1e6
+            row[stage + " reads"] = int(io[2])
+            row[stage + " written"] = int(io[3])
+        row["insert ns"] = int(
+            one(lines, r"quick_ingest rows=8192 ns=(\d+) rows_s=\d+")[1]
+        )
+        row["anon MiB"] = (
+            int(one(lines, r"quick_memory phase=published .* anon_kib=(\d+) .*")[1])
+            / 1024
+        )
+        metrics.append(row)
+    one(lines, "oom_kill 0")
+    reopen = one(lines, rf"quick_reopen_and_search_us=(\d+) ordered_hash={stamps[-1]}")
+    total = {
+        key: sum(m[key] for m in metrics)
+        for key in (
+            "checkpoint reads",
+            "capture reads",
+            "checkpoint ms",
+            "capture ms",
+            "output bytes",
+            "checkpoint written",
+            "capture written",
+        )
+    }
+    total["inserts/s"] = 24576e9 / sum(m["insert ns"] for m in metrics)
+    total["next inserts/s"] = 16384e9 / sum(m["insert ns"] for m in metrics[1:])
+    total["incl checkpoint/s"] = 24576e3 / (
+        total["capture ms"] + total["checkpoint ms"]
+    )
+    total["reopen ms"] = int(reopen[1]) / 1000
+    total["peak MiB"] = int(one(lines, r"peak_bytes=(\d+)")[1]) / 2**20
+    for i, m in enumerate(metrics, 1):
+        for key in (
+            "write_batch p95 us",
+            "ingest p95 us",
+            "fragmented p95 us",
+            "consolidating p95 us",
+            "published p95 us",
+            "published CPU us/query",
+            "anon MiB",
+            "checkpoint reads",
+            "capture reads",
+        ):
+            total[f"{i} {key}"] = m[key]
+    return stamps, total
+
+
+def summarize(folder):
+    manifest = {}
+    for line in (folder / "SHA256SUMS").read_text().splitlines():
+        digest, name = line.split(None, 1)
+        if name in manifest:
+            raise ValueError("duplicate entry")
+        manifest[name] = digest
+
+    def read(name):
+        data = (folder / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != manifest.get(name):
+            raise ValueError(f"invalid checksum for {name}")
+        return data.decode()
+
+    if not re.fullmatch(r"[0-9a-f]{64}  .+", read("binary.sha256").strip()):
+        raise ValueError("invalid binary identity")
+    schedule = read("order")
+    order = tuple(map(int, schedule.split()))
+    if len(order) == 8:
+        if order[::2].count(1) != 2 or any(
+            {a, b} != {0, 1} for a, b in zip(order[::2], order[1::2])
+        ):
+            raise ValueError("unbalanced screen")
+    else:
+        paired_order(schedule)
+    receipts = [read(f"{i}-{arm}.log") for i, arm in enumerate(order, 1)]
+    if len({"delta_policy=" in text for text in receipts}) != 1:
+        raise ValueError("mixed driver and engine policy")
+    series = [parse(text, arm) for text, arm in zip(receipts, order)]
+    if len({row["output bytes"] for _, row in series}) != 1:
+        raise ValueError("different checkpoint sizes")
+    if len({tuple(stamps) for stamps, _ in series}) != 1:
+        raise ValueError("ordered IDs changed")
+    print("ordered digests", *series[0][0])
+    passed = True
+    for key in series[0][1]:
+        values = [m[key] for _, m in series]
+        off, on = (
+            median(v for v, arm in zip(values, order) if arm == wanted)
+            for wanted in (0, 1)
+        )
+        interval = ""
+        if key in ("inserts/s", "next inserts/s") or key.endswith("published p95 us"):
+            low = high = on / off - 1
+            if len(order) == 40:
+                low, high = paired_interval(values, order)
+                interval = f" [{low:+.1%},{high:+.1%}]"
+            passed &= low > -0.05 if key.endswith("/s") else high < 0.05
+        if key.endswith("published CPU us/query") and len(order) == 40:
+            low, high = paired_interval(values, order)
+            interval = f" [{low:+.1%},{high:+.1%}]"
+        if key == "checkpoint reads":
+            passed &= on < off
+        change = f"{on / off - 1:+.1%}" if off else "n/a"
+        print(f"{key:26} {off:12.2f} {on:12.2f} {change:>9}{interval}")
+    print("screen" if len(order) == 8 else "paired", "PASS" if passed else "FAIL")
+    return passed
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("usage: summarize_hbc_cycles.py DIR")
+    sys.exit(0 if summarize(Path(sys.argv[1])) else 1)

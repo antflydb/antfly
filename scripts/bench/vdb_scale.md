@@ -4712,3 +4712,56 @@ Allocation layout may affect this result. Retaining only the delta
 edges preserved the reduction in reads in this fixture. A subsequent
 delta would itself precede more inserts in sustained operation, so this
 diagnostic alone cannot establish the cost over multiple checkpoints.
+
+### Repeated ingestion with delta-only scan edge retention
+
+The optional Linux policy `ANTFLY_EXPERIMENT_DELTA_SCAN_EDGES=1` retains
+scan metadata only when the streaming worker writes an ordinary delta.
+Full rewrites and consolidations keep their existing cache policy.
+Keep `ANTFLY_EXPERIMENT_SCAN_EDGES` disabled to isolate this change.
+The two policies use the same per-file bound. The writer decides locally
+without mutating a shared resource manager. The default remains off.
+
+Build the isolated benchmark on the engine revision being evaluated.
+Use the correct Linux target for the Docker host.
+
+```sh
+bin=$(HBC_BUILD_TARGET=aarch64-linux-musl OPTIMIZE=ReleaseFast \
+  scripts/bench/run_hbc_quick.sh HEAD | sed -n 's/^binary=//p')
+scripts/bench/run_hbc_cycle_recall.sh "$bin" quality
+scripts/bench/run_hbc_cycles.sh "$bin" cycles /dev/vda 254:0 screen
+python3 scripts/bench/summarize_hbc_cycles.py cycles
+```
+
+The screen runs four balanced randomized pairs. Use `repeat` and a
+fresh directory for 20 pairs. The initial full checkpoint contains
+4,096 rows. Each of three rounds appends 8,192 more rows in batches of
+128 and publishes a delta. While inserting, an independent reader
+must continue returning the previous round's ordered results. During
+checkpoint construction the reader verifies the new results. Require
+all three durable sequence boundaries, correct row counts, unchanged
+order at publication and reopening, equivalent output sizes and proof
+of retention only for the intended checkpoint type. A separate untimed
+run checks 256 ordered results per round and exhaustive cosine recall@10
+after publication, forced maintenance settlement and restart. The timed
+test measures publication of successive deltas. It does not measure
+automatic consolidation of a full base under simultaneous writes.
+
+The fixture uses mapped 128-dimensional synthetic vectors, bypasses the
+external vector cache and keeps search effort at 0.50. Read counts are
+container device counters shared by the writer and concurrent reader.
+The first insert round precedes the first delta. Report the last two
+rounds' combined rate separately to capture any deferred cost. The
+combined rate including checkpoint time divides inserted rows by the
+sum of insertion and checkpoint intervals, excluding separate search
+probes and restart. Peak memory includes kernel file cache.
+
+Require fewer checkpoint reads and less than 5% regression in overall
+insertion rate, subsequent insertion rate and published search p95 at
+each boundary. The short screen uses point estimates. The repeated run
+requires the relevant endpoint of each paired 95% bootstrap interval to
+clear the same threshold. Check serving during insertion and publication,
+write latency, memory and reopening independently before promoting.
+For the next scale trial use `--arm delta_scan_edges` and compare against
+`shipping` on the same server binary with `--policy delta_scan_edges`.
+The comparison flags any reported scan edge retention outside deltas.
