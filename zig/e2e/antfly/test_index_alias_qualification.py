@@ -160,6 +160,23 @@ def test_index_alias_cutovers_during_ingestion_and_metadata_failover(
         swap(session, recovered, table, "space_b", "after-cold-recovery", "space_a")
         assert query(session, peer, table) == "space_b"
 
+        observed = session.get(alias_url(peer, table), timeout=10)
+        assert checked(observed)["index"] == "space_b"
+        checked(
+            session.delete(
+                alias_url(recovered, table),
+                headers={"If-Match": observed.headers["ETag"]},
+                timeout=30,
+            )
+        )
+        # A lost swap response can be retried after the alias itself has
+        # disappeared. Replaying its receipt must never recreate the alias.
+        assert session.get(alias_url(peer, table), timeout=10).status_code == 404
+        assert (
+            swap(session, peer, table, "space_b", "swap-0-space_b", "space_a") == replay
+        )
+        assert session.get(alias_url(recovered, table), timeout=10).status_code == 404
+
 
 @pytest.mark.objectstore_integration
 @pytest.mark.fresh_antfly_process
