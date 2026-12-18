@@ -12078,31 +12078,22 @@ pub const IndexManager = struct {
     pub fn runDensePostingMaintenance(self: *IndexManager, options: DensePostingMaintenanceOptions) !usize {
         var total_steps: usize = 0;
         for (self.dense_indexes.items) |*entry| {
-            // Capture ownership is protected by the same per-index apply
-            // mutex as replay. Without this fence, catch-up can observe an
-            // active maintenance capture, decline to start its own capture,
-            // then mutate after maintenance has published and released it.
-            // Holding the mutex through maintenance publication makes the two
-            // legal cases explicit: maintenance either joins an already active
-            // source window or fully finishes before that window starts. Under
-            // foreground pressure, probe rather than queue behind a mutation;
-            // a completed builder still publishes at the next gap without
-            // adding head-of-line latency to the writer it is meant to yield to.
-            const foreground_busy = entry.index.shouldDeferOptionalPostingMaintenance();
-            if (foreground_busy) {
-                if (!entry.apply_mutex.tryLock()) continue;
-            } else {
-                self.lockAtomicWithBackoff(entry.apply_mutex);
-            }
+            // This idle turn already owns DB apply. Never queue behind a
+            // backup, replay capture or another publisher while holding it.
+            // Required drains use drainDensePostingMaintenance separately.
+            if (!entry.apply_mutex.tryLock()) continue;
             defer entry.apply_mutex.unlock();
-
-            // A completed immutable builder is already past its expensive
-            // work. Publish it before optional-maintenance deferral so a full
-            // WAL cannot remain wedged behind a continuous foreground stream.
-            // This is a bounded CURRENT/read-generation handoff, not a corpus
-            // compaction on the maintenance caller.
-            if (try entry.index.publishReadyExperimentalPostingCheckpointForRecovery()) {
-                total_steps += 1;
+            {
+                if (!self.native_backup_pin_mu.tryLock()) continue;
+                defer self.native_backup_pin_mu.unlock();
+                // A full WAL can have a committed suffix after the seal.
+                // Let the checkpoint worker prepare it before we admit
+                // optional repairs or start another maintenance capture.
+                switch (try entry.index.tryPublishPostingCheckpoint()) {
+                    .idle => {},
+                    .published => total_steps += 1,
+                    .deferred => continue,
+                }
             }
             if (entry.index.shouldDeferOptionalPostingMaintenance()) continue;
 
@@ -53309,6 +53300,14 @@ test "posting capacity rejection preserves exact vector capture through retry an
 }
 
 test "completed native publication defers to capture ownership without starting maintenance" {
+    try exerciseNativePublication(false);
+}
+
+test "completed native publication defers to capture and stages the WAL tail from idle maintenance" {
+    try exerciseNativePublication(true);
+}
+
+fn exerciseNativePublication(idle_first: bool) !void {
     const alloc = std.testing.allocator;
     var runtime = std.Io.Threaded.init(alloc, .{});
     defer runtime.deinit();
@@ -53360,6 +53359,7 @@ test "completed native publication defers to capture ownership without starting 
         const busy = try manager.publishCompletedDensePostingCheckpoints();
         try std.testing.expect(busy.deferred);
         try std.testing.expectEqual(@as(usize, 0), busy.published);
+        try std.testing.expectEqual(@as(usize, 0), try manager.runDensePostingMaintenance(.{}));
     }
     // A builder join can outlive a sweep. Keep the completion pending and
     // release both outer leases even when build ownership is contended.
@@ -53369,6 +53369,7 @@ test "completed native publication defers to capture ownership without starting 
         const busy = try manager.publishCompletedDensePostingCheckpoints();
         try std.testing.expect(busy.deferred);
         try std.testing.expectEqual(@as(usize, 0), busy.published);
+        try std.testing.expectEqual(@as(usize, 0), try manager.runDensePostingMaintenance(.{}));
         try std.testing.expectEqual(build, entry.index.experimental_posting_checkpoint_build.?);
         try std.testing.expect(entry.apply_mutex.tryLock());
         entry.apply_mutex.unlock();
@@ -53478,6 +53479,18 @@ test "completed native publication defers to capture ownership without starting 
     try std.testing.expect(entry.index.posting_wal_rejected.load(.acquire));
     try std.testing.expectEqual(@as(?u64, 3), entry.index.experimentalPostingDurableAppliedSequence());
     const replay: IndexManager.DensePostingCaptureOptions = .{ .replay_window = true };
+    if (idle_first) {
+        {
+            try std.testing.expect(manager.native_backup_pin_mu.tryLock());
+            defer manager.native_backup_pin_mu.unlock();
+            try std.testing.expectEqual(@as(usize, 0), try manager.runDensePostingMaintenance(.{}));
+            try std.testing.expectEqual(pending, entry.index.experimental_posting_checkpoint_build.?);
+            try std.testing.expect(!pending.replay_prepared);
+        }
+        try std.testing.expectEqual(@as(usize, 0), try manager.runDensePostingMaintenance(.{}));
+        try std.testing.expectEqual(pending, entry.index.experimental_posting_checkpoint_build.?);
+        try std.testing.expect(pending.replay_prepared and pending.future != null);
+    }
     try std.testing.expect(entry.apply_mutex.tryLock());
     defer entry.apply_mutex.unlock();
     {
@@ -53491,12 +53504,14 @@ test "completed native publication defers to capture ownership without starting 
         try std.testing.expect(!entry.index.experimentalPostingMutationCaptureActive());
         try std.testing.expectEqual(pending, entry.index.experimental_posting_checkpoint_build.?);
     }
-    {
-        try std.testing.expect(entry.index.experimental_posting_read_generation_mu.tryLock());
-        defer entry.index.experimental_posting_read_generation_mu.unlock();
+    if (!idle_first) {
+        {
+            try std.testing.expect(entry.index.experimental_posting_read_generation_mu.tryLock());
+            defer entry.index.experimental_posting_read_generation_mu.unlock();
+            try std.testing.expectError(error.PostingRowBackpressure, manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay));
+        }
         try std.testing.expectError(error.PostingRowBackpressure, manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay));
     }
-    try std.testing.expectError(error.PostingRowBackpressure, manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay));
     try std.testing.expect(pending.replay_prepared and pending.future != null);
     try std.testing.expect(!entry.index.experimentalPostingMutationCaptureActive());
     const rebase_deadline = platform_time.monotonicNs() +| 10 * std.time.ns_per_s;

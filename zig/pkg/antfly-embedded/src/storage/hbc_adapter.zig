@@ -5305,6 +5305,7 @@ const ExperimentalPostingReadGeneration = struct {
     row_debt_deadline_ns: u64 = std.math.maxInt(u64),
     row_ingest_deadline_ns: u64 = std.math.maxInt(u64),
     row_urgent: bool = false,
+    row_repack_test_ns: if (builtin.is_test) ?u64 else void = if (builtin.is_test) null else {},
     routing_mu: std.atomic.Mutex = .unlocked,
     routing_directory: ?*vectorindex_spfresh_index.FlatCentroidDirectory = null,
     // Query hints only. The ID never authorizes reuse of old bytes.
@@ -5728,6 +5729,11 @@ const ExperimentalPostingReadGeneration = struct {
 
     fn rowDebtPlan(self: *@This(), at_ns: u64, ingest: bool) NativePostingRowDebtPlan {
         return self.planRows(at_ns, ingest, null, 0);
+    }
+
+    fn rowRepackNow(self: *const @This()) u64 {
+        if (builtin.is_test) if (self.row_repack_test_ns) |at| return at;
+        return nowNs();
     }
 
     fn planRows(self: *@This(), at_ns: u64, ingest: bool, workspace: ?[]NativePostingRowDebt, captured_bytes: u64) NativePostingRowDebtPlan {
@@ -15792,7 +15798,7 @@ pub const HBCIndex = struct {
             }
         }
         if (segment_generation) |serial_namespace| {
-            const age_ns = if (generation.rowDebt(posting_id)) |debt| nowNs() -| debt.observed_ns else 0;
+            const age_ns = if (generation.rowDebt(posting_id)) |debt| generation.rowRepackNow() -| debt.observed_ns else 0;
             const absorb = idle.remaining != 0 and snapshot.chunk_count > 1 and
                 !(posting_rows.Policy{}).needsRepack(&snapshot, age_ns) and
                 idle.charge(snapshot.physical_bytes, manager == null or pacing == null or
@@ -16795,7 +16801,7 @@ pub const HBCIndex = struct {
             for (row_values.items) |*resolved| resolved.deinit(alloc);
             row_values.deinit(alloc);
         }
-        const repack_at_ns = nowNs();
+        const repack_at_ns = generation.rowRepackNow();
         // In the batched policy, combine already-due work into fewer
         // immutable reader handoffs. Keep the byte cap and the small plan
         // on ingestion, pressure, or allocation failure.
@@ -41165,7 +41171,11 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
                 try std.testing.expect(frontier.debt.leaves > 0 and frontier.debt.chunks > 0);
                 try std.testing.expectEqualDeep(current.row_debt_totals, frontier.debt);
                 const debt = current.row_debts.getPtr(leaf).?;
+                // A freshly booted VM can be younger than max_age_ns.
+                // Age just this generation to the policy boundary for
+                // both the planner and the writer on the worker thread.
                 debt.*.?.observed_ns = 0;
+                current.row_repack_test_ns = (posting_rows.Policy{}).max_age_ns;
                 current.row_debt_deadline_ns = 0;
             }
             const saved_gc = manager.dense_idle_row_gc;
@@ -41292,6 +41302,7 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
                     };
                     var debt = current.rowDebt(cycle_leaf) orelse return error.MissingTestRowDebt;
                     debt.observed_ns = 0;
+                    current.row_repack_test_ns = (posting_rows.Policy{}).max_age_ns;
                     try current.row_debts.put(alloc, cycle_leaf, debt);
                     current.row_debt_deadline_ns = 0;
                 }
