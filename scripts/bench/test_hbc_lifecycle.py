@@ -125,6 +125,28 @@ class Lifecycle(unittest.TestCase):
         resumed = suffix_costs(b + restart, True)
         self.assertNotEqual(resumed["identity"], control["identity"])
         self.assertEqual(resumed["suffix_restart_ns"], 4)
+        for mode in ("codes", "ranges", "demand"):
+            event = f"\ncheckpoint_suffix_prime through=18 mode={mode} bytes=16384 calls=2 spans=3 leaves=2"
+            log = b + restart + event
+            if mode == "demand":
+                with self.assertRaises(ValueError):
+                    suffix_costs(log, True, prime=mode)
+                log += "\ncheckpoint_suffix_trigger through=18 kind=base"
+                with self.assertRaises(ValueError):
+                    suffix_costs(
+                        log.replace("kind=base", "kind=unrelated"), True, prime=mode
+                    )
+            self.assertEqual(
+                suffix_costs(log, True, prime=mode)["identity"], resumed["identity"]
+            )
+            for field, value in (
+                ("spans=3", "spans=1"),
+                ("leaves=2", "leaves=1025"),
+                ("bytes=16384 calls", "bytes=16385 calls"),
+                ("calls=2", "calls=3"),
+            ):
+                with self.assertRaises(ValueError):
+                    suffix_costs(log.replace(field, value), True, prime=mode)
         for mode, n in (("base", 1), ("deltas", 3)):
             event = f"\ncheckpoint_suffix_prime through=18 mode={mode} bytes={n * 16384} calls={n}"
             log = b + restart + event

@@ -3459,6 +3459,31 @@ repetitions cannot establish the warm latency budget. Whole-file hints
 remain a diagnostic for small segments. A large or sparsely accessed
 segment needs a separate range selection test.
 
+For a narrower diagnostic, repeat with `ANTFLY_BENCH_PRIME_SUFFIX` set
+to `codes`, `ranges` and `demand` in separate processes. Run
+`python3 hbc_lifecycle.py unprimed.log --range-suffix codes.log ranges.log`
+and `python3 hbc_lifecycle.py unprimed.log --demand-suffix ranges.log demand.log`.
+The first pair ran twice in reverse orders. The two demand trials ran
+afterward. All three consult the pinned directory, skip WAL shadows and
+accelerated leaves, and restrict hints to deltas. The planner inspects
+at most 1,024 changed IDs and hints at most 4 MiB. It does not select
+the specific leaves a particular query will score.
+
+| Plan | Hinted bytes | Calls | Cold reads | Eight queries |
+| --- | ---: | ---: | ---: | ---: |
+| Quantization dependencies | 1,617,920 | 41 | 271 | 0.91–0.96 s |
+| Node and quantization dependencies | 1,978,368 | 3 | 145 | 0.49–0.50 s |
+| Same plan on the first delta lookup | 1,978,368 | 3 | 149 | 0.49 s |
+
+All six trials read the same 6,066,176 device bytes as the unprimed
+wave. Each preserved ordered results, with zero device reads on the
+warm repeats. In both demand trials a node lookup triggered planning
+before quantization scoring. Waiting until a missing scan row during
+scoring was too late in two earlier tests. The three spans were already
+resident and the wave still issued 442 reads. The demand trigger runs
+only in the standalone test. The 43 changed IDs on this fixture do not
+establish a safe read-ahead policy for sparse searches on larger shards.
+
 A discarded per-leaf read-ahead experiment issued hints for the logical
 patch dependencies of each missing scan row. The first post-restart
 wave still needed 442 device reads. The first two waves rose from
