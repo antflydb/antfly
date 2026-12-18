@@ -315,10 +315,9 @@ def _assert_review_decisions(api, promote, *, cluster=None):
     suffix = uuid4().hex[:8]
     destination, source = f"review_entities_{suffix}", f"review_sources_{suffix}"
     api.create_table(destination)
-    if cluster is not None:
-        read_committed_document(
-            api, f"/tables/{destination}/documents/concept%2Falpha", 404
-        )
+    read_committed_document(
+        api, f"/tables/{destination}/documents/concept%2Falpha", 404
+    )
     api.batch_write(
         destination,
         inserts={
@@ -367,14 +366,16 @@ def _assert_review_decisions(api, promote, *, cluster=None):
         },
     )
     resolver = f"/tables/{source}/resolvers/concepts"
-    assert wait_until(
-        lambda: all(
+    read_committed_document(api, f"/tables/{source}/documents/doc-0", 404)
+
+    def resolver_ready():
+        shards = api.get(resolver)["progress"]["shards"]
+        return bool(shards) and all(
             row["available"] and row["fresh"] and row["config_generation"] >= 1
-            for row in api.get(resolver)["progress"]["shards"]
-        ),
-        timeout_s=30,
-        interval_s=0.1,
-    ), api.get(resolver)
+            for row in shards
+        )
+
+    assert wait_until(resolver_ready, timeout_s=30, interval_s=0.1), api.get(resolver)
 
     def all_reviews():
         items = []
@@ -443,10 +444,7 @@ def _assert_review_decisions(api, promote, *, cluster=None):
 
         assert accepted["applied"] or wait_until(
             decision_applied, timeout_s=30, interval_s=0.1
-        ), (
-            json.dumps({"accepted": accepted, "resolver": api.get(resolver)})
-            + logs()[-16000:]
-        )
+        ), json.dumps({"accepted": accepted, "resolver": api.get(resolver)}) + logs()
         assert all_reviews() == []
     if cluster is None:
         api.restart_server()
