@@ -2749,6 +2749,7 @@ const ExperimentalPostingReadState = struct {
     /// from authenticated segment indexes, not payloads, before publication.
     /// Queries must still check recovered WAL/overlay mutations separately.
     latest_leaf_delta: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+    bench_delta_prime: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {},
     leaf_scan_shadows_ready: bool = false,
     /// Lower bound: superseded delta serving rows only. Does not count base
     /// rows, patches, or metadata that a retained generation may still need.
@@ -3951,6 +3952,13 @@ const ExperimentalPostingReadState = struct {
     ) !?ExperimentalPostingResolvedValue {
         const entry_kind = experimentalPostingSegmentKind(kind) orelse return null;
         var index = @min(segment_count, self.leafSegmentLimit(posting_id, kind));
+        if (builtin.is_test and index > 1 and (kind == .base or kind == .quantized_checkpoint) and self.bench_delta_prime.load(.acquire) != 0) {
+            const cut = self.bench_delta_prime.swap(0, .acq_rel);
+            if (cut != 0) {
+                std.debug.print("checkpoint_suffix_trigger through={} kind={s}\n", .{ cut, @tagName(kind) });
+                try PostingPagePlan.primeChanged(self, cut, "demand");
+            }
+        }
         while (index > 1) {
             index -= 1;
             if (try self.patchInput(index, posting_id, entry_kind, window)) |value_bytes| {
@@ -6619,6 +6627,25 @@ const PostingPagePlan = struct {
     }
 
     const capture_budget = 8 * 1024 * 1024;
+
+    // The diagnostic uses only the pinned generation's immutable directory.
+    // Never count hints for the base file or fetch authoritative records here.
+    fn primeChanged(root: *ExperimentalPostingReadState, through: usize, mode: []const u8) !void {
+        if (!root.leaf_scan_shadows_ready or root.latest_leaf_delta.count() > 1024) return error.InvalidPrimeProfile;
+        var plan: PostingPagePlan = .{};
+        defer plan.ranges.deinit(root.alloc);
+        var leaves = root.latest_leaf_delta.keyIterator();
+        while (leaves.next()) |id| {
+            if (root.delta_scan_blocks.contains(id.*) or root.walShadowsLeafScan(id.*)) continue;
+            if (!std.mem.eql(u8, mode, "codes")) try plan.dependency(root, id.*, .base);
+            try plan.dependency(root, id.*, .quantized_checkpoint);
+        }
+        const spans = plan.coalesce();
+        var first: usize = 0;
+        while (first < spans.len and spans[first].segment == 0) first += 1;
+        const stats = PostingPagePlan.issue(root, spans[first..], 4 * 1024 * 1024, null, 0, false);
+        std.debug.print("checkpoint_suffix_prime through={} mode={s} bytes={} calls={} spans={} leaves={}\n", .{ through, mode, stats.bytes, stats.calls, spans.len - first, root.latest_leaf_delta.count() });
+    }
 
     fn primeCapture(alloc: Allocator, generation: *ExperimentalPostingReadGeneration, keys: []const u128, captured: *const ExperimentalPostingCapturedValues) Stats {
         if (comptime builtin.os.tag != .linux) return .{};
@@ -45800,11 +45827,20 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
         pub fn primeSuffix(idx: *HBCIndex, through: usize, mode: []const u8) !void {
             if (comptime builtin.os.tag != .linux) return error.RequiresLinux;
             const base = std.mem.eql(u8, mode, "base");
-            if (!base and !std.mem.eql(u8, mode, "deltas")) return error.InvalidPrimeMode;
+            const ranges = std.mem.eql(u8, mode, "ranges") or std.mem.eql(u8, mode, "codes") or std.mem.eql(u8, mode, "demand");
+            if (!base and !ranges and !std.mem.eql(u8, mode, "deltas")) return error.InvalidPrimeMode;
             const gen = idx.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoGeneration;
             defer gen.release();
             const root = experimentalPostingRootState(gen) orelse return error.NoGeneration;
             if (root.retained_segments.len != 4) return error.MissingDeltaChain;
+            if (ranges) {
+                if (std.mem.eql(u8, mode, "demand")) {
+                    root.bench_delta_prime.store(through, .release);
+                    return;
+                }
+                try PostingPagePlan.primeChanged(root, through, mode);
+                return;
+            }
             var bytes: usize = 0;
             var calls: usize = 0;
             for (root.retained_segments, 0..) |segment, i| {

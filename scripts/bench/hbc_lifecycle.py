@@ -622,6 +622,14 @@ def suffix_costs(log, logical, *, prime=None):
         "incomplete warm comparison",
     )
     hints = select("suffix_prime")
+    triggers = select("suffix_trigger")
+    require(len(triggers) == int(prime == "demand"), "unexpected delta trigger")
+    if triggers:
+        require(
+            triggers[0]["through"] == cuts[-2]
+            and triggers[0]["kind"] in ("base", "quantized_checkpoint"),
+            "invalid delta trigger",
+        )
     if prime is None:
         require(not hints, "unexpected primed search")
     else:
@@ -629,7 +637,7 @@ def suffix_costs(log, logical, *, prime=None):
             logical
             and restarts
             and warm
-            and prime in ("base", "deltas")
+            and prime in ("base", "deltas", "codes", "ranges", "demand")
             and len(hints) == 1,
             "missing prime profile",
         )
@@ -644,12 +652,27 @@ def suffix_costs(log, logical, *, prime=None):
             hint["through"] == cuts[-2]
             and hint["mode"] == prime
             and sizes
-            and min(sizes) > 0
-            and int(hint["bytes"]) == sum(sizes) <= 32 * chunk
-            and int(hint["calls"])
-            == sum((size + chunk - 1) // chunk for size in sizes),
+            and min(sizes) > 0,
             "invalid primed range",
         )
+        calls, charged = int(hint["calls"]), int(hint["bytes"])
+        if prime in ("codes", "ranges", "demand"):
+            # Linux arm64 benchmark VM uses 4 KiB pages. The planner accounts
+            # for page-rounded hints and skips single-page spans.
+            require(
+                0 < int(hint["leaves"]) <= 1024
+                and 0 < calls <= int(hint["spans"]) <= 32768
+                and charged % 4096 == 0
+                and 8192 * calls <= charged <= min(chunk * calls, 4 * chunk)
+                and charged <= sum(((v + 4095) // 4096) * 4096 for v in sizes),
+                "invalid planned ranges",
+            )
+        else:
+            require(
+                charged == sum(sizes) <= 32 * chunk
+                and calls == sum((size + chunk - 1) // chunk for size in sizes),
+                "invalid whole-file hints",
+            )
     for i, (build, wave) in enumerate(zip(builds, waves, strict=True)):
         cut = cuts[i]
         last = i == 3
@@ -744,6 +767,7 @@ def suffix_costs(log, logical, *, prime=None):
         ],
         "suffix_restart_ns": int(restart["ns"]) if restarts else None,
         "prime": hints[0] if hints else None,
+        "trigger": triggers[0] if triggers else None,
         "warm_p95_ns": [int(r["p95_ns"]) for r in warm],
         "totals": totals,
         "stages": stages,
@@ -2243,12 +2267,33 @@ if __name__ == "__main__":
         metavar=("BASE", "DELTAS"),
         help="Compare unprimed logical restart with base-only and delta-only read-ahead",
     )
+    parser.add_argument(
+        "--range-suffix",
+        type=Path,
+        nargs=2,
+        metavar=("CODES", "RANGES"),
+        help="Compare unprimed restart with quantized and combined delta ranges",
+    )
+    parser.add_argument(
+        "--demand-suffix",
+        type=Path,
+        nargs=2,
+        metavar=("RANGES", "DEMAND"),
+        help="Compare planning at wave start and on the first delta miss",
+    )
     args = parser.parse_args()
-    if args.prime_suffix:
-        if any(v for k, v in vars(args).items() if k not in ("log", "prime_suffix")):
+    diagnostics = {
+        "prime_suffix": ("base", "deltas"),
+        "range_suffix": ("codes", "ranges"),
+        "demand_suffix": ("ranges", "demand"),
+    }
+    for option, modes in diagnostics.items():
+        if not getattr(args, option):
+            continue
+        if any(v for k, v in vars(args).items() if k not in ("log", option)):
             parser.error("priming diagnostics require three standalone logs")
         runs = {"unprimed": suffix_costs(args.log.read_text(), True)}
-        for mode, path in zip(("base", "deltas"), args.prime_suffix, strict=True):
+        for mode, path in zip(modes, getattr(args, option), strict=True):
             run = suffix_costs(path.read_text(), True, prime=mode)
             require(
                 run["identity"] == runs["unprimed"]["identity"],
