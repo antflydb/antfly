@@ -17,7 +17,7 @@
 # Run from zig/ after install-checkpoint-layout-bench.
 set -euo pipefail
 mode=${3:-quick}
-[[ $mode == quick || $mode == extended || $mode == chains || $mode == planner || $mode == readers ]] || exit 2
+[[ $mode == captures || $mode == quick || $mode == extended || $mode == chains || $mode == planner || $mode == readers ]] || exit 2
 bin=$1
 out=$2
 mkdir "$out"
@@ -31,6 +31,25 @@ run() {
   ANTFLY_EXPERIMENT_CAPTURE_SPLIT_PREFIX="$prefix" ANTFLY_HBC_SPLIT_REUSE="$reuse" \
     "$bin" --suite-filter 'segmented HBC compares checkpoint layouts' >"$out/$name.log" 2>&1
 }
+
+if [[ $mode == captures ]]; then
+  # Keep the same 4:1 prefix ratio as the 1M + 250K trial. The four
+  # 128-vector routing boundaries stay fixed inside every suffix.
+  export ANTFLY_CHECKPOINT_PREFIX=8192 ANTFLY_BENCH_SYNTHETIC_DIMS=128
+  export ANTFLY_BENCH_RECORD_DELTAS=1
+  if run legacy 0 1 1 10240; then
+    echo "Expected capture-dependent routing in the legacy arm" >&2
+    exit 1
+  fi
+  grep -Eq '^checkpoint_schedule schedule=records cut=1 .*placement=false .*changed=[1-9]' "$out/legacy.log"
+  grep -q 'CheckpointScheduleDivergence' "$out/legacy.log"
+  for cap in 1 4; do
+    run "capture-$cap" 1 1 "$cap" 10240
+    grep -Eq 'dense split capture prefix rows=[1-9]' "$out/capture-$cap.log"
+  done
+  python3 -B "$checker" "$out/capture-1.log" --shared-capture-log "$out/capture-4.log" >"$out/captures.json"
+  exit 0
+fi
 
 if [[ $mode == planner || $mode == readers ]]; then
   device=${4:?Linux Docker volume device}
