@@ -2023,23 +2023,62 @@ const HotLeaves = struct {
             slot.prev = null;
         }
 
-        // Only unborrowed copies are linked. Detach under the list lock,
-        // then release pages outside it. Never touch the slot after unlock.
-        fn evict(self: *@This()) bool {
+        // Only unborrowed copies are linked. Select a complete victim set
+        // before detaching anything. A large leaf or slot table must not
+        // flush eight smaller serving leaves and still fail admission.
+        noinline fn replace(self: *@This(), limit: usize, charge: usize) bool {
+            const width = 8;
+            var victims: [width]*Slot = undefined;
+            var count: usize = 0;
+            var reclaimed: usize = 0;
+            var detached: [width]Payload = undefined;
             self.lock();
-            const slot = self.first orelse {
-                self.mutex.unlock();
-                return false;
-            };
-            self.unlink(slot);
-            if (!slot.reused) self.bypass.store(retry_stride - 1, .monotonic);
-            slot.reused = false;
-            var owned = slot.value;
-            slot.phase.store(.seen, .release);
-            self.mutex.unlock();
-            const charge = owned.charge();
-            owned.deinit();
-            _ = self.bytes.fetchSub(charge, .monotonic);
+            {
+                defer self.mutex.unlock();
+                const used_bytes = self.bytes.load(.monotonic);
+                const need = used_bytes -| (limit - charge);
+                // One second chance for a hit since the last sweep. A
+                // stale hot set must eventually yield to a new generation.
+                var spared: [width]*Slot = undefined;
+                var protected: usize = 0;
+                var next = self.first;
+                while (reclaimed < need and count + protected < width) {
+                    const slot = next orelse break;
+                    next = slot.next;
+                    if (slot.recent) {
+                        spared[protected] = slot;
+                        protected += 1;
+                    } else {
+                        victims[count] = slot;
+                        count += 1;
+                        reclaimed += slot.value.charge();
+                    }
+                }
+                for (spared[0..protected]) |slot| {
+                    if (reclaimed >= need) break;
+                    victims[count] = slot;
+                    count += 1;
+                    reclaimed += slot.value.charge();
+                }
+                if (reclaimed < need) return false;
+                // Reserve only the shortfall. Keep detached pages charged
+                // until freed, including any surplus over the new request.
+                // A concurrent free-space reservation may change the plan.
+                const extra = charge -| reclaimed;
+                if (self.bytes.cmpxchgStrong(used_bytes, used_bytes + extra, .monotonic, .monotonic) != null) return false;
+                for (spared[0..protected]) |slot| slot.recent = false;
+                for (victims[0..count], 0..) |slot, i| {
+                    self.unlink(slot);
+                    if (!slot.reused) self.bypass.store(retry_stride - 1, .monotonic);
+                    slot.reused = false;
+                    detached[i] = slot.value;
+                    slot.phase.store(.seen, .release);
+                }
+            }
+            // Generations may retire immediately after unlock. Use only
+            // detached allocations from here on, never their former slots.
+            for (detached[0..count]) |*owned| owned.deinit();
+            if (reclaimed > charge) _ = self.bytes.fetchSub(reclaimed - charge, .monotonic);
             return true;
         }
     };
@@ -2052,6 +2091,7 @@ const HotLeaves = struct {
         counter: *Counter,
         borrowers: usize = 0,
         reused: bool = false, // protected by the counter lock
+        recent: bool = false,
         next: ?*Slot = null,
         prev: ?*Slot = null,
 
@@ -2072,6 +2112,7 @@ const HotLeaves = struct {
             if (self.borrowers == 0) budget.unlink(self);
             self.borrowers += 1;
             self.reused = true;
+            self.recent = true;
             lease.* = self.makeLease();
             return true;
         }
@@ -2108,19 +2149,13 @@ const HotLeaves = struct {
         if (charge > self.limit) return false;
         // Bound time spent evicting small entries for a large request.
         // First touches never displace another generation's serving leaf.
-        var victims: usize = 0;
         var n = self.counter.bytes.load(.monotonic);
         while (true) {
             if (charge <= self.limit -| n) {
                 n = self.counter.bytes.cmpxchgWeak(n, n + charge, .monotonic, .monotonic) orelse return true;
             } else {
-                if (!allow_eviction or victims >= 8) return false;
-                // Always allow a free-space fill. Once started, one bounded
-                // replacement may need multiple small victims to complete.
-                if (victims == 0 and !self.counter.permitReplacement()) return false;
-                if (!self.counter.evict()) return false;
-                victims += 1;
-                n = self.counter.bytes.load(.monotonic);
+                if (!allow_eviction or !self.counter.permitReplacement()) return false;
+                return self.counter.replace(self.limit, charge);
             }
         }
     }
@@ -3358,7 +3393,7 @@ test "hot posting copies share a hard budget across generations and refuse corru
             // makes this copy reclaimable by the competing generation.
             copied_lease.release();
             copied_lease = .{};
-            try std.testing.expect(!used.evict());
+            try std.testing.expect(!used.replace(limit, std.heap.pageSize()));
             retained_lease.release();
             retained_lease = .{};
             var other: hbc_runtime.NativeLeafLease = .{};
@@ -3408,13 +3443,16 @@ test "hot posting copies share a hard budget across generations and refuse corru
             defer classic_lease.release();
             _ = try successor.getSearchAt(0, 7, &classic_lease);
             try std.testing.expect(classic_lease.ctx == null);
-            try std.testing.expect(!used.evict());
+            try std.testing.expect(!used.replace(limit, std.heap.pageSize()));
             scan.lease.release();
             _ = try successor.getSearchAt(0, 7, &classic_lease);
             try std.testing.expect(classic_lease.ctx != null);
             try std.testing.expect(try rows.borrow(&snapshot) == null);
         }
-        try std.testing.expect(used.evict());
+        // Force reclamation independent of the retry stride left by the
+        // row victim. The corruption check must run on a fresh promotion.
+        try std.testing.expect(used.replace(limit, 2 * std.heap.pageSize()));
+        successor.hot.release(2 * std.heap.pageSize());
         try std.testing.expectEqual(std.heap.pageSize(), used.bytes.load(.acquire));
         var corrupt_lease: hbc_runtime.NativeLeafLease = .{};
         next[entry_alignment + entry_header_size] ^= 1;
@@ -3422,4 +3460,126 @@ test "hot posting copies share a hard budget across generations and refuse corru
         try std.testing.expectEqual(std.heap.pageSize(), used.bytes.load(.acquire));
     }
     try std.testing.expectEqual(0, used.bytes.load(.acquire));
+}
+
+test "hot posting admission preserves useful copies when a replacement cannot fit" {
+    const page = std.heap.pageSize();
+    var budget: HotLeaves.Counter = .{};
+    const count = 9;
+    var cache = HotLeaves{ .counter = &budget, .limit = HotLeaves.rounded(count * @sizeOf(HotLeaves.Slot)) + count * page };
+    defer cache.deinit(count);
+    const slots = try seedHotLeaves(&cache, count, page);
+    const before = budget.bytes.load(.acquire);
+    // An allocation requiring nine evictions exceeds a single reclaim turn.
+    try std.testing.expect(!cache.reserve(cache.limit - before + 9 * page, true));
+    try std.testing.expectEqual(before, budget.bytes.load(.acquire));
+    for (slots) |*slot| try std.testing.expectEqual(HotLeaves.Slot.Phase.ready, slot.phase.load(.acquire));
+    // Two pinned entries also prevent an eight-page replacement.
+    var pins = [_]hbc_runtime.NativeLeafLease{ .{}, .{} };
+    defer for (&pins) |*pin| pin.release();
+    for (&pins, 0..) |*pin, i| try std.testing.expect(slots[i].pin(pin));
+    try std.testing.expect(!cache.reserve(cache.limit - before + 8 * page, true));
+    try std.testing.expectEqual(before, budget.bytes.load(.acquire));
+    const amount = cache.limit - before + 7 * page;
+    try std.testing.expect(cache.reserve(amount, true));
+    defer cache.release(amount);
+    try std.testing.expectEqual(cache.limit, budget.bytes.load(.acquire));
+    for (slots, 0..) |*slot, i| try std.testing.expectEqual(i < 2, slot.phase.load(.acquire) == .ready);
+}
+
+test "hot posting admission favors reused serving data over speculative copies" {
+    const page = std.heap.pageSize();
+    var budget: HotLeaves.Counter = .{};
+    var cache = HotLeaves{ .counter = &budget, .limit = HotLeaves.rounded(3 * @sizeOf(HotLeaves.Slot)) + 3 * page };
+    defer cache.deinit(3);
+    const slots = try seedHotLeaves(&cache, 3, page);
+    const amount = cache.limit - budget.bytes.load(.acquire) + page;
+    try std.testing.expect(cache.reserve(amount, true));
+    defer cache.release(amount);
+    try std.testing.expectEqual(HotLeaves.Slot.Phase.ready, slots[0].phase.load(.acquire));
+    try std.testing.expectEqual(HotLeaves.Slot.Phase.seen, slots[1].phase.load(.acquire));
+    try std.testing.expectEqual(HotLeaves.Slot.Phase.ready, slots[2].phase.load(.acquire));
+    try std.testing.expectEqual(cache.limit, budget.bytes.load(.acquire));
+    // Without another hit the old entry loses protection on the next turn.
+    try std.testing.expect(budget.replace(cache.limit, page));
+    defer cache.release(page);
+    try std.testing.expectEqual(HotLeaves.Slot.Phase.seen, slots[0].phase.load(.acquire));
+}
+
+test "hot posting admission reserves concurrent multi-leaf replacements exactly once" {
+    const page = std.heap.pageSize();
+    const count = 8;
+    const limit = HotLeaves.rounded(count * @sizeOf(HotLeaves.Slot)) + count * page;
+    var budget: HotLeaves.Counter = .{};
+    var cache = HotLeaves{ .counter = &budget, .limit = limit };
+    defer cache.deinit(count);
+    const slots = try seedHotLeaves(&cache, count, page);
+    var pin: hbc_runtime.NativeLeafLease = .{};
+    try std.testing.expect(slots[0].pin(&pin));
+    defer pin.release();
+    const Race = struct {
+        start: std.Io.Event = .unset,
+        won: std.atomic.Value(usize) = .init(0),
+        fn run(self: *@This(), counter: *HotLeaves.Counter, cap: usize, bytes: usize) void {
+            self.start.waitUncancelable(std.testing.io);
+            if (counter.replace(cap, bytes)) _ = self.won.fetchAdd(1, .monotonic);
+        }
+    };
+    var race = Race{};
+    {
+        var threads: [4]std.Thread = undefined;
+        var started: usize = 0;
+        defer {
+            race.start.set(std.testing.io);
+            for (threads[0..started]) |thread| thread.join();
+        }
+        for (&threads) |*thread| {
+            thread.* = try std.Thread.spawn(.{}, Race.run, .{ &race, &budget, limit, 3 * page });
+            started += 1;
+        }
+    }
+    const won = race.won.load(.acquire);
+    defer cache.release(won * 3 * page);
+    try std.testing.expectEqual(2, won);
+    try std.testing.expectEqual(limit, budget.bytes.load(.acquire));
+    try std.testing.expectEqual(HotLeaves.Slot.Phase.ready, slots[0].phase.load(.acquire));
+    try std.testing.expectEqual(HotLeaves.Slot.Phase.ready, slots[7].phase.load(.acquire));
+}
+
+test "hot posting admission accounts for both surplus and partial free space" {
+    const page = std.heap.pageSize();
+    var budget: HotLeaves.Counter = .{};
+    const table = HotLeaves.rounded(@sizeOf(HotLeaves.Slot));
+    for ([_]usize{ 1, 3 }) |pages| {
+        var cache = HotLeaves{ .counter = &budget, .limit = table + 3 * page };
+        {
+            defer cache.deinit(1);
+            const slot = &(try seedHotLeaves(&cache, 1, pages * page))[0];
+            const charge = (4 - pages) * page;
+            try std.testing.expect(cache.reserve(charge, true));
+            defer cache.release(charge);
+            try std.testing.expectEqual(HotLeaves.Slot.Phase.seen, slot.phase.load(.acquire));
+            try std.testing.expectEqual(table + charge, budget.bytes.load(.acquire));
+        }
+        try std.testing.expectEqual(0, budget.bytes.load(.acquire));
+    }
+}
+
+fn seedHotLeaves(cache: *HotLeaves, count: usize, bytes: usize) ![]HotLeaves.Slot {
+    for (0..count) |i| {
+        const slot = cache.ensureSlot(count, i) orelse return error.OutOfMemory;
+        if (!cache.reserve(bytes, false)) return error.OutOfMemory;
+        const storage = std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(entry_alignment), bytes) catch |err| {
+            cache.release(bytes);
+            return err;
+        };
+        slot.value = .{ .directory = .{ .alloc = std.heap.page_allocator, .encoded = storage, .view = undefined } };
+        slot.phase.store(.ready, .release);
+        slot.borrowers = 1;
+        slot.reused = i == 0;
+        slot.recent = slot.reused;
+        var lease = slot.makeLease();
+        lease.release();
+    }
+    return cache.slots.load(.acquire).?[0..count];
 }

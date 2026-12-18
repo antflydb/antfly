@@ -4115,6 +4115,23 @@ For a separate Linux refill diagnostic, compare `shipping refill` or
 Compare physical reads and bytes at the same scheduled slots, including
 requests that finish after the competing probe.
 
+Before running the protected arm, run the cache regressions from `zig`.
+
+```sh
+zig build lib-vectorindex-test -Dtest-filter="hot posting"
+```
+
+The protected cache shares one process budget across immutable row
+snapshots and classic directories. Only idle copies participate in
+replacement. Each attempt examines at most eight oldest idle entries.
+Entries hit since the last sweep get a second chance. If those eight
+cannot fund the entire reservation, all stay resident. The tests exercise
+an oversized request, simultaneous borrowers and admissions, mixed
+allocation sizes and generation retirement. They establish cache
+behavior under controlled pressure. They cannot establish that serving
+latency improves on the capped device. Use a matched server binary for
+the latter comparison and keep the budget opt-in until that run.
+
 To isolate posting residency, use the same commands with just
 `shipping protected` or `timed_rotation timed_protected` as the two arms.
 Pass both trial directories in that order to the scan comparator. Each
