@@ -21,15 +21,45 @@ class VoterResourceTests(unittest.TestCase):
 
     def test_dead_voter_keeps_cpu_and_cluster_peak_is_simultaneous(self):
         samples = VoterSamples()
-        samples.record({"data": {1: (8, 50), 2: (1, 40)}, "metadata": {3: (0, 10)}})
-        samples.record({"data": {1: (9, 10), 2: (3, 20)}, "metadata": {3: (1, 20)}})
-        samples.record({"data": {2: (4, 30)}, "metadata": {3: (3, 60)}})
+        samples.record(
+            {
+                "data": {1: (8, 50, (1, 3)), 2: (1, 40, (2, 4))},
+                "metadata": {3: (0, 10, (3, 5))},
+            }
+        )
+        samples.record(
+            {
+                "data": {1: (9, 10, (3, 7)), 2: (3, 20, (3, 8))},
+                "metadata": {3: (1, 20, (4, 8))},
+            }
+        )
+        samples.record(
+            {"data": {2: (4, 30, (5, 9))}, "metadata": {3: (3, 60, (8, 10))}}
+        )
         result = samples.summary(1000)
         self.assertEqual(result["samples"], 3)
         self.assertEqual(result["cluster"]["sampled_peak_rss_bytes"], 100)
         self.assertEqual(result["cluster"]["sampled_cpu_s"], 7)
         self.assertEqual(result["data"]["sampled_cpu_s"], 4)
         self.assertEqual(result["metadata"]["sampled_cpu_s"], 3)
+
+        self.assertEqual(result["cluster"]["sampled_disk_read_bytes"], 10)
+        self.assertEqual(result["cluster"]["sampled_disk_write_bytes"], 14)
+        self.assertEqual(result["data"]["sampled_disk_write_bytes"], 9)
+
+    def test_incomplete_or_regressing_counters_omit_affected_totals(self):
+        for missing in (None, (1, 10)):
+            samples = VoterSamples()
+            samples.record(
+                {"data": {1: (0, 2, (2, 9))}, "metadata": {2: (0, 1, (0, 0))}}
+            )
+            samples.record(
+                {"data": {1: (1, 2, missing)}, "metadata": {2: (1, 1, (0, 1))}}
+            )
+            result = samples.summary(1000)
+            self.assertNotIn("sampled_disk_write_bytes", result["cluster"])
+            self.assertNotIn("sampled_disk_read_bytes", result["data"])
+            self.assertEqual(result["metadata"]["sampled_disk_write_bytes"], 1)
 
     def test_disabled(self):
         with sample_voters(None) as metrics:

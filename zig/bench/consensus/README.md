@@ -704,8 +704,8 @@ timings. These trials start with three live voters per group. After each
 cold verification and process shutdown, `retained_storage` records logical
 file sizes under each voter's data or metadata directory, including the
 offline voter. The totals exclude process logs and symlinks. They measure
-retained files at that cut. Write traffic, filesystem allocation and time
-spent in fsync need separate measurements.
+retained files at that cut. Use the sampled disk counters below for live
+traffic. Filesystem allocation and time spent in fsync need separate measurements.
 
 #### Voter CPU and memory during live traffic
 
@@ -735,6 +735,14 @@ the sum of user and system time deltas through each voter's last observation.
 A killed voter's final interval may be missing. Peak RSS is the largest
 simultaneous sum observed, so shared pages can count more than once and
 short spikes can be missed. Use the same sampling settings for both engines.
+
+On macOS and Linux, `sampled_disk_read_bytes` and `sampled_disk_write_bytes`
+sum each voter's process counters from its first to its last live sample.
+The sampler uses macOS `proc_pid_rusage` version 2 or Linux process I/O
+counters via psutil. Compare trials on the same OS and filesystem. Caching
+and delayed writeback affect how much traffic the OS charges to a process.
+If a counter is unavailable or decreases, the report omits disk totals for
+that role and the cluster. A killed voter's final interval can be lost.
 
 #### Indexed updates and catalog creates during a metadata crash
 
