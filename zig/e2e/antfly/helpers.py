@@ -241,6 +241,68 @@ def run_readonly_psql_with_retry(command, *, input, timeout=45, **kwargs):
         delay = min(delay * 2, 0.5)
 
 
+def execute_distributed_sql(
+    cluster,
+    session,
+    origin,
+    statement,
+    *,
+    restart_read_snapshot=False,
+    diagnostic_label=None,
+    allowed_error_code=None,
+    timeout_s=30,
+):
+    """Retry only explicit read restarts or a definite refusal before DDL admission."""
+    label = diagnostic_label or statement
+
+    def submit_once():
+        response = session.post(
+            origin + "/sql", json={"statement": statement}, timeout=20
+        )
+        if restart_read_snapshot and response.status_code == 409:
+            # These recovery reads are whole autocommit statements without
+            # effects. Follow the API's explicit snapshot restart result.
+            assert statement.startswith("SELECT ")
+            diagnostic = response.json()
+            if (
+                diagnostic.get("code") == "40001"
+                and diagnostic.get("retryable") is True
+                and diagnostic.get("transaction_status") == "idle"
+                and diagnostic.get("message", "").startswith(
+                    "The retained read snapshot is no longer available."
+                )
+            ):
+                return None
+        if response.status_code == 503:
+            diagnostic = response.json()
+            message = diagnostic.get("message", "")
+            unavailable_read = statement.startswith("SELECT ") and message.startswith(
+                "A consistent SQL statement read is temporarily unavailable."
+            )
+            unavailable_ddl = message.startswith(
+                "The relation catalog publication is not ready to authorize "
+                "this DDL. No schema change was admitted."
+            )
+            if (
+                diagnostic.get("code") == "53300"
+                and diagnostic.get("retryable") is True
+                and (unavailable_read or unavailable_ddl)
+            ):
+                return None
+        if allowed_error_code is not None and not response.ok:
+            diagnostic = response.json()
+            if diagnostic.get("code") == allowed_error_code:
+                return diagnostic
+        assert response.ok, (
+            f"{label}: {response.status_code} {response.text}\n{cluster.debug_logs()}"
+        )
+        return response.json()
+
+    result = wait_until(submit_once, timeout_s=timeout_s)
+    assert result, (label, cluster.debug_logs())
+    return result
+
+
 def read_committed_document(api, path, expected_status=200):
     # A cold process can serve catalog requests before its shard has a
     # quorum read proof. Never retry an incorrect value or a missing row.

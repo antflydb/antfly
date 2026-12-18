@@ -228,6 +228,15 @@ the same invariant and fault boundary. Poll observations, not deterministic
 requests after an explicit visibility barrier; replay mutations only after a
 known pre-commit rejection, never after an unknown transaction outcome.
 
+### Signed storage proofs
+
+Use `@_replication_backends(enroll_store_roots=True)` for a shared scenario
+that requires signed storage proofs, such as schema validation. Registration
+alone tells metadata which voters are running. Enrollment binds each
+physical root and its signing key to the catalog incarnation. The fixture
+enrolls the initial cohort before the test runs. When adding a new voter,
+enroll its root before requesting a proof from it.
+
 ## Matched public route observations
 
 The optional `replication_coverage` pytest plugin lists the database operations

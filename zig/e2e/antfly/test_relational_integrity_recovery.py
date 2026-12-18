@@ -29,7 +29,7 @@ import requests
 import test_backup_restore as backups
 import test_online_merge_recovery as merge_faults
 from conftest import internal_service_headers, setting_authority_header
-from helpers import PhaseTimings, wait_until
+from helpers import PhaseTimings, execute_distributed_sql, wait_until
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 owner_link_fault = merge_faults.owner_link_fault
@@ -1083,41 +1083,26 @@ def test_initial_partial_fk_builds_parent_support_before_publishing(
         )
 
 
-@backups._replication_backends(auth_enabled=True)
+@backups._replication_backends(auth_enabled=True, enroll_store_roots=True)
 @pytest.mark.parametrize("creation", ["identity", "definition_copy"])
 def test_initial_fk_publishes_sql_identity_counter(
     three_by_three_backup_cluster, creation
 ):
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     base = cluster.data_api_urls[0]
     parent, child = "fk_identity_parent", "fk_identity_child"
     with requests.Session() as session:
         session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
 
         def sql(statement):
-            def execute():
-                response = session.post(
-                    f"{base}/sql", json={"statement": statement}, timeout=30
-                )
-                if response.status_code == 503:
-                    error = response.json()
-                    if error.get(
-                        "code"
-                    ) == "53300" and "No schema change was admitted." in error.get(
-                        "message", ""
-                    ):
-                        return None
-                assert response.status_code in (200, 202), (
-                    f"{statement}: {response.status_code} {response.text}\n"
-                    f"{cluster.debug_logs()}"
-                )
-                return response.json()
-
-            result = wait_until(execute, timeout_s=60)
-            assert result is not None, cluster.debug_logs()
-            return result
+            return execute_distributed_sql(
+                cluster,
+                session,
+                base,
+                statement,
+                restart_read_snapshot=statement.startswith("SELECT "),
+                timeout_s=60,
+            )
 
         sql(f"CREATE TABLE {parent} (id bigint PRIMARY KEY)")
         assert backups._wait_for_constraints_enforced(session, base, parent), (
@@ -1168,6 +1153,27 @@ def test_initial_fk_publishes_sql_identity_counter(
                 ("parent_id", "generated_id"),
                 ddl["ddl_receipt"],
             ), cluster.debug_logs()
+
+            # The same token must identify the published index through the
+            # default route after the original gateway and a metadata voter go offline.
+            cluster.restart_cold_majority(metadata=True)
+            cluster.restart_cold_majority(metadata=False)
+            base = cluster.data_api_urls[1]
+            assert backups._wait_for_relational_index_publication(
+                session,
+                base,
+                child,
+                index,
+                ("parent_id", "generated_id"),
+                ddl["ddl_receipt"],
+                qualified=False,
+            ), cluster.debug_logs()
+            rows = sql(
+                f"SELECT generated_id, parent_id FROM {child} ORDER BY generated_id"
+            )["rows"]
+            assert rows == [["1", "7"], ["2", "7"]]
+            generated, reference = sql(insert)["rows"][0]
+            assert int(generated) > 2 and reference == "7"
 
 
 def _submit_ddl_when_admitted(session, base, statement):

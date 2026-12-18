@@ -36,6 +36,7 @@ from conftest import (
     internal_service_headers,
     setting_authority_header,
 )
+from helpers import execute_distributed_sql as _execute_distributed_sql
 from helpers import read_committed_document, wait_until
 from test_backup_restore import (
     _create_cluster_table_when_admitted,
@@ -71,61 +72,6 @@ def _committed_sql_catalog_receipt(cluster, session, origin, token):
 
     result = wait_until(outcome, timeout_s=45)
     assert result, cluster.debug_logs()
-    return result
-
-
-def _execute_distributed_sql(
-    cluster,
-    session,
-    origin,
-    statement,
-    *,
-    restart_read_snapshot=False,
-    diagnostic_label=None,
-):
-    label = diagnostic_label or statement
-
-    def submit_once():
-        response = session.post(
-            origin + "/sql", json={"statement": statement}, timeout=20
-        )
-        if restart_read_snapshot and response.status_code == 409:
-            # These recovery reads are whole autocommit statements without
-            # effects. Follow the API's explicit snapshot restart result.
-            assert statement.startswith("SELECT ")
-            diagnostic = response.json()
-            if (
-                diagnostic.get("code") == "40001"
-                and diagnostic.get("retryable") is True
-                and diagnostic.get("transaction_status") == "idle"
-                and diagnostic.get("message", "").startswith(
-                    "The retained read snapshot is no longer available."
-                )
-            ):
-                return None
-        if response.status_code == 503:
-            diagnostic = response.json()
-            message = diagnostic.get("message", "")
-            unavailable_read = statement.startswith("SELECT ") and message.startswith(
-                "A consistent SQL statement read is temporarily unavailable."
-            )
-            unavailable_ddl = message.startswith(
-                "The relation catalog publication is not ready to authorize "
-                "this DDL. No schema change was admitted."
-            )
-            if (
-                diagnostic.get("code") == "53300"
-                and diagnostic.get("retryable") is True
-                and (unavailable_read or unavailable_ddl)
-            ):
-                return None
-        assert response.ok, (
-            f"{label}: {response.status_code} {response.text}\n{cluster.debug_logs()}"
-        )
-        return response.json()
-
-    result = wait_until(submit_once, timeout_s=30)
-    assert result, (label, cluster.debug_logs())
     return result
 
 

@@ -29,12 +29,9 @@ from conftest import (
     internal_service_headers,
     setting_authority_header,
 )
-from helpers import wait_until
+from helpers import execute_distributed_sql, wait_until
 from test_graph import _add_taxonomy_to_hosted_table
-from test_system_catalog import (
-    _committed_sql_catalog_receipt,
-    _execute_distributed_sql,
-)
+from test_system_catalog import _committed_sql_catalog_receipt
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 LOST_REPLY_SEQUENCE = "catalog_sequence_lost_reply"
@@ -512,7 +509,7 @@ def test_sequence_prepare_reuses_durable_decoder_without_a_metadata_quorum(
 ):
     cluster = three_by_three_backup_cluster
     with requests.Session() as session:
-        _execute_distributed_sql(
+        execute_distributed_sql(
             cluster, session, cluster.data_api_urls[0], "CREATE SEQUENCE warmup"
         )
 
@@ -580,7 +577,7 @@ def test_sequence_receipt_recovers_lost_reply_on_cold_metadata_quorum(
     enabled, dropped, exact_outcome, sequence_reply = metadata_transport_fault
     writer, observer = cluster.data_api_urls[:2]
     with requests.Session() as session:
-        _execute_distributed_sql(cluster, session, writer, "CREATE SEQUENCE warmup")
+        execute_distributed_sql(cluster, session, writer, "CREATE SEQUENCE warmup")
         enabled.set()
         response = session.post(
             writer + "/sql",
@@ -612,7 +609,7 @@ def test_sequence_receipt_recovers_lost_reply_on_cold_metadata_quorum(
             int(recovered["generation"]) == original.success["identity"]["generation"]
         )
         assert int(recovered["catalog_revision"]) == original.success["revision"]
-        fresh = _execute_distributed_sql(
+        fresh = execute_distributed_sql(
             cluster, session, observer, "CREATE SEQUENCE after_lost_reply"
         )["catalog_receipt"]
         assert (

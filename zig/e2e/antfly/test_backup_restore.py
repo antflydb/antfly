@@ -490,9 +490,12 @@ def _wait_for_relational_index_publication(
     index: str,
     columns: tuple[str, ...],
     receipt: dict,
+    *,
+    qualified: bool = True,
 ) -> bool:
     token = receipt["index_publication_token"]
-    status_url = f"{base}/databases/default/namespaces/public/tables/{table}/indexes/{index}/publication"
+    scope = "/databases/default/namespaces/public" if qualified else ""
+    status_url = f"{base}{scope}/tables/{table}/indexes/{index}/publication"
     last_status = None
 
     def published():
@@ -1318,6 +1321,7 @@ class ThreeByThreeBackupCluster:
         cli_binary: str | None = None,
         auth_enabled: bool | None = None,
         metadata_auth_enabled: bool = True,
+        enroll_store_roots: bool = False,
         catalog_compact_after_entries: int | None = None,
         repair_placements: bool = False,
         default_shards_per_table: int = 3,
@@ -1335,6 +1339,7 @@ class ThreeByThreeBackupCluster:
         self.data_node_ids = range(4, 4 + data_voters)
         self.additional_data_ports: dict[int, tuple[int, ...]] = {}
         self.metadata_auth_enabled = metadata_auth_enabled
+        self.enroll_store_roots = enroll_store_roots
         self.catalog_compact_after_entries = catalog_compact_after_entries
         self.repair_placements = repair_placements
         self.default_shards_per_table = default_shards_per_table
@@ -1725,7 +1730,11 @@ class ThreeByThreeBackupCluster:
                 "data nodes did not register on every metadata node\n"
                 f"{self.debug_logs()}"
             )
-        if self.backend == "raft" and self.metadata_auth_enabled:
+        # Registration reports a live voter. Workflows that verify signed
+        # storage proofs also need durable enrollment of every root.
+        if self.enroll_store_roots or (
+            self.backend == "raft" and self.metadata_auth_enabled
+        ):
             self._enroll_store_roots()
 
     @property

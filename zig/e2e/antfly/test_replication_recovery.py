@@ -20,7 +20,7 @@ import time
 import pytest
 import requests
 import test_backup_restore as backups
-from helpers import wait_until
+from helpers import execute_distributed_sql, wait_until
 from replication_recovery_workload import (
     DELETED_KEYS,
     INITIAL_ROWS,
@@ -36,10 +36,7 @@ from replication_recovery_workload import (
     withhold_batch_reply,
     withhold_recovery_batch_reply,
 )
-from test_system_catalog import (
-    _committed_sql_catalog_receipt,
-    _execute_distributed_sql,
-)
+from test_system_catalog import _committed_sql_catalog_receipt
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 
@@ -346,7 +343,7 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
             )
 
 
-@backups.both_replication_backends
+@backups._replication_backends(enroll_store_roots=True)
 def test_rolling_restarts_preserve_live_writes_and_catalog_receipts(
     three_by_three_backup_cluster, record_property
 ):
@@ -355,7 +352,6 @@ def test_rolling_restarts_preserve_live_writes_and_catalog_receipts(
     rows = dict(INITIAL_ROWS)
     deleted = DELETED_KEYS
     catalog_receipts = {}
-    cluster._enroll_store_roots()
 
     with requests.Session() as session:
         definition = backups._create_cluster_table_when_admitted(
@@ -432,7 +428,7 @@ def test_rolling_restarts_preserve_live_writes_and_catalog_receipts(
                     f"{role}_{index + 1}_first_write_ack_ms",
                     round((time.monotonic() - stopped_at) * 1000, 1),
                 )
-                ddl = _execute_distributed_sql(
+                ddl = execute_distributed_sql(
                     cluster,
                     session,
                     origin,
@@ -495,7 +491,7 @@ def test_rolling_restarts_preserve_live_writes_and_catalog_receipts(
                     _committed_sql_catalog_receipt(cluster, session, origin, token)
                     == expected
                 )
-            types = _execute_distributed_sql(
+            types = execute_distributed_sql(
                 cluster, session, origin, f"SELECT {enum_casts}"
             )
             assert types["rows"] == [["ready"] * stage], types
