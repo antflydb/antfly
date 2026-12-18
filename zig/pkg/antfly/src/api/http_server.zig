@@ -12551,10 +12551,12 @@ pub const ApiHttpServer = struct {
         var schema = try tables_api.parseValidatedTableSchema(alloc, schema_json);
         defer schema.deinit(alloc);
         // A mounted shard's preparation schema can lag a completed remote DDL.
-        // Check plain documents against the authoritative catalog revision too.
+        // Validate plain documents and row-local CHECKs against the current
+        // catalog before a hosted proposal can acknowledge the write.
         // Native preparation alone evaluates defaults and generated values so
         // a volatile expression never runs on a discarded preflight copy.
-        if (owner_prepares and (schema.storage_mode != .document or schema.column_defaults != null or
+        const check_rows = schema.storage_mode == .relational and schema.checks != null and schema.checks.?.value.len != 0;
+        if (owner_prepares and ((schema.storage_mode != .document and !check_rows) or schema.column_defaults != null or
             schema.generated_columns != null or schema.external_base_source != null)) return;
         try tables_api.validateWritesAgainstTableSchema(alloc, schema, writes);
     }
@@ -40837,6 +40839,21 @@ test "catalog document validation precedes native batch and transaction preparat
             try ApiHttpServer.validatePrimaryWriteSchema(alloc, native, schema, writes[0..1]);
             try std.testing.expectError(error.InvalidBatchRequest, ApiHttpServer.validatePrimaryWriteSchema(alloc, native, schema, &writes));
         }
+    }
+}
+
+test "catalog CHECK validation precedes native batch and transaction preparation" {
+    const alloc = std.testing.allocator;
+    const schema =
+        \\{"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false}}},"checks":[{"name":"positive","column":"id","op":"gt","value":0}]}
+    ;
+    inline for (.{ db_mod.types.BatchWrite, db_mod.types.TransactionWrite }) |Write| {
+        const writes = [_]Write{
+            .{ .key = "valid", .value = "{\"id\":1}" },
+            .{ .key = "invalid", .value = "{\"id\":-1}" },
+        };
+        try ApiHttpServer.validatePrimaryWriteSchema(alloc, true, schema, writes[0..1]);
+        try std.testing.expectError(error.RelationalCheckViolation, ApiHttpServer.validatePrimaryWriteSchema(alloc, true, schema, &writes));
     }
 }
 
