@@ -537,6 +537,23 @@ def checkpoint_layouts(
                 row.get("extra_prefix_bytes", 0) + prefix - int(prior)
             )
         if broad_only:
+            installed = events.get("published", ())
+            if kind == "full" and attempt and len(installed) == 1 and written:
+                pub = installed[0]
+                calls, size = (
+                    pub.get("page_plan_calls", ""),
+                    pub.get("page_plan_bytes", ""),
+                )
+                if (
+                    pub.get("bytes") == str(written)
+                    and pub.get("wal_prefix_bytes") == str(prefix)
+                    and calls.isdecimal()
+                    and size.isdecimal()
+                    and 0 < int(calls) * 8192 <= int(size) <= int(calls) * 1024**2
+                    and int(size) % 4096 == 0
+                    and int(size) <= nodes * 8 * 1024**2
+                ):
+                    row["planned_full"] = row.get("planned_full", 0) + 1
             ratio = keys / nodes
             row["min_changed_per_node"] = min(
                 row.get("min_changed_per_node", ratio), ratio
@@ -924,6 +941,9 @@ def checkpoint_work(path):
                         int(calls) == int(size) == 0
                         or fields.get("kind") == "delta"
                         and 0 < int(calls) <= int(size) <= int(calls) * 1024**2
+                        or fields.get("kind") == "full"
+                        and 0 < int(calls) * 8192 <= int(size) <= int(calls) * 1024**2
+                        and int(size) % 4096 == 0
                     )
                 ):
                     counts["invalid_page_plan"] = counts.get("invalid_page_plan", 0) + 1
@@ -2427,6 +2447,7 @@ def grouped_reads(work):
 
 
 POLICY_PARENT = {
+    "broad_flatten": "broad",
     "reserve_scan_edges": "scan_edges",
     "delta_reserved": "delta_scan_edges",
     "planned_reserved": "checkpoint_plan",
@@ -2795,7 +2816,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     )
         if arm in POLICY_FLAGS:
             counters = m.get("checkpoint_work", {})
-            if arm == "broad":
+            if arm in ("broad", "broad_flatten"):
                 # A launch alone gives no evidence of publication. Compare
                 # only WALs where shipping would have picked a classic delta.
                 triggered = (
@@ -2810,6 +2831,42 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("count")
                 ):
                     report["review"].append("missing_broad_delta_control")
+                if arm == "broad_flatten":
+                    if counters.get("events", {}).get("invalid_page_plan"):
+                        report["review"].append("invalid_page_plan")
+                    triggered = (
+                        counters.get("broad_eligible_layouts", {})
+                        .get("full", {})
+                        .get("planned_full", 0)
+                    )
+                    reference = receipts["broad"][1]
+                    if (
+                        not reference.get("checkpoint_work", {})
+                        .get("broad_eligible_layouts", {})
+                        .get("full", {})
+                        .get("count")
+                    ):
+                        report["review"].append("missing_broad_full_control")
+                    for label, trial in (("shipping", control), ("broad", reference)):
+                        proof = receipts[label][0].get("_ranking_proof")
+                        if not proof or proof != r.get("_ranking_proof"):
+                            report["review"].append(
+                                "missing_or_different_order_vs_" + label
+                            )
+                        work = trial.get("checkpoint_work", {}).get("work", {})
+                        if any(
+                            work.get("published.full.page_plan_" + field, {}).get(
+                                "total", 0
+                            )
+                            for field in ("calls", "bytes")
+                        ):
+                            report["review"].append("contaminated_flatten_" + label)
+                    for metric in (
+                        "guest_reads_per_row",
+                        "reads_per_row_through_validation",
+                    ):
+                        if not 0 < m.get(metric, 0) < reference.get(metric, 0):
+                            report["review"].append("no_flatten_saving_" + metric)
             elif arm in ("row_lifecycle", "row_reserved", "row_paired"):
                 evidence = lifecycle_publications(counters)
                 report["lifecycle_publications"] = evidence

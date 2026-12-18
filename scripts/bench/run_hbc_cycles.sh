@@ -23,7 +23,7 @@ id=${4:?expected major:minor}
 profile=${5:-screen}
 [[ -x "$bin" && "$bin" = /* && "$dev" = /dev/* && "$id" =~ ^[0-9]+:[0-9]+$ ]] || exit 2
 case "$profile" in
-  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-quality-refill|layouts-quality-cold|layouts-quality-direct|layouts-direct|layouts-start|layouts-interrupt|layouts-charges|layouts-capture|layouts-prime|layouts-matrix|layouts-cut|layouts-reserve|layouts-window|layouts-combined|layouts-sampling|layouts-plan-refill|layouts-plan|layouts-wal|layouts-wal-plan|layouts-wal-short)
+  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-quality-refill|layouts-quality-cold|layouts-quality-direct|layouts-direct|layouts-start|layouts-interrupt|layouts-charges|layouts-capture|layouts-prime|layouts-matrix|layouts-cut|layouts-flatten|layouts-reserve|layouts-window|layouts-combined|layouts-sampling|layouts-plan-refill|layouts-plan|layouts-wal|layouts-wal-plan|layouts-wal-short)
     sample=${6:?expected absolute public 1536-dimensional sample path}
     [[ "$sample" = /* && -f "$sample" ]] || exit 2
     [[ $(wc -c < "$sample") -eq 177733632 ]] || exit 2
@@ -70,6 +70,8 @@ if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
     printf '%s\n' delta full >"$out/order"
   elif [[ "$profile" == layouts-window || "$profile" == layouts-combined ]]; then
     printf '%s\n' window window >"$out/order"
+  elif [[ "$profile" == layouts-flatten ]]; then
+    printf '%s\n' full flatten flatten full >"$out/order"
   elif [[ "$profile" == layouts || "$profile" == layouts-refill || "$profile" == layouts-cut ]]; then
     printf '%s\n' delta full full delta >"$out/order"
   else
@@ -94,6 +96,7 @@ for arm in $(cat "$out/order"); do
   if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
     case "$arm" in
       control|delta|full) ;;
+      flatten) [[ "$profile" == layouts-flatten ]] || exit 2 ;;
       natural) [[ "$profile" == layouts-capture || "$profile" == layouts-prime || "$profile" == layouts-matrix ]] || exit 2 ;;
       evict) [[ "$profile" == layouts-capture ]] || exit 2 ;;
       matrix) [[ "$profile" == layouts-matrix ]] || exit 2 ;;
@@ -151,7 +154,8 @@ for arm in $(cat "$out/order"); do
     if [[ "$profile" == layouts-start ]]; then
       extra+=(-e ANTFLY_EXPERIMENT_CHECKPOINT_START_TIMING=1)
     fi
-    if [[ "$profile" == layouts-cut ]]; then
+    if [[ "$profile" == layouts-cut || "$profile" == layouts-flatten ]]; then
+      if [[ "$arm" == flatten ]]; then extra+=(-e ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN=1); fi
       extra+=(-e ANTFLY_BENCH_HBC_MATRIX=1 -e ANTFLY_BENCH_HBC_BATCH_TRACE=1)
       if [[ "$arm" == delta ]]; then extra+=(-e ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=1); fi
     fi
@@ -170,7 +174,7 @@ for arm in $(cat "$out/order"); do
     fi
     if [[ "$profile" == layouts* ]]; then
       full=0
-      if [[ "$arm" == full ]]; then full=1; fi
+      if [[ "$arm" == full || "$arm" == flatten ]]; then full=1; fi
       extra+=(-e ANTFLY_BENCH_HBC_FULL_CYCLES="$full")
     fi
     if [[ "$profile" == small-delta-nodes || "$profile" == layouts* ]]; then

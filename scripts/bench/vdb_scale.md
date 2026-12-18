@@ -5888,6 +5888,53 @@ latency regression or the best crossover point for sustained writes.
 The largest observed search during consolidation exceeded three seconds
 in every run. These trials do not qualify either layout for release.
 
+### Planning cold topology reads for full rewrites
+
+Use the same mixed sample and build the Linux driver with the full
+rewrite planner. The outer two runs use ordinary full rewrites. The
+inner two enable `ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN=1`. The planner
+looks ahead at most 256 node IDs and issues at most 8 MiB of advice per
+window. It uses the checkpoint overlay to skip superseded base records
+and follows outstanding node patches to their backing segments. Reads
+and checksums still follow the ordinary writer path.
+
+```sh
+bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/mix240-flatten" /dev/vda 254:0 layouts-flatten "$out/mix240.f32"
+python3 -B scripts/bench/summarize_hbc_nodes.py layouts-flatten "$out/mix240-flatten"
+```
+
+On the same sample at 300 read IOPS, each treatment issued 193 hints
+covering 2,957,312 page-rounded bytes across three rounds. This counts
+requests to the kernel. The device counters below cover both the worker
+and the concurrent pinned reader.
+
+| Measure across three rounds | Ordinary full | Planned full |
+|---|---:|---:|
+| Topology (s) | 6.32–6.42 | 2.42–2.43 |
+| Scan construction (s) | 5.61–5.71 | 6.60–6.81 |
+| Directory (s) | 1.78–1.79 | 2.09–2.10 |
+| Time to install (s) | 14.04–14.24 | 11.45–11.63 |
+| Checkpoint reads | 4,344–4,374 | 3,541–3,617 |
+| Full lifecycle reads | 6,447–6,499 | 5,653–5,724 |
+| Full lifecycle elapsed (s) | 39.83–40.06 | 36.96–37.47 |
+| Inserts/s including checkpoint and reader drain | 168–170 | 197–200 |
+| Worst concurrent reader during consolidation (s) | 3.61 | 3.21–3.22 |
+| Final warm p95 (ms) | 1.60–1.63 | 1.58–2.01 |
+
+All trials produced 99,173,434 checkpoint bytes and matched the eight
+ordered top tens through reopen. The topology savings outweighed slower
+scan and directory construction. Write amplification remained 5.53
+checkpoint bytes per sealed WAL byte. Each checkpoint overlapped only
+4–8 measured queries, and the warm tail varied. Keep the planner
+experimental pending sustained measurements.
+
+For a subsequent scale comparison, use `--policy broad_flatten` with
+matched `shipping`, `broad` and `broad_flatten` runs in that order.
+The third arm adds only the topology planner to adaptive rewrites.
+Require hints on a published, eligible full rewrite and lower reads
+per row than `broad` through both catch-up and validation. A standalone
+staging message cannot establish publication.
+
 ### Competing for directory retention during checkpoint output
 
 The 1M trial at `e60fc83a19` spent 256.9 seconds preparing scan blocks

@@ -64,6 +64,20 @@ def checkpoint_start(rows, sequence, attempt):
     }
 
 
+def flatten_hints(rows, end, nodes):
+    log = one(
+        rows, rf"info: dense_flatten_plan sequence={end} calls=(\d+) hint_bytes=(\d+)"
+    )
+    hints, size = map(int, log.groups())
+    if (
+        not (0 < hints * 8192 <= size <= hints * 1024**2)
+        or size % 4096
+        or size > nodes * 8 * 1024**2
+    ):
+        raise ValueError("inactive or invalid full rewrite planner")
+    return {"flatten_calls": hints, "flatten_bytes": size}
+
+
 def node_trial(
     text,
     policy,
@@ -80,6 +94,7 @@ def node_trial(
     reserve=None,
     allow_idle_plan=False,
     cut=False,
+    flatten=False,
 ):
     # Early standalone builds escaped the line ending on this marker.
     text = re.sub(r"(quick_evicted segment=\d+ pages=\d+ bytes=\d+)\\n", r"\1\n", text)
@@ -99,6 +114,10 @@ def node_trial(
         line.startswith(("quick_edge_limit ", "reserve_scan_edges=")) for line in lines
     ):
         raise ValueError("unexpected scaled edge budget")
+    if flatten and (not full or not cut):
+        raise ValueError("expected full matrix rewrite")
+    if not flatten and "dense_flatten_plan " in text:
+        raise ValueError("unexpected full rewrite planner")
     if not prefetch and any("dense_checkpoint_page_plan " in line for line in lines):
         raise ValueError("unexpected checkpoint page plan")
     if sampled:
@@ -208,6 +227,19 @@ def node_trial(
                     raise ValueError("invalid interrupted checkpoint planning")
                 cycles[-1].update(interrupted=stops, resumed_calls=resumed)
         if full:
+            if cut:
+                stage = one(
+                    rows,
+                    rf"info: dense posting checkpoint staging sequence={end} bytes={publication[1]} .*topology_ns=(\d+) scans_ns=(\d+) directory_ns=(\d+) .*",
+                )
+                topology, scans, directory = map(int, stage.groups())
+                cycles[-1].update(
+                    topology_ms=topology / 1e6,
+                    scans_ms=scans / 1e6,
+                    directory_ms=directory / 1e6,
+                )
+            if flatten:
+                cycles[-1].update(flatten_hints(rows, end, nodes))
             published = one(
                 rows,
                 rf"info: dense posting checkpoint published .*sequence={end} .*kind=full "
@@ -291,7 +323,7 @@ def node_trial(
     if bool(charged) != expect_budget:
         raise ValueError("unexpected direct node charge")
     metrics.update(
-        policy=policy,
+        policy="flatten" if flatten else policy,
         cycles=cycles,
         output_per_wal_byte=metrics["output bytes"] / wal_bytes,
         checkpoint_reads_per_insert=metrics["checkpoint reads"]
@@ -329,9 +361,12 @@ def screen(
     localized=False,
     refill=False,
     cut=False,
+    flatten=False,
 ):
     read = verified_reader(folder)
     order = ["delta", "full", "full", "delta"] if layouts else ORDER
+    if flatten:
+        order = ["full", "flatten", "flatten", "full"]
     if read("order").split() != order:
         raise ValueError("unexpected node trial order")
     sample = read("sample.sha256").strip()
@@ -340,8 +375,9 @@ def screen(
     trials = [
         node_trial(
             read(f"{i}-{arm}.log"),
-            arm,
+            "full" if flatten else arm,
             cold,
+            flatten=arm == "flatten",
             small_delta=small_delta,
             localized=localized,
             refill=refill,
@@ -373,11 +409,11 @@ def screen(
             {
                 cycle_signature(m, include_output=True)
                 for m in rows
-                if m["policy"] == kind
+                if flatten or m["policy"] == kind
             }
         )
         != 1
-        for kind in ("delta", "full")
+        for kind in (("full",) if flatten else ("delta", "full"))
     ):
         raise ValueError("inconsistent layout output")
     if (
@@ -937,11 +973,16 @@ def compare_wal(folder, planned, *, short=False):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "layouts-cut":
+    if len(sys.argv) == 3 and sys.argv[1] in ("layouts-cut", "layouts-flatten"):
         print(
             json.dumps(
                 screen(
-                    Path(sys.argv[2]), True, small_delta=True, layouts=True, cut=True
+                    Path(sys.argv[2]),
+                    True,
+                    small_delta=True,
+                    layouts=True,
+                    cut=True,
+                    flatten=sys.argv[1] == "layouts-flatten",
                 ),
                 indent=2,
             )

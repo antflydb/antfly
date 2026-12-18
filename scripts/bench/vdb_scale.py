@@ -837,6 +837,7 @@ POLICY_FLAGS = {
     "replay_handoff": ("CHECKPOINT_DURING_CAPTURE", "DENSE_CHECKPOINT_YIELD"),
     "headroom": ("REPLAY_HEADROOM",),
     "broad": ("BROAD_POSTING_REWRITE",),
+    "broad_flatten": ("BROAD_POSTING_REWRITE", "FLATTEN_PAGE_PLAN"),
     "patch_window": ("PATCH_WINDOW",),
     "delta_patch_reads": ("PATCH_WINDOW", "DELTA_PATCH_READS"),
     "group_delta_reads": ("PATCH_WINDOW", "DELTA_PATCH_READS", "GROUP_DELTA_READS"),
