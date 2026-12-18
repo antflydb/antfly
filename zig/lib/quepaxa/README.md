@@ -18,23 +18,30 @@ The [first-round agreement model](../../specs/tla/QuePaxaRound.tla) follows two 
 
 The repeated-recovery test interrupts the first recovery proposer at each step from 6 through 10. One recorder saves its request before it stops. Another request arrives after a fresh proposer starts with a different client value. Across three choices of the original quorum intersection and all six ordered surviving pairs per step, each of the 90 schedules decides the original value. The test copies recorder state from the recovered history at each interruption. [Single-slot recovery tests](src/contracts.zig)
 
-The packet-order tests run 96 fixed-seed schedules with three proposers and
-1,024 with five. They drop and reorder requests and replies and reopen each
-voter's WAL during the schedule. The tests require decisions at step 14 or
-later for three voters and step 18 or later for five. For each resulting
-history, every surviving majority gets an independent copy of its voters'
-WAL records and must recover a submitted value. If any proposer already
-decided, every recovery must return that value. This exercises all ten
-five-voter majorities, for 10,240 cold recovery branches. Each branch then
-loses the recovery proposer before announcement. A second majority reopens
-the WALs with just one recorder from the first majority and proposes a new
-value. Every possible surviving non-proposer is tried independently. Each
-second recovery runs twice with identical random draws. One run has no
-old traffic. The other delivers each surviving voter's highest-step pending
-request from the original schedule, if available, before recording its first
-new request. These 576 three-voter and 40,960 five-voter restarts must
-preserve the first recovery decision, even if the original schedule ended
-without a decision.
+The packet-order tests drop and reorder requests and replies and reopen
+voter WALs throughout each schedule. Each suite must reach at least the
+decision step listed below. In the seven-voter suite, every fourth seed
+retains the high broadcast rate used for smaller groups. The other seeds
+give the network more opportunities to deliver requests and replies.
+
+| Voters | Fixed seeds | Minimum deepest decision step | Majorities per seed | First recoveries | Second recoveries |
+| --- | --- | --- | --- | --- | --- |
+| 3 | 96 | 14 | 3 | 288 | 1,152 |
+| 5 | 1,024 | 18 | 10 | 10,240 | 61,440 |
+| 7 | 128 | 14 | 35 | 4,480 | 35,840 |
+
+Every surviving majority gets an independent copy of its voters' WAL records
+and must recover a submitted value. If any proposer already decided, every
+recovery must return that value. Each branch loses the decision announcement
+and all volatile state. A different proposer then starts from a majority
+with just one recorder from the first recovery. Each possible overlapping
+recorder is tried independently, including the original recovery proposer.
+
+Each second recovery runs twice with identical random draws. One run has
+no old traffic. The other delivers each surviving voter's highest-step
+pending request from the original schedule, if available, before recording
+its first new request. Both must preserve the first recovery decision, even
+if the original schedule ended without a decision.
 Disabling the previous-value carry after phase three produced conflicting
 decisions in the five-voter schedule at seed 8.
 [Single-slot recovery tests](src/contracts.zig)

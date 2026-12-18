@@ -879,6 +879,10 @@ test "five competing proposers preserve decisions on every cold majority" {
     try exerciseReorderedRestarts(5, 1024, 4800, 18);
 }
 
+test "seven competing proposers preserve decisions through every four voter quorum" {
+    try exerciseReorderedRestarts(7, 128, 9600, 14);
+}
+
 fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: usize, minimum_decision_step: u64) !void {
     const Core = qp.Slot(u64, voters);
     const Replica = qp.WalStore(u64, voters, TestWal);
@@ -963,7 +967,11 @@ fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: us
 
         for (0..ticks) |tick| {
             const node = random.uintLessThan(u8, replicas.len);
-            switch (random.uintLessThan(u8, 32)) {
+            // With seven destinations three broadcasts produce 21 requests
+            // and up to 21 replies. Keep the saturated schedule for every
+            // fourth seed and give the other histories time to deliver them.
+            const events: u8 = if (voters >= 7 and seed % 4 != 0) 64 else 32;
+            switch (random.uintLessThan(u8, events)) {
                 0 => {
                     const reopened = try Replica.open(a, &wals[node], @as(u64, node) + 1);
                     replicas[node].deinit();
@@ -979,7 +987,7 @@ fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: us
                     if (proposer.decided != null) continue;
                     try Transport.broadcast(&pending, proposer, node, random);
                 },
-                3...30 => {
+                3...30, 32...63 => {
                     if (pending.items.len == 0) continue;
                     switch (pending.swapRemove(random.uintLessThan(usize, pending.items.len))) {
                         .request => |delivery| {
@@ -1052,10 +1060,10 @@ fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: us
                 (value < recovery_value and submitted.isSet(@intCast(value))));
             if (chosen) |selected| try std.testing.expectEqual(selected, value);
 
-            // Lose the decision announcement and the recovering proposer.
-            // Only one recorder from this majority survives. The other
-            // voters reopen their original histories with no repair traffic.
-            for (members[1..]) |survivor| {
+            // Lose the decision announcement and all volatile proposer state.
+            // The sole overlapping recorder can even be the old proposer,
+            // reopened from disk. A different voter initiates recovery.
+            for (members) |survivor| {
                 errdefer std.debug.print("Sole surviving recorder={d}\n", .{survivor});
                 next_members[quorum - 1] = survivor;
                 for ([_]?*const [voters]?Core.Request{ null, &delayed }) |traffic| {
@@ -1069,6 +1077,9 @@ fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: us
     }
     // Require decisions deep enough in the protocol for the cold quorum
     // recovery checks to exercise later rounds.
+    errdefer std.debug.print("voters={d} schedules={d} decisions={d} delayed={d} latest_step={d}\n", .{
+        voters, schedules, histories_with_a_decision, histories_with_delayed_requests, latest_decision_step,
+    });
     try std.testing.expect(histories_with_delayed_requests > 0);
     try std.testing.expect(histories_with_a_decision > schedules * 9 / 10);
     try std.testing.expect(latest_decision_step >= minimum_decision_step);
