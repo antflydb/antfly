@@ -75,6 +75,41 @@ fn statsAllocationFailure(a: std.mem.Allocator) !void {
     return error.MissingStats;
 }
 
+test "retained read client search cohort distinguishes transaction debt from primary and replay contention" {
+    const a = std.testing.allocator;
+    var path = try TestDirectory.init("statement-fence-debt");
+    defer path.cleanup();
+    var db = try db_mod.DB.open(a, path.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const primary = db.core.snapshot_admission;
+    const replay = db.core.snapshot_replay_admission;
+    {
+        var writer = primary.tryAcquireMutation() orelse return error.UnexpectedContention;
+        defer writer.release();
+        try std.testing.expect((try db.tryStatementReadFence()) == null);
+    }
+    {
+        var writer = replay.tryAcquireMutation() orelse return error.UnexpectedContention;
+        defer writer.release();
+        try std.testing.expect((try db.tryStatementReadFence()) == null);
+        var available = primary.tryAcquireMutation() orelse return error.LeakedFence;
+        available.release();
+    }
+    const id: @import("antfly_local_sources").storage_transactions.TxnId = @splat(33);
+    _ = try db.beginTransactionWithId(id, 10);
+    try db.writeIntents(id, &.{.{ .key = "b", .value = "{\"id\":2}" }}, &.{});
+    try std.testing.expect((try db.tryStatementReadFence()) == null);
+    inline for (.{ primary, replay }) |gate| {
+        var available = gate.tryAcquireMutation() orelse return error.LeakedFence;
+        available.release();
+    }
+    try db.commitTransaction(id, 11);
+    var capture = (try db.tryStatementReadFence()) orelse return error.UnexpectedContention;
+    defer capture.release();
+    inline for (.{ .primary, .replay, .transaction }) |reason|
+        try std.testing.expectEqual(@as(u64, 1), primary.conflictCount(reason));
+}
+
 test "retained read client search cohort intersects native primary pins after coordinator loss" {
     const a = std.testing.allocator;
     const native = @import("antfly_local_sources").storage_statement_read_fence;
@@ -148,6 +183,8 @@ test "retained read client search cohort intersects native primary pins after co
         .baseline = 4,
         .ranges = &owners,
     };
+    try left.updateRange(.{ .start = "", .end = "m" });
+    try right.updateRange(.{ .start = "m", .end = "" });
     const digest = try intent.digest(a);
     // A new leader can resume the same committed cut on its own primary.
     // Until placement CAS succeeds it cannot acknowledge the old plan.
@@ -172,6 +209,10 @@ test "retained read client search cohort intersects native primary pins after co
         bad = mounted;
         bad.placement = owners[0].placement;
         try std.testing.expectError(error.InvalidTimelineOwner, intent.installReplica(a, bad, &peer, receipt, 0));
+        // The plan and placement agree but the primary still covers
+        // the entire table. No baseline may be persisted at that cut.
+        try std.testing.expectError(error.InvalidTimelineOwner, intent.installReplica(a, mounted, &peer, receipt, 0));
+        try peer.updateRange(.{ .start = "", .end = "m" });
         const installed = try intent.installReplica(a, mounted, &peer, receipt, 0);
         try std.testing.expectEqual(timeline.lineage, installed.progress.owner.lineage);
         try std.testing.expect(!std.meta.eql(domains[0], installed.progress.owner.incarnation));
@@ -192,19 +233,19 @@ test "retained read client search cohort intersects native primary pins after co
         const instant = T.tick(intent.baseline);
         var wrong = entry;
         wrong.owner.incarnation = domains[1 - i];
-        try std.testing.expectError(error.InvalidTimelineOwner, database.applyOrderedTimelineBaseline(wrong, instant));
+        try std.testing.expectError(error.InvalidTimelineOwner, database.applyOrderedTimelineBaseline(wrong, instant, owners[i].bounds));
         const pos = receipts.OrderedApplyReceipt{ .term = 1, .index = index };
         const route = owners[i];
         try std.testing.expectError(error.InvalidTimelineOwner, migration.Ack.install(a, intent, ids[1 - i], owners[1 - i].placement, database, pos, 0, signer));
         const proof = try migration.Ack.install(a, intent, ids[i], route.placement, database, pos, 0, signer);
         try proof.verify(digest, route, signer.public_key);
         try std.testing.expectEqualDeep(proof, try migration.Ack.install(a, intent, ids[i], route.placement, database, pos, 0, signer));
-        const ack = try database.applyOrderedTimelineBaseline(entry, instant);
+        const ack = try database.applyOrderedTimelineBaseline(entry, instant, route.bounds);
         try std.testing.expectEqual(instant, ack.progress.closed);
         try std.testing.expectEqual(index, ack.progress.position.index);
-        try std.testing.expectEqualDeep(ack, try database.applyOrderedTimelineBaseline(entry, instant));
+        try std.testing.expectEqualDeep(ack, try database.applyOrderedTimelineBaseline(entry, instant, route.bounds));
         try database.applyOrderedTimelineClose(.{ .term = 1, .index = index + 1 }, owner, T.tick(if (i == 0) 7 else 9));
-        try std.testing.expectError(error.InvalidTimelineBaseline, database.applyOrderedTimelineBaseline(entry, instant));
+        try std.testing.expectError(error.InvalidTimelineBaseline, database.applyOrderedTimelineBaseline(entry, instant, route.bounds));
     }
     opts.required_lineage = @as([16]u8, @splat(12));
     try std.testing.expectError(error.CatalogGenerationChanged, sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts));
@@ -224,8 +265,21 @@ test "retained read client search cohort intersects native primary pins after co
     var rows = db_mod.types.BatchRequest{ .timestamp_ns = 9001, .writes = &.{.{ .key = "a", .value = "{\"n\":17}" }} };
     if (comptime @hasField(db_mod.types.BatchRequest, "source_producer")) rows.source_producer = .ordinary;
     const recovery = @import("../data/statement_route.zig");
-    var binding_cut = recovery.Record{ .installed = .{ .term = 1, .index = 3 }, .table = target.table, .fence = left_route, .descriptor = target.descriptor };
+    const install_pos = receipts.OrderedApplyReceipt{ .term = 1, .index = 3 };
+    var wrong_plan = intent;
+    wrong_plan.placement_epoch = 1;
+    wrong_plan.previous = digest;
+    try std.testing.expectError(error.InvalidTableTransitionFence, recovery.Record.fromPreparation(a, wrong_plan, digest, target, install_pos));
+    var wrong_group = left_route;
+    wrong_group.metadata_group_id += 1;
+    var foreign_target = target;
+    foreign_target.fence = &wrong_group;
+    try std.testing.expectError(error.InvalidTimelineOwner, recovery.Record.fromPreparation(a, intent, digest, foreign_target, install_pos));
+    var binding_cut = try recovery.Record.fromPreparation(a, intent, digest, target, install_pos);
     try recovery.verifyPrimary(&binding_cut, 21, 7, &left);
+    binding_cut.bounds = owners[1].bounds;
+    try std.testing.expectError(error.InvalidTimelineOwner, recovery.verifyPrimary(&binding_cut, 21, 7, &left));
+    binding_cut.bounds = owners[0].bounds;
     try std.testing.expectError(error.MissingTimelineBaseline, recovery.verifyPrimary(null, 21, 7, &left));
     try std.testing.expectError(error.InvalidTimelineOwner, recovery.verifyPrimary(&binding_cut, 21, 70, &right));
     try std.testing.expectError(error.InvalidTimelinePosition, recovery.verifyPrimary(&binding_cut, 21, 3, &left));

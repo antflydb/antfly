@@ -214,9 +214,10 @@ pub const HttpServer = struct {
                 .content_type = content_type,
                 .body = try std.fmt.allocPrint(
                     self.alloc,
-                    "{{\"data_raft_batch_protocol_version\":{d},\"snapshot_transfer_protocol_version\":{d},\"snapshot_transfer_route_version\":{d},\"snapshot_max_chunk_bytes\":{d}}}",
+                    "{{\"data_raft_batch_protocol_version\":{d},\"statement_v1\":{},\"snapshot_transfer_protocol_version\":{d},\"snapshot_transfer_route_version\":{d},\"snapshot_max_chunk_bytes\":{d}}}",
                     .{
                         data_raft_protocol.batch_protocol_version,
+                        data_raft_protocol.advertised_statement_v1,
                         if (self.snapshot_store) |store|
                             if (store.supportsChunkedTransfer()) snapshot_transfer.protocol_version else 0
                         else
@@ -618,6 +619,7 @@ test "http server exposes health and data raft protocol capabilities" {
     defer capabilities.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), capabilities.status);
     const Parsed = struct {
+        statement_v1: u16,
         data_raft_batch_protocol_version: u16,
         snapshot_transfer_protocol_version: u32,
         snapshot_transfer_route_version: u32,
@@ -629,6 +631,7 @@ test "http server exposes health and data raft protocol capabilities" {
         data_raft_protocol.batch_protocol_version,
         parsed.value.data_raft_batch_protocol_version,
     );
+    try std.testing.expectEqual(data_raft_protocol.advertised_statement_v1, parsed.value.statement_v1);
     try std.testing.expectEqual(@as(u32, 0), parsed.value.snapshot_transfer_protocol_version);
     try std.testing.expectEqual(@as(u32, 0), parsed.value.snapshot_transfer_route_version);
     try std.testing.expectEqual(@as(usize, 0), parsed.value.snapshot_max_chunk_bytes);

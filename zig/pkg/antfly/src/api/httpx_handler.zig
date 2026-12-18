@@ -3744,6 +3744,7 @@ pub const AntflyApiHandler = struct {
 
     fn internalCapabilities(_: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return ctx.json(.{
+            .statement_v1 = @import("../common/data_raft_protocol.zig").advertised_statement_v1,
             .data_raft_batch_protocol_version = internal_batch_forwarding.raft_batch_protocol_version,
             .catalog_route_fence_protocol_version = metadata_api.catalog_route_fence_protocol_current,
         });

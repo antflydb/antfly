@@ -27,7 +27,8 @@ const failure_abi = @import("runtime_failure_abi");
 // Version 93 adds capture-only direct preparation and immutable effect replay.
 // The high bit distinguishes the v0.3.x owner layout from main.
 /// A repair owner reports when another bounded slice is runnable.
-pub const abi_version: u32 = 0x8000_0066;
+// Timeline installation now requires the prepared range digest.
+pub const abi_version: u32 = 0x8000_0067;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1155,6 +1156,7 @@ pub const StatementProgressRequest = extern struct {
     index: u64 = 0,
     predecessor: u64 = 0,
     baseline: [16]u8 = @splat(0),
+    bounds: [32]u8 = @splat(0),
 };
 
 pub const StatementProgressResult = extern struct {

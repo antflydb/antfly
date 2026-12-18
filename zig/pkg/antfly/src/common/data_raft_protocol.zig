@@ -42,6 +42,12 @@ pub const batch_acknowledge_many_protocol_version: u16 = 13;
 /// predicates. Activate once per membership, before admitting these payloads.
 /// An all-member barrier for revision-bound scalar and window retirement.
 pub const batch_scalar_window_retirement_protocol_version: u16 = 31;
+// Independent of numeric batch versions, which differ across release lines.
+// Enable only when this binary can install, replay and restore the format.
+pub const statement_v1_profile: u16 = 1;
+pub const statement_v1_ready = false;
+pub const advertised_statement_v1: u16 = if (statement_v1_ready) statement_v1_profile else 0;
+
 pub const batch_protocol_version: u16 = batch_scalar_window_retirement_protocol_version;
 /// Version 30 applies immutable direct producer effects atomically with their
 /// source. Older members must reject the envelope before admitting the source.

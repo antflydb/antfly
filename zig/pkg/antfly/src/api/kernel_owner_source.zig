@@ -5086,6 +5086,9 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     const ReadControls = struct {
+        // The coordinator may hold earlier owners' mutation fences.
+        // It must release them before waiting for this owner's drain.
+        statement_capture: bool = false,
         trace_query_id: ?u64 = null,
         startup_shared_open: bool = false,
         // Auxiliary query reads can reuse warm owners while retaining their
@@ -6030,7 +6033,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         try controls.check();
         var lease = self.acquireDescriptorOnce(group_id, table_name, path, descriptor, if (exclusive) .exclusive else .shared, residency, controls) catch |err| switch (err) {
             error.StorageKernelOwnerStaleDescriptor => return err,
-            error.StorageKernelOwnerTransitionRequired, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy => try self.acquireDescriptorAfterTransition(
+            error.StorageKernelOwnerTransitionRequired, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy => if (controls.statement_capture) return error.Backpressured else try self.acquireDescriptorAfterTransition(
                 group_id,
                 table_name,
                 path,
@@ -7460,7 +7463,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
         try self.validateRoutedRead(alloc, route, group, table);
         try self.prepareRetainedScanRead(group, "", "", opts, consistency);
-        var owner = try self.acquireWithControls(group, table, .from(opts));
+        var controls = ReadControls.from(opts);
+        controls.statement_capture = true;
+        var owner = self.acquireWithControls(group, table, controls) catch |err| switch (err) {
+            error.Backpressured => return null,
+            else => return err,
+        };
         errdefer owner.deinit();
         const provider = try @import("../storage/relational_read_provider.zig").acquire(owner.owner().handle);
         const native = (try provider.tryFence(alloc, table, opts)) orelse {
@@ -10488,6 +10496,9 @@ test "owner descriptor changes close admission before draining existing readers"
             var old_descriptor = descriptor;
             old_descriptor.schema_json = entry.schema_json;
             try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", "/unused", old_descriptor, .shared, .resident, .{}));
+            // The existing lease cannot drain until the caller releases
+            // its partial cohort. Returning busy must not join that wait.
+            try std.testing.expectError(error.Backpressured, source.acquireDescriptorWithMode(1, "docs", "/unused", old_descriptor, false, .resident, .{ .statement_capture = true }));
         }
         try std.testing.expectEqual(@as(usize, 1), entry.active_users);
     }

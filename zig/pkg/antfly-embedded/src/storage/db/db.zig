@@ -9061,9 +9061,15 @@ pub const DB = struct {
     /// Called by the ordered owner under its durable migration fence.
     /// The expected domain is captured before drain. Never substitute the
     /// domain of a newly mounted root during delayed or duplicate apply.
-    pub fn applyOrderedTimelineBaseline(self: *DB, entry: apply_receipts.visibility.Entry, instant: @import("../statement_timeline.zig").Time) !apply_receipts.visibility.InstalledBaseline {
+    pub fn applyOrderedTimelineBaseline(self: *DB, entry: apply_receipts.visibility.Entry, instant: @import("../statement_timeline.zig").Time, bounds: [32]u8) !apply_receipts.visibility.InstalledBaseline {
         lockApply(self);
         defer self.core.unlockApply();
+        // A split can change the mounted range without replacing the
+        // physical database. Verify the live bounds under the same lock
+        // that serializes range mutation and the durable baseline.
+        const active = self.core.byteRange();
+        if (!std.meta.eql(bounds, @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end)))
+            return error.InvalidTimelineOwner;
         const binding = self.statementBinding();
         const domain = binding.domain() orelse return error.InvalidTimelineOwner;
         if (!std.meta.eql(domain, entry.owner.incarnation)) return error.InvalidTimelineOwner;
@@ -44688,11 +44694,17 @@ pub const DB = struct {
     }
 
     fn tryPrimaryReadFence(self: *DB, allow_unresolved: bool) !?StatementReadFence {
-        var primary = self.core.snapshot_admission.tryAcquireCapture() orelse return null;
+        const admission = self.core.snapshot_admission;
+        const shard = self.core.identity_namespace.shard_id;
+        var primary = admission.tryAcquireCapture() orelse {
+            if (!allow_unresolved) admission.recordConflict(.primary, shard);
+            return null;
+        };
         errdefer primary.release();
         const gate = self.core.snapshot_replay_admission;
         var replay = (if (allow_unresolved) gate.tryAcquireCapture() else gate.tryAcquireLogicalCapture()) orelse {
             primary.release();
+            if (!allow_unresolved) admission.recordConflict(.replay, shard);
             return null;
         };
         errdefer replay.release();
@@ -44704,6 +44716,7 @@ pub const DB = struct {
         if (!allow_unresolved and try manager.hasUnresolvedWriteIntents()) {
             replay.release();
             primary.release();
+            admission.recordConflict(.transaction, shard);
             return null;
         }
         return .{ .owner = self, .primary = primary, .replay = replay };

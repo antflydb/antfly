@@ -2084,9 +2084,12 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         try std.testing.expectError(error.MissingTimelineBaseline, observe(held, timeline.lineage));
         const domain = held.binding.domain() orelse return error.InvalidTimelineOwner;
         var entry = imports.storage_db_apply_receipts.visibility.Entry{ .owner = .{ .lineage = timeline.lineage, .incarnation = domain }, .term = 1, .index = 1, .predecessor = 0 };
+        const bounds = imports.storage_statement_read_fence.RankedRead.rangeDigest("", "");
         entry.owner.incarnation[0] ^= 1;
-        try std.testing.expectError(error.InvalidTimelineOwner, held.applyOrderedTimelineBaseline(entry, T.tick(4)));
+        try std.testing.expectError(error.InvalidTimelineOwner, held.applyOrderedTimelineBaseline(entry, T.tick(4), bounds));
         entry.owner.incarnation = domain;
+        try std.testing.expectError(error.InvalidTimelineOwner, held.applyOrderedTimelineBaseline(entry, T.tick(4), imports.storage_statement_read_fence.RankedRead.rangeDigest("", "m")));
+        try std.testing.expectError(error.MissingTimelineBaseline, observe(held, timeline.lineage));
         const migration = @import("../metadata/storage/statement_activation.zig");
         const signer = try imports.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, root);
         const range: migration.Range = .{
@@ -2100,9 +2103,9 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         const intent: migration.Intent = .{ .metadata_group = 1, .table = 7, .incarnation = realm, .generation = 1, .definition = @splat(7), .baseline = 4, .ranges = &.{range} };
         const ack = try migration.Ack.install(a, intent, 21, range.placement, held, .{ .term = 1, .index = 1 }, 0, signer);
         try ack.verify(try intent.digest(a), range, signer.public_key);
-        const installed = try held.applyOrderedTimelineBaseline(entry, T.tick(4));
+        const installed = try held.applyOrderedTimelineBaseline(entry, T.tick(4), bounds);
         try std.testing.expectError(error.IncompatibleTimeline, observe(held, @splat(6)));
-        try std.testing.expectEqualDeep(installed, try held.applyOrderedTimelineBaseline(entry, T.tick(4)));
+        try std.testing.expectEqualDeep(installed, try held.applyOrderedTimelineBaseline(entry, T.tick(4), bounds));
         var batch: db_mod.types.BatchRequest = .{ .timestamp_ns = 17, .writes = &.{.{ .key = "item", .value = "{}" }} };
         if (comptime @hasField(db_mod.types.BatchRequest, "source_producer")) batch.source_producer = .ordinary;
         const rows = try imports.api_internal_batch.encodeBatchRequest(a, batch);

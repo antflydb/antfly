@@ -4599,6 +4599,7 @@ test "shard state snapshot recovers the installed statement route after owner re
     const realm: [32]u8 = @splat('a');
     const timeline = try @import("antfly_local_sources").common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 3);
     var route: statement_route.Record = .{
+        .bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest("", ""),
         .installed = .{ .term = 1, .index = 30 },
         .table = "docs",
         .fence = .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = 8, .table_id = 7, .topology_epoch = 5, .statement_timeline = timeline, .route = .{ .group_id = 91, .range_id = 21, .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } } },

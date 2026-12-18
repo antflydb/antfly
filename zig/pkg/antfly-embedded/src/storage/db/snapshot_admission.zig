@@ -33,6 +33,23 @@ pub const SnapshotAdmission = struct {
 
     active_mutations: std.atomic.Value(u64) = .init(0),
 
+    // Per-primary diagnostics. Do not infer the reason from a later
+    // observation of a lock or a transaction that may have resolved.
+    conflicts: [3]@import("antfly_platform").atomic.Value(u64) = @splat(.init(0)),
+
+    pub const Conflict = enum { primary, replay, transaction };
+
+    pub fn recordConflict(self: *SnapshotAdmission, reason: Conflict, group: u64) void {
+        const count = self.conflicts[@backingInt(reason)].fetchAdd(1, .monotonic) +% 1;
+        // Only report sustained contention and bound output per owner.
+        if (count >= 256 and std.math.isPowerOfTwo(count))
+            std.log.warn("statement capture contention shard={d} cause={s} cumulative={d}", .{ group, @tagName(reason), count });
+    }
+
+    pub fn conflictCount(self: *const SnapshotAdmission, reason: Conflict) u64 {
+        return self.conflicts[@backingInt(reason)].load(.monotonic);
+    }
+
     fn markMutation(self: *SnapshotAdmission) void {
         _ = self.active_mutations.fetchAdd(1, .acq_rel);
         _ = self.mutation_revision.fetchAdd(1, .release);

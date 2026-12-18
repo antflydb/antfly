@@ -658,10 +658,11 @@ pub const Owner = struct {
             };
         }
 
-        pub fn applyOrderedTimelineBaseline(self: Timeline, entry: visibility.Entry, instant: Instant) !visibility.InstalledBaseline {
+        pub fn applyOrderedTimelineBaseline(self: Timeline, entry: visibility.Entry, instant: Instant, bounds: [32]u8) !visibility.InstalledBaseline {
             if (!std.meta.eql(entry.owner.incarnation, self.binding.domain() orelse return error.InvalidTimelineOwner)) return error.InvalidTimelineOwner;
             var req: abi.StatementProgressRequest = .{
                 .operation = .install,
+                .bounds = bounds,
                 .table_name = .fromSlice(self.table),
                 .group_id = self.group,
                 .lineage = entry.owner.lineage,

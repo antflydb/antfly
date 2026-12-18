@@ -4766,7 +4766,7 @@ pub fn storageOwnerStatementProgress(owner: ?*anyopaque, request: *const kernel_
     };
     std.mem.writeInt(u128, &result.root, binding.root, .big);
     const instant = std.mem.readInt(u128, &request.baseline, .big);
-    if (request.operation != .install and (instant != 0 or request.term != 0 or request.index != 0 or request.predecessor != 0)) return .invalid_argument;
+    if (request.operation != .install and (!std.mem.allEqual(u8, &request.bounds, 0) or instant != 0 or request.term != 0 or request.index != 0 or request.predecessor != 0)) return .invalid_argument;
     if (request.operation == .binding) {
         if (!std.mem.allEqual(u8, &request.domain, 0) or !std.mem.allEqual(u8, &request.lineage, 0)) return .invalid_argument;
         out.* = result;
@@ -4787,7 +4787,7 @@ pub fn storageOwnerStatementProgress(owner: ?*anyopaque, request: *const kernel_
                 .term = request.term,
                 .index = request.index,
                 .predecessor = request.predecessor,
-            }, @fromBackingInt(instant)) catch |err| return storageOwnerStatusFromError(err);
+            }, @fromBackingInt(instant), request.bounds) catch |err| return storageOwnerStatusFromError(err);
             break :blk installed.progress;
         },
         else => return .invalid_argument,

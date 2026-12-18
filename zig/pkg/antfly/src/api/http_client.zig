@@ -399,6 +399,32 @@ pub const ApiHttpClient = struct {
         timeout_ms: ?u32,
         cancellation: ?*const http_common.RequestCancellation,
     ) !u16 {
+        return (try self.fetchDataRaftCapabilities(base_uri, timeout_ms, cancellation)).data_raft_batch_protocol_version;
+    }
+
+    pub const DataRaftCapabilities = struct {
+        data_raft_batch_protocol_version: u16 = 0,
+        statement_v1: u16 = 0,
+    };
+
+    test "statement decoder capability is independent of numeric batch version" {
+        for ([_][]const u8{
+            "{\"data_raft_batch_protocol_version\":65535}",
+            "{\"data_raft_batch_protocol_version\":82,\"statement_v1\":0}",
+            "{\"data_raft_batch_protocol_version\":31,\"statement_v1\":1}",
+        }, 0..) |body, i| {
+            const parsed = try std.json.parseFromSlice(DataRaftCapabilities, std.testing.allocator, body, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            try std.testing.expectEqual(@as(u16, @intFromBool(i == 2)), parsed.value.statement_v1);
+        }
+    }
+
+    pub fn fetchDataRaftCapabilities(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        timeout_ms: ?u32,
+        cancellation: ?*const http_common.RequestCancellation,
+    ) !DataRaftCapabilities {
         const uri = try self.joinRoute(base_uri, routes.Routes.internal_capabilities);
         defer self.alloc.free(uri);
         var resp = try self.executeRequest(.{
@@ -409,12 +435,12 @@ pub const ApiHttpClient = struct {
         });
         defer resp.deinit(self.alloc);
         if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
-        const Parsed = struct { data_raft_batch_protocol_version: u16 = 0 };
+        const Parsed = DataRaftCapabilities;
         const parsed = try std.json.parseFromSlice(Parsed, self.alloc, resp.body, .{
             .ignore_unknown_fields = true,
         });
         defer parsed.deinit();
-        return parsed.value.data_raft_batch_protocol_version;
+        return parsed.value;
     }
 
     pub fn fetchLookup(
