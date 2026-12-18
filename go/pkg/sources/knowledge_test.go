@@ -352,6 +352,18 @@ func TestKnowledgeAudienceSeparatesCanonicalIdentityAndEvidence(t *testing.T) {
 	resolver["aliases"] = []any{map[string]any{"key": ea.Namespace + "person/john", "target": eb.Namespace + "person/john_smith"}}
 	require.Error(t, ValidateKnowledgeProcessing(&a, &planA, "one"))
 	delete(resolver, "aliases")
+	for _, field := range []string{"aliases", "merges"} {
+		for _, invalid := range []any{
+			"invalid",
+			[]any{map[string]any{"key": ea.Namespace, "target": ea.Namespace + "person/john"}},
+			[]any{map[string]any{"key": eb.Namespace + "person/john", "target": ea.Namespace + "person/john"}},
+			[]any{map[string]any{"key": ea.Namespace + "person/john", "target": eb.Namespace + "person/john"}},
+		} {
+			resolver[field] = invalid
+			require.Error(t, ValidateKnowledgeProcessing(&a, &planA, "one"))
+		}
+		delete(resolver, field)
+	}
 	require.NoError(t, ValidateKnowledgeProcessing(&a, &planA, "one"))
 	edge := cfg["sources"].([]any)[0].(map[string]any)["edge"].(map[string]any)
 	delete(edge["metadata"].(map[string]any), "security_domain")

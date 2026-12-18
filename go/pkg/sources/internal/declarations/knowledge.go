@@ -138,16 +138,26 @@ func CheckEntityBinding(e EntityBinding, cfg map[string]any) error {
 			return fmt.Errorf("unsupported native candidate search")
 		}
 
-		aliases, _ := r["aliases"].([]any)
-		for _, v := range aliases {
-			a, ok := v.(map[string]any)
-			if !ok {
-				return fmt.Errorf("invalid alias")
+		for _, field := range []string{"aliases", "merges"} {
+			value, present := r[field]
+			if !present {
+				continue
 			}
-			from, _ := a["key"].(string)
-			to, _ := a["target"].(string)
-			if !strings.HasPrefix(from, e.Namespace) || !strings.HasPrefix(to, e.Namespace) {
-				return fmt.Errorf("cross-namespace aliases require explicit client composition")
+			redirects, ok := value.([]any)
+			if !ok {
+				return fmt.Errorf("invalid resolver %s", field)
+			}
+			for _, v := range redirects {
+				redirect, ok := v.(map[string]any)
+				if !ok {
+					return fmt.Errorf("invalid resolver redirect")
+				}
+				for _, endpoint := range []string{"key", "target"} {
+					key, _ := redirect[endpoint].(string)
+					if len(key) <= len(e.Namespace) || !strings.HasPrefix(key, e.Namespace) {
+						return fmt.Errorf("resolver %s must stay inside the declared namespace", field)
+					}
+				}
 			}
 		}
 		return nil

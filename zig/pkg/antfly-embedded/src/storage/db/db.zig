@@ -42642,6 +42642,7 @@ pub const DB = struct {
     ) !usize {
         if (std.mem.eql(u8, old_key, new_key)) return 0;
         if (new_key.len == 0) return error.InvalidGraphEdgeArtifact;
+        try @import("resolver_domain.zig").requireRedirect(old_key, new_key);
         var policy = try self.local_execution.row_policy_gate.enterRaw();
         defer policy.release();
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;

@@ -295,7 +295,7 @@ pub fn planMetadataBatch(a: std.mem.Allocator, indexes_json: []const u8, request
     for (metadata.identities, 0..) |identity, i| {
         try by_name.put(a, identity.name, i);
         if (identity.dropped) continue;
-        const original = definitions.get(identity.name) orelse catalog.ResolverConfig{ .name = identity.name, .table = identity.table, .key_template = identity.key_template, .source_artifact = "retired_source", .resolution_artifact = "retired_resolution", .promote = false, .retired = true };
+        const original = definitions.get(identity.name) orelse catalog.ResolverConfig{ .name = identity.name, .table = identity.table, .key_template = identity.key_template, .candidate_key_prefix = (try @import("resolver_domain.zig").templatePrefix(identity.key_template)) orelse "", .source_artifact = "retired_source", .resolution_artifact = "retired_resolution", .promote = false, .retired = true };
         try definitions.put(a, identity.name, try overlayMetadata(a, original, identity));
     }
     var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -371,7 +371,7 @@ pub fn metadataFromValue(a: std.mem.Allocator, value: std.json.Value) !Metadata 
             identity.state_json = payload.projection.curation_json;
             identity.shared_projection = payload.projection;
             identity.policy_validated = true;
-        } else _ = try overlayMetadata(a, .{ .name = identity.name, .table = identity.table, .key_template = identity.key_template, .source_artifact = "metadata", .resolution_artifact = "metadata_resolved" }, identity.*);
+        } else _ = try overlayMetadata(a, .{ .name = identity.name, .table = identity.table, .key_template = identity.key_template, .candidate_key_prefix = (try @import("resolver_domain.zig").templatePrefix(identity.key_template)) orelse "", .source_artifact = "metadata", .resolution_artifact = "metadata_resolved" }, identity.*);
     }
     return metadata;
 }
@@ -419,7 +419,7 @@ pub fn joinMetadata(a: std.mem.Allocator, definitions: []const catalog.ResolverC
         try present.put(a, cfg.name, {});
     }
     for (metadata.identities) |identity| if (!identity.dropped and !present.contains(identity.name)) {
-        try out.append(a, try overlayMetadataCached(a, .{ .name = identity.name, .table = identity.table, .key_template = identity.key_template, .source_artifact = "retired_source", .resolution_artifact = "retired_resolution", .promote = false, .retired = true }, identity, &profiles));
+        try out.append(a, try overlayMetadataCached(a, .{ .name = identity.name, .table = identity.table, .key_template = identity.key_template, .candidate_key_prefix = (try @import("resolver_domain.zig").templatePrefix(identity.key_template)) orelse "", .source_artifact = "retired_source", .resolution_artifact = "retired_resolution", .promote = false, .retired = true }, identity, &profiles));
         try present.put(a, identity.name, {});
     };
     return out.items;
@@ -698,7 +698,7 @@ pub fn planNamespaceMetadata(a: std.mem.Allocator, indexes_json: []const u8, nam
         break;
     };
     for (metadata.identities) |identity| if (std.mem.eql(u8, identity.name, name)) {
-        selected = try overlayMetadata(a, selected orelse catalog.ResolverConfig{ .name = identity.name, .table = identity.table, .key_template = identity.key_template, .source_artifact = "retired_source", .resolution_artifact = "retired_resolution", .retired = true, .promote = false }, identity);
+        selected = try overlayMetadata(a, selected orelse catalog.ResolverConfig{ .name = identity.name, .table = identity.table, .key_template = identity.key_template, .candidate_key_prefix = (try @import("resolver_domain.zig").templatePrefix(identity.key_template)) orelse "", .source_artifact = "retired_source", .resolution_artifact = "retired_resolution", .retired = true, .promote = false }, identity);
         break;
     };
     const cfg = selected orelse return error.ResolverNotFound;

@@ -148,6 +148,11 @@ pub fn plan(a: A, core: anytype, command: Command, policy_disabled: bool) !Plan 
         var policy = try resolver.curation.Index.init(a, cfg.suppress_json, cfg.curation_json);
         const redirects = try resolver.curation.RedirectIndex.init(a, try cfg.effectiveAliasesAlloc(a));
         try policy.bindRedirects(a, redirects);
+        if (cfg.candidate_key_prefix.len != 0) {
+            const domains = @import("resolver_domain.zig");
+            domains.require(cfg.candidate_key_prefix, command.key) catch return rejected;
+            domains.require(cfg.candidate_key_prefix, redirects.canonical(command.key)) catch return rejected;
+        }
         if (policy.keySuppressed(command.key) or policy.keySuppressed(redirects.canonical(command.key))) return rejected;
         var renderer = try resolver.Resolver.initFromParts(a, cfg.table, cfg.key_template, .{}, cfg.type_must_match, "");
         defer renderer.deinit();

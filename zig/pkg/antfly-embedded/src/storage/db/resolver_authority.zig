@@ -197,6 +197,14 @@ const ProfileValidation = struct {
     blocked: std.ArrayList([]const u8) = .empty,
     distinct: std.StringHashMapUnmanaged(std.ArrayList(c.Pair)) = .empty,
     fn init(a: A, namespace: policy.Namespace) !ProfileValidation {
+        const domains = @import("resolver_domain.zig");
+        if (try domains.templatePrefix(namespace.key_template)) |prefix| {
+            try domains.validateState(prefix, namespace.state);
+            for (namespace.merges) |merge| {
+                try domains.require(prefix, merge.key);
+                try domains.require(prefix, merge.target);
+            }
+        }
         var result: ProfileValidation = .{
             .namespace = namespace,
             .base = try c.RedirectIndex.init(a, namespace.merges),
@@ -225,6 +233,15 @@ const ProfileValidation = struct {
         for (static) |alias| if (!self.base.canonical_keys.contains(alias.key) and !self.negative.removed_aliases.contains(alias.key)) try added.append(a, alias);
         const overlay = try ProfileRedirects.init(a, self.base, added.items);
         const local_negative = try c.Index.init(a, suppress_json, "");
+        const domains = @import("resolver_domain.zig");
+        if (try domains.templatePrefix(self.namespace.key_template)) |prefix| {
+            for (static) |alias| {
+                try domains.require(prefix, alias.key);
+                try domains.require(prefix, alias.target);
+            }
+            var negative_keys = local_negative.keys.keyIterator();
+            while (negative_keys.next()) |key| try domains.require(prefix, key.*);
+        }
         for (self.blocked.items) |terminal| if (std.mem.eql(u8, overlay.canonical(terminal), terminal)) return error.SuppressedResolverRedirectTarget;
         // Every changed curated path ends at the target of an added edge.
         // Unchanged paths were checked once; source-local key rules can check

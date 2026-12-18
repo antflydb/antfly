@@ -799,9 +799,20 @@ pub const ResolverConfig = struct {
                 if (std.mem.eql(u8, prior, label)) return error.InvalidResolverConfig;
             }
         }
+        const domains = @import("../resolver_domain.zig");
+        if (try domains.templatePrefix(self.key_template)) |prefix| {
+            if (!std.mem.eql(u8, prefix, self.candidate_key_prefix)) return error.InvalidResolverConfig;
+        }
         if (self.candidate_key_prefix.len > 0) {
             if (!std.mem.endsWith(u8, self.candidate_key_prefix, "/") or std.mem.indexOfAny(u8, self.candidate_key_prefix, "{}\x00\r\n") != null or !std.mem.startsWith(u8, self.key_template, self.candidate_key_prefix)) return error.InvalidResolverConfig;
-            for (self.aliases) |alias| if (!std.mem.startsWith(u8, alias.key, self.candidate_key_prefix) or !std.mem.startsWith(u8, alias.target, self.candidate_key_prefix)) return error.InvalidResolverConfig;
+            for (self.aliases) |alias| {
+                try domains.require(self.candidate_key_prefix, alias.key);
+                try domains.require(self.candidate_key_prefix, alias.target);
+            }
+            for (self.merges) |merge| {
+                try domains.require(self.candidate_key_prefix, merge.key);
+                try domains.require(self.candidate_key_prefix, merge.target);
+            }
         }
         if (self.candidate_search.len > 0 and
             !std.mem.eql(u8, self.candidate_search, "exact_key") and
@@ -1621,6 +1632,9 @@ test "resolver config persists and reader-fences candidate namespaces" {
     defer a.free(encoded);
     try std.testing.expectEqual(candidate_key_prefix_reader_version, try catalogReaderVersion(a, encoded));
     var bad = cfg;
+    bad.merges = &.{.{ .key = "source/ours/a", .target = "source/foreign/b" }};
+    try std.testing.expectError(error.InvalidResolverConfig, bad.validateDefinition());
+    bad = cfg;
     bad.candidate_key_prefix = "source/foreign/";
     try std.testing.expectError(error.InvalidResolverConfig, bad.validate());
     bad.candidate_key_prefix = "source/ours";
