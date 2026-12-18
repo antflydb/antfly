@@ -49680,7 +49680,7 @@ test "ordered standalone sparse chunks keep the receipt barrier under transport 
     try testOrderedChunkVectorCarry(false, .standalone_transport_barrier);
 }
 
-test "ordered materialized chunk embeddings keep the receipt barrier under transport pressure" {
+test "ordered materialized chunk embeddings keep the receipt barrier under transport pressure in ordered artifact inventory" {
     try testOrderedChunkVectorCarry(true, .transport_barrier);
     try testOrderedChunkVectorCarry(true, .local_transport_barrier);
 }

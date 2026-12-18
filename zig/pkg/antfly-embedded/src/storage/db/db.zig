@@ -38498,6 +38498,12 @@ pub const DB = struct {
             if (command.mode == .activate) self.local_execution.producer_catalog_generation.store(0, .release);
             self.core.unlockApply();
             apply_held = false;
+            // Vector writes may drain before the last coverage marker.
+            // A census commits no new replay entry, so wake the physical
+            // projection owner after the marker is visible on this replica.
+            if (prepared_census) |*page| {
+                if (page.coverage != null) scheduleNativeProjectionMaintenance(self.async_context);
+            }
             if (command.mode == .activate) self.scheduleGeneratedArtifactCleanup();
             if (command.mode == .census or command.mode == .complete_streams or command.mode == .reconcile_units or command.mode == .request_extraction) {
                 // Receiver acceptance drives the document's next completion
