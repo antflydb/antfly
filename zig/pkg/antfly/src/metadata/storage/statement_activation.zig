@@ -91,7 +91,7 @@ pub const Intent = struct {
             .term = position.term,
             .index = position.index,
             .predecessor = predecessor,
-        }, Time.tick(self.baseline));
+        }, Time.tick(self.baseline), expected.bounds);
     }
 
     pub fn timeline(self: Intent) !Timeline {

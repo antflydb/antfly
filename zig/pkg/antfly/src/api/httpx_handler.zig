@@ -636,7 +636,7 @@ test "internal capabilities advertise only the serving history apply profile" {
     var handler: AntflyApiHandler = undefined;
     var response = try handler.internalCapabilities(&context);
     defer response.deinit();
-    const Parsed = struct { data_raft_batch_protocol_version: u16, catalog_route_fence_protocol_version: u16 };
+    const Parsed = struct { data_raft_batch_protocol_version: u16, catalog_route_fence_protocol_version: u16, statement_v1: u16 };
     var parsed = try std.json.parseFromSlice(Parsed, a, response.body.?, .{});
     defer parsed.deinit();
     const protocol = @import("../common/data_raft_protocol.zig");
@@ -644,6 +644,7 @@ test "internal capabilities advertise only the serving history apply profile" {
     try std.testing.expect(protocol.maximumForHistoryApply(false) < protocol.batch_history_control_protocol_version);
     const expected = if (@import("storage_source_options").control_only) protocol.batch_protocol_version else protocol.batch_history_control_protocol_version - 1;
     try std.testing.expectEqual(expected, parsed.value.data_raft_batch_protocol_version);
+    try std.testing.expectEqual(protocol.advertised_statement_v1, parsed.value.statement_v1);
     try std.testing.expectEqual(metadata_api.catalog_route_fence_protocol_current, parsed.value.catalog_route_fence_protocol_version);
 }
 
@@ -5327,6 +5328,7 @@ pub const AntflyApiHandler = struct {
 
     fn internalCapabilities(_: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return ctx.json(.{
+            .statement_v1 = @import("../common/data_raft_protocol.zig").advertised_statement_v1,
             .data_raft_batch_protocol_version = @import("../common/data_raft_protocol.zig").maximumForHistoryApply(@import("storage_source_options").control_only),
             .catalog_route_fence_protocol_version = metadata_api.catalog_route_fence_protocol_current,
         });

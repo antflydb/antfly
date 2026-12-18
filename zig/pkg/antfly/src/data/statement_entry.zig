@@ -234,7 +234,7 @@ pub fn checkOrderedEnvelope() !void {
         }
     }
     const route = @import("statement_route.zig");
-    const record = route.Record{ .installed = .{ .term = 4, .index = 21 }, .table = target.table, .descriptor = target.descriptor, .fence = fence };
+    const record = route.Record{ .bounds = local.storage_statement_read_fence.RankedRead.rangeDigest("", ""), .installed = .{ .term = 4, .index = 21 }, .table = target.table, .descriptor = target.descriptor, .fence = fence };
     const control = try record.encode(a, 2);
     defer a.free(control);
     try std.testing.expectError(error.InvalidTimelineOwner, route.decode(a, 3, control));

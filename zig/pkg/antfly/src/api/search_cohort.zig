@@ -379,6 +379,24 @@ pub const CaptureQueue = struct {
         pub fn conflict(self: *Turn) void {
             self.conflicts[@backingInt(self.phase)] +|= 1;
             self.last_busy_group = self.group;
+            // Every fence and pin from this attempt has been released.
+            // Give another statement a turn before retrying. Its scope
+            // or index set can differ even on the same table.
+            if (!self.queued) return;
+            const q = self.queue orelse return;
+            q.lock();
+            defer q.mutex.unlock();
+            if (q.first(self.table) != self) return;
+            var next = self.node.next;
+            while (next) |n| : (next = n.next) {
+                const other: *Turn = @fieldParentPtr("node", n);
+                if (!std.mem.eql(u8, other.table, self.table)) continue;
+                q.pending.remove(&self.node);
+                q.sequence +%= 1;
+                self.ticket = q.sequence;
+                q.pending.append(&self.node);
+                return;
+            }
         }
         pub fn ready(self: *Turn, contended: bool) bool {
             const q = self.queue orelse return true;
@@ -404,6 +422,34 @@ pub const CaptureQueue = struct {
         }
     };
 };
+
+test "retained read client search cohort rotates conflicting readers without blocking other tables" {
+    var queue: CaptureQueue = .{};
+    var readers: [4]CaptureQueue.Turn = @splat(.{ .queue = &queue, .table = "orders" });
+    var independent: CaptureQueue.Turn = .{ .queue = &queue, .table = "events" };
+    try std.testing.expect(readers[0].ready(true));
+    try std.testing.expect(independent.ready(true));
+    defer independent.leave();
+    const original = readers[0].ticket;
+    readers[0].conflict();
+    try std.testing.expectEqual(original, readers[0].ticket);
+    for (readers[1..]) |*reader| try std.testing.expect(!reader.ready(true));
+    for (0..8) |_| {
+        for (&readers) |*reader| {
+            try std.testing.expect(reader.ready(false));
+            const old = reader.ticket;
+            reader.conflict();
+            try std.testing.expect(reader.ticket != old);
+            try std.testing.expect(!reader.ready(true));
+            try std.testing.expect(independent.ready(false));
+        }
+    }
+    readers[1].leave();
+    readers[0].conflict();
+    try std.testing.expect(readers[2].ready(false));
+    for (&readers) |*reader| reader.leave();
+    try std.testing.expect(queue.waiting("orders", false) == null);
+}
 
 test "retained read client search cohort queues busy captures until release or cancellation" {
     var queue: CaptureQueue = .{};

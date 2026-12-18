@@ -36,6 +36,51 @@ results apply only to the tested revision. **Activation is disabled.**
 
 ## Release evidence and remaining cases
 
+- Open. December 17 read-only check with the Cloud CLI and grepaf.
+  Engineering was authoritative. Its ranked results reported
+  `unretained` with no freshness. Personal Drive and Gmail remained
+  partial and Calendar failed. All three were stale in discovery.
+  The live Slack account was connected but its ranked outcome was
+  unavailable. Require a successful outcome for each provider separately.
+  Two hits in a partial combined response do not qualify Slack.
+- Verified locally at Colony `0e13361c5`. Two PostgreSQL runs passed 46
+  top-level test executions. After 100 failed deliveries, the same tick
+  still persisted 100 queue entries. A waiting exclusive delivery made newer
+  direct jobs yield. At Colony `fee31f4f3` two runs passed 50 top-level
+  executions. With 400 blocked candidates, the healthy 401st job was
+  skipped twice before the fix and delivered on tick two after rotation.
+  With a disposable PostgreSQL database in `POSTGRES_TEST_URL`, run
+  `go test -count=2 -run TestScheduleTick ./pkg/colony/importjobs`
+  from Colony's Go module. Production fairness remains open.
+- Verified locally before activation. The protocol and owner transition
+  cases passed five executions on main and four on v0.3.x, with no leaks
+  reported. Check peer decoder changes, descriptor contention and retry
+  before mutation with `zig build antfly-storage-owner-source-test -Dstorage-owner-source-test-filter="owner descriptor changes close" antfly-data-runtime-test -Dtest-filter="protocol preflight" -Dtest-filter="data raft apply defers refresh contention" -Dstrip=true -j1`.
+  The bounds run repeated the 180 and 171 executions below.
+- The subsequent `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1`
+  run passed 45 executions per branch. It distinguishes transaction debt
+  from replay and mutation contention, rotates readers on conflict and
+  rejects a changed placement during route preparation. This does not
+  establish sustained progress in the four-reader workload.
+- Main `79e056d81b9` and v0.3.x `6cdaee99aa6` passed all five HTTP
+  retention and rerank cases per branch. Build with
+  `zig build antfly -Dstrip=true -j1` and point `ANTFLY_BIN` at the
+  result. Run pytest on `test_native_retention_lifecycle.py` and
+  `test_native_rerank_budget.py` in `zig/e2e/antfly`.
+- **Failed qualification on the same binaries, before activation.**
+  From that directory run `ANTFLY_HOURLY_BATCHES=400 python -m pytest -q -s test_hourly_statement.py -k 'distributed-120000 or tagged or restart_indexed or distributed_fallback'`.
+  Restart, tagged batch and exact fallback passed on both. With 120k rows,
+  16 shards and four readers, main completed 456 reads at 6.47/s with
+  read and batch p99 of 1763 and 339 ms. On v0.3.x, 483 materialized
+  and 11 exact reads passed. Seven of 501 attempts timed out (HTTP 504),
+  with read and batch p99 of 5026 and 3256 ms. Four timed out near
+  batch 185 (6132 ms), three near batch 339 (6874 ms). One admission
+  reported 1153 fence conflicts. Two exhausted their budget in the queue
+  without an attempt. No mixed successful result was observed. Other work
+  ran on this host. These measurements cannot isolate a branch regression.
+  Require sustained progress through those stalls without relaxing the
+  deadline or dropping the transaction visibility check.
+
 - Verified. Reopen a projected suffix and reject the wrong term or body.
   Require the staged native head and recovered route to agree on the
   mounted domain, group, lineage and receipt interval. Reject missing

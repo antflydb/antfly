@@ -26,9 +26,46 @@ const Position = local.storage_db_apply_receipts.OrderedApplyReceipt;
 pub const Record = struct {
     version: u8 = 1,
     installed: Position,
+    // The prepared logical interval, independent of first-open hints.
+    bounds: [32]u8,
     table: []const u8,
     fence: Fence,
     descriptor: Descriptor,
+
+    /// Build the group control from the preparation reloaded under a
+    /// metadata fence. The digest belongs to the accepted command. A
+    /// concurrent placement rebind invalidates a delayed installation
+    /// even though it preserves the logical timeline.
+    pub fn fromPreparation(
+        a: std.mem.Allocator,
+        intent: @import("../metadata/storage/statement_activation.zig").Intent,
+        accepted_digest: [32]u8,
+        current: Target,
+        position: Position,
+    ) !Record {
+        if (!std.meta.eql(try intent.digest(a), accepted_digest)) return error.InvalidTableTransitionFence;
+        const fence = current.fence;
+        const expected = try intent.timeline();
+        if (fence.metadata_group_id != intent.metadata_group or fence.table_id != intent.table or
+            !std.meta.eql(fence.metadata_incarnation orelse return error.InvalidTimelineOwner, intent.incarnation) or
+            !std.meta.eql(fence.statement_timeline orelse return error.InvalidTimelineOwner, expected))
+            return error.InvalidTimelineOwner;
+        const group = fence.route.group_id;
+        const range = for (intent.ranges) |item| {
+            if (item.group == group) break item;
+        } else return error.InvalidTimelineOwner;
+        const ns = fence.route.identity_namespace;
+        if (ns.shard_id != range.shard or ns.range_id != range.range) return error.InvalidTimelineOwner;
+        const record = Record{
+            .installed = position,
+            .bounds = range.bounds,
+            .table = current.table,
+            .descriptor = current.descriptor,
+            .fence = fence.*,
+        };
+        try record.validate(group);
+        return record;
+    }
 
     pub fn target(self: *const Record) Target {
         return .{ .table = self.table, .fence = &self.fence, .descriptor = self.descriptor };
@@ -77,6 +114,9 @@ pub fn verifyPrimary(record: ?*const Record, group: u64, applied: u64, db: anyty
         return;
     };
     try route.validate(group);
+    const active = db.getRange();
+    if (!std.meta.eql(route.bounds, local.storage_statement_read_fence.RankedRead.rangeDigest(active.start, active.end)))
+        return error.InvalidTimelineOwner;
     const mounted = db.statementBinding();
     const ns = route.fence.route.identity_namespace;
     if (!mounted.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }))

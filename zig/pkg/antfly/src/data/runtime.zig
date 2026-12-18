@@ -2923,7 +2923,7 @@ pub const RaftTableApplyStateMachine = struct {
                 continue;
             }
             if (entry.entry_type == .normal and @import("statement_entry.zig").looksLikeEntry(entry.data)) {
-                self.applyStatementEntry(group_id, entry) catch |err| switch (err) {
+                self.applyStatementEntry(group_id, entry) catch |err| switch (@as(anyerror, err)) {
                     error.ArtifactCatalogDrift, error.HistoryFull, error.RowPolicyReadersActive, error.OnlineSourcePinPending => return error.RaftApplyWriterUnavailable,
                     error.SplitSourceProjectionNotReady,
                     error.StorageBusy,
@@ -4686,10 +4686,19 @@ const DataRaftProtocolActivationEntry = struct {
 };
 
 const DataRaftBatchProtocolPreflight = struct {
+    // This attempt only. Never persist positive decoder evidence in
+    // the numeric batch activation cache.
+    peers_statement_v1: bool = false,
     conf_state_fingerprint: u64 = 0,
     activatable_version: u16 = 0,
     /// Unknown capability is retryable, not confirmed decoder incompatibility.
     failure: enum { none, unavailable, unsupported } = .none,
+
+    fn admitsStatementInstall(self: @This(), current_fingerprint: u64) bool {
+        const protocol = @import("../common/data_raft_protocol.zig");
+        return linked_storage and protocol.statement_v1_ready and self.peers_statement_v1 and
+            self.activatable_version >= protocol.batch_native_snapshot_protocol_version and current_fingerprint == self.conf_state_fingerprint;
+    }
 };
 
 const DataRaftProtocolPeer = struct {
@@ -14886,7 +14895,7 @@ pub const DataServer = struct {
         var protocol_supported = true;
         for (plan.peers) |peer| {
             try context.ensureActive();
-            const version = self.probeDataRaftBatchProtocolVersion(alloc, peer.node_id, peer.raft_url, deadline_ns, &cancellation);
+            const version = self.probeDataRaftCapabilities(alloc, peer.node_id, peer.raft_url, deadline_ns, &cancellation).data_raft_batch_protocol_version;
             // Unknown/unreachable is retryable, not evidence that an ordinary
             // merge should be selected. A positively observed older peer is.
             if (!try onlineMergePeerEligible(version)) protocol_supported = false;
@@ -19786,18 +19795,18 @@ pub const DataServer = struct {
         return self.dataRaftMonotonicNs() < deadline_ns;
     }
 
-    fn probeDataRaftBatchProtocolVersion(
+    fn probeDataRaftCapabilities(
         self: *DataServer,
         alloc: std.mem.Allocator,
         node_id: u64,
         raft_url: []const u8,
         deadline_ns: u64,
         cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
-    ) u16 {
-        const entry = self.dataRaftProtocolCapabilityEntry(node_id) catch return 0;
+    ) antfly.public_api.ApiHttpClient.DataRaftCapabilities {
+        const entry = self.dataRaftProtocolCapabilityEntry(node_id) catch return .{};
         while (!entry.probe_mutex.tryLock()) {
-            if (!self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return 0;
-            self.sleepDataRaftRetry(std.time.ns_per_ms) catch return 0;
+            if (!self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return .{};
+            self.sleepDataRaftRetry(std.time.ns_per_ms) catch return .{};
         }
         defer entry.probe_mutex.unlock();
 
@@ -19807,24 +19816,24 @@ pub const DataServer = struct {
             entry,
             endpoint_hash,
             probe_start_ns,
-        )) |version| return version;
-        if (!self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return 0;
+        )) |version| return .{ .data_raft_batch_protocol_version = version };
+        if (!self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return .{};
 
-        const raft = self.data_raft orelse return 0;
+        const raft = self.data_raft orelse return .{};
         var client = antfly.public_api.ApiHttpClient.init(alloc, raft.host.http_host.request_executor);
         _ = client.withInternalServiceAuth(
             self.api_server_cfg.internal_service_secret,
             self.api_server_cfg.internal_service_issuer,
         );
-        const version = client.fetchDataRaftBatchProtocolVersion(
+        const capabilities = client.fetchDataRaftCapabilities(
             raft_url,
             @min(self.dataRaftBatchHttpTimeoutMs(deadline_ns), data_raft_protocol_capability_probe_timeout_ms),
             cancellation,
-        ) catch 0;
-        entry.protocol_version = version;
+        ) catch antfly.public_api.ApiHttpClient.DataRaftCapabilities{};
+        entry.protocol_version = capabilities.data_raft_batch_protocol_version;
         entry.checked_at_ns = self.dataRaftMonotonicNs();
         entry.endpoint_hash = endpoint_hash;
-        return version;
+        return capabilities;
     }
 
     fn appendDataRaftProtocolPeerLocked(
@@ -19931,18 +19940,16 @@ pub const DataServer = struct {
             required_version
         else
             data_raft_batch.activation_barrier_protocol_version;
+        var compatible = true;
         for (plan.peers) |peer| {
-            const version = self.probeDataRaftBatchProtocolVersion(
-                alloc,
-                peer.node_id,
-                peer.raft_url,
-                deadline_ns,
-                cancellation,
-            );
+            const capabilities = self.probeDataRaftCapabilities(alloc, peer.node_id, peer.raft_url, deadline_ns, cancellation);
+            compatible = compatible and capabilities.statement_v1 == @import("../common/data_raft_protocol.zig").statement_v1_profile;
+            const version = capabilities.data_raft_batch_protocol_version;
             if (version < minimum_peer_version) return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = if (version == 0) .unavailable else .unsupported };
         }
         return .{
             .conf_state_fingerprint = plan.conf_state_fingerprint,
+            .peers_statement_v1 = compatible,
             .activatable_version = required_version,
         };
     }
@@ -58377,13 +58384,15 @@ fn consumerTests() type {
             const alloc = std.testing.allocator;
             const cleanup = @import("../common/data_raft_protocol.zig").batch_graph_cleanup_neutral_protocol_version;
             const Fake = struct {
+                const profile = @import("../common/data_raft_protocol.zig").statement_v1_profile;
                 versions: [3]u16 = .{ cleanup, cleanup - 1, cleanup },
+                decoders: [3]u16 = .{ profile, profile, 0 },
                 probes: [3]usize = @splat(0),
                 fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     const index: usize = if (std.mem.startsWith(u8, request.uri, "http://peer-2/")) 0 else if (std.mem.startsWith(u8, request.uri, "http://peer-3/")) 1 else 2;
                     self.probes[index] += 1;
-                    return .{ .status = 200, .body = try std.fmt.allocPrint(allocator, "{{\"data_raft_batch_protocol_version\":{d}}}", .{self.versions[index]}) };
+                    return .{ .status = 200, .body = try std.fmt.allocPrint(allocator, "{{\"data_raft_batch_protocol_version\":{d},\"statement_v1\":{}}}", .{ self.versions[index], self.decoders[index] }) };
                 }
             };
             var fake: Fake = .{};
@@ -58425,6 +58434,8 @@ fn consumerTests() type {
             fake.versions[1] = cleanup;
             const upgraded = server.dataRaftBatchProtocolPreflight(alloc, plan, required, deadline, null);
             try std.testing.expectEqual(cleanup, upgraded.activatable_version);
+            try std.testing.expect(!upgraded.peers_statement_v1);
+            try std.testing.expect(!upgraded.admitsStatementInstall(plan.conf_state_fingerprint));
             try std.testing.expectEqualSlices(usize, &.{ 2, 2, 1 }, &fake.probes);
             const proposal = try DataServer.raftBatchRequestForActiveProtocol(request, upgraded.activatable_version, 999);
             try antfly.db.types.validateGraphEndpointCleanupCommand(proposal);
@@ -58433,6 +58444,13 @@ fn consumerTests() type {
             var incomplete = plan;
             incomplete.routes_complete = false;
             try std.testing.expectEqual(@as(u16, 0), server.dataRaftBatchProtocolPreflight(alloc, incomplete, required, deadline, null).activatable_version);
+            fake.decoders[2] = Fake.profile;
+            const ready = server.dataRaftBatchProtocolPreflight(alloc, plan, required, deadline, null);
+            try std.testing.expect(ready.peers_statement_v1);
+            try std.testing.expectEqual(linked_storage and @import("../common/data_raft_protocol.zig").statement_v1_ready, ready.admitsStatementInstall(plan.conf_state_fingerprint));
+            try std.testing.expect(!ready.admitsStatementInstall(plan.conf_state_fingerprint +% 1));
+            fake.decoders[0] = Fake.profile + 1;
+            try std.testing.expect(!server.dataRaftBatchProtocolPreflight(alloc, plan, required, deadline, null).peers_statement_v1);
         }
 
         test "raft proposal materializes a default batch timestamp exactly once" {

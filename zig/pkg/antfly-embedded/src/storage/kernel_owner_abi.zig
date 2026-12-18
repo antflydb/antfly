@@ -88,7 +88,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 146 carries pre-compute artifact work authority across the owner ABI.
 // Version 147 holds a recovery context for one transaction record across the owner ABI.
 // Version 148 combines startup publication fencing with replica-local repair controls.
-pub const abi_version: u32 = 148;
+// Timeline installation now requires the prepared range digest.
+pub const abi_version: u32 = 149;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1364,6 +1365,7 @@ pub const StatementProgressRequest = extern struct {
     index: u64 = 0,
     predecessor: u64 = 0,
     baseline: [16]u8 = @splat(0),
+    bounds: [32]u8 = @splat(0),
 };
 
 pub const StatementProgressResult = extern struct {

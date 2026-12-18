@@ -260,6 +260,23 @@ a compatible immutable index and identity mapping. An empty interval
 requires older compatible history or bounded waiting. An ordinary
 legacy participant with no clock proof still blocks admission.
 
+### Contention during acquisition
+
+Complete expensive owner admission before collecting the first native
+fence. Once any fence is held a descriptor drain, registry collision
+or busy cold-open slot must release the partial cohort before waiting.
+Waiting for a writer can otherwise block that same writer on an earlier
+shard. Keep the same deadline across retries. Never classify a timeout
+as permission to omit a shard, skip a prepared transaction or return
+an incompatible generation.
+
+A failed attempt owns no pins. A queued peer may need different indexes
+or bounds, so give it a turn before retrying the failed acquisition.
+Distinguish contention on primary mutation and replay gates from durable
+transaction debt at the native owner. Report lock and transaction causes
+separately from coordinator queue delay. These signals diagnose admission.
+A reader still needs a valid visibility interval on every participant.
+
 ### Admission from a pinned range
 
 Use the durable head at the previous **applied primary receipt**. Raft
@@ -375,6 +392,22 @@ that cannot interpret a close must reject the entry before advancing
 their applied position. Enforce the activated lineage on read admission
 even if every replacement owner omits its window.
 
+Data Raft probes return a separate `statement_v1` codec profile. Zero
+or absence means unsupported. Profile 1 describes the v0.3.x descriptor
+and row payload. Profile 2 includes main's additional descriptor fields
+and history clock. Require exact equality until both lines have a common
+canonical codec. A higher profile cannot decode an arbitrary lower one.
+Both binaries currently advertise zero. Rolling activation must also
+check the actual storage delegate and committed native snapshot barrier.
+
+Collect these profiles in the existing batch capability round across
+the union of current and outgoing voters, learners and next learners.
+Never cache a positive result across attempts. Under proposal
+serialization recheck membership, leader term, mount and deadline.
+An unapplied or co-proposed configuration invalidates an installation.
+Joining replicas must have compatible decoders before receiving the
+activated log. The preflight result alone cannot authorize an append.
+
 Activation follows a durable prepare and one metadata Raft
 compare-and-swap on the table definition.
 
@@ -423,6 +456,26 @@ uses its own incarnation and cannot acknowledge the selected placement.
 When it takes over, rebind the placement in metadata before signing the
 existing receipt. Never transfer a signature or reuse a peer's root.
 
+### Serializing installation with data membership
+
+Reserve the canonical install discriminator in the statement envelope.
+An installation may originate only on the current leader under the
+prepared configuration. Bind authorization to the exact proposed bytes
+within that leader turn. A peer's forwarded proposal cannot carry this
+authority. Reject joint configurations, unacknowledged projection state,
+missing retained history, overlapping merges and concurrent membership
+changes in either append order. Track the pending installation by
+folding the retained suffix on every relevant append. This survives
+leader change and disappears on log truncation without a side table.
+
+After apply, read the checksummed group route and watermark under one
+store lock. Removal and joint exit remain legal. Additions and merge
+acquisition need a new decoder proof and ordered handoff. Production
+currently supplies no install permit. Before enabling it, the apply
+fold must resolve a following stamped entry in the same Ready against
+the newly installed route, even before the raw transaction commits.
+Derive the installation position from the committed entry itself.
+
 ### Replay across owner changes
 
 The data group owns one current route record for the applied prefix.
@@ -446,6 +499,13 @@ normal-entry bytes. Missing or pruned identities fail closed. A matching
 entry may recover only the installed route effective at that position.
 The native owner rechecks the stamp, table and descriptor before applying
 the ordered receipt. A close has no split delta or document notification.
+
+Bind the approved range digest to the native installation and its raw
+control. Check the live database bounds under the apply lock before
+persisting a baseline, including duplicate delivery. A matching namespace
+and physical root can survive a range change. A first-open range hint
+alone is insufficient. Repeat the bounds check on the staged database
+before a restored primary is allowed to serve.
 
 On snapshot transfer, verify the installation position against the
 snapshot cursor. Before publishing either owner, open the staged primary
