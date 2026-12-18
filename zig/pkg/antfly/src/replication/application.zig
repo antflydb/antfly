@@ -103,10 +103,10 @@ pub fn encodeCommittedEntries(alloc: std.mem.Allocator, entries: []const @import
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
 
-    try appendInt(alloc, &out, u32, @intCast(entries.len));
+    try appendInt(alloc, &out, u32, std.math.cast(u32, entries.len) orelse return error.InvalidCommittedEntriesEncoding);
     for (entries) |entry| {
         var header: [entry_header_len]u8 = undefined;
-        writeEntryHeader(&header, entry.term, entry.index, @backingInt(entry.entry_type), @intCast(entry.data.len));
+        writeEntryHeader(&header, entry.term, entry.index, @backingInt(entry.entry_type), std.math.cast(u32, entry.data.len) orelse return error.InvalidCommittedEntriesEncoding);
         try out.appendSlice(alloc, &header);
         try out.appendSlice(alloc, entry.data);
     }
@@ -150,10 +150,10 @@ pub fn decodeCommittedEntries(alloc: std.mem.Allocator, encoded: []const u8) ![]
         const term = try readInt(encoded, &pos, u64);
         const index = try readInt(encoded, &pos, u64);
         if (pos >= encoded.len) return error.InvalidCommittedEntriesEncoding;
-        const entry_type: @import("raft_engine").core.types.EntryType = @fromBackingInt(@intCast(encoded[pos]));
+        const entry_type = std.enums.fromInt(@import("raft_engine").core.types.EntryType, encoded[pos]) orelse return error.InvalidCommittedEntriesEncoding;
         pos += 1;
         const data_len = try readInt(encoded, &pos, u32);
-        if (pos + data_len > encoded.len) return error.InvalidCommittedEntriesEncoding;
+        if (data_len > encoded.len - pos) return error.InvalidCommittedEntriesEncoding;
         entry.* = .{
             .term = term,
             .index = index,
@@ -174,7 +174,7 @@ fn appendInt(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), comptim
 }
 
 fn readInt(encoded: []const u8, pos: *usize, comptime T: type) !T {
-    if (pos.* + @sizeOf(T) > encoded.len) return error.InvalidCommittedEntriesEncoding;
+    if (@sizeOf(T) > encoded.len - pos.*) return error.InvalidCommittedEntriesEncoding;
     const bytes: *const [@sizeOf(T)]u8 = @ptrCast(encoded[pos.* .. pos.* + @sizeOf(T)]);
     const value = std.mem.readInt(T, bytes, .little);
     pos.* += @sizeOf(T);
@@ -197,4 +197,26 @@ test "single committed commands preserve the Ready batch frame" {
         try std.testing.expectEqual(.normal, decoded[0].entry_type);
         try std.testing.expectEqualSlices(u8, data, decoded[0].data);
     }
+}
+
+test "committed frames reject unknown entry kinds and truncated payloads" {
+    const alloc = std.testing.allocator;
+    const frame = try encodeSingleCommand(alloc, 1, 2, "row");
+    defer alloc.free(frame);
+    for (0..frame.len) |length| {
+        try std.testing.expectError(error.InvalidCommittedEntriesEncoding, decodeCommittedEntries(alloc, frame[0..length]));
+    }
+    for ([_]u8{ 0, 1, 2 }) |valid| {
+        frame[20] = valid;
+        const entries = try decodeCommittedEntries(alloc, frame);
+        defer alloc.free(entries);
+        try std.testing.expectEqual(valid, @as(u8, @backingInt(entries[0].entry_type)));
+    }
+    for ([_]u8{ 3, 255 }) |invalid| {
+        frame[20] = invalid;
+        try std.testing.expectError(error.InvalidCommittedEntriesEncoding, decodeCommittedEntries(alloc, frame));
+    }
+    frame[20] = 0;
+    std.mem.writeInt(u32, frame[21..25], std.math.maxInt(u32), .little);
+    try std.testing.expectError(error.InvalidCommittedEntriesEncoding, decodeCommittedEntries(alloc, frame));
 }
