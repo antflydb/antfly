@@ -396,21 +396,24 @@ def test_managed_file_rewrap_resumes_after_kms_failure(require_native, tmp_path,
         },
     }
 
-    def try_previous_writer(*, fenced):
+    def try_independent_writer(*, fenced):
         script = """
 import json, sys
 import antfly_embedded as af
 
-path, options, secret, write, key, value, fenced = json.load(sys.stdin)
+path, options, secret, write, key, value, fenced, legacy = json.load(sys.stdin)
+at_put = False
 try:
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=bytes.fromhex(secret))
-        db.protected_table("reports").put(write, key, value)
-except af.errors.AntflyError:
-    if not fenced:
+        table = db.protected_table("reports")
+        at_put = True
+        table.put(write, key, value)
+except af.errors.AntflyError as error:
+    if not fenced or (not legacy and (not at_put or not isinstance(error, af.errors.BusyError))):
         raise
 else:
-    assert not fenced, "previous writer bypassed the rewrap write fence"
+    assert not fenced, "independent writer bypassed the rewrap write fence"
 """
         subprocess.run(
             [sys.executable, "-c", script],
@@ -419,15 +422,16 @@ else:
                     str(path),
                     options,
                     secret.hex(),
-                    _proof(secret, policy, ["writer"], "write", relational=False).decode(),
-                    "older-writer",
+                    preissued,
+                    "blocked-writer" if fenced else "independent-writer",
                     value,
                     fenced,
+                    bool(previous),
                 ]
             ),
             env={
                 **os.environ,
-                "ANTFLY_LIBRARY": str(Path(previous).resolve()),
+                **({"ANTFLY_LIBRARY": str(Path(previous).resolve())} if previous else {}),
                 "PYTHONPATH": str(Path(af.__file__).resolve().parents[1]),
             },
             text=True,
@@ -443,8 +447,8 @@ else:
         value = {"notes": "private", "v": 1}
         table.put(_proof(secret, policy, ["writer"], "write", relational=False), "one", value)
 
-    if previous:
-        try_previous_writer(fenced=False)
+    preissued = _proof(secret, policy, ["writer"], "write", relational=False).decode()
+    try_independent_writer(fenced=False)
 
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
@@ -478,10 +482,12 @@ else:
             inode = candidate.stat().st_ino
         kms_reject.clear()
 
-    if previous:
-        before = len(calls)
-        try_previous_writer(fenced=True)
-        assert len(calls) == before
+    before = len(calls)
+    try_independent_writer(fenced=True)
+    # A current writer opens the active file to authenticate its fence.
+    # The older writer must reject the unsupported descriptor before KMS.
+    active_key = RECOVERY if published else WRITER
+    assert calls[before:] == ([] if previous else [("TrentService.Decrypt", active_key)])
 
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
@@ -491,6 +497,9 @@ else:
             db.backup_to_file(archive, keyring=archive_key, tables=["reports"])
         assert not archive.exists()
         read = _proof(secret, policy, ["reader", "doctor"], "read", relational=False)
+        assert table.get(read, "independent-writer", decrypt=True) == (value, None)
+        with pytest.raises(af.errors.NotFoundError):
+            table.get(read, "blocked-writer")
         assert table.get(read, "one", decrypt=True) == (value, None)
         with pytest.raises(af.errors.AntflyError):
             table.put(_proof(secret, policy, ["writer"], "write", relational=False), "two", value)
@@ -520,8 +529,7 @@ else:
         db.backup_to_file(archive, keyring=archive_key, tables=["reports"])
         assert archive.is_file()
 
-    if previous:
-        try_previous_writer(fenced=False)
+    try_independent_writer(fenced=False)
 
     if cancel_staged:
         with af.open(path, storage=af.Storage.DIRECTORY) as db:

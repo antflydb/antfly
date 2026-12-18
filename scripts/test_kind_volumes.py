@@ -86,6 +86,12 @@ def test_copy_helpers_bind_volumes_to_voter_topology(monkeypatch, capture):
         drill, "create", lambda kind, name, **fields: pods.update({name: fields})
     )
     monkeypatch.setattr(volumes, "run", lambda args: "")
+    drill.scope = "test-scope"
+    drill.endpoints = {
+        f"voter-{node}": f"192.0.2.{node}"
+        for node in drill.diagnostic_nodes
+        if node not in volumes.NODES
+    }
     drill.helpers(capture=capture)
     for node in drill.diagnostic_nodes:
         drill.launch(node, 2)
@@ -94,6 +100,9 @@ def test_copy_helpers_bind_volumes_to_voter_topology(monkeypatch, capture):
         expected = "catalog" if node in volumes.NODES else "data"
         assert helper["metadata"]["labels"] == {"app": expected}
         assert voter["metadata"]["labels"]["app"] == expected
+        assert voter["spec"]["containers"][0]["command"][1] == (
+            "metadata" if node in volumes.NODES else "data"
+        )
         spec = helper["spec"]
         assert spec["affinity"] == voter["spec"]["affinity"]
         (rule,) = spec["affinity"]["podAntiAffinity"][

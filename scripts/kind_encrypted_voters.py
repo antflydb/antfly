@@ -31,7 +31,8 @@ import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
-from recovery.kind import main, rotation_evidence, rotation_inventory, rotation_scripts
+from recovery.kind import main, rotation_evidence, rotation_scripts
+from recovery.kind_rotation import Rotation
 
 ZIG = Path(__file__).resolve().parents[1] / "zig"
 sys.path.insert(0, str(ZIG / "bench/consensus"))
@@ -183,6 +184,10 @@ class Drill:
         return rotation_scripts(CLI, self.catalog_stores(node), require_marker=True)
 
     def launch(self, node, generation, *, rotation_step=None):
+        fields = self.voter_pod(node, generation, rotation_step=rotation_step)
+        self.create("Pod", f"voter-{node}", **fields)
+
+    def voter_pod(self, node, generation, *, rotation_step=None):
         name = f"voter-{node}"
         mounts = [
             {"name": "disk", "mountPath": "/disk"},
@@ -255,7 +260,11 @@ class Drill:
             ],
         }
         if rotation_step is not None:
-            if generation != 2 or rotation_step not in ("prepare-rotation", "rotate"):
+            if generation != 2 or rotation_step not in (
+                "prepare-rotation",
+                "interrupt-rotation",
+                "rotate",
+            ):
                 raise ValueError("invalid rotation step")
             volumes.append(
                 {
@@ -263,14 +272,12 @@ class Drill:
                     "secret": {"secretName": f"{name}-1", "defaultMode": 0o400},
                 }
             )
-            prepare, resume = self.rotation(node)
-            # Simulate loss of the process immediately after the first durable
-            # change. Never allow the voter to start with a mixed key inventory.
-            script = (
-                prepare + "\necho rotation-interrupted\nexit 77"
-                if rotation_step == "prepare-rotation"
-                else resume
-            )
+            prepare, first, resume = self.rotation(node)
+            script = {
+                "prepare-rotation": prepare + "\necho inventory-ready\nexit 77",
+                "interrupt-rotation": first + "\necho rotation-interrupted\nexit 78",
+                "rotate": resume,
+            }[rotation_step]
             spec["initContainers"] = [
                 {
                     **container,
@@ -280,12 +287,7 @@ class Drill:
                     + [{"name": "old", "mountPath": "/old", "readOnly": True}],
                 }
             ]
-        self.create(
-            "Pod",
-            name,
-            metadata={"labels": {"voter": name, "app": role}},
-            spec=spec,
-        )
+        return dict(metadata={"labels": {"voter": name, "app": role}}, spec=spec)
 
     def connect(self, node):
         name = f"voter-{node}"
@@ -414,24 +416,6 @@ class Drill:
         self.evidence.extend(receipts)
         self.checkpoints.append(dict(voter=node, **verified))
 
-    def rotation_pod(self, node, step, expected_exit):
-        name = f"voter-{node}"
-        pod = json.loads(run(self.kube + ["get", "pod", name, "-o", "json"]))
-        uid = pod["metadata"]["uid"]
-        status = pod["status"]
-        containers = status.get("initContainerStatuses", [])
-        if (
-            not uid
-            or len(containers) != 1
-            or containers[0]["name"] != step
-            or containers[0]["restartCount"] != 0
-            or containers[0]["state"].get("terminated", {}).get("exitCode")
-            != expected_exit
-            or self.pvc_uid(node) != self.claims[node]
-        ):
-            raise RuntimeError(f"unverified {step} on {name}")
-        return uid
-
     def restart_rotation(self, node, targets):
         name = f"voter-{node}"
         self.launch(node, 2, rotation_step="prepare-rotation")
@@ -444,25 +428,44 @@ class Drill:
                 "--timeout=75s",
             ]
         )
-        interrupted = self.rotation_pod(node, "prepare-rotation", 77)
-        before = run(self.kube + ["logs", name, "-c", "prepare-rotation"])
-        if not before.rstrip().endswith("\nrotation-interrupted"):
-            raise RuntimeError("missing interruption marker")
-        rotation_inventory(before, node, targets, 1)
-        run(self.kube + ["delete", "pod", name, "--wait=true"])
-        self.launch(node, 2, rotation_step="rotate")
+
+        def manifest(step):
+            fields = self.voter_pod(node, 2, rotation_step=step)
+            fields["metadata"]["name"] = name
+            return dict(apiVersion="v1", kind="Pod", **fields)
+
+        rotation = Rotation(
+            run,
+            self.kube,
+            node,
+            self.claims[node],
+            self.binary,
+            targets,
+            manifest("prepare-rotation"),
+            manifest("interrupt-rotation"),
+            manifest("rotate"),
+        )
+        interrupted, prepared, before, binding, pod = rotation.exercise()
         self.connect(node)
-        resumed = self.rotation_pod(node, "rotate", 0)
-        if resumed == interrupted:
-            raise RuntimeError("rotation did not replace the interrupted pod")
+        rotation.check_claim(binding)
+        current = rotation.get("pod", name)
+        rotation.check_manifest(current, rotation.replacement, binding)
+        resumed = rotation.check_pod(current, "rotate", 0)
+        if (
+            len({prepared, interrupted, resumed}) != 3
+            or resumed != pod["metadata"]["uid"]
+        ):
+            raise RuntimeError("unexpected replacement pod")
         after = run(self.kube + ["logs", name, "-c", "rotate"])
         receipts = rotation_evidence(before, after, node, targets)
         self.restarts.append(
             dict(
                 voter=node,
                 pvc_uid=self.claims[node],
+                inventory_pod_uid=prepared,
                 interrupted_pod_uid=interrupted,
                 resumed_pod_uid=resumed,
+                checkpoint_sha256=binding,
             )
         )
         return receipts

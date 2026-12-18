@@ -7418,6 +7418,16 @@ pre-reservation library with SHA-256 prefix `ae7eede7ab59` wrote before
 the reservation and after it cleared. It could not write while the staged
 successor was pending. [Mixed-version rewrap test](../py/packages/embedded/tests/test_kms_encryption.py)
 
+An independent process using library `623f1e0d07c1` verified the write
+fence at all four failure points. The writer reused a proof
+issued before rewrap, opened the active file with one KMS Decrypt call
+and received `FileBusy` at the pending write. A separate reopen verified
+the attempted row was absent. Writes succeeded both before reservation
+and after retry or cancellation. The current-library archive test also
+verified nested field redaction in a fresh interpreter and restored a
+flat-field archive after removing the source. These runs used a local
+KMS fixture and did not repeat the optional historical library tests.
+
 Retain both keys through an ambiguous publication and retry after reopening.
 The same catalog commit records the predecessor's file suffix, file ID,
 cipher and both wrapping key IDs in `retired_generations.files`. The
@@ -11701,32 +11711,46 @@ UIDs and the catalog table identities before proceeding. Both drills
 reject duplicate store IDs before advancing to another voter.
 
 For both catalog and data voters, the `prepare-rotation` init container
-authenticates the predecessor inventory and changes the first envelope.
-It then prints a marker and exits with code 77. The voter cannot start
-in this pod. The harness checks the failed pod's exit status, marker,
-PVC identity and original receipts before deleting it. A replacement
-pod runs only the `rotate` step on the same PVC. That step requires
-the first envelope to reject the old key. For each remaining store it
-checks the predecessor before deciding whether to rewrap. All stores
-must reject the predecessor and authenticate with the successor.
-[Offline tests](../scripts/test_kind_recovery.py) additionally interrupt
-the CLI after each write and retry from the stored envelopes.
+authenticates every predecessor without changing an envelope. It prints
+an inventory marker and exits with code 77. A rotation worker verifies
+the exit, marker, pod specification and original receipts. It writes
+only selected inventory fields, the preparation pod UID and the plan
+digest to an immutable ConfigMap. The plan binds the binary, targets,
+voter, PVC UID and three pod manifests. A resource-version-conditional
+PVC annotation pins the digest of the record and ConfigMap UID. Before
+that pin exists, recovery requires the original inventory pod and
+matching receipts. Recreating the ConfigMap after pinning fails closed.
 
-The `rotation_restarts` array binds each voter to its original PVC UID
-and both pod UIDs. The verifier checks distinct pod identities, one
-replacement per voter and the same PVC inventory at every rejoin. The
-harness retains receipts in memory across pod replacement. A controller
-restart would also require durable storage of those receipts.
+[The local drill](../scripts/recovery/kind_rotation.py) terminates a
+separate worker after ConfigMap creation, PVC annotation, inventory pod
+deletion, interruption after the first rewrap and replacement pod creation.
+Each fresh worker receives the plan and reads recovery state from
+Kubernetes. The injected interruption pod exits with code 78 before the
+voter can start. Deletion uses a Kubernetes UID precondition. Workers
+check the PVC, Secrets, mounts, image and commands against the plan
+before accepting an existing pod. For every envelope, including the
+first, the final init container rewraps only if the predecessor still
+authenticates. Every store must reject the predecessor and authenticate
+with the successor. [Offline tests](../scripts/test_kind_recovery.py)
+also interrupt the CLI after each write and retry from stored envelopes.
+
+The `rotation_restarts` array binds each voter to its original PVC UID,
+checkpoint digest and three distinct pod UIDs. The verifier checks
+uniqueness across voters and compares every rejoin with the same PVC
+inventory. These checks assume a trusted Kubernetes control plane and
+restricted access to the PVC annotations, pods and Secrets. The drill
+keeps the supervising harness alive. It does not exercise Colony
+controller failover or recovery after loss of the namespace.
 
 On three local kind v1.37.0 nodes, stripped Linux arm64 Debug package
-`9dfb7c70c826` passed the failed-pod catalog, data and volume drills.
+`9dfb7c70c826` passed the catalog and six-voter volume drills with all
+five worker exits per voter.
 The catalog drill completed eight writes, three during outages. The
-data drill verified six pod replacements, 18 data and six catalog
-rewraps, three isolated data reopens and eight writes. The volume drill
-repeated the six replacements, restored 24 envelopes on six new PVCs
-and read all nine rows locally on each data voter. These runs used the
+volume drill verified 18 data and six catalog rewraps, read seven rows
+on each isolated data voter, restored 24 envelopes on six new PVCs and
+completed nine writes including one after restore. These runs used the
 previously built Linux package and synthetic keys. They do not qualify
-a hosted cluster or a controller crash.
+a hosted cluster or a production controller restart.
 
 The `rolling_checks` array records each completed rejoin in order with
 the voter, PVC UIDs and table count. The data drill also records the

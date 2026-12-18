@@ -130,7 +130,7 @@ fi
 """
     )
     cli.chmod(0o700)
-    prepare, resume = rotation_scripts(
+    prepare, first, resume = rotation_scripts(
         str(cli), [("wal", "directory", "journal")], require_marker=False
     )
     script = (prepare + "\n" + resume).replace("/old/wal", str(key))
@@ -151,7 +151,7 @@ def test_cold_launch_mounts_only_replacement_key(monkeypatch):
     monkeypatch.setattr(
         drill, "create", lambda kind, name, **kw: pods.append(kw["spec"])
     )
-    monkeypatch.setattr(drill, "rotation", lambda node: ("prepare", "resume"))
+    monkeypatch.setattr(drill, "rotation", lambda node: ("prepare", "first", "resume"))
     drill.launch(4, 2, rotation_step="prepare-rotation")
     drill.launch(4, 2, rotation_step="rotate")
     drill.launch(4, 2)
@@ -162,7 +162,7 @@ def test_cold_launch_mounts_only_replacement_key(monkeypatch):
         assert pod["volumes"][0] == cold["volumes"][0]
         assert all(m["name"] != "old" for m in pod["containers"][0]["volumeMounts"])
     assert interrupted["initContainers"][0]["command"][-1].endswith(
-        "rotation-interrupted\nexit 77"
+        "inventory-ready\nexit 77"
     )
     assert resumed["initContainers"][0]["command"][-1] == "resume"
     assert "initContainers" not in cold
@@ -460,7 +460,7 @@ fi
             receipt["key_dependency"]["member"] = owner
             (tmp_path / f"{owner}.{gen}").write_text(json.dumps(receipt) + "\n")
 
-    prepare, resume = rotation_scripts(str(cli), targets, require_marker=False)
+    prepare, first, resume = rotation_scripts(str(cli), targets, require_marker=False)
 
     def run(script, stop="", *, success=True):
         script = script.replace("/old/wal", "old/wal").replace(
@@ -476,7 +476,10 @@ fi
         assert result.returncode == (0 if success else 137), result.stderr
         return result.stdout
 
-    before = run(prepare, "store1" if cut == 1 else "", success=cut != 1)
+    before = run(prepare)
+    assert not (tmp_path / "mutations").exists()
+    if cut == 1:
+        run(first, "store1", success=False)
     if cut > 1:
         run(resume, f"store{cut}", success=False)
     after = run(resume)
@@ -501,6 +504,25 @@ fi
         "restart",
         "missing_marker",
         "wrong_predecessor",
+        "missing_checkpoint",
+        "mutable",
+        "unrelated",
+        "changed_checkpoint",
+        "replaced_before_launch",
+        "changed_before_delete",
+        "claim_pin_lost",
+        "wrong_digest",
+        "wrong_annotation",
+        "wrong_claim",
+        "wrong_secret",
+        "wrong_mount",
+        "wrong_image",
+        "wrong_command",
+        "delete_race",
+        "missing_interruption",
+        "bad_interruption_exit",
+        "tampered_interruption",
+        "lost_claim",
         "same_pod",
         "pvc",
         "bad_receipt",
@@ -511,73 +533,217 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
 
     drill = voters.Drill("unused", "fixture", "fixture")
     drill.claims = {3: "claim"}
-    steps = []
+    from recovery.kind_rotation import Rotation
+
+    objects = {}
     events = []
 
     def launch(node, generation, *, rotation_step):
-        assert (node, generation) == (3, 2)
-        steps.append(rotation_step)
+        assert (node, generation, rotation_step) == (3, 2, "prepare-rotation")
+        objects["pod"] = drill.voter_pod(node, generation, rotation_step=rotation_step)
+        objects["pod"]["metadata"]["uid"] = "first"
 
-    def run(command):
+    def run(command, payload=None):
         args = command[len(drill.kube) :]
-        preparing = len(steps) == 1
-        events.append(args[0])
-        if args[0] == "get":
-            uid = "first" if preparing or fault == "same_pod" else "replacement"
-            return json.dumps(
-                {
-                    "metadata": {"uid": uid},
-                    "status": {
-                        "initContainerStatuses": [
-                            {
-                                "name": "wrong" if fault == "wrong_step" else steps[-1],
-                                "restartCount": int(fault == "restart"),
-                                "state": {
-                                    "terminated": {
-                                        "exitCode": 77
-                                        if preparing and fault != "wrong_exit"
-                                        else 0
-                                    }
-                                },
-                            }
-                        ]
-                    },
-                }
-            )
+        if args[0] == "wait":
+            return ""
+        if args[0] == "annotate":
+            assert args[1:3] == ["pvc", "voter-3"]
+            assert args[-1] == "--resource-version=42"
+            key, pin = args[3].split("=")
+            objects["annotations"] = {key: pin}
+            events.append("pin")
+            return ""
+        if args[0] == "create":
+            payload = json.loads(json.dumps(payload))
+            kind = payload["kind"].lower()
+            assert kind not in objects
+            events.append("create-" + kind)
+            if kind == "configmap":
+                assert payload["immutable"] is True
+                assert "unexpected-secret" not in json.dumps(payload)
+                payload["metadata"]["uid"] = "checkpoint"
+                if fault == "mutable":
+                    payload["immutable"] = False
+                if fault == "wrong_digest":
+                    contents = json.loads(payload["data"]["checkpoint"])
+                    contents["inventory"][0]["sha256"] = "f" * 64
+                    payload["data"]["checkpoint"] = json.dumps(contents)
+                if fault == "unrelated":
+                    contents = json.loads(payload["data"]["checkpoint"])
+                    contents["plan"] = "wrong"
+                    payload["data"]["checkpoint"] = json.dumps(contents)
+            elif payload["spec"]["initContainers"][0]["name"] == "interrupt-rotation":
+                payload["metadata"]["uid"] = "injected"
+                if fault == "tampered_interruption":
+                    payload["spec"]["volumes"][2]["secret"]["secretName"] = "other"
+            else:
+                assert payload["spec"]["initContainers"][0]["name"] == "rotate"
+                payload["metadata"]["uid"] = (
+                    "first" if fault == "same_pod" else "replacement"
+                )
+                spec = payload["spec"]
+                init = spec["initContainers"][0]
+                if fault == "wrong_claim":
+                    spec["volumes"][0]["persistentVolumeClaim"]["claimName"] = "other"
+                if fault == "wrong_secret":
+                    spec["volumes"][1]["secret"]["secretName"] = "other"
+                if fault == "wrong_image":
+                    init["image"] = "other"
+                if fault == "wrong_command":
+                    init["command"] = ["other"]
+                if fault == "wrong_mount":
+                    init["volumeMounts"][0]["mountPath"] = "/other"
+                if fault == "wrong_annotation":
+                    payload["metadata"]["annotations"] = {}
+            objects[kind] = payload
+            return ""
+        if args[0] == "delete":
+            assert "configmap" in objects
+            assert args[1:] == [
+                "--raw",
+                f"/api/v1/namespaces/{drill.namespace}/pods/voter-3",
+                "-f",
+                "-",
+            ]
+            assert payload["preconditions"] == {
+                "uid": objects["pod"]["metadata"]["uid"]
+            }
+            if fault == "delete_race":
+                raise RuntimeError("uid conflict")
+            events.append("delete")
+            del objects["pod"]
+            return ""
         if args[0] == "logs":
-            assert args[-1] == steps[-1]
-            if preparing:
-                return json.dumps(report(2 if fault == "wrong_predecessor" else 1)) + (
-                    "" if fault == "missing_marker" else "\nrotation-interrupted\n"
+            events.append(args[-1])
+            if args[-1] == "interrupt-rotation":
+                return "" if fault == "missing_interruption" else "rotation-interrupted"
+            if args[-1] == "prepare-rotation":
+                row = report(2 if fault == "wrong_predecessor" else 1)
+                row["extra"] = "unexpected-secret"
+                return json.dumps(row) + (
+                    "" if fault == "missing_marker" else "\ninventory-ready\n"
                 )
             return json.dumps(report(1 if fault == "bad_receipt" else 2))
-        assert args[0] in ("delete", "wait")
+        assert args[0] == "get"
+        if args[1] == "pvc":
+            changed = fault == "pvc" or (fault == "lost_claim" and "delete" in events)
+            return json.dumps(
+                {
+                    "metadata": {
+                        "uid": "other" if changed else "claim",
+                        "resourceVersion": "42",
+                        "annotations": objects.get("annotations", {}),
+                    }
+                }
+            )
+        if args[1] not in objects:
+            return ""
+        obj = objects[args[1]]
+        if args[1] == "pod":
+            step = obj["spec"]["initContainers"][0]["name"]
+            code = {
+                "prepare-rotation": 0 if fault == "wrong_exit" else 77,
+                "interrupt-rotation": 0 if fault == "bad_interruption_exit" else 78,
+                "rotate": 0,
+            }[step]
+            obj["status"] = {
+                "initContainerStatuses": [
+                    {
+                        "name": "wrong" if fault == "wrong_step" else step,
+                        "restartCount": int(fault == "restart"),
+                        "state": {"terminated": {"exitCode": code}},
+                    }
+                ]
+            }
+        return json.dumps(obj)
+
+    class Interrupted(Exception):
+        pass
+
+    def interrupt(step):
+        events.append(step)
+        raise Interrupted
+
+    def simulate(self):
+        with pytest.raises(Interrupted):
+            self.reconcile(interrupt)
+        with pytest.raises(Interrupted):
+            self.reconcile(interrupt)
+        if fault == "changed_before_delete":
+            objects["configmap"]["metadata"]["uid"] = "another"
+        with pytest.raises(Interrupted):
+            self.reconcile(interrupt)
+        if fault == "replaced_before_launch":
+            objects["configmap"]["metadata"]["uid"] = "another"
+        if fault == "claim_pin_lost":
+            del objects["annotations"]
+        if fault == "missing_checkpoint":
+            del objects["configmap"]
+        with pytest.raises(Interrupted):
+            self.reconcile(interrupt, inject=True)
+        interrupted = objects["pod"]["metadata"]["uid"]
+        with pytest.raises(Interrupted):
+            self.reconcile(interrupt)
+        if fault == "changed_checkpoint":
+            objects["configmap"]["metadata"]["uid"] = "other"
+        return interrupted, *self.reconcile()
 
     monkeypatch.setattr(voters, "run", run)
+    monkeypatch.setattr(Rotation, "exercise", simulate)
     monkeypatch.setattr(drill, "launch", launch)
     monkeypatch.setattr(drill, "connect", lambda node: events.append("connect"))
-    monkeypatch.setattr(
-        drill, "pvc_uid", lambda node: "other" if fault == "pvc" else "claim"
-    )
     targets = [("wal", "wal", "journal")]
     if fault:
         with pytest.raises((ValueError, RuntimeError)):
             drill.restart_rotation(3, targets)
         assert not drill.restarts
-        if fault not in {"same_pod", "bad_receipt"}:
+        if fault in {
+            "wrong_exit",
+            "wrong_step",
+            "restart",
+            "missing_marker",
+            "pvc",
+            "wrong_predecessor",
+            "mutable",
+            "unrelated",
+            "changed_before_delete",
+            "wrong_digest",
+        }:
             assert "delete" not in events
+        if fault in {
+            "missing_checkpoint",
+            "lost_claim",
+            "claim_pin_lost",
+            "replaced_before_launch",
+        }:
+            assert "create-pod" not in events
         return
     assert drill.restart_rotation(3, targets) == check(report(1), report(2))
-    assert steps == ["prepare-rotation", "rotate"]
-    assert events == ["wait", "get", "logs", "delete", "connect", "get", "logs"]
-    assert drill.restarts == [
-        dict(
-            voter=3,
-            pvc_uid="claim",
-            interrupted_pod_uid="first",
-            resumed_pod_uid="replacement",
-        )
+    assert events == [
+        "prepare-rotation",
+        "create-configmap",
+        "checkpointed",
+        "prepare-rotation",
+        "pin",
+        "pinned",
+        "delete",
+        "deleted",
+        "create-pod",
+        "rewrapped",
+        "interrupt-rotation",
+        "delete",
+        "create-pod",
+        "created",
+        "connect",
+        "rotate",
     ]
+    [restart] = drill.restarts
+    assert restart["inventory_pod_uid"] == "first"
+    assert restart["interrupted_pod_uid"] == "injected"
+    assert restart["resumed_pod_uid"] == "replacement"
+    assert restart["pvc_uid"] == "claim"
+    assert len(restart["checkpoint_sha256"]) == 64
 
 
 @pytest.mark.parametrize(
@@ -600,8 +766,10 @@ def test_restart_report_covers_rolling_inventory(audit, count):
             dict(
                 voter=node,
                 pvc_uid=claims[node],
+                inventory_pod_uid=f"prepare-{node}",
                 interrupted_pod_uid=f"old-{node}",
                 resumed_pod_uid=f"new-{node}",
+                checkpoint_sha256=str(node) * 64,
             )
             for node in voters
         ],
@@ -611,7 +779,10 @@ def test_restart_report_covers_rolling_inventory(audit, count):
     for field, value in (
         ("voter", 2),
         ("voter", True),
+        ("checkpoint_sha256", "2" * 64),
+        ("checkpoint_sha256", ""),
         ("resumed_pod_uid", "old-2"),
+        ("inventory_pod_uid", "old-2"),
         ("pvc_uid", "pvc-2"),
     ):
         changed = [

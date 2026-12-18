@@ -31,12 +31,16 @@ from test_file_encryption import write_ring
 from test_protected_tables import _proof
 
 import antfly_embedded as af
+from antfly_embedded._library import find_library
 
 
-def test_flat_archive_upgrade_and_nested_reader_downgrade(require_native, tmp_path):
-    baseline = os.environ.get("ANTFLY_BASELINE_LIBRARY")
-    if not baseline:
+@pytest.mark.parametrize("legacy", [False, True], ids=["current-process", "release-baseline"])
+def test_flat_archive_upgrade_and_nested_reader_downgrade(require_native, tmp_path, legacy):
+    baseline = os.environ.get("ANTFLY_BASELINE_LIBRARY") if legacy else None
+    if legacy and not baseline:
         pytest.skip("Set ANTFLY_BASELINE_LIBRARY to a release with flat managed document archives")
+    library = Path(baseline) if legacy else find_library()
+    assert library is not None
     options = {
         "database": "main",
         "issuer": "hospital",
@@ -54,27 +58,30 @@ def test_flat_archive_upgrade_and_nested_reader_downgrade(require_native, tmp_pa
         policy = table.policy()["policy"]
         write = _proof(secret, policy, ["writer"], "write", relational=False)
         read = _proof(secret, policy, ["reader"], "read", relational=False)
-        table.put(write, "one", {"patient": {"notes": "nested private"}})
+        table.put(write, "one", {"title": "public", "patient": {"notes": "nested private"}})
     archive_key = write_ring(tmp_path / "archive.keys")
     # Each interpreter must load its own native image. The old reader gets a
     # valid proof and both correct providers. Unsupported policy or catalog
     # receipt formats must fail before the older reader can serve a row.
-    legacy = """
+    script = """
 import json, sys
 from pathlib import Path
 import antfly_embedded as af
 from test_protected_tables import _proof
 
-options, secret, grants, read = json.load(sys.stdin)
+options, secret, grants, read, legacy = json.load(sys.stdin)
 secret = bytes.fromhex(secret)
 try:
     with af.open("nested", storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
-        db.protected_table("reports").get(read, "one")
+        row, private = db.protected_table("reports").get(read, "one")
 except af.errors.AntflyError:
-    pass
+    if not legacy:
+        raise
 else:
-    raise AssertionError("old owner served a row with an unsupported protected policy")
+    assert not legacy, "old owner served a row with an unsupported protected policy"
+    assert private is None and row["title"] == "public"
+    assert "notes" not in row.get("patient", {}) and "nested private" not in json.dumps(row)
 grants["field"] = "notes"
 with af.open("flat", storage=af.Storage.DIRECTORY) as db:
     db.configure_protected_tables(options, signing_secret=secret)
@@ -86,13 +93,13 @@ with af.open("flat", storage=af.Storage.DIRECTORY) as db:
 """
     python_paths = [str(Path(__file__).resolve().parent), str(Path(af.__file__).resolve().parents[1])]
     subprocess.run(
-        [sys.executable, "-c", legacy],
-        input=json.dumps([options, secret.hex(), grants, read.decode()]),
+        [sys.executable, "-c", script],
+        input=json.dumps([options, secret.hex(), grants, read.decode(), legacy]),
         text=True,
         cwd=tmp_path,
         env={
             **os.environ,
-            "ANTFLY_LIBRARY": str(Path(baseline).resolve()),
+            "ANTFLY_LIBRARY": str(library.resolve()),
             "PYTHONPATH": os.pathsep.join(python_paths),
         },
         check=True,

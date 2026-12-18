@@ -42,7 +42,12 @@ class DataDrill(Drill):
             profile = json.loads(keys["profile"])
             profile.update(initial_placement=True, initial_placement_backend="quepaxa")
             keys["profile"] = json.dumps(profile)
-        if kind == "Pod" and name in self.endpoints:
+        super().create(kind, name, **fields)
+
+    def voter_pod(self, node, generation, *, rotation_step=None):
+        fields = super().voter_pod(node, generation, rotation_step=rotation_step)
+        name = f"voter-{node}"
+        if name in self.endpoints:
             spec = fields["spec"]
             container = spec["containers"][0]
             node = name.split("-")[1]
@@ -97,7 +102,7 @@ class DataDrill(Drill):
             container["env"].append(
                 {"name": "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", "value": self.scope}
             )
-        super().create(kind, name, **fields)
+        return fields
 
     def start(self):
         self.api.credentials.update(

@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Crash and resume a single kind rotation without sharing controller memory."""
+
+import json
+import multiprocessing
+import os
+import time
+from dataclasses import dataclass
+from typing import Callable
+
+from recovery.kind import rotation_inventory
+from recovery.rolling import digest
+from verify_retained_backup_keys import unique_fields
+
+# Do not put raw CLI output or keyring data into Kubernetes evidence.
+_FIELDS = (
+    "format",
+    "store_id",
+    "sha256",
+    "index_format",
+    "required_wal_cipher",
+    "envelope_cipher",
+    "wrapping_key_id",
+    "key_dependency",
+)
+_BINDING = "antfly.io/rotation-checkpoint"
+
+
+@dataclass(frozen=True)
+class Rotation:
+    run: Callable
+    kube: list
+    voter: int
+    claim: str
+    binary: str
+    targets: list
+    preparation: dict
+    interruption: dict
+    replacement: dict
+
+    @property
+    def name(self):
+        return f"voter-{self.voter}"
+
+    @property
+    def plan(self):
+        return digest(
+            [
+                self.voter,
+                self.claim,
+                self.binary,
+                self.targets,
+                self.preparation,
+                self.interruption,
+                self.replacement,
+            ]
+        )
+
+    def get(self, kind, name):
+        raw = self.run(
+            self.kube + ["get", kind, name, "--ignore-not-found", "-o", "json"]
+        )
+        return json.loads(raw) if raw.strip() else None
+
+    def check_claim(self, binding=None):
+        claim = self.get("pvc", self.name)
+        if not self.claim or not claim or claim["metadata"]["uid"] != self.claim:
+            raise RuntimeError("rotation PVC changed")
+        meta = claim["metadata"]
+        if binding is not None and meta.get("annotations", {}).get(_BINDING) != binding:
+            raise RuntimeError("rotation PVC checkpoint changed")
+        return meta
+
+    def check_pod(self, pod, step, expected_exit):
+        uid = pod["metadata"]["uid"]
+        containers = pod["status"].get("initContainerStatuses", [])
+        if (
+            not uid
+            or len(containers) != 1
+            or containers[0]["name"] != step
+            or containers[0]["restartCount"] != 0
+            or containers[0]["state"].get("terminated", {}).get("exitCode")
+            != expected_exit
+        ):
+            raise RuntimeError(f"unverified {step} on {self.name}")
+        return uid
+
+    def check_manifest(self, pod, desired, binding=None):
+        # Ignore scheduling and API defaults, but compare the full volume
+        # sources, command, key mounts and identities of both containers.
+        if not pod or pod["metadata"].get("annotations", {}).get(_BINDING) != binding:
+            raise RuntimeError("unexpected pod checkpoint")
+        actual, planned = pod["spec"], desired["spec"]
+        for key in ("restartPolicy", "automountServiceAccountToken", "volumes"):
+            if actual.get(key) != planned[key]:
+                raise RuntimeError(f"unexpected rotation pod {key}")
+        for group in ("initContainers", "containers"):
+            if len(actual.get(group, [])) != 1:
+                raise RuntimeError("unexpected rotation containers")
+            observed, expected = actual[group][0], planned[group][0]
+            for field in (
+                "name",
+                "image",
+                "imagePullPolicy",
+                "command",
+                "args",
+                "volumeMounts",
+                "env",
+                "envFrom",
+                "lifecycle",
+                "workingDir",
+            ):
+                if observed.get(field) != expected.get(field):
+                    raise RuntimeError(f"unexpected {group} {field}")
+
+    def delete_pod(self, uid):
+        # kubectl delete by name can race another worker's replacement.
+        namespace = self.kube[self.kube.index("-n") + 1]
+        path = f"/api/v1/namespaces/{namespace}/pods/{self.name}"
+        self.run(
+            self.kube + ["delete", "--raw", path, "-f", "-"],
+            dict(apiVersion="v1", kind="DeleteOptions", preconditions=dict(uid=uid)),
+        )
+        deadline = time.monotonic() + 75
+        while (current := self.get("pod", self.name)) is not None:
+            if current["metadata"]["uid"] != uid or time.monotonic() >= deadline:
+                raise RuntimeError("unexpected pod during rotation deletion")
+            time.sleep(0.25)
+
+    def predecessor(self, pod):
+        self.check_manifest(pod, self.preparation)
+        uid = self.check_pod(pod, "prepare-rotation", 77)
+        before = self.run(self.kube + ["logs", self.name, "-c", "prepare-rotation"])
+        if not before.rstrip().endswith("\ninventory-ready"):
+            raise RuntimeError("missing inventory marker")
+        rows = rotation_inventory(before, self.voter, self.targets, 1)
+        return dict(
+            plan=self.plan,
+            prepared=uid,
+            inventory=[{field: row[field] for field in _FIELDS} for row in rows],
+        )
+
+    def checkpoint(self, record):
+        self.run(
+            self.kube + ["create", "-f", "-"],
+            {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": self.name + "-rotation"},
+                "immutable": True,
+                "data": {"checkpoint": json.dumps(record, allow_nan=False)},
+            },
+        )
+
+    def load(self, config):
+        if not config or config.get("immutable") is not True:
+            raise RuntimeError("missing immutable rotation checkpoint")
+        record = json.loads(
+            config["data"]["checkpoint"], object_pairs_hook=unique_fields
+        )
+        if record["plan"] != self.plan or not record["prepared"]:
+            raise RuntimeError("unrelated rotation checkpoint")
+        before = "\n".join(
+            json.dumps(row, allow_nan=False) for row in record["inventory"]
+        )
+        rotation_inventory(before, self.voter, self.targets, 1)
+        binding = digest([config["metadata"]["uid"], record])
+        return record["prepared"], before, binding
+
+    def reconcile(self, boundary=lambda _: None, *, inject=False):
+        # A fresh worker receives only the plan. In particular it cannot
+        # reconstruct missing predecessor evidence from the current keys.
+        claim = self.check_claim()
+        pin = claim.get("annotations", {}).get(_BINDING)
+        config = self.get("configmap", self.name + "-rotation")
+        pod = self.get("pod", self.name)
+        if pin is None:
+            # Until the claim independently pins the inventory, compare it
+            # with the original pod logs, even after a failed create response.
+            if pod is None:
+                raise RuntimeError("lost predecessor evidence")
+            record = self.predecessor(pod)
+            if config is None:
+                self.checkpoint(record)
+                boundary("checkpointed")
+                config = self.get("configmap", self.name + "-rotation")
+            _, _, binding = self.load(config)
+            if binding != digest([config["metadata"]["uid"], record]):
+                raise RuntimeError("checkpoint differs from original receipts")
+            # A concurrent claim update cannot receive a stale binding.
+            self.run(
+                self.kube
+                + [
+                    "annotate",
+                    "pvc",
+                    self.name,
+                    f"{_BINDING}={binding}",
+                    "--resource-version=" + claim["resourceVersion"],
+                ]
+            )
+            boundary("pinned")
+        prepared, before, binding = self.load(config)
+        self.check_claim(binding)
+        if pod and pod["metadata"]["uid"] == prepared:
+            self.check_manifest(pod, self.preparation)
+            self.check_pod(pod, "prepare-rotation", 77)
+            self.delete_pod(prepared)
+            boundary("deleted")
+            pod = None
+        if pod and pod["spec"]["initContainers"][0]["name"] == "interrupt-rotation":
+            self.check_manifest(pod, self.interruption, binding)
+            uid = self.check_pod(pod, "interrupt-rotation", 78)
+            output = self.run(
+                self.kube + ["logs", self.name, "-c", "interrupt-rotation"]
+            )
+            if not output.rstrip().endswith("rotation-interrupted"):
+                raise RuntimeError("missing interruption marker")
+            self.delete_pod(uid)
+            pod = None
+        if pod is None:
+            self.check_claim(binding)
+            replacement = dict(self.interruption if inject else self.replacement)
+            replacement["metadata"] = dict(
+                replacement["metadata"], annotations={_BINDING: binding}
+            )
+            self.run(self.kube + ["create", "-f", "-"], replacement)
+            if inject:
+                self.run(
+                    self.kube
+                    + [
+                        "wait",
+                        "--for=jsonpath={.status.phase}=Failed",
+                        "pod/" + self.name,
+                        "--timeout=75s",
+                    ]
+                )
+                boundary("rewrapped")
+            boundary("created")
+            pod = self.get("pod", self.name)
+        self.check_manifest(pod, self.replacement, binding)
+        return prepared, before, binding, pod
+
+    def _worker(self, cut, expected):
+        def interrupt(step):
+            if step == cut:
+                os._exit(expected)
+
+        self.reconcile(interrupt, inject=cut == "rewrapped")
+
+    def exercise(self):
+        # Spawn instead of forking the parent with its credentials and
+        # port-forward descriptors. A crash must happen at each intended cut.
+        for cut, expected in (
+            ("checkpointed", 69),
+            ("pinned", 70),
+            ("deleted", 71),
+            ("rewrapped", 73),
+            ("created", 72),
+        ):
+            worker = multiprocessing.get_context("spawn").Process(
+                target=self._worker, args=(cut, expected)
+            )
+            worker.start()
+            worker.join()
+            if worker.exitcode != expected:
+                raise RuntimeError(f"rotation worker missed {cut} boundary")
+            if cut == "rewrapped":
+                # The supervisor records this UID for the report only. Recovery
+                # in the next worker has no access to supervisor observations.
+                interrupted = self.check_pod(
+                    self.get("pod", self.name), "interrupt-rotation", 78
+                )
+        return interrupted, *self.reconcile()

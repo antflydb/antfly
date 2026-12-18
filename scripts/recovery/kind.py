@@ -69,18 +69,17 @@ def rotation_scripts(cli, targets, *, require_marker):
             'test "$?" -eq 1',
             """case "$rejection" in *'(error.Unavailable)'*) ;; *) exit 43 ;; esac""",
         ]
-        if i:
-            # Never treat a missing keyring, an I/O error or a damaged
-            # envelope as evidence that the operation already finished.
-            resume.extend(
-                [
-                    f"if rejection=$({old} 2>&1); then",
-                    rewrap,
-                    "else",
-                    *rejected,
-                    "fi",
-                ]
-            )
+        # Never treat a missing keyring, an I/O error or a damaged
+        # envelope as evidence that the operation already finished.
+        resume.extend(
+            [
+                f"if rejection=$({old} 2>&1); then",
+                rewrap,
+                "else",
+                *rejected,
+                "fi",
+            ]
+        )
         resume.extend(
             [
                 f"if rejection=$({old} 2>&1); then exit 42; else",
@@ -89,8 +88,7 @@ def rotation_scripts(cli, targets, *, require_marker):
                 new,
             ]
         )
-    prepare.append(first)
-    return "\n".join(prepare), "\n".join(resume)
+    return "\n".join(prepare), "set -eu\n" + first, "\n".join(resume)
 
 
 def rotation_inventory(log, node, targets, generation):
@@ -153,6 +151,7 @@ def verify_restarts(report, voters):
     if len(restarts) != len(voters) or len(checks) != len(voters):
         raise ValueError("incomplete restart inventory")
     pods = set()
+    bindings = set()
     claims = {}
     for restart, check in zip(restarts, checks, strict=True):
         voter = restart["voter"]
@@ -168,7 +167,15 @@ def verify_restarts(report, voters):
         if not isinstance(claim, str) or not claim or claim in claims.values():
             raise ValueError("invalid restart PVC inventory")
         claims[voter] = claim
-        for field in ("interrupted_pod_uid", "resumed_pod_uid"):
+        binding = restart.get("checkpoint_sha256")
+        if (
+            not isinstance(binding, str)
+            or not re.fullmatch("[0-9a-f]{64}", binding)
+            or binding in bindings
+        ):
+            raise ValueError("invalid rotation checkpoint binding")
+        bindings.add(binding)
+        for field in ("inventory_pod_uid", "interrupted_pod_uid", "resumed_pod_uid"):
             uid = restart[field]
             if not isinstance(uid, str) or not uid or uid in pods:
                 raise ValueError("invalid restart pod UID")
