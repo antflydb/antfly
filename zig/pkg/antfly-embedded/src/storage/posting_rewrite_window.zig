@@ -24,6 +24,31 @@ pub const min_bytes = 64 * 1024 * 1024;
 pub const limit_bytes = 128 * 1024 * 1024;
 pub const full_bytes = 192 * 1024 * 1024;
 
+/// Extra crossover band for a flat, classic base. The caller separately
+/// requires the normal layout and WAL eligibility checks. Do not reinterpret
+/// the established three-quarter cutoff or move its logical-delta predicate.
+pub fn flatBand(nodes: u64, changed: u64, depth: usize) bool {
+    return depth == 0 and nodes > 1 and
+        changed >= nodes - nodes / 3 and changed < nodes - nodes / 4;
+}
+
+test "checkpoint patch window flat rewrite isolates intermediate breadth" {
+    // First delta after four full publications on the 1M + 250K snapshot.
+    try std.testing.expect(flatBand(9697, 7237, 0));
+    try std.testing.expect(!flatBand(9697, 7237, 1));
+    try std.testing.expect(!flatBand(9697, 6464, 0));
+    try std.testing.expect(flatBand(9697, 6465, 0));
+    try std.testing.expect(flatBand(9697, 7272, 0));
+    try std.testing.expect(!flatBand(9697, 7273, 0));
+    try std.testing.expect(!flatBand(0, 0, 0));
+    try std.testing.expect(!flatBand(1, 1, 0));
+    try std.testing.expect(!flatBand(9697, 10000, 0));
+    // Independent widened cross-products check the integer boundaries.
+    for (2..128) |n| for (0..n + 2) |k| {
+        try std.testing.expectEqual(3 * k >= 2 * n and 4 * k < 3 * n, flatBand(n, k, 0));
+    };
+}
+
 pub fn limit(mode: Mode) u64 {
     return if (mode == .full_cost) full_bytes else limit_bytes;
 }
