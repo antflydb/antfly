@@ -1332,3 +1332,232 @@ test "posting WAL coverage records advance a committed source sequence" {
     try std.testing.expectEqual(@as(usize, 1), replay.records.items.len);
     try std.testing.expectEqual(@as(usize, 0), replay.posting_order.items.len);
 }
+
+/// Benchmark only. Compose committed replacement operations in memory without
+/// consulting the immutable base. Only the ordinary decoder can verify that
+/// base. Always decode against it and compare the complete result after timing.
+const CheckpointPatchExperiment = struct {
+    const Span = struct { end: usize, source: union(enum) { base: usize, literal: []const u8 } };
+    const Spans = std.ArrayListUnmanaged(Span);
+
+    fn copy(alloc: Allocator, spans: []const Span, out: *Spans, from: usize, len: usize, at: usize) !void {
+        var i: usize = 0;
+        var hi = spans.len;
+        while (i < hi) {
+            const m = i + (hi - i) / 2;
+            if (spans[m].end <= from) i = m + 1 else hi = m;
+        }
+        var pos = from;
+        while (pos < from + len) : (i += 1) {
+            if (out.items.len >= 4096) return error.FragmentBudget;
+            const delta = pos - (if (i == 0) 0 else spans[i - 1].end);
+            const stop = @min(from + len, spans[i].end);
+            try out.append(alloc, .{ .end = at + (stop - from), .source = switch (spans[i].source) {
+                .base => |b| .{ .base = b + delta },
+                .literal => |l| .{ .literal = l[delta..][0 .. stop - pos] },
+            } });
+            pos = stop;
+        }
+    }
+
+    fn compose(alloc: Allocator, replay: *const Replay, id: PostingId, kind: RecordKind, current: []const u8) !?[]u8 {
+        if (kind != .base and kind != .quantized_checkpoint) return null;
+        var prev = Spans.empty;
+        defer prev.deinit(alloc);
+        var next = Spans.empty;
+        defer next.deinit(alloc);
+        var first: ?[]const u8 = null;
+        var crc: u32 = 0;
+        var size: usize = 0;
+        var depth: usize = 0;
+        var it = replay.recordsFor(id);
+        while (it.next()) |rec| {
+            if (rec.kind == kind or rec.kind == .tombstone or
+                (rec.kind == .base_tombstone and kind == .base) or
+                (rec.kind == .quantized_checkpoint_tombstone and kind == .quantized_checkpoint)) return null;
+            if (rec.kind != .mutation) continue;
+            const p = rec.payload;
+            if (p.len < replacement_patch_header_len or !std.mem.eql(u8, p[0..4], &replacement_patch_magic) or
+                p[4] != replacement_patch_version or std.mem.readInt(u16, p[6..8], .big) != 0 or
+                std.mem.readInt(u32, p[20..24], .big) != 0) return error.CorruptedPostingPatch;
+            if (p[5] != @backingInt(kind)) continue;
+            depth += 1;
+            if (depth > 64) return null;
+            const base_size = std.mem.readInt(u32, p[8..12], .big);
+            const base_crc = std.mem.readInt(u32, p[24..28], .big);
+            if (first == null) {
+                first = p[0..replacement_patch_header_len];
+                try prev.append(alloc, .{ .end = base_size, .source = .{ .base = 0 } });
+            } else if (size != base_size or crc != base_crc) return error.PostingPatchBaseMismatch;
+            size = std.mem.readInt(u32, p[12..16], .big);
+            crc = std.mem.readInt(u32, p[28..32], .big);
+            next.clearRetainingCapacity();
+            var rest = p[replacement_patch_header_len..];
+            var at: usize = 0;
+            for (0..std.mem.readInt(u32, p[16..20], .big)) |_| {
+                if (rest.len < 5) return error.CorruptedPostingPatch;
+                if (next.items.len >= 4096) return null;
+                const arg: usize = std.mem.readInt(u32, rest[1..5], .big);
+                switch (rest[0]) {
+                    replacement_patch_copy_op => {
+                        if (rest.len < 9) return error.CorruptedPostingPatch;
+                        const n: usize = std.mem.readInt(u32, rest[5..9], .big);
+                        if (arg > base_size or n > base_size - arg or n > size - at) return error.CorruptedPostingPatch;
+                        copy(alloc, prev.items, &next, arg, n, at) catch |err| switch (err) {
+                            error.FragmentBudget => return null,
+                            else => return err,
+                        };
+                        at += n;
+                        rest = rest[9..];
+                    },
+                    replacement_patch_literal_op => {
+                        if (arg > rest.len - 5 or arg > size - at) return error.CorruptedPostingPatch;
+                        at += arg;
+                        if (arg != 0) try next.append(alloc, .{ .end = at, .source = .{ .literal = rest[5..][0..arg] } });
+                        rest = rest[5 + arg ..];
+                    },
+                    else => return error.CorruptedPostingPatch,
+                }
+            }
+            if (rest.len != 0 or at != size) return error.CorruptedPostingPatch;
+            std.mem.swap(Spans, &prev, &next);
+        }
+        const header = first orelse return null;
+        if (size != current.len or crc != Crc32.hash(current)) return error.PostingPatchResultMismatch;
+        var out = std.ArrayListUnmanaged(u8).empty;
+        defer out.deinit(alloc);
+        try out.appendSlice(alloc, header);
+        var at: usize = 0;
+        var ops: u32 = 0;
+        var i: usize = 0;
+        while (i < prev.items.len) {
+            const start = at;
+            const source = prev.items[i].source;
+            // One copy can span many old operation boundaries. Adjacent
+            // literals can use one header after checking their final bytes.
+            while (i < prev.items.len) : (i += 1) {
+                const span = prev.items[i];
+                switch (span.source) {
+                    .base => |b| if (source != .base or b != source.base + (at - start)) break,
+                    .literal => |l| {
+                        if (source != .literal) break;
+                        if (!std.mem.eql(u8, l, current[at..span.end])) return error.PostingPatchResultMismatch;
+                    },
+                }
+                at = span.end;
+            }
+            switch (source) {
+                .base => |b| try appendReplacementPatchCopy(alloc, &out, b, at - start),
+                .literal => try appendReplacementPatchLiteral(alloc, &out, current[start..at]),
+            }
+            ops += 1;
+            if (out.items.len >= size) return null;
+        }
+        std.mem.writeInt(u32, out.items[12..16], @intCast(size), .big);
+        std.mem.writeInt(u32, out.items[16..20], ops, .big);
+        std.mem.writeInt(u32, out.items[28..32], crc, .big);
+        return try out.toOwnedSlice(alloc);
+    }
+};
+
+test "composed checkpoint applies committed shifted copies and respects resets" {
+    const a = std.testing.allocator;
+    const exp = CheckpointPatchExperiment;
+    const x = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    const y = "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy";
+    const original = x ++ y;
+    const middle = x ++ "replace me" ++ y;
+    const final = x ++ "replaced" ++ y;
+    var w = Writer.init(a);
+    defer w.deinit();
+    const patch1 = try encodeReplacementPatchAlloc(a, .quantized_checkpoint, original, middle);
+    defer a.free(patch1);
+    const patch2 = try encodeReplacementPatchAlloc(a, .quantized_checkpoint, middle, final);
+    defer a.free(patch2);
+    try w.append(.mutation, 1, 7, 1, patch1);
+    try w.commit(1, 1);
+    try w.append(.base, 2, 7, 2, "independent");
+    try w.append(.mutation, 2, 7, 2, patch2);
+    try w.commit(2, 2);
+    {
+        var replay = try Replay.parse(a, w.bytes());
+        defer replay.deinit();
+        const patch = (try exp.compose(a, &replay, 7, .quantized_checkpoint, final)).?;
+        defer a.free(patch);
+        const result = try applyReplacementPatchAlloc(a, patch, original);
+        defer a.free(result.replacement);
+        try std.testing.expectEqualSlices(u8, final, result.replacement);
+        try std.testing.expectError(error.PostingPatchBaseMismatch, applyReplacementPatchAlloc(a, patch, y ++ x));
+        try std.testing.expectError(error.PostingPatchResultMismatch, exp.compose(a, &replay, 7, .quantized_checkpoint, middle));
+        try std.testing.expect(try exp.compose(a, &replay, 7, .base, final) == null);
+    }
+    try w.append(.quantized_checkpoint_tombstone, 3, 7, 3, &.{});
+    try w.commit(3, 3);
+    var replay = try Replay.parse(a, w.bytes());
+    defer replay.deinit();
+    try std.testing.expect(try exp.compose(a, &replay, 7, .quantized_checkpoint, final) == null);
+}
+
+test "composed checkpoint compares fragmented WAL chains with direct encoding" {
+    const a = std.testing.allocator;
+    var rng = std.Random.DefaultPrng.init(473);
+    var original: [128 * 1024]u8 = undefined;
+    rng.random().bytes(&original);
+    var live = original;
+    var w = Writer.init(a);
+    defer w.deinit();
+    var total_composed: usize = 0;
+    var total_direct: usize = 0;
+    for (1..66) |step| {
+        const before = live;
+        // Swap distant ranges, overwrite an earlier literal and move bytes
+        // across both operation types. Preserve the overall length.
+        const pos = (step * 719) % 64000;
+        @memcpy(live[pos..][0..256], before[pos + 65536 ..][0..256]);
+        @memcpy(live[pos + 65536 ..][0..256], before[pos..][0..256]);
+        @memmove(live[17..125], live[16..124]);
+        live[16] = @intCast(step);
+        const patch = try encodeReplacementPatchAlloc(a, .base, &before, &live);
+        defer a.free(patch);
+        try w.append(.mutation, step, 5, step, patch);
+        try w.commit(step, step);
+        if (!std.math.isPowerOfTwo(step) and step != 65) continue;
+        var replay = try Replay.parse(a, w.bytes());
+        defer replay.deinit();
+        const maybe = try CheckpointPatchExperiment.compose(a, &replay, 5, .base, &live);
+        if (step == 65) {
+            try std.testing.expect(maybe == null);
+            break;
+        }
+        const composed = maybe orelse return error.UnexpectedFallback;
+        defer a.free(composed);
+        const direct = try encodeReplacementPatchAlloc(a, .base, &original, &live);
+        defer a.free(direct);
+        total_composed += composed.len;
+        total_direct += direct.len;
+        for ([_][]const u8{ direct, composed }) |payload| {
+            const result = try applyReplacementPatchAlloc(a, payload, &original);
+            defer a.free(result.replacement);
+            try std.testing.expectEqualSlices(u8, &live, result.replacement);
+        }
+    }
+    // This chain used to generate an extra literal header for each edit.
+    try std.testing.expect(total_composed <= total_direct);
+}
+
+test "composed checkpoint refuses a missing intermediate update" {
+    const a = std.testing.allocator;
+    var w = Writer.init(a);
+    defer w.deinit();
+    const first = try encodeReplacementPatchAlloc(a, .base, "first", "value");
+    defer a.free(first);
+    const last = try encodeReplacementPatchAlloc(a, .base, "other", "final");
+    defer a.free(last);
+    try w.append(.mutation, 1, 9, 1, first);
+    try w.commit(1, 1);
+    try w.append(.mutation, 2, 9, 2, last);
+    try w.commit(2, 2);
+    var replay = try Replay.parse(a, w.bytes());
+    defer replay.deinit();
+    try std.testing.expectError(error.PostingPatchBaseMismatch, CheckpointPatchExperiment.compose(a, &replay, 9, .base, "final"));
+}
