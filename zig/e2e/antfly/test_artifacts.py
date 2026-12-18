@@ -3708,6 +3708,11 @@ def _assert_repair_clears_debt(stateful_api, cluster=None):
         "issues": stateful_api.post(issues_path, {"kind": "asset", "limit": 100}),
     }
 
+    counts = stateful_api.post(f"/tables/{table}/enrichments/counts", {"limit": 10})
+    assert counts["documents"] == 1 and counts["next"] is None, counts
+    units = [c for c in counts["enrichments"] if c["name"] == DOCUMENT_UNITS_ARTIFACT]
+    assert len(units) == 1 and units[0]["generated"] == 1, counts
+
     request = {"target": "artifact", "kind": "asset", "limit": 100}
     result = stateful_api.post(repair + "/run", request)
     assert result["remaining_failures"] == [], result

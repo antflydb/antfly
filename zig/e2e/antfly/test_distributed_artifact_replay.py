@@ -68,6 +68,21 @@ def test_distributed_failed_replacement(three_by_three_backup_cluster, replicate
     path, selected = _assert_terminal_pdf(
         replicated_api, (), "MissingRoot", cluster, retain=True
     )
+    table = path.split("/documents/")[0]
+
+    def repair_issue(client):
+        page = client.post(f"{table}/repair/issues", {"kind": "asset", "limit": 10})
+        assert len(page["issues"]) == 1, page
+        issue = page["issues"][0]
+        assert issue["doc_key"] == "doc"
+        assert issue["index_name"] == "document_units_graph"
+        assert issue["generation_error"] == "MissingRoot"
+        # Each owner reserves its own local replay sequence. All public
+        # identity, diagnosis and revision fields must survive the handoff.
+        assert issue.pop("sequence") > 0
+        return issue
+
+    before = repair_issue(replicated_api)
     # Only the other gateways return. Neither can use a result cached by
     # the gateway that admitted the replay.
     cluster.restart_cold_majority(metadata=True)
@@ -81,6 +96,7 @@ def test_distributed_failed_replacement(three_by_three_backup_cluster, replicate
         ready_when=lambda result: result is not None,
     )
     assert observed is not None
+    assert repair_issue(recovered) == before
     assert observed["generation"] == selected["generation"]
     assert json.loads(observed["manifest_json"]) == json.loads(
         selected["manifest_json"]
