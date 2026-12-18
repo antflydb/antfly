@@ -442,9 +442,8 @@ pub const Inspector = struct {
                 }
             },
             .document_batch => {
-                const entries = try codec.decodeDocumentBatchBorrowed(self.allocator, payload);
-                defer self.allocator.free(entries);
-                for (entries) |e| {
+                var entries = try codec.DocumentBatchReader.init(payload);
+                while (try entries.next()) |e| {
                     try self.options.cancellation.check();
                     const json = self.decoder.documentJsonLimitedAlloc(self.allocator, e, self.options.max_document_bytes) catch |err| switch (err) {
                         error.StreamTooLong => return error.PreflightLimitExceeded,

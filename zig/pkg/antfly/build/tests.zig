@@ -1994,6 +1994,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{
             "encrypted backup stream",
             "inspection retains small authenticated frames and leaves larger bodies sparse",
+            "portable document cursor bounds inspection",
+            "document batch round-trip",
             "export and import documents round trip",
             "portable AFB2 delta resolves exact base and deduplicates physical blobs",
             "file import restores Go cross-backend portable fixture",

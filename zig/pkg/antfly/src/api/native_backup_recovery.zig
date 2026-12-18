@@ -137,19 +137,19 @@ pub const Prepared = struct {
         defer view.deinit();
         try context.ensureActive();
         const Visitor = struct {
-            alloc: Allocator,
             context: Context,
             writer: @TypeOf(sink),
 
             fn visit(state: @This(), position: replay.Position, payload: []const u8) anyerror!void {
                 try state.context.ensureActive();
-                const rows = try codec.decodeDocumentBatchBorrowed(state.alloc, payload);
-                defer state.alloc.free(rows);
-                if (position.row > rows.len) return error.InvalidBackupReplayPosition;
+                var rows = try codec.DocumentBatchReader.init(payload);
+                if (position.row > rows.remaining) return error.InvalidBackupReplayPosition;
+                for (0..position.row) |_| _ = try rows.next();
+                var index = position.row;
                 var batch: [replay.max_rows]replay.Put = undefined;
                 var count: usize = 0;
                 var bytes: usize = 0;
-                for (rows[position.row..], position.row..) |row, index| {
+                while (try rows.next()) |row| : (index += 1) {
                     try requireReplayableDocument(row);
                     const size = row.key.len + row.value.len;
                     if (count == batch.len or (count != 0 and bytes + size > 512 * 1024)) {
@@ -164,7 +164,7 @@ pub const Prepared = struct {
                 if (count != 0) try state.writer.write(batch[0..count], .{ .object = position.object + 1 });
             }
         };
-        try portable.visitVerifiedEncryptedPortableDocuments(alloc, &view, start, context.cancellation, Visitor{ .alloc = alloc, .context = context, .writer = sink }, Visitor.visit);
+        try portable.visitVerifiedEncryptedPortableDocuments(alloc, &view, start, context.cancellation, Visitor{ .context = context, .writer = sink }, Visitor.visit);
         try context.ensureActive();
     }
 
@@ -409,10 +409,10 @@ const ShardVerifier = struct {
                 }
             },
             .document_batch => {
-                const rows = try codec.decodeDocumentBatchBorrowed(self.alloc, bytes);
-                defer self.alloc.free(rows);
+                var rows = try codec.DocumentBatchReader.init(bytes);
+                const row_count = rows.remaining;
                 var previous: ?[]const u8 = self.last_key;
-                for (rows) |row| {
+                while (try rows.next()) |row| {
                     try requireReplayableDocument(row);
                     if (std.mem.lessThan(u8, row.key, self.range.start_key) or
                         (self.range.end_key != null and !std.mem.lessThan(u8, row.key, self.range.end_key.?)))
@@ -425,9 +425,9 @@ const ShardVerifier = struct {
                     const logical_row: transcript.Row = .{ .key = row.key, .json = row.value, .version = row.timestamp_ns, .ttl_source_ns = row.ttl_source_ns };
                     self.verified.logical_digest = transcript.append(self.verified.logical_digest, logical_row.digest());
                 }
-                self.verified.count = std.math.add(u64, self.verified.count, rows.len) catch return error.BackupIntegrityFailure;
-                if (rows.len != 0) {
-                    const key = try self.alloc.dupe(u8, rows[rows.len - 1].key);
+                self.verified.count = std.math.add(u64, self.verified.count, row_count) catch return error.BackupIntegrityFailure;
+                if (row_count != 0) {
+                    const key = try self.alloc.dupe(u8, previous.?);
                     if (self.last_key) |old| self.alloc.free(old);
                     self.last_key = key;
                 }

@@ -734,6 +734,21 @@ into a repository or native restore staging generation. Portable replay uses
 the footer index for bounded-memory positional reads rather than caching the
 whole archive.
 
+Document inspection and restore validate the complete framing of a batch
+before exposing a row. A cursor then borrows key and value slices from the
+validated block. Native replay can resume at a row offset without building
+a directory of every row. Staged restore preserves the encoded row bytes
+when splitting a document batch into 128-row cache pages. The final page
+can be shorter. Both document and artifact replay check the cached page
+length against the checkpoint before applying any records.
+
+The cursor test scans 65,536 uncompressed rows with allocation disabled
+for the document size check. Each 128-row page of this small-row fixture
+fits in a reusable 4 KiB buffer. Actual page bytes depend on row size.
+Restore still holds the decoded block and pending cache writes until
+commit. Document decompression, index updates and the destination store
+have separate memory costs.
+
 - The Go OpenAPI remains the public contract source.
 - Zig uses the same public request and response structure as the Go
   implementation.

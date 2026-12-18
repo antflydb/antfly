@@ -517,9 +517,8 @@ const Copy = struct {
         for (self.document_blocks.items) |span| {
             const payload = try span.read(u8, self.a, self.spool);
             defer self.a.free(payload);
-            const entries = try codec.decodeDocumentBatchBorrowed(self.a, payload);
-            defer self.a.free(entries);
-            for (entries) |entry| try self.restoreDocument(entry, &batch);
+            var entries = try codec.DocumentBatchReader.init(payload);
+            while (try entries.next()) |entry| try self.restoreDocument(entry, &batch);
         }
         try self.flushBatch(&batch);
         if (self.pending_vectors.count() != 0) return error.InvalidBackupRequest;

@@ -744,11 +744,71 @@ pub fn decodeKeyValueBatch(alloc: Allocator, data: []const u8) ![]KeyValueEntry 
     return entries.toOwnedSlice(alloc);
 }
 
-pub fn decodeDocumentBatch(alloc: Allocator, data: []const u8) ![]DocumentEntry {
-    const count = try documentBatchEntryCount(data);
-    var off: usize = 4;
+/// Borrow records from one immutable block. Preflight every boundary before
+/// exposing the first record, including optional source timestamps.
+pub const DocumentBatchReader = struct {
+    data: []const u8,
+    offset: usize = 4,
+    remaining: u32,
 
-    var entries = try ArrayList(DocumentEntry).initCapacity(alloc, count);
+    pub fn init(data: []const u8) !@This() {
+        if (data.len < 4) return error.BatchTooShort;
+        const count = std.mem.readInt(u32, data[0..4], .little);
+        if (count > (data.len - 4) / 17) return error.Truncated;
+        const reader: @This() = .{ .data = data, .remaining = count };
+        var validation = reader;
+        while (try validation.next()) |_| {}
+        return reader;
+    }
+
+    fn take(self: *@This(), len: usize) ![]const u8 {
+        if (len > self.data.len - self.offset) return error.Truncated;
+        const bytes = self.data[self.offset..][0..len];
+        self.offset += len;
+        return bytes;
+    }
+
+    fn integer(self: *@This(), comptime T: type) !T {
+        const size = @sizeOf(T);
+        return std.mem.readInt(T, (try self.take(size))[0..size], .little);
+    }
+
+    pub fn next(self: *@This()) !?DocumentEntry {
+        if (self.remaining == 0) {
+            if (self.offset != self.data.len) return error.TrailingData;
+            return null;
+        }
+        const key = try self.take(try self.integer(u32));
+        const flags = try self.integer(u8);
+        const value = try self.take(try self.integer(u32));
+        const timestamp = try self.integer(u64);
+        const source = if (flags & doc_value_flag_ttl_source != 0) try self.integer(i128) else null;
+        self.remaining -= 1;
+        return .{ .key = key, .value_flags = flags, .value = value, .timestamp_ns = timestamp, .ttl_source_ns = source };
+    }
+
+    /// Preserve the original row bytes. A single-page batch can be borrowed
+    /// in full through the cache transaction, including an empty batch.
+    pub fn takePage(self: *@This(), arena: Allocator, limit: u32) ![]const u8 {
+        if (limit == 0) return error.InvalidBackupRequest;
+        const start = self.offset;
+        const count = @min(self.remaining, limit);
+        if (start == 4 and count == self.remaining) {
+            self.offset = self.data.len;
+            self.remaining = 0;
+            return self.data;
+        }
+        for (0..count) |_| _ = try self.next();
+        const page = try arena.alloc(u8, 4 + (self.offset - start));
+        std.mem.writeInt(u32, page[0..4], count, .little);
+        @memcpy(page[4..], self.data[start..self.offset]);
+        return page;
+    }
+};
+
+pub fn decodeDocumentBatch(alloc: Allocator, data: []const u8) ![]DocumentEntry {
+    var reader = try DocumentBatchReader.init(data);
+    var entries = try ArrayList(DocumentEntry).initCapacity(alloc, reader.remaining);
     errdefer {
         for (entries.items) |entry| {
             alloc.free(entry.key);
@@ -756,142 +816,27 @@ pub fn decodeDocumentBatch(alloc: Allocator, data: []const u8) ![]DocumentEntry 
         }
         entries.deinit(alloc);
     }
-
-    var i: u32 = 0;
-    while (i < count) : (i += 1) {
-        // documentBatchEntryCount already validated every boundary. Keep the
-        // checks here so this decoder remains independently robust if its
-        // preflight changes.
-        if (data.len - off < 4) return error.Truncated;
-        const key_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-
-        if (key_len > data.len - off) return error.Truncated;
-        const entry = blk: {
-            const key = try alloc.dupe(u8, data[off..][0..key_len]);
-            errdefer alloc.free(key);
-            off += key_len;
-
-            if (data.len - off < 1 + 4) return error.Truncated;
-            const value_flags = data[off];
-            off += 1;
-
-            const value_len = std.mem.readInt(u32, data[off..][0..4], .little);
-            off += 4;
-            if (value_len > data.len - off) return error.Truncated;
-            const value = try alloc.dupe(u8, data[off..][0..value_len]);
-            errdefer alloc.free(value);
-            off += value_len;
-
-            if (data.len - off < 8) return error.Truncated;
-            const timestamp_ns = std.mem.readInt(u64, data[off..][0..8], .little);
-            off += 8;
-            const ttl_source_ns: ?i128 = if (value_flags & doc_value_flag_ttl_source != 0) source: {
-                if (data.len - off < 16) return error.Truncated;
-                const source = std.mem.readInt(i128, data[off..][0..16], .little);
-                off += 16;
-                break :source source;
-            } else null;
-
-            break :blk DocumentEntry{
-                .key = key,
-                .value_flags = value_flags,
-                .value = value,
-                .timestamp_ns = timestamp_ns,
-                .ttl_source_ns = ttl_source_ns,
-            };
-        };
-
-        entries.appendAssumeCapacity(entry);
+    while (try reader.next()) |entry| {
+        var copy = entry;
+        copy.key = try alloc.dupe(u8, entry.key);
+        errdefer alloc.free(copy.key);
+        copy.value = try alloc.dupe(u8, entry.value);
+        entries.appendAssumeCapacity(copy);
     }
-
     return entries.toOwnedSlice(alloc);
 }
 
-/// Decode only the entry directory while borrowing key/value bytes from the
-/// verified block payload. The minimum encoded entry size bounds `count` before
-/// allocation, so malformed input cannot turn a tiny block into a large
-/// allocation request. Restore can then validate and commit each block without
-/// duplicating its complete contents in memory.
+/// Materialize the directory only for callers needing random access.
 pub fn decodeDocumentBatchBorrowed(alloc: Allocator, data: []const u8) ![]DocumentEntry {
-    if (data.len < 4) return error.BatchTooShort;
-    const count = std.mem.readInt(u32, data[0..4], .little);
-    const minimum_entry_len = 4 + 1 + 4 + 8;
-    if (count > (data.len - 4) / minimum_entry_len) return error.Truncated;
-    const entries = try alloc.alloc(DocumentEntry, count);
+    var reader = try DocumentBatchReader.init(data);
+    const entries = try alloc.alloc(DocumentEntry, reader.remaining);
     errdefer alloc.free(entries);
-
-    var off: usize = 4;
-    for (entries) |*entry| {
-        if (data.len - off < 4) return error.Truncated;
-        const key_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-        if (key_len > data.len - off) return error.Truncated;
-        const key = data[off..][0..key_len];
-        off += key_len;
-
-        if (data.len - off < 1 + 4) return error.Truncated;
-        const value_flags = data[off];
-        off += 1;
-        const value_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-        if (value_len > data.len - off) return error.Truncated;
-        const value = data[off..][0..value_len];
-        off += value_len;
-
-        if (data.len - off < 8) return error.Truncated;
-        const timestamp_ns = std.mem.readInt(u64, data[off..][0..8], .little);
-        off += 8;
-        const ttl_source_ns: ?i128 = if (value_flags & doc_value_flag_ttl_source != 0) source: {
-            if (data.len - off < 16) return error.Truncated;
-            const source = std.mem.readInt(i128, data[off..][0..16], .little);
-            off += 16;
-            break :source source;
-        } else null;
-
-        entry.* = .{
-            .key = key,
-            .value_flags = value_flags,
-            .value = value,
-            .timestamp_ns = timestamp_ns,
-            .ttl_source_ns = ttl_source_ns,
-        };
-    }
-    if (off != data.len) return error.TrailingData;
+    for (entries) |*entry| entry.* = (try reader.next()).?;
     return entries;
 }
 
-/// Validates a document batch and returns its entry count without allocating.
-/// Decoders use this bounded preflight before materializing keys and values.
 pub fn documentBatchEntryCount(data: []const u8) !u32 {
-    if (data.len < 4) return error.BatchTooShort;
-    const count = std.mem.readInt(u32, data[0..4], .little);
-    var off: usize = 4;
-    var i: u32 = 0;
-    while (i < count) : (i += 1) {
-        if (data.len - off < 4) return error.Truncated;
-        const key_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-        if (key_len > data.len - off) return error.Truncated;
-        off += key_len;
-
-        if (data.len - off < 1 + 4) return error.Truncated;
-        const value_flags = data[off];
-        off += 1;
-        const value_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-        if (value_len > data.len - off) return error.Truncated;
-        off += value_len;
-
-        if (data.len - off < 8) return error.Truncated;
-        off += 8;
-        if (value_flags & doc_value_flag_ttl_source != 0) {
-            if (data.len - off < 16) return error.Truncated;
-            off += 16;
-        }
-    }
-    if (off != data.len) return error.TrailingData;
-    return count;
+    return (try DocumentBatchReader.init(data)).remaining;
 }
 
 pub fn encodeEmbeddingBatch(alloc: Allocator, index_name: []const u8, dimension: u16, entries: []const EmbeddingEntry) ![]u8 {
