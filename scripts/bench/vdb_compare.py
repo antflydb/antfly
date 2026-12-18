@@ -962,6 +962,10 @@ def checkpoint_work(path):
         ),
         "staging": (
             "deferred_patches",
+            "prefix_reserved",
+            "prefix_used",
+            "prefix_centroids",
+            "prefix_scans",
             "centroid_ranges",
             "centroid_calls",
             "centroid_hint_bytes",
@@ -1187,6 +1191,28 @@ def checkpoint_work(path):
                     counts["invalid_delta_prime"] = (
                         counts.get("invalid_delta_prime", 0) + 1
                     )
+            prefix_fields = (
+                "prefix_reserved",
+                "prefix_used",
+                "prefix_centroids",
+                "prefix_scans",
+            )
+            prefix_hit = False
+            if name == "published" and any(k in fields for k in prefix_fields):
+                counts["prefix_attempts"] = counts.get("prefix_attempts", 0) + 1
+                reserved, used, centroids, scans = (
+                    int(fields[k]) if fields.get(k, "").isdecimal() else -1
+                    for k in prefix_fields
+                )
+                if (
+                    fields.get("kind") != "full"
+                    or not 0 < reserved <= 32 * 1024**2
+                    or not 0 <= used <= reserved
+                    or not 0 <= scans <= centroids <= used // 12
+                ):
+                    counts["invalid_prefix"] = counts.get("invalid_prefix", 0) + 1
+                else:
+                    prefix_hit = scans > 0
             centroid_fields = (
                 "centroid_ranges",
                 "centroid_calls",
@@ -1237,6 +1263,8 @@ def checkpoint_work(path):
                         "directory_plan_calls",
                     )
                 ):
+                    if prefix_hit:
+                        counts["prefix_plans"] = counts.get("prefix_plans", 0) + 1
                     counts["combined_full_plans"] = (
                         counts.get("combined_full_plans", 0) + 1
                     )
@@ -3432,6 +3460,7 @@ POLICY_PARENT = {
     "flatten_scans": "flatten_defer",
     "flatten_stages": "flatten_scans",
     "flatten_inputs": "flatten_stages",
+    "flatten_prefix": "flatten_centroids",
     "flatten_centroids": "flatten_inputs",
     "flatten_window": "flatten_defer",
     "broad_flatten": "broad",
@@ -3512,6 +3541,7 @@ def comparison_arms(checkpoint_policies, policy):
             "broad_directory",
             "broad_refill",
             "flatten_centroids",
+            "flatten_prefix",
             "flatten_stages",
             "delta_paired",
             "planned_paired",
@@ -3885,9 +3915,11 @@ def review_checkpoint_stages(receipts, arm, report):
             continue
         if (
             not combined
-            and arm not in ("flatten_inputs", "flatten_centroids")
+            and arm not in ("flatten_inputs", "flatten_centroids", "flatten_prefix")
             and label not in ("shipping", arm)
         ):
+            continue
+        if label == "flatten_prefix" and arm != label:
             continue
         if arm == "flatten_inputs" and label == "flatten_centroids":
             continue
@@ -3909,16 +3941,32 @@ def review_checkpoint_stages(receipts, arm, report):
                 exercised = False
         both = label in ("checkpoint_stages", "logical_stages", "logical_reopen")
         delta = both or label == "checkpoint_plan"
-        inputs = label in ("flatten_inputs", "flatten_centroids")
+        inputs = label in ("flatten_inputs", "flatten_centroids", "flatten_prefix")
         full = both or label == "flatten_stages" or inputs
+        retained = label == "flatten_prefix"
+        if (
+            events.get("invalid_prefix")
+            or bool(events.get("prefix_plans")) != retained
+            or (not retained and events.get("prefix_attempts"))
+        ):
+            findings.append("unexpected_node_prefix_" + label)
+            exercised = False
+        # Retention can eliminate all cold hints in the two later passes.
         if (
             events.get("invalid_centroid_plan")
-            or bool(events.get("centroid_plans")) != (label == "flatten_centroids")
-            or (label != "flatten_centroids" and events.get("centroid_attempts"))
+            or (
+                not retained
+                and bool(events.get("centroid_plans")) != (label == "flatten_centroids")
+            )
+            or (
+                not retained
+                and label != "flatten_centroids"
+                and events.get("centroid_attempts")
+            )
         ):
             findings.append("unexpected_centroid_plan_" + label)
             exercised = False
-        if bool(events.get("scan_input_plans")) != inputs:
+        if not retained and bool(events.get("scan_input_plans")) != inputs:
             findings.append("unexpected_scan_inputs_" + label)
             exercised = False
         if logical:
@@ -3969,7 +4017,11 @@ def review_checkpoint_stages(receipts, arm, report):
                 <= stats["rows_per_s_through_catchup"]
             ):
                 findings.append("no_faster_searchable_convergence")
-        if label != "shipping" and arm not in ("flatten_inputs", "flatten_centroids"):
+        if label != "shipping" and arm not in (
+            "flatten_inputs",
+            "flatten_centroids",
+            "flatten_prefix",
+        ):
             comparison = review(candidate, metrics, stats)
             report["percent_vs_" + label] = comparison["percent_vs_shipping"]
             report["review_vs_" + label] = comparison["review"]
@@ -4109,6 +4161,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 "logical_reopen",
                 "flatten_inputs",
                 "flatten_centroids",
+                "flatten_prefix",
             ):
                 triggered = review_checkpoint_stages(receipts, arm, report)
             elif arm == "logical_wal":

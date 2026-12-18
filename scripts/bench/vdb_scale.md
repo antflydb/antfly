@@ -1495,6 +1495,44 @@ alongside the inclusive topology cost. Require fewer device reads per row
 through catch-up and validation against all controls. Checkpoint output
 size and mutation throughput remain separate gates.
 
+### Reusing verified nodes across full checkpoint passes
+
+Run `run_hbc_flatten.sh` with `ANTFLY_BENCH_NODE_PREFIX=1` and
+`ANTFLY_BENCH_SYNTHETIC_DIMS=1536`. Both arms use the centroid planner.
+Only the treatment copies a prefix of verified topology records for
+the centroid and scan passes. Each pass walks the buffer independently
+in node order. The worker requests up to 32 MiB of optional compaction
+credit, checks pressure between batches of 64 nodes and releases the
+buffer before writing the vector directory. A refused reservation, a
+missing record or early release falls back to the original resolution
+path. Keep the separate patched-node retention experiment off.
+
+In a local Linux screen with 4 vCPUs, 8 GiB and 300 read IOPS, four
+64-row batches extended a 3,840-row prefix. Each treatment used 317,546
+of 376,832 reserved bytes and reused 46 centroid inputs and 45 scan
+inputs. Both orders produced the following physical read counts.
+
+| Cache condition before centroid pass | Planner | Planner with retained nodes |
+|---|---:|---:|
+| Normal | 91 | 91 |
+| Forced eviction | 136 | 119 |
+
+After eviction, retention cut centroid reads from 37 to zero.
+Other stages absorbed part of the saving. All eight runs matched on
+ordered results, recall counts and the hash of the 5,305,622-byte output.
+Wall times overlapped. This experiment isolates reuse under eviction.
+It establishes no sustained throughput or write amplification gain.
+Binary SHA-256 was
+`448e81e42841905a4b3cc821ce1f513047e3d3e9ece909e2aa7ff3da2afcdb15`.
+
+For sustained comparison, append `flatten_prefix` to the four
+`flatten_centroids` controls above and use `--policy flatten_prefix`.
+Require scan reuse on the same full publication as the plans. A fully
+retained prefix may need no additional centroid or node hints. Report
+reserved and used bytes per checkpoint together with physical reads
+per row through catch-up and validation. Leave retention opt-in until
+both read windows improve without compromising serving or recovery.
+
 ### Isolating delta and full checkpoint planning
 
 Use the same cold suffix, hash, eviction and restart settings as the

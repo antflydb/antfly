@@ -6845,12 +6845,133 @@ const PostingPagePlan = struct {
     }
 };
 
+// The three full-rewrite passes visit node IDs in ascending order. Keep
+// a prefix of verified topology output, including borrowed delta and base
+// nodes, in one worker-owned reservation. Two independent forward cursors
+// allow the scan pass to skip the root without allocating an offset table.
+const FlattenNodePrefix = struct {
+    const cap = 32 * 1024 * 1024;
+    const header = 12;
+    backing: ?Allocator = null,
+    bytes: []u8 = &.{},
+    credit: ?resource_manager_mod.Reservation = null,
+    reserved: usize = 0,
+    used: usize = 0,
+    through: u64 = 0,
+    sealed: bool = false,
+    cursors: [2]usize = .{ 0, 0 },
+    hits: [2]usize = .{ 0, 0 },
+
+    fn init(alloc: Allocator, manager: *resource_manager_mod.ResourceManager, count: u64, dims: usize) @This() {
+        if (manager.physical_maintenance_stopping.load(.acquire)) return .{};
+        const estimate = count *| (dims *| 4 +| 2048);
+        const size: usize = @intCast(@min(cap, estimate));
+        var credit = manager.tryReserveOptional(.lsm_compaction_work, size) orelse return .{};
+        const bytes = alloc.alloc(u8, size) catch {
+            credit.release();
+            return .{};
+        };
+        return .{ .backing = alloc, .bytes = bytes, .credit = credit, .reserved = size };
+    }
+
+    fn append(self: *@This(), id: u64, data: []const u8) void {
+        if (self.sealed or self.bytes.len == 0) return;
+        std.debug.assert(id > self.through);
+        if (data.len +| header > self.bytes.len - self.used) {
+            self.sealed = true;
+            return;
+        }
+        const out = self.bytes[self.used..];
+        std.mem.writeInt(u64, out[0..8], id, .little);
+        std.mem.writeInt(u32, out[8..12], @intCast(data.len), .little);
+        @memcpy(out[header..][0..data.len], data);
+        self.used += header + data.len;
+        self.through = id;
+    }
+
+    fn take(self: *@This(), id: u64, final: bool) ?[]const u8 {
+        if (id > self.through) return null;
+        const lane = @intFromBool(final);
+        const cursor = &self.cursors[lane];
+        while (cursor.* < self.used) {
+            const row = self.bytes[cursor.*..self.used];
+            const key = std.mem.readInt(u64, row[0..8], .little);
+            if (key > id) return null;
+            const len = std.mem.readInt(u32, row[8..12], .little);
+            cursor.* += header + len;
+            if (key == id) {
+                self.hits[lane] += 1;
+                return row[header..][0..len];
+            }
+        }
+        return null;
+    }
+
+    fn release(self: *@This()) void {
+        if (self.backing) |alloc| alloc.free(self.bytes);
+        self.backing = null;
+        if (self.credit) |*credit| credit.release();
+        self.bytes = &.{};
+        self.credit = null;
+        self.through = 0;
+    }
+};
+
+test "checkpoint patch window node prefix retains both passes and yields credits on pressure" {
+    const alloc = std.testing.allocator;
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(alloc);
+    const slice = resource_manager_mod.Slice.lsm_compaction_work;
+    var prefix = FlattenNodePrefix.init(alloc, &manager, 4, 2);
+    defer prefix.release();
+    try std.testing.expectEqual(prefix.bytes.len, manager.sliceStats(slice).used_bytes);
+    var input = [_]u8{ 1, 2, 3 };
+    prefix.append(1, &input);
+    input[0] = 4;
+    prefix.append(3, &input);
+    const oversized: [9000]u8 = @splat(0);
+    prefix.append(4, &oversized);
+    prefix.append(5, "late");
+    try std.testing.expectEqual(3, prefix.through);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, prefix.take(1, false).?);
+    try std.testing.expect(prefix.take(2, false) == null);
+    try std.testing.expectEqualSlices(u8, &input, prefix.take(3, false).?);
+    try std.testing.expectEqualSlices(u8, &input, prefix.take(3, true).?);
+    try std.testing.expect(prefix.take(4, true) == null);
+    try std.testing.expect(prefix.take(5, true) == null);
+    prefix.release();
+    try std.testing.expect(prefix.take(1, false) == null);
+    try std.testing.expectEqual(0, manager.sliceStats(slice).used_bytes);
+    var latest = ExperimentalPostingLatestValues.empty;
+    var active = FlattenNodes{ .latest = &latest, .patches = &.empty, .manager = &manager, .prefix = FlattenNodePrefix.init(alloc, &manager, 4, 2) };
+    defer active.release(alloc);
+    active.prefix.append(1, &input);
+    try std.testing.expectEqual(active.prefix.bytes.len, manager.sliceStats(slice).used_bytes);
+    var observed: u64 = 0;
+    manager.observeUsage(slice, &observed, 512 * 1024 * 1024);
+    active.checkPressure(alloc);
+    try std.testing.expectEqual(0, active.prefix.bytes.len);
+    try std.testing.expectEqual(observed, manager.sliceStats(slice).used_bytes);
+    try std.testing.expect(active.prefix.take(1, true) == null);
+    manager.observeUsage(slice, &observed, 0);
+    var small = resource_manager_mod.ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 1024 } });
+    defer small.deinit(alloc);
+    var denied = FlattenNodePrefix.init(alloc, &small, 4, 2);
+    defer denied.release();
+    try std.testing.expectEqual(0, denied.bytes.len);
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    var failed = FlattenNodePrefix.init(failing.allocator(), &manager, 4, 2);
+    defer failed.release();
+    try std.testing.expectEqual(0, manager.sliceStats(slice).used_bytes);
+}
+
 // During a full rewrite the same immutable base patch chain is decoded for
 // topology, centroids and scan membership. Borrow the topology result across
 // those passes. In this worker-private map a deferred key always starts with
 // a null placeholder. Only this owner can replace it with an owned buffer.
 // No new allocation, serving-cache entry or generation lease is required.
 const FlattenNodes = struct {
+    prefix: FlattenNodePrefix = .{},
     latest: *ExperimentalPostingLatestValues,
     patches: *const ExperimentalPostingDeferredPatches,
     manager: ?*resource_manager_mod.ResourceManager = null,
@@ -6861,7 +6982,7 @@ const FlattenNodes = struct {
 
     // Called only between nodes, after any borrowed view has expired.
     fn checkPressure(self: *@This(), alloc: Allocator) void {
-        if (self.limit == 0 and self.retained == 0) return;
+        if (self.limit == 0 and self.retained == 0 and self.prefix.bytes.len == 0) return;
         const rm = self.manager orelse return;
         if (rm.admissionDecision(.lsm_compaction_work, 8 * 1024 * 1024).pressure != .normal) {
             self.limit = 0;
@@ -6870,6 +6991,7 @@ const FlattenNodes = struct {
     }
 
     fn capture(self: *@This(), id: u64, value: *ExperimentalPostingResolvedValue) void {
+        self.prefix.append(id, value.bytes);
         const bytes = value.owned orelse return;
         if (bytes.len == 0 or bytes.len > self.limit -| self.retained) return;
         const key = experimentalPostingValueKey(id, .base);
@@ -6884,6 +7006,7 @@ const FlattenNodes = struct {
 
     fn resolve(self: *@This(), alloc: Allocator, root: *ExperimentalPostingReadState, id: u64, final: bool) !?ExperimentalPostingResolvedValue {
         const key = experimentalPostingValueKey(id, .base);
+        if (self.prefix.take(id, final)) |bytes| return .{ .bytes = bytes };
         if (self.retained != 0 and self.patches.contains(key)) {
             const slot = self.latest.getPtr(key).?;
             if (slot.*) |bytes| {
@@ -6899,6 +7022,7 @@ const FlattenNodes = struct {
 
     // Also handles cancellation, errors and the root skipped by the scan.
     fn release(self: *@This(), alloc: Allocator) void {
+        self.prefix.release();
         if (self.retained == 0) return;
         var keys = self.patches.keyIterator();
         while (keys.next()) |key| {
@@ -6951,6 +7075,7 @@ const FlattenPagePlan = struct {
     origin: u64 = 0,
     // Non-null selects the scan pass. The root has no scan entry.
     scan_root: ?u64 = null,
+    retained_through: u64 = 0,
     centroids_only: bool = false,
     topology_inputs: bool = false,
     scan_inputs: bool = false,
@@ -7011,7 +7136,7 @@ const FlattenPagePlan = struct {
                 const node = experimentalPostingValueKey(id, .base);
                 if (!patches.contains(node) and latest.contains(node) and latest.get(node).? == null) continue;
                 if (self.scan_inputs) {
-                    try self.scanInput(root, latest, patches, id, .base);
+                    if (id > self.retained_through) try self.scanInput(root, latest, patches, id, .base);
                     self.input_ranges += self.plan.ranges.items.len - before;
                     const codes_start = self.plan.ranges.items.len;
                     try self.scanInput(root, latest, patches, id, .quantized_checkpoint);
@@ -7527,6 +7652,10 @@ const CheckpointPatchStats = struct {
     scan_input_ranges: usize = 0,
     scan_plan_calls: usize = 0,
     scan_plan_bytes: usize = 0,
+    prefix_reserved: usize = 0,
+    prefix_used: usize = 0,
+    prefix_centroids: usize = 0,
+    prefix_scans: usize = 0,
     node_reuse_hits: usize = 0,
     node_reuse_peak_bytes: usize = 0,
     deferred_patches: usize = 0,
@@ -7565,6 +7694,7 @@ const CheckpointPatchStats = struct {
         if (self.retained_row_base_bytes != 0) try w.print(" retained_row_base_bytes={}", .{self.retained_row_base_bytes});
         if (self.member_hints != 0) try w.print(" member_hints={}", .{self.member_hints});
         if (self.centroid_ranges != 0) try w.print(" centroid_ranges={} centroid_calls={} centroid_hint_bytes={}", .{ self.centroid_ranges, self.centroid_calls, self.centroid_hint_bytes });
+        if (self.prefix_reserved != 0) try w.print(" prefix_reserved={} prefix_used={} prefix_centroids={} prefix_scans={}", .{ self.prefix_reserved, self.prefix_used, self.prefix_centroids, self.prefix_scans });
         if (self.scan_input_ranges != 0) try w.print(" scan_input_ranges={}", .{self.scan_input_ranges});
         if (self.scan_plan_calls != 0) try w.print(" scan_plan_calls={} scan_plan_bytes={}", .{ self.scan_plan_calls, self.scan_plan_bytes });
         if (self.node_reuse_peak_bytes != 0 or self.deferred_patches != 0) {
@@ -15489,6 +15619,12 @@ pub const HBCIndex = struct {
                 @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_NODES")) 32 * 1024 * 1024 else 0,
         };
         defer nodes.release(alloc);
+        const keep_prefix = pacing != null and nodes.limit == 0 and foreground_manager != null and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_NODE_PREFIX");
+        // Worker allocations normally use a reclaiming BudgetedAllocator.
+        // The prefix already holds optional compaction credits. Use the
+        // worker's backing allocator to avoid a second charge or reclaim.
+        if (keep_prefix) nodes.prefix = FlattenNodePrefix.init(ExperimentalPostingCheckpointBuild.allocator(), foreground_manager.?, metadata.node_count, metadata.dims);
         var pages: FlattenPagePlan = .{ .plan = .{ .worker_alloc = alloc } };
         if (builtin.is_test and builtin.os.tag == .linux) {
             pages.topology_inputs = platform.env.getenvBool("ANTFLY_BENCH_TOPOLOGY_INPUTS");
@@ -15605,7 +15741,7 @@ pub const HBCIndex = struct {
                     if (check) |active| try active(context.?);
                 }
                 if (pacing != null or node_id % 256 == 0) try yieldExperimentalCheckpointForForeground(foreground_manager, pacing);
-                if (plan_centroids) centroid_pages.prime(root, &latest, &deferred_patches, node_id, metadata.node_count, &scan);
+                if (plan_centroids and node_id > nodes.prefix.through) centroid_pages.prime(root, &latest, &deferred_patches, node_id, metadata.node_count, &scan);
                 var resolved = (try nodes.resolve(alloc, root, node_id, false)) orelse continue;
                 defer resolved.deinit(alloc);
                 const node = try vectorindex_hbc.decodePackedNodeValue(resolved.bytes);
@@ -15726,6 +15862,7 @@ pub const HBCIndex = struct {
             }
             if (pacing != null or node_id % 256 == 0) try yieldExperimentalCheckpointForForeground(foreground_manager, pacing);
             if (node_id == metadata.root_node) continue;
+            scan_pages.retained_through = nodes.prefix.through;
             if (plan_scans) scan_pages.prime(root, &latest, &deferred_patches, node_id, metadata.node_count, &scan);
             const node_start = nowNs();
             const resolved_node = try nodes.resolve(alloc, root, node_id, true);
@@ -15884,6 +16021,8 @@ pub const HBCIndex = struct {
             quantized_finish.len,
             quantized_finish.outer_checksum,
         );
+        if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN") and root.retained_segments.len == 4)
+            std.debug.print("checkpoint_node_prefix through={} enabled={} reserved={} used={} centroids={} scans={}\n", .{ covered_source_sequence, @intFromBool(keep_prefix), nodes.prefix.reserved, nodes.prefix.used, nodes.prefix.hits[0], nodes.prefix.hits[1] });
         nodes.release(alloc);
         if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN") and root.retained_segments.len == 4)
             std.debug.print("checkpoint_cold_rows through={} enabled={} scalar={} batches={} hits={} bytes={}\n", .{ covered_source_sequence, @intFromBool(cold_rows.enabled), cold_rows.scalar, cold_rows.calls, cold_rows.hits, cold_rows.bytes });
@@ -16017,6 +16156,10 @@ pub const HBCIndex = struct {
                     .scan_input_ranges = scan_pages.input_ranges,
                     .scan_plan_calls = scan_pages.hints.calls,
                     .scan_plan_bytes = scan_pages.hints.bytes,
+                    .prefix_reserved = nodes.prefix.reserved,
+                    .prefix_used = nodes.prefix.used,
+                    .prefix_centroids = nodes.prefix.hits[0],
+                    .prefix_scans = nodes.prefix.hits[1],
                     .node_reuse_hits = nodes.hits,
                     .node_reuse_peak_bytes = nodes.peak,
                     .deferred_patches = deferred_count,

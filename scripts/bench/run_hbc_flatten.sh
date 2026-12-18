@@ -40,6 +40,12 @@ refault=${ANTFLY_BENCH_REFAULT_SCANS:-0}
 [[ "$refault" == 0 || "$refault" == 1 ]] || exit 2
 centroids=${ANTFLY_BENCH_REFAULT_CENTROIDS:-0}
 [[ "$centroids" == 0 || "$centroids" == 1 ]] || exit 2
+nodes=${ANTFLY_BENCH_NODE_PREFIX:-0}
+[[ "$nodes" == 0 || "$nodes" == 1 ]] || exit 2
+if [[ "$nodes" == 1 ]]; then
+    [[ "$centroids" == 0 ]] || exit 2
+    centroids=1
+fi
 topology=${ANTFLY_BENCH_REFAULT_TOPOLOGY:-0}
 [[ "$topology" == 0 || "$topology" == 1 ]] || exit 2
 if [[ "$topology" == 1 ]]; then
@@ -52,7 +58,9 @@ if [[ "$centroids" == 1 ]]; then
 fi
 if [[ "$refault" == 1 ]]; then
     [[ "$extra" == 0 ]] || exit 2
-    if [[ "$centroids" == 1 ]]; then
+    if [[ "$nodes" == 1 ]]; then
+        echo nodes >"$out/profile"
+    elif [[ "$centroids" == 1 ]]; then
         echo centroids >"$out/profile"
     elif [[ "$topology" == 1 ]]; then
         echo topology >"$out/profile"
@@ -109,10 +117,15 @@ for spec in "${arms[@]}"; do
         inputs=1
         evict=0
     fi
+    node_prefix=0
     centroid_plan=0
     centroid_evict=0
     if [[ "$centroids" == 1 ]]; then
         centroid_plan=$inputs
+        if [[ "$nodes" == 1 ]]; then
+            node_prefix=$inputs
+            centroid_plan=1
+        fi
         centroid_evict=$evict
         inputs=1
         evict=0
@@ -129,6 +142,7 @@ for spec in "${arms[@]}"; do
         -e "ANTFLY_EXPERIMENT_FLATTEN_SCAN_PLAN=$plan" \
         -e "ANTFLY_BENCH_TOPOLOGY_INPUTS=$topology_inputs" \
         -e "ANTFLY_BENCH_REFAULT_TOPOLOGY=$topology_evict" \
+        -e "ANTFLY_EXPERIMENT_FLATTEN_NODE_PREFIX=$node_prefix" \
         -e "ANTFLY_BENCH_REFAULT_CENTROIDS=$centroid_evict" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_CENTROID_PLAN=$centroid_plan" \
         -e "ANTFLY_BENCH_REFAULT_SCANS=$evict" \

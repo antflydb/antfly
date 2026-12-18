@@ -85,6 +85,23 @@ def centroid_costs(record, cold, enabled):
     return data
 
 
+def node_costs(record, through, enabled):
+    data = {k: int(v) for k, v in record.items()}
+    used, reserved = data["used"], data["reserved"]
+    first, second = data["centroids"], data["scans"]
+    if (
+        data["through"] != through
+        or data["enabled"] != int(enabled)
+        or not 0 <= second <= first <= used // 12
+        or not 0 <= used <= 32 * 1024**2
+        or not 0 <= reserved <= 32 * 1024**2
+        or used > reserved
+        or (not enabled and (reserved or used))
+    ):
+        raise ValueError("invalid node retention")
+    return data
+
+
 def private_reads(record, through, enabled):
     data = {k: int(v) for k, v in record.items()}
     calls, hits, size = (data[k] for k in ("batches", "hits", "bytes"))
@@ -107,6 +124,7 @@ def read_run(
     evicted=None,
     centroid_plan=None,
     topology_inputs=None,
+    node_prefix=None,
     private_plan=None,
     inserted=256,
 ):
@@ -205,6 +223,10 @@ def read_run(
         ranges = int(record["ranges"])
         require(ranges >= 0 and (topology_inputs or not ranges))
         cold["borrowed_ranges"] = ranges
+    if node_prefix is not None or "checkpoint_node_prefix " in text:
+        cold["node_prefix"] = node_costs(
+            one("checkpoint_node_prefix"), cold["through"], bool(node_prefix)
+        )
     if centroid_plan is not None:
         cold["centroid"] = centroid_costs(
             one("checkpoint_centroid"), cold, centroid_plan
@@ -263,10 +285,11 @@ def summarize(folder):
                 "wall_ns": max(x["wall_ns"] for x in b) < min(x["wall_ns"] for x in a),
             },
         )
-    if profile not in (None, "stages", "refault", "centroids", "topology"):
+    if profile not in (None, "stages", "refault", "centroids", "topology", "nodes"):
         raise ValueError("unknown rewrite profile")
     stages = profile is not None
-    centroids = profile == "centroids"
+    nodes = profile == "nodes"
+    centroids = nodes or profile == "centroids"
     topology = profile == "topology"
     refault = topology or centroids or profile == "refault"
     arms = (
@@ -281,7 +304,8 @@ def summarize(folder):
             proof, m = read_run(
                 path,
                 evicted=arm.startswith("evicted") if refault else None,
-                centroid_plan=arm.endswith("inputs") if centroids else None,
+                centroid_plan=(nodes or arm.endswith("inputs")) if centroids else None,
+                node_prefix=arm.endswith("inputs") if nodes else None,
                 topology_inputs=arm.endswith("inputs") if topology else None,
             )
             if reference is None:
@@ -313,7 +337,10 @@ def summarize(folder):
                     missing.append(path.name + ":" + metric)
             if topology and arm.endswith("inputs") and not m["borrowed_ranges"]:
                 missing.append(path.name + ":borrowed_ranges")
-            if centroids and arm.endswith("inputs"):
+            if nodes and arm.endswith("inputs"):
+                if not m["node_prefix"]["scans"]:
+                    missing.append(path.name + ":node_prefix")
+            elif centroids and (nodes or arm.endswith("inputs")):
                 if not m["centroid"]["ranges"]:
                     missing.append(path.name + ":centroid_ranges")
                 if arm.startswith("evicted") and not m["centroid"]["calls"]:
