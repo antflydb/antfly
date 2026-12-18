@@ -7006,9 +7006,34 @@ const FlattenPagePlan = struct {
     origin: u64 = 0,
     // Non-null selects the scan pass. The root has no scan entry.
     scan_root: ?u64 = null,
+    scan_inputs: bool = false,
+    input_ranges: usize = 0,
     plan: PostingPagePlan,
     through: u64 = 0,
     hints: PageHintWindow = .{},
+
+    // A second pass may run long after topology consumed the same nodes.
+    // A winning replacement can be a borrowed delta value, a live overlay,
+    // or a reconstructed heap buffer. Advise only ranges inside an immutable
+    // segment. Never plan an older version hidden by a live replacement.
+    fn scanInput(self: *@This(), root: *ExperimentalPostingReadState, latest: *const ExperimentalPostingLatestValues, patches: *const ExperimentalPostingDeferredPatches, id: u64, kind: PostingPagePlan.Kind) !void {
+        const key = experimentalPostingValueKey(id, kind);
+        if (latest.get(key)) |winner| {
+            if (winner) |bytes| {
+                for (root.segments, 0..) |*segment, index| {
+                    const payload = segment.payloadBytes();
+                    const off = @intFromPtr(bytes.ptr) -% @intFromPtr(payload.ptr);
+                    if (off >= payload.len or bytes.len > payload.len - off) continue;
+                    return self.plan.add(root, index, off, bytes.len);
+                }
+                return;
+            }
+            if (!patches.contains(key)) return;
+        }
+        // Unchanged quantized rows use a separate sequential descriptor.
+        // Only the node and immutable patch chains need mapped advice.
+        if (kind == .base or patches.contains(key)) try self.plan.dependency(root, id, kind);
+    }
 
     fn collect(self: *@This(), root: *ExperimentalPostingReadState, latest: *const ExperimentalPostingLatestValues, patches: *const ExperimentalPostingDeferredPatches, first: u64, last: u64, scan: *PostingCheckpointScan) !void {
         self.plan.ranges.clearRetainingCapacity();
@@ -7026,12 +7051,20 @@ const FlattenPagePlan = struct {
                 for (self.plan.ranges.items[before..]) |*span| span.needed = @intCast(off);
             }
             if (self.scan_root) |root_id| {
-                // Only deferred logical values need the immutable chain.
-                // Full replacements and tombstones shadow all older codes.
-                if (id == root_id or !patches.contains(experimentalPostingValueKey(id, .quantized_checkpoint))) continue;
+                if (id == root_id) continue;
+                const deferred_codes = patches.contains(experimentalPostingValueKey(id, .quantized_checkpoint));
+                if (!self.scan_inputs and !deferred_codes) continue;
                 const node = experimentalPostingValueKey(id, .base);
                 if (!patches.contains(node) and latest.contains(node) and latest.get(node).? == null) continue;
-                try self.plan.dependency(root, id, .quantized_checkpoint);
+                if (self.scan_inputs) {
+                    try self.scanInput(root, latest, patches, id, .base);
+                    self.input_ranges += self.plan.ranges.items.len - before;
+                    const codes_start = self.plan.ranges.items.len;
+                    try self.scanInput(root, latest, patches, id, .quantized_checkpoint);
+                    if (!deferred_codes) self.input_ranges += self.plan.ranges.items.len - codes_start;
+                } else {
+                    try self.plan.dependency(root, id, .quantized_checkpoint);
+                }
                 continue;
             }
             const key = experimentalPostingValueKey(id, .base);
@@ -7461,6 +7494,7 @@ const CheckpointPatchStats = struct {
     delta_prime_bytes: usize = 0,
     delta_group_calls: usize = 0,
     member_hints: u64 = 0,
+    scan_input_ranges: usize = 0,
     scan_plan_calls: usize = 0,
     scan_plan_bytes: usize = 0,
     node_reuse_hits: usize = 0,
@@ -7500,6 +7534,7 @@ const CheckpointPatchStats = struct {
         if (self.deferred_scan_build) try w.writeAll(" deferred_scan_build=1");
         if (self.retained_row_base_bytes != 0) try w.print(" retained_row_base_bytes={}", .{self.retained_row_base_bytes});
         if (self.member_hints != 0) try w.print(" member_hints={}", .{self.member_hints});
+        if (self.scan_input_ranges != 0) try w.print(" scan_input_ranges={}", .{self.scan_input_ranges});
         if (self.scan_plan_calls != 0) try w.print(" scan_plan_calls={} scan_plan_bytes={}", .{ self.scan_plan_calls, self.scan_plan_bytes });
         if (self.node_reuse_peak_bytes != 0 or self.deferred_patches != 0) {
             try w.print(" node_reuse_hits={} node_reuse_peak_bytes={} deferred_patches={}", .{ self.node_reuse_hits, self.node_reuse_peak_bytes, self.deferred_patches });
@@ -15706,6 +15741,26 @@ pub const HBCIndex = struct {
         // The nested directory begins on the same 64-byte boundary required by
         // mmap readers. Its header is patched in place before the enclosing
         // index is finalized, all still inside the unpublished temp file.
+        if (builtin.is_test and builtin.os.tag == .linux and
+            platform.env.getenvBool("ANTFLY_BENCH_REFAULT_SCANS") and
+            platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN") and root.retained_segments.len == 4)
+        {
+            // Stress only the synthetic final three-delta flatten. The
+            // regular fixture fits in cache between topology and scanning.
+            const checkpoint = root.peer_checkpoint orelse return error.WrongCheckpointBoundary;
+            if (checkpoint.segmentCount() != root.retained_segments.len) return error.WrongCheckpointBoundary;
+            var pages_dropped: usize = 0;
+            for (root.retained_segments, 0..) |segment, i| {
+                const path = try posting_segment_store_mod.checkpointSegmentPathAlloc(alloc, posting_store.root_dir, checkpoint.segment(i).generation);
+                defer alloc.free(path);
+                const file = try std.Io.Dir.cwd().openFile(std.testing.io, path, .{});
+                defer file.close(std.testing.io);
+                const mapping = segment.mappedBytes() orelse return error.MissingMappedBase;
+                try file.sync(std.testing.io);
+                pages_dropped += try @import("benchmark_device_io.zig").evictSyncedFixture(alloc, file, mapping);
+            }
+            std.debug.print("checkpoint_scan_refault through={} pages={}\n", .{ covered_source_sequence, pages_dropped });
+        }
         const topology_finished_ns = nowNs();
         if (builtin.is_test) if (pacing) |worker| worker.sampleFlattenPhase(1);
         const reuse_rows = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_REUSE_POSTING_ROWS");
@@ -15769,7 +15824,8 @@ pub const HBCIndex = struct {
         defer scan_pages.plan.ranges.deinit(alloc);
         const test_replica = builtin.is_test and @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_FLATTEN_REPLICA");
         var replica = FlattenReplica{ .advise = test_replica and @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_REPLICA_HINT") };
-        const plan_scans = scan_window == null and builtin.os.tag == .linux and pacing != null and deferred_count != 0 and
+        scan_pages.scan_inputs = defer_nonroot and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_SCAN_INPUTS");
+        const plan_scans = scan_window == null and builtin.os.tag == .linux and pacing != null and (deferred_count != 0 or scan_pages.scan_inputs) and
             root.retained_segments.len == root.segments.len and
             @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_SCAN_PLAN");
         node_id = 1;
@@ -16056,6 +16112,7 @@ pub const HBCIndex = struct {
                     .window_entries = if (scan_window) |w| w.used else 0,
                     .window_bytes = if (scan_window) |w| w.requested else 0,
                     .window_warm = if (scan_window) |w| w.warm_skips else 0,
+                    .scan_input_ranges = scan_pages.input_ranges,
                     .scan_plan_calls = scan_pages.hints.calls,
                     .scan_plan_bytes = scan_pages.hints.bytes,
                     .node_reuse_hits = nodes.hits,
@@ -35153,6 +35210,46 @@ test "checkpoint patch window bounds full rewrite after a slow delta with a reba
     try std.testing.expect(!schedule.delayObsoleteRewrite(42, tail, .obsolete, installed + 6 * sec));
     schedule.armRewriteDelay(installed + 5 * sec, 42, 0, true);
     try std.testing.expect(!schedule.delayObsoleteRewrite(42, tail, .obsolete, installed + 5 * sec));
+}
+
+test "checkpoint patch window replans only live immutable scan inputs after eviction" {
+    const alloc = std.testing.allocator;
+    const base = try buildTestExperimentalPostingSegment(alloc, 7, .base, 1, "base");
+    defer alloc.free(base);
+    const delta = try buildTestExperimentalPostingSegment(alloc, 7, .quantized_checkpoint, 2, "replacement");
+    defer alloc.free(delta);
+    const state = try createTestExperimentalPostingReadState(alloc, &.{ base, delta });
+    defer {
+        state.deinit();
+        alloc.destroy(state);
+    }
+    var plan = FlattenPagePlan{ .plan = .{ .worker_alloc = alloc }, .scan_root = 1, .scan_inputs = true };
+    defer plan.plan.ranges.deinit(alloc);
+    var latest = ExperimentalPostingLatestValues.empty;
+    defer latest.deinit(alloc);
+    const codes = experimentalPostingValueKey(7, .quantized_checkpoint);
+    const node = experimentalPostingValueKey(7, .base);
+    try latest.put(alloc, codes, (try state.segments[1].getValue(7, .quantized_checkpoint)).?);
+    var progress: PostingCheckpointScan = .{};
+    try plan.collect(state, &latest, &.empty, 6, 7, &progress);
+    try std.testing.expectEqual(2, plan.input_ranges);
+    try std.testing.expectEqual(2, plan.plan.ranges.items.len);
+    for (plan.plan.ranges.items, 0..) |range, i| {
+        try std.testing.expectEqual(i, range.segment);
+        try std.testing.expectEqual(1, range.needed);
+    }
+    // Newer in-memory codes and a reconstructed node are not file bytes.
+    try latest.put(alloc, codes, "live");
+    try latest.put(alloc, node, "reconstructed");
+    var patches = ExperimentalPostingDeferredPatches.empty;
+    defer patches.deinit(alloc);
+    try patches.put(alloc, node, {});
+    try plan.collect(state, &latest, &patches, 7, 7, &progress);
+    try std.testing.expectEqual(0, plan.plan.ranges.items.len);
+    try latest.put(alloc, node, null);
+    try latest.put(alloc, codes, (try state.segments[1].getValue(7, .quantized_checkpoint)).?);
+    try plan.collect(state, &latest, &.empty, 7, 7, &progress);
+    try std.testing.expectEqual(0, plan.plan.ranges.items.len);
 }
 
 test "checkpoint patch window coalesces a late obsolete threshold crossing once" {

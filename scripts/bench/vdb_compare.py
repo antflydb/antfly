@@ -1168,6 +1168,13 @@ def checkpoint_work(path):
                     counts["combined_full_plans"] = (
                         counts.get("combined_full_plans", 0) + 1
                     )
+                    if (
+                        fields.get("scan_input_ranges", "").isdecimal()
+                        and int(fields["scan_input_ranges"]) > 0
+                    ):
+                        counts["scan_input_plans"] = (
+                            counts.get("scan_input_plans", 0) + 1
+                        )
                 values = [
                     fields.get("window_" + key, "0")
                     for key in ("calls", "entries", "bytes")
@@ -2890,6 +2897,7 @@ def grouped_reads(work):
 POLICY_PARENT = {
     "flatten_scans": "flatten_defer",
     "flatten_stages": "flatten_scans",
+    "flatten_inputs": "flatten_stages",
     "flatten_window": "flatten_defer",
     "broad_flatten": "broad",
     "broad_directory": "broad_flatten",
@@ -3310,7 +3318,7 @@ def review_checkpoint_stages(receipts, arm, report):
             continue
         if not logical and label == "logical_stages":
             continue
-        if not combined and label not in ("shipping", arm):
+        if not combined and arm != "flatten_inputs" and label not in ("shipping", arm):
             continue
         history = stats.get("checkpoint_work", {})
         events = history.get("events", {})
@@ -3330,7 +3338,10 @@ def review_checkpoint_stages(receipts, arm, report):
                 exercised = False
         both = label in ("checkpoint_stages", "logical_stages", "logical_reopen")
         delta = both or label == "checkpoint_plan"
-        full = both or label == "flatten_stages"
+        full = both or label in ("flatten_stages", "flatten_inputs")
+        if bool(events.get("scan_input_plans")) != (label == "flatten_inputs"):
+            findings.append("unexpected_scan_inputs_" + label)
+            exercised = False
         if logical:
             wal = history.get("broad_eligible_layouts", {}).get("delta", {})
             if label in ("logical_stages", "logical_reopen"):
@@ -3379,7 +3390,7 @@ def review_checkpoint_stages(receipts, arm, report):
                 <= stats["rows_per_s_through_catchup"]
             ):
                 findings.append("no_faster_searchable_convergence")
-        if label != "shipping":
+        if label != "shipping" and arm != "flatten_inputs":
             comparison = review(candidate, metrics, stats)
             report["percent_vs_" + label] = comparison["percent_vs_shipping"]
             report["review_vs_" + label] = comparison["review"]
@@ -3513,7 +3524,12 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             counters = m.get("checkpoint_work", {})
             if arm == "source_metadata":
                 triggered = review_source_metadata(receipts, report)
-            elif policy in ("checkpoint_stages", "logical_stages", "logical_reopen"):
+            elif policy in (
+                "checkpoint_stages",
+                "logical_stages",
+                "logical_reopen",
+                "flatten_inputs",
+            ):
                 triggered = review_checkpoint_stages(receipts, arm, report)
             elif arm == "logical_wal":
                 triggered = (

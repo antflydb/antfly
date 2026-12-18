@@ -3446,6 +3446,43 @@ class CompareTests(unittest.TestCase):
         ]
         self.assertIn("unexpected_full_activity_checkpoint_stages", issues())
 
+    def test_scan_inputs_requires_cold_publication_and_savings_over_parent(self):
+        policy = "flatten_inputs"
+        arms = ("shipping", "flatten_stages", policy)
+        self.assertEqual(arms, comparison_arms(False, policy))
+        self.assertEqual(
+            arm_args(policy),
+            arm_args("flatten_stages")
+            + ["-e", "ANTFLY_EXPERIMENT_FLATTEN_SCAN_INPUTS=1"],
+        )
+        trials = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            for n, arm in enumerate(arms):
+                line = "dense posting checkpoint published kind=delta bytes=42\ndense posting checkpoint published kind=full bytes=80"
+                if n:
+                    line += " deferred_patches=2 scan_plan_calls=1 scan_plan_bytes=8192 page_plan_calls=1 page_plan_bytes=8192 directory_plan_calls=1 directory_plan_bytes=8192"
+                if n == 2:
+                    line += " scan_input_ranges=7"
+                path.write_text(line)
+                trials[arm] = fixture(arm)
+                trials[arm][1].update(
+                    checkpoint_work=checkpoint_work(path),
+                    guest_reads_per_row=4 - n,
+                    reads_per_row_through_validation=4 - n,
+                    guest_write_bytes_per_row=100,
+                    write_bytes_per_row_through_validation=100,
+                )
+
+        def issues():
+            return compare(trials, policy=policy)["arms"][policy]["review"]
+
+        self.assertEqual([], issues())
+        trials[policy][1]["guest_reads_per_row"] = 3
+        self.assertIn("no_saving_guest_reads_per_row_vs_flatten_stages", issues())
+        del trials[policy][1]["checkpoint_work"]["events"]["scan_input_plans"]
+        self.assertIn("unexpected_scan_inputs_flatten_inputs", issues())
+
     def test_checkpoint_stages_requires_independent_published_controls(self):
         policy = "checkpoint_stages"
         arms = ("shipping", "checkpoint_plan", "flatten_stages", policy)

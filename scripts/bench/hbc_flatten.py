@@ -41,7 +41,30 @@ def phase_costs(text, cold):
     return costs
 
 
-def read_run(path):
+def refault_proof(text, cold, flat, evicted):
+    markers = re.findall(r"^checkpoint_scan_refault .*", text, re.MULTILINE)
+    pages = sum(
+        int(v)
+        for v in re.findall(
+            r"^checkpoint_evicted through=\d+ pages=(\d+) ", text, re.MULTILINE
+        )
+    )
+    if not pages or markers != (
+        [f"checkpoint_scan_refault through={cold['through']} pages={pages}"]
+        if evicted
+        else []
+    ):
+        raise ValueError("unexpected scan eviction")
+    hashes = re.findall(r"^checkpoint_flatten_hash .*", text, re.MULTILINE)
+    if len(hashes) != 1 or not re.fullmatch(
+        rf"checkpoint_flatten_hash through={cold['through']} bytes={flat['written']} sha256=[0-9a-f]{{64}}",
+        hashes[0],
+    ):
+        raise ValueError("missing full checkpoint hash")
+    return hashes[0]
+
+
+def read_run(path, *, evicted=None):
     text = path.read_text()
 
     def one(tag):
@@ -110,6 +133,8 @@ def read_run(path):
             )
         cold.update(advice, phases=phase_costs(text, cold))
     proof = (fixture, order, final["recall_hits"], flat["wal"], flat["written"])
+    if evicted is not None:
+        proof += (refault_proof(text, cold, flat, evicted),)
     return proof, dict(cold, **{k: v for k, v in flat.items() if k != "through"})
 
 
@@ -121,15 +146,27 @@ def summarize(folder):
     digest = (folder / "binary.sha256").read_text().strip()
     if not re.fullmatch("[0-9a-f]{64}", digest):
         raise ValueError("Missing binary identity")
-    stages = (folder / "profile").exists()
-    if stages and (folder / "profile").read_text().strip() != "stages":
+    profile = (
+        (folder / "profile").read_text().strip()
+        if (folder / "profile").exists()
+        else None
+    )
+    if profile not in (None, "stages", "refault"):
         raise ValueError("unknown rewrite profile")
-    arms = ("shipping", "defer", "plan", "combined" if stages else "window")
+    stages = profile is not None
+    refault = profile == "refault"
+    arms = (
+        ("retained", "retainedinputs", "evicted", "evictedinputs")
+        if refault
+        else ("shipping", "defer", "plan", "combined" if stages else "window")
+    )
     for arm in arms:
         trials[arm] = []
         for n in (1, 2):
             path = folder / f"{n}-{arm}.log"
-            proof, m = read_run(path)
+            proof, m = read_run(
+                path, evicted=arm.startswith("evicted") if refault else None
+            )
             if reference is None:
                 reference = proof
             if proof != reference:
@@ -148,14 +185,31 @@ def summarize(folder):
                 ("combined", "topology_calls"),
                 ("combined", "directory_calls"),
             ):
-                expected = name == arm or (name == "plan" and arm == "combined")
+                expected = (
+                    name != "window"
+                    if refault
+                    else name == arm or (name == "plan" and arm == "combined")
+                )
                 if not expected and m.get(metric):
                     raise ValueError(f"{path}: unexpected {metric}")
                 if expected and not m[metric]:
                     missing.append(path.name + ":" + metric)
             trials[arm].append(m)
     screens = {}
-    for arm in arms[1:]:
+    if refault:
+        for base in ("retained", "evicted"):
+            tests, controls = trials[base + "inputs"], trials[base]
+            screens[base] = {
+                "scan_reads": max(x["phases"]["scans"]["reads"] for x in tests)
+                < min(x["phases"]["scans"]["reads"] for x in controls),
+                "total_reads": max(x["reads"] for x in tests)
+                < min(x["reads"] for x in controls),
+                "no_extra_bytes": max(x["read_bytes"] for x in tests)
+                <= min(x["read_bytes"] for x in controls),
+                "wall_ns": max(x["wall_ns"] for x in tests)
+                < min(x["wall_ns"] for x in controls),
+            }
+    for arm in () if refault else arms[1:]:
         controls = trials["shipping"] + ([] if arm == "defer" else trials["defer"])
         if arm == "combined":
             controls += trials["plan"]
