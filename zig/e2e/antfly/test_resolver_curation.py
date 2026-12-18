@@ -351,11 +351,19 @@ def _assert_entity_curation(api, *, cluster=None):
     assert api.get(resolver + "/redirects")["redirects"] == []
 
     proposals = f"/tables/{destination}/curation/proposals"
+    authorization = f"/tables/{sources[0]}/destination-authorization"
+    authorized = api._request("POST", authorization)
+    authorized.raise_for_status()
+    assert authorized.json() == {"table": sources[0], "status": "authorized"}
     proposed = api.post(proposals, {"action": "suppress", "key": "concept/alpha"})
     if cluster is not None:
         cluster.restart_cold_majority(metadata=True)
         cluster.restart_cold_majority(metadata=False)
         api = type(api)(api.s, cluster.data_api_urls[1], None)
+
+    repeated = api._request("POST", authorization)
+    repeated.raise_for_status()
+    assert repeated.json() == authorized.json()
 
     def recovered_reviews(path):
         # Catalog reads can recover before the data group assigns its worker.
@@ -416,10 +424,11 @@ def _assert_entity_curation(api, *, cluster=None):
     correct("merge", 9, subject="concept/gamma", into="concept/delta", prefix=scope)
     correct("unmerge", 10, subject="concept/gamma", prefix=scope)
     correct("distinct", 11, subject="concept/gamma", into="concept/delta", prefix=scope)
-    correct("suppress", 12, prefix=scope)
+    correct("distinct", 12, subject="concept/epsilon", into="concept/theta")
+    correct("suppress", 13, prefix=scope)
     for source in sources:
         path = f"/tables/{source}/resolvers/concepts"
-        assert api.get(path)["revision"] == 12
+        assert api.get(path)["revision"] == 13
         assert api.post(path + ":render", mention)["suppressed"]
 
 
@@ -553,7 +562,10 @@ def _assert_review_decisions(api, promote, *, cluster=None):
         assert wait_until(pending_review, timeout_s=30, interval_s=0.1), logs()[-16000:]
         review_id = quote(reviews[0]["id"], safe="")
         accepted = api.post(
-            resolver + "/reviews/" + review_id,
+            ("/databases/default/namespaces/public" if index == 1 else "")
+            + resolver
+            + "/reviews/"
+            + review_id,
             {"decision": "suppressed", "wait": {"timeout_ms": 5000}},
         )
         assert accepted["replay_sequence_kind"] == "source_journal", accepted

@@ -12567,10 +12567,16 @@ pub const AntflyApiHandler = struct {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
-        const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
-        defer ctx.allocator.free(decoded_table_name);
+        const binding = (try self.resolvePublicTableBinding(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
+        defer binding.deinit(ctx.allocator);
+        const display_name = if (binding.logical) |logical|
+            try (try system_catalog.Target.parse(logical)).displayNameAlloc(ctx.allocator)
+        else
+            null;
+        defer if (display_name) |name| ctx.allocator.free(name);
         var resp = try self.api_server.handlePublicReauthorizeTableDestinations(
-            decoded_table_name,
+            binding.physical,
+            display_name orelse binding.physical,
             authenticated_identity,
         );
         return respondOwnedContextualResponse(ctx, &resp, self.api_server.alloc);

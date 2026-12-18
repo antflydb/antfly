@@ -29895,6 +29895,7 @@ pub const ApiHttpServer = struct {
     pub fn handlePublicReauthorizeTableDestinations(
         self: *ApiHttpServer,
         table_name: []const u8,
+        display_name: []const u8,
         authenticated_identity: ?AuthenticatedIdentity,
     ) !contextual_operations.OwnedResponse {
         const current = (self.loadOwnedTableRecord(self.alloc, table_name) catch |err| {
@@ -29982,7 +29983,7 @@ pub const ApiHttpServer = struct {
         }
 
         const body = try std.json.Stringify.valueAlloc(self.alloc, .{
-            .table = table_name,
+            .table = display_name,
             .status = "authorized",
         }, .{});
         return contextual_operations.json(body, false);
