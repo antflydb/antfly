@@ -69,20 +69,24 @@ func TestTenantNativeIndex(t *testing.T) {
 		id := fmt.Sprintf("e%05d", i)
 		job.Events = append(job.Events, TenantContribution{"alpha", "red", "handbook", 1, false, TenantEvidence{id, id, "source " + id, v, nil}})
 	}
-	start := time.Now()
-	pub, err := admin.StageTenantIndex(ctx, job)
-	if err != nil {
-		t.Fatal("staging", err)
-	}
-	staged := time.Since(start)
 	key, err := TenantGrantKey("alpha", "basic:tenant-reader")
 	if err != nil {
 		t.Fatal(err)
 	}
-	grant := TenantGrant{Publication: pub, Enabled: true, Revision: 1, AudienceID: "red", Withdrawn: []string{"e00000", "e09999"}}
+	grant := TenantGrant{Enabled: true, Revision: 1, AudienceID: "red", Withdrawn: []string{"e00000", "e09999"}}
 	if _, err := admin.Batch(ctx, "tenant_grants", BatchRequest{Inserts: map[string]any{key: grant}, SyncLevel: SyncLevelWrite}); err != nil {
-		t.Fatal("promoting", err)
+		t.Fatal("provisioning", err)
 	}
+	_, version, err := admin.LookupKeyWithVersion(ctx, "tenant_grants", key)
+	if err != nil || version == 0 {
+		t.Fatal("provisioned grant", version, err)
+	}
+	policy := TenantIndexPromotion{TenantID: "alpha", AudienceID: "red", Collection: "handbook", TableID: table, Principal: "basic:tenant-reader", Revision: 1, FirstGeneration: job.Scope.Generation, InitialVersion: version}
+	start := time.Now()
+	if _, err := admin.PublishTenantIndex(ctx, job, policy); err != nil {
+		t.Fatal("automatic promotion", err)
+	}
+	staged := time.Since(start)
 	var found, candidates int
 	var approxTime, exactTime time.Duration
 	for i := range 10 {

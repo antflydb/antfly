@@ -18,10 +18,12 @@ package sdk
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"sort"
 	"strings"
@@ -84,14 +86,19 @@ type termPosting struct {
 	Term string `json:"term"`
 	Docs []int  `json:"docs"`
 }
+type tenantVectorBlock struct {
+	Digest string `json:"digest"`
+	Rows   int    `json:"rows"`
+}
 type tenantIndexPage struct {
-	TenantID   string          `json:"tenant_id"`
-	AudienceID string          `json:"audience_id"`
-	Collection string          `json:"collection"`
-	Generation uint64          `json:"generation"`
-	Rows       [][5]string     `json:"rows"`
-	Angular    []bucketPosting `json:"angular"`
-	Terms      []termPosting   `json:"terms"`
+	Vectors    []tenantVectorBlock `json:"vectors,omitempty"`
+	TenantID   string              `json:"tenant_id"`
+	AudienceID string              `json:"audience_id"`
+	Collection string              `json:"collection"`
+	Generation uint64              `json:"generation"`
+	Rows       [][5]string         `json:"rows"`
+	Angular    []bucketPosting     `json:"angular"`
+	Terms      []termPosting       `json:"terms"`
 }
 
 func (job *TenantIndexJob) resolve(ctx context.Context) ([]TenantEvidence, error) {
@@ -270,6 +277,69 @@ func tenantPage(s TenantIndexScope, items []TenantEvidence) tenantIndexPage {
 	return page
 }
 
+// Use a signed 8-bit approximation only for pruning. Normalize the same
+// decimal values as the server. Each coordinate differs by at most 1/254.
+func tenantDirection(raw string) (string, error) {
+	var v []float64
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		return "", err
+	}
+	var norm float64
+	for _, x := range v {
+		norm += x * x
+	}
+	norm = math.Sqrt(norm)
+	if norm == 0 {
+		return "", errors.New("zero direction")
+	}
+	codes := make([]byte, len(v))
+	for i, x := range v {
+		codes[i] = byte(128 + math.Round(127*x/norm))
+	}
+	return base64.StdEncoding.EncodeToString(codes), nil
+}
+
+// Directory pages retain the complete provenance and graph. Vector payloads
+// are separate so a low-scoring block need not be read or decoded at all.
+func (page *tenantIndexPage) splitVectors(scope TenantIndexScope, base int) ([][]byte, error) {
+	var blocks [][]byte
+	for start := 0; start < len(page.Rows); {
+		end := start
+		size := 8 << 10 // reserve space for scope, offset and envelope
+		var raw []string
+		for end < len(page.Rows) && end-start < 128 {
+			row := &page.Rows[end]
+			if size+len(row[3])+3 > 512<<10 {
+				break
+			}
+			code, err := tenantDirection(row[3])
+			if err != nil {
+				return nil, err
+			}
+			size += len(row[3]) + 3
+			raw = append(raw, row[3])
+			row[3] = code
+			end++
+		}
+		if end == start {
+			return nil, errors.New("oversized vector")
+		}
+		body, err := json.Marshal(struct {
+			Scope  TenantIndexScope `json:"scope"`
+			Start  int              `json:"start"`
+			Values []string         `json:"values"`
+		}{scope, base + start, raw})
+		if err != nil {
+			return nil, err
+		}
+		digest := sha256.Sum256(body)
+		page.Vectors = append(page.Vectors, tenantVectorBlock{hex.EncodeToString(digest[:]), len(raw)})
+		blocks = append(blocks, body)
+		start = end
+	}
+	return blocks, nil
+}
+
 type tenantPageWriter func(context.Context, string, string) error
 
 func (job *TenantIndexJob) stage(ctx context.Context, write tenantPageWriter) (*TenantPublication, error) {
@@ -279,7 +349,11 @@ func (job *TenantIndexJob) stage(ctx context.Context, write tenantPageWriter) (*
 	}
 	s := job.Scope
 	manifest := tenantManifest{1, s.TenantID, s.AudienceID, s.Collection, s.Generation, s.Dimensions, len(rows), []string{}}
+	if len(rows) > 256 {
+		manifest.Version = 2
+	}
 	total := 0
+	vectorBlocks := 0
 	put := func(b []byte) (string, error) {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -297,8 +371,19 @@ func (job *TenantIndexJob) stage(ctx context.Context, write tenantPageWriter) (*
 			return nil, errors.New("too many index pages")
 		}
 		n := min(len(rows), 256)
+		if manifest.Version == 2 {
+			n = min(len(rows), 2048)
+		}
 		for {
-			page, err := json.Marshal(tenantPage(s, rows[:n]))
+			dir := tenantPage(s, rows[:n])
+			var vectors [][]byte
+			if manifest.Version == 2 {
+				vectors, err = dir.splitVectors(s, manifest.Rows-len(rows))
+				if err != nil {
+					return nil, err
+				}
+			}
+			page, err := json.Marshal(dir)
 			if err != nil {
 				return nil, err
 			}
@@ -308,6 +393,15 @@ func (job *TenantIndexJob) stage(ctx context.Context, write tenantPageWriter) (*
 				}
 				n /= 2
 				continue
+			}
+			vectorBlocks += len(vectors)
+			if vectorBlocks > 1024 {
+				return nil, errors.New("too many vector blocks")
+			}
+			for _, block := range vectors {
+				if _, err = put(block); err != nil {
+					return nil, err
+				}
 			}
 			digest, err := put(page)
 			if err != nil {

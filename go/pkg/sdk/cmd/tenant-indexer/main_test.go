@@ -68,7 +68,11 @@ func TestPublishAndReadBack(t *testing.T) {
 			t.Fatal(err)
 		}
 		var out bytes.Buffer
-		err = run(context.Background(), strings.NewReader(source+"\n"+source), &out, client)
+		other := &sdk.TenantIndexPromotion{TenantID: "beta", AudienceID: "red", Collection: "handbook", TableID: 20, Revision: 1, FirstGeneration: 1, Principal: "basic:reader"}
+		if err := run(t.Context(), strings.NewReader(source), &out, client, other); err == nil || len(docs) != 0 || out.Len() != 0 {
+			t.Fatal("staged or acknowledged a job outside the issuer policy")
+		}
+		err = run(context.Background(), strings.NewReader(source+"\n"+source), &out, client, nil)
 		server.Close()
 		if corrupt {
 			if err == nil || out.Len() != 0 {
@@ -91,7 +95,7 @@ func TestRejectMalformedSnapshotBeforeStaging(t *testing.T) {
 		`{}`,
 	} {
 		var out bytes.Buffer
-		if err := run(context.Background(), strings.NewReader(input), &out, nil); err == nil || out.Len() != 0 {
+		if err := run(context.Background(), strings.NewReader(input), &out, nil, nil); err == nil || out.Len() != 0 {
 			t.Fatalf("accepted malformed snapshot %s", input)
 		}
 	}

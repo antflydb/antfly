@@ -78,6 +78,8 @@ const Evidence = struct {
     length: f64,
     lexical: f64 = 0,
     candidate: bool = false,
+    ordinal: usize = 0,
+    upper: f64 = 0,
 };
 const Entity = struct {
     evidence: std.ArrayList(String) = .empty,
@@ -153,7 +155,65 @@ pub fn searchActive(a: A, req: Request, tenant: String, audience: String, withdr
 pub const Match = struct { angular: bool = false, text: bool = false };
 
 pub fn run(a: A, req: Request, tenant: String, audience: String, withdrawn: []const String, rows: []const []const Json, matches: ?[]const Match, context: anytype) !Response {
+    return runPaged(a, req, tenant, audience, withdrawn, rows, matches, null, context);
+}
+
+/// The returned vector need only survive until the next call. Ordinals are
+/// increasing even when the caller withdraws evidence in the middle of a page.
+pub const Vectors = struct {
+    ptr: *anyopaque,
+    load: *const fn (*anyopaque, usize) anyerror![]const f64,
+};
+
+fn lowerFirst(_: void, a: f64, b: f64) bool {
+    return a > b;
+}
+
+// For each entity keep its greatest lower bound. A contribution can be
+// skipped only if its upper bound is strictly below the kth such bound.
+// At equality, stable entity and evidence ordering still matter.
+fn prune(a: A, rows: []const []const Json, docs: []Evidence, selected: []bool, count: usize, req: Request, length: f64, needed: usize, context: anytype) !?usize {
+    if (needed == 0) return 0;
+    const lower = try a.alloc(f64, count);
+    @memset(lower, -std.math.inf(f64));
+    var absolute: f64 = 0;
+    for (req.vector) |x| absolute += @abs(x);
+    // Unit-vector coordinates are rounded to nearest multiples of 1/127.
+    // Include slack for the floating-point sums and normalization.
+    const radius = absolute / length / 254 + 1e-9;
+    const decoder = std.base64.standard.Decoder;
+    var codes: [1024]u8 = undefined;
+    var candidates: usize = 0;
+    for (docs, selected) |*doc, take| {
+        if (!take) continue;
+        try context.ensureActive();
+        const encoded = rows[doc.ordinal][5].string;
+        const n = decoder.calcSizeForSlice(encoded) catch return error.Forbidden;
+        if (n != req.vector.len) return error.Forbidden;
+        decoder.decode(codes[0..n], encoded) catch return error.Forbidden;
+        var dot: f64 = 0;
+        for (codes[0..n], req.vector) |code, x| {
+            if (code == 0) return error.Forbidden;
+            dot += (@as(f64, @floatFromInt(code)) - 128) * x;
+        }
+        const estimate = dot / (127 * length) + doc.lexical;
+        doc.upper = estimate + radius;
+        const best = &lower[doc.entity];
+        if (best.* == -std.math.inf(f64)) candidates += 1;
+        best.* = @max(best.*, estimate - radius);
+    }
+    if (candidates < needed) return null;
+    std.mem.sort(f64, lower, {}, lowerFirst);
+    const cutoff = lower[needed - 1];
+    for (docs, selected) |doc, *take| if (doc.upper < cutoff) {
+        take.* = false;
+    };
+    return candidates;
+}
+
+pub fn runPaged(a: A, req: Request, tenant: String, audience: String, withdrawn: []const String, rows: []const []const Json, matches: ?[]const Match, vectors: ?Vectors, context: anytype) !Response {
     try req.validate();
+    if (vectors != null and matches == null) return error.InvalidSqlParameters;
     if (matches) |mask| {
         if (mask.len != rows.len or rows.len > index_limit) return error.SqlProgramLimitExceeded;
     } else if (rows.len >= row_limit) return error.SqlProgramLimitExceeded;
@@ -188,15 +248,15 @@ pub fn run(a: A, req: Request, tenant: String, audience: String, withdrawn: []co
         }
         const entity = entry.value_ptr.*;
         if (row[4].string.len > 4096 or row[5].string.len > 32768 or row[6].string.len > 32768) return error.SqlProgramLimitExceeded;
-        const vector = std.json.parseFromSliceLeaky([]const f64, a, row[5].string, .{}) catch return error.InvalidSqlParameters;
-        if (vector.len != req.vector.len) return error.InvalidSqlParameters;
+        const vector: []const f64 = if (vectors != null) &.{} else std.json.parseFromSliceLeaky([]const f64, a, row[5].string, .{}) catch return error.InvalidSqlParameters;
+        if (vectors == null and vector.len != req.vector.len) return error.InvalidSqlParameters;
         const neighbors = std.json.parseFromSliceLeaky([]const String, a, row[6].string, .{}) catch return error.InvalidSqlParameters;
         edge_count += neighbors.len;
         if (neighbors.len > 128 or edge_count > @as(usize, if (matches != null) 262144 else 32768)) return error.SqlProgramLimitExceeded;
         for (neighbors) |target| try validKey(target);
         try nodes[entity].evidence.append(a, id);
         try nodes[entity].edges.appendSlice(a, neighbors);
-        doc.* = .{ .entity = entity, .id = id, .label = row[4].string, .vector = vector, .length = try norm(vector) };
+        doc.* = .{ .entity = entity, .id = id, .label = row[4].string, .ordinal = ordinal, .vector = vector, .length = if (vectors == null) try norm(vector) else 0 };
         if (matches) |mask| {
             doc.candidate = mask[ordinal].angular or mask[ordinal].text;
             if (req.text) |text| {
@@ -257,6 +317,11 @@ pub fn run(a: A, req: Request, tenant: String, audience: String, withdrawn: []co
     if (index) |*postings| postings.probe(req.vector, selected);
     const length = try norm(req.vector);
     var exact = req.exact;
+    var potential: ?usize = null;
+    if (vectors != null and !exact) {
+        potential = try prune(a, rows, documents, selected, count, req, length, @min(eligible, req.k), context);
+        if (potential == null) exact = true;
+    }
     var candidates: usize = 0;
     while (true) {
         candidates = 0;
@@ -266,9 +331,12 @@ pub fn run(a: A, req: Request, tenant: String, audience: String, withdrawn: []co
             const node = &nodes[doc.entity];
             const depth = node.depth orelse continue;
             if (req.anchor != null and depth == 0) continue;
+            const vector = if (vectors) |reader| try reader.load(reader.ptr, doc.ordinal) else doc.vector;
+            if (vector.len != req.vector.len) return error.InvalidSqlParameters;
+            const magnitude = if (vectors != null) try norm(vector) else doc.length;
             var dot: f64 = 0;
-            for (req.vector, doc.vector) |x, y| dot += x * y;
-            const score = std.math.clamp(dot / (length * doc.length), -1, 1) + doc.lexical;
+            for (req.vector, vector) |x, y| dot += x * y;
+            const score = std.math.clamp(dot / (length * magnitude), -1, 1) + doc.lexical;
             if (node.best == null) candidates += 1;
             if (node.best == null or score > node.score or (score == node.score and less({}, doc.id, documents[node.best.?].id))) {
                 node.score = score;
@@ -276,6 +344,9 @@ pub fn run(a: A, req: Request, tenant: String, audience: String, withdrawn: []co
             }
         }
         if (exact or candidates >= @min(eligible, req.k)) break;
+        // A paged reader cannot rewind. A valid set of bounds guarantees
+        // at least k survivors or selects the full scan before the first load.
+        if (vectors != null) return error.Forbidden;
         exact = true;
         for (nodes[0..count]) |*node| node.best = null;
     }
@@ -286,7 +357,7 @@ pub fn run(a: A, req: Request, tenant: String, audience: String, withdrawn: []co
         try hits.append(a, .{ .entity_id = key, .label = documents[best].label, .score = node.score, .depth = node.depth.?, .evidence = node.evidence.items });
     }
     std.mem.sort(Hit, hits.items, {}, Hit.before);
-    return .{ .hits = hits.items[0..@min(hits.items.len, req.k)], .eligible = eligible, .candidates = candidates, .exact = exact };
+    return .{ .hits = hits.items[0..@min(hits.items.len, req.k)], .eligible = eligible, .candidates = potential orelse candidates, .exact = exact };
 }
 
 const TestContext = struct {

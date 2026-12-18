@@ -132,3 +132,104 @@ test "published postings exceed the SQL result cap and track retractions by orig
     try std.testing.expect(scratch.queryCapacity() < 128 << 20);
     std.debug.print("tenant_published rows={d} eligible={d} candidates={d} scratch_bytes={d}\n", .{ rows.len, result.eligible, result.candidates, scratch.queryCapacity() });
 }
+
+test "vector block bounds keep evidence ties and graph reachability and choose fallback before reading" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Provider = struct {
+        seen: u8 = 0,
+        fn load(ptr: *anyopaque, i: usize) ![]const f64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const bit = @as(u8, 1) << @intCast(i);
+            if (self.seen >= bit) return error.RepeatedOrOutOfOrderLoad;
+            self.seen |= bit;
+            return if (i == 4) &.{ -1, 0 } else &.{ 1, 0 };
+        }
+    };
+    var vectors: Provider = .{};
+    const reader = engine.Vectors{ .ptr = &vectors, .load = Provider.load };
+    var rows: [6][]const Json = undefined;
+    for ([_][5][]const u8{
+        .{ "r", "root", "seed", "/4A=", "[\"b\",\"a\",\"c\"]" },
+        .{ "b", "b", "second", "/4A=", "[]" },
+        .{ "z", "a", "late", "/4A=", "[]" },
+        .{ "a", "a", "first", "/4A=", "[]" },
+        .{ "c", "c", "other", "AYA=", "[]" },
+        .{ "x", "hidden", "unreachable", "/4A=", "[]" },
+    }, &rows) |fields, *row| {
+        const cells = try a.alloc(Json, 7);
+        cells[0] = .{ .string = "t" };
+        cells[1] = .{ .string = "red" };
+        for (cells[2..], fields) |*cell, v| cell.* = .{ .string = v };
+        row.* = cells;
+    }
+    var selected: [6]engine.Match = @splat(.{ .angular = true });
+    const req: engine.Request = .{ .vector = &.{ 1, 0 }, .k = 1, .anchor = "root", .max_depth = 1 };
+    const result = try engine.runPaged(a, req, "t", "red", &.{}, &rows, &selected, reader, Context{});
+    try std.testing.expectEqual(3, result.eligible);
+    try std.testing.expectEqual(3, result.candidates);
+    try std.testing.expectEqual(0b001110, vectors.seen);
+    try std.testing.expectEqualStrings("first", result.hits[0].label);
+    try std.testing.expectEqual(2, result.hits[0].evidence.len);
+    vectors.seen = 0;
+    @memset(&selected, .{});
+    const fallback = try engine.runPaged(a, req, "t", "red", &.{"a"}, &rows, &selected, reader, Context{});
+    try std.testing.expect(fallback.exact);
+    try std.testing.expectEqual(0b010110, vectors.seen);
+    try std.testing.expectEqualStrings("late", fallback.hits[0].label);
+    vectors.seen = 0;
+    const withdrawn = try engine.runPaged(a, req, "t", "red", &.{"r"}, &rows, &selected, reader, Context{});
+    try std.testing.expectEqual(0, withdrawn.eligible);
+    try std.testing.expectEqual(0, vectors.seen);
+}
+
+test "paged cosine bounds agree with exhaustive ranking over the same candidate pool" {
+    const Provider = struct {
+        vectors: [300][19]f64 = undefined,
+        loads: usize = 0,
+        fn load(ptr: *anyopaque, ordinal: usize) ![]const f64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.loads += 1;
+            return &self.vectors[ordinal];
+        }
+    };
+    var reader: Provider = .{};
+    var data = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer data.deinit();
+    const a = data.allocator();
+    var random = std.Random.DefaultPrng.init(181);
+    const rng = random.random();
+    const selected: [300]engine.Match = @splat(.{ .angular = true, .text = true });
+    var rows: [300][]const Json = undefined;
+    for (&rows, &reader.vectors, 0..) |*row, *v, i| {
+        var sum: f64 = 0;
+        for (v) |*x| {
+            x.* = rng.float(f64) * 2 - 1;
+            sum += x.* * x.*;
+        }
+        var codes: [19]u8 = undefined;
+        for (v, &codes) |x, *code| code.* = @intFromFloat(128 + @round(127 * x / @sqrt(sum)));
+        const encoder = std.base64.standard.Encoder;
+        const encoded = encoder.encode(try a.alloc(u8, encoder.calcSize(codes.len)), &codes);
+        const id = try std.fmt.allocPrint(a, "e{d}", .{i});
+        const key = try std.fmt.allocPrint(a, "k{d}", .{i % 179});
+        const cells = try a.alloc(Json, 7);
+        for (cells, [_][]const u8{ "t", "red", id, key, if (i % 7 == 0) "term" else "x", encoded, "[]" }) |*cell, s| cell.* = .{ .string = s };
+        row.* = cells;
+    }
+    for (0..30) |i| {
+        var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer scratch.deinit();
+        var q: [19]f64 = undefined;
+        for (&q) |*x| x.* = rng.float(f64) * 2 - 1;
+        var req: engine.Request = .{ .vector = &q, .k = 9, .text = if (i % 2 == 0) "term" else null };
+        const provider = engine.Vectors{ .ptr = &reader, .load = Provider.load };
+        reader.loads = 0;
+        const got = try engine.runPaged(scratch.allocator(), req, "t", "red", &.{ "e1", "e2" }, &rows, &selected, provider, Context{});
+        try std.testing.expect(reader.loads < 50);
+        req.exact = true;
+        const oracle = try engine.runPaged(scratch.allocator(), req, "t", "red", &.{ "e1", "e2" }, &rows, &selected, provider, Context{});
+        try std.testing.expectEqualDeep(oracle.hits, got.hits);
+    }
+}

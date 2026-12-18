@@ -14,7 +14,8 @@
 // limitations under the License.
 
 // Command tenant-indexer stages immutable tenant publications from a trusted
-// queue of complete snapshots. It never promotes or re-enables a grant.
+// queue of complete snapshots. An optional issuer policy authorizes
+// conditional rotation of one already-enabled credential grant.
 package main
 
 import (
@@ -37,7 +38,7 @@ import (
 	jsonv2 "github.com/go-json-experiment/json"
 )
 
-func run(ctx context.Context, in io.Reader, out io.Writer, c *sdk.AntflyClient) error {
+func run(ctx context.Context, in io.Reader, out io.Writer, c *sdk.AntflyClient, target *sdk.TenantIndexPromotion) error {
 	jobs := bufio.NewScanner(in)
 	jobs.Buffer(make([]byte, 65536), 64<<20)
 	done := json.NewEncoder(out)
@@ -49,9 +50,15 @@ func run(ctx context.Context, in io.Reader, out io.Writer, c *sdk.AntflyClient) 
 		if err := jsonv2.Unmarshal(jobs.Bytes(), &job, jsonv2.RejectUnknownMembers(true)); err != nil {
 			return fmt.Errorf("invalid snapshot at line %d", line)
 		}
-		ref, err := c.StageTenantIndex(ctx, job)
+		var ref *sdk.TenantPublication
+		var err error
+		if target != nil {
+			ref, err = c.PublishTenantIndex(ctx, job, *target)
+		} else {
+			ref, err = c.StageTenantIndex(ctx, job)
+		}
 		if err != nil {
-			return fmt.Errorf("staging snapshot at line %d: %w", line, err)
+			return fmt.Errorf("publishing snapshot at line %d: %w", line, err)
 		}
 		if err := done.Encode(struct {
 			Scope       sdk.TenantIndexScope   `json:"scope"`
@@ -65,7 +72,19 @@ func run(ctx context.Context, in io.Reader, out io.Writer, c *sdk.AntflyClient) 
 
 func start() error {
 	base := flag.String("url", "", "trusted HTTPS origin")
+	policy := flag.String("promotion-policy", "", "path to issuer-controlled publication policy")
 	flag.Parse()
+	var target *sdk.TenantIndexPromotion
+	if *policy != "" {
+		raw, err := os.ReadFile(*policy)
+		if err != nil {
+			return err
+		}
+		target = new(sdk.TenantIndexPromotion)
+		if jsonv2.Unmarshal(raw, target, jsonv2.RejectUnknownMembers(true)) != nil {
+			return errors.New("invalid issuer policy")
+		}
+	}
 	token := strings.TrimSpace(os.Getenv("ANTFLY_INDEXER_TOKEN"))
 	u, err := url.Parse(*base)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || token == "" {
@@ -80,7 +99,7 @@ func start() error {
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { _ = os.Stdin.Close() })
 	defer stop()
-	return run(ctx, os.Stdin, os.Stdout, c)
+	return run(ctx, os.Stdin, os.Stdout, c, target)
 }
 func main() {
 	if err := start(); err != nil {

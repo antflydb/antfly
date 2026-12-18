@@ -118,7 +118,7 @@ func TestTenantIndexBeyondSQLRowLimit(t *testing.T) {
 	}
 	count, size := 0, 0
 	pub, err := j.stage(context.Background(), func(ctx context.Context, key, body string) error { count++; size += len(body); return nil })
-	if err != nil || pub == nil || count != 41 {
+	if err != nil || pub == nil || count != 85 {
 		t.Fatal(err, count)
 	}
 	t.Logf("10,000 records, %d objects, %d payload bytes", count, size)
