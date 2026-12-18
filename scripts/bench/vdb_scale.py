@@ -813,7 +813,15 @@ SCAN_ARMS = ("shipping", "rotation", "timed_rotation")
 PROTECTED_ARMS = {"protected": "shipping", "timed_protected": "timed_rotation"}
 
 
-def scan_profile(response):
+EXACT_ARMS = ("exact_control", "exact_cached")
+EXACT_FIELDS = SCAN_FIELDS + (
+    "hbc_rerank_vector_block_hits",
+    "hbc_rerank_read_mapped_requests",
+    "hbc_rerank_read_mapped_bytes",
+)
+
+
+def scan_profile(response, *, exact=False):
     profile = response.get("profile")
     dense = profile.get("dense_search") if isinstance(profile, dict) else None
     fields = (
@@ -821,12 +829,14 @@ def scan_profile(response):
         if isinstance(dense, dict) and "hbc_native_directory_reuses" in dense
         else TIMED_SCAN_FIELDS
     )
+    if exact:
+        fields = EXACT_FIELDS
     if not isinstance(dense, dict) or any(
         type(dense.get(k)) is not int or dense[k] < 0 for k in fields
     ):
         raise ValueError("missing or invalid scan profile")
     if (
-        fields is SCAN_FIELDS
+        fields in (SCAN_FIELDS, EXACT_FIELDS)
         and dense["hbc_native_directory_reuses"] > dense["hbc_native_leaf_scan_hits"]
     ):
         raise ValueError("invalid scan residency")
@@ -943,6 +953,11 @@ POLICY_FLAGS["row_io"] = (*POLICY_FLAGS["row_edges"], "PATCH_WINDOW")
 
 
 def arm_args(arm):
+    if arm in EXACT_ARMS:
+        args = ["-e", "ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE=1"]
+        if arm == "exact_cached":
+            args.extend(["-e", "ANTFLY_EXPERIMENT_EXACT_CACHE=1"])
+        return args
     if arm in REFILL_ARMS:
         return arm_args(REFILL_ARMS[arm]) + [
             "-e",
@@ -1515,7 +1530,7 @@ def run(a):
         res = call(table + "/query", body)
         response = res.get("responses", [res])[0]
         if profile_scans and observation is not None:
-            observation["scan"] = scan_profile(response)
+            observation["scan"] = scan_profile(response, exact=a.arm in EXACT_ARMS)
         hits = response["hits"]["hits"]
         ids = [int(h["_id"].removeprefix("key:")) for h in hits]
         if len(set(ids)) != k or len(ids) != k:
@@ -2285,6 +2300,7 @@ def parse_args(argv=None):
             *POLICY_FLAGS,
             *PROTECTED_ARMS,
             *REFILL_ARMS,
+            *EXACT_ARMS,
         ],
         required=True,
     )
@@ -2336,14 +2352,14 @@ def parse_args(argv=None):
             not a.snapshot
             or a.rows != 1_000_000
             or a.prefix_oracle
-            or a.arm not in (*SCAN_ARMS, *PROTECTED_ARMS, *REFILL_ARMS)
+            or a.arm not in (*SCAN_ARMS, *PROTECTED_ARMS, *REFILL_ARMS, *EXACT_ARMS)
         ):
             p.error(
                 "scan interference requires --snapshot, --rows 1000000, no oracle and a scan policy"
             )
         a.profile_scans = True
-    elif a.arm in PROTECTED_ARMS or a.arm in REFILL_ARMS:
-        p.error("posting controls require --scan-interference")
+    elif a.arm in (*PROTECTED_ARMS, *REFILL_ARMS, *EXACT_ARMS):
+        p.error("storage controls require --scan-interference")
     elif a.snapshot and (a.rows != 1_250_000 or not a.prefix_oracle):
         p.error("snapshot trials require --rows 1250000 and a prefix oracle")
     if not (100 <= a.rows <= N and 100 <= a.preload <= N and a.batch > 0):

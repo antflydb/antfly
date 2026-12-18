@@ -4161,6 +4161,17 @@ Inspect skips and errors even when latency improves. A wave with zero
 overlapping completions or no timed probe yield cannot demonstrate that
 handoff improved serving. These diagnostics never qualify a configuration.
 
+For an isolated exact-vector cache diagnostic, run the same scan interference
+commands with `exact_control` followed by `exact_cached`. Both enable vector
+read profiling. Only the second enables the exact cache. Compare with
+`vdb_compare.py --scan-interference --device "$device" "$control" "$cached"`.
+The `exact_payloads` report restricts each wave to positions completed in all
+six waves. Require complete coverage, matching per-query vector block counts
+and nonzero control mapped work. A negative difference means fewer mapped
+requests or bytes. Physical reads must be compared separately using the
+guest device counters. Neither a cache hit nor an avoided mapping establishes
+a saved disk read. These three short waves cannot qualify sustained ingestion.
+
 For a separate Linux refill diagnostic, compare `shipping refill` or
 `timed_rotation timed_refill` in that order. Only the second arm enables
 `ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1`. Neither enables hot copies.

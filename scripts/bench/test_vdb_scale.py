@@ -256,6 +256,52 @@ class ScaleTests(unittest.TestCase):
             }
             for arm in ("shipping", "rotation", "timed_rotation")
         ]
+        from vdb_scale import EXACT_ARMS, EXACT_FIELDS, scan_profile
+
+        exact = []
+        for idx, arm in enumerate(EXACT_ARMS):
+            trial = deepcopy(trials[0])
+            trial.update(arm=arm, flags=arm_args(arm))
+            for wave in trial["scan_waves"].values():
+                for slot in wave["requests"]:
+                    profile = dict.fromkeys(EXACT_FIELDS, 0)
+                    profile.update(
+                        hbc_rerank_vector_block_hits=10,
+                        hbc_rerank_read_mapped_requests=10 - idx,
+                        hbc_rerank_read_mapped_bytes=(10 - idx) * 6144,
+                    )
+                    slot["scan"] = scan_profile(
+                        {"profile": {"dense_search": profile}}, exact=True
+                    )
+            exact.append(trial)
+        self.assertEqual(
+            exact[1]["flags"],
+            exact[0]["flags"] + ["-e", "ANTFLY_EXPERIMENT_EXACT_CACHE=1"],
+        )
+
+        def payload():
+            return scan_comparison(exact, "8:0")["exact_payloads"]
+
+        self.assertTrue(payload()["complete"])
+        self.assertTrue(payload()["after"]["comparable"])
+        self.assertEqual(payload()["after"]["mapped_request_difference"], -32)
+        self.assertEqual(payload()["after"]["mapped_byte_difference"], -32 * 6144)
+        partial = deepcopy(exact)
+        wave = partial[1]["scan_waves"]["after"]
+        wave["requests"][0] = {"i": 0, "skip": True, "reason": "client_limit"}
+        wave["skips"] = 1
+        wave["completed"] -= 1
+        observed = scan_comparison(partial, "8:0")["exact_payloads"]
+        self.assertEqual(observed["matched"], 31)
+        self.assertFalse(observed["overlap"]["comparable"])
+        scan = exact[1]["scan_waves"]["after"]["requests"][0]["scan"]
+        scan["hbc_rerank_vector_block_hits"] += 1
+        self.assertFalse(payload()["after"]["comparable"])
+        del scan["hbc_rerank_read_mapped_bytes"]
+        with self.assertRaisesRegex(ValueError, "invalid scan telemetry"):
+            payload()
+        with self.assertRaisesRegex(ValueError, "invalid scan profile"):
+            scan_profile({"profile": {"dense_search": scan}}, exact=True)
         for ref, arm in ((trials[0], "refill"), (trials[-1], "timed_refill")):
             target = deepcopy(ref)
             target.update(arm=arm, flags=arm_args(arm))
