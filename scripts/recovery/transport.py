@@ -169,7 +169,20 @@ def verify(plan, evidence, now=None):
         elapsed = (now - timestamp(row.get("observed_at"))).total_seconds()
         if not 0 <= elapsed <= age:
             raise ValueError(f"stale or future evidence for {name}")
+        # A weaker minimum can omit the stricter controls, but evidence
+        # supplied for this hop must still describe a consistent experiment.
+        for control in (
+            "mlkem768_rejected",
+            "chain_mldsa87",
+            "classical_signature_rejected",
+        ):
+            if control in row and type(row[control]) is not bool:
+                raise ValueError(f"invalid {control} observation for {name}")
+        if "server_signature" in row and not _text(row["server_signature"]):
+            raise ValueError(f"invalid server_signature observation for {name}")
         group = row.get("key_exchange")
+        if group == "X25519MLKEM768" and row.get("mlkem768_rejected"):
+            raise ValueError(f"negotiated and rejected ML-KEM-768 for {name}")
         if (
             row.get("tls_version") != "TLSv1.3"
             or not isinstance(group, str)

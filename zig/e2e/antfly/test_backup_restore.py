@@ -9469,6 +9469,12 @@ def test_bundle_restore_to_s3(
             assert requests.get(f"{url}/tables/recovered", timeout=5).status_code == 404
         if classical := os.environ.get("ANTFLY_S3_CLASSICAL_TLS_TEST_ENDPOINT"):
             rejected_endpoints = [classical]
+            for name in (
+                "ANTFLY_S3_MLKEM768_TEST_ENDPOINT",
+                "ANTFLY_S3_CLASSICAL_AUTH_TEST_ENDPOINT",
+            ):
+                if endpoint := os.environ.get(name):
+                    rejected_endpoints.append(endpoint)
             if control_endpoint and urlsplit(control_endpoint).scheme == "http":
                 rejected_endpoints.append(control_endpoint)
             for rejected_endpoint in rejected_endpoints:

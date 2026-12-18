@@ -18,6 +18,8 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/tls"
@@ -37,7 +39,7 @@ import (
 	"time"
 )
 
-// Generate a short-lived localhost identity for both proxy variants.
+// Generate short-lived localhost identities under a shared test CA.
 // Never persist the CA signing key or replace an existing identity.
 func generateIdentity(dir string) error {
 	issuer, err := mldsa.GenerateKey(mldsa.MLDSA87())
@@ -76,13 +78,30 @@ func generateIdentity(dir string) error {
 	if err != nil {
 		return err
 	}
+	// Keep issuer, DNS name and validity identical for the classical
+	// authentication control. Only the leaf key and serial differ.
+	classical, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		return err
+	}
+	server.SerialNumber = big.NewInt(3)
+	classicalDER, err := x509.CreateCertificate(rand.Reader, server, ca, classical.Public(), issuer)
+	if err != nil {
+		return err
+	}
+	classicalKey, err := x509.MarshalPKCS8PrivateKey(classical)
+	if err != nil {
+		return err
+	}
 	if err := os.Mkdir(dir, 0700); err != nil {
 		return err
 	}
 	for name, block := range map[string]*pem.Block{
-		"ca.pem":   {Type: "CERTIFICATE", Bytes: caDER},
-		"cert.pem": {Type: "CERTIFICATE", Bytes: certDER},
-		"key.pem":  {Type: "PRIVATE KEY", Bytes: keyDER},
+		"classical-cert.pem": {Type: "CERTIFICATE", Bytes: classicalDER},
+		"classical-key.pem":  {Type: "PRIVATE KEY", Bytes: classicalKey},
+		"ca.pem":             {Type: "CERTIFICATE", Bytes: caDER},
+		"cert.pem":           {Type: "CERTIFICATE", Bytes: certDER},
+		"key.pem":            {Type: "PRIVATE KEY", Bytes: keyDER},
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(block), 0600); err != nil {
 			return err
@@ -97,7 +116,11 @@ func main() {
 	cert := flag.String("cert", "", "TLS server certificate PEM")
 	key := flag.String("key", "", "TLS private key PEM")
 	classical := flag.Bool("classical", false, "Offer only classical P-384 key exchange")
+	weakerHybrid := flag.Bool("mlkem768", false, "Offer only X25519MLKEM768 key exchange")
 	flag.Parse()
+	if *weakerHybrid && *classical {
+		log.Fatal("select only one key exchange control")
+	}
 	if *identity != "" {
 		if err := generateIdentity(*identity); err != nil {
 			log.Fatal(err)
@@ -116,6 +139,8 @@ func main() {
 	curve := tls.SecP384r1MLKEM1024
 	if *classical {
 		curve = tls.CurveP384
+	} else if *weakerHybrid {
+		curve = tls.X25519MLKEM768
 	}
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	server := http.Server{
@@ -124,6 +149,10 @@ func main() {
 			proxy.ServeHTTP(w, r)
 		}),
 		TLSConfig: &tls.Config{
+			GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				log.Printf("ClientHello for %s", curve)
+				return nil, nil
+			},
 			MinVersion:       tls.VersionTLS13,
 			CurvePreferences: []tls.CurveID{curve},
 		},

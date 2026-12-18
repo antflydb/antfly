@@ -86,9 +86,15 @@ def _kms_tls_identity(stack, tmp_path):
     return proxy, identity / "cert.pem", identity / "key.pem", identity / "ca.pem"
 
 
-def _start_kms_tls_proxy(stack, tmp_path, upstream, identity, *, classical=False):
+def _start_kms_tls_proxy(stack, tmp_path, upstream, identity, *, mode="hybrid"):
     proxy, cert, key, ca = identity
-    log = tmp_path / ("classical-tls.log" if classical else "hybrid-tls.log")
+    args = {"hybrid": [], "classical": ["--classical"], "mlkem768": ["--mlkem768"], "classical-auth": []}
+    if mode == "classical-auth":
+        # Only the disposable test CA issues both leaf types.
+        assert not os.environ.get("ANTFLY_KMS_TEST_TLS_CERT")
+        cert = cert.with_name("classical-cert.pem")
+        key = key.with_name("classical-key.pem")
+    log = tmp_path / f"{mode}-tls.log"
     stream = stack.enter_context(log.open("w"))
     process = subprocess.Popen(
         [
@@ -99,7 +105,7 @@ def _start_kms_tls_proxy(stack, tmp_path, upstream, identity, *, classical=False
             str(cert),
             "--key",
             str(key),
-            *(["--classical"] if classical else []),
+            *args[mode],
         ],
         stdout=subprocess.PIPE,
         stderr=stream,
@@ -223,7 +229,7 @@ def kms_server(tmp_path, monkeypatch, kms_reject=(), mode=None):
             upstream = f"http://127.0.0.1:{server.server_port}"
             identity = _kms_tls_identity(proxies, tmp_path)
             endpoint, cert = _start_kms_tls_proxy(proxies, tmp_path, upstream, identity)
-            classical_endpoint, _ = _start_kms_tls_proxy(proxies, tmp_path, upstream, identity, classical=True)
+            controls = {}
         else:
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -235,11 +241,16 @@ def kms_server(tmp_path, monkeypatch, kms_reject=(), mode=None):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
 
-        def ring(name, arn, *, cipher=None, classical=False):
+        def ring(name, arn, *, cipher=None, tls_control=None):
             path = tmp_path / f"{name}.json"
-            assert not classical or strict_pq
+            if tls_control is not None:
+                assert strict_pq and tls_control in ("classical", "mlkem768", "classical-auth")
+                if tls_control not in controls:
+                    controls[tls_control], _ = _start_kms_tls_proxy(
+                        proxies, tmp_path, upstream, identity, mode=tls_control
+                    )
             options = {
-                "endpoint": classical_endpoint if classical else endpoint,
+                "endpoint": controls[tls_control] if tls_control else endpoint,
                 "ca_file": str(cert),
             }
             if strict_pq:

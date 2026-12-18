@@ -117,19 +117,21 @@ def test_local_strict_s3_transport(tmp_path, monkeypatch):
             check=True,
             timeout=30,
         )
-        for name, extra in (
-            ("AWS_ENDPOINT_URL", []),
-            ("ANTFLY_S3_CLASSICAL_TLS_TEST_ENDPOINT", ["--classical"]),
-        ):
+        controls = {
+            "ANTFLY_S3_CLASSICAL_TLS_TEST_ENDPOINT": (["--classical"], ""),
+            "ANTFLY_S3_MLKEM768_TEST_ENDPOINT": (["--mlkem768"], ""),
+            "ANTFLY_S3_CLASSICAL_AUTH_TEST_ENDPOINT": ([], "classical-"),
+        }
+        for name, (extra, prefix) in {"AWS_ENDPOINT_URL": ([], ""), **controls}.items():
             process = spawn(
                 [
                     proxy,
                     "--upstream",
                     control,
                     "--cert",
-                    identity / "cert.pem",
+                    identity / f"{prefix}cert.pem",
                     "--key",
-                    identity / "key.pem",
+                    identity / f"{prefix}key.pem",
                     *extra,
                 ],
                 tmp_path / name,
@@ -149,5 +151,9 @@ def test_local_strict_s3_transport(tmp_path, monkeypatch):
             assert any(
                 line.endswith(f"{method} SecP384r1MLKEM1024") for line in traffic
             )
-        classical = (tmp_path / "ANTFLY_S3_CLASSICAL_TLS_TEST_ENDPOINT").read_text()
-        assert not re.search(r"\b(?:GET|HEAD|PUT|POST|DELETE|PATCH) ", classical)
+        for name in controls:
+            rejected = (tmp_path / name).read_text()
+            assert "ClientHello for " in rejected, name
+            assert not re.search(r"\b(?:GET|HEAD|PUT|POST|DELETE|PATCH) ", rejected), (
+                name
+            )

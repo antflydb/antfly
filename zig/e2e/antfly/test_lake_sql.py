@@ -7356,7 +7356,12 @@ def test_lake_cache_kms_rotation(tmp_path, monkeypatch, tls_mode, mode):
             (
                 ring(f"cache-recovery-{i}", key, cipher="aes256-gcm"),
                 key,
-                ring(f"cache-classical-{i}", key, cipher="aes256-gcm", classical=True)
+                ring(
+                    f"cache-classical-{i}",
+                    key,
+                    cipher="aes256-gcm",
+                    tls_control="classical",
+                )
                 if tls_mode == "strict_pq"
                 else None,
             )

@@ -142,6 +142,35 @@ def test_conflicting_observation_metadata(inputs):
         verify(plan, data, NOW)
 
 
+def test_negotiated_group_cannot_also_be_rejected(inputs):
+    plan, data = inputs
+    ingress = data["hops"][0]
+    ingress["mlkem768_rejected"] = True
+    with pytest.raises(ValueError, match="negotiated and rejected"):
+        verify(plan, data, NOW)
+    ingress["mlkem768_rejected"] = False
+    verify(plan, data, NOW)
+    ingress.update(mlkem768_rejected=True, key_exchange="SecP384r1MLKEM1024")
+    verify(plan, data, NOW)
+
+
+@pytest.mark.parametrize(
+    "field,invalid",
+    [
+        ("mlkem768_rejected", 0),
+        ("chain_mldsa87", "false"),
+        ("classical_signature_rejected", None),
+        ("server_signature", ""),
+        ("server_signature", ["ML-DSA-87"]),
+    ],
+)
+def test_optional_evidence_is_typed_even_on_hybrid_links(inputs, field, invalid):
+    plan, data = inputs
+    data["hops"][0][field] = invalid
+    with pytest.raises(ValueError, match=field):
+        verify(plan, data, NOW)
+
+
 def test_exact_coverage(inputs):
     plan, data = inputs
     data["hops"].append(data["hops"][0])

@@ -2677,6 +2677,15 @@ MinIO and the AWS CLI on PATH with disposable credentials. Point
 The control endpoint and the proxy-to-MinIO connection use local HTTP.
 Only the Antfly-to-proxy leg exercises strict TLS.
 
+Stripped macOS arm64 package `5fbe0fb171ee` passed both the local S3
+restore and the signed KMS archive recovery tests with three negative
+controls. The first two proxies kept the ML-DSA-87 certificate and
+offered only P-384 or X25519MLKEM768. The third kept SecP384r1MLKEM1024
+and used an ECDSA P-384 leaf signed by the same ML-DSA-87 test CA.
+Each control received a ClientHello and no application request. The
+strict endpoints served the archive and key requests. The KMS test
+requires the generated test identity to run the ECDSA control.
+
 For deployment evidence run
 `python3 -m scripts.recovery.transport PLAN.json EVIDENCE.json` from the
 repository root with Python 3.11 or later. The [two-hop example](../scripts/test_transport.py)
@@ -2688,7 +2697,9 @@ IDs and the oldest UTC timestamp across the handshake and negative controls.
 All policies require peer verification and classical exchange rejection.
 Both ML-KEM-1024 policies also require rejection of ML-KEM-768. The strict
 signature policy additionally requires ML-DSA-87 chain and handshake
-evidence and rejection of classical signatures.
+evidence and rejection of classical signatures. Optional rejection and
+chain flags must be booleans. A hop that negotiated X25519MLKEM768
+cannot also claim to have rejected it.
 
 The offline check emits a receipt with both input digests on success.
 The operator must authenticate the collector and establish inventory
@@ -11678,10 +11689,10 @@ the store ID, index enrollment and required WAL cipher.
 
 The [data drill](../scripts/kind_encrypted_data.py) places one shard on
 three QuePaxa data voters alongside three catalog voters. Each data voter
-stops in turn while the surviving pair accepts a write. Two init containers
-rewrap the WAL, root and group apply stores, session store, table primary
-and change journal on the original PVC. The replacement starts with the
-new keys.
+stops in turn while the surviving pair accepts a write. Two successive
+pods rewrap the WAL, root and group apply stores, session store, table
+primary and change journal on the original PVC. The replacement voter
+starts with the new keys.
 Public reads can route to a different replica. Before the first rotation,
 after each of the three data and three catalog rotations, and after cold
 recovery, the drill also reads every expected row locally on each data
@@ -11689,28 +11700,33 @@ voter. It checks the shard group and placement, all six original PVC
 UIDs and the catalog table identities before proceeding. Both drills
 reject duplicate store IDs before advancing to another voter.
 
-For both catalog and data voters, `prepare-rotation` authenticates all
-predecessor envelopes before changing the first one. The separate `rotate`
-process resumes at that durable boundary. For each remaining store it
-checks the predecessor key before deciding whether to rewrap. Every store
-must reject its predecessor and authenticate with the successor. Reconcile
-both container logs in inventory order before advancing. Missing original
-receipts make the drill inconclusive even if the successor opens every
-store. [Offline tests](../scripts/test_kind_recovery.py) simulate process
-exit after each write and retry the resume script. A failed Pod still
-requires orchestration to retain the original receipts and restart the
-correct step.
+For both catalog and data voters, the `prepare-rotation` init container
+authenticates the predecessor inventory and changes the first envelope.
+It then prints a marker and exits with code 77. The voter cannot start
+in this pod. The harness checks the failed pod's exit status, marker,
+PVC identity and original receipts before deleting it. A replacement
+pod runs only the `rotate` step on the same PVC. That step requires
+the first envelope to reject the old key. For each remaining store it
+checks the predecessor before deciding whether to rewrap. All stores
+must reject the predecessor and authenticate with the successor.
+[Offline tests](../scripts/test_kind_recovery.py) additionally interrupt
+the CLI after each write and retry from the stored envelopes.
 
-With the two-stage scripts, the previously qualified Linux arm64 package
-`9dfb7c70c826` passed the Lite recovery, catalog rotation, data rotation
-and replacement-volume drills on three local kind v1.37.0 nodes. The
-catalog drill completed three outage writes. The data drill verified six
-rejoins, 18 data and six catalog rewraps, three isolated data reopens and
-eight writes. The volume drill then exercised the same workflow from
-scratch, verified 24 envelopes across six replacement volumes and read
-all nine rows locally on each data voter. These runs qualify the scripts
-with that binary. They do not exercise a Kubernetes restart during an init
-container or the new Lite memory accounting.
+The `rotation_restarts` array binds each voter to its original PVC UID
+and both pod UIDs. The verifier checks distinct pod identities, one
+replacement per voter and the same PVC inventory at every rejoin. The
+harness retains receipts in memory across pod replacement. A controller
+restart would also require durable storage of those receipts.
+
+On three local kind v1.37.0 nodes, stripped Linux arm64 Debug package
+`9dfb7c70c826` passed the failed-pod catalog, data and volume drills.
+The catalog drill completed eight writes, three during outages. The
+data drill verified six pod replacements, 18 data and six catalog
+rewraps, three isolated data reopens and eight writes. The volume drill
+repeated the six replacements, restored 24 envelopes on six new PVCs
+and read all nine rows locally on each data voter. These runs used the
+previously built Linux package and synthetic keys. They do not qualify
+a hosted cluster or a controller crash.
 
 The `rolling_checks` array records each completed rejoin in order with
 the voter, PVC UIDs and table count. The data drill also records the

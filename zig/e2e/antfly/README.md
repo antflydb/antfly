@@ -258,7 +258,23 @@ export GOOGLE_CLOUD_PROJECT=my-project
 
 When these envs are absent, the remote backup tests skip cleanly.
 
-For strict post-quantum S3 recovery, run the loopback MinIO fixture through
+### Strict post-quantum S3 recovery
+
+With MinIO and the AWS CLI on PATH, run the self-contained test from
+`zig/`. It uses disposable credentials, a loopback bucket and a fresh
+test CA. Each rejected proxy must receive a ClientHello and no HTTP
+request. The controls cover P-384, X25519MLKEM768 and an ECDSA leaf
+under the same CA. The successful proxy uses SecP384r1MLKEM1024 and
+ML-DSA-87. Its upstream to MinIO is local HTTP.
+
+```sh
+go build -o zig-out/s3-tls-proxy e2e/fixtures/s3_tls_proxy/main.go
+export ANTFLY_S3_TEST_TLS_PROXY="$PWD/zig-out/s3-tls-proxy"
+export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
+uv run --project e2e/antfly pytest -q -rs e2e/antfly/test_local_s3_transport.py
+```
+
+For a manual key exchange check, run the loopback MinIO fixture through
 two instances of the [TLS proxy](../fixtures/s3_tls_proxy/main.go). Build
 it with Go 1.27 or later. Give both instances the same ML-DSA-87 server
 certificate and private key. The certificate must cover `localhost` and
@@ -302,8 +318,10 @@ uv run --project e2e/antfly pytest -q -rs \
 
 Expect eight lake cases and one archive case with no skips. Each strict
 test uses a fresh ML-DSA-87 CA and a one-hour localhost certificate.
-Both proxies share the server identity so only the offered key exchange
-changes. The fixture removes the generated files when the proxies stop.
+The key exchange controls share the server identity. The archive case
+also checks a classical leaf issued by the generated CA. Supplying an
+external identity omits that leaf control. The fixture removes the
+generated files when the proxies stop.
 To supply an existing test identity, set `ANTFLY_KMS_TEST_TLS_CERT`,
 `ANTFLY_KMS_TEST_TLS_KEY` and `ANTFLY_KMS_TEST_TLS_CA` together.
 

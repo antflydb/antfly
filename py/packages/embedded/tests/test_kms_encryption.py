@@ -77,7 +77,9 @@ def test_packaged_kms_strict_pq_archive_cold_recovery(tmp_path, kms):
     writer = ring("writer", WRITER)
     archive_key = ring("archive", BACKUP, cipher="aes256-gcm")
     recovery = ring("destination", RECOVERY)
-    classical = ring("classical", BACKUP, classical=True)
+    controls = ["classical", "mlkem768"]
+    if not os.environ.get("ANTFLY_KMS_TEST_TLS_CERT"):
+        controls.append("classical-auth")
     source = tmp_path / "source.aflite"
     restored = tmp_path / "restored.aflite"
     archive = tmp_path / "archive.afe"
@@ -120,8 +122,13 @@ def test_packaged_kms_strict_pq_archive_cold_recovery(tmp_path, kms):
 
     before = len(calls)
     verify = ("--no-agent", "backup", "verify", "--input", archive, "--keyring")
-    assert cli(*verify, classical, env=recovery_env).returncode
-    assert len(calls) == before
+    for control in controls:
+        rejected = ring(control, BACKUP, tls_control=control)
+        assert cli(*verify, rejected, env=recovery_env).returncode
+        assert len(calls) == before
+        log = (tmp_path / f"{control}-tls.log").read_text()
+        assert "ClientHello for " in log
+        assert "POST " not in log
     report = json.loads(checked(*verify, archive_key, env=recovery_env))
     assert report["cipher"] == "aes256-gcm"
     assert report["wrapping_key_id"] == BACKUP
@@ -154,9 +161,7 @@ def test_packaged_kms_strict_pq_archive_cold_recovery(tmp_path, kms):
     assert calls[before:] == [("TrentService.Decrypt", RECOVERY)]
     assert scratch.read_bytes() == b"reserved"
     hybrid_log = (tmp_path / "hybrid-tls.log").read_text()
-    classical_log = (tmp_path / "classical-tls.log").read_text()
     assert hybrid_log.count("POST SecP384r1MLKEM1024") == len(calls)
-    assert "POST " not in classical_log
 
 
 def test_kms_file_and_archive_recovery(require_native, tmp_path, kms, monkeypatch):
